@@ -1,0 +1,387 @@
+<!doctype html>
+<!--
+  PROTOTYPE, throwaway. Ticket "Which Client layout feels right?" (veqzo/Zaino #27).
+  Three Phase 2 Client layouts on one page, switchable via ?variant=A|B|C and the bottom bar (or the ← → keys).
+  Fixed by #24: dark only, theme tokens, left sidebar + tab bar, a tab set for each Workspace,
+  no auto-open tabs, no split panes, right panel (diff + Effective config), one window, no light editor.
+  Fake data only. Nothing persists. The real Client is GPUI; this file only judges structure.
+  Keys: Ctrl+K command palette, Ctrl+B right panel, Ctrl+= / Ctrl+- zoom, Ctrl+N new Session.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Zaino layout prototype</title>
+<style>
+:root {
+  --bg: #111317; --bg-raised: #171a1f; --bg-sunken: #0c0e11; --bg-hover: #1f232a; --bg-active: #262b33;
+  --border: #262a31; --text: #d7dae0; --text-muted: #8a909b; --text-faint: #5c626c;
+  --accent: #7aa2f7; --ok: #8bd49c; --warn: #e5c07b; --err: #ef7a7a; --run: #7aa2f7;
+  --font: system-ui, "Segoe UI", -apple-system, sans-serif; --mono: ui-monospace, "Cascadia Code", Menlo, monospace;
+  --fs: 13px; --radius: 6px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: var(--fs)/1.45 var(--font); overflow: hidden; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+.app { display: flex; flex-direction: column; height: 100vh; }
+.row { display: flex; min-height: 0; flex: 1; }
+.col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.grow { flex: 1; }
+.muted { color: var(--text-muted); } .faint { color: var(--text-faint); }
+.mono { font-family: var(--mono); font-size: .92em; }
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.dot.running { background: var(--run); box-shadow: 0 0 0 3px #7aa2f733; }
+.dot.waiting { background: var(--warn); } .dot.idle { background: var(--text-faint); } .dot.error { background: var(--err); }
+.chip { font-size: 11px; padding: 0 6px; border-radius: 9px; background: var(--bg-active); color: var(--text-muted); white-space: nowrap; }
+.chip.accent { background: #7aa2f722; color: var(--accent); } .chip.warn { background: #e5c07b22; color: var(--warn); }
+.btn { padding: 4px 10px; border-radius: var(--radius); background: var(--bg-active); }
+.btn:hover { background: #303640; } .btn.primary { background: var(--accent); color: #0c0e11; font-weight: 600; }
+.item { display: flex; align-items: center; gap: 8px; padding: 3px 10px; border-radius: 4px; cursor: pointer; white-space: nowrap; overflow: hidden; }
+.item:hover { background: var(--bg-hover); } .item.sel { background: var(--bg-active); }
+.item .t { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.sec { padding: 10px 10px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-faint); display: flex; align-items: center; }
+.sidebar { width: 260px; background: var(--bg-raised); border-right: 1px solid var(--border); overflow: auto; flex: none; }
+.tabs { display: flex; background: var(--bg-raised); border-bottom: 1px solid var(--border); overflow-x: auto; flex: none; }
+.tab { display: flex; align-items: center; gap: 6px; padding: 7px 12px; border-right: 1px solid var(--border); cursor: pointer; white-space: nowrap; color: var(--text-muted); }
+.tab.on { background: var(--bg); color: var(--text); box-shadow: inset 0 2px 0 var(--accent); }
+.tab .x { opacity: 0; padding: 0 2px; } .tab:hover .x, .tab.on .x { opacity: .6; }
+.panel { background: var(--bg-raised); border-left: 1px solid var(--border); overflow: auto; flex: none; position: relative; }
+.resizer { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; }
+.seg { display: flex; gap: 2px; padding: 6px; border-bottom: 1px solid var(--border); }
+.seg button { flex: 1; padding: 4px; border-radius: 4px; color: var(--text-muted); } .seg button.on { background: var(--bg-active); color: var(--text); }
+.content { flex: 1; overflow: auto; min-width: 0; }
+.empty { height: 100%; display: grid; place-items: center; color: var(--text-faint); text-align: center; }
+/* timeline */
+.tl { max-width: 780px; margin: 0 auto; padding: 18px 22px 0; }
+.msg { margin: 0 0 14px; } .msg.user { background: var(--bg-raised); border: 1px solid var(--border); padding: 8px 12px; border-radius: var(--radius); }
+.tool { font-family: var(--mono); font-size: 12px; color: var(--text-muted); padding: 4px 8px; border-left: 2px solid var(--border); margin: 0 0 8px; }
+.perm { border: 1px solid var(--warn); background: #e5c07b11; padding: 10px 12px; border-radius: var(--radius); margin: 0 0 14px; }
+.composer { max-width: 780px; margin: 10px auto 16px; padding: 0 22px; }
+.composer .box { border: 1px solid var(--border); background: var(--bg-raised); border-radius: 8px; padding: 10px 12px; color: var(--text-faint); }
+.composer .meta { display: flex; gap: 8px; margin-top: 6px; font-size: 12px; color: var(--text-faint); }
+/* diff */
+.diff { font-family: var(--mono); font-size: 12px; white-space: pre; padding: 8px 0; }
+.diff div { padding: 0 12px; } .diff .a { background: #8bd49c18; color: var(--ok); } .diff .d { background: #ef7a7a18; color: var(--err); } .diff .h { color: var(--accent); padding-top: 8px; }
+/* effective config */
+.ec { padding: 10px 12px; } .ec .line { display: flex; gap: 8px; padding: 2px 0; } .ec .line.off { color: var(--text-faint); text-decoration: line-through; }
+.bar { height: 6px; background: var(--bg-active); border-radius: 3px; overflow: hidden; } .bar > i { display: block; height: 100%; background: var(--accent); }
+.bar.warn > i { background: var(--warn); }
+/* forms */
+.page { max-width: 820px; margin: 0 auto; padding: 22px; }
+.cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.card { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; cursor: pointer; background: var(--bg-raised); }
+.card.on { border-color: var(--accent); background: #7aa2f714; }
+.field { display: grid; grid-template-columns: 120px 1fr; gap: 8px; padding: 4px 0; align-items: center; }
+.input { border: 1px solid var(--border); border-radius: 4px; padding: 4px 8px; background: var(--bg-sunken); }
+.banner { border: 1px solid var(--warn); background: #e5c07b11; border-radius: var(--radius); padding: 8px 12px; display: flex; gap: 10px; align-items: center; margin-bottom: 14px; }
+.hint { margin: 8px; border: 1px solid var(--warn); border-radius: var(--radius); padding: 8px 10px; background: #e5c07b11; font-size: 12px; }
+.statusbar { display: flex; gap: 14px; align-items: center; height: 24px; padding: 0 10px; font-size: 12px; border-top: 1px solid var(--border); background: var(--bg-sunken); color: var(--text-muted); flex: none; }
+/* palette */
+.overlay { position: fixed; inset: 0; background: #0008; display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; z-index: 10; }
+.pal { width: 560px; background: var(--bg-raised); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 20px 60px #000a; overflow: hidden; }
+.pal input { width: 100%; padding: 12px 14px; background: transparent; border: 0; border-bottom: 1px solid var(--border); color: var(--text); font: inherit; outline: none; }
+.pal .item { padding: 6px 14px; border-radius: 0; }
+/* variant B rail */
+.rail { width: 48px; background: var(--bg-sunken); border-right: 1px solid var(--border); display: flex; flex-direction: column; align-items: center; padding: 8px 0; gap: 4px; flex: none; }
+.rail button { width: 36px; height: 36px; border-radius: 8px; color: var(--text-muted); font-size: 16px; }
+.rail button.on { background: var(--bg-active); color: var(--text); }
+.ring { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-size: 9px; }
+/* variant C */
+.titlebar { display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 12px; background: var(--bg-sunken); border-bottom: 1px solid var(--border); flex: none; }
+.mode { display: flex; background: var(--bg-raised); border-radius: 6px; padding: 2px; }
+.mode button { padding: 2px 10px; border-radius: 4px; color: var(--text-muted); } .mode button.on { background: var(--bg-active); color: var(--text); }
+.tab2 { flex-direction: column; align-items: flex-start; gap: 0; padding: 6px 14px; }
+.tab2 small { font-size: 11px; color: var(--text-faint); }
+.strip { width: 36px; background: var(--bg-raised); border-left: 1px solid var(--border); display: flex; flex-direction: column; align-items: center; padding-top: 8px; gap: 6px; flex: none; }
+.strip button { writing-mode: vertical-rl; padding: 8px 4px; color: var(--text-muted); border-radius: 4px; font-size: 12px; } .strip button:hover { background: var(--bg-hover); }
+/* prototype switcher: deliberately not part of the design */
+#switcher { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: 20; display: flex; align-items: center; gap: 4px;
+  background: #fff; color: #000; border-radius: 999px; padding: 4px; box-shadow: 0 6px 24px #000c; font: 600 12px system-ui; }
+#switcher button { color: #000; padding: 6px 10px; border-radius: 999px; } #switcher button:hover { background: #eee; }
+#switcher span { padding: 0 8px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<div id="switcher"></div>
+<script>
+// ---------- fake data ----------
+const DAEMONS = [
+  { id: 'local', name: 'This PC', via: 'local', workspaces: [
+    { id: 'zaino', name: 'zaino', branch: 'main', sessions: [
+      { id: 's1', title: 'Add handshake versioning', role: 'implementer', state: 'running' },
+      { id: 's2', title: 'Review protocol crate', role: 'reviewer', state: 'waiting' },
+      { id: 's3', title: 'GPUI list virtualization', role: 'explorer', state: 'idle' },
+    ]},
+    { id: 'zaino-lineup', name: 'zaino', branch: 'feat/lineup', sessions: [
+      { id: 's4', title: 'Lineup switch hint', role: 'implementer', state: 'waiting' },
+      { id: 's5', title: 'Plan usage polling', role: 'planner', state: 'idle' },
+    ]},
+  ]},
+  { id: 'vps', name: 'vps', via: 'SSH Bridge', workspaces: [
+    { id: 'site', name: 'site', branch: 'main', sessions: [
+      { id: 's6', title: 'Fix docs build', role: 'implementer', state: 'error' },
+    ]},
+  ]},
+];
+const LINEUP = { name: 'Claude orchestrates', roles: {
+  planner: ['Claude Code', 'opus'], implementer: ['Claude Code', 'sonnet'], explorer: ['agy', 'gemini-pro'], reviewer: ['agy', 'gemini-pro'] } };
+const USAGE = [ { h: 'Claude Code', w: '5 h', p: 78 }, { h: 'Claude Code', w: 'week', p: 41 }, { h: 'agy', w: 'day', p: 22 } ];
+const CONFIG = [
+  { group: 'Rules', files: [ { p: 'rules/shared.md', roles: 'all', tok: 1240 }, { p: 'rules/rust.md', roles: 'implementer, reviewer', tok: 820 } ] },
+  { group: 'Skills', files: [ { p: 'skills/tdd', roles: 'implementer', tok: 90 }, { p: 'skills/review', roles: 'reviewer', tok: 110, pkg: 'community-skills' }, { p: 'skills/research', roles: 'explorer, planner', tok: 95 } ] },
+  { group: 'MCP servers', files: [ { p: 'mcp/context7', roles: 'all', tok: 2100 }, { p: 'mcp/browser', roles: 'explorer', tok: 3400 } ] },
+  { group: 'Permissions', files: [ { p: 'permissions/default', roles: 'all', tok: 0 } ] },
+];
+const DRIFT = { file: 'rules/shared.md', harness: 'agy', native: 'GEMINI.md' };
+const allSessions = () => DAEMONS.flatMap(d => d.workspaces.flatMap(w => w.sessions.map(s => ({ ...s, ws: w, daemon: d }))));
+const findSession = id => allSessions().find(s => s.id === id);
+const findWs = id => DAEMONS.flatMap(d => d.workspaces.map(w => ({ ...w, daemon: d }))).find(w => w.id === id);
+const harnessOf = role => LINEUP.roles[role];
+const roleFiles = role => CONFIG.flatMap(g => g.files.map(f => ({ ...f, group: g.group, on: f.roles === 'all' || f.roles.includes(role) })));
+const tokens = role => roleFiles(role).filter(f => f.on).reduce((a, f) => a + f.tok, 0);
+const k = n => (n / 1000).toFixed(1) + 'k';
+
+// ---------- state (memory only) ----------
+const S = {
+  variant: new URLSearchParams(location.search).get('variant') || 'A',
+  ws: 'zaino', tabsets: {}, panel: true, panelW: 340, panelView: 'config', zoom: 1, palette: false, paletteQ: '',
+  railB: 'sessions', modeC: 'sessions', hint: true, newRole: 'implementer',
+};
+const ts = () => (S.tabsets[S.ws] ||= { tabs: [], active: null });
+function openTab(key, ws = S.ws) {
+  S.ws = ws; const t = ts();
+  if (!t.tabs.includes(key)) t.tabs.push(key);
+  t.active = key; render();
+}
+function closeTab(key) {
+  const t = ts(); const i = t.tabs.indexOf(key); t.tabs.splice(i, 1);
+  if (t.active === key) t.active = t.tabs[Math.max(0, i - 1)] || null; render();
+}
+const activeKey = () => ts().active;
+const activeSession = () => { const a = activeKey(); return a && a.startsWith('s:') ? findSession(a.slice(2)) : null; };
+
+// ---------- shared content renderers (content only, not layout) ----------
+function tabLabel(key) {
+  const [kind, id] = [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)];
+  if (kind === 's') { const s = findSession(id); const other = s.ws.id !== S.ws ? ` <span class="faint">· ${s.ws.name}</span>` : '';
+    return { dot: s.state, title: s.title + other, sub: `${s.role} · ${harnessOf(s.role)[0]} · ${s.state}` }; }
+  if (kind === 'new') return { title: 'New Session', sub: findWs(id).name };
+  if (kind === 'cfg') return { title: id.split('/').pop(), sub: 'Agent config' };
+  if (kind === 'diff') return { title: 'Diff · ' + findSession(id).title, sub: 'diff' };
+}
+function body(key) {
+  if (!key) return `<div class="empty"><div>No tab open.<br><span class="faint">Click a Session in the sidebar, or press Ctrl+N for a new Session.</span></div></div>`;
+  const kind = key.slice(0, key.indexOf(':')), id = key.slice(key.indexOf(':') + 1);
+  if (kind === 's') return timeline(findSession(id));
+  if (kind === 'new') return newSession(id);
+  if (kind === 'cfg') return configFile(id);
+  if (kind === 'diff') return `<div class="diff">${diffLines()}</div>`;
+}
+function timeline(s) {
+  const [h, m] = harnessOf(s.role);
+  return `<div class="tl">
+    <div class="msg user">${s.title}. Keep the old handshake readable for one minor version.</div>
+    <div class="msg">I'll start with the protocol crate. The handshake lives in <span class="mono">protocol/src/hello.rs</span>.</div>
+    <div class="tool">▸ Read protocol/src/hello.rs</div>
+    <div class="tool">▸ Edit protocol/src/hello.rs  <span style="color:var(--ok)">+18</span> <span style="color:var(--err)">−4</span></div>
+    <div class="tool">▸ Run cargo test -p protocol  ✓ 14 passed</div>
+    <div class="msg">The Client now sends <span class="mono">protocolVersion</span>. The Daemon refuses a major mismatch with a typed error.</div>
+    ${s.state === 'waiting' ? `<div class="perm"><b>Permission:</b> run <span class="mono">git push -u origin feat/handshake</span>?<div style="margin-top:8px;display:flex;gap:6px"><button class="btn primary">Allow once</button><button class="btn">Deny</button></div></div>` : ''}
+    ${s.state === 'error' ? `<div class="perm" style="border-color:var(--err)"><b>Harness stopped:</b> Usage limit reached.</div>` : ''}
+  </div>
+  <div class="composer"><div class="box">Message ${h}…</div>
+    <div class="meta"><span class="chip accent">${s.role}</span><span>${h} · ${m}</span><span class="grow"></span><span>${k(tokens(s.role))} config tokens</span></div></div>`;
+}
+function newSession(wsId) {
+  const w = findWs(wsId);
+  return `<div class="page"><h2 style="margin:0 0 4px">New Session</h2><div class="muted" style="margin-bottom:16px">${w.daemon.name} › ${w.name} <span class="faint">(${w.branch})</span></div>
+    <div class="sec" style="padding-left:0">Role</div>
+    <div class="cards">${Object.keys(LINEUP.roles).map(r => `<div class="card ${S.newRole === r ? 'on' : ''}" data-act="role:${r}"><b>${r}</b><div class="muted" style="font-size:12px">${harnessOf(r).join(' · ')}</div><div class="faint" style="font-size:12px">${k(tokens(r))} tokens</div></div>`).join('')}</div>
+    <div class="sec" style="padding-left:0;margin-top:12px">Effective config for ${S.newRole}</div>
+    ${effectiveConfig(S.newRole, true)}
+    <div class="input" style="margin-top:12px;height:90px;color:var(--text-faint)">What should the agent do?</div>
+    <div style="display:flex;gap:8px;margin-top:10px;align-items:center"><span class="faint">Lineup: ${LINEUP.name}</span><span class="grow"></span><button class="btn primary">Start Session</button></div></div>`;
+}
+function configFile(path) {
+  const f = CONFIG.flatMap(g => g.files).find(f => f.p === path);
+  const drift = path === DRIFT.file;
+  return `<div class="page">
+    ${drift ? `<div class="banner"><b style="color:var(--warn)">Drift</b><span class="grow">${DRIFT.harness} ${DRIFT.native} was edited by hand after the last generate.</span><button class="btn">Show diff</button><button class="btn">Take the hand edit</button><button class="btn">Regenerate</button></div>` : ''}
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><h2 style="margin:0" class="mono">${path}</h2>${f.pkg ? `<span class="chip">package: ${f.pkg}</span>` : ''}<span class="grow"></span><button class="btn">Open in editor</button></div>
+    <div style="border:1px solid var(--border);border-radius:var(--radius);padding:8px 12px;margin-bottom:14px">
+      <div class="field"><span class="muted">name</span><span class="input">${path.split('/').pop()}</span></div>
+      <div class="field"><span class="muted">description</span><span class="input">Shared rules for every Session.</span></div>
+      <div class="field"><span class="muted">roles</span><span>${f.roles.split(', ').map(r => `<span class="chip accent">${r}</span>`).join(' ')}</span></div>
+      <div class="field"><span class="muted">harnesses</span><span><span class="chip">all</span></span></div>
+      <div class="field"><span class="muted">tokens</span><span>${k(f.tok)}</span></div>
+    </div>
+    <div class="sec" style="padding-left:0">Rendered preview</div>
+    <div style="border:1px solid var(--border);border-radius:var(--radius);padding:4px 16px">
+      <h3>Coding style</h3><ul><li>Prefer immutable data.</li><li>Small focused files, organized by feature.</li><li>Handle errors at the right boundary. Never swallow them.</li></ul>
+      <h3>Git</h3><p>Commit format: <code>&lt;type&gt;: &lt;description&gt;</code>.</p></div></div>`;
+}
+function effectiveConfig(role, compact) {
+  const files = roleFiles(role), total = tokens(role);
+  return `<div class="ec" ${compact ? 'style="padding:0"' : ''}>
+    ${compact ? '' : `<div style="display:flex;margin-bottom:6px"><b>Effective config</b><span class="grow"></span><span class="chip accent">${role}</span></div>`}
+    <div style="display:flex;margin-bottom:4px"><span class="muted">Token cost</span><span class="grow"></span><b>${k(total)}</b></div>
+    <div class="bar"><i style="width:${Math.min(100, total / 100)}%"></i></div>
+    ${CONFIG.map(g => `<div class="sec" style="padding-left:0">${g.group}</div>` + files.filter(f => f.group === g.group).map(f =>
+      `<div class="line ${f.on ? '' : 'off'}"><span class="mono grow">${f.p}</span>${f.p === DRIFT.file ? '<span class="chip warn">drift</span>' : ''}<span class="faint">${f.on ? k(f.tok) : 'not loaded'}</span></div>`).join('')).join('')}
+  </div>`;
+}
+function diffLines() {
+  return `<div class="h">protocol/src/hello.rs</div><div>  pub struct Hello {</div><div class="d">-     pub version: u8,</div><div class="a">+     pub protocol_version: Version,</div><div class="a">+     pub client_name: String,</div><div>  }</div><div class="h">daemon/src/ws.rs</div><div class="a">+ if hello.protocol_version.major != PROTOCOL.major {</div><div class="a">+     return Err(RpcError::VersionMismatch);</div><div class="a">+ }</div>`;
+}
+function panelBody() {
+  const s = activeSession();
+  if (!s) return `<div class="empty" style="padding:20px">Open a Session tab to see its diff and Effective config.</div>`;
+  return S.panelView === 'diff' ? `<div class="diff">${diffLines()}</div><div style="padding:8px 12px"><button class="btn" data-act="opendiff:${s.id}">Open diff as tab</button></div>` : effectiveConfig(s.role);
+}
+function usageHint() {
+  return S.hint ? `<div class="hint"><b>Claude Code</b> is at 78 % of its 5 h Usage limit. Switch to Lineup <b>agy only</b>?<div style="display:flex;gap:6px;margin-top:6px"><button class="btn primary" data-act="hint">Switch</button><button class="btn" data-act="hint">Not now</button></div></div>` : '';
+}
+function tabbar(cls = '') {
+  const t = ts();
+  return `<div class="tabs">${t.tabs.map(key => { const l = tabLabel(key);
+    return `<div class="tab ${cls} ${t.active === key ? 'on' : ''}" data-act="tab:${key}">${cls ? `<span>${l.dot ? `<span class="dot ${l.dot}"></span> ` : ''}${l.title}</span><small>${l.sub}</small>` : `${l.dot ? `<span class="dot ${l.dot}"></span>` : ''}<span>${l.title}</span>`}<button class="x" data-act="close:${key}">×</button></div>`; }).join('')}
+    <div class="tab" data-act="new:${S.ws}" title="New Session (Ctrl+N)">+</div></div>`;
+}
+function panel(inner) {
+  return S.panel ? `<div class="panel col" style="width:${S.panelW}px"><div class="resizer" data-resize></div>${inner}</div>` : '';
+}
+const sessionItem = (s, extra = '') => `<div class="item ${activeKey() === 's:' + s.id ? 'sel' : ''}" data-act="open:${s.id}" style="padding-left:${extra || 10}px"><span class="dot ${s.state}"></span><span class="t">${s.title}</span><span class="chip">${s.role}</span></div>`;
+const configTree = () => CONFIG.map(g => `<div class="sec">${g.group}</div>` + g.files.map(f => `<div class="item ${activeKey() === 'cfg:' + f.p ? 'sel' : ''}" data-act="cfg:${f.p}"><span class="t mono">${f.p.split('/').pop()}</span>${f.p === DRIFT.file ? '<span class="chip warn">drift</span>' : ''}${f.pkg ? '<span class="chip">pkg</span>' : ''}</div>`).join('')).join('');
+
+// ---------- Variant A: classic tree, inspector panel, status bar ----------
+function VariantA() {
+  const tree = DAEMONS.map(d => `<div class="sec">${d.name}<span class="grow"></span><span class="faint" style="text-transform:none">${d.via}</span></div>` +
+    d.workspaces.map(w => `<div class="item ${S.ws === w.id ? 'sel' : ''}" data-act="ws:${w.id}" style="padding-left:14px"><span>▾</span><span class="t"><b>${w.name}</b> <span class="faint">${w.branch}</span></span><button data-act="new:${w.id}" class="faint">+</button></div>` +
+      w.sessions.map(s => sessionItem(s, 30)).join('')).join('')).join('');
+  return `<div class="app"><div class="row">
+    <div class="sidebar col"><div class="grow" style="overflow:auto">${tree}
+      <div class="sec">Agent config</div>${configTree()}</div>
+      <div style="border-top:1px solid var(--border);padding:8px 10px"><div class="muted" style="font-size:12px">Lineup</div><b>${LINEUP.name}</b></div></div>
+    <div class="col grow">${tabbar()}<div class="content">${body(activeKey())}</div></div>
+    ${panel(`<div class="seg"><button class="${S.panelView === 'diff' ? 'on' : ''}" data-act="pv:diff">Diff</button><button class="${S.panelView === 'config' ? 'on' : ''}" data-act="pv:config">Effective config</button></div><div class="grow" style="overflow:auto">${panelBody()}</div>${usageHint()}`)}
+  </div>
+  <div class="statusbar"><span><span class="dot running"></span> This PC</span><span><span class="dot idle" style="background:var(--ok)"></span> vps (SSH)</span><span class="grow"></span>
+    ${USAGE.map(u => `<span style="display:flex;gap:6px;align-items:center">${u.h} ${u.w}<span class="bar ${u.p > 75 ? 'warn' : ''}" style="width:50px"><i style="width:${u.p}%"></i></span>${u.p}%</span>`).join('')}
+    <span>Lineup: ${LINEUP.name}</span><button data-act="panel">${S.panel ? 'Hide' : 'Show'} panel</button></div></div>`;
+}
+
+// ---------- Variant B: activity rail, scoped sidebar for one Workspace ----------
+function VariantB() {
+  const w = findWs(S.ws);
+  const groups = [['waiting', 'Needs you'], ['running', 'Running'], ['error', 'Stopped'], ['idle', 'Idle']];
+  let side;
+  if (S.railB === 'sessions') side = `<div style="padding:8px"><div class="input" data-act="cyclews" style="cursor:pointer;display:flex;gap:6px"><span class="muted">${w.daemon.name} ›</span><b>${w.name}</b><span class="faint">${w.branch}</span><span class="grow"></span>▾</div></div>
+    <div style="padding:0 8px 4px"><button class="btn" style="width:100%" data-act="new:${S.ws}">+ New Session</button></div>
+    ${groups.map(([st, label]) => { const ss = w.sessions.filter(s => s.state === st); return ss.length ? `<div class="sec">${label} · ${ss.length}</div>` + ss.map(s => sessionItem(s)).join('') : ''; }).join('')}
+    <div class="sec">Other Workspaces</div>${DAEMONS.flatMap(d => d.workspaces.filter(x => x.id !== S.ws).map(x => `<div class="item" data-act="ws:${x.id}"><span class="t">${d.name} › ${x.name} <span class="faint">${x.branch}</span></span>${x.sessions.some(s => s.state === 'waiting') ? '<span class="dot waiting"></span>' : ''}</div>`)).join('')}`;
+  else if (S.railB === 'config') side = `<div style="padding:8px"><b>Agent config</b><div class="faint" style="font-size:12px">Shared by every Workspace</div></div>${configTree()}`;
+  else if (S.railB === 'lineup') side = `<div style="padding:8px"><b>Lineup</b></div>${['Claude orchestrates', 'agy only', 'Codex reviews'].map(n => `<div class="item ${n === LINEUP.name ? 'sel' : ''}"><span class="t">${n}</span>${n === LINEUP.name ? '<span class="chip accent">active</span>' : ''}</div>`).join('')}
+    <div class="sec">Roles in ${LINEUP.name}</div>${Object.entries(LINEUP.roles).map(([r, [h, m]]) => `<div class="item"><span class="t">${r}</span><span class="faint">${h} · ${m}</span></div>`).join('')}
+    <div class="sec">Usage limits</div>${USAGE.map(u => `<div style="padding:4px 10px"><div style="display:flex;font-size:12px"><span>${u.h} · ${u.w}</span><span class="grow"></span>${u.p}%</div><div class="bar ${u.p > 75 ? 'warn' : ''}"><i style="width:${u.p}%"></i></div></div>`).join('')}${usageHint()}`;
+  else side = `<div style="padding:8px"><b>Settings</b></div><div class="item">UI font size</div><div class="item">Timeline font size</div><div class="item">Daemons</div><div class="item">Keybindings (read only)</div>`;
+  const s = activeSession();
+  const panelInner = `<div style="padding:10px 12px;border-bottom:1px solid var(--border)">${s ? `<b>${s.title}</b><div class="muted" style="font-size:12px">${s.role} · ${harnessOf(s.role).join(' · ')}</div>` : '<span class="faint">No Session</span>'}</div>
+    ${s ? effectiveConfig(s.role) + `<div class="sec" style="border-top:1px solid var(--border);padding-top:10px">Changes<span class="grow"></span><button class="faint" data-act="opendiff:${s.id}" style="text-transform:none">open as tab</button></div><div class="diff">${diffLines()}</div>` : ''}`;
+  const ring = u => `<div class="ring" title="${u.h} ${u.w}: ${u.p}%" style="background:conic-gradient(${u.p > 75 ? 'var(--warn)' : 'var(--accent)'} ${u.p}%, var(--bg-active) 0)"><div class="ring" style="width:20px;height:20px;background:var(--bg-sunken)">${u.p}</div></div>`;
+  return `<div class="app"><div class="row">
+    <div class="rail">${[['sessions', '☰', 'Sessions'], ['config', '◇', 'Agent config'], ['lineup', '⇄', 'Lineup and usage']].map(([id, ic, t]) => `<button class="${S.railB === id ? 'on' : ''}" title="${t}" data-act="rail:${id}">${ic}${id === 'lineup' && S.hint ? '<sup style="color:var(--warn)">•</sup>' : ''}</button>`).join('')}
+      <span class="grow"></span>${USAGE.slice(0, 1).map(ring).join('')}${ring(USAGE[2])}<button title="Settings" data-act="rail:settings" class="${S.railB === 'settings' ? 'on' : ''}">⚙</button></div>
+    <div class="sidebar" style="width:240px">${side}</div>
+    <div class="col grow">${tabbar()}<div class="content">${body(activeKey())}</div></div>
+    ${panel(panelInner)}
+  </div></div>`;
+}
+
+// ---------- Variant C: attention first, title bar breadcrumb, mode switch, collapsible panel strip ----------
+function VariantC() {
+  const w = findWs(S.ws);
+  const needs = allSessions().filter(s => s.state === 'waiting' || s.state === 'error');
+  const side = S.modeC === 'sessions'
+    ? `<div class="sec">Needs you · ${needs.length}</div>${needs.map(s => `<div class="item ${activeKey() === 's:' + s.id ? 'sel' : ''}" data-act="open:${s.id}"><span class="dot ${s.state}"></span><span class="t">${s.title}</span><span class="faint" style="font-size:11px">${s.ws.name}${s.ws.branch !== 'main' ? '·' + s.ws.branch.split('/').pop() : ''}</span></div>`).join('')}
+       ${DAEMONS.map(d => `<div class="sec">${d.name}</div>` + d.workspaces.map(x => `<div class="item ${S.ws === x.id ? 'sel' : ''}" data-act="ws:${x.id}"><span class="t"><b>${x.name}</b> <span class="faint">${x.branch}</span></span><span class="faint">${x.sessions.length}</span></div>` +
+         (S.ws === x.id ? x.sessions.map(s => sessionItem(s, 24)).join('') : '')).join('')).join('')}`
+    : `<div class="sec">Agent config</div>${configTree()}<div class="sec">Preview Effective config for</div><div style="padding:0 10px;display:flex;gap:4px;flex-wrap:wrap">${Object.keys(LINEUP.roles).map(r => `<span class="chip ${S.newRole === r ? 'accent' : ''}" data-act="role:${r}" style="cursor:pointer">${r}</span>`).join('')}</div>${effectiveConfig(S.newRole)}`;
+  const top = USAGE[0];
+  return `<div class="app">
+    <div class="titlebar"><b>zaino</b><div class="mode"><button class="${S.modeC === 'sessions' ? 'on' : ''}" data-act="modec:sessions">Sessions</button><button class="${S.modeC === 'config' ? 'on' : ''}" data-act="modec:config">Agent config</button></div>
+      <span class="muted">${w.daemon.name} › <b style="color:var(--text)">${w.name}</b> › ${w.branch}</span><span class="grow"></span>
+      <button class="chip" data-act="palette">Ctrl+K</button>
+      <span class="chip ${top.p > 75 ? 'warn' : ''}" title="Usage limits" data-act="hintc" style="cursor:pointer">${top.h} ${top.w} ${top.p}%</span><span class="chip accent">${LINEUP.name}</span></div>
+    ${S.hint ? `<div style="display:flex;gap:10px;align-items:center;padding:6px 12px;background:#e5c07b14;border-bottom:1px solid var(--border);font-size:12px"><span style="color:var(--warn)">●</span> Claude Code is at 78 % of its 5 h Usage limit. New Sessions can use Lineup <b>agy only</b>.<span class="grow"></span><button class="btn primary" data-act="hint">Switch</button><button class="btn" data-act="hint">Not now</button></div>` : ''}
+    <div class="row">
+      <div class="sidebar" style="width:270px">${side}<div style="padding:8px"><button class="btn" style="width:100%" data-act="new:${S.ws}">+ New Session</button></div></div>
+      <div class="col grow">${tabbar('tab2')}<div class="content">${body(activeKey())}</div></div>
+      ${S.panel ? panel(`<div class="seg"><button class="${S.panelView === 'diff' ? 'on' : ''}" data-act="pv:diff">Diff</button><button class="${S.panelView === 'config' ? 'on' : ''}" data-act="pv:config">Effective config</button><button style="flex:none" data-act="panel">»</button></div><div class="grow" style="overflow:auto">${panelBody()}</div>`)
+        : `<div class="strip"><button data-act="pv:diff">Diff</button><button data-act="pv:config">Effective config</button></div>`}
+    </div></div>`;
+}
+
+// ---------- palette ----------
+function palette() {
+  if (!S.palette) return '';
+  const items = [...allSessions().map(s => ({ t: `Session: ${s.title}`, d: `${s.daemon.name} › ${s.ws.name}`, a: 'open:' + s.id })),
+    ...CONFIG.flatMap(g => g.files.map(f => ({ t: `Agent config: ${f.p}`, d: g.group, a: 'cfg:' + f.p }))),
+    { t: 'New Session', d: 'Ctrl+N', a: 'new:' + S.ws }, { t: 'Toggle right panel', d: 'Ctrl+B', a: 'panel' }, { t: 'Switch Lineup: agy only', d: '', a: 'hint' }]
+    .filter(i => i.t.toLowerCase().includes(S.paletteQ.toLowerCase()));
+  return `<div class="overlay" data-act="palclose"><div class="pal"><input id="palq" placeholder="Search Sessions, Agent config, commands…" value="${S.paletteQ}">
+    ${items.slice(0, 12).map(i => `<div class="item" data-act="${i.a}"><span class="t">${i.t}</span><span class="faint">${i.d}</span></div>`).join('')}</div></div>`;
+}
+
+// ---------- render + events ----------
+const VARIANTS = { A: ['Classic tree', VariantA], B: ['Rail + scoped sidebar', VariantB], C: ['Attention first', VariantC] };
+function render() {
+  document.documentElement.style.setProperty('--fs', 13 * S.zoom + 'px');
+  document.getElementById('root').innerHTML = VARIANTS[S.variant][1]() + palette();
+  const t = ts();
+  document.getElementById('switcher').innerHTML = `<button data-sw="-1">←</button><span>${S.variant} (${VARIANTS[S.variant][0]})</span><button data-sw="1">→</button><span style="font-weight:400;color:#555">ws ${S.ws} · ${t.tabs.length} tabs · panel ${S.panel ? 'on' : 'off'}</span>`;
+  const q = document.getElementById('palq'); if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
+}
+function cycle(d) {
+  const keys = Object.keys(VARIANTS); S.variant = keys[(keys.indexOf(S.variant) + d + keys.length) % keys.length];
+  history.replaceState(null, '', '?variant=' + S.variant); render();
+}
+document.addEventListener('click', e => {
+  const sw = e.target.closest('[data-sw]'); if (sw) return cycle(+sw.dataset.sw);
+  const el = e.target.closest('[data-act]'); if (!el) return;
+  const act = el.dataset.act, [cmd, ...rest] = act.split(':'), arg = rest.join(':');
+  if (cmd === 'palclose' && e.target !== el) return;
+  e.stopPropagation(); S.palette = false;
+  ({
+    open: () => openTab('s:' + arg, findSession(arg).ws.id),
+    tab: () => { ts().active = arg; render(); }, close: () => closeTab(arg),
+    new: () => openTab('new:' + arg, arg), cfg: () => openTab('cfg:' + arg),
+    opendiff: () => openTab('diff:' + arg), ws: () => { S.ws = arg; render(); },
+    cyclews: () => { const all = DAEMONS.flatMap(d => d.workspaces); S.ws = all[(all.findIndex(w => w.id === S.ws) + 1) % all.length].id; render(); },
+    pv: () => { S.panelView = arg; S.panel = true; render(); }, panel: () => { S.panel = !S.panel; render(); },
+    role: () => { S.newRole = arg; render(); }, hint: () => { S.hint = false; render(); }, hintc: () => { S.hint = true; render(); },
+    rail: () => { S.railB = arg; render(); }, modec: () => { S.modeC = arg; render(); },
+    palette: () => { S.palette = true; S.paletteQ = ''; render(); }, palclose: () => render(),
+  })[cmd]?.();
+});
+document.addEventListener('input', e => { if (e.target.id === 'palq') { S.paletteQ = e.target.value; render(); } });
+document.addEventListener('keydown', e => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key === 'k') { e.preventDefault(); S.palette = !S.palette; S.paletteQ = ''; return render(); }
+  if (mod && e.key === 'b') { e.preventDefault(); S.panel = !S.panel; return render(); }
+  if (mod && e.key === 'n') { e.preventDefault(); return openTab('new:' + S.ws); }
+  if (mod && (e.key === '=' || e.key === '+')) { e.preventDefault(); S.zoom = Math.min(1.6, S.zoom + .1); return render(); }
+  if (mod && e.key === '-') { e.preventDefault(); S.zoom = Math.max(.8, S.zoom - .1); return render(); }
+  if (e.key === 'Escape' && S.palette) { S.palette = false; return render(); }
+  if (e.target.matches('input, textarea, [contenteditable]')) return;
+  if (e.key === 'ArrowLeft') cycle(-1); if (e.key === 'ArrowRight') cycle(1);
+});
+document.addEventListener('mousedown', e => {
+  if (!e.target.matches('[data-resize]')) return;
+  const move = m => { S.panelW = Math.max(240, Math.min(640, window.innerWidth - m.clientX)); render(); };
+  const up = () => { removeEventListener('mousemove', move); removeEventListener('mouseup', up); };
+  addEventListener('mousemove', move); addEventListener('mouseup', up);
+});
+render();
+</script>
+</body>
+</html>

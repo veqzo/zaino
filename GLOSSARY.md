@@ -20,6 +20,10 @@ _Avoid_: backend, server, host
 The desktop app of the **ADE** that connects to one or more **Daemons**.
 _Avoid_: frontend, UI, app
 
+**Bridge**:
+The process that connects a **Client** to a remote **Daemon** over SSH.
+_Avoid_: tunnel, proxy, relay
+
 **Agent config**:
 The files that shape how a **Harness** behaves: skills, rules files (CLAUDE.md, AGENTS.md, GEMINI.md) and MCP server configs.
 _Avoid_: coding configs, settings, dotfiles

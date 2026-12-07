@@ -28,6 +28,14 @@ _Avoid_: tunnel, proxy, relay
 The files that shape how a **Harness** behaves: skills, rules files (CLAUDE.md, AGENTS.md, GEMINI.md) and MCP server configs.
 _Avoid_: coding configs, settings, dotfiles
 
+**Skill package**:
+A set of skills installed from a git repository. Local patches and license notices stay in place when the package is updated.
+_Avoid_: plugin, bundle, skill pack
+
+**Drift**:
+A difference between the native **Agent config** files of a **Harness** and the files that the **ADE** generated for it, for example after a hand edit.
+_Avoid_: out of sync, mismatch
+
 **Role**:
 A named job for an agent, for example planner, implementer, explorer or reviewer. It selects a **Harness**, a model and the subset of **Agent config** that loads for that job.
 _Avoid_: profile

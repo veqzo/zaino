@@ -37,8 +37,16 @@ A difference between the native **Agent config** files of a **Harness** and the 
 _Avoid_: out of sync, mismatch
 
 **Role**:
-A named job for an agent, for example planner, implementer, explorer or reviewer. It selects a **Harness**, a model and the subset of **Agent config** that loads for that job.
+A named job for an agent, for example planner, implementer, explorer or reviewer. It selects the subset of **Agent config** that loads for that job. It does not select a **Harness**; the active **Lineup** does.
 _Avoid_: profile
+
+**Lineup**:
+A named set of assignments that gives each **Role** a **Harness** and a model, for example "Claude orchestrates" or "agy only". A **Daemon** has one active Lineup.
+_Avoid_: preset, loadout, mode, profile
+
+**Usage limit**:
+The amount of work that a **Harness** account can do in a time window, for example five hours or one week. When it is reached, the **Harness** stops until the window resets.
+_Avoid_: quota, rate limit, cap
 
 **Effective config**:
 The **Agent config** that one session actually loads, after its **Role**, **Harness** and directory are applied.

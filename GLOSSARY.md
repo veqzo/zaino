@@ -32,6 +32,26 @@ _Avoid_: project, repo, folder
 One conversation between the user and a **Harness** in a **Workspace**. It has one **Role**.
 _Avoid_: agent, chat, thread
 
+**Sub-agent**:
+Work that a **Harness** starts on its own inside one **Session**, for example through the Claude Code Agent tool. The **Daemon** does not drive it, so it is not a **Session**.
+_Avoid_: child session, worker, subagent
+
+**Ticket**:
+An issue in an issue tracker that a **Session** works on. A Ticket without a parent is a Ticket without a **Spec**.
+_Avoid_: issue, task, work item
+
+**Spec**:
+A parent **Ticket** that defines a feature and owns other **Tickets**.
+_Avoid_: epic, parent issue
+
+**Ticket binding**:
+The link between a **Session** and the **Ticket** it works on now. A Session has one Ticket binding or none. The Ticket can be a **Spec**.
+_Avoid_: assignment, attachment, issue link
+
+**Step**:
+The item of a **Session**'s or **Sub-agent**'s plan that the **Harness** marks as in progress.
+_Avoid_: task, todo, action
+
 **Agent config**:
 The files that shape how a **Harness** behaves: skills, rules files (CLAUDE.md, AGENTS.md, GEMINI.md), MCP server configs and command permission policies.
 _Avoid_: coding configs, settings, dotfiles

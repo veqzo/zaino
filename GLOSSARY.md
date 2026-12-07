@@ -52,6 +52,10 @@ _Avoid_: assignment, attachment, issue link
 The item of a **Session**'s or **Sub-agent**'s plan that the **Harness** marks as in progress.
 _Avoid_: task, todo, action
 
+**Session Progress**:
+The **Client** feature that shows what a **Session** is working on. It shows the current **Step** or the **Session** state when available, along with the linked **Ticket** if there is one.
+_Avoid_: Ticket and Step progress
+
 **Agent config**:
 The files that shape how a **Harness** behaves: skills, rules files (CLAUDE.md, AGENTS.md, GEMINI.md), MCP server configs and command permission policies.
 _Avoid_: coding configs, settings, dotfiles

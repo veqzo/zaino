@@ -1,4 +1,5 @@
-const MAIN_START_MS = Date.now()
+// Process start, not script start: includes Electron/Chromium boot before this line.
+const MAIN_START_MS = Date.now() - process.uptime() * 1000
 
 import { join } from 'path'
 import { app, BrowserWindow, ipcMain } from 'electron'

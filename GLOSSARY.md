@@ -25,7 +25,7 @@ The process that connects a **Client** to a remote **Daemon** over SSH.
 _Avoid_: tunnel, proxy, relay
 
 **Agent config**:
-The files that shape how a **Harness** behaves: skills, rules files (CLAUDE.md, AGENTS.md, GEMINI.md) and MCP server configs.
+The files that shape how a **Harness** behaves: skills, rules files (CLAUDE.md, AGENTS.md, GEMINI.md), MCP server configs and command permission policies.
 _Avoid_: coding configs, settings, dotfiles
 
 **Skill package**:

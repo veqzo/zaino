@@ -32,6 +32,10 @@ _Avoid_: project, repo, folder
 One conversation between the user and a **Harness** in a **Workspace**. It has one **Role**.
 _Avoid_: agent, chat, thread
 
+**Message composer**:
+The part of the **Client** where the user writes, edits and sends a message to the **Harness** in a **Session**.
+_Avoid_: prompt box, chat input
+
 **Sub-agent**:
 Work that a **Harness** starts on its own inside one **Session**, for example through the Claude Code Agent tool. The **Daemon** does not drive it, so it is not a **Session**.
 _Avoid_: child session, worker, subagent

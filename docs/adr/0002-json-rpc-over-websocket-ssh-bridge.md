@@ -1,6 +1,6 @@
 # Own JSON-RPC protocol over WebSocket, remote access through an SSH Bridge
 
-The Daemon is written in Rust and shares a `protocol` crate with the GPUI Client. It is always a separate process, also on the local machine, and it speaks our own protocol on JSON-RPC 2.0 over a WebSocket bound to `127.0.0.1` only. Remote access goes through a Bridge that the Client runs over the user's own `ssh`, so the MVP has no public port, no own TLS and no relay: SSH already gives encryption, login and key handling. Zed (SSH only) and Paseo (localhost by default, SSH or relay for remote) make the same choice.
+The Daemon is written in Rust and shares the `zaino-protocol` crate with the GPUI Client. It is always a separate process, also on the local machine, and it speaks our own protocol on JSON-RPC 2.0 over a WebSocket bound to `127.0.0.1` only. Remote access goes through a Bridge that the Client runs over the user's own `ssh`, so the MVP has no public port, no own TLS and no relay: SSH already gives encryption, login and key handling. Zed (SSH only) and Paseo (localhost by default, SSH or relay for remote) make the same choice.
 
 ## Considered Options
 
@@ -14,3 +14,7 @@ The Daemon is written in Rust and shares a `protocol` crate with the GPUI Client
 - Every connection sends a random token from a user-only file in the handshake, and the Daemon checks the Host and Origin headers. This protects against other local users and against web pages that call `localhost`.
 - The `initialize` handshake carries an integer protocol version and capability flags, because a remote Daemon is often older than the Client.
 - The Daemon owns the Agent config store from Phase 1, so a remote machine's config is visible from any Client.
+
+## Amendment: Daemon in Docker
+
+The Daemon can run in a container. In a container, `127.0.0.1` is the container's own loopback, so the setting `ZAINO_BIND` lets the Daemon bind to `0.0.0.0` there. The default stays `127.0.0.1`. The Compose example publishes the port only as `127.0.0.1:<port>:<port>` on the host, so the SSH Bridge reaches it the same way as a Daemon without Docker, and there is still no public port. The token check applies to every bind address, because other containers in the same Docker network can reach the port.

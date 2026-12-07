@@ -1,4 +1,4 @@
-# Paseo-rewrite (working title)
+# Zaino
 
 An agentic development environment that runs and orchestrates several coding agents, and manages their configuration across agents and devices.
 
@@ -23,6 +23,14 @@ _Avoid_: frontend, UI, app
 **Bridge**:
 The process that connects a **Client** to a remote **Daemon** over SSH.
 _Avoid_: tunnel, proxy, relay
+
+**Workspace**:
+A directory on a **Daemon**, a git repository or a git worktree, in which **Sessions** run.
+_Avoid_: project, repo, folder
+
+**Session**:
+One conversation between the user and a **Harness** in a **Workspace**. It has one **Role**.
+_Avoid_: agent, chat, thread
 
 **Agent config**:
 The files that shape how a **Harness** behaves: skills, rules files (CLAUDE.md, AGENTS.md, GEMINI.md), MCP server configs and command permission policies.

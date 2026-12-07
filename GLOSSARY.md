@@ -21,5 +21,13 @@ The desktop app of the **ADE** that connects to one or more **Daemons**.
 _Avoid_: frontend, UI, app
 
 **Agent config**:
-The files that shape how a **Harness** behaves: skills, rules files (CLAUDE.md, AGENTS.md, GEMINI.md), MCP server configs and profiles.
+The files that shape how a **Harness** behaves: skills, rules files (CLAUDE.md, AGENTS.md, GEMINI.md) and MCP server configs.
 _Avoid_: coding configs, settings, dotfiles
+
+**Role**:
+A named job for an agent, for example planner, implementer, explorer or reviewer. It selects a **Harness**, a model and the subset of **Agent config** that loads for that job.
+_Avoid_: profile
+
+**Effective config**:
+The **Agent config** that one session actually loads, after its **Role**, **Harness** and directory are applied.
+_Avoid_: resolved config, active config

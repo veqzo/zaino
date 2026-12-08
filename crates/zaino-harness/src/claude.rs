@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 use zaino_config::{
-    ConditionContext, ExpansionMode, HookEvent, HookMatcher, HookTool, ManifestHookRef,
+    ConditionContext, ExpansionMode, HookEvent, HookMatcher, HookTool, ManifestHookRef, PolicyMode,
     SecretError, SecretMap, canonical_json_hash, expand_json_value, push_unique_var_names,
     sha256_hex,
 };
@@ -466,7 +466,7 @@ fn build_claude_permissions(
     let mut obj = Map::new();
     obj.insert(
         "defaultMode".to_owned(),
-        Value::String(policy.mode.as_claude_mode().to_owned()),
+        Value::String(claude_policy_mode(policy.mode).to_owned()),
     );
     if !allow.is_empty() {
         obj.insert("allow".to_owned(), Value::Array(allow));
@@ -479,6 +479,15 @@ fn build_claude_permissions(
     }
 
     Ok((Value::Object(obj), substituted))
+}
+
+const fn claude_policy_mode(mode: PolicyMode) -> &'static str {
+    match mode {
+        PolicyMode::Default => "default",
+        PolicyMode::AcceptEdits => "acceptEdits",
+        PolicyMode::Auto => "auto",
+        PolicyMode::Plan => "plan",
+    }
 }
 
 struct ClaudeHookGroup {

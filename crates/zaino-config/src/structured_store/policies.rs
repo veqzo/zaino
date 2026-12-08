@@ -18,18 +18,6 @@ pub enum PolicyMode {
     Plan,
 }
 
-impl PolicyMode {
-    /// Returns the Claude Code native `defaultMode` string for `settings.json`.
-    pub const fn as_claude_mode(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::AcceptEdits => "acceptEdits",
-            Self::Auto => "auto",
-            Self::Plan => "plan",
-        }
-    }
-}
-
 /// Parsed permission policy entry from `~/.zaino/policies/<name>.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyEntry {

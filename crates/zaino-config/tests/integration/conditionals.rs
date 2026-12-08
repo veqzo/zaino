@@ -1,0 +1,178 @@
+use zaino_config::{ConditionContext, ConditionKind, ConditionalError, evaluate_conditionals};
+
+#[test]
+fn evaluates_harness_role_and_machine_blocks_and_cleans_blank_lines() {
+    let body = "\
+Shared intro.
+
+<!-- harness: claude -->
+Use `Bash` here.
+<!-- /harness -->
+
+<!-- harness: agy, codex -->
+Use `run_command` here.
+<!-- /harness -->
+
+<!-- role: orchestrator -->
+Delegate implementation.
+<!-- /role -->
+
+<!-- machine: vps -->
+Linux VPS only.
+<!-- /machine -->
+
+<!-- regular html comment kept -->
+
+Shared outro.
+";
+
+    let claude_default = evaluate_conditionals(
+        body,
+        &ConditionContext {
+            harness: Some("claude"),
+            role: None,
+            machine: Some("workstation"),
+        },
+    )
+    .expect("evaluate claude default");
+    assert_eq!(
+        claude_default,
+        "\
+Shared intro.
+
+Use `Bash` here.
+
+<!-- regular html comment kept -->
+
+Shared outro.
+"
+    );
+
+    let agy_vps_orch = evaluate_conditionals(
+        body,
+        &ConditionContext {
+            harness: Some("agy"),
+            role: Some("orchestrator"),
+            machine: Some("vps"),
+        },
+    )
+    .expect("evaluate agy orchestrator vps");
+    assert_eq!(
+        agy_vps_orch,
+        "\
+Shared intro.
+
+Use `run_command` here.
+
+Delegate implementation.
+
+Linux VPS only.
+
+<!-- regular html comment kept -->
+
+Shared outro.
+"
+    );
+}
+
+#[test]
+fn handles_nested_inline_and_code_fenced_directives() {
+    let body = "\
+<!-- harness: claude -->
+Outer claude.
+<!-- machine: workstation -->
+Inner workstation.
+<!-- /machine -->
+<!-- /harness -->
+
+Use <!-- harness: claude -->`Bash`<!-- /harness --><!-- harness: agy -->`run_command`<!-- /harness --> now.
+
+```markdown
+<!-- harness: claude -->
+Example directive inside fence must stay literal.
+<!-- /harness -->
+```
+
+Inline doc `<!-- machine: fake -->` must stay literal.
+";
+
+    let agy_ws = evaluate_conditionals(
+        body,
+        &ConditionContext {
+            harness: Some("agy"),
+            role: None,
+            machine: Some("workstation"),
+        },
+    )
+    .expect("evaluate nested and fenced");
+    assert_eq!(
+        agy_ws,
+        "\
+Use `run_command` now.
+
+```markdown
+<!-- harness: claude -->
+Example directive inside fence must stay literal.
+<!-- /harness -->
+```
+
+Inline doc `<!-- machine: fake -->` must stay literal.
+"
+    );
+}
+
+#[test]
+fn strips_trailing_blank_lines_when_trailing_block_unmatched() {
+    let body = "\
+Keep this.
+
+<!-- machine: vps -->
+Drop this at EOF.
+<!-- /machine -->
+";
+    let rendered = evaluate_conditionals(
+        body,
+        &ConditionContext {
+            harness: Some("claude"),
+            role: None,
+            machine: Some("laptop"),
+        },
+    )
+    .expect("evaluate EOF unmatched block");
+    assert_eq!(rendered, "Keep this.\n");
+}
+
+#[test]
+fn reports_malformed_or_unbalanced_conditional_blocks() {
+    let ctx = ConditionContext::default();
+
+    assert_eq!(
+        evaluate_conditionals("<!-- harness:  -->\nx\n<!-- /harness -->\n", &ctx),
+        Err(ConditionalError::EmptyValues {
+            kind: ConditionKind::Harness,
+            line: 1
+        })
+    );
+    assert_eq!(
+        evaluate_conditionals("<!-- /role -->\n", &ctx),
+        Err(ConditionalError::UnexpectedClosing {
+            kind: ConditionKind::Role,
+            line: 1
+        })
+    );
+    assert_eq!(
+        evaluate_conditionals("<!-- harness: claude -->\nhi\n<!-- /machine -->\n", &ctx),
+        Err(ConditionalError::MismatchedClosing {
+            expected: ConditionKind::Harness,
+            found: ConditionKind::Machine,
+            line: 3
+        })
+    );
+    assert_eq!(
+        evaluate_conditionals("<!-- machine: vps -->\nforgot close\n", &ctx),
+        Err(ConditionalError::UnclosedBlock {
+            kind: ConditionKind::Machine,
+            line: 1
+        })
+    );
+}

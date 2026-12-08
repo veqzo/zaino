@@ -10,11 +10,12 @@ use zaino_config::{
     sha256_hex,
 };
 
+use crate::hooks::{ExpandedHookCommand, expand_hook_command, is_legacy_sync_hook};
+use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
+use crate::mcp::{ExpandedMcp, expand_collecting, expand_mcp_entry};
 use crate::{
-    EntryGenerationError, ExpandedHookCommand, ExpandedMcp, FilePermissions, GenerationContext,
-    GenerationPlan, GenerationWarning, Harness, HarnessGenerationError, PatchCarryover,
-    PlannedJsonPatch, SectionCarryover, evaluate_body, expand_collecting, expand_hook_command,
-    expand_mcp_entry, is_legacy_sync_hook, plan_root_rules, plan_skills, render_with_frontmatter,
+    EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
+    Harness, HarnessGenerationError, PatchCarryover, PlannedJsonPatch, SectionCarryover,
 };
 
 pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {

@@ -10,13 +10,17 @@ use zaino_config::{
     push_unique_var_names,
 };
 
+use crate::hooks::{
+    ExpandedHookCommand, expand_hook_command, is_legacy_sync_hook, render_posix_shell_call,
+    render_powershell_call, wrap_powershell_encoded_command,
+};
+use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
+use crate::mcp::{ExpandedMcp, expand_collecting, expand_mcp_entry};
+use crate::plan::serialize_json_pretty;
 use crate::{
-    EntryGenerationError, ExpandedHookCommand, ExpandedMcp, FilePermissions, GenerationContext,
-    GenerationPlan, GenerationWarning, Harness, HarnessGenerationError, PatchCarryover,
-    PlannedFile, PlannedJsonPatch, StandaloneJsonCarryover, TargetPlatform, evaluate_body,
-    expand_collecting, expand_hook_command, expand_mcp_entry, is_legacy_sync_hook, plan_root_rules,
-    plan_skills, render_posix_shell_call, render_powershell_call, render_with_frontmatter,
-    serialize_json_pretty, wrap_powershell_encoded_command,
+    EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
+    Harness, HarnessGenerationError, PatchCarryover, PlannedFile, PlannedJsonPatch,
+    StandaloneJsonCarryover, TargetPlatform,
 };
 
 /// Maximum UTF-8 byte size enforced by `agy` for any single rule file (24 KB).

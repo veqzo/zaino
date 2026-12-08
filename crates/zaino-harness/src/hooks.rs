@@ -1,0 +1,152 @@
+//! Shared hook command expansion, legacy sync filtering, and shell/PowerShell formatting.
+
+use base64::Engine as _;
+use zaino_config::{ExpansionMode, HookCommand, HookEntry, SecretError};
+
+use crate::mcp::expand_collecting;
+use crate::{EntryGenerationError, GenerationContext, Harness, HarnessGenerationError};
+
+pub(crate) fn is_legacy_sync_hook(hook: &HookEntry) -> bool {
+    match &hook.command {
+        HookCommand::Script(spec) => spec
+            .script
+            .rsplit('/')
+            .next()
+            .is_some_and(is_legacy_sync_script_name),
+        HookCommand::Inline(cmd) => cmd.split_whitespace().any(|token| {
+            token
+                .trim_matches(['"', '\''])
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(is_legacy_sync_script_name)
+        }),
+    }
+}
+
+fn is_legacy_sync_script_name(name: &str) -> bool {
+    name == "sync.sh" || name == "push.sh"
+}
+
+pub(crate) enum ExpandedHookCommand {
+    Inline(String),
+    Script { command: String, args: Vec<String> },
+}
+
+pub(crate) fn expand_hook_command(
+    hook: &HookEntry,
+    harness: Harness,
+    ctx: &GenerationContext<'_>,
+) -> Result<Result<(ExpandedHookCommand, bool), EntryGenerationError>, HarnessGenerationError> {
+    let mut missing = Vec::new();
+    let mut substituted = false;
+
+    let expanded_command = match &hook.command {
+        HookCommand::Inline(raw) => {
+            let with_harness = raw.replace("{harness}", harness.as_str());
+            let expanded = expand_collecting(
+                &with_harness,
+                ctx.secrets,
+                ExpansionMode::Substitute,
+                &mut missing,
+                &mut substituted,
+            );
+            ExpandedHookCommand::Inline(expanded)
+        }
+        HookCommand::Script(spec) => {
+            if !ctx.store.structured.hook_scripts.contains(&spec.script) {
+                return Err(HarnessGenerationError::MissingHookScript {
+                    store_path: hook.store_path.clone(),
+                    script: spec.script.clone(),
+                });
+            }
+
+            let script_path = spec.script.split('/').fold(
+                ctx.store_root.as_path().join("hooks").join("scripts"),
+                |acc, part| acc.join(part),
+            );
+            let script_str = script_path.to_string_lossy().into_owned();
+
+            let expanded_args: Vec<String> = spec
+                .args
+                .iter()
+                .map(|arg| {
+                    let with_harness = arg.replace("{harness}", harness.as_str());
+                    expand_collecting(
+                        &with_harness,
+                        ctx.secrets,
+                        ExpansionMode::Substitute,
+                        &mut missing,
+                        &mut substituted,
+                    )
+                })
+                .collect();
+
+            let (command, args) = if let Some(runtime) = &spec.runtime {
+                let expanded_runtime = expand_collecting(
+                    runtime,
+                    ctx.secrets,
+                    ExpansionMode::Substitute,
+                    &mut missing,
+                    &mut substituted,
+                );
+                let mut full_args = Vec::with_capacity(1 + expanded_args.len());
+                full_args.push(script_str);
+                full_args.extend(expanded_args);
+                (expanded_runtime, full_args)
+            } else {
+                (script_str, expanded_args)
+            };
+
+            ExpandedHookCommand::Script { command, args }
+        }
+    };
+
+    if missing.is_empty() {
+        Ok(Ok((expanded_command, substituted)))
+    } else {
+        Ok(Err(EntryGenerationError {
+            harness,
+            store_path: hook.store_path.clone(),
+            entry: format!("hooks.{}", hook.name),
+            source: SecretError::MissingVars { names: missing },
+        }))
+    }
+}
+
+pub(crate) fn render_posix_shell_call(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|tok| posix_shell_quote(tok))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn posix_shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b'@')
+        })
+    {
+        return arg.to_owned();
+    }
+    let escaped = arg.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+pub(crate) fn render_powershell_call(tokens: &[String]) -> String {
+    let quoted: Vec<String> = tokens
+        .iter()
+        .map(|tok| format!("'{}'", tok.replace('\'', "''")))
+        .collect();
+    format!("& {}", quoted.join(" "))
+}
+
+pub(crate) fn wrap_powershell_encoded_command(script: &str) -> String {
+    // PowerShell `-EncodedCommand` requires standard Base64 of UTF-16LE bytes without a BOM.
+    let mut utf16_le = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16_le.extend_from_slice(&unit.to_le_bytes());
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16_le);
+    format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}")
+}

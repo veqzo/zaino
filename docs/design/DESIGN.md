@@ -9,7 +9,6 @@ This file is the source of truth for look, layout and motion. Where it differs f
 | `DESIGN.md` (this file) | tokens, measurements, behaviour, motion | 1 |
 | `reference/App.dc.html` | exact values, markup, interaction logic | 2 |
 | `screenshots/*.png` | visual target (rendered with a fallback font) | 3 |
-| `reference/original-prototype.html` | product features only. **Ignore its styling.** | 4 |
 
 `reference/*.dc.html` are design-tool mockups, not runnable web apps. Read them as code: the markup between `<x-dc>` tags holds the styles, `{{name}}` is filled by `renderVals()` in the script at the bottom. All data in them is fake demo data. Do not port the HTML/JS architecture.
 

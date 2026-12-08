@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use tempfile::TempDir;
 use zaino_daemon::{DaemonPathError, DaemonPaths, PathOverrides};
 
@@ -103,4 +105,77 @@ fn local_state_inside_store_is_rejected() {
             .expect_err("case-insensitive config inside store must fail on Windows");
         assert!(matches!(err, DaemonPathError::LocalStateInsideStore { .. }));
     }
+}
+
+fn try_symlink_dir(target: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)?;
+        Ok(true)
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => Ok(true),
+            // Creating symlinks on Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege (1314).
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[test]
+fn symlinked_local_state_inside_store_is_rejected() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let store = tmp.path().join("store");
+    let inside_store = store.join("nested");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&inside_store).expect("create store subdir");
+    std::fs::create_dir_all(&outside).expect("create outside dir");
+
+    let config_link = tmp.path().join("config-link");
+    if !try_symlink_dir(&inside_store, &config_link).expect("create config symlink") {
+        return;
+    }
+
+    let direct_err = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(tmp.path().to_path_buf()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(config_link.clone()),
+        data_dir: Some(tmp.path().join("data")),
+    })
+    .expect_err("symlinked config dir resolving inside store must fail");
+    assert!(matches!(
+        direct_err,
+        DaemonPathError::LocalStateInsideStore { kind: "config", .. }
+    ));
+
+    let nested_data_err = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(tmp.path().to_path_buf()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(config_link.join("future-child")),
+    })
+    .expect_err("non-existent data dir under symlink into store must fail");
+    assert!(matches!(
+        nested_data_err,
+        DaemonPathError::LocalStateInsideStore { kind: "data", .. }
+    ));
+
+    let outside_link = tmp.path().join("outside-link");
+    if !try_symlink_dir(&outside, &outside_link).expect("create outside symlink") {
+        return;
+    }
+    DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(tmp.path().to_path_buf()),
+        store_dir: Some(store),
+        config_dir: Some(outside_link),
+        data_dir: Some(tmp.path().join("data")),
+    })
+    .expect("symlink resolving outside store must succeed");
 }

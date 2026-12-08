@@ -265,9 +265,27 @@ fn ensure_outside_store(
     local_dir: &Path,
     store_root: &Path,
 ) -> Result<(), DaemonPathError> {
-    let norm_local = normalize_lexical(local_dir);
-    let norm_store = normalize_lexical(store_root);
+    check_not_within(kind, local_dir, store_root, local_dir, store_root)?;
 
+    if let (Ok(canon_local), Ok(canon_store)) = (
+        canonicalize_existing_or_ancestor(local_dir),
+        canonicalize_existing_or_ancestor(store_root),
+    ) {
+        check_not_within(kind, local_dir, store_root, &canon_local, &canon_store)?;
+    }
+
+    Ok(())
+}
+
+fn check_not_within(
+    kind: &'static str,
+    local_dir: &Path,
+    store_root: &Path,
+    local_candidate: &Path,
+    store_candidate: &Path,
+) -> Result<(), DaemonPathError> {
+    let norm_local = normalize_lexical(local_candidate);
+    let norm_store = normalize_lexical(store_candidate);
     if !norm_store.is_empty() && norm_local.starts_with(&norm_store) {
         return Err(DaemonPathError::LocalStateInsideStore {
             kind,
@@ -276,6 +294,29 @@ fn ensure_outside_store(
         });
     }
     Ok(())
+}
+
+fn canonicalize_existing_or_ancestor(path: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Ok(canonical);
+    }
+    let mut remainder = Vec::new();
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if let Ok(canonical) = std::fs::canonicalize(candidate) {
+            let mut resolved = canonical;
+            for component in remainder.iter().rev() {
+                resolved.push(component);
+            }
+            return Ok(resolved);
+        }
+        let Some(name) = candidate.file_name() else {
+            break;
+        };
+        remainder.push(name.to_os_string());
+        current = candidate.parent();
+    }
+    std::fs::canonicalize(path)
 }
 
 /// Returns `true` when `path` is strictly nested inside `dir` after lexical normalization.

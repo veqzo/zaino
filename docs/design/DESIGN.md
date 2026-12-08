@@ -132,18 +132,7 @@ Scrollbars: thin, overlay, thumb `#2c2c31`, no track. (The white scrollbar in so
 - **Settings & daemons** row 30px, with the vps status dot on the right.
 
 ### 4.2 Tab bar
-Tabs 160px: title (ellipsis) + `×`. A 2px, 128px white underline slides to the active tab. Scroll horizontally on overflow (the mockup stops at 4). Right side: "Panel ⌘B".
-
-Tab behaviour (the mockup shows one shared tab set; do not copy that):
-- Each workspace has its own tab set.
-- No tab opens automatically, also not for a session that an agent starts.
-- A click on a session in the sidebar opens its tab, or focuses it if it is open.
-- "Open in new tab" in the context menu of a session from another workspace adds it to the current tab set. That tab shows its workspace name.
-- Closing a tab does not stop the session. Archiving a session removes its tab.
-- A diff opens as a tab.
-- Tabs are restored on start.
-
-Not designed yet: the diff tab, the session context menu, and where tabs for views without a workspace (such as Lineups) belong.
+Tabs 160px: title (ellipsis) + `×`. A 2px, 128px white underline slides to the active tab. Tabs are per workspace and Lineups, Agent config and Settings are not tabs: see §9. Right side: "Panel ⌘B".
 
 ### 4.3 Usage notice
 Shown when the Claude 5h window ≥ 80% and the active lineup is not "agy only". "Usage limit" badge, sentence, "Switch" button, dismiss `×`.
@@ -187,17 +176,16 @@ Lineups:
 | Codex reviews | Claude Code · Sonnet 4.5 | agy-fast-2 | Gemini CLI · 2.5 Pro | Codex · 5.2 |
 
 ### 4.8 Agent config
+(Detail pane for skill files: §12.)
 Split view. Left 250px: file rows 34px (mono name, drift dot, token count). Right: file name 22/600, scope + tokens, **drift card** (only for drifted files) with "Regenerate" and a 20px pixel bar, then the file preview card.
-
-"Open in editor" opens the selected file in the user's external editor; there is no editor inside the app. Optional, not decided: a rendered preview of a skill inside the app.
 
 ### 4.9 Settings
 Column 600. Daemon card (local, vps with Reconnect → "connecting…" → "connected"). Danger card for the worktree with "Delete…".
 
-There is no zoom. A font size setting may come later.
+There is no zoom (§9.4). A font size setting may come later.
 
-### 4.10 Drawer (272px fixed, not resizable, ⌘B)
-**Effective config:** big token number, stacked category bar, one 40px row per item with a 28×16 switch. **Diff:** file list with `+/−`; a click on a file opens its diff as a tab.
+### 4.10 Drawer (272px fixed, ⌘B)
+**Effective config:** big token number, stacked category bar, one 40px row per item with a 28×16 switch. **Diff:** file list, see §10.2.
 
 ### 4.11 Command palette (⌘K)
 540px, 110px from the top, scrim black 70%. Input row, then up to 7 results (36px) of actions and sessions with a category on the right. Type to filter, ↑↓ to move, Enter to run, Esc to close (the mockup only has mouse selection).
@@ -206,7 +194,7 @@ There is no zoom. A font size setting may come later.
 Card 460px, radius 22, padding 26, on a 74% scrim. Red icon tile, title, explanation, item row (name + branch), 406×60 hold button, hint "Release to cancel". Use Figtree and the tokens above (the mockup file still uses Geist).
 
 ### 4.13 Session island
-Floating black pill, 56px from the top of main, centred, border `#34343c`. Shown when a permission is pending in a session you are **not** looking at. Collapsed 264×40 ("<session> needs you"); expanded 394×136 with command and "Allow once". Collapses on navigation.
+Floating black pill, 56px from the top of main, centred, border `#34343c`. Shown when a permission is pending in a session you are **not** looking at. Collapsed 264×40 ("<session> needs you"); expanded 394×136 with command and "Allow once". Collapses on navigation. On a diff tab it sits 8px below the diff header instead.
 
 ### 4.14 Toast
 Bottom right of main, 16px inset, radius 11, auto-hide after 2.2s. A new toast replaces the current one.
@@ -394,8 +382,187 @@ crates/zaino/
 ```
 
 ## 8. Done means
-- Every view matches its screenshot at 1280×800 and still works at 1024×700 and maximised.
+- Every view matches its screenshot (`01`–`12` and §13) at 1280×800 and still works at 1024×700 and maximised.
 - Every interaction in section 4 works with mouse and keyboard.
 - Every row of 5.2–5.4 is implemented, interruptible, and off under Reduce motion.
 - Idle CPU is near zero (no stray frame requests).
 - `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` pass.
+
+---
+
+# Extension: workspace tabs, diff tab, session menu, skill files
+
+Sections 9–13 extend this spec. Where they differ from sections 1–8, **they win**. Tokens, fonts, spacing, radius and the motion rules are unchanged. No blur, no gradients, no scale or translate on containers.
+
+## 9. Tabs and pages
+
+### 9.1 One tab set per workspace
+- The window shows exactly one tab set: that of the **current workspace**. Each set remembers its tabs, order and active tab. Persist them across restarts.
+- The current workspace's sidebar header has background `#17171a` (hover still `bg_hover`). This is the only sidebar change.
+- Clicking a session switches to **its own** workspace's set and focuses or adds its tab.
+- "Open in new tab" (§11) adds the session to the **current** set, without switching workspace.
+- New session is a tab in the current set.
+- No tab opens automatically, also not for a session that an agent starts.
+- Closing a tab does not stop the session.
+- A set with no tabs shows "No open tabs. Pick a session on the left."
+- Archiving or deleting removes the session's tabs, and its diff tabs, from every set. Deleting the current workspace switches to another one.
+
+### 9.2 Tab kinds (all 160×46, one 128px underline)
+
+| Kind | Content |
+|---|---|
+| Session | title, Figtree 13 |
+| Diff | 12px file-diff icon + 7px gap + **file name only**, Geist Mono 12. Full path in the tooltip |
+| Foreign (either kind) | a second line under the label: workspace name, Geist Mono 10 / 13px line, in the workspace colour |
+
+Foreign = the tab's workspace differs from the set's workspace. Inactive text `#98989f`, active `#f3f3f4`.
+
+Icon path (16×16, stroke 1.4): `M3.5 1.8h6l3 3v9.4h-9zM8 5.2v4M6 7.2h4M6 11.6h4`
+
+Overflow: scroll the tab strip horizontally and keep the active tab visible. (The mockup simply keeps the last 4.)
+
+Closing the active tab selects its left neighbour. Closing a **diff** tab returns to its session tab if that is in the set.
+
+### 9.3 Pages are not tabs
+Lineups, Agent config and Settings fill the main area under the tab bar. The tab strip stays visible, **no tab is active**, and the underline fades out (opacity 120ms). Clicking any tab returns to it. The sidebar nav item (or Settings row) shows the selected state.
+
+### 9.4 Window
+Right panel is a fixed 272px, not resizable. There is no zoom.
+
+## 10. Diff tab
+
+### 10.1 Opening
+- Click a file in the right panel's **Diff** list. The composer's diff pill opens that list.
+- One tab per session and file. A second click focuses the existing tab.
+- The tab joins the current set. The sidebar keeps the diff's session selected.
+- When a diff tab is active, ⌘B / "Panel" opens the panel on **Diff** (otherwise on Effective config).
+
+### 10.2 Panel file list
+Under the title "Diff": "6 files changed" (12px, `text_3`), or "No changes yet" (and no composer pill). Rows 40px, radius 9, padding 0 8, gap 9: status letter (mono 11/600, 12px wide) · file name (mono 11.5) over directory (mono 10, muted) · `+n −n` (mono 11), or `bin`. The file shown in the main area has `bg_selected`.
+
+| Letter / badge | Text colour | Badge background |
+|---|---|---|
+| M Modified | `#b3a8ff` | `#201d33` |
+| A New | `#5fe0a8` | `#12261d` |
+| D Deleted | `#ff8a8f` | `#2a1719` |
+| B Binary | `#b6b6bc` | `#1d1d20` |
+
+### 10.3 Header (44px, bottom border `border_faint`, padding 0 12 0 16, gap 12)
+Badge (11px, radius 6, padding 1×8) · path (mono 12.5: directory muted and truncated first, file name never truncated) · `+n −n` · spacer · "2 hunks" (11.5 muted, only if more than one) · **Open in editor** (28px, radius 9, 1px `border`).
+
+### 10.4 Body (unified, read-only)
+- Mono 12px, rows **20px**, never wrapped.
+- Gutter 112px: old line number 44, new line number 44 (both right-aligned, muted), sign 24 (`+` / `−`).
+
+| Row | Background | Code colour |
+|---|---|---|
+| Context | `bg_surface` | `#c9c9d0` |
+| Added | `#16211d` | `#d3f5e5` |
+| Removed | `#23191a` | `#ffd5d7` |
+
+- **Hunk separator** 28px, `bg_card`, 1px top and bottom border: `@@ -138,9 +138,16 @@` in `accent_text` · enclosing symbol (`text_3`) · "137 unchanged lines above" (muted). Gap 14, padding 0 14.
+- The separator of the hunk at the top of the viewport **sticks** there until the next one replaces it.
+- Long lines scroll horizontally. Gutter and separator text stay put.
+- Text can be selected and copied; line numbers and signs are not included.
+- Each diff tab keeps its own scroll position.
+- Not designed: syntax highlighting, word-level highlighting, expanding unchanged lines, side-by-side view.
+
+### 10.5 States
+
+| State | Behaviour | Screenshot |
+|---|---|---|
+| Modified | as above | `14` |
+| Long file | virtualised, sticky separator | `15` |
+| Long lines | horizontal scroll | `16`, `16b` |
+| New file | badge New, new numbers only, no separator | `17` |
+| Deleted file | badge Deleted, old numbers only, no separator; Open in editor disabled (45% opacity, tooltip "This file was deleted") | `18` |
+| Binary | no rows; centred 44px icon tile, "Binary file", "There is no text diff to show.", old → new size | `19` |
+
+If a diff cannot be loaded (daemon offline), use the centred layout with the reason and a Retry button (not mocked).
+
+### 10.6 Open in editor
+Opens the file at the first changed line in the user's configured editor and shows the toast "Opened <file> in editor". **Open question:** files on a remote daemon (vps). Until decided, disable the button there with a tooltip.
+
+### 10.7 Motion
+Opening and switching diff tabs is **instant**: no rise, no row animation. Only the tab underline slides (200ms). Scrolling is never animated.
+
+### 10.8 GPUI notes
+- Flatten the diff into `Vec<Row>` (separator or line) and render with `uniform_list`. Separators are 28px and lines 20px, so either use the variable-height `list`, or make separators 40px (two rows).
+- Draw the sticky separator as an overlay above the list, chosen from the first visible index.
+- Keep the gutter outside the horizontally scrolled area and share one x offset for all code rows. Size the scroll width from the longest line.
+- Parse and load diffs off the UI thread. Never in `render()`.
+
+## 11. Session context menu
+
+**Open with:** right-click, Shift+F10 or the Menu key on a focused row. Also: middle-click or ⌘-click (Ctrl-click) on a row = "Open in new tab" directly.
+
+**Look:** the standard popover (220px, radius 12, padding 5, `bg_popover`, `border_popover`, popover shadow), items 30px radius 8, hint right (11px muted). Placed at the pointer, kept inside the window. The target row has `bg_hover` while open.
+
+| Item | Hint | Action |
+|---|---|---|
+| Open | ↵ | go to the session in its own workspace |
+| Open in new tab | ⌘↵ | add to the current tab set and focus it |
+| *divider* (1px `#2a2a2f`, 4px above and below) | | |
+| Copy branch name | | copy, toast |
+| Archive session | | archive, toast |
+
+↑↓ moves, ↵ runs, Esc or outside click closes and returns focus to the row.
+
+**Motion:** same as other popovers (opacity + top 8→0, 130ms). Closing is instant.
+
+**Result** (`21`): a session from another workspace appears as a foreign tab (§9.2). Its view, composer chips and panel show *its* workspace and branch; the tab set stays the current workspace's.
+
+## 12. Agent config: skill files
+
+Read-only. There is no editor in the app.
+
+### 12.1 Detail pane
+Scrolls as one column, max width 720, padding 20×24, gap 14:
+1. **Header:** file name 22/600 over "scope · ~tokens"; right **Open in editor** (28px bordered button). Every file-backed entry has it; MCP servers do not.
+2. **Drift card** (only when drifted): unchanged from §4.8.
+3. **Frontmatter card**, or the line "No frontmatter in this file." (12px muted).
+4. **Markdown preview** card.
+
+The preview always shows the file **on disk**, drifted or not. After Regenerate, reload both cards from disk.
+
+### 12.2 Frontmatter card
+`bg_card`, 1px `border_card`, radius 16, padding 12 18 6. Label "FRONTMATTER" (section label style). One row per key: padding 6 0, 1px top border `border_faint`, key column 130px (mono 11.5 muted), gap 14, value wraps.
+Order: `name`, `description`, then all other keys in file order. `description` is Figtree 13; all other values Geist Mono 12. Lists join with ", ". Nested maps show as compact YAML.
+Invalid YAML: show the raw block in a code box with "Frontmatter could not be read" (not mocked).
+
+### 12.3 Markdown preview
+Card: `bg_card`, radius 16, padding 6 22 18, text `#c9c9d0`, line height 1.65.
+
+| Element | Style | Space above |
+|---|---|---|
+| H1 | 18 / 600, `text` | 12 |
+| H2 | 15 / 600, `text` | 16 |
+| H3 and below | 13 / 600, `text` | 12 |
+| Paragraph | 13 | 8 |
+| List item | indent 20; marker `•` or `1.` muted | 8 first, then 3 |
+| Link | `accent_text`, underlined; opens in the system browser | |
+| Inline code | Geist Mono 0.92em, `text`, flat background `#242428` (no padding or radius) | |
+| Code block | `bg_window`, radius 10, padding 8 14 10; language label mono 10.5 muted; code mono 12 / 1.7, scrolls horizontally, no wrap | 10 |
+
+Not designed: tables, images, block quotes. Show them as plain text for now. Never load remote images or run HTML from a skill file.
+
+### 12.4 States
+Drifted with frontmatter (`23`), in sync (`24`), no frontmatter (`25`).
+
+### 12.5 Motion
+Switching files is instant and resets the scroll to the top. Regenerate keeps its pixel bar (§5.4 C).
+
+### 12.6 GPUI notes
+Parse with `pulldown-cmark` and a YAML parser off the UI thread, cache by file hash. Render one element per block; use `StyledText` runs for inline styles (a run background is a plain rectangle, hence no padding on inline code) and `InteractiveText` for link clicks. Watch the file so saving in the external editor updates the view.
+
+## 13. Additions to structure and "done"
+
+Paths are relative to `crates/zaino`.
+
+```
+src/model/{tabs.rs, diff.rs, skill.rs}
+src/ui/components/{context_menu.rs, markdown.rs}
+src/ui/views/{diff.rs, skill_file.rs}
+```
+
+Done means: every state in screenshots `13`–`25` is reproducible; `tabs.rs` has unit tests for per-workspace sets, foreign tabs and close order; a 10,000-line diff scrolls without dropped frames.

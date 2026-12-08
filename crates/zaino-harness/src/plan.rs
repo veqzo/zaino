@@ -385,15 +385,25 @@ pub enum HarnessGenerationError {
     },
 }
 
+fn plan_harness_into(
+    harness: Harness,
+    ctx: &GenerationContext<'_>,
+    plan: &mut GenerationPlan,
+) -> Result<(), HarnessGenerationError> {
+    match harness {
+        Harness::Claude => claude::plan(ctx, plan),
+        Harness::Agy => agy::plan(ctx, plan),
+    }
+}
+
 /// Plans native generation for a single [`Harness`] without touching the filesystem.
 pub fn plan_harness_generation(
     harness: Harness,
     ctx: &GenerationContext<'_>,
 ) -> Result<GenerationPlan, HarnessGenerationError> {
-    match harness {
-        Harness::Claude => claude::plan(ctx),
-        Harness::Agy => agy::plan(ctx),
-    }
+    let mut plan = GenerationPlan::default();
+    plan_harness_into(harness, ctx, &mut plan)?;
+    Ok(plan)
 }
 
 /// Plans native generation across all Phase 1 Harnesses in canonical order.
@@ -402,22 +412,7 @@ pub fn plan_generation(
 ) -> Result<GenerationPlan, HarnessGenerationError> {
     let mut combined = GenerationPlan::default();
     for harness in Harness::ALL {
-        let mut part = plan_harness_generation(harness, ctx)?;
-        combined.files.append(&mut part.files);
-        combined.json_patches.append(&mut part.json_patches);
-        combined.warnings.append(&mut part.warnings);
-        combined.entry_errors.append(&mut part.entry_errors);
-        combined.errored_targets.extend(part.errored_targets);
-        combined
-            .standalone_json_carryovers
-            .append(&mut part.standalone_json_carryovers);
-        for (path, keys) in part.errored_json_sections {
-            combined
-                .errored_json_sections
-                .entry(path)
-                .or_default()
-                .extend(keys);
-        }
+        plan_harness_into(harness, ctx, &mut combined)?;
     }
     Ok(combined)
 }

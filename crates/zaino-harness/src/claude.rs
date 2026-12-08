@@ -45,7 +45,10 @@ pub(crate) fn cleanup_boundaries(home_dir: &Path) -> Vec<PathBuf> {
     ]
 }
 
-pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, HarnessGenerationError> {
+pub(crate) fn plan(
+    ctx: &GenerationContext<'_>,
+    plan: &mut GenerationPlan,
+) -> Result<(), HarnessGenerationError> {
     let root = root_dir(ctx.home_dir);
     let md_store = &ctx.store.markdown;
     let cond_ctx = ConditionContext {
@@ -54,7 +57,6 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
         machine: Some(ctx.machine.as_str()),
     };
 
-    let mut plan = GenerationPlan::default();
     if let Some(root_file) = plan_root_rules(
         Harness::Claude,
         &md_store.rules,
@@ -145,10 +147,10 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
         )?);
     }
 
-    plan_mcp(ctx, &mut plan);
-    plan_settings_json(ctx, &mut plan)?;
+    plan_mcp(ctx, plan);
+    plan_settings_json(ctx, plan)?;
 
-    Ok(plan)
+    Ok(())
 }
 
 fn plan_mcp(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {

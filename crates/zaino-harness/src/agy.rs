@@ -52,7 +52,10 @@ pub(crate) fn cleanup_boundaries(home_dir: &Path) -> Vec<PathBuf> {
     vec![root.clone(), root.join("rules"), root.join("skills")]
 }
 
-pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, HarnessGenerationError> {
+pub(crate) fn plan(
+    ctx: &GenerationContext<'_>,
+    plan: &mut GenerationPlan,
+) -> Result<(), HarnessGenerationError> {
     let root = root_dir(ctx.home_dir);
     let md_store = &ctx.store.markdown;
     let cond_ctx = ConditionContext {
@@ -61,7 +64,6 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
         machine: Some(ctx.machine.as_str()),
     };
 
-    let mut plan = GenerationPlan::default();
     let mut always_on_tokens = 0usize;
 
     if let Some(root_file) = plan_root_rules(
@@ -165,11 +167,11 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
 
     // Phase 1 `agy` skips Store `commands/`, `agents/`, and global `policies/` without error.
 
-    plan_mcp(ctx, &mut plan)?;
-    plan_hooks(ctx, &mut plan)?;
-    plan_config_json(ctx, &mut plan);
+    plan_mcp(ctx, plan)?;
+    plan_hooks(ctx, plan)?;
+    plan_config_json(ctx, plan);
 
-    Ok(plan)
+    Ok(())
 }
 
 fn plan_mcp(

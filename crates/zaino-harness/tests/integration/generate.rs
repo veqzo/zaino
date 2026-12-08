@@ -3,12 +3,14 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use zaino_config::{
     AgentEntry, CommandEntry, FrontmatterError, MachineName, MachineNameError, MarkdownStore,
-    RuleEntry, SkillEntry, SupportingFile, parse_markdown_document,
+    RuleEntry, SecretMap, SkillEntry, StoreRoot, StoreSnapshot, StructuredStore, SupportingFile,
+    parse_markdown_document,
 };
 use zaino_harness::{
     AGY_ALWAYS_ON_TOKEN_BUDGET, AGY_ALWAYS_ON_WARN_THRESHOLD, AGY_RULE_MAX_BYTES,
-    GenerationWarning, Harness, HarnessGenerationError, PlannedFile, native_cleanup_boundaries,
-    plan_generation, plan_harness_generation,
+    GenerationContext, GenerationPlan, GenerationWarning, Harness, HarnessGenerationError,
+    PlannedFile, TargetPlatform, native_cleanup_boundaries, plan_generation,
+    plan_harness_generation,
 };
 
 fn try_machine(name: &str) -> Result<MachineName, MachineNameError> {
@@ -98,6 +100,51 @@ fn file_text(file: &PlannedFile) -> Option<&str> {
     std::str::from_utf8(&file.contents).ok()
 }
 
+fn plan_md_all(
+    markdown: &MarkdownStore,
+    machine: &MachineName,
+    home: &Path,
+) -> Result<GenerationPlan, HarnessGenerationError> {
+    let snapshot = StoreSnapshot {
+        markdown: markdown.clone(),
+        structured: StructuredStore::default(),
+    };
+    let store_root = StoreRoot::new(home.join(".zaino"));
+    let secrets = SecretMap::new();
+    let ctx = GenerationContext {
+        store: &snapshot,
+        store_root: &store_root,
+        machine,
+        home_dir: home,
+        secrets: &secrets,
+        platform: TargetPlatform::current(),
+    };
+    plan_generation(&ctx)
+}
+
+fn plan_md_harness(
+    harness: Harness,
+    markdown: &MarkdownStore,
+    machine: &MachineName,
+    home: &Path,
+) -> Result<GenerationPlan, HarnessGenerationError> {
+    let snapshot = StoreSnapshot {
+        markdown: markdown.clone(),
+        structured: StructuredStore::default(),
+    };
+    let store_root = StoreRoot::new(home.join(".zaino"));
+    let secrets = SecretMap::new();
+    let ctx = GenerationContext {
+        store: &snapshot,
+        store_root: &store_root,
+        machine,
+        home_dir: home,
+        secrets: &secrets,
+        platform: TargetPlatform::current(),
+    };
+    plan_harness_generation(harness, &ctx)
+}
+
 #[test]
 fn plans_claude_and_agy_with_root_concatenation_routing_and_conditionals() {
     let tmp = TempDir::new().expect("temp dir");
@@ -172,7 +219,7 @@ fn plans_claude_and_agy_with_root_concatenation_routing_and_conditionals() {
         ],
     };
 
-    let plan = plan_generation(&store, &ws, home).expect("plan generation");
+    let plan = plan_md_all(&store, &ws, home).expect("plan generation");
     assert_eq!(plan.warnings, Vec::new());
 
     let claude_root = file_text(
@@ -340,7 +387,7 @@ fn enforces_agy_24kb_limit_while_exempting_claude_only_rules() {
         rules: vec![try_rule("exact.md", &exact_body).expect("exact rule")],
         ..MarkdownStore::default()
     };
-    let ok_plan = plan_harness_generation(Harness::Agy, &exact_store, &ws, tmp.path())
+    let ok_plan = plan_md_harness(Harness::Agy, &exact_store, &ws, tmp.path())
         .expect("exact 24 KB rule should pass");
     assert_eq!(ok_plan.files[0].contents.len(), AGY_RULE_MAX_BYTES);
 
@@ -349,7 +396,7 @@ fn enforces_agy_24kb_limit_while_exempting_claude_only_rules() {
         rules: vec![try_rule("too-big.md", &too_big_body).expect("too-big rule")],
         ..MarkdownStore::default()
     };
-    let err = plan_harness_generation(Harness::Agy, &too_big_store, &ws, tmp.path())
+    let err = plan_md_harness(Harness::Agy, &too_big_store, &ws, tmp.path())
         .expect_err("24 KB + 1 byte rule must fail");
     assert!(matches!(
         err,
@@ -371,7 +418,7 @@ fn enforces_agy_24kb_limit_while_exempting_claude_only_rules() {
         ],
         ..MarkdownStore::default()
     };
-    plan_generation(&claude_only_big, &ws, tmp.path()).expect("claude-only > 24 KB must pass");
+    plan_md_all(&claude_only_big, &ws, tmp.path()).expect("claude-only > 24 KB must pass");
 
     let big_root = MarkdownStore {
         rules: vec![
@@ -389,7 +436,7 @@ fn enforces_agy_24kb_limit_while_exempting_claude_only_rules() {
         ..MarkdownStore::default()
     };
     assert!(matches!(
-        plan_harness_generation(Harness::Agy, &big_root, &ws, tmp.path()),
+        plan_md_harness(Harness::Agy, &big_root, &ws, tmp.path()),
         Err(HarnessGenerationError::AgyRuleTooLarge { .. })
     ));
 }
@@ -413,21 +460,24 @@ fn warns_near_20k_agy_always_on_budget_and_excludes_model_decision_and_stripped_
         ],
         ..MarkdownStore::default()
     };
-    let plan = plan_harness_generation(Harness::Agy, &near_budget, &ws, tmp.path())
+    let plan = plan_md_harness(Harness::Agy, &near_budget, &ws, tmp.path())
         .expect("near-budget rules stay under 24 KB each");
     assert_eq!(plan.warnings.len(), 1);
-    match &plan.warnings[0] {
-        GenerationWarning::AgyAlwaysOnBudget {
-            tokens,
-            warn_threshold,
-            budget,
-        } => {
-            assert!(*tokens >= AGY_ALWAYS_ON_WARN_THRESHOLD);
-            assert!(*tokens <= AGY_ALWAYS_ON_TOKEN_BUDGET);
-            assert_eq!(*warn_threshold, AGY_ALWAYS_ON_WARN_THRESHOLD);
-            assert_eq!(*budget, AGY_ALWAYS_ON_TOKEN_BUDGET);
-        }
-    }
+    assert!(
+        matches!(
+            &plan.warnings[0],
+            GenerationWarning::AgyAlwaysOnBudget {
+                tokens,
+                warn_threshold,
+                budget,
+            } if *tokens >= AGY_ALWAYS_ON_WARN_THRESHOLD
+                && *tokens <= AGY_ALWAYS_ON_TOKEN_BUDGET
+                && *warn_threshold == AGY_ALWAYS_ON_WARN_THRESHOLD
+                && *budget == AGY_ALWAYS_ON_TOKEN_BUDGET
+        ),
+        "unexpected warning: {:?}",
+        plan.warnings[0]
+    );
     assert!(plan.warnings[0].to_string().contains("approaching"));
 
     let over_budget = MarkdownStore {
@@ -440,7 +490,7 @@ fn warns_near_20k_agy_always_on_budget_and_excludes_model_decision_and_stripped_
         ],
         ..MarkdownStore::default()
     };
-    let over_plan = plan_harness_generation(Harness::Agy, &over_budget, &ws, tmp.path())
+    let over_plan = plan_md_harness(Harness::Agy, &over_budget, &ws, tmp.path())
         .expect("over-budget still plans with warning");
     assert!(over_plan.warnings[0].to_string().contains("exceeding"));
 
@@ -478,7 +528,7 @@ fn warns_near_20k_agy_always_on_budget_and_excludes_model_decision_and_stripped_
         ],
         ..MarkdownStore::default()
     };
-    let clean_plan = plan_harness_generation(Harness::Agy, &excluded, &ws, tmp.path())
+    let clean_plan = plan_md_harness(Harness::Agy, &excluded, &ws, tmp.path())
         .expect("excluded items must not warn");
     assert_eq!(clean_plan.warnings, Vec::new());
 }

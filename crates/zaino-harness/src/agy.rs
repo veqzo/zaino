@@ -1,12 +1,20 @@
 //! Pure native Agent config planning for `agy` (`~/.gemini/config`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use zaino_config::{ConditionContext, MachineName, MarkdownStore, extract_first_h1};
+use serde_json::{Map, Value};
+use zaino_config::{
+    ConditionContext, ExpansionMode, HookEvent, HookMatcher, HookTool, McpServerConfig,
+    McpTransport, SecretError, SecretMap, expand_json_value, extract_first_h1,
+    push_unique_var_names,
+};
 
 use crate::{
-    GenerationPlan, GenerationWarning, Harness, HarnessGenerationError, evaluate_body,
-    plan_root_rules, plan_skills, render_with_frontmatter,
+    EntryGenerationError, ExpandedMcp, FilePermissions, GenerationContext, GenerationPlan,
+    GenerationWarning, Harness, HarnessGenerationError, PlannedFile, PlannedJsonPatch,
+    evaluate_body, expand_collecting, expand_mcp_entry, is_legacy_sync_hook, plan_root_rules,
+    plan_skills, render_with_frontmatter, resolve_hook_command, serialize_json_pretty,
 };
 
 /// Maximum UTF-8 byte size enforced by `agy` for any single rule file (24 KB).
@@ -22,21 +30,30 @@ pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {
     home_dir.join(".gemini").join("config")
 }
 
+pub(crate) fn mcp_config_path(home_dir: &Path) -> PathBuf {
+    root_dir(home_dir).join("mcp_config.json")
+}
+
+pub(crate) fn hooks_path(home_dir: &Path) -> PathBuf {
+    root_dir(home_dir).join("hooks.json")
+}
+
+pub(crate) fn config_path(home_dir: &Path) -> PathBuf {
+    root_dir(home_dir).join("config.json")
+}
+
 pub(crate) fn cleanup_boundaries(home_dir: &Path) -> Vec<PathBuf> {
     let root = root_dir(home_dir);
     vec![root.clone(), root.join("rules"), root.join("skills")]
 }
 
-pub(crate) fn plan(
-    store: &MarkdownStore,
-    machine: &MachineName,
-    home_dir: &Path,
-) -> Result<GenerationPlan, HarnessGenerationError> {
-    let root = root_dir(home_dir);
-    let ctx = ConditionContext {
+pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, HarnessGenerationError> {
+    let root = root_dir(ctx.home_dir);
+    let md_store = &ctx.store.markdown;
+    let cond_ctx = ConditionContext {
         harness: Some(Harness::Agy.as_str()),
         role: None,
-        machine: Some(machine.as_str()),
+        machine: Some(ctx.machine.as_str()),
     };
 
     let mut files = Vec::new();
@@ -44,9 +61,9 @@ pub(crate) fn plan(
 
     if let Some(root_file) = plan_root_rules(
         Harness::Agy,
-        &store.rules,
-        machine,
-        &ctx,
+        &md_store.rules,
+        ctx.machine,
+        &cond_ctx,
         root.join("AGENTS.md"),
     )? {
         enforce_agy_rule_limit(&root_file.sources.join(", "), &root_file)?;
@@ -55,17 +72,17 @@ pub(crate) fn plan(
     }
 
     let rules_dir = root.join("rules");
-    for rule in &store.rules {
+    for rule in &md_store.rules {
         if rule.is_root
             || !rule
                 .doc
                 .routing
-                .matches_default_generate(Harness::Agy.as_str(), machine)
+                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
         {
             continue;
         }
 
-        let body = evaluate_body(&rule.store_path, &rule.doc.body, &ctx)?;
+        let body = evaluate_body(&rule.store_path, &rule.doc.body, &cond_ctx)?;
         let base_fm = rule.doc.frontmatter.without_keys(&[
             "harnesses",
             "roles",
@@ -126,14 +143,14 @@ pub(crate) fn plan(
 
     files.extend(plan_skills(
         Harness::Agy,
-        &store.skills,
-        &ctx,
+        &md_store.skills,
+        &cond_ctx,
         &root.join("skills"),
         |skill| {
             skill
                 .doc
                 .routing
-                .matches_default_generate(Harness::Agy.as_str(), machine)
+                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
                 && (!skill.disable_model_invocation
                     || skill
                         .doc
@@ -142,14 +159,389 @@ pub(crate) fn plan(
         },
     )?);
 
-    // Phase 1 `agy` has no native target for Store `commands/` or `agents/`; skip cleanly.
+    // Phase 1 `agy` skips Store `commands/`, `agents/`, and global `policies/` without error.
 
-    Ok(GenerationPlan { files, warnings })
+    let mut json_patches = Vec::new();
+    let mut entry_errors = Vec::new();
+    let mut errored_targets = BTreeSet::new();
+    let mut errored_json_sections = BTreeMap::new();
+
+    plan_mcp(
+        ctx,
+        &mut files,
+        &mut warnings,
+        &mut entry_errors,
+        &mut errored_targets,
+    )?;
+    plan_hooks(
+        ctx,
+        &mut files,
+        &mut warnings,
+        &mut entry_errors,
+        &mut errored_targets,
+    )?;
+    plan_config_json(
+        ctx,
+        &mut json_patches,
+        &mut entry_errors,
+        &mut errored_json_sections,
+    );
+
+    Ok(GenerationPlan {
+        files,
+        json_patches,
+        warnings,
+        entry_errors,
+        errored_targets,
+        errored_json_sections,
+    })
+}
+
+fn plan_mcp(
+    ctx: &GenerationContext<'_>,
+    files: &mut Vec<PlannedFile>,
+    warnings: &mut Vec<GenerationWarning>,
+    entry_errors: &mut Vec<EntryGenerationError>,
+    errored_targets: &mut BTreeSet<PathBuf>,
+) -> Result<(), HarnessGenerationError> {
+    let mut servers = Map::new();
+    let mut sources = Vec::new();
+    let mut any_substituted = false;
+    let mut failed_count = 0usize;
+
+    for server in &ctx.store.structured.mcp_servers {
+        if !server.enabled
+            || !server
+                .routing
+                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
+        {
+            continue;
+        }
+        if matches!(server.config, McpServerConfig::Sse { .. }) {
+            warnings.push(GenerationWarning::AgyUnsupportedMcpTransport {
+                store_path: server.store_path.clone(),
+                server_name: server.name.clone(),
+                transport: McpTransport::Sse,
+            });
+            continue;
+        }
+
+        match expand_mcp_entry(server, ctx.secrets, ExpansionMode::Substitute, Harness::Agy) {
+            Ok((expanded, sub)) => {
+                any_substituted |= sub;
+                servers.insert(server.name.clone(), mcp_to_agy_json(expanded));
+                sources.push(server.store_path.clone());
+            }
+            Err(err) => {
+                failed_count += 1;
+                entry_errors.push(err);
+            }
+        }
+    }
+
+    let target = mcp_config_path(ctx.home_dir);
+    if !servers.is_empty() {
+        let mut root_obj = Map::new();
+        root_obj.insert("mcpServers".to_owned(), Value::Object(servers));
+        let contents = serialize_json_pretty(&target, &Value::Object(root_obj))?;
+        files.push(PlannedFile {
+            target_path: target,
+            harness: Harness::Agy,
+            sources,
+            contents,
+            approx_tokens: None,
+            permissions: if any_substituted {
+                FilePermissions::UserOnly
+            } else {
+                FilePermissions::Default
+            },
+        });
+    } else if failed_count > 0 {
+        errored_targets.insert(target);
+    }
+
+    Ok(())
+}
+
+fn mcp_to_agy_json(expanded: ExpandedMcp) -> Value {
+    let mut obj = Map::new();
+    match expanded {
+        ExpandedMcp::Stdio { command, args, env } => {
+            obj.insert("command".to_owned(), Value::String(command));
+            if !args.is_empty() {
+                obj.insert(
+                    "args".to_owned(),
+                    Value::Array(args.into_iter().map(Value::String).collect()),
+                );
+            }
+            if !env.is_empty() {
+                let env_obj = env
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect();
+                obj.insert("env".to_owned(), Value::Object(env_obj));
+            }
+        }
+        ExpandedMcp::Http { url, headers } | ExpandedMcp::Sse { url, headers } => {
+            obj.insert("url".to_owned(), Value::String(url));
+            if !headers.is_empty() {
+                let headers_obj = headers
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect();
+                obj.insert("headers".to_owned(), Value::Object(headers_obj));
+            }
+        }
+    }
+    Value::Object(obj)
+}
+
+fn plan_hooks(
+    ctx: &GenerationContext<'_>,
+    files: &mut Vec<PlannedFile>,
+    warnings: &mut Vec<GenerationWarning>,
+    entry_errors: &mut Vec<EntryGenerationError>,
+    errored_targets: &mut BTreeSet<PathBuf>,
+) -> Result<(), HarnessGenerationError> {
+    let mut hooks_root = Map::new();
+    let mut sources = Vec::new();
+    let mut any_substituted = false;
+    let mut failed_count = 0usize;
+
+    for hook in &ctx.store.structured.hooks {
+        if !hook.enabled
+            || !hook
+                .routing
+                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
+        {
+            continue;
+        }
+        if is_legacy_sync_hook(hook) {
+            warnings.push(GenerationWarning::SkippedLegacySyncHook {
+                store_path: hook.store_path.clone(),
+            });
+            continue;
+        }
+        let mut missing = Vec::new();
+        let mut hook_sub = false;
+        let Some(agy_matcher) = translate_agy_matcher(
+            hook.event,
+            hook.matcher.as_ref(),
+            ctx.secrets,
+            &mut missing,
+            &mut hook_sub,
+        ) else {
+            if hook
+                .routing
+                .explicitly_includes_harness(Harness::Agy.as_str())
+            {
+                warnings.push(GenerationWarning::AgyUnsupportedHookTool {
+                    store_path: hook.store_path.clone(),
+                    hook_name: hook.name.clone(),
+                    tool: HookTool::Subagent,
+                });
+            }
+            continue;
+        };
+
+        let command_text = match resolve_hook_command(hook, Harness::Agy, ctx)? {
+            Ok((cmd, cmd_sub)) => {
+                hook_sub |= cmd_sub;
+                cmd
+            }
+            Err(entry_err) => {
+                let SecretError::MissingVars { names } = entry_err.source;
+                push_unique_var_names(&mut missing, names);
+                String::new()
+            }
+        };
+
+        if !missing.is_empty() {
+            failed_count += 1;
+            entry_errors.push(EntryGenerationError {
+                harness: Harness::Agy,
+                store_path: hook.store_path.clone(),
+                entry: format!("hooks.{}", hook.name),
+                source: SecretError::MissingVars { names: missing },
+            });
+            continue;
+        }
+
+        any_substituted |= hook_sub;
+        sources.push(hook.store_path.clone());
+
+        let mut handler = Map::new();
+        handler.insert("type".to_owned(), Value::String("command".to_owned()));
+        handler.insert("command".to_owned(), Value::String(command_text));
+        if let Some(timeout) = hook.timeout {
+            handler.insert("timeout".to_owned(), Value::from(timeout));
+        }
+
+        let mut hook_spec = Map::new();
+        match hook.event {
+            HookEvent::SessionStart => {
+                hook_spec.insert(
+                    "SessionStart".to_owned(),
+                    Value::Array(vec![Value::Object(handler)]),
+                );
+            }
+            HookEvent::SessionEnd => {
+                hook_spec.insert(
+                    "Stop".to_owned(),
+                    Value::Array(vec![Value::Object(handler)]),
+                );
+            }
+            HookEvent::PreToolUse => {
+                hook_spec.insert(
+                    "PreToolUse".to_owned(),
+                    Value::Array(vec![grouped_agy_hook(agy_matcher, handler)]),
+                );
+            }
+            HookEvent::PostToolUse => {
+                hook_spec.insert(
+                    "PostToolUse".to_owned(),
+                    Value::Array(vec![grouped_agy_hook(agy_matcher, handler)]),
+                );
+            }
+        }
+
+        hooks_root.insert(hook.name.clone(), Value::Object(hook_spec));
+    }
+
+    let target = hooks_path(ctx.home_dir);
+    if !hooks_root.is_empty() {
+        let contents = serialize_json_pretty(&target, &Value::Object(hooks_root))?;
+        files.push(PlannedFile {
+            target_path: target,
+            harness: Harness::Agy,
+            sources,
+            contents,
+            approx_tokens: None,
+            permissions: if any_substituted {
+                FilePermissions::UserOnly
+            } else {
+                FilePermissions::Default
+            },
+        });
+    } else if failed_count > 0 {
+        errored_targets.insert(target);
+    }
+
+    Ok(())
+}
+
+fn grouped_agy_hook(matcher: String, handler: Map<String, Value>) -> Value {
+    let mut group = Map::new();
+    group.insert("matcher".to_owned(), Value::String(matcher));
+    group.insert(
+        "hooks".to_owned(),
+        Value::Array(vec![Value::Object(handler)]),
+    );
+    Value::Object(group)
+}
+
+fn translate_agy_matcher(
+    event: HookEvent,
+    matcher: Option<&HookMatcher>,
+    secrets: &SecretMap,
+    missing: &mut Vec<String>,
+    substituted: &mut bool,
+) -> Option<String> {
+    if matches!(event, HookEvent::SessionStart | HookEvent::SessionEnd) {
+        return match matcher {
+            Some(HookMatcher::Tool(HookTool::Subagent)) => None,
+            _ => Some(String::new()),
+        };
+    }
+    match matcher {
+        None => Some("*".to_owned()),
+        Some(HookMatcher::Tool(tool)) => match tool {
+            HookTool::Shell => Some("run_command".to_owned()),
+            HookTool::Edit => {
+                Some("write_to_file|replace_file_content|multi_replace_file_content".to_owned())
+            }
+            HookTool::Subagent => None,
+        },
+        Some(HookMatcher::Raw(raw)) => {
+            if raw.is_empty() {
+                Some("*".to_owned())
+            } else {
+                let expanded = expand_collecting(
+                    raw,
+                    secrets,
+                    ExpansionMode::Substitute,
+                    missing,
+                    substituted,
+                );
+                Some(if expanded.is_empty() {
+                    "*".to_owned()
+                } else {
+                    expanded
+                })
+            }
+        }
+    }
+}
+
+fn plan_config_json(
+    ctx: &GenerationContext<'_>,
+    json_patches: &mut Vec<PlannedJsonPatch>,
+    entry_errors: &mut Vec<EntryGenerationError>,
+    errored_json_sections: &mut BTreeMap<PathBuf, BTreeSet<String>>,
+) {
+    let Some(settings) = &ctx.store.structured.settings else {
+        return;
+    };
+    let resolved = settings.resolve_for_machine(ctx.machine);
+    if resolved.agy.is_empty() {
+        return;
+    }
+
+    let target = config_path(ctx.home_dir);
+    let mut sections = BTreeMap::new();
+    let mut errored_keys = BTreeSet::new();
+    let mut any_substituted = false;
+
+    for (key, val) in resolved.agy {
+        match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
+            Ok((expanded, sub)) => {
+                any_substituted |= sub;
+                sections.insert(key, expanded);
+            }
+            Err(source) => {
+                entry_errors.push(EntryGenerationError {
+                    harness: Harness::Agy,
+                    store_path: "settings.toml".to_owned(),
+                    entry: format!("agy.{key}"),
+                    source,
+                });
+                errored_keys.insert(key);
+            }
+        }
+    }
+
+    if !errored_keys.is_empty() {
+        errored_json_sections.insert(target.clone(), errored_keys);
+    }
+
+    if !sections.is_empty() {
+        json_patches.push(PlannedJsonPatch {
+            target_path: target,
+            harness: Harness::Agy,
+            sources: vec!["settings.toml".to_owned()],
+            sections,
+            permissions: if any_substituted {
+                FilePermissions::UserOnly
+            } else {
+                FilePermissions::Default
+            },
+        });
+    }
 }
 
 fn enforce_agy_rule_limit(
     store_path: &str,
-    planned: &crate::PlannedFile,
+    planned: &PlannedFile,
 ) -> Result<(), HarnessGenerationError> {
     if planned.contents.len() > AGY_RULE_MAX_BYTES {
         return Err(HarnessGenerationError::AgyRuleTooLarge {

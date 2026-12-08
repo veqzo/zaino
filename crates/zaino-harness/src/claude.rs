@@ -1,16 +1,31 @@
-//! Pure native Agent config planning for Claude Code (`~/.claude`).
+//! Pure native Agent config planning for Claude Code (`~/.claude` and `~/.claude.json`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use zaino_config::{ConditionContext, MachineName, MarkdownStore};
+use serde_json::{Map, Value};
+use zaino_config::{
+    ConditionContext, ExpansionMode, HookEvent, HookMatcher, HookTool, SecretError, SecretMap,
+    expand_json_value, push_unique_var_names,
+};
 
 use crate::{
-    GenerationPlan, Harness, HarnessGenerationError, evaluate_body, plan_root_rules, plan_skills,
-    render_with_frontmatter,
+    EntryGenerationError, ExpandedMcp, FilePermissions, GenerationContext, GenerationPlan,
+    GenerationWarning, Harness, HarnessGenerationError, PlannedJsonPatch, evaluate_body,
+    expand_collecting, expand_mcp_entry, is_legacy_sync_hook, plan_root_rules, plan_skills,
+    render_with_frontmatter, resolve_hook_command,
 };
 
 pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {
     home_dir.join(".claude")
+}
+
+pub(crate) fn mcp_config_path(home_dir: &Path) -> PathBuf {
+    home_dir.join(".claude.json")
+}
+
+pub(crate) fn settings_path(home_dir: &Path) -> PathBuf {
+    root_dir(home_dir).join("settings.json")
 }
 
 pub(crate) fn cleanup_boundaries(home_dir: &Path) -> Vec<PathBuf> {
@@ -24,40 +39,37 @@ pub(crate) fn cleanup_boundaries(home_dir: &Path) -> Vec<PathBuf> {
     ]
 }
 
-pub(crate) fn plan(
-    store: &MarkdownStore,
-    machine: &MachineName,
-    home_dir: &Path,
-) -> Result<GenerationPlan, HarnessGenerationError> {
-    let root = root_dir(home_dir);
-    let ctx = ConditionContext {
+pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, HarnessGenerationError> {
+    let root = root_dir(ctx.home_dir);
+    let md_store = &ctx.store.markdown;
+    let cond_ctx = ConditionContext {
         harness: Some(Harness::Claude.as_str()),
         role: None,
-        machine: Some(machine.as_str()),
+        machine: Some(ctx.machine.as_str()),
     };
 
     let mut files = Vec::new();
     if let Some(root_file) = plan_root_rules(
         Harness::Claude,
-        &store.rules,
-        machine,
-        &ctx,
+        &md_store.rules,
+        ctx.machine,
+        &cond_ctx,
         root.join("CLAUDE.md"),
     )? {
         files.push(root_file);
     }
 
     let rules_dir = root.join("rules");
-    for rule in &store.rules {
+    for rule in &md_store.rules {
         if rule.is_root
             || !rule
                 .doc
                 .routing
-                .matches_default_generate(Harness::Claude.as_str(), machine)
+                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
         {
             continue;
         }
-        let body = evaluate_body(&rule.store_path, &rule.doc.body, &ctx)?;
+        let body = evaluate_body(&rule.store_path, &rule.doc.body, &cond_ctx)?;
         let frontmatter =
             rule.doc
                 .frontmatter
@@ -74,27 +86,27 @@ pub(crate) fn plan(
 
     files.extend(plan_skills(
         Harness::Claude,
-        &store.skills,
-        &ctx,
+        &md_store.skills,
+        &cond_ctx,
         &root.join("skills"),
         |skill| {
             skill
                 .doc
                 .routing
-                .matches_default_generate(Harness::Claude.as_str(), machine)
+                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
         },
     )?);
 
     let commands_dir = root.join("commands");
-    for command in &store.commands {
+    for command in &md_store.commands {
         if !command
             .doc
             .routing
-            .matches_default_generate(Harness::Claude.as_str(), machine)
+            .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
         {
             continue;
         }
-        let body = evaluate_body(&command.store_path, &command.doc.body, &ctx)?;
+        let body = evaluate_body(&command.store_path, &command.doc.body, &cond_ctx)?;
         let frontmatter = command.doc.frontmatter.without_routing_keys();
         files.push(render_with_frontmatter(
             Harness::Claude,
@@ -107,15 +119,15 @@ pub(crate) fn plan(
     }
 
     let agents_dir = root.join("agents");
-    for agent in &store.agents {
+    for agent in &md_store.agents {
         if !agent
             .doc
             .routing
-            .matches_default_generate(Harness::Claude.as_str(), machine)
+            .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
         {
             continue;
         }
-        let body = evaluate_body(&agent.store_path, &agent.doc.body, &ctx)?;
+        let body = evaluate_body(&agent.store_path, &agent.doc.body, &cond_ctx)?;
         let frontmatter = agent.doc.frontmatter.without_routing_keys();
         files.push(render_with_frontmatter(
             Harness::Claude,
@@ -127,8 +139,469 @@ pub(crate) fn plan(
         )?);
     }
 
+    let mut json_patches = Vec::new();
+    let mut warnings = Vec::new();
+    let mut entry_errors = Vec::new();
+    let mut errored_json_sections: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+
+    plan_mcp(
+        ctx,
+        &mut json_patches,
+        &mut entry_errors,
+        &mut errored_json_sections,
+    );
+    plan_settings_json(
+        ctx,
+        &mut json_patches,
+        &mut warnings,
+        &mut entry_errors,
+        &mut errored_json_sections,
+    )?;
+
     Ok(GenerationPlan {
         files,
-        warnings: Vec::new(),
+        json_patches,
+        warnings,
+        entry_errors,
+        errored_targets: BTreeSet::new(),
+        errored_json_sections,
     })
+}
+
+fn plan_mcp(
+    ctx: &GenerationContext<'_>,
+    json_patches: &mut Vec<PlannedJsonPatch>,
+    entry_errors: &mut Vec<EntryGenerationError>,
+    errored_json_sections: &mut BTreeMap<PathBuf, BTreeSet<String>>,
+) {
+    let mut servers = Map::new();
+    let mut sources = Vec::new();
+    let mut failed_count = 0usize;
+
+    for server in &ctx.store.structured.mcp_servers {
+        if !server.enabled
+            || !server
+                .routing
+                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
+        {
+            continue;
+        }
+        match expand_mcp_entry(
+            server,
+            ctx.secrets,
+            ExpansionMode::PassThrough,
+            Harness::Claude,
+        ) {
+            Ok((expanded, _)) => {
+                servers.insert(server.name.clone(), mcp_to_claude_json(expanded));
+                sources.push(server.store_path.clone());
+            }
+            Err(err) => {
+                failed_count += 1;
+                entry_errors.push(err);
+            }
+        }
+    }
+
+    let target = mcp_config_path(ctx.home_dir);
+    if !servers.is_empty() {
+        json_patches.push(PlannedJsonPatch {
+            target_path: target,
+            harness: Harness::Claude,
+            sources,
+            sections: BTreeMap::from([("mcpServers".to_owned(), Value::Object(servers))]),
+            permissions: FilePermissions::Default,
+        });
+    } else if failed_count > 0 {
+        errored_json_sections
+            .entry(target)
+            .or_default()
+            .insert("mcpServers".to_owned());
+    }
+}
+
+fn mcp_to_claude_json(expanded: ExpandedMcp) -> Value {
+    let mut obj = Map::new();
+    match expanded {
+        ExpandedMcp::Stdio { command, args, env } => {
+            obj.insert("command".to_owned(), Value::String(command));
+            if !args.is_empty() {
+                obj.insert(
+                    "args".to_owned(),
+                    Value::Array(args.into_iter().map(Value::String).collect()),
+                );
+            }
+            if !env.is_empty() {
+                let env_obj = env
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect();
+                obj.insert("env".to_owned(), Value::Object(env_obj));
+            }
+        }
+        ExpandedMcp::Http { url, headers } => {
+            obj.insert("type".to_owned(), Value::String("http".to_owned()));
+            obj.insert("url".to_owned(), Value::String(url));
+            if !headers.is_empty() {
+                let headers_obj = headers
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect();
+                obj.insert("headers".to_owned(), Value::Object(headers_obj));
+            }
+        }
+        ExpandedMcp::Sse { url, headers } => {
+            obj.insert("type".to_owned(), Value::String("sse".to_owned()));
+            obj.insert("url".to_owned(), Value::String(url));
+            if !headers.is_empty() {
+                let headers_obj = headers
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect();
+                obj.insert("headers".to_owned(), Value::Object(headers_obj));
+            }
+        }
+    }
+    Value::Object(obj)
+}
+
+fn plan_settings_json(
+    ctx: &GenerationContext<'_>,
+    json_patches: &mut Vec<PlannedJsonPatch>,
+    warnings: &mut Vec<GenerationWarning>,
+    entry_errors: &mut Vec<EntryGenerationError>,
+    errored_json_sections: &mut BTreeMap<PathBuf, BTreeSet<String>>,
+) -> Result<(), HarnessGenerationError> {
+    let target = settings_path(ctx.home_dir);
+    let resolved_settings = ctx
+        .store
+        .structured
+        .settings
+        .as_ref()
+        .map(|s| s.resolve_for_machine(ctx.machine));
+
+    let mut sections = BTreeMap::new();
+    let mut sources = BTreeSet::new();
+    let mut errored_keys = BTreeSet::new();
+    let mut any_substituted = false;
+
+    if let Some(policy_id) = resolved_settings
+        .as_ref()
+        .and_then(|s| s.default_policy.as_ref())
+    {
+        let policy = ctx
+            .store
+            .structured
+            .resolve_policy(policy_id)
+            .ok_or_else(|| HarnessGenerationError::UnknownDefaultPolicy {
+                policy: policy_id.clone(),
+            })?;
+        match build_claude_permissions(&policy, ctx) {
+            Ok((perm_val, sub)) => {
+                any_substituted |= sub;
+                sources.insert("settings.toml".to_owned());
+                if let Some(path) = policy.store_path {
+                    sources.insert(path);
+                }
+                sections.insert("permissions".to_owned(), perm_val);
+            }
+            Err(err) => {
+                entry_errors.push(err);
+                errored_keys.insert("permissions".to_owned());
+            }
+        }
+    }
+
+    plan_claude_hooks(
+        ctx,
+        &mut sections,
+        &mut sources,
+        &mut errored_keys,
+        warnings,
+        entry_errors,
+        &mut any_substituted,
+    )?;
+
+    if let Some(resolved) = resolved_settings {
+        for (key, val) in resolved.claude {
+            if key == "env" {
+                if let Some(env_obj) = val.as_object() {
+                    let mut valid_env = Map::new();
+                    for (env_k, env_v) in env_obj {
+                        match expand_json_value(env_v, ctx.secrets, ExpansionMode::Substitute) {
+                            Ok((expanded, sub)) => {
+                                any_substituted |= sub;
+                                valid_env.insert(env_k.clone(), expanded);
+                            }
+                            Err(source) => {
+                                entry_errors.push(EntryGenerationError {
+                                    harness: Harness::Claude,
+                                    store_path: "settings.toml".to_owned(),
+                                    entry: format!("claude.env.{env_k}"),
+                                    source,
+                                });
+                            }
+                        }
+                    }
+                    if !valid_env.is_empty() {
+                        sources.insert("settings.toml".to_owned());
+                        sections.insert("env".to_owned(), Value::Object(valid_env));
+                    } else if !env_obj.is_empty() {
+                        errored_keys.insert("env".to_owned());
+                    }
+                }
+            } else {
+                match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
+                    Ok((expanded, sub)) => {
+                        any_substituted |= sub;
+                        sources.insert("settings.toml".to_owned());
+                        sections.insert(key, expanded);
+                    }
+                    Err(source) => {
+                        entry_errors.push(EntryGenerationError {
+                            harness: Harness::Claude,
+                            store_path: "settings.toml".to_owned(),
+                            entry: format!("claude.{key}"),
+                            source,
+                        });
+                        errored_keys.insert(key);
+                    }
+                }
+            }
+        }
+    }
+
+    if !errored_keys.is_empty() {
+        errored_json_sections
+            .entry(target.clone())
+            .or_default()
+            .extend(errored_keys);
+    }
+
+    if !sections.is_empty() {
+        let permissions = if any_substituted {
+            FilePermissions::UserOnly
+        } else {
+            FilePermissions::Default
+        };
+        json_patches.push(PlannedJsonPatch {
+            target_path: target,
+            harness: Harness::Claude,
+            sources: sources.into_iter().collect(),
+            sections,
+            permissions,
+        });
+    }
+
+    Ok(())
+}
+
+fn build_claude_permissions(
+    policy: &zaino_config::ResolvedPolicy,
+    ctx: &GenerationContext<'_>,
+) -> Result<(Value, bool), EntryGenerationError> {
+    let mut missing = Vec::new();
+    let mut substituted = false;
+
+    let expand_list =
+        |items: &[String], missing: &mut Vec<String>, substituted: &mut bool| -> Vec<Value> {
+            items
+                .iter()
+                .map(|item| {
+                    Value::String(expand_collecting(
+                        item,
+                        ctx.secrets,
+                        ExpansionMode::Substitute,
+                        missing,
+                        substituted,
+                    ))
+                })
+                .collect()
+        };
+
+    let allow = expand_list(&policy.allow, &mut missing, &mut substituted);
+    let ask = expand_list(&policy.ask, &mut missing, &mut substituted);
+    let deny = expand_list(&policy.deny, &mut missing, &mut substituted);
+
+    if !missing.is_empty() {
+        return Err(EntryGenerationError {
+            harness: Harness::Claude,
+            store_path: policy
+                .store_path
+                .clone()
+                .unwrap_or_else(|| "settings.toml".to_owned()),
+            entry: "permissions".to_owned(),
+            source: SecretError::MissingVars { names: missing },
+        });
+    }
+
+    let mut obj = Map::new();
+    obj.insert(
+        "defaultMode".to_owned(),
+        Value::String(policy.mode.as_claude_mode().to_owned()),
+    );
+    if !allow.is_empty() {
+        obj.insert("allow".to_owned(), Value::Array(allow));
+    }
+    if !ask.is_empty() {
+        obj.insert("ask".to_owned(), Value::Array(ask));
+    }
+    if !deny.is_empty() {
+        obj.insert("deny".to_owned(), Value::Array(deny));
+    }
+
+    Ok((Value::Object(obj), substituted))
+}
+
+struct ClaudeHookGroup {
+    matcher: Option<String>,
+    handlers: Vec<Value>,
+}
+
+fn plan_claude_hooks(
+    ctx: &GenerationContext<'_>,
+    sections: &mut BTreeMap<String, Value>,
+    sources: &mut BTreeSet<String>,
+    errored_keys: &mut BTreeSet<String>,
+    warnings: &mut Vec<GenerationWarning>,
+    entry_errors: &mut Vec<EntryGenerationError>,
+    any_substituted: &mut bool,
+) -> Result<(), HarnessGenerationError> {
+    let mut by_event: BTreeMap<HookEvent, Vec<ClaudeHookGroup>> = BTreeMap::new();
+    let mut failed_hooks = 0usize;
+
+    for hook in &ctx.store.structured.hooks {
+        if !hook.enabled
+            || !hook
+                .routing
+                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
+        {
+            continue;
+        }
+        if is_legacy_sync_hook(hook) {
+            warnings.push(GenerationWarning::SkippedLegacySyncHook {
+                store_path: hook.store_path.clone(),
+            });
+            continue;
+        }
+
+        let mut missing = Vec::new();
+        let mut hook_sub = false;
+        let matcher = translate_claude_matcher(
+            hook.event,
+            hook.matcher.as_ref(),
+            ctx.secrets,
+            &mut missing,
+            &mut hook_sub,
+        );
+
+        let command_text = match resolve_hook_command(hook, Harness::Claude, ctx)? {
+            Ok((cmd, cmd_sub)) => {
+                hook_sub |= cmd_sub;
+                cmd
+            }
+            Err(entry_err) => {
+                let SecretError::MissingVars { names } = entry_err.source;
+                push_unique_var_names(&mut missing, names);
+                String::new()
+            }
+        };
+
+        if !missing.is_empty() {
+            failed_hooks += 1;
+            entry_errors.push(EntryGenerationError {
+                harness: Harness::Claude,
+                store_path: hook.store_path.clone(),
+                entry: format!("hooks.{}", hook.name),
+                source: SecretError::MissingVars { names: missing },
+            });
+            continue;
+        }
+
+        *any_substituted |= hook_sub;
+        sources.insert(hook.store_path.clone());
+
+        let mut handler = Map::new();
+        handler.insert("type".to_owned(), Value::String("command".to_owned()));
+        handler.insert("command".to_owned(), Value::String(command_text));
+        if let Some(timeout) = hook.timeout {
+            handler.insert("timeout".to_owned(), Value::from(timeout));
+        }
+
+        let groups = by_event.entry(hook.event).or_default();
+        if let Some(existing) = groups.iter_mut().find(|g| g.matcher == matcher) {
+            existing.handlers.push(Value::Object(handler));
+        } else {
+            groups.push(ClaudeHookGroup {
+                matcher,
+                handlers: vec![Value::Object(handler)],
+            });
+        }
+    }
+
+    if !by_event.is_empty() {
+        let mut hooks_obj = Map::new();
+        for (event, groups) in by_event {
+            let event_name = match event {
+                HookEvent::SessionStart => "SessionStart",
+                HookEvent::SessionEnd => "SessionEnd",
+                HookEvent::PreToolUse => "PreToolUse",
+                HookEvent::PostToolUse => "PostToolUse",
+            };
+            let rendered_groups = groups
+                .into_iter()
+                .map(|g| {
+                    let mut group = Map::new();
+                    if let Some(m) = g.matcher {
+                        group.insert("matcher".to_owned(), Value::String(m));
+                    }
+                    group.insert("hooks".to_owned(), Value::Array(g.handlers));
+                    Value::Object(group)
+                })
+                .collect();
+            hooks_obj.insert(event_name.to_owned(), Value::Array(rendered_groups));
+        }
+        sections.insert("hooks".to_owned(), Value::Object(hooks_obj));
+    } else if failed_hooks > 0 {
+        errored_keys.insert("hooks".to_owned());
+    }
+
+    Ok(())
+}
+
+fn translate_claude_matcher(
+    event: HookEvent,
+    matcher: Option<&HookMatcher>,
+    secrets: &SecretMap,
+    missing: &mut Vec<String>,
+    substituted: &mut bool,
+) -> Option<String> {
+    if matches!(event, HookEvent::SessionStart | HookEvent::SessionEnd) {
+        return None;
+    }
+    match matcher {
+        None => None,
+        Some(HookMatcher::Tool(tool)) => Some(
+            match tool {
+                HookTool::Shell => "Bash|PowerShell",
+                HookTool::Edit => "Edit|Write",
+                HookTool::Subagent => "Agent|Task",
+            }
+            .to_owned(),
+        ),
+        Some(HookMatcher::Raw(raw)) => {
+            if raw.is_empty() {
+                None
+            } else {
+                let expanded = expand_collecting(
+                    raw,
+                    secrets,
+                    ExpansionMode::Substitute,
+                    missing,
+                    substituted,
+                );
+                (!expanded.is_empty()).then_some(expanded)
+            }
+        }
+    }
 }

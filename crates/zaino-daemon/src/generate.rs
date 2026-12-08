@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use zaino_config::{
-    MachineName, ManifestEntry, ManifestError, StateManifest, StoreLoadError, load_markdown_store,
-    sha256_hex,
+    MachineName, ManifestEntry, ManifestError, SecretMap, StateManifest, StoreLoadError,
+    load_store, sha256_hex,
 };
 use zaino_harness::{
-    GenerationWarning, HarnessGenerationError, native_cleanup_boundaries, plan_generation,
+    GenerationContext, GenerationWarning, HarnessGenerationError, TargetPlatform,
+    native_cleanup_boundaries, plan_generation,
 };
 
 use crate::paths::{DaemonPaths, is_strictly_within};
@@ -109,8 +110,16 @@ pub fn run_generate(
     paths: &DaemonPaths,
     machine: &MachineName,
 ) -> Result<GenerateReport, GenerateError> {
-    let store = load_markdown_store(paths.store_root())?;
-    let plan = plan_generation(&store, machine, paths.home_dir())?;
+    let store = load_store(paths.store_root())?;
+    let secrets = SecretMap::new();
+    let plan = plan_generation(&GenerationContext {
+        store: &store,
+        store_root: paths.store_root(),
+        machine,
+        home_dir: paths.home_dir(),
+        secrets: &secrets,
+        platform: TargetPlatform::current(),
+    })?;
     let manifest_path = paths.state_manifest_path();
     let previous = load_manifest(&manifest_path)?;
     let boundaries = native_cleanup_boundaries(paths.home_dir());

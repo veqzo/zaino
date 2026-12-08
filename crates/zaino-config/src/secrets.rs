@@ -88,12 +88,21 @@ pub enum ExpansionMode {
 }
 
 /// Result of scanning and expanding a structured string field.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExpandedText {
     /// Rendered text after handling `${VAR}` and unescaping `$${VAR}`.
     pub text: String,
     /// `true` when at least one `${VAR}` value was substituted (`ExpansionMode::Substitute`).
     pub substituted: bool,
+}
+
+impl fmt::Debug for ExpandedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExpandedText")
+            .field("text_len", &self.text.len())
+            .field("substituted", &self.substituted)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Error produced when one or more `${VAR}` references are missing on the active Machine.

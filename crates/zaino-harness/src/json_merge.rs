@@ -1,6 +1,7 @@
 //! Partial-key JSON ownership merge and stale owned-section cleanup.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -42,7 +43,7 @@ pub struct PatchCarryover {
 }
 
 /// Planned partial update to a shared native JSON file (for example `~/.claude.json`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlannedJsonPatch {
     /// Destination path on the local filesystem.
     pub target_path: PathBuf,
@@ -56,6 +57,21 @@ pub struct PlannedJsonPatch {
     pub permissions: FilePermissions,
     /// Per-entry carryover and hook manifest metadata when some entries failed `${VAR}` resolution.
     pub carryover: PatchCarryover,
+}
+
+impl fmt::Debug for PlannedJsonPatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let section_keys: Vec<&str> = self.sections.keys().map(String::as_str).collect();
+        f.debug_struct("PlannedJsonPatch")
+            .field("target_path", &self.target_path)
+            .field("harness", &self.harness)
+            .field("sources", &self.sources)
+            .field("section_keys", &section_keys)
+            .field("sections_len", &self.sections.len())
+            .field("permissions", &self.permissions)
+            .field("carryover", &self.carryover)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Failed entries in a standalone JSON file (`mcp_config.json` or `hooks.json`) to preserve from disk.
@@ -72,7 +88,7 @@ pub struct StandaloneJsonCarryover {
 }
 
 /// Output produced by merging a [`PlannedJsonPatch`] against an optional existing JSON file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JsonMergeResult {
     /// Serialized pretty JSON bytes (with trailing newline) ready to write.
     pub bytes: Vec<u8>,
@@ -86,8 +102,20 @@ pub struct JsonMergeResult {
     pub changed: bool,
 }
 
+impl fmt::Debug for JsonMergeResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsonMergeResult")
+            .field("bytes_len", &self.bytes.len())
+            .field("manifest_entry", &self.manifest_entry)
+            .field("drifted_stale_keys", &self.drifted_stale_keys)
+            .field("permissions", &self.permissions)
+            .field("changed", &self.changed)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Output produced when all Zaino sources for a shared JSON file are removed or inactive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StaleJsonCleanResult {
     /// Rewritten file bytes if one or more non-drifted owned keys were removed.
     pub updated_bytes: Option<Vec<u8>>,
@@ -95,6 +123,19 @@ pub struct StaleJsonCleanResult {
     pub remaining_entry: Option<ManifestEntry>,
     /// Previously owned keys kept on disk because their local JSON values drifted.
     pub drifted_keys: Vec<String>,
+}
+
+impl fmt::Debug for StaleJsonCleanResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaleJsonCleanResult")
+            .field(
+                "updated_bytes_len",
+                &self.updated_bytes.as_ref().map(Vec::len),
+            )
+            .field("remaining_entry", &self.remaining_entry)
+            .field("drifted_keys", &self.drifted_keys)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Errors produced while merging or cleaning partial-ownership JSON files.

@@ -103,7 +103,7 @@ pub struct GenerationContext<'a> {
 }
 
 /// One native output file produced by pure Harness planning.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlannedFile {
     /// Destination path on the local filesystem.
     pub target_path: PathBuf,
@@ -117,6 +117,19 @@ pub struct PlannedFile {
     pub approx_tokens: Option<usize>,
     /// Unix permission policy required when writing this file.
     pub permissions: FilePermissions,
+}
+
+impl fmt::Debug for PlannedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlannedFile")
+            .field("target_path", &self.target_path)
+            .field("harness", &self.harness)
+            .field("sources", &self.sources)
+            .field("contents_len", &self.contents.len())
+            .field("approx_tokens", &self.approx_tokens)
+            .field("permissions", &self.permissions)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Non-fatal generation warnings surfaced on `stderr`.

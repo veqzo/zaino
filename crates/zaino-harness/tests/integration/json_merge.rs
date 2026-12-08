@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use zaino_config::{ManifestHookRef, canonical_json_hash, sha256_hex};
 use zaino_harness::{
-    FilePermissions, Harness, JsonMergeError, PatchCarryover, PlannedFile, PlannedJsonPatch,
-    SectionCarryover, StandaloneJsonCarryover, apply_json_patch, apply_standalone_json_carryover,
-    clean_stale_json_sections,
+    FilePermissions, GenerationPlan, Harness, JsonMergeError, PatchCarryover, PlannedFile,
+    PlannedJsonPatch, SectionCarryover, StandaloneJsonCarryover, apply_json_patch,
+    apply_standalone_json_carryover, clean_stale_json_sections,
 };
 
 #[test]
@@ -499,4 +499,75 @@ fn apply_json_patch_and_stale_clean_preserve_user_key_order_and_floats() {
     assert!(!cleaned_text.contains("\"owned\""));
     assert!(c_zebra < c_beta);
     assert!(c_beta < c_alpha);
+}
+
+#[test]
+fn debug_implementations_redact_substituted_contents() {
+    let target = PathBuf::from("/tmp/home/.claude/settings.json");
+    let fixture_val_one = "hidden-payload-alpha";
+    let fixture_val_two = "hidden-payload-beta";
+    let fixture_val_three = "hidden-payload-gamma";
+
+    let file = PlannedFile {
+        target_path: PathBuf::from("/tmp/home/.gemini/config/hooks.json"),
+        harness: Harness::Agy,
+        sources: vec!["hooks/guard.toml".to_owned()],
+        contents: format!("{{\"cmd\":\"{fixture_val_one}\"}}\n").into_bytes(),
+        approx_tokens: None,
+        permissions: FilePermissions::UserOnly,
+    };
+    let file_dbg = format!("{file:?}");
+    assert!(file_dbg.contains("hooks.json"));
+    assert!(file_dbg.contains("contents_len"));
+    assert!(!file_dbg.contains(fixture_val_one));
+
+    let patch = PlannedJsonPatch {
+        target_path: target.clone(),
+        harness: Harness::Claude,
+        sources: vec!["settings.toml".to_owned()],
+        sections: BTreeMap::from([("env".to_owned(), json!({ "TOK": fixture_val_two }))]),
+        permissions: FilePermissions::UserOnly,
+        carryover: PatchCarryover::default(),
+    };
+    let patch_dbg = format!("{patch:?}");
+    assert!(patch_dbg.contains("settings.json"));
+    assert!(patch_dbg.contains("section_keys"));
+    assert!(patch_dbg.contains("env"));
+    assert!(!patch_dbg.contains(fixture_val_two));
+
+    let merged = apply_json_patch(None, &patch, None, &BTreeSet::new()).expect("merge");
+    let merged_dbg = format!("{merged:?}");
+    assert!(merged_dbg.contains("bytes_len"));
+    assert!(!merged_dbg.contains(fixture_val_two));
+
+    let cleaned_entry = zaino_config::ManifestEntry {
+        harness: "claude".to_owned(),
+        sources: vec!["settings.toml".to_owned()],
+        content_hash: sha256_hex(b"{}"),
+        owned_sections: Some(BTreeMap::from([(
+            "env".to_owned(),
+            canonical_json_hash(&json!({ "TOK": fixture_val_three })).expect("hash"),
+        )])),
+        claude_hooks: None,
+    };
+    let disk_with_secret = serde_json::to_vec(&json!({
+        "env": { "TOK": fixture_val_three },
+        "drifted": fixture_val_three
+    }))
+    .expect("serialize disk json");
+    let cleaned =
+        clean_stale_json_sections(&target, &disk_with_secret, &cleaned_entry, &BTreeSet::new())
+            .expect("clean stale");
+    let cleaned_dbg = format!("{cleaned:?}");
+    assert!(cleaned_dbg.contains("updated_bytes_len"));
+    assert!(!cleaned_dbg.contains(fixture_val_three));
+
+    let plan = GenerationPlan {
+        files: vec![file],
+        json_patches: vec![patch],
+        ..GenerationPlan::default()
+    };
+    let plan_dbg = format!("{plan:?}");
+    assert!(!plan_dbg.contains(fixture_val_one));
+    assert!(!plan_dbg.contains(fixture_val_two));
 }

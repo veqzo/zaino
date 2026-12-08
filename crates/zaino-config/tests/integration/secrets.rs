@@ -55,6 +55,9 @@ fn handles_passthrough_substitution_escaping_and_non_recursive_values() {
             substituted: true,
         }
     );
+    let expanded_debug = format!("{sub:?}");
+    assert!(expanded_debug.contains("text_len"));
+    assert!(!expanded_debug.contains("actual-secret"));
 
     // Escaped-only string reports substituted = false.
     let escaped_only = expand_str("$${UNSET_VAR}", &secrets, ExpansionMode::Substitute)

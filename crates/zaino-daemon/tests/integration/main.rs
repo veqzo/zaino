@@ -1,3 +1,4 @@
+mod cli;
 mod identity;
 mod paths;
 

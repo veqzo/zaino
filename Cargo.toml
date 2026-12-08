@@ -17,6 +17,8 @@ zaino-protocol = { path = "crates/zaino-protocol" }
 zaino-config = { path = "crates/zaino-config" }
 zaino-harness = { path = "crates/zaino-harness" }
 
+anyhow = { version = "1.0", default-features = false, features = ["std"] }
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 directories = "6.0"
 gpui = { package = "gpui-pre", version = "0.3.16", default-features = false }
 gpui-platform = { package = "gpui-pre-platform", version = "0.3.16", default-features = false }

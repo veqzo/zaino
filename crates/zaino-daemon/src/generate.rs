@@ -726,15 +726,6 @@ fn stale_json_clean_permissions(
     remaining_entry: Option<&ManifestEntry>,
     home_dir: &Path,
 ) -> FilePermissions {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Ok(meta) = std::fs::metadata(path)
-            && meta.permissions().mode() & 0o777 == 0o600
-        {
-            return FilePermissions::UserOnly;
-        }
-    }
     let is_passthrough_mcp = paths_lexically_equal(path, &home_dir.join(".claude.json"));
     if remaining_entry.is_some() && !is_passthrough_mcp {
         FilePermissions::UserOnly
@@ -774,18 +765,30 @@ fn write_bytes_atomic(
         }
     };
 
+    #[cfg(unix)]
+    let (create_mode, preserve_mode) = {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let existing_mode = match std::fs::metadata(path) {
+            Ok(meta) => Some(meta.permissions().mode() & 0o777),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        match (permissions, existing_mode) {
+            (FilePermissions::UserOnly, _) => (0o600, None),
+            // Keep temp file 0600 while writing, then restore existing mode via fchmod before rename.
+            (FilePermissions::Default, Some(mode)) => (0o600, Some(mode)),
+            (FilePermissions::Default, None) => (0o666, None),
+        }
+    };
+
     let mut builder = tempfile::Builder::new();
     builder.prefix(".zaino-tmp-");
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        // `tempfile` defaults to 0600, so explicitly request 0666 (masked by umask) for Default targets.
-        let mode = match permissions {
-            FilePermissions::UserOnly => 0o600,
-            FilePermissions::Default => 0o666,
-        };
-        builder.permissions(std::fs::Permissions::from_mode(mode));
+        builder.permissions(std::fs::Permissions::from_mode(create_mode));
     }
     #[cfg(not(unix))]
     match permissions {
@@ -795,6 +798,12 @@ fn write_bytes_atomic(
     let mut tmp = builder.tempfile_in(parent)?;
     tmp.as_file_mut().write_all(contents)?;
     tmp.as_file().sync_all()?;
+    #[cfg(unix)]
+    if let Some(mode) = preserve_mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
     tmp.persist(path).map_err(|err| err.error)?;
     Ok(())
 }

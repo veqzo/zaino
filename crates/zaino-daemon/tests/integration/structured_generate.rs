@@ -1070,6 +1070,80 @@ fn unix_manifest_gets_0600_and_daemon_dirs_get_0700() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_atomic_write_preserves_existing_0600_and_tightens_user_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let claude_json_path = tmp.path().join(".claude.json");
+    let claude_rule_path = tmp.path().join(".claude").join("rules").join("plain.md");
+    let claude_settings_path = tmp.path().join(".claude").join("settings.json");
+
+    fs::write(&claude_json_path, "{\"user\":1}\n").expect("seed .claude.json");
+    fs::set_permissions(&claude_json_path, fs::Permissions::from_mode(0o600))
+        .expect("chmod .claude.json 0600");
+
+    fs::create_dir_all(claude_rule_path.parent().expect("rules parent")).expect("mkdir rules");
+    fs::write(&claude_rule_path, "# Old\n").expect("seed rule");
+    fs::set_permissions(&claude_rule_path, fs::Permissions::from_mode(0o640))
+        .expect("chmod rule 0640");
+
+    fs::write(&claude_settings_path, "{\"theme\":\"dark\"}\n").expect("seed settings");
+    fs::set_permissions(&claude_settings_path, fs::Permissions::from_mode(0o644))
+        .expect("chmod settings 0644");
+
+    let store = tmp.path().join(".zaino");
+    write_file(
+        &store,
+        "mcp/pass.toml",
+        b"command = \"npx\"\n[env]\nTOK = \"${R2_PASS}\"\n",
+    )
+    .expect("write mcp");
+    write_file(&store, "rules/plain.md", b"# New plain rule\n").expect("write rule");
+    write_file(
+        &store,
+        "settings.toml",
+        b"[claude.env]\nTOK = \"${R2_SUB}\"\n",
+    )
+    .expect("write settings");
+
+    let gen_out = daemon_cmd(&tmp)
+        .env("R2_PASS", "pass-fixture-val")
+        .env("R2_SUB", "sub-fixture-val")
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    let claude_json_mode = fs::metadata(&claude_json_path)
+        .expect("stat .claude.json")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(claude_json_mode, 0o600);
+
+    let plain_rule_mode = fs::metadata(&claude_rule_path)
+        .expect("stat plain.md")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(plain_rule_mode, 0o640);
+
+    let settings_mode = fs::metadata(&claude_settings_path)
+        .expect("stat settings.json")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(settings_mode, 0o600);
+}
+
 #[test]
 fn missing_var_preserves_previous_native_entries_across_all_targets_and_manifest() {
     let tmp = TempDir::new().expect("temp dir");

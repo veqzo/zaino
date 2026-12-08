@@ -535,7 +535,7 @@ The preview always shows the file **on disk**, drifted or not. After Regenerate,
 
 ### 12.2 Frontmatter card
 `bg_card`, 1px `border_card`, radius 16, padding 12 18 6. Label "FRONTMATTER" (section label style). One row per key: padding 6 0, 1px top border `border_faint`, key column 130px (mono 11.5 muted), gap 14, value wraps.
-Order: `name`, `description`, then all other keys in file order. `description` is Figtree 13; all other values Geist Mono 12. Lists join with ", ". Nested maps show as compact YAML.
+Order: `name`, `description`, `harnesses`, `roles`, `machines`, then all other keys in file order. `description` is Figtree 13; all other values Geist Mono 12. Lists join with ", ". Nested maps show as compact YAML.
 Invalid YAML: show the raw block in a code box with "Frontmatter could not be read" (not mocked).
 
 ### 12.3 Markdown preview
@@ -589,14 +589,14 @@ The Agent config page has a segmented switch `Files | Effective` at the top (§4
 3. **Group "AT START"**, then **group "ON DEMAND"** (section label style). Rows 40px, radius 9, padding 0 8, gap 9:
    category dot 7px · file name (mono 11.5) over its path (mono 10, muted, truncated from the left) · spacer · source pill · ≈ tokens (mono 11, tabular) · drift dot if drifted.
 
-"At start" = rules files, skill names and descriptions, MCP tool schemas. "On demand" = skill bodies and path-scoped rules. Only "At start" counts in the big number and the bar. Estimate = characters ÷ 4, always shown with ≈.
+"At start" = rules files, Role `instructions` (on Role preview), skill names and descriptions, MCP tool schemas (from local `tools/list` probe cache; `≈?` or `0` if unreachable). "On demand" = skill bodies and path-scoped rules. Unmatched conditional comment blocks are stripped before counting. Only "At start" counts in the big number and the bar. Estimate = characters ÷ 4, always shown with ≈.
 
 ### 14.2 Source pills (11px, radius 6, padding 1×8)
 
 | Pill | Meaning | Text / background | Row action |
 |---|---|---|---|
-| Zaino | generated from the store | `text_2` / `bg_hover` | click opens the file in Files mode |
-| Project | in the directory or a parent directory | `#6fb0ff` / `#14202e` | "Open in editor" on hover |
+| Zaino | generated from the store (marked if overridden by a same-name Project item) | `text_2` / `bg_hover` | click opens the file in Files mode |
+| Project | in the directory or a parent directory (per-Harness discovery, see `docs/store-format.md`) | `#6fb0ff` / `#14202e` | "Open in editor" on hover |
 | Unmanaged | native file that Zaino did not generate | `#f5e53b` / `#26240f` | "Import" on hover (`zaino-daemon import <path>`) |
 | Leak | Claude Code loads `~/.claude/` as a parent directory (#13) | `#ff8a8f` / `#2a1719` | one muted line under the row: why it loads and how to avoid it |
 

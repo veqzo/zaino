@@ -480,7 +480,16 @@ Badge (11px, radius 6, padding 1×8) · path (mono 12.5: directory muted and tru
 If a diff cannot be loaded (daemon offline), use the centred layout with the reason and a Retry button (not mocked).
 
 ### 10.6 Open in editor
-Opens the file at the first changed line in the user's configured editor and shows the toast "Opened <file> in editor". **Open question:** files on a remote daemon (vps). Until decided, disable the button there with a tooltip.
+Opens the file at the first changed line in the user's configured editor and shows the toast "Opened <file> in editor". If the editor does not start, show an error toast instead. Decision: #41.
+
+| Case | Behaviour |
+|---|---|
+| Local daemon | The editor opens the local path (local template). |
+| Remote daemon | The editor opens the remote path through its own SSH remote mode. Host = the Bridge's SSH destination for that daemon. The file stays on the daemon: no copy, no write-back. |
+| Daemon in Docker | The daemon maps container path prefixes to host paths (`ZAINO_HOST_PATHS`). An unmapped path disables the button with the tooltip "Not mapped to a host path". |
+| Deleted file | Disabled (see 10.5). |
+
+The editor is a Client setting for each device: presets VS Code, Cursor and Zed, or Custom with one local and one remote template (`{path}`, `{line}`, `{host}`). An empty remote template disables the button on remote daemons, and the tooltip says why. If a preset cannot jump to a line in a remote file, it opens the file at the top.
 
 ### 10.7 Motion
 Opening and switching diff tabs is **instant**: no rise, no row animation. Only the tab underline slides (200ms). Scrolling is never animated.

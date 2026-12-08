@@ -281,7 +281,7 @@ impl PatchMergeState {
             };
             let current_hash = hash_value(&patch.target_path, current_val)?;
             if current_hash == *old_hash {
-                self.root_obj.remove(old_key);
+                self.root_obj.shift_remove(old_key);
                 self.removed_any_stale = true;
             } else {
                 self.drifted_stale_keys.push(old_key.clone());
@@ -381,7 +381,7 @@ pub fn apply_standalone_json_carryover(
         planned.map_or_default(|file| file.sources.iter().cloned().collect());
 
     let mut target_map = match &carryover.container_key {
-        Some(key) => match root_obj.remove(key) {
+        Some(key) => match root_obj.shift_remove(key) {
             Some(Value::Object(map)) => map,
             _ => Map::new(),
         },
@@ -500,7 +500,7 @@ pub fn clean_stale_json_sections(
             };
             let current_hash = hash_value(path, current_val)?;
             if current_hash == *old_hash {
-                root_obj.remove(old_key);
+                root_obj.shift_remove(old_key);
                 changed = true;
             } else {
                 drifted_keys.push(old_key.clone());

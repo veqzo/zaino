@@ -419,3 +419,84 @@ fn standalone_json_carryover_preserves_failed_entries_and_drops_deleted_siblings
     assert_eq!(merged_json["mcpServers"]["a"]["command"], json!("a-new"));
     assert_eq!(merged_json["mcpServers"]["b"]["env"]["TOK"], json!("b1"));
 }
+
+#[test]
+fn apply_json_patch_and_stale_clean_preserve_user_key_order_and_floats() {
+    let target = PathBuf::from("/tmp/home/.claude.json");
+    let existing = concat!(
+        "{\n",
+        "  \"zebra\": 1,\n",
+        "  \"ratio\": 0.12345678901234568,\n",
+        "  \"middle\": {\n",
+        "    \"z\": 1,\n",
+        "    \"a\": 2\n",
+        "  },\n",
+        "  \"alpha\": \"first\"\n",
+        "}\n"
+    )
+    .as_bytes();
+
+    let patch = PlannedJsonPatch {
+        target_path: target.clone(),
+        harness: Harness::Claude,
+        sources: vec!["mcp/github.toml".to_owned()],
+        sections: BTreeMap::from([(
+            "mcpServers".to_owned(),
+            json!({ "github": { "command": "npx" } }),
+        )]),
+        permissions: FilePermissions::Default,
+        carryover: PatchCarryover::default(),
+    };
+
+    let merged = apply_json_patch(Some(existing), &patch, None, &BTreeSet::new())
+        .expect("merge patch into existing json");
+    let merged_text = std::str::from_utf8(&merged.bytes).expect("utf-8");
+
+    let pos_zebra = merged_text.find("\"zebra\"").expect("zebra key");
+    let pos_ratio = merged_text.find("\"ratio\"").expect("ratio key");
+    let pos_middle = merged_text.find("\"middle\"").expect("middle key");
+    let pos_alpha = merged_text.find("\"alpha\"").expect("alpha key");
+    let pos_mcp = merged_text.find("\"mcpServers\"").expect("mcpServers key");
+    assert!(pos_zebra < pos_ratio);
+    assert!(pos_ratio < pos_middle);
+    assert!(pos_middle < pos_alpha);
+    assert!(pos_alpha < pos_mcp);
+
+    let pos_nested_z = merged_text.find("\"z\"").expect("nested z");
+    let pos_nested_a = merged_text.find("\"a\"").expect("nested a");
+    assert!(pos_nested_z < pos_nested_a);
+    assert!(merged_text.contains("0.12345678901234568"));
+
+    // Removing a stale owned key from the middle via shift_remove must preserve surrounding order.
+    let stale_target = PathBuf::from("/tmp/home/.gemini/config/config.json");
+    let seeded_with_owned = concat!(
+        "{\n",
+        "  \"zebra\": 1,\n",
+        "  \"owned\": true,\n",
+        "  \"beta\": 2,\n",
+        "  \"alpha\": 3\n",
+        "}\n"
+    )
+    .as_bytes();
+    let entry = zaino_config::ManifestEntry {
+        harness: "agy".to_owned(),
+        sources: vec!["settings.toml".to_owned()],
+        content_hash: sha256_hex(b"{\"owned\":true}"),
+        owned_sections: Some(BTreeMap::from([(
+            "owned".to_owned(),
+            canonical_json_hash(&json!(true)).expect("hash owned"),
+        )])),
+        claude_hooks: None,
+    };
+    let cleaned =
+        clean_stale_json_sections(&stale_target, seeded_with_owned, &entry, &BTreeSet::new())
+            .expect("clean stale key");
+    let cleaned_bytes = cleaned.updated_bytes.expect("updated bytes");
+    let cleaned_text = std::str::from_utf8(&cleaned_bytes).expect("utf-8");
+    let c_zebra = cleaned_text.find("\"zebra\"").expect("zebra");
+    let c_beta = cleaned_text.find("\"beta\"").expect("beta");
+    let c_alpha = cleaned_text.find("\"alpha\"").expect("alpha");
+    assert!(!cleaned_text.contains("\"owned\""));
+    assert!(c_zebra < c_beta);
+    assert!(c_beta < c_alpha);
+}

@@ -1514,3 +1514,75 @@ fn atomic_writes_leave_no_temp_files_on_success_or_failed_persist() {
     collect_temp_artifacts(tmp.path(), &mut stray_after_fail);
     assert_eq!(stray_after_fail, Vec::<std::path::PathBuf>::new());
 }
+
+#[test]
+fn generate_preserves_unowned_json_key_order_and_float_values() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let seeded_body = concat!(
+        "{\n",
+        "  \"zKey\": \"last-alpha\",\n",
+        "  \"mFloat\": 0.12345678901234568,\n",
+        "  \"aKey\": {\n",
+        "    \"zNested\": 1,\n",
+        "    \"aNested\": 2\n",
+        "  }\n",
+        "}\n"
+    );
+
+    let claude_json_path = tmp.path().join(".claude.json");
+    let claude_settings_path = tmp.path().join(".claude").join("settings.json");
+    let agy_config_path = tmp
+        .path()
+        .join(".gemini")
+        .join("config")
+        .join("config.json");
+
+    fs::write(&claude_json_path, seeded_body).expect("seed .claude.json");
+    fs::create_dir_all(claude_settings_path.parent().expect("parent")).expect("mkdir .claude");
+    fs::write(&claude_settings_path, seeded_body).expect("seed claude settings.json");
+    fs::create_dir_all(agy_config_path.parent().expect("parent")).expect("mkdir .gemini/config");
+    fs::write(&agy_config_path, seeded_body).expect("seed agy config.json");
+
+    let store = tmp.path().join(".zaino");
+    write_file(&store, "mcp/demo.toml", b"command = \"npx\"\n").expect("write mcp");
+    write_file(
+        &store,
+        "settings.toml",
+        b"[claude]\nmodel = \"sonnet\"\n[agy]\ntheme = \"dark\"\n",
+    )
+    .expect("write settings.toml");
+
+    let out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(out.status.success(), "{}", stderr_text(&out));
+
+    for path in [&claude_json_path, &claude_settings_path, &agy_config_path] {
+        let raw = fs::read_to_string(path).expect("read regenerated shared json");
+        let first_key = raw.find("\"zKey\"").expect("zKey");
+        let mid_float = raw.find("\"mFloat\"").expect("mFloat");
+        let last_key = raw.find("\"aKey\"").expect("aKey");
+        let inner_one = raw.find("\"zNested\"").expect("zNested");
+        let inner_two = raw.find("\"aNested\"").expect("aNested");
+        assert!(
+            first_key < mid_float,
+            "expected zKey before mFloat in {raw}"
+        );
+        assert!(mid_float < last_key, "expected mFloat before aKey in {raw}");
+        assert!(
+            inner_one < inner_two,
+            "expected zNested before aNested in {raw}"
+        );
+        assert!(
+            raw.contains("0.12345678901234568"),
+            "expected float roundtrip in {raw}"
+        );
+    }
+}

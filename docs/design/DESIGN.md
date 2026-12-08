@@ -175,7 +175,7 @@ Lineups:
 | Codex reviews | Claude Code · Sonnet 4.5 | agy-fast-2 | Gemini CLI · 2.5 Pro | Codex · 5.2 |
 
 ### 4.8 Agent config
-(Detail pane for skill files: §12.)
+(Detail pane for skill files: §12. Effective mode: §14.)
 Split view. Left 250px: file rows 34px (mono name, drift dot, token count). Right: file name 22/600, scope + tokens, **drift card** (only for drifted files) with "Regenerate" (overwrite the native file from the store) and "Adopt" (take the native change into the store), and a 20px pixel bar, then the file preview card. Regenerate and Adopt are the same actions as `zaino-daemon generate --overwrite <path>` and `zaino-daemon import <path>` (#49). The Adopt button is not mocked yet.
 
 ### 4.9 Settings
@@ -574,3 +574,53 @@ src/ui/views/{diff.rs, skill_file.rs}
 ```
 
 Done means: every state in screenshots `13`–`25` is reproducible; `tabs.rs` has unit tests for per-workspace sets, foreign tabs and close order; a 10,000-line diff scrolls without dropped frames.
+
+# Extension: Effective config for a directory (Phase 1)
+
+Decision: #50. There is no mockup. This text is the source. Use only the tokens and parts above.
+
+## 14. Agent config: Effective mode
+
+The Agent config page has a segmented switch `Files | Effective` at the top (§4.1 segmented style, sliding highlight). Files is §4.8 and §12. Effective shows what one Harness loads in one directory. It is **read-only**: no switches, no edits.
+
+### 14.1 Layout (column max 760, centred, padding 20×24, gap 14)
+1. **Control row** (gap 8): directory field (flex, mono 12, 32px, radius 9, `bg_input`, 1px `border`) · Harness segmented control `Claude Code | agy` with identity icons · Role dropdown (popover §4.11 look): `Default` first, then each Role with a muted "preview" label.
+2. **Summary card** (`bg_card`, radius 16, padding 14×16): big ≈ number for "At start" (34/500, count-up §5.4 E) with "≈ tokens at start" under it · 7px stacked category bar (skill, MCP, rules, policy colours, §2) · legend line (11px muted).
+3. **Group "AT START"**, then **group "ON DEMAND"** (section label style). Rows 40px, radius 9, padding 0 8, gap 9:
+   category dot 7px · file name (mono 11.5) over its path (mono 10, muted, truncated from the left) · spacer · source pill · ≈ tokens (mono 11, tabular) · drift dot if drifted.
+
+"At start" = rules files, skill names and descriptions, MCP tool schemas. "On demand" = skill bodies and path-scoped rules. Only "At start" counts in the big number and the bar. Estimate = characters ÷ 4, always shown with ≈.
+
+### 14.2 Source pills (11px, radius 6, padding 1×8)
+
+| Pill | Meaning | Text / background | Row action |
+|---|---|---|---|
+| Zaino | generated from the store | `text_2` / `bg_hover` | click opens the file in Files mode |
+| Project | in the directory or a parent directory | `#6fb0ff` / `#14202e` | "Open in editor" on hover |
+| Unmanaged | native file that Zaino did not generate | `#f5e53b` / `#26240f` | "Import" on hover (`zaino-daemon import <path>`) |
+| Leak | Claude Code loads `~/.claude/` as a parent directory (#13) | `#ff8a8f` / `#2a1719` | one muted line under the row: why it loads and how to avoid it |
+
+### 14.3 Directory field
+- Autocomplete from the Daemon (popover under the field, up to 7 rows, ↑↓ / Enter / Esc).
+- An empty field shows recent directories, then git repositories that the Daemon finds under its configured roots.
+- No OS file dialog: the directory lives on the Daemon.
+
+### 14.4 States
+
+| State | Behaviour |
+|---|---|
+| First open | Last used directory. If there is none: centred "Pick a directory to see what loads there." and the recent list. |
+| Directory missing or not readable | Centred message with the reason. The field stays editable. |
+| Harness not installed on this Machine | Notice above the summary (usage notice look, §4.3): "agy is not installed on this Machine. This is what it would load." |
+| Role preview | Notice: "Preview. Today the Default loads. From Phase 2, Sessions with this Role load this." |
+| Daemon offline | Centred layout with the reason and Retry (as §10.5). |
+| File changes on disk | The Daemon watches the files. The view updates without a reload. |
+
+### 14.5 Motion
+Switching Files / Effective, Harness or Role: segmented highlight 200ms, stacked bar segments 260ms, count-up on the big number. Rows change instantly. Scrolling is never animated.
+
+### 14.6 CLI
+`zaino-daemon status <dir> --harness <claude|agy> [--role <name>]` prints the same two groups, sources and ≈ tokens. Client and CLI use the same Daemon function.
+
+### 14.7 Structure
+`src/model/effective.rs`, `src/ui/views/effective_config.rs`. Done means: every state in 14.4 is reproducible with mock data, and `effective.rs` has unit tests for the grouping and the token sum.

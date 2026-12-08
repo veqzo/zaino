@@ -126,7 +126,7 @@ Scrollbars: thin, overlay, thumb `#2c2c31`, no track. (The white scrollbar in so
 - **Nav rows** 32px, radius 9: New session (⌘N), Search (⌘K), Agent config (hint "1 drift"), Lineups.
 - **"WORKSPACES · 2 DAEMONS"** label above a top divider.
 - **Workspace header** 36px: 22px icon tile (radius 7, letter 11/600) · name 13/600 with branch under it (mono 10) · tag ("vps", or session count when collapsed) · 12px chevron. Click toggles.
-- **Sessions** under it: container with left margin 18, 1px `tree_line` left border, padding-left 7. Rows 28px, 12.5px, `#a9a9b0`; 6px status dot, title with ellipsis, right tag ("Allow?", "Reply", "Error", "now"). 8px gap between workspace groups.
+- **Sessions** under it: container with left margin 18, 1px `tree_line` left border, padding-left 7. Rows 28px, 12.5px, `#a9a9b0`; 6px status dot, title with ellipsis, right tag ("Allow?", "Reply", "Error", "now"). 8px gap between workspace groups. Phase 2 adds a second line for Session Progress (§16.2).
 - **Usage block** (top divider): label "USAGE", segmented `5h | Week` (two 42×20 cells, sliding highlight), `+` button opening a pin popover with check marks. One row per pinned harness: 11px harness icon, name, percentage, then a 4px bar. ≥80% turns bar and number `warning`. Unknown limit shows "unknown" with an empty bar. Click a row → Lineups.
 - **Settings & daemons** row 30px, with the vps status dot on the right.
 
@@ -147,7 +147,7 @@ Shown when the Claude 5h window ≥ 80% and the active lineup is not "agy only".
 8. **Thinking:** "Thinking…" with an opacity wave across the letters.
 
 ### 4.5 Composer dock (max 620, padding 0 20 14)
-- **Context row** above the box, 30px chips: **branch chip** (18px workspace tile, branch icon, branch in mono 11.5) · **ticket pill** `#42 Login flow` + 7 segments + `3/7` · spacer · **diff pill** `+40 −5` (opens the drawer on Diff).
+- **Context row** above the box, 30px chips: **branch chip** (18px workspace tile, branch icon, branch in mono 11.5) · **Session Progress pill** (§16.3) · spacer · **diff pill** `+40 −5` (opens the drawer on Diff).
 - **Box:** multiline input, placeholder "Ask the agent or reference @files…", model button (popover opens upward), role button (opens drawer), round 30px send. Enter sends, Shift+Enter inserts a newline.
 
 ### 4.6 New session (column 680, vertically centred, gap 14)
@@ -175,11 +175,11 @@ Lineups:
 | Codex reviews | Claude Code · Sonnet 4.5 | agy-fast-2 | Gemini CLI · 2.5 Pro | Codex · 5.2 |
 
 ### 4.8 Agent config
-(Detail pane for skill files: §12.)
-Split view. Left 250px: file rows 34px (mono name, drift dot, token count). Right: file name 22/600, scope + tokens, **drift card** (only for drifted files) with "Regenerate" and a 20px pixel bar, then the file preview card.
+(Detail pane for skill files: §12. Effective mode: §14.)
+Split view. Left 250px: file rows 34px (mono name, drift dot, token count). Right: file name 22/600, scope + tokens, **drift card** (only for drifted files) with "Regenerate" (overwrite the native file from the store) and "Adopt" (take the native change into the store), and a 20px pixel bar, then the file preview card. Regenerate and Adopt are the same actions as `zaino-daemon generate --overwrite <path>` and `zaino-daemon import <path>` (#49). The Adopt button is not mocked yet.
 
 ### 4.9 Settings
-Column 600. Daemon card (local, vps with Reconnect → "connecting…" → "connected"). Danger card for the worktree with "Delete…".
+Column 600. Daemon card (local, vps with Reconnect → "connecting…" → "connected"). Danger card for the worktree with "Delete…". Session Progress card: §16.5.
 
 There is no zoom (§9.4). A font size setting may come later.
 
@@ -513,6 +513,11 @@ Opening and switching diff tabs is **instant**: no rise, no row animation. Only 
 | *divider* (1px `#2a2a2f`, 4px above and below) | | |
 | Copy branch name | | copy, toast |
 | Archive session | | archive, toast |
+| *divider* | | |
+| Bind to Ticket… | | small dialog for a number or URL, then pin (§16.6) |
+| No Ticket | | pin "no Ticket" (§16.6) |
+| Remove pin | | only when the Session has a pin |
+| Refresh Ticket | | only with a Ticket binding and "Show GitHub Tickets" on |
 
 ↑↓ moves, ↵ runs, Esc or outside click closes and returns focus to the row.
 
@@ -535,7 +540,7 @@ The preview always shows the file **on disk**, drifted or not. After Regenerate,
 
 ### 12.2 Frontmatter card
 `bg_card`, 1px `border_card`, radius 16, padding 12 18 6. Label "FRONTMATTER" (section label style). One row per key: padding 6 0, 1px top border `border_faint`, key column 130px (mono 11.5 muted), gap 14, value wraps.
-Order: `name`, `description`, then all other keys in file order. `description` is Figtree 13; all other values Geist Mono 12. Lists join with ", ". Nested maps show as compact YAML.
+Order: `name`, `description`, `harnesses`, `roles`, `machines`, then all other keys in file order. `description` is Figtree 13; all other values Geist Mono 12. Lists join with ", ". Nested maps show as compact YAML.
 Invalid YAML: show the raw block in a code box with "Frontmatter could not be read" (not mocked).
 
 ### 12.3 Markdown preview
@@ -574,3 +579,179 @@ src/ui/views/{diff.rs, skill_file.rs}
 ```
 
 Done means: every state in screenshots `13`–`25` is reproducible; `tabs.rs` has unit tests for per-workspace sets, foreign tabs and close order; a 10,000-line diff scrolls without dropped frames.
+
+# Extension: Effective config for a directory (Phase 1)
+
+Decision: #50. There is no mockup. This text is the source. Use only the tokens and parts above.
+
+## 14. Agent config: Effective mode
+
+The Agent config page has a segmented switch `Files | Effective` at the top (§4.1 segmented style, sliding highlight). Files is §4.8 and §12. Effective shows what one Harness loads in one directory. It is **read-only**: no switches, no edits.
+
+### 14.1 Layout (column max 760, centred, padding 20×24, gap 14)
+1. **Control row** (gap 8): directory field (flex, mono 12, 32px, radius 9, `bg_input`, 1px `border`) · Harness segmented control `Claude Code | agy` with identity icons · Role dropdown (popover §4.11 look): `Default` first, then each Role with a muted "preview" label.
+2. **Summary card** (`bg_card`, radius 16, padding 14×16): big ≈ number for "At start" (34/500, count-up §5.4 E) with "≈ tokens at start" under it · 7px stacked category bar (skill, MCP, rules, policy colours, §2) · legend line (11px muted).
+3. **Group "AT START"**, then **group "ON DEMAND"** (section label style). Rows 40px, radius 9, padding 0 8, gap 9:
+   category dot 7px · file name (mono 11.5) over its path (mono 10, muted, truncated from the left) · spacer · source pill · ≈ tokens (mono 11, tabular) · drift dot if drifted.
+
+"At start" = rules files, active policy and hooks (plus Project `.claude/settings*.json` permissions/hooks), Role `instructions` (on Role preview), skill names and descriptions, MCP tool schemas (from local `tools/list` probe cache; `≈?` or `0` if unreachable). "On demand" = skill bodies and path-scoped rules. Unmatched conditional comment blocks are stripped before counting. Only "At start" counts in the big number and the bar. Estimate = characters ÷ 4, always shown with ≈.
+
+### 14.2 Source pills (11px, radius 6, padding 1×8)
+
+| Pill | Meaning | Text / background | Row action |
+|---|---|---|---|
+| Zaino | generated from the store (marked if overridden by a same-name Project item) | `text_2` / `bg_hover` | click opens the file in Files mode |
+| Project | in the directory or a parent directory (per-Harness discovery, see `docs/store-format.md`) | `#6fb0ff` / `#14202e` | "Open in editor" on hover |
+| Unmanaged | native file that Zaino did not generate | `#f5e53b` / `#26240f` | "Import" on hover (`zaino-daemon import <path>`) |
+| Leak | Claude Code loads `~/.claude/` as a parent directory (#13) | `#ff8a8f` / `#2a1719` | one muted line under the row: why it loads and how to avoid it |
+
+### 14.3 Directory field
+- Autocomplete from the Daemon (popover under the field, up to 7 rows, ↑↓ / Enter / Esc).
+- An empty field shows recent directories, then git repositories that the Daemon finds under its configured roots.
+- No OS file dialog: the directory lives on the Daemon.
+
+### 14.4 States
+
+| State | Behaviour |
+|---|---|
+| First open | Last used directory. If there is none: centred "Pick a directory to see what loads there." and the recent list. |
+| Directory missing or not readable | Centred message with the reason. The field stays editable. |
+| Harness not installed on this Machine | Notice above the summary (usage notice look, §4.3): "agy is not installed on this Machine. This is what it would load." |
+| Role preview | Notice: "Preview. Today the Default loads. From Phase 2, Sessions with this Role load this." |
+| Daemon offline | Centred layout with the reason and Retry (as §10.5). |
+| File changes on disk | The Daemon watches the files. The view updates without a reload. |
+
+### 14.5 Motion
+Switching Files / Effective, Harness or Role: segmented highlight 200ms, stacked bar segments 260ms, count-up on the big number. Rows change instantly. Scrolling is never animated.
+
+### 14.6 CLI
+`zaino-daemon status <dir> --harness <claude|agy> [--role <name>]` prints the same two groups, sources and ≈ tokens. Client and CLI use the same Daemon function.
+
+### 14.7 Structure
+`src/model/effective.rs`, `src/ui/views/effective_config.rs`. Done means: every state in 14.4 is reproducible with mock data, and `effective.rs` has unit tests for the grouping and the token sum.
+
+# Extension: Phase 1 shell, Skill packages, sync row and Settings
+
+Decision: #51. There is no mockup. This text is the source. Use only the tokens and parts above.
+
+## 15. Phase 1 Client
+
+### 15.1 Shell
+The window layout of §3, with only the Phase 1 parts:
+- Sidebar: brand, nav rows **Agent config** (hint "n drift") and **Skill packages** (hint "n updates" after a check), spacer, **sync row** (15.3), **Settings** row.
+- No tab bar, no drawer, no usage notice. Pages fill the main panel (§9.3). The main panel keeps its margin, radius and border.
+- Phase 2 adds New session, Search, Lineups, the Workspace tree, the usage block, the tab bar and the drawer. Nothing in this section moves then.
+
+### 15.2 Skill packages page (column max 900, padding 20×24, gap 12)
+1. **Header:** title "Skill packages" (22/600) left; **Add package** (primary) right.
+2. **One card for each package** (`bg_card`, `border_card`, radius 16, padding 14×16):
+   - Head row: repo `owner/name` (13/600) · short pinned commit (mono 11, muted) · license (11, muted) · spacer · **Check for updates** (28px bordered). After a check it becomes **Update to `abc1234`** (primary), or the muted text "Up to date".
+   - Skill rows 40px, radius 9: skill name (mono 11.5) over upstream path (mono 10, muted) · spacer · "patched" pill (accent pill look, with `+n −n` in mono 11) when it has local changes · ≈ tokens (mono 11, tabular). A click opens the skill in Agent config Files mode (§12).
+   - **Update conflict:** a danger card (§2 tint) at the bottom of the package card: "Update stopped · 2 files conflict", the file list, then **Open in editor** and **Write conflict markers**.
+3. **Empty state:** centred "No Skill packages yet." and **Add package**.
+
+**Add dialog** (dialog look §4.12, 460px, no hold button): repo URL field, ref field (placeholder "default branch"), then "Find skills". The Daemon lists the skills it finds as rows with checkboxes (name, path, ≈ tokens). Primary **Add** is disabled until one skill is selected. Errors (repo not reachable, no skills found) show as one line in `danger` under the fields.
+
+### 15.3 Sync row (30px, radius 9, above Settings)
+Status dot · text (12px, `text_2`) · on hover a "Sync" text button right. A click anywhere on the row runs `sync`, except in the Conflict and Not set up states.
+
+| State | Dot | Text | Click |
+|---|---|---|---|
+| Clean | `success` | "Synced 4 min ago" | sync |
+| Local changes | `accent` | "3 changes to sync" | sync |
+| Syncing | `success` with pulse ring (§5.3) | "Syncing…" | – |
+| Conflict | `danger` | "Sync stopped · 2 conflicts" | popover with the files and **Open Store in editor** |
+| Remote not reachable | `warning` | "Remote not reachable" (tooltip: git error) | sync |
+| Not set up | idle `#6d6d74` | "Sync not set up" | opens Settings |
+
+After each sync, a toast (§4.14) reports the result, for example "Synced · 2 drifted files skipped".
+
+### 15.4 Settings (Phase 1)
+Column 600, cards as in §4.9, in this order:
+
+| Card | Content | Stored in |
+|---|---|---|
+| Daemon | local Daemon status dot, version, **Restart** | – |
+| Machine | Machine name field | Daemon local settings |
+| Sync | git remote URL, branch, Store path `~/.zaino` with **Open in editor**, last sync time | Daemon local settings |
+| Directories | roots for the repository search of §14.3; rows with remove `×`, **Add root** | Daemon local settings |
+| Editor | preset VS Code / Cursor / Zed / Custom, local template (§10.6) | Client settings for each device |
+| Motion | "Reduce motion" switch (§5.1) | Client settings for each device |
+
+Daemon local settings are never synced. `zaino-daemon init --machine <name> --remote <url>` sets the same values without a Client.
+
+### 15.5 Structure
+`src/ui/views/{skill_packages.rs, settings.rs}`, `src/ui/shell/sync_row.rs`, `src/model/{packages.rs, sync.rs}`. Done means: every state of 15.2 and 15.3 is reproducible with mock data.
+
+# Extension: Session Progress (Phase 2)
+
+Decisions: map #28 (#31, #32, #34, #35, #36). There is no mockup. This text is the source. Use only the tokens and parts above. Session Progress needs the Phase 2 Session sidebar (§4.1) and composer (§4.5).
+
+## 16. Session Progress
+
+### 16.1 Parts
+Session Progress has two parts. Both come from the Daemon. The Client does not compute them.
+
+**Ticket part**
+
+| Case | Shows |
+|---|---|
+| Ticket with a parent Spec | Spec title › `#42` Ticket title |
+| Ticket without a Spec | `#42` Ticket title |
+| Spec is the binding | `#28` Spec title · `3/7 done` (closed / all child Tickets) |
+| Ticket is closed | as above, then "closed" (11px, `text_muted`) |
+| No binding, "Show GitHub Tickets" off, or no GitHub remote | the Session title |
+| Setup error and no cached title | `#42` only |
+| Ticket not found (`404`) | `#42` · "Ticket unavailable" (`danger`) |
+
+**Step part**
+- The Step is the first `in_progress` entry of the Session's main plan. Sub-agent plans never show here (#32).
+- Step position `N/M`: N is the place of the Step in the plan (1-based), M is the number of entries. Segments use the Plan card colours (§4.4): done `success`, current `accent`, rest `track`.
+- agy: the Daemon reads the Step from the `update_steps` tool call (#36). The Client sees no difference.
+- No Step: the Session state text of §2 ("Needs you", "Running", "Waiting for reply", "Error", "Idle"), no segments.
+
+**Stale mark:** when the last refresh failed or paused, a 4px `warning` dot follows the Ticket number. Tooltip: "Last updated 14 min ago".
+
+### 16.2 Sidebar Session row
+- With the setting of §16.5 on, Session rows are 40px with two lines. Line 1 stays as in §4.1. Line 2 starts under the title: Ticket number (mono 11, `text_muted`) · Step position (mono 11, tabular, `text_muted`) · Step text or Session state (11px, `text_3`, ellipsis). Example: `#42 3/4 Add a GPUI test`.
+- No binding: line 2 shows only the Step part. The Session title is already on line 1.
+- A click on the selected row opens Ticket details (§16.4) to the right of the row.
+- Setting off: rows are 28px with one line again.
+
+### 16.3 Composer pill (context row of §4.5)
+30px chip, `bg_input`, 1px `border`, radius 9. Content: Ticket part (§16.1) · up to 12 segments (4px high, 6px wide, gap 2; more than 12 entries: one 4px bar) · `N/M` (mono 11, tabular) · Step text (12px, `text_2`, ellipsis). Without a Step: status dot + Session state.
+- The pill fills the space between the branch chip and the diff pill. When space is short, the Step text shrinks first, then the Spec title, then the Ticket title.
+- A click opens Ticket details (§16.4) above the pill. The pill stays visible when the sidebar setting is off.
+
+### 16.4 Ticket details popover (320px, popover look of §11)
+Rows (12px, label `text_muted` left, value right):
+1. Header: `#42` Ticket title (13/600), or `#42 · Ticket unavailable`.
+2. Spec: `#28` Spec title · `3/7 done`.
+3. State: open or closed.
+4. Bound by: "branch", "Workspace metadata", "first prompt", "gh claim", "gh comment", "gh close" or "pin".
+5. Step: `N/M · Step text`, or "no plan · " + Session state.
+6. Last updated: relative time. When stale or failed: the reason (for example "gh not signed in on vps") and the recovery step: "Install gh on the Daemon host", "Sign in to gh for github.com" or "Sign in to gh again". On `404`: "Check the Ticket link and your access."
+7. Actions (28px buttons): **Refresh**, **Open on GitHub**, **Change Ticket…**, **Remove pin** (only when pinned).
+
+### 16.5 Settings card "Session Progress" (§4.9)
+
+| Switch | Default | Stored in |
+|---|---|---|
+| Show GitHub Tickets | on | Daemon local settings, one row for each connected Daemon |
+| Show Session Progress in the sidebar | on | Client settings for each device |
+
+"Show GitHub Tickets" off: that Daemon stops all GitHub reads for this feature. The Ticket part shows the Session title, and the Step part stays. The context menu hides the Ticket items of §11.
+
+### 16.6 Pin
+- "Bind to Ticket…" opens a small dialog (dialog look §4.12, 360px, no hold button) with one field for `#42`, `owner/repo#42` or an issue URL. Enter pins. An unknown Ticket shows one `danger` line under the field.
+- "No Ticket" pins "no Ticket": the Ticket part shows the Session title until the pin is removed.
+- A pin wins over all observed signals (#31).
+- The Daemon stores the current binding, its source and the pin with the Session. They survive a Daemon restart. After a restart, the Daemon refreshes the Ticket data one time.
+
+### 16.7 Motion
+- Row height 28↔40 when the setting changes: 200ms, "Ease out" of §5.1.
+- Step text change: crossfade 160ms. Segment colour: as "Plan / ticket segments" in §5.2.
+- Reduce motion: jump to the end state.
+
+### 16.8 Structure
+`src/model/progress.rs` (pure view model: parts, fallbacks, stale mark), `src/ui/components/progress_pill.rs`, `src/ui/views/ticket_details.rs`. Done means: the seven scenarios of the placement prototype (Ticket + Step, Spec bound, no binding, no plan, refresh failed, Ticket 404, GitHub off) are reproducible with mock data, and `progress.rs` has unit tests for each row of the §16.1 tables.

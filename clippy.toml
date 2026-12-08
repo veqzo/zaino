@@ -1,0 +1,6 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+disallowed-methods = [
+    { path = "std::env::set_current_dir", reason = "Mutates global process cwd and breaks parallel tests; pass explicit paths." },
+]

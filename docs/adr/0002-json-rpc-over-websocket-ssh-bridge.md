@@ -13,8 +13,12 @@ The Daemon is written in Rust and shares the `zaino-protocol` crate with the GPU
 
 - Every connection sends a random token from a user-only file in the handshake, and the Daemon checks the Host and Origin headers. This protects against other local users and against web pages that call `localhost`.
 - The `initialize` handshake carries an integer protocol version and capability flags, because a remote Daemon is often older than the Client.
-- The Daemon owns the Agent config store from Phase 1, so a remote machine's config is visible from any Client.
+- The Daemon owns the Agent config store from Phase 1. From Phase 2, the Bridge makes a remote Machine's config visible from any Client.
 
 ## Amendment: Daemon in Docker
 
 The Daemon can run in a container. In a container, `127.0.0.1` is the container's own loopback, so the setting `ZAINO_BIND` lets the Daemon bind to `0.0.0.0` there. The default stays `127.0.0.1`. The Compose example publishes the port only as `127.0.0.1:<port>:<port>` on the host, so the SSH Bridge reaches it the same way as a Daemon without Docker, and there is still no public port. The token check applies to every bind address, because other containers in the same Docker network can reach the port.
+
+## Amendment: Phase 1 without the Bridge
+
+Phase 1 has no Bridge (#49). Every Machine runs its own Daemon, and git sync connects their Agent config stores. The Client edits only the store of the local Daemon. On a remote Machine, the user runs `zaino-daemon sync` and the other CLI commands. The Daemon runs where the Harnesses read their native config, so on a VPS with Paseo it runs as a plain binary in the Paseo container. The Bridge and the Daemon Docker image come in Phase 2.

@@ -1,6 +1,6 @@
 # Zaino
 
-An agentic development environment that runs and orchestrates several coding agents, and manages their configuration across agents and devices.
+An agentic development environment that runs and orchestrates several coding agents, and manages their configuration across agents and **Machines**.
 
 ## Language
 
@@ -56,6 +56,10 @@ _Avoid_: assignment, attachment, issue link
 The item of a **Session**'s or **Sub-agent**'s plan that the **Harness** marks as in progress.
 _Avoid_: task, todo, action
 
+**Session state**:
+What a **Session** does now, from the **Daemon**'s view: needs you, running, waiting for reply, error or idle.
+_Avoid_: status, phase
+
 **Session Progress**:
 The **Client** feature that shows what a **Session** is working on. It shows the current **Step** or the **Session** state when available, along with the linked **Ticket** if there is one.
 _Avoid_: Ticket and Step progress
@@ -71,6 +75,14 @@ _Avoid_: plugin, bundle, skill pack
 **Drift**:
 A difference between the native **Agent config** files of a **Harness** and the files that the **ADE** generated for it, for example after a hand edit.
 _Avoid_: out of sync, mismatch
+
+**Store**:
+The folder in which a **Daemon** keeps **Agent config** in Zaino's own format (`~/.zaino`). git syncs it between **Machines**. The generator writes the native files from it.
+_Avoid_: repo, source, vault, config folder
+
+**Machine**:
+A computer or container where a **Daemon** reads and writes native **Agent config**. Each Machine has a unique name.
+_Avoid_: device, host
 
 **Role**:
 A named job for an agent, for example planner, implementer, explorer or reviewer. It selects the subset of **Agent config** that loads for that job. It does not select a **Harness**; the active **Lineup** does.

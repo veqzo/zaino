@@ -297,7 +297,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
     assert_eq!(
         decoded_shell,
         format!(
-            "& 'node' '{}' '--agent=agy' '--key=tok-123'",
+            "& 'node' '{}' '--agent=agy' '--key=tok-123'; exit $LASTEXITCODE",
             expected_script.to_string_lossy()
         )
     );
@@ -778,4 +778,106 @@ fn warns_when_inline_hook_substitutes_env_var_without_changing_output() {
         agy_hooks["01-inline-var"]["SessionStart"][0]["command"],
         json!("echo inline-agy inline-runtime-val inline-runtime-val ${ESCAPED_VAR}")
     );
+}
+
+#[test]
+fn agy_windows_script_hooks_forward_exit_code_while_inline_stays_verbatim() {
+    let tmp = TempDir::new().expect("temp dir");
+    let home = tmp.path();
+    let store_root = StoreRoot::new(home.join(".zaino"));
+    init_store(&store_root).expect("init store");
+
+    let runtime_script = store_root
+        .as_path()
+        .join("hooks")
+        .join("scripts")
+        .join("sub'dir")
+        .join("check $1.js");
+    fs::create_dir_all(runtime_script.parent().expect("parent")).expect("mkdir script dir");
+    fs::write(&runtime_script, "console.log('ok');\n").expect("write runtime script");
+
+    let direct_script = store_root
+        .as_path()
+        .join("hooks")
+        .join("scripts")
+        .join("direct.cmd");
+    fs::write(&direct_script, "@echo off\n").expect("write direct script");
+
+    fs::write(
+        store_root.as_path().join("hooks").join("01-runtime.toml"),
+        "event = \"PreToolUse\"\ntool = \"shell\"\n[command]\nruntime = \"node\"\nscript = \"sub'dir/check $1.js\"\nargs = [\"--agent={harness}\", \"it's ok\"]\n",
+    )
+    .expect("write runtime hook");
+    fs::write(
+        store_root.as_path().join("hooks").join("02-direct.toml"),
+        "event = \"SessionStart\"\n[command]\nscript = \"direct.cmd\"\n",
+    )
+    .expect("write direct hook");
+    fs::write(
+        store_root.as_path().join("hooks").join("03-inline.toml"),
+        "event = \"SessionEnd\"\ncommand = \"echo inline-{harness}\"\n",
+    )
+    .expect("write inline hook");
+
+    let store = load_store(&store_root).expect("load store");
+    let ws = MachineName::new("workstation").expect("valid machine");
+    let secrets = SecretMap::new();
+    let plan = plan_harness_generation(
+        Harness::Agy,
+        &GenerationContext {
+            store: &store,
+            store_root: &store_root,
+            machine: &ws,
+            home_dir: home,
+            secrets: &secrets,
+            platform: TargetPlatform::Windows,
+        },
+    )
+    .expect("plan agy windows hooks");
+
+    let agy_hooks: Value = serde_json::from_slice(
+        &find_file(
+            &plan,
+            &home.join(".gemini").join("config").join("hooks.json"),
+        )
+        .expect("agy hooks.json")
+        .contents,
+    )
+    .expect("parse agy hooks");
+
+    let decoded_runtime = decode_powershell_encoded_command(
+        agy_hooks["01-runtime"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("runtime cmd"),
+    )
+    .expect("decode runtime cmd");
+    assert_eq!(
+        decoded_runtime,
+        format!(
+            "& 'node' '{}' '--agent=agy' 'it''s ok'; exit $LASTEXITCODE",
+            runtime_script.to_string_lossy().replace('\'', "''")
+        )
+    );
+
+    let decoded_direct = decode_powershell_encoded_command(
+        agy_hooks["02-direct"]["SessionStart"][0]["command"]
+            .as_str()
+            .expect("direct cmd"),
+    )
+    .expect("decode direct cmd");
+    assert_eq!(
+        decoded_direct,
+        format!(
+            "& '{}'; exit $LASTEXITCODE",
+            direct_script.to_string_lossy().replace('\'', "''")
+        )
+    );
+
+    let decoded_inline = decode_powershell_encoded_command(
+        agy_hooks["03-inline"]["Stop"][0]["command"]
+            .as_str()
+            .expect("inline cmd"),
+    )
+    .expect("decode inline cmd");
+    assert_eq!(decoded_inline, "echo inline-agy");
 }

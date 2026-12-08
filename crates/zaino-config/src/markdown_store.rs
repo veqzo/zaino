@@ -327,11 +327,8 @@ fn load_skills(dir: &Path) -> Result<Vec<SkillEntry>, StoreLoadError> {
 
         let store_path = format!("skills/{name}/SKILL.md");
         let skill_file = skill_dir.join("SKILL.md");
-        match std::fs::symlink_metadata(&skill_file) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(StoreLoadError::SymlinkNotAllowed { path: skill_file });
-            }
-            Ok(meta) if !meta.is_file() => {
+        match optional_metadata_no_symlink(&skill_file)? {
+            Some(meta) if !meta.is_file() => {
                 return Err(StoreLoadError::ReadFile {
                     path: skill_file,
                     source: std::io::Error::new(
@@ -340,16 +337,8 @@ fn load_skills(dir: &Path) -> Result<Vec<SkillEntry>, StoreLoadError> {
                     ),
                 });
             }
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err(StoreLoadError::MissingSkillFile { store_path });
-            }
-            Err(source) => {
-                return Err(StoreLoadError::ReadFile {
-                    path: skill_file,
-                    source,
-                });
-            }
+            Some(_) => {}
+            None => return Err(StoreLoadError::MissingSkillFile { store_path }),
         }
         let raw =
             std::fs::read_to_string(&skill_file).map_err(|source| StoreLoadError::ReadFile {
@@ -452,6 +441,22 @@ pub(crate) fn ensure_store_root_exists(root_path: &Path) -> Result<(), StoreLoad
     }
 }
 
+pub(crate) fn optional_metadata_no_symlink(
+    path: &Path,
+) -> Result<Option<std::fs::Metadata>, StoreLoadError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(StoreLoadError::SymlinkNotAllowed {
+            path: path.to_path_buf(),
+        }),
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(StoreLoadError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 pub(crate) fn metadata_no_symlink(path: &Path) -> Result<std::fs::Metadata, StoreLoadError> {
     let meta = std::fs::symlink_metadata(path).map_err(|source| StoreLoadError::ReadFile {
         path: path.to_path_buf(),
@@ -466,19 +471,16 @@ pub(crate) fn metadata_no_symlink(path: &Path) -> Result<std::fs::Metadata, Stor
 }
 
 pub(crate) fn dir_exists_or_missing(dir: &Path) -> Result<bool, StoreLoadError> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(StoreLoadError::SymlinkNotAllowed {
+    match optional_metadata_no_symlink(dir) {
+        Ok(Some(meta)) if meta.is_dir() => Ok(true),
+        Ok(Some(_)) => Err(StoreLoadError::NotADirectory {
             path: dir.to_path_buf(),
         }),
-        Ok(meta) if meta.is_dir() => Ok(true),
-        Ok(_) => Err(StoreLoadError::NotADirectory {
-            path: dir.to_path_buf(),
-        }),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(StoreLoadError::ReadDir {
-            path: dir.to_path_buf(),
-            source,
-        }),
+        Ok(None) => Ok(false),
+        Err(StoreLoadError::ReadFile { path, source }) => {
+            Err(StoreLoadError::ReadDir { path, source })
+        }
+        Err(other) => Err(other),
     }
 }
 

@@ -7,7 +7,6 @@ mod settings;
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use thiserror::Error;
@@ -15,7 +14,8 @@ use thiserror::Error;
 use crate::frontmatter::RoutingFilter;
 use crate::markdown_store::{
     MarkdownStore, StoreLoadError, dir_exists_or_missing, ensure_store_root_exists,
-    load_markdown_store, metadata_no_symlink, os_name_to_utf8, path_to_posix,
+    load_markdown_store, metadata_no_symlink, optional_metadata_no_symlink, os_name_to_utf8,
+    path_to_posix,
 };
 use crate::{MachineNameError, StoreRoot};
 
@@ -262,20 +262,8 @@ fn collect_script_paths(
 }
 
 fn load_settings_file(path: &Path) -> Result<Option<StoreSettings>, StoreLoadError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(StoreLoadError::SymlinkNotAllowed {
-                path: path.to_path_buf(),
-            });
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(StoreLoadError::ReadFile {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
+    if optional_metadata_no_symlink(path)?.is_none() {
+        return Ok(None);
     }
 
     let raw = std::fs::read_to_string(path).map_err(|source| StoreLoadError::ReadFile {

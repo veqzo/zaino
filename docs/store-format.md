@@ -1,6 +1,6 @@
 # Store Folder Format (Phase 1)
 
-Decision: #52. Applies to Phase 1 (`Claude Code` and `agy`).
+Decisions: #52, #53. Applies to Phase 1 (`Claude Code` and `agy`).
 
 The **Store** (`~/.zaino`) holds Agent config in Zaino's own format and syncs across Machines with `git`. Machine-local state, caches and `.env` secrets live outside `~/.zaino` in the Daemon's OS data and config directories.
 
@@ -18,9 +18,11 @@ The **Store** (`~/.zaino`) holds Agent config in Zaino's own format and syncs ac
 │   ├── <name>.toml            # Skill package manifest (#51)
 │   └── <name>/patches/*.patch # Computed local patches (#51)
 ├── THIRD_PARTY_NOTICES.md     # Generated license notices (#51)
-├── policies/                  # Reserved for Gap 5 (permission policies)
-├── hooks/                     # Reserved for Gap 5 (hook definitions and scripts)
-└── settings.toml              # Reserved for Gap 5 (Harness settings)
+├── policies/<name>.toml       # Permission policies
+├── hooks/
+│   ├── <name>.toml            # Hook definitions
+│   └── scripts/               # Shared hook scripts and helpers
+└── settings.toml              # Harness and default policy settings
 ```
 
 ## 2. Frontmatter Keys and Conditional Blocks
@@ -96,11 +98,67 @@ The Daemon keeps a per-Machine state manifest in its OS data directory (outside 
 
 For a directory `<dir>`, `Effective config` (`DESIGN.md` §14) discovers Project files per Harness and adds them to `At start` and `On demand` alongside global (`Zaino` and `Unmanaged`) items:
 
-- **Claude Code:** walks `<dir>` up to `/` for `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/rules/*.md`, `.claude/skills/*/SKILL.md` and `.mcp.json`, and resolves `@path/to/file` imports inside Project `CLAUDE.md` / `CLAUDE.local.md`. `~/.claude/` under `$HOME` appears as `Leak` (#13).
+- **Claude Code:** walks `<dir>` up to `/` for `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/rules/*.md`, `.claude/skills/*/SKILL.md`, `.mcp.json` and `.claude/settings.json` / `.claude/settings.local.json` (`permissions` and `hooks`), and resolves `@path/to/file` imports inside Project `CLAUDE.md` / `CLAUDE.local.md`. `~/.claude/` under `$HOME` appears as `Leak` (#13).
 - **agy:** checks `<dir>` up to the git repository root (`<dir>` only outside git) for `AGENTS.md`, `GEMINI.md`, `CLAUDE.md` in `<dir>`, `.agents/skills/*/SKILL.md` and `.gemini/rules/*.md`. Does not read `.mcp.json`.
 - **Overrides:** when a Project skill or MCP server has the same name as a Store item, both rows remain visible and the Store row is marked as overridden by Project.
 
-## 8. Boundary with Gap 5
+## 8. Permission Policies (`policies/<name>.toml`)
 
-- **Settled here:** Store folders (`policies/`, `hooks/`, `settings.toml`), common routing keys (`harnesses`, `roles`, `machines`), `${VAR}` rules, Drift (`Adopt` / `Overwrite`) and Effective config source pills.
-- **Left for Gap 5:** permission rule schema (`allow` / `ask` / `deny` / mode) and built-in `readonly-audit` / `standard-dev` policies; hook event and tool-matcher translation (`Bash` vs `run_command`, `Edit|Write` vs `write_to_file|...`, Windows wrapping); which `settings.json` / `config.json` keys Zaino owns vs preserves untouched.
+```toml
+name = "Standard Dev"
+description = "Allows routine git, gh and test commands; asks on destructive writes."
+mode = "auto"                  # "default" | "accept_edits" | "auto" | "plan"
+allow = ["Bash(git status*)", "PowerShell(git status*)"]
+ask = ["Bash(git push *)"]
+deny = ["Bash(rm -rf /)", "Read(~/.claude.json)"]
+```
+
+- **Built-in defaults:** `standard-dev` (`mode = "auto"`) and `readonly-audit` (`mode = "plan"`).
+- **Native mapping:** Claude Code writes `permissions` (`defaultMode`, `allow`, `ask`, `deny`) in `~/.claude/settings.json`. `agy` has no native global `permissions` list in Phase 1 and skips it on `generate` (Phase 2 passes `--mode` and Guards per session).
+- **Phase 1 `Default` vs preview:** `generate` writes `default_policy` from `settings.toml`; `Effective config` Role preview loads the selected Role's `policy` under the `policy` category (`At start`).
+
+## 9. Hooks (`hooks/<name>.toml` and `hooks/scripts/`)
+
+```toml
+harnesses = ["claude", "agy"]
+enabled = true
+event = "PreToolUse"           # "SessionStart" | "SessionEnd" | "PreToolUse" | "PostToolUse"
+tool = "shell"                 # "shell" | "edit" | "subagent" (or raw `matcher`)
+timeout = 60
+
+[command]
+runtime = "node"
+script = "bash-guard.js"       # Resolved from ~/.zaino/hooks/scripts/
+args = ["--agent={harness}"]
+```
+
+- **Abstract `tool` mapping:** `shell` -> `Bash|PowerShell` (Claude) / `run_command` (`agy`); `edit` -> `Edit|Write` (Claude) / `write_to_file|replace_file_content|multi_replace_file_content` (`agy`); `subagent` -> `Agent|Task` (Claude only).
+- **Scripts and wrapping:** shared scripts and libs live in `~/.zaino/hooks/scripts/`. On Windows for `agy`, `generate` wraps the command in PowerShell `-EncodedCommand`. Legacy git-sync hooks (`sync.sh`, `push.sh`) are not imported or emitted (`zaino-daemon sync` replaces them, #49).
+- **Native targets:** Claude writes `hooks` inside `~/.claude/settings.json`; `agy` writes `~/.gemini/config/hooks.json`. `${VAR}` expansion and validation follow Section 5.
+
+## 10. Settings (`settings.toml`)
+
+```toml
+default_policy = "standard-dev"
+
+[claude]
+model = "sonnet"
+autoUpdatesChannel = "stable"
+disableAllHooks = false
+disableClaudeAiConnectors = true
+enableArtifact = false
+switchModelsOnFlag = true
+syncClaudeAiSkills = false
+
+[claude.env]
+EXAMPLE_VAR = "${EXAMPLE_VAR}"
+
+[agy]
+# Optional agy config.json keys
+
+[machines.vps.claude]
+# Optional Machine-specific overrides
+```
+
+- **Partial ownership and Drift:** on `~/.claude/settings.json`, `generate` writes and drift-checks only `permissions`, `hooks` and keys declared in `settings.toml`; undeclared runtime/UI keys stay untouched. `~/.gemini/config/config.json` stays untouched unless `[agy]` declares keys.
+- **Effective config:** the active policy, active hooks and Project `.claude/settings*.json` (`permissions` and `hooks`) appear in `Effective config` (`At start`, `policy` category).

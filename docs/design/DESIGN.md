@@ -589,7 +589,7 @@ The Agent config page has a segmented switch `Files | Effective` at the top (§4
 3. **Group "AT START"**, then **group "ON DEMAND"** (section label style). Rows 40px, radius 9, padding 0 8, gap 9:
    category dot 7px · file name (mono 11.5) over its path (mono 10, muted, truncated from the left) · spacer · source pill · ≈ tokens (mono 11, tabular) · drift dot if drifted.
 
-"At start" = rules files, Role `instructions` (on Role preview), skill names and descriptions, MCP tool schemas (from local `tools/list` probe cache; `≈?` or `0` if unreachable). "On demand" = skill bodies and path-scoped rules. Unmatched conditional comment blocks are stripped before counting. Only "At start" counts in the big number and the bar. Estimate = characters ÷ 4, always shown with ≈.
+"At start" = rules files, active policy and hooks (plus Project `.claude/settings*.json` permissions/hooks), Role `instructions` (on Role preview), skill names and descriptions, MCP tool schemas (from local `tools/list` probe cache; `≈?` or `0` if unreachable). "On demand" = skill bodies and path-scoped rules. Unmatched conditional comment blocks are stripped before counting. Only "At start" counts in the big number and the bar. Estimate = characters ÷ 4, always shown with ≈.
 
 ### 14.2 Source pills (11px, radius 6, padding 1×8)
 

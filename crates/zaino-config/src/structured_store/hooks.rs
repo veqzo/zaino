@@ -111,9 +111,6 @@ pub(super) fn parse_hook_entry(
     let routing = validate_routing(parsed.harnesses, parsed.roles, parsed.machines)?;
     let enabled = parsed.enabled.unwrap_or(true);
 
-    if parsed.tool.is_some() && parsed.matcher.is_some() {
-        return Err(StructuredStoreError::ConflictingHookMatcher);
-    }
     let matcher = match (parsed.tool, parsed.matcher) {
         (Some(tool), None) => Some(HookMatcher::Tool(tool)),
         (None, Some(raw_matcher)) => Some(HookMatcher::Raw(raw_matcher)),

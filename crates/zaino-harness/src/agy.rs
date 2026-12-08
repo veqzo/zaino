@@ -15,7 +15,7 @@ use crate::hooks::{
     render_posix_shell_call, render_powershell_call, wrap_powershell_encoded_command,
 };
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
-use crate::mcp::{ExpandedMcp, expand_collecting, expand_mcp_entry};
+use crate::mcp::{McpJsonFormat, expand_collecting, expand_mcp_entry, mcp_to_json};
 use crate::plan::serialize_json_pretty;
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
@@ -240,7 +240,10 @@ fn plan_mcp(
         match expand_mcp_entry(server, ctx.secrets, ExpansionMode::Substitute, Harness::Agy) {
             Ok((expanded, sub)) => {
                 any_substituted |= sub;
-                servers.insert(server.name.clone(), mcp_to_agy_json(expanded));
+                servers.insert(
+                    server.name.clone(),
+                    mcp_to_json(expanded, McpJsonFormat::WithoutRemoteTransportType),
+                );
                 sources.push(server.store_path.clone());
             }
             Err(err) => {
@@ -281,39 +284,6 @@ fn plan_mcp(
     }
 
     Ok(())
-}
-
-fn mcp_to_agy_json(expanded: ExpandedMcp) -> Value {
-    let mut obj = Map::new();
-    match expanded {
-        ExpandedMcp::Stdio { command, args, env } => {
-            obj.insert("command".to_owned(), Value::String(command));
-            if !args.is_empty() {
-                obj.insert(
-                    "args".to_owned(),
-                    Value::Array(args.into_iter().map(Value::String).collect()),
-                );
-            }
-            if !env.is_empty() {
-                let env_obj = env
-                    .into_iter()
-                    .map(|(k, v)| (k, Value::String(v)))
-                    .collect();
-                obj.insert("env".to_owned(), Value::Object(env_obj));
-            }
-        }
-        ExpandedMcp::Http { url, headers } | ExpandedMcp::Sse { url, headers } => {
-            obj.insert("url".to_owned(), Value::String(url));
-            if !headers.is_empty() {
-                let headers_obj = headers
-                    .into_iter()
-                    .map(|(k, v)| (k, Value::String(v)))
-                    .collect();
-                obj.insert("headers".to_owned(), Value::Object(headers_obj));
-            }
-        }
-    }
-    Value::Object(obj)
 }
 
 fn plan_hooks(

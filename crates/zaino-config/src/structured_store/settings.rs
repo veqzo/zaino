@@ -53,12 +53,8 @@ impl StoreSettings {
             .or(self.default_policy.as_ref())
             .cloned();
 
-        let mut claude = self.claude.clone();
-        let mut agy = self.agy.clone();
-        if let Some(ov) = machine_override {
-            merge_top_level(&mut claude, &ov.claude);
-            merge_top_level(&mut agy, &ov.agy);
-        }
+        let claude = merge_settings_section(&self.claude, machine_override.map(|ov| &ov.claude));
+        let agy = merge_settings_section(&self.agy, machine_override.map(|ov| &ov.agy));
 
         ResolvedSettings {
             default_policy,
@@ -208,20 +204,22 @@ fn toml_to_json(key: &str, value: toml::Value) -> Result<Value, StructuredStoreE
     }
 }
 
-fn merge_top_level(dst: &mut BTreeMap<String, Value>, src: &BTreeMap<String, Value>) {
-    for (key, val) in src {
-        match (dst.get_mut(key), val) {
-            (Some(Value::Object(dst_obj)), Value::Object(src_obj)) => {
-                merge_json_objects(dst_obj, src_obj);
-            }
-            _ => {
-                dst.insert(key.clone(), val.clone());
-            }
-        }
-    }
+fn merge_settings_section(
+    base: &BTreeMap<String, Value>,
+    machine_override: Option<&BTreeMap<String, Value>>,
+) -> BTreeMap<String, Value> {
+    let Some(override_map) = machine_override else {
+        return base.clone();
+    };
+    let mut dst: Map<String, Value> = base.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    merge_json_objects(&mut dst, override_map);
+    dst.into_iter().collect()
 }
 
-fn merge_json_objects(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
+fn merge_json_objects<'a>(
+    dst: &mut Map<String, Value>,
+    src: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) {
     for (key, val) in src {
         match (dst.get_mut(key), val) {
             (Some(Value::Object(dst_obj)), Value::Object(src_obj)) => {

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use serde_json::{Map, Value};
 use zaino_config::{
     ExpansionMode, McpServerConfig, McpServerEntry, SecretError, SecretMap, expand_str,
     push_unique_var_names, scan_var_names,
@@ -23,6 +24,61 @@ pub(crate) enum ExpandedMcp {
         url: String,
         headers: BTreeMap<String, String>,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum McpJsonFormat {
+    WithRemoteTransportType,
+    WithoutRemoteTransportType,
+}
+
+pub(crate) fn mcp_to_json(expanded: ExpandedMcp, format: McpJsonFormat) -> Value {
+    let mut obj = Map::new();
+    match expanded {
+        ExpandedMcp::Stdio { command, args, env } => {
+            obj.insert("command".to_owned(), Value::String(command));
+            if !args.is_empty() {
+                obj.insert(
+                    "args".to_owned(),
+                    Value::Array(args.into_iter().map(Value::String).collect()),
+                );
+            }
+            if !env.is_empty() {
+                obj.insert("env".to_owned(), string_map_to_json(env));
+            }
+        }
+        ExpandedMcp::Http { url, headers } => {
+            insert_remote_fields(&mut obj, "http", url, headers, format);
+        }
+        ExpandedMcp::Sse { url, headers } => {
+            insert_remote_fields(&mut obj, "sse", url, headers, format);
+        }
+    }
+    Value::Object(obj)
+}
+
+fn insert_remote_fields(
+    obj: &mut Map<String, Value>,
+    transport_type: &str,
+    url: String,
+    headers: BTreeMap<String, String>,
+    format: McpJsonFormat,
+) {
+    if matches!(format, McpJsonFormat::WithRemoteTransportType) {
+        obj.insert("type".to_owned(), Value::String(transport_type.to_owned()));
+    }
+    obj.insert("url".to_owned(), Value::String(url));
+    if !headers.is_empty() {
+        obj.insert("headers".to_owned(), string_map_to_json(headers));
+    }
+}
+
+fn string_map_to_json(src: BTreeMap<String, String>) -> Value {
+    Value::Object(
+        src.into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect(),
+    )
 }
 
 pub(crate) fn expand_mcp_entry(

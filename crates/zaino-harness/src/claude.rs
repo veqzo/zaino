@@ -14,7 +14,9 @@ use crate::hooks::{
     ExpandedHookCommand, expand_hook_command, is_legacy_sync_hook, push_inline_hook_warnings,
 };
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
-use crate::mcp::{ExpandedMcp, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry};
+use crate::mcp::{
+    McpJsonFormat, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry, mcp_to_json,
+};
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
     Harness, HarnessGenerationError, PatchCarryover, PlannedJsonPatch, SectionCarryover,
@@ -200,7 +202,10 @@ fn plan_mcp(
                         var_name,
                     });
                 }
-                servers.insert(server.name.clone(), mcp_to_claude_json(expanded));
+                servers.insert(
+                    server.name.clone(),
+                    mcp_to_json(expanded, McpJsonFormat::WithRemoteTransportType),
+                );
                 sources.push(server.store_path.clone());
             }
             Err(err) => {
@@ -235,51 +240,6 @@ fn plan_mcp(
             carryover,
         });
     }
-}
-
-fn mcp_to_claude_json(expanded: ExpandedMcp) -> Value {
-    let mut obj = Map::new();
-    match expanded {
-        ExpandedMcp::Stdio { command, args, env } => {
-            obj.insert("command".to_owned(), Value::String(command));
-            if !args.is_empty() {
-                obj.insert(
-                    "args".to_owned(),
-                    Value::Array(args.into_iter().map(Value::String).collect()),
-                );
-            }
-            if !env.is_empty() {
-                let env_obj = env
-                    .into_iter()
-                    .map(|(k, v)| (k, Value::String(v)))
-                    .collect();
-                obj.insert("env".to_owned(), Value::Object(env_obj));
-            }
-        }
-        ExpandedMcp::Http { url, headers } => {
-            obj.insert("type".to_owned(), Value::String("http".to_owned()));
-            obj.insert("url".to_owned(), Value::String(url));
-            if !headers.is_empty() {
-                let headers_obj = headers
-                    .into_iter()
-                    .map(|(k, v)| (k, Value::String(v)))
-                    .collect();
-                obj.insert("headers".to_owned(), Value::Object(headers_obj));
-            }
-        }
-        ExpandedMcp::Sse { url, headers } => {
-            obj.insert("type".to_owned(), Value::String("sse".to_owned()));
-            obj.insert("url".to_owned(), Value::String(url));
-            if !headers.is_empty() {
-                let headers_obj = headers
-                    .into_iter()
-                    .map(|(k, v)| (k, Value::String(v)))
-                    .collect();
-                obj.insert("headers".to_owned(), Value::Object(headers_obj));
-            }
-        }
-    }
-    Value::Object(obj)
 }
 
 fn plan_settings_json(

@@ -62,7 +62,7 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
         machine: Some(ctx.machine.as_str()),
     };
 
-    let mut files = Vec::new();
+    let mut plan = GenerationPlan::default();
     let mut always_on_tokens = 0usize;
 
     if let Some(root_file) = plan_root_rules(
@@ -74,7 +74,7 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
     )? {
         enforce_agy_rule_limit(&root_file.sources.join(", "), &root_file)?;
         always_on_tokens += root_file.approx_tokens.unwrap_or(0);
-        files.push(root_file);
+        plan.files.push(root_file);
     }
 
     let rules_dir = root.join("rules");
@@ -135,19 +135,18 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
         if is_always_on {
             always_on_tokens += planned.approx_tokens.unwrap_or(0);
         }
-        files.push(planned);
+        plan.files.push(planned);
     }
 
-    let mut warnings = Vec::new();
     if always_on_tokens >= AGY_ALWAYS_ON_WARN_THRESHOLD {
-        warnings.push(GenerationWarning::AgyAlwaysOnBudget {
+        plan.warnings.push(GenerationWarning::AgyAlwaysOnBudget {
             tokens: always_on_tokens,
             warn_threshold: AGY_ALWAYS_ON_WARN_THRESHOLD,
             budget: AGY_ALWAYS_ON_TOKEN_BUDGET,
         });
     }
 
-    files.extend(plan_skills(
+    plan.files.extend(plan_skills(
         Harness::Agy,
         &md_store.skills,
         &cond_ctx,
@@ -167,53 +166,16 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
 
     // Phase 1 `agy` skips Store `commands/`, `agents/`, and global `policies/` without error.
 
-    let mut json_patches = Vec::new();
-    let mut entry_errors = Vec::new();
-    let mut errored_targets = BTreeSet::new();
-    let mut errored_json_sections = BTreeMap::new();
-    let mut standalone_json_carryovers = Vec::new();
+    plan_mcp(ctx, &mut plan)?;
+    plan_hooks(ctx, &mut plan)?;
+    plan_config_json(ctx, &mut plan);
 
-    plan_mcp(
-        ctx,
-        &mut files,
-        &mut warnings,
-        &mut entry_errors,
-        &mut errored_targets,
-        &mut standalone_json_carryovers,
-    )?;
-    plan_hooks(
-        ctx,
-        &mut files,
-        &mut warnings,
-        &mut entry_errors,
-        &mut errored_targets,
-        &mut standalone_json_carryovers,
-    )?;
-    plan_config_json(
-        ctx,
-        &mut json_patches,
-        &mut entry_errors,
-        &mut errored_json_sections,
-    );
-
-    Ok(GenerationPlan {
-        files,
-        json_patches,
-        warnings,
-        entry_errors,
-        errored_targets,
-        errored_json_sections,
-        standalone_json_carryovers,
-    })
+    Ok(plan)
 }
 
 fn plan_mcp(
     ctx: &GenerationContext<'_>,
-    files: &mut Vec<PlannedFile>,
-    warnings: &mut Vec<GenerationWarning>,
-    entry_errors: &mut Vec<EntryGenerationError>,
-    errored_targets: &mut BTreeSet<PathBuf>,
-    standalone_carryovers: &mut Vec<StandaloneJsonCarryover>,
+    plan: &mut GenerationPlan,
 ) -> Result<(), HarnessGenerationError> {
     let mut servers = Map::new();
     let mut sources = Vec::new();
@@ -229,11 +191,12 @@ fn plan_mcp(
             continue;
         }
         if matches!(server.config, McpServerConfig::Sse { .. }) {
-            warnings.push(GenerationWarning::AgyUnsupportedMcpTransport {
-                store_path: server.store_path.clone(),
-                server_name: server.name.clone(),
-                transport: McpTransport::Sse,
-            });
+            plan.warnings
+                .push(GenerationWarning::AgyUnsupportedMcpTransport {
+                    store_path: server.store_path.clone(),
+                    server_name: server.name.clone(),
+                    transport: McpTransport::Sse,
+                });
             continue;
         }
 
@@ -248,7 +211,7 @@ fn plan_mcp(
             }
             Err(err) => {
                 failed_servers.insert(server.name.clone(), server.store_path.clone());
-                entry_errors.push(err);
+                plan.entry_errors.push(err);
             }
         }
     }
@@ -258,7 +221,7 @@ fn plan_mcp(
         let mut root_obj = Map::new();
         root_obj.insert("mcpServers".to_owned(), Value::Object(servers));
         let contents = serialize_json_pretty(&target, &Value::Object(root_obj))?;
-        files.push(PlannedFile {
+        plan.files.push(PlannedFile {
             target_path: target.clone(),
             harness: Harness::Agy,
             sources,
@@ -271,16 +234,17 @@ fn plan_mcp(
             },
         });
     } else if !failed_servers.is_empty() {
-        errored_targets.insert(target.clone());
+        plan.errored_targets.insert(target.clone());
     }
 
     if !failed_servers.is_empty() {
-        standalone_carryovers.push(StandaloneJsonCarryover {
-            target_path: target,
-            harness: Harness::Agy,
-            container_key: Some("mcpServers".to_owned()),
-            failed_entries: failed_servers,
-        });
+        plan.standalone_json_carryovers
+            .push(StandaloneJsonCarryover {
+                target_path: target,
+                harness: Harness::Agy,
+                container_key: Some("mcpServers".to_owned()),
+                failed_entries: failed_servers,
+            });
     }
 
     Ok(())
@@ -288,11 +252,7 @@ fn plan_mcp(
 
 fn plan_hooks(
     ctx: &GenerationContext<'_>,
-    files: &mut Vec<PlannedFile>,
-    warnings: &mut Vec<GenerationWarning>,
-    entry_errors: &mut Vec<EntryGenerationError>,
-    errored_targets: &mut BTreeSet<PathBuf>,
-    standalone_carryovers: &mut Vec<StandaloneJsonCarryover>,
+    plan: &mut GenerationPlan,
 ) -> Result<(), HarnessGenerationError> {
     let mut hooks_root = Map::new();
     let mut sources = Vec::new();
@@ -308,9 +268,10 @@ fn plan_hooks(
             continue;
         }
         if is_legacy_sync_hook(hook) {
-            warnings.push(GenerationWarning::SkippedLegacySyncHook {
-                store_path: hook.store_path.clone(),
-            });
+            plan.warnings
+                .push(GenerationWarning::SkippedLegacySyncHook {
+                    store_path: hook.store_path.clone(),
+                });
             continue;
         }
         let mut missing = Vec::new();
@@ -326,11 +287,12 @@ fn plan_hooks(
                 .routing
                 .explicitly_includes_harness(Harness::Agy.as_str())
             {
-                warnings.push(GenerationWarning::AgyUnsupportedHookTool {
-                    store_path: hook.store_path.clone(),
-                    hook_name: hook.name.clone(),
-                    tool: HookTool::Subagent,
-                });
+                plan.warnings
+                    .push(GenerationWarning::AgyUnsupportedHookTool {
+                        store_path: hook.store_path.clone(),
+                        hook_name: hook.name.clone(),
+                        tool: HookTool::Subagent,
+                    });
             }
             continue;
         };
@@ -349,7 +311,7 @@ fn plan_hooks(
 
         if !missing.is_empty() {
             failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
-            entry_errors.push(EntryGenerationError {
+            plan.entry_errors.push(EntryGenerationError {
                 harness: Harness::Agy,
                 store_path: hook.store_path.clone(),
                 entry: format!("hooks.{}", hook.name),
@@ -362,7 +324,7 @@ fn plan_hooks(
         };
 
         push_inline_hook_warnings(
-            warnings,
+            &mut plan.warnings,
             Harness::Agy,
             hook,
             expanded_res.inline_substituted_vars,
@@ -432,7 +394,7 @@ fn plan_hooks(
     let target = hooks_path(ctx.home_dir);
     if !hooks_root.is_empty() {
         let contents = serialize_json_pretty(&target, &Value::Object(hooks_root))?;
-        files.push(PlannedFile {
+        plan.files.push(PlannedFile {
             target_path: target.clone(),
             harness: Harness::Agy,
             sources,
@@ -445,16 +407,17 @@ fn plan_hooks(
             },
         });
     } else if !failed_hooks.is_empty() {
-        errored_targets.insert(target.clone());
+        plan.errored_targets.insert(target.clone());
     }
 
     if !failed_hooks.is_empty() {
-        standalone_carryovers.push(StandaloneJsonCarryover {
-            target_path: target,
-            harness: Harness::Agy,
-            container_key: None,
-            failed_entries: failed_hooks,
-        });
+        plan.standalone_json_carryovers
+            .push(StandaloneJsonCarryover {
+                target_path: target,
+                harness: Harness::Agy,
+                container_key: None,
+                failed_entries: failed_hooks,
+            });
     }
 
     Ok(())
@@ -513,12 +476,7 @@ fn translate_agy_matcher(
     }
 }
 
-fn plan_config_json(
-    ctx: &GenerationContext<'_>,
-    json_patches: &mut Vec<PlannedJsonPatch>,
-    entry_errors: &mut Vec<EntryGenerationError>,
-    errored_json_sections: &mut BTreeMap<PathBuf, BTreeSet<String>>,
-) {
+fn plan_config_json(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
     let Some(settings) = &ctx.store.structured.settings else {
         return;
     };
@@ -543,7 +501,7 @@ fn plan_config_json(
                 sections.insert(key, expanded);
             }
             Err(source) => {
-                entry_errors.push(EntryGenerationError {
+                plan.entry_errors.push(EntryGenerationError {
                     harness: Harness::Agy,
                     store_path: "settings.toml".to_owned(),
                     entry: format!("agy.{key}"),
@@ -558,11 +516,12 @@ fn plan_config_json(
     }
 
     if !errored_keys.is_empty() {
-        errored_json_sections.insert(target.clone(), errored_keys);
+        plan.errored_json_sections
+            .insert(target.clone(), errored_keys);
     }
 
     if !sections.is_empty() {
-        json_patches.push(PlannedJsonPatch {
+        plan.json_patches.push(PlannedJsonPatch {
             target_path: target,
             harness: Harness::Agy,
             sources: vec!["settings.toml".to_owned()],

@@ -1,6 +1,6 @@
 //! Native Agent config filesystem writer, `.env` lookup, partial JSON merge, and state manifest persistence.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -170,6 +170,7 @@ struct PreparedRun {
     files: Vec<PlannedFile>,
     patches: Vec<PreparedJsonPatch>,
     stale_actions: Vec<PreparedStaleAction>,
+    aliased_old_paths: BTreeMap<PathBuf, Vec<PathBuf>>,
     warnings: Vec<GenerationWarning>,
     entry_errors: Vec<EntryGenerationError>,
 }
@@ -287,10 +288,24 @@ fn prepare_run(
         });
     }
 
+    let canonical_planned =
+        canonical_existing_targets(planned_file_paths.iter().chain(planned_patch_paths.iter()));
+    let mut aliased_old_paths: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     let mut stale_actions = Vec::new();
     if let Some(prev) = previous {
         for (old_path, old_entry) in &prev.entries {
             if planned_file_paths.contains(old_path) || planned_patch_paths.contains(old_path) {
+                continue;
+            }
+            // Skip stale cleanup when an old path resolves to the same filesystem entry as a planned target
+            // (for example, case-only renames on Windows or macOS).
+            if let Ok(canon_old) = std::fs::canonicalize(old_path)
+                && let Some(planned_target) = canonical_planned.get(&canon_old)
+            {
+                aliased_old_paths
+                    .entry(planned_target.clone())
+                    .or_default()
+                    .push(old_path.clone());
                 continue;
             }
             if plan.errored_targets.contains(old_path) {
@@ -353,6 +368,7 @@ fn prepare_run(
         files: plan.files,
         patches,
         stale_actions,
+        aliased_old_paths,
         warnings: plan.warnings,
         entry_errors: plan.entry_errors,
     })
@@ -367,6 +383,7 @@ fn execute_prepared_run(
     any_disk_change: &mut bool,
 ) -> Result<GenerateReport, GenerateError> {
     let mut written_files = Vec::with_capacity(prepared.files.len() + prepared.patches.len());
+    let mut written_canonical_paths = BTreeSet::new();
     let mut removed_files = Vec::new();
     let mut skipped_drifted = Vec::new();
 
@@ -374,6 +391,14 @@ fn execute_prepared_run(
         ensure_parent_dir(&file.target_path)?;
         write_file_with_permissions(&file.target_path, &file.contents, file.permissions)?;
         *any_disk_change = true;
+        if let Ok(canon) = std::fs::canonicalize(&file.target_path) {
+            written_canonical_paths.insert(canon);
+        }
+        if let Some(aliases) = prepared.aliased_old_paths.get(&file.target_path) {
+            for alias in aliases {
+                committed_manifest.entries.remove(alias);
+            }
+        }
 
         let entry = ManifestEntry {
             harness: file.harness.as_str().to_owned(),
@@ -395,7 +420,15 @@ fn execute_prepared_run(
                 prep.merged.permissions,
             )?;
             *any_disk_change = true;
+            if let Ok(canon) = std::fs::canonicalize(&prep.target_path) {
+                written_canonical_paths.insert(canon);
+            }
             written_files.push(prep.target_path.clone());
+        }
+        if let Some(aliases) = prepared.aliased_old_paths.get(&prep.target_path) {
+            for alias in aliases {
+                committed_manifest.entries.remove(alias);
+            }
         }
 
         if !prep.merged.drifted_stale_keys.is_empty() {
@@ -441,20 +474,28 @@ fn execute_prepared_run(
                     committed_manifest.entries.remove(&path);
                 }
             }
-            PreparedStaleAction::DeleteStandalone { path } => match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    *any_disk_change = true;
+            PreparedStaleAction::DeleteStandalone { path } => {
+                if let Ok(canon) = std::fs::canonicalize(&path)
+                    && written_canonical_paths.contains(&canon)
+                {
                     committed_manifest.entries.remove(&path);
-                    removed_files.push(path.clone());
-                    prune_empty_parents(&path, boundaries);
+                    continue;
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    committed_manifest.entries.remove(&path);
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        *any_disk_change = true;
+                        committed_manifest.entries.remove(&path);
+                        removed_files.push(path.clone());
+                        prune_empty_parents(&path, boundaries);
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        committed_manifest.entries.remove(&path);
+                    }
+                    Err(source) => {
+                        return Err(GenerateError::RemoveStaleFile { path, source });
+                    }
                 }
-                Err(source) => {
-                    return Err(GenerateError::RemoveStaleFile { path, source });
-                }
-            },
+            }
         }
     }
 
@@ -468,6 +509,18 @@ fn execute_prepared_run(
         warnings: prepared.warnings,
         entry_errors: prepared.entry_errors,
     })
+}
+
+fn canonical_existing_targets<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> BTreeMap<PathBuf, PathBuf> {
+    let mut out = BTreeMap::new();
+    for path in paths {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            out.entry(canon).or_insert_with(|| path.clone());
+        }
+    }
+    out
 }
 
 fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), GenerateError> {

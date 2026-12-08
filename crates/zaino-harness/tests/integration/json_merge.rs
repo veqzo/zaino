@@ -577,3 +577,72 @@ fn debug_implementations_redact_substituted_contents() {
     assert!(!plan_dbg.contains(fixture_val_one));
     assert!(!plan_dbg.contains(fixture_val_two));
 }
+
+#[test]
+fn apply_json_patch_errors_instead_of_silently_dropping_hook_on_malformed_section() {
+    let target = PathBuf::from("/tmp/home/.claude/settings.json");
+    let existing_handler = json!({ "type": "command", "command": "echo b-1" });
+    let existing_handler_hash = canonical_json_hash(&existing_handler).expect("hash handler");
+
+    let mut previous_sub_entries = BTreeMap::new();
+    previous_sub_entries
+        .entry("hooks".to_owned())
+        .or_insert_with(|| {
+            BTreeMap::from([(
+                "02-b".to_owned(),
+                ManifestSubEntry {
+                    locator: vec!["PreToolUse".to_owned()],
+                    content_hash: existing_handler_hash.clone(),
+                    store_path: "hooks/02-b.toml".to_owned(),
+                },
+            )])
+        });
+
+    let prev_entry = zaino_config::ManifestEntry {
+        harness: "claude".to_owned(),
+        sources: vec!["hooks/02-b.toml".to_owned()],
+        content_hash: sha256_hex(b"{}"),
+        owned_sections: Some(BTreeMap::from([("hooks".to_owned(), sha256_hex(b"{}"))])),
+        owned_sub_entries: Some(previous_sub_entries),
+    };
+
+    let existing_bytes = serde_json::to_vec(&json!({
+        "hooks": {
+            "PreToolUse": [{ "hooks": [existing_handler] }]
+        }
+    }))
+    .expect("serialize existing settings");
+
+    let mut carryover = PatchCarryover::default();
+    carryover.sections.insert(
+        "hooks".to_owned(),
+        SectionCarryover::HarnessSubEntries {
+            entries: BTreeMap::from([("02-b".to_owned(), "hooks/02-b.toml".to_owned())]),
+        },
+    );
+
+    let malformed_patch = PlannedJsonPatch {
+        target_path: target,
+        harness: Harness::Claude,
+        sources: vec![],
+        sections: BTreeMap::from([("hooks".to_owned(), json!({ "PreToolUse": "not-an-array" }))]),
+        permissions: FilePermissions::Default,
+        carryover,
+    };
+
+    let err = apply_json_patch(
+        Some(&existing_bytes),
+        &malformed_patch,
+        Some(&prev_entry),
+        &BTreeSet::new(),
+    )
+    .expect_err("malformed hooks event section must error");
+    assert!(matches!(
+        err,
+        JsonMergeError::MalformedSection {
+            ref section,
+            expected: "array",
+            ..
+        } if section == "hooks.PreToolUse"
+    ));
+}

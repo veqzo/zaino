@@ -3,12 +3,10 @@
 use std::path::Path;
 
 use base64::Engine as _;
-use zaino_config::{ExpansionMode, HookCommand, HookEntry, SecretError, scan_var_names};
+use zaino_config::{ExpansionMode, HookCommand, HookEntry, scan_var_names};
 
 use crate::mcp::expand_collecting;
-use crate::{
-    EntryGenerationError, GenerationContext, GenerationWarning, Harness, HarnessGenerationError,
-};
+use crate::{GenerationContext, GenerationWarning, Harness, HarnessGenerationError};
 
 pub(crate) fn is_legacy_sync_hook(hook: &HookEntry) -> bool {
     match &hook.command {
@@ -56,7 +54,6 @@ pub(crate) enum ExpandedHookCommand {
 
 pub(crate) struct ExpandedHookResult {
     pub(crate) command: ExpandedHookCommand,
-    pub(crate) substituted: bool,
     pub(crate) inline_substituted_vars: Vec<String>,
 }
 
@@ -64,9 +61,9 @@ pub(crate) fn expand_hook_command(
     hook: &HookEntry,
     harness: Harness,
     ctx: &GenerationContext<'_>,
-) -> Result<Result<ExpandedHookResult, EntryGenerationError>, HarnessGenerationError> {
-    let mut missing = Vec::new();
-    let mut substituted = false;
+    missing: &mut Vec<String>,
+    substituted: &mut bool,
+) -> Result<ExpandedHookResult, HarnessGenerationError> {
     let mut inline_substituted_vars = Vec::new();
 
     let expanded_command = match &hook.command {
@@ -77,8 +74,8 @@ pub(crate) fn expand_hook_command(
                 &with_harness,
                 ctx.secrets,
                 ExpansionMode::Substitute,
-                &mut missing,
-                &mut substituted,
+                missing,
+                substituted,
             );
             ExpandedHookCommand::Inline(expanded)
         }
@@ -105,8 +102,8 @@ pub(crate) fn expand_hook_command(
                         &with_harness,
                         ctx.secrets,
                         ExpansionMode::Substitute,
-                        &mut missing,
-                        &mut substituted,
+                        missing,
+                        substituted,
                     )
                 })
                 .collect();
@@ -116,8 +113,8 @@ pub(crate) fn expand_hook_command(
                     runtime,
                     ctx.secrets,
                     ExpansionMode::Substitute,
-                    &mut missing,
-                    &mut substituted,
+                    missing,
+                    substituted,
                 );
                 let mut full_args = Vec::with_capacity(1 + expanded_args.len());
                 full_args.push(script_str);
@@ -142,20 +139,10 @@ pub(crate) fn expand_hook_command(
         }
     };
 
-    if missing.is_empty() {
-        Ok(Ok(ExpandedHookResult {
-            command: expanded_command,
-            substituted,
-            inline_substituted_vars,
-        }))
-    } else {
-        Ok(Err(EntryGenerationError {
-            harness,
-            store_path: hook.store_path.clone(),
-            entry: format!("hooks.{}", hook.name),
-            source: SecretError::MissingVars { names: missing },
-        }))
-    }
+    Ok(ExpandedHookResult {
+        command: expanded_command,
+        inline_substituted_vars,
+    })
 }
 
 pub(crate) fn push_inline_hook_warnings(

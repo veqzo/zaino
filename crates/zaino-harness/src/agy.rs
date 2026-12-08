@@ -7,7 +7,6 @@ use serde_json::{Map, Value};
 use zaino_config::{
     ConditionContext, ExpansionMode, HookEvent, HookMatcher, HookTool, McpServerConfig,
     McpTransport, SecretError, SecretMap, expand_json_value, extract_first_h1,
-    push_unique_var_names,
 };
 
 use crate::hooks::{
@@ -297,17 +296,8 @@ fn plan_hooks(
             continue;
         };
 
-        let expanded_res = match expand_hook_command(hook, Harness::Agy, ctx)? {
-            Ok(res) => {
-                hook_sub |= res.substituted;
-                Some(res)
-            }
-            Err(entry_err) => {
-                let SecretError::MissingVars { names } = entry_err.source;
-                push_unique_var_names(&mut missing, names);
-                None
-            }
-        };
+        let expanded_res =
+            expand_hook_command(hook, Harness::Agy, ctx, &mut missing, &mut hook_sub)?;
 
         if !missing.is_empty() {
             failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
@@ -319,9 +309,6 @@ fn plan_hooks(
             });
             continue;
         }
-        let Some(expanded_res) = expanded_res else {
-            continue;
-        };
 
         push_inline_hook_warnings(
             &mut plan.warnings,

@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use zaino_config::{
     ConditionContext, ExpansionMode, HookEvent, HookMatcher, HookTool, ManifestSubEntry,
-    PolicyMode, SecretError, SecretMap, canonical_json_hash, expand_json_value,
-    push_unique_var_names, sha256_hex,
+    PolicyMode, SecretError, SecretMap, canonical_json_hash, expand_json_value, sha256_hex,
 };
 
 use crate::hooks::{
@@ -482,17 +481,8 @@ fn plan_claude_hooks(
             &mut hook_sub,
         );
 
-        let expanded_res = match expand_hook_command(hook, Harness::Claude, ctx)? {
-            Ok(res) => {
-                hook_sub |= res.substituted;
-                Some(res)
-            }
-            Err(entry_err) => {
-                let SecretError::MissingVars { names } = entry_err.source;
-                push_unique_var_names(&mut missing, names);
-                None
-            }
-        };
+        let expanded_res =
+            expand_hook_command(hook, Harness::Claude, ctx, &mut missing, &mut hook_sub)?;
 
         if !missing.is_empty() {
             failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
@@ -504,9 +494,6 @@ fn plan_claude_hooks(
             });
             continue;
         }
-        let Some(expanded_res) = expanded_res else {
-            continue;
-        };
 
         push_inline_hook_warnings(
             &mut plan.warnings,
@@ -704,15 +691,20 @@ pub(crate) fn carry_over_hooks(
         let target_val = resolved_sections
             .entry("hooks".to_owned())
             .or_insert_with(|| Value::Object(Map::new()));
-        if let Value::Object(hooks_obj) = target_val {
-            insert_claude_hook(hooks_obj, event, matcher.as_deref(), handler);
-            effective_sub_entries
-                .entry("hooks".to_owned())
-                .or_default()
-                .insert(hook_name.clone(), sub_entry.clone());
-            effective_sources.insert(source_path.clone());
-            any_carried = true;
-        }
+        let Value::Object(hooks_obj) = target_val else {
+            return Err(JsonMergeError::MalformedSection {
+                path: target_path.to_path_buf(),
+                section: "hooks".to_owned(),
+                expected: "object",
+            });
+        };
+        insert_claude_hook(target_path, hooks_obj, event, matcher.as_deref(), handler)?;
+        effective_sub_entries
+            .entry("hooks".to_owned())
+            .or_default()
+            .insert(hook_name.clone(), sub_entry.clone());
+        effective_sources.insert(source_path.clone());
+        any_carried = true;
     }
     Ok(any_carried)
 }
@@ -752,16 +744,21 @@ fn find_existing_claude_hook(
 }
 
 fn insert_claude_hook(
+    path: &Path,
     hooks_obj: &mut Map<String, Value>,
     event: &str,
     matcher: Option<&str>,
     handler: Value,
-) {
+) -> Result<(), JsonMergeError> {
     let groups_val = hooks_obj
         .entry(event.to_owned())
         .or_insert_with(|| Value::Array(Vec::new()));
     let Value::Array(groups) = groups_val else {
-        return;
+        return Err(JsonMergeError::MalformedSection {
+            path: path.to_path_buf(),
+            section: format!("hooks.{event}"),
+            expected: "array",
+        });
     };
     for group in groups.iter_mut() {
         let Some(group_obj) = group.as_object_mut() else {
@@ -772,7 +769,7 @@ fn insert_claude_hook(
             && let Some(Value::Array(handlers)) = group_obj.get_mut("hooks")
         {
             handlers.push(handler);
-            return;
+            return Ok(());
         }
     }
     let mut new_group = Map::new();
@@ -781,4 +778,5 @@ fn insert_claude_hook(
     }
     new_group.insert("hooks".to_owned(), Value::Array(vec![handler]));
     groups.push(Value::Object(new_group));
+    Ok(())
 }

@@ -172,6 +172,16 @@ pub enum JsonMergeError {
         #[source]
         source: ManifestError,
     },
+    /// Expected JSON structure inside a partial-ownership section was invalid.
+    #[error("native JSON file `{path}` section `{section}` must be a JSON {expected}")]
+    MalformedSection {
+        /// Target native JSON path.
+        path: PathBuf,
+        /// Dot-separated section path inside the JSON document.
+        section: String,
+        /// Expected JSON value type (`"object"` or `"array"`).
+        expected: &'static str,
+    },
 }
 
 struct PatchMergeState {
@@ -228,14 +238,19 @@ impl PatchMergeState {
                             .resolved_sections
                             .entry(section_key.clone())
                             .or_insert_with(|| Value::Object(Map::new()));
-                        if let Value::Object(dst_map) = target_obj {
-                            dst_map
-                                .entry(entry_key.clone())
-                                .or_insert_with(|| existing_val.clone());
-                            self.effective_sources.insert(source_path.clone());
-                            if *requires_user_only {
-                                self.effective_permissions = FilePermissions::UserOnly;
-                            }
+                        let Value::Object(dst_map) = target_obj else {
+                            return Err(JsonMergeError::MalformedSection {
+                                path: target_path.to_path_buf(),
+                                section: section_key.clone(),
+                                expected: "object",
+                            });
+                        };
+                        dst_map
+                            .entry(entry_key.clone())
+                            .or_insert_with(|| existing_val.clone());
+                        self.effective_sources.insert(source_path.clone());
+                        if *requires_user_only {
+                            self.effective_permissions = FilePermissions::UserOnly;
                         }
                     }
                 }

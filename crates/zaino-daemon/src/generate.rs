@@ -1,5 +1,9 @@
 //! Native Agent config filesystem writer, `.env` lookup, partial JSON merge, and state manifest persistence.
 
+mod atomic_write;
+mod execute;
+mod prepare;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
@@ -7,20 +11,19 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use zaino_config::{
-    DotenvError, MachineName, ManifestEntry, ManifestError, STATE_MANIFEST_VERSION, SecretMap,
-    StateManifest, StoreLoadError, load_store, parse_dotenv, sha256_hex,
+    DotenvError, MachineName, ManifestEntry, ManifestError, STATE_MANIFEST_VERSION, StateManifest,
+    StoreLoadError,
 };
 use zaino_harness::{
-    EntryGenerationError, FilePermissions, GenerationContext, GenerationWarning,
-    HarnessGenerationError, JsonMergeError, PlannedFile, PlannedJsonPatch, TargetPlatform,
-    allowed_partial_json_targets, apply_json_patch, apply_standalone_json_carryover,
-    clean_stale_json_sections, native_cleanup_boundaries, passthrough_partial_json_targets,
-    plan_generation,
+    EntryGenerationError, FilePermissions, GenerationWarning, HarnessGenerationError,
+    JsonMergeError, PlannedFile, PlannedJsonPatch, native_cleanup_boundaries,
 };
 
-use crate::paths::{
-    DaemonPaths, create_private_dir_all, is_strictly_within, paths_lexically_equal,
-};
+use crate::paths::{DaemonPaths, create_private_dir_all};
+
+use atomic_write::write_bytes_atomic;
+use execute::execute_prepared_run;
+use prepare::prepare_run;
 
 /// Non-fatal warning surfaced during `zaino-daemon generate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,327 +257,6 @@ pub fn run_generate(
     }
 }
 
-fn prepare_run(
-    paths: &DaemonPaths,
-    machine: &MachineName,
-    previous: Option<&StateManifest>,
-    boundaries: &[PathBuf],
-) -> Result<PreparedRun, GenerateError> {
-    let store = load_store(paths.store_root())?;
-    let (secrets, mut warnings) = load_secrets(paths)?;
-    let mut plan = plan_generation(&GenerationContext {
-        store: &store,
-        store_root: paths.store_root(),
-        machine,
-        home_dir: paths.home_dir(),
-        secrets: &secrets,
-        platform: TargetPlatform::current(),
-    })?;
-    warnings.extend(plan.warnings.into_iter().map(GenerateWarning::Harness));
-
-    for carryover in &plan.standalone_json_carryovers {
-        let existing = read_optional_bytes(&carryover.target_path)?;
-        let existing_idx = plan
-            .files
-            .iter()
-            .position(|file| file.target_path == carryover.target_path);
-        let planned_opt = existing_idx.map(|idx| &plan.files[idx]);
-        if let Some(merged_file) =
-            apply_standalone_json_carryover(planned_opt, existing.as_deref(), carryover)?
-        {
-            plan.errored_targets.remove(&carryover.target_path);
-            if let Some(idx) = existing_idx {
-                plan.files[idx] = merged_file;
-            } else {
-                plan.files.push(merged_file);
-            }
-        }
-    }
-
-    let partial_targets = allowed_partial_json_targets(paths.home_dir());
-    let planned_file_paths: BTreeSet<PathBuf> = plan
-        .files
-        .iter()
-        .map(|file| file.target_path.clone())
-        .collect();
-    let planned_patch_paths: BTreeSet<PathBuf> = plan
-        .json_patches
-        .iter()
-        .map(|patch| patch.target_path.clone())
-        .collect();
-
-    if let Some(prev) = previous {
-        validate_stale_manifest_paths(
-            prev,
-            &planned_file_paths,
-            &planned_patch_paths,
-            boundaries,
-            &partial_targets,
-        )?;
-    }
-
-    let empty_errored_sections = BTreeSet::new();
-    let mut patches = Vec::with_capacity(plan.json_patches.len());
-    for patch in plan.json_patches {
-        let prev_entry = previous.and_then(|prev| prev.entries.get(&patch.target_path));
-        let errored_sections = plan
-            .errored_json_sections
-            .get(&patch.target_path)
-            .unwrap_or(&empty_errored_sections);
-
-        let existing = read_optional_bytes(&patch.target_path)?;
-        let _dry_run = apply_json_patch(existing.as_deref(), &patch, prev_entry, errored_sections)?;
-        patches.push(PreparedJsonPatch {
-            patch,
-            previous_entry: prev_entry.cloned(),
-            errored_sections: errored_sections.clone(),
-        });
-    }
-
-    let canonical_planned =
-        canonical_existing_targets(planned_file_paths.iter().chain(planned_patch_paths.iter()))?;
-    let mut aliased_old_paths: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-    let mut stale_actions = Vec::new();
-    if let Some(prev) = previous {
-        for (old_path, old_entry) in &prev.entries {
-            if planned_file_paths.contains(old_path) || planned_patch_paths.contains(old_path) {
-                continue;
-            }
-            // Skip stale cleanup when an old path resolves to the same filesystem entry as a planned target
-            // (for example, case-only renames on Windows or macOS).
-            if let Some(canon_old) = canonicalize_if_exists(old_path)?
-                && let Some(planned_target) = canonical_planned.get(&canon_old)
-            {
-                aliased_old_paths
-                    .entry(planned_target.clone())
-                    .or_default()
-                    .push(old_path.clone());
-                continue;
-            }
-            if plan.errored_targets.contains(old_path) {
-                stale_actions.push(PreparedStaleAction::KeepErrored {
-                    path: old_path.clone(),
-                    entry: old_entry.clone(),
-                });
-                continue;
-            }
-            if old_entry.is_partial_json() {
-                let Some(existing) = read_optional_bytes(old_path)? else {
-                    stale_actions.push(PreparedStaleAction::DropMissing {
-                        path: old_path.clone(),
-                    });
-                    continue;
-                };
-                let errored_sections = plan
-                    .errored_json_sections
-                    .get(old_path)
-                    .unwrap_or(&empty_errored_sections);
-                let _dry_clean =
-                    clean_stale_json_sections(old_path, &existing, old_entry, errored_sections)?;
-                stale_actions.push(PreparedStaleAction::CleanPartialJson {
-                    path: old_path.clone(),
-                    old_entry: old_entry.clone(),
-                    errored_sections: errored_sections.clone(),
-                });
-                continue;
-            }
-
-            let current_bytes = match std::fs::read(old_path) {
-                Ok(bytes) => bytes,
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    stale_actions.push(PreparedStaleAction::DropMissing {
-                        path: old_path.clone(),
-                    });
-                    continue;
-                }
-                Err(source) => {
-                    return Err(GenerateError::ReadStaleFile {
-                        path: old_path.clone(),
-                        source,
-                    });
-                }
-            };
-            if sha256_hex(&current_bytes) == old_entry.content_hash {
-                stale_actions.push(PreparedStaleAction::DeleteStandalone {
-                    path: old_path.clone(),
-                });
-            } else {
-                // Keep the original entry in the manifest so #62 can detect and resolve Drift later.
-                stale_actions.push(PreparedStaleAction::KeepDrifted {
-                    path: old_path.clone(),
-                    entry: old_entry.clone(),
-                });
-            }
-        }
-    }
-
-    Ok(PreparedRun {
-        files: plan.files,
-        patches,
-        stale_actions,
-        aliased_old_paths,
-        warnings,
-        entry_errors: plan.entry_errors,
-    })
-}
-
-fn execute_prepared_run(
-    paths: &DaemonPaths,
-    machine: &MachineName,
-    prepared: PreparedRun,
-    boundaries: &[PathBuf],
-    committed_manifest: &mut StateManifest,
-    any_disk_change: &mut bool,
-) -> Result<GenerateReport, GenerateError> {
-    let mut written_files = Vec::with_capacity(prepared.files.len() + prepared.patches.len());
-    let mut written_canonical_paths = BTreeSet::new();
-    let mut removed_files = Vec::new();
-    let mut skipped_drifted = Vec::new();
-
-    for file in prepared.files {
-        ensure_parent_dir(&file.target_path)?;
-        write_native_atomic(&file.target_path, &file.contents, file.permissions)?;
-        *any_disk_change = true;
-        if let Some(canon) = canonicalize_if_exists(&file.target_path)? {
-            written_canonical_paths.insert(canon);
-        }
-        if let Some(aliases) = prepared.aliased_old_paths.get(&file.target_path) {
-            for alias in aliases {
-                committed_manifest.entries.remove(alias);
-            }
-        }
-
-        let entry = ManifestEntry {
-            harness: file.harness.as_str().to_owned(),
-            sources: file.sources,
-            content_hash: sha256_hex(&file.contents),
-            owned_sections: None,
-            owned_sub_entries: None,
-        };
-        written_files.push(file.target_path.clone());
-        committed_manifest.entries.insert(file.target_path, entry);
-    }
-
-    for prep in prepared.patches {
-        // Re-read right before merging and persisting to minimize the read-merge-write window.
-        let fresh_existing = read_optional_bytes(&prep.patch.target_path)?;
-        let merged = apply_json_patch(
-            fresh_existing.as_deref(),
-            &prep.patch,
-            prep.previous_entry.as_ref(),
-            &prep.errored_sections,
-        )?;
-
-        if merged.changed {
-            ensure_parent_dir(&prep.patch.target_path)?;
-            write_native_atomic(&prep.patch.target_path, &merged.bytes, merged.permissions)?;
-            *any_disk_change = true;
-            if let Some(canon) = canonicalize_if_exists(&prep.patch.target_path)? {
-                written_canonical_paths.insert(canon);
-            }
-            written_files.push(prep.patch.target_path.clone());
-        }
-        if let Some(aliases) = prepared.aliased_old_paths.get(&prep.patch.target_path) {
-            for alias in aliases {
-                committed_manifest.entries.remove(alias);
-            }
-        }
-
-        if !merged.drifted_stale_keys.is_empty() {
-            skipped_drifted.push(prep.patch.target_path.clone());
-        }
-        if merged.manifest_entry.owned_sections.is_some() {
-            committed_manifest
-                .entries
-                .insert(prep.patch.target_path, merged.manifest_entry);
-        } else {
-            committed_manifest.entries.remove(&prep.patch.target_path);
-        }
-    }
-
-    for action in prepared.stale_actions {
-        match action {
-            PreparedStaleAction::KeepErrored { path, entry } => {
-                committed_manifest.entries.insert(path, entry);
-            }
-            PreparedStaleAction::KeepDrifted { path, entry } => {
-                skipped_drifted.push(path.clone());
-                committed_manifest.entries.insert(path, entry);
-            }
-            PreparedStaleAction::DropMissing { path } => {
-                committed_manifest.entries.remove(&path);
-            }
-            PreparedStaleAction::CleanPartialJson {
-                path,
-                old_entry,
-                errored_sections,
-            } => {
-                // Re-read right before cleaning and persisting to minimize the read-merge-write window.
-                let Some(fresh_existing) = read_optional_bytes(&path)? else {
-                    committed_manifest.entries.remove(&path);
-                    continue;
-                };
-                let cleaned = clean_stale_json_sections(
-                    &path,
-                    &fresh_existing,
-                    &old_entry,
-                    &errored_sections,
-                )?;
-                if let Some(updated_bytes) = cleaned.updated_bytes {
-                    let permissions = stale_json_clean_permissions(
-                        &path,
-                        cleaned.remaining_entry.as_ref(),
-                        paths.home_dir(),
-                    );
-                    write_native_atomic(&path, &updated_bytes, permissions)?;
-                    *any_disk_change = true;
-                }
-                if !cleaned.drifted_keys.is_empty() {
-                    skipped_drifted.push(path.clone());
-                }
-                if let Some(remaining_entry) = cleaned.remaining_entry {
-                    committed_manifest.entries.insert(path, remaining_entry);
-                } else {
-                    committed_manifest.entries.remove(&path);
-                }
-            }
-            PreparedStaleAction::DeleteStandalone { path } => {
-                if let Some(canon) = canonicalize_if_exists(&path)?
-                    && written_canonical_paths.contains(&canon)
-                {
-                    committed_manifest.entries.remove(&path);
-                    continue;
-                }
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {
-                        *any_disk_change = true;
-                        committed_manifest.entries.remove(&path);
-                        removed_files.push(path.clone());
-                        prune_empty_parents(&path, boundaries);
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
-                        committed_manifest.entries.remove(&path);
-                    }
-                    Err(source) => {
-                        return Err(GenerateError::RemoveStaleFile { path, source });
-                    }
-                }
-            }
-        }
-    }
-
-    save_manifest(paths, committed_manifest)?;
-
-    Ok(GenerateReport {
-        machine: machine.clone(),
-        written_files,
-        removed_files,
-        skipped_drifted,
-        warnings: prepared.warnings,
-        entry_errors: prepared.entry_errors,
-    })
-}
-
 fn canonicalize_if_exists(path: &Path) -> Result<Option<PathBuf>, GenerateError> {
     match std::fs::canonicalize(path) {
         Ok(canonical) => Ok(Some(canonical)),
@@ -584,18 +266,6 @@ fn canonicalize_if_exists(path: &Path) -> Result<Option<PathBuf>, GenerateError>
             source,
         }),
     }
-}
-
-fn canonical_existing_targets<'a>(
-    paths: impl IntoIterator<Item = &'a PathBuf>,
-) -> Result<BTreeMap<PathBuf, PathBuf>, GenerateError> {
-    let mut out = BTreeMap::new();
-    for path in paths {
-        if let Some(canon) = canonicalize_if_exists(path)? {
-            out.entry(canon).or_insert_with(|| path.clone());
-        }
-    }
-    Ok(out)
 }
 
 fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), GenerateError> {
@@ -619,123 +289,6 @@ fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), Ge
     })
 }
 
-fn load_secrets(paths: &DaemonPaths) -> Result<(SecretMap, Vec<GenerateWarning>), GenerateError> {
-    use std::io::Read as _;
-
-    let mut secrets = SecretMap::new();
-    let env_path = paths.env_file_path();
-
-    let warnings = match std::fs::File::open(&env_path) {
-        Ok(mut file) => {
-            #[cfg(unix)]
-            let dotenv_warnings = match check_dotenv_permissions(&env_path, &file)? {
-                Some(warning) => vec![warning],
-                None => Vec::new(),
-            };
-            #[cfg(not(unix))]
-            let dotenv_warnings = Vec::new();
-            let mut raw = String::new();
-            file.read_to_string(&mut raw)
-                .map_err(|source| GenerateError::ReadDotenv {
-                    path: env_path.clone(),
-                    source,
-                })?;
-            let parsed = parse_dotenv(&raw).map_err(|source| GenerateError::ParseDotenv {
-                path: env_path,
-                source,
-            })?;
-            secrets.extend_dotenv(parsed);
-            dotenv_warnings
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(source) => {
-            return Err(GenerateError::ReadDotenv {
-                path: env_path,
-                source,
-            });
-        }
-    };
-
-    // Daemon process environment variables take precedence over the optional local `.env` file.
-    for (key, val) in std::env::vars_os() {
-        if let (Ok(k), Ok(v)) = (key.into_string(), val.into_string()) {
-            secrets.insert_env(k, v);
-        }
-    }
-
-    Ok((secrets, warnings))
-}
-
-#[cfg(unix)]
-fn check_dotenv_permissions(
-    path: &Path,
-    file: &std::fs::File,
-) -> Result<Option<GenerateWarning>, GenerateError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let meta = file
-        .metadata()
-        .map_err(|source| GenerateError::ReadDotenv {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Ok(Some(GenerateWarning::InsecureDotenvPermissions {
-            path: path.to_path_buf(),
-            mode,
-        }));
-    }
-    Ok(None)
-}
-
-fn validate_stale_manifest_paths(
-    prev: &StateManifest,
-    planned_file_paths: &BTreeSet<PathBuf>,
-    planned_patch_paths: &BTreeSet<PathBuf>,
-    boundaries: &[PathBuf],
-    partial_targets: &[PathBuf],
-) -> Result<(), GenerateError> {
-    for (old_path, old_entry) in &prev.entries {
-        if planned_file_paths.contains(old_path) || planned_patch_paths.contains(old_path) {
-            continue;
-        }
-        if old_entry.is_partial_json() {
-            if !partial_targets
-                .iter()
-                .any(|allowed| paths_lexically_equal(old_path, allowed))
-            {
-                return Err(GenerateError::StalePathOutsideNativeRoots {
-                    path: old_path.clone(),
-                });
-            }
-        } else {
-            let inside_boundary = boundaries
-                .iter()
-                .any(|boundary| is_strictly_within(old_path, boundary));
-            let is_shared_json = partial_targets
-                .iter()
-                .any(|allowed| paths_lexically_equal(old_path, allowed));
-            if !inside_boundary || is_shared_json {
-                return Err(GenerateError::StalePathOutsideNativeRoots {
-                    path: old_path.clone(),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn ensure_parent_dir(path: &Path) -> Result<(), GenerateError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| GenerateError::WriteNativeFile {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    Ok(())
-}
-
 fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, GenerateError> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -745,105 +298,6 @@ fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, GenerateError> {
             source,
         }),
     }
-}
-
-fn stale_json_clean_permissions(
-    path: &Path,
-    remaining_entry: Option<&ManifestEntry>,
-    home_dir: &Path,
-) -> FilePermissions {
-    let is_passthrough_mcp = passthrough_partial_json_targets(home_dir)
-        .iter()
-        .any(|allowed| paths_lexically_equal(path, allowed));
-    if remaining_entry.is_some() && !is_passthrough_mcp {
-        FilePermissions::UserOnly
-    } else {
-        FilePermissions::Default
-    }
-}
-
-fn write_native_atomic(
-    path: &Path,
-    contents: &[u8],
-    permissions: FilePermissions,
-) -> Result<(), GenerateError> {
-    write_bytes_atomic(path, contents, permissions).map_err(|source| {
-        GenerateError::WriteNativeFile {
-            path: path.to_path_buf(),
-            source,
-        }
-    })
-}
-
-fn resolve_atomic_write_target(path: &Path) -> std::io::Result<PathBuf> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path),
-        Ok(_) => Ok(path.to_path_buf()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(path.to_path_buf()),
-        Err(err) => Err(err),
-    }
-}
-
-fn write_bytes_atomic(
-    path: &Path,
-    contents: &[u8],
-    permissions: FilePermissions,
-) -> std::io::Result<()> {
-    use std::io::Write as _;
-
-    let target = resolve_atomic_write_target(path)?;
-    let parent = match target.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        Some(_) => Path::new("."),
-        None => {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "target path has no parent directory",
-            ));
-        }
-    };
-
-    #[cfg(unix)]
-    let (create_mode, preserve_mode) = {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let existing_mode = match std::fs::metadata(&target) {
-            Ok(meta) => Some(meta.permissions().mode() & 0o777),
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
-            Err(err) => return Err(err),
-        };
-        match (permissions, existing_mode) {
-            (FilePermissions::UserOnly, _) => (0o600, None),
-            // Keep temp file 0600 while writing, then restore existing mode via fchmod before rename.
-            (FilePermissions::Default, Some(mode)) => (0o600, Some(mode)),
-            (FilePermissions::Default, None) => (0o666, None),
-        }
-    };
-
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".zaino-tmp-");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(std::fs::Permissions::from_mode(create_mode));
-    }
-    #[cfg(not(unix))]
-    match permissions {
-        FilePermissions::Default | FilePermissions::UserOnly => {}
-    }
-
-    let mut tmp = builder.tempfile_in(parent)?;
-    tmp.as_file_mut().write_all(contents)?;
-    tmp.as_file().sync_all()?;
-    #[cfg(unix)]
-    if let Some(mode) = preserve_mode {
-        use std::os::unix::fs::PermissionsExt as _;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode))?;
-    }
-    tmp.persist(&target).map_err(|err| err.error)?;
-    Ok(())
 }
 
 fn load_manifest(path: &Path) -> Result<Option<StateManifest>, GenerateError> {
@@ -872,21 +326,5 @@ fn load_manifest(path: &Path) -> Result<Option<StateManifest>, GenerateError> {
             path: path.to_path_buf(),
             source,
         }),
-    }
-}
-
-fn prune_empty_parents(removed_file: &Path, boundaries: &[PathBuf]) {
-    let mut current = removed_file.parent();
-    while let Some(dir) = current {
-        if !boundaries
-            .iter()
-            .any(|boundary| is_strictly_within(dir, boundary))
-        {
-            break;
-        }
-        if std::fs::remove_dir(dir).is_err() {
-            break;
-        }
-        current = dir.parent();
     }
 }

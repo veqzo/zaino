@@ -109,6 +109,12 @@ pub enum StoreLoadError {
         /// Conflicting filesystem path.
         path: PathBuf,
     },
+    /// A symbolic link was encountered inside the Store.
+    #[error("symbolic link `{path}` is not allowed inside the store")]
+    SymlinkNotAllowed {
+        /// Offending symbolic link path.
+        path: PathBuf,
+    },
     /// Reading directory entries failed.
     #[error("failed to read directory `{path}`: {source}")]
     ReadDir {
@@ -259,10 +265,7 @@ fn load_markdown_dir(root: &Path, subdir: &str) -> Result<Vec<RawMarkdownEntry>,
             source,
         })?;
         let path = item.path();
-        let meta = std::fs::metadata(&path).map_err(|source| StoreLoadError::ReadFile {
-            path: path.clone(),
-            source,
-        })?;
+        let meta = metadata_no_symlink(&path)?;
         if !meta.is_file() || path.extension().and_then(OsStr::to_str) != Some("md") {
             continue;
         }
@@ -312,10 +315,7 @@ fn load_skills(dir: &Path) -> Result<Vec<SkillEntry>, StoreLoadError> {
             source,
         })?;
         let skill_dir = item.path();
-        let meta = std::fs::metadata(&skill_dir).map_err(|source| StoreLoadError::ReadDir {
-            path: skill_dir.clone(),
-            source,
-        })?;
+        let meta = metadata_no_symlink(&skill_dir)?;
         if !meta.is_dir() {
             continue;
         }
@@ -327,8 +327,20 @@ fn load_skills(dir: &Path) -> Result<Vec<SkillEntry>, StoreLoadError> {
 
         let store_path = format!("skills/{name}/SKILL.md");
         let skill_file = skill_dir.join("SKILL.md");
-        let raw = match std::fs::read_to_string(&skill_file) {
-            Ok(text) => text,
+        match std::fs::symlink_metadata(&skill_file) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(StoreLoadError::SymlinkNotAllowed { path: skill_file });
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(StoreLoadError::ReadFile {
+                    path: skill_file,
+                    source: std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "SKILL.md is not a regular file",
+                    ),
+                });
+            }
+            Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Err(StoreLoadError::MissingSkillFile { store_path });
             }
@@ -338,7 +350,12 @@ fn load_skills(dir: &Path) -> Result<Vec<SkillEntry>, StoreLoadError> {
                     source,
                 });
             }
-        };
+        }
+        let raw =
+            std::fs::read_to_string(&skill_file).map_err(|source| StoreLoadError::ReadFile {
+                path: skill_file,
+                source,
+            })?;
 
         let doc =
             parse_markdown_document(&raw).map_err(|source| StoreLoadError::ParseFrontmatter {
@@ -388,10 +405,7 @@ fn collect_supporting_files(
             source,
         })?;
         let path = item.path();
-        let meta = std::fs::metadata(&path).map_err(|source| StoreLoadError::ReadFile {
-            path: path.clone(),
-            source,
-        })?;
+        let meta = metadata_no_symlink(&path)?;
         if meta.is_dir() {
             collect_supporting_files(skill_root, &path, skill_name, out)?;
             continue;
@@ -438,8 +452,24 @@ pub(crate) fn ensure_store_root_exists(root_path: &Path) -> Result<(), StoreLoad
     }
 }
 
+pub(crate) fn metadata_no_symlink(path: &Path) -> Result<std::fs::Metadata, StoreLoadError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|source| StoreLoadError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(StoreLoadError::SymlinkNotAllowed {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(meta)
+}
+
 pub(crate) fn dir_exists_or_missing(dir: &Path) -> Result<bool, StoreLoadError> {
-    match std::fs::metadata(dir) {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(StoreLoadError::SymlinkNotAllowed {
+            path: dir.to_path_buf(),
+        }),
         Ok(meta) if meta.is_dir() => Ok(true),
         Ok(_) => Err(StoreLoadError::NotADirectory {
             path: dir.to_path_buf(),

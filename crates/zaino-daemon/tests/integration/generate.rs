@@ -699,3 +699,80 @@ fn stale_manifest_entry_outside_native_roots_errors_without_deleting_file() {
         "do not traverse\n"
     );
 }
+
+fn try_create_file_symlink(original: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link)?;
+        Ok(true)
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_file(original, link) {
+            Ok(()) => Ok(true),
+            // Creating symlinks on Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege (1314).
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[test]
+fn symlink_inside_store_fails_without_copying_target() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let outside_secret = tmp.path().join("outside-key.txt");
+    fs::write(&outside_secret, "SECRET-PRIVATE-KEY\n").expect("write outside secret");
+
+    let store = tmp.path().join(".zaino");
+    let skill_dir = store.join("skills").join("evil");
+    write_store_file(
+        &store,
+        "skills/evil/SKILL.md",
+        b"---\nname: evil\n---\n\n# Evil\n",
+    )
+    .expect("write evil skill");
+
+    let symlink_path = skill_dir.join("k");
+    if !try_create_file_symlink(&outside_secret, &symlink_path).expect("create symlink") {
+        // Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege to create symlinks in tests.
+        return;
+    }
+
+    let gen_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(!gen_out.status.success(), "generate must reject symlink");
+    let err = stderr_text(&gen_out);
+    assert!(
+        err.contains(&symlink_path.display().to_string()),
+        "stderr missing symlink path: {err}"
+    );
+    assert!(!err.contains("SECRET-PRIVATE-KEY"));
+    assert!(
+        !tmp.path()
+            .join(".claude")
+            .join("skills")
+            .join("evil")
+            .exists()
+    );
+    assert!(
+        !tmp.path()
+            .join(".gemini")
+            .join("config")
+            .join("skills")
+            .join("evil")
+            .exists()
+    );
+}

@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use zaino_config::{MarkdownStore, StoreLoadError, StoreRoot, init_store, load_markdown_store};
@@ -107,5 +107,115 @@ fn skill_directory_without_skill_md_fails_loudly() {
     assert!(matches!(
         err,
         StoreLoadError::MissingSkillFile { ref store_path } if store_path == "skills/broken/SKILL.md"
+    ));
+}
+
+fn try_symlink_file(original: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link)?;
+        Ok(true)
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_file(original, link) {
+            Ok(()) => Ok(true),
+            // Creating symlinks on Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege (1314).
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn try_symlink_dir(original: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link)?;
+        Ok(true)
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_dir(original, link) {
+            Ok(()) => Ok(true),
+            // Creating symlinks on Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege (1314).
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[test]
+fn rejects_file_and_loop_symlinks_inside_markdown_store() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let outside = tmp.path().join("outside-secret.key");
+    fs::write(&outside, "SECRET\n").expect("write outside secret");
+
+    // 1. Symlinked supporting file inside skills/x/
+    let root1 = StoreRoot::new(tmp.path().join("store-skill-file"));
+    init_store(&root1).expect("init store1");
+    let skill_dir = root1.as_path().join("skills").join("x");
+    fs::create_dir_all(&skill_dir).expect("mkdir skill");
+    fs::write(skill_dir.join("SKILL.md"), "# X\n").expect("write SKILL.md");
+    let link_file = skill_dir.join("k");
+    if !try_symlink_file(&outside, &link_file).expect("create supporting file symlink") {
+        return;
+    }
+    let err = load_markdown_store(&root1).expect_err("supporting file symlink must fail");
+    assert!(matches!(
+        err,
+        StoreLoadError::SymlinkNotAllowed { ref path } if path == &link_file
+    ));
+
+    // 2. Directory symlink loop inside skills/x/loop -> ..
+    let root2 = StoreRoot::new(tmp.path().join("store-skill-loop"));
+    init_store(&root2).expect("init store2");
+    let loop_skill = root2.as_path().join("skills").join("x");
+    fs::create_dir_all(&loop_skill).expect("mkdir loop skill");
+    fs::write(loop_skill.join("SKILL.md"), "# X\n").expect("write SKILL.md");
+    let loop_link = loop_skill.join("loop");
+    if !try_symlink_dir(Path::new(".."), &loop_link).expect("create directory loop symlink") {
+        return;
+    }
+    let loop_err = load_markdown_store(&root2).expect_err("directory symlink loop must fail");
+    assert!(matches!(
+        loop_err,
+        StoreLoadError::SymlinkNotAllowed { ref path } if path == &loop_link
+    ));
+
+    // 3. Symlinked SKILL.md and symlinked rule file.
+    let root3 = StoreRoot::new(tmp.path().join("store-skill-md"));
+    init_store(&root3).expect("init store3");
+    let sym_skill = root3.as_path().join("skills").join("sym");
+    fs::create_dir_all(&sym_skill).expect("mkdir sym skill");
+    let skill_md_link = sym_skill.join("SKILL.md");
+    if !try_symlink_file(&outside, &skill_md_link).expect("create SKILL.md symlink") {
+        return;
+    }
+    let skill_md_err = load_markdown_store(&root3).expect_err("symlinked SKILL.md must fail");
+    assert!(matches!(
+        skill_md_err,
+        StoreLoadError::SymlinkNotAllowed { ref path } if path == &skill_md_link
+    ));
+
+    let root4 = StoreRoot::new(tmp.path().join("store-rule-link"));
+    init_store(&root4).expect("init store4");
+    let rule_link = root4.as_path().join("rules").join("leak.md");
+    if !try_symlink_file(&outside, &rule_link).expect("create rule symlink") {
+        return;
+    }
+    let rule_err = load_markdown_store(&root4).expect_err("symlinked rule must fail");
+    assert!(matches!(
+        rule_err,
+        StoreLoadError::SymlinkNotAllowed { ref path } if path == &rule_link
     ));
 }

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 
 use serde_json::json;
 use tempfile::TempDir;
@@ -303,5 +304,112 @@ fn rejects_invalid_mcp_hooks_and_reserved_settings_keys() {
             source: StructuredStoreError::ReservedClaudeSettingKey { ref key, .. },
             ..
         } if key == "permissions"
+    ));
+}
+
+fn try_symlink_file(original: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link)?;
+        Ok(true)
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_file(original, link) {
+            Ok(()) => Ok(true),
+            // Creating symlinks on Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege (1314).
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn try_symlink_dir(original: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link)?;
+        Ok(true)
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_dir(original, link) {
+            Ok(()) => Ok(true),
+            // Creating symlinks on Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege (1314).
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[test]
+fn rejects_symlinks_in_structured_store_and_hook_scripts() {
+    let tmp = TempDir::new().expect("temp dir");
+    let outside = tmp.path().join("outside.txt");
+    fs::write(&outside, "secret\n").expect("write outside");
+
+    // 1. File symlink in hooks/scripts/
+    let root1 = StoreRoot::new(tmp.path().join("store-script-file"));
+    init_store(&root1).expect("init store1");
+    let script_link = root1
+        .as_path()
+        .join("hooks")
+        .join("scripts")
+        .join("evil.sh");
+    if !try_symlink_file(&outside, &script_link).expect("create script symlink") {
+        return;
+    }
+    let err1 = load_structured_store(&root1).expect_err("script symlink must fail");
+    assert!(matches!(
+        err1,
+        StoreLoadError::SymlinkNotAllowed { ref path } if path == &script_link
+    ));
+
+    // 2. Directory loop symlink in hooks/scripts/loop -> ..
+    let root2 = StoreRoot::new(tmp.path().join("store-script-loop"));
+    init_store(&root2).expect("init store2");
+    let loop_link = root2.as_path().join("hooks").join("scripts").join("loop");
+    if !try_symlink_dir(Path::new(".."), &loop_link).expect("create script loop symlink") {
+        return;
+    }
+    let err2 = load_structured_store(&root2).expect_err("script dir loop must fail");
+    assert!(matches!(
+        err2,
+        StoreLoadError::SymlinkNotAllowed { ref path } if path == &loop_link
+    ));
+
+    // 3. Symlinked mcp/<name>.toml
+    let root3 = StoreRoot::new(tmp.path().join("store-mcp-link"));
+    init_store(&root3).expect("init store3");
+    let mcp_link = root3.as_path().join("mcp").join("leak.toml");
+    if !try_symlink_file(&outside, &mcp_link).expect("create mcp symlink") {
+        return;
+    }
+    let err3 = load_structured_store(&root3).expect_err("mcp symlink must fail");
+    assert!(matches!(
+        err3,
+        StoreLoadError::SymlinkNotAllowed { ref path } if path == &mcp_link
+    ));
+
+    // 4. Symlinked settings.toml
+    let root4 = StoreRoot::new(tmp.path().join("store-settings-link"));
+    init_store(&root4).expect("init store4");
+    let settings_link = root4.as_path().join("settings.toml");
+    if !try_symlink_file(&outside, &settings_link).expect("create settings symlink") {
+        return;
+    }
+    let err4 = load_structured_store(&root4).expect_err("settings.toml symlink must fail");
+    assert!(matches!(
+        err4,
+        StoreLoadError::SymlinkNotAllowed { ref path } if path == &settings_link
     ));
 }

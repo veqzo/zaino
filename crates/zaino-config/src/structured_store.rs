@@ -12,7 +12,7 @@ use thiserror::Error;
 use crate::frontmatter::RoutingFilter;
 use crate::markdown_store::{
     MarkdownStore, StoreLoadError, dir_exists_or_missing, ensure_store_root_exists,
-    load_markdown_store, os_name_to_utf8, path_to_posix,
+    load_markdown_store, metadata_no_symlink, os_name_to_utf8, path_to_posix,
 };
 use crate::{MachineName, MachineNameError, StoreRoot};
 
@@ -481,10 +481,7 @@ where
             source,
         })?;
         let path = item.path();
-        let meta = std::fs::metadata(&path).map_err(|source| StoreLoadError::ReadFile {
-            path: path.clone(),
-            source,
-        })?;
+        let meta = metadata_no_symlink(&path)?;
         if !meta.is_file() || path.extension().and_then(OsStr::to_str) != Some("toml") {
             continue;
         }
@@ -536,10 +533,7 @@ fn collect_script_paths(
             source,
         })?;
         let path = item.path();
-        let meta = std::fs::metadata(&path).map_err(|source| StoreLoadError::ReadFile {
-            path: path.clone(),
-            source,
-        })?;
+        let meta = metadata_no_symlink(&path)?;
         if meta.is_dir() {
             collect_script_paths(root, &path, out)?;
         } else if meta.is_file() {
@@ -553,8 +547,13 @@ fn collect_script_paths(
 }
 
 fn load_settings_file(path: &Path) -> Result<Option<StoreSettings>, StoreLoadError> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(StoreLoadError::SymlinkNotAllowed {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(StoreLoadError::ReadFile {
@@ -562,7 +561,12 @@ fn load_settings_file(path: &Path) -> Result<Option<StoreSettings>, StoreLoadErr
                 source,
             });
         }
-    };
+    }
+
+    let raw = std::fs::read_to_string(path).map_err(|source| StoreLoadError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
 
     parse_settings_toml(&raw)
         .map(Some)

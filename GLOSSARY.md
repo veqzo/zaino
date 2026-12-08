@@ -56,6 +56,10 @@ _Avoid_: assignment, attachment, issue link
 The item of a **Session**'s or **Sub-agent**'s plan that the **Harness** marks as in progress.
 _Avoid_: task, todo, action
 
+**Session state**:
+What a **Session** does now, from the **Daemon**'s view: needs you, running, waiting for reply, error or idle.
+_Avoid_: status, phase
+
 **Session Progress**:
 The **Client** feature that shows what a **Session** is working on. It shows the current **Step** or the **Session** state when available, along with the linked **Ticket** if there is one.
 _Avoid_: Ticket and Step progress

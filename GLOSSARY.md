@@ -1,6 +1,6 @@
 # Zaino
 
-An agentic development environment that runs and orchestrates several coding agents, and manages their configuration across agents and devices.
+An agentic development environment that runs and orchestrates several coding agents, and manages their configuration across agents and **Machines**.
 
 ## Language
 
@@ -71,6 +71,10 @@ _Avoid_: plugin, bundle, skill pack
 **Drift**:
 A difference between the native **Agent config** files of a **Harness** and the files that the **ADE** generated for it, for example after a hand edit.
 _Avoid_: out of sync, mismatch
+
+**Machine**:
+A computer or container where a **Daemon** reads and writes native **Agent config**. Each Machine has a unique name.
+_Avoid_: device, host
 
 **Role**:
 A named job for an agent, for example planner, implementer, explorer or reviewer. It selects the subset of **Agent config** that loads for that job. It does not select a **Harness**; the active **Lineup** does.

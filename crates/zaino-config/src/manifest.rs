@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::MachineName;
 
 /// Current version of the persisted `state-manifest.json` schema.
-pub const STATE_MANIFEST_VERSION: u32 = 1;
+pub const STATE_MANIFEST_VERSION: u32 = 2;
 
 const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
 
@@ -81,22 +81,20 @@ pub struct ManifestEntry {
     /// Per-key canonical JSON SHA-256 digests when Zaino owns only a subset of keys in a shared JSON file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned_sections: Option<BTreeMap<String, String>>,
-    /// Per-hook handler references for Claude `settings.json`, keyed by hook stem name.
+    /// Per-section sub-entry metadata keyed by top-level JSON section key, then entry identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_hooks: Option<BTreeMap<String, ManifestHookRef>>,
+    pub owned_sub_entries: Option<BTreeMap<String, BTreeMap<String, ManifestSubEntry>>>,
 }
 
-/// Non-secret metadata identifying one generated Claude hook handler in `settings.json`.
+/// Harness-neutral metadata identifying one sub-entry inside an owned JSON section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManifestHookRef {
-    /// Hook event key in Claude `settings.json` (for example `"PreToolUse"`).
-    pub event: String,
-    /// Lowercase SHA-256 hex digest of the group's `matcher` string, if present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub matcher_hash: Option<String>,
-    /// Canonical JSON SHA-256 digest of the rendered handler object.
-    pub handler_hash: String,
-    /// Store-relative path of the hook definition (`"hooks/<name>.toml"`).
+pub struct ManifestSubEntry {
+    /// Opaque Harness-defined coordinates locating this entry within its section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locator: Vec<String>,
+    /// Canonical JSON SHA-256 digest of the rendered sub-entry object.
+    pub content_hash: String,
+    /// Store-relative path of the definition contributing this sub-entry.
     pub store_path: String,
 }
 
@@ -130,12 +128,18 @@ impl StateManifest {
 
     /// Parses and validates a [`StateManifest`] from JSON text.
     pub fn from_json_str(input: &str) -> Result<Self, ManifestError> {
-        let manifest: Self = serde_json::from_str(input)?;
-        if manifest.version != STATE_MANIFEST_VERSION {
+        #[derive(Deserialize)]
+        struct ManifestVersionProbe {
+            version: u32,
+        }
+
+        let probe: ManifestVersionProbe = serde_json::from_str(input)?;
+        if probe.version != STATE_MANIFEST_VERSION {
             return Err(ManifestError::UnsupportedVersion {
-                version: manifest.version,
+                version: probe.version,
             });
         }
+        let manifest: Self = serde_json::from_str(input)?;
         Ok(manifest)
     }
 

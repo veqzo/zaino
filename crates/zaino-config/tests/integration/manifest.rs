@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 use zaino_config::{
-    MachineName, ManifestEntry, ManifestError, ManifestHookRef, STATE_MANIFEST_VERSION,
+    MachineName, ManifestEntry, ManifestError, ManifestSubEntry, STATE_MANIFEST_VERSION,
     StateManifest, canonical_json_hash, sha256_hex,
 };
 
@@ -41,7 +41,7 @@ fn state_manifest_json_round_trips_and_rejects_unsupported_version() {
             sources: vec!["rules/01-core.md".to_owned(), "rules/02-rust.md".to_owned()],
             content_hash: sha256_hex(b"hello"),
             owned_sections: None,
-            claude_hooks: None,
+            owned_sub_entries: None,
         },
     );
     manifest.entries.insert(
@@ -54,14 +54,16 @@ fn state_manifest_json_round_trips_and_rejects_unsupported_version() {
                 "mcpServers".to_owned(),
                 sha256_hex(b"{}"),
             )])),
-            claude_hooks: Some(BTreeMap::from([(
-                "guard".to_owned(),
-                ManifestHookRef {
-                    event: "PreToolUse".to_owned(),
-                    matcher_hash: Some(sha256_hex(b"Bash|PowerShell")),
-                    handler_hash: sha256_hex(b"{}"),
-                    store_path: "hooks/guard.toml".to_owned(),
-                },
+            owned_sub_entries: Some(BTreeMap::from([(
+                "hooks".to_owned(),
+                BTreeMap::from([(
+                    "guard".to_owned(),
+                    ManifestSubEntry {
+                        locator: vec!["PreToolUse".to_owned(), sha256_hex(b"Bash|PowerShell")],
+                        content_hash: sha256_hex(b"{}"),
+                        store_path: "hooks/guard.toml".to_owned(),
+                    },
+                )]),
             )])),
         },
     );
@@ -86,10 +88,37 @@ fn state_manifest_json_round_trips_and_rejects_unsupported_version() {
             .is_partial_json()
     );
 
-    let future = encoded.replacen("\"version\": 1", "\"version\": 99", 1);
+    let future = encoded.replacen("\"version\": 2", "\"version\": 99", 1);
     let err = StateManifest::from_json_str(&future).expect_err("unsupported version must fail");
     assert!(matches!(
         err,
         ManifestError::UnsupportedVersion { version: 99 }
+    ));
+
+    // Version 1 manifest (including legacy `claude_hooks` field) reports UnsupportedVersion { version: 1 }.
+    let legacy_v1 = json!({
+        "version": 1,
+        "machine": "workstation",
+        "entries": {
+            "/tmp/home/.claude/settings.json": {
+                "harness": "claude",
+                "sources": ["hooks/guard.toml"],
+                "content_hash": sha256_hex(b"{}"),
+                "owned_sections": { "hooks": sha256_hex(b"{}") },
+                "claude_hooks": {
+                    "guard": {
+                        "event": "PreToolUse",
+                        "handler_hash": sha256_hex(b"{}"),
+                        "store_path": "hooks/guard.toml"
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let v1_err = StateManifest::from_json_str(&legacy_v1).expect_err("v1 must report unsupported");
+    assert!(matches!(
+        v1_err,
+        ManifestError::UnsupportedVersion { version: 1 }
     ));
 }

@@ -625,7 +625,7 @@ fn partial_json_ownership_preserves_unrelated_keys_and_never_deletes_shared_file
             sources: vec!["settings.toml".to_owned()],
             content_hash: sha256_hex(b"{}"),
             owned_sections: Some(BTreeMap::from([("keep".to_owned(), sha256_hex(b"true"))])),
-            claude_hooks: None,
+            owned_sub_entries: None,
         },
     );
     fs::write(
@@ -657,7 +657,7 @@ fn partial_json_ownership_preserves_unrelated_keys_and_never_deletes_shared_file
             sources: vec!["settings.toml".to_owned()],
             content_hash: sha256_hex(&settings_bytes),
             owned_sections: None,
-            claude_hooks: None,
+            owned_sub_entries: None,
         },
     );
     fs::write(

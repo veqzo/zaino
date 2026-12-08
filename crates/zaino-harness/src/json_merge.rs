@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 use thiserror::Error;
-use zaino_config::{
-    ManifestEntry, ManifestError, ManifestHookRef, canonical_json_hash, sha256_hex,
-};
+use zaino_config::{ManifestEntry, ManifestError, ManifestSubEntry, canonical_json_hash};
 
 use crate::{FilePermissions, Harness, PlannedFile};
 
@@ -22,9 +20,9 @@ pub enum SectionCarryover {
         /// Whether preserving any sub-key requires `FilePermissions::UserOnly`.
         requires_user_only: bool,
     },
-    /// Preserves failed Claude hook handlers inside `settings.json`'s `hooks` object.
-    ClaudeHooks {
-        /// Failed hook identifier -> Store-relative source path.
+    /// Preserves failed sub-entries handled by a Harness-specific adapter inside a structured section.
+    HarnessSubEntries {
+        /// Failed entry identifier -> Store-relative source path.
         entries: BTreeMap<String, String>,
     },
 }
@@ -32,8 +30,8 @@ pub enum SectionCarryover {
 /// Carryover metadata attached to a [`PlannedJsonPatch`] for partial failure recovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PatchCarryover {
-    /// Validated Claude hook handler metadata to persist in `state-manifest.json`.
-    pub claude_hooks: BTreeMap<String, ManifestHookRef>,
+    /// Validated per-section sub-entry metadata to persist in `state-manifest.json`.
+    pub owned_sub_entries: BTreeMap<String, BTreeMap<String, ManifestSubEntry>>,
     /// Per-section sub-entry carryover instructions.
     pub sections: BTreeMap<String, SectionCarryover>,
     /// Store-relative source paths for whole top-level keys listed in `errored_sections`.
@@ -183,7 +181,7 @@ struct PatchMergeState {
     drifted_stale_keys: Vec<String>,
     hash_projection: Map<String, Value>,
     effective_sources: BTreeSet<String>,
-    effective_claude_hooks: BTreeMap<String, ManifestHookRef>,
+    effective_sub_entries: BTreeMap<String, BTreeMap<String, ManifestSubEntry>>,
     effective_permissions: FilePermissions,
     removed_any_stale: bool,
 }
@@ -197,7 +195,7 @@ impl PatchMergeState {
             drifted_stale_keys: Vec::new(),
             hash_projection: Map::new(),
             effective_sources: patch.sources.iter().cloned().collect(),
-            effective_claude_hooks: patch.carryover.claude_hooks.clone(),
+            effective_sub_entries: patch.carryover.owned_sub_entries.clone(),
             effective_permissions: patch.permissions,
             removed_any_stale: false,
         }
@@ -206,6 +204,7 @@ impl PatchMergeState {
     fn resolve_carryovers(
         &mut self,
         target_path: &Path,
+        harness: Harness,
         existing_root: &Map<String, Value>,
         previous_entry: Option<&ManifestEntry>,
         carryover: &PatchCarryover,
@@ -240,42 +239,24 @@ impl PatchMergeState {
                         }
                     }
                 }
-                SectionCarryover::ClaudeHooks { entries } => {
-                    let Some(prev_hooks) =
-                        previous_entry.and_then(|entry| entry.claude_hooks.as_ref())
-                    else {
-                        continue;
+                SectionCarryover::HarnessSubEntries { entries } => {
+                    let prev_section = previous_entry
+                        .and_then(|entry| entry.owned_sub_entries.as_ref())
+                        .and_then(|map| map.get(section_key));
+                    let carried = match harness {
+                        Harness::Claude => crate::claude::carry_over_hooks(
+                            target_path,
+                            existing_root,
+                            prev_section,
+                            entries,
+                            &mut self.resolved_sections,
+                            &mut self.effective_sub_entries,
+                            &mut self.effective_sources,
+                        )?,
+                        Harness::Agy => false,
                     };
-                    let Some(existing_hooks_obj) =
-                        existing_root.get("hooks").and_then(Value::as_object)
-                    else {
-                        continue;
-                    };
-                    for (hook_name, source_path) in entries {
-                        let Some(hook_ref) = prev_hooks.get(hook_name) else {
-                            continue;
-                        };
-                        let Some((matcher, handler)) =
-                            find_existing_claude_hook(target_path, existing_hooks_obj, hook_ref)?
-                        else {
-                            continue;
-                        };
-                        let target_val = self
-                            .resolved_sections
-                            .entry(section_key.clone())
-                            .or_insert_with(|| Value::Object(Map::new()));
-                        if let Value::Object(hooks_obj) = target_val {
-                            insert_claude_hook(
-                                hooks_obj,
-                                &hook_ref.event,
-                                matcher.as_deref(),
-                                handler,
-                            );
-                            self.effective_claude_hooks
-                                .insert(hook_name.clone(), hook_ref.clone());
-                            self.effective_sources.insert(source_path.clone());
-                            self.effective_permissions = FilePermissions::UserOnly;
-                        }
+                    if carried {
+                        self.effective_permissions = FilePermissions::UserOnly;
                     }
                 }
             }
@@ -307,13 +288,17 @@ impl PatchMergeState {
                 if let Some(err_sources) = patch.carryover.errored_section_sources.get(old_key) {
                     self.effective_sources.extend(err_sources.iter().cloned());
                 }
-                if old_key == "hooks"
-                    && self.effective_claude_hooks.is_empty()
-                    && let Some(prev_hooks) =
-                        previous_entry.and_then(|entry| entry.claude_hooks.as_ref())
+                if let Some(prev_sub) = previous_entry
+                    .and_then(|entry| entry.owned_sub_entries.as_ref())
+                    .and_then(|map| map.get(old_key))
                 {
-                    self.effective_claude_hooks
-                        .extend(prev_hooks.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    let entry_map = self
+                        .effective_sub_entries
+                        .entry(old_key.clone())
+                        .or_default();
+                    if entry_map.is_empty() {
+                        entry_map.extend(prev_sub.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    }
                 }
                 continue;
             }
@@ -350,6 +335,7 @@ pub fn apply_json_patch(
 
     state.resolve_carryovers(
         &patch.target_path,
+        patch.harness,
         &existing_root,
         previous_entry,
         &patch.carryover,
@@ -371,6 +357,8 @@ pub fn apply_json_patch(
     let content_hash = hash_value(&patch.target_path, &Value::Object(state.hash_projection))?;
     let bytes = serialize_pretty_json(&patch.target_path, &Value::Object(state.root_obj))?;
 
+    let owned_sub_entries =
+        (!state.effective_sub_entries.is_empty()).then_some(state.effective_sub_entries);
     Ok(JsonMergeResult {
         bytes,
         manifest_entry: ManifestEntry {
@@ -378,8 +366,7 @@ pub fn apply_json_patch(
             sources: state.effective_sources.into_iter().collect(),
             content_hash,
             owned_sections: (!state.owned_sections.is_empty()).then_some(state.owned_sections),
-            claude_hooks: (!state.effective_claude_hooks.is_empty())
-                .then_some(state.effective_claude_hooks),
+            owned_sub_entries,
         },
         drifted_stale_keys: state.drifted_stale_keys,
         permissions: state.effective_permissions,
@@ -451,73 +438,6 @@ pub fn apply_standalone_json_carryover(
     }))
 }
 
-fn find_existing_claude_hook(
-    path: &Path,
-    existing_hooks: &Map<String, Value>,
-    hook_ref: &ManifestHookRef,
-) -> Result<Option<(Option<String>, Value)>, JsonMergeError> {
-    let Some(groups) = existing_hooks
-        .get(&hook_ref.event)
-        .and_then(Value::as_array)
-    else {
-        return Ok(None);
-    };
-    for group in groups {
-        let Some(group_obj) = group.as_object() else {
-            continue;
-        };
-        let matcher = group_obj
-            .get("matcher")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let matcher_hash = matcher.as_deref().map(|m| sha256_hex(m.as_bytes()));
-        if matcher_hash != hook_ref.matcher_hash {
-            continue;
-        }
-        let Some(handlers) = group_obj.get("hooks").and_then(Value::as_array) else {
-            continue;
-        };
-        for handler in handlers {
-            if hash_value(path, handler)? == hook_ref.handler_hash {
-                return Ok(Some((matcher, handler.clone())));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn insert_claude_hook(
-    hooks_obj: &mut Map<String, Value>,
-    event: &str,
-    matcher: Option<&str>,
-    handler: Value,
-) {
-    let groups_val = hooks_obj
-        .entry(event.to_owned())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let Value::Array(groups) = groups_val else {
-        return;
-    };
-    for group in groups.iter_mut() {
-        let Some(group_obj) = group.as_object_mut() else {
-            continue;
-        };
-        let existing_matcher = group_obj.get("matcher").and_then(Value::as_str);
-        if existing_matcher == matcher
-            && let Some(Value::Array(handlers)) = group_obj.get_mut("hooks")
-        {
-            handlers.push(handler);
-            return;
-        }
-    }
-    let mut new_group = Map::new();
-    if let Some(m) = matcher {
-        new_group.insert("matcher".to_owned(), Value::String(m.to_owned()));
-    }
-    new_group.insert("hooks".to_owned(), Value::Array(vec![handler]));
-    groups.push(Value::Object(new_group));
-}
-
 /// Removes non-drifted stale owned keys from a shared JSON file without ever deleting the file itself.
 pub fn clean_stale_json_sections(
     path: &Path,
@@ -559,17 +479,20 @@ pub fn clean_stale_json_sections(
     let remaining_entry = if remaining_sections.is_empty() {
         None
     } else {
-        let claude_hooks = if remaining_sections.contains_key("hooks") {
-            old_entry.claude_hooks.clone()
-        } else {
-            None
-        };
+        let owned_sub_entries = old_entry.owned_sub_entries.as_ref().and_then(|map| {
+            let kept: BTreeMap<String, BTreeMap<String, ManifestSubEntry>> = map
+                .iter()
+                .filter(|(section_key, _)| remaining_sections.contains_key(*section_key))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            (!kept.is_empty()).then_some(kept)
+        });
         Some(ManifestEntry {
             harness: old_entry.harness.clone(),
             sources: old_entry.sources.clone(),
             content_hash: old_entry.content_hash.clone(),
             owned_sections: Some(remaining_sections),
-            claude_hooks,
+            owned_sub_entries,
         })
     };
 
@@ -594,7 +517,7 @@ fn parse_json_object(path: &Path, bytes: &[u8]) -> Result<Map<String, Value>, Js
     }
 }
 
-fn hash_value(path: &Path, value: &Value) -> Result<String, JsonMergeError> {
+pub(crate) fn hash_value(path: &Path, value: &Value) -> Result<String, JsonMergeError> {
     canonical_json_hash(value).map_err(|source| JsonMergeError::ManifestHash {
         path: path.to_path_buf(),
         source,

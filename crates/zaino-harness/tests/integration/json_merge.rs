@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use zaino_config::{ManifestHookRef, canonical_json_hash, sha256_hex};
+use zaino_config::{ManifestSubEntry, canonical_json_hash, sha256_hex};
 use zaino_harness::{
     FilePermissions, GenerationPlan, Harness, JsonMergeError, PatchCarryover, PlannedFile,
     PlannedJsonPatch, SectionCarryover, StandaloneJsonCarryover, apply_json_patch,
@@ -236,24 +236,26 @@ fn apply_json_patch_carries_over_failed_map_keys_and_claude_hooks() {
     let second_hook = json!({ "type": "command", "command": "echo b-1" });
     let first_hook_hash = canonical_json_hash(&first_hook).expect("hash hook a");
     let second_hook_hash = canonical_json_hash(&second_hook).expect("hash hook b");
-    let matcher_hash = Some(sha256_hex(b"Bash|PowerShell"));
+    let matcher_hash = sha256_hex(b"Bash|PowerShell");
 
     let mut initial_carryover = PatchCarryover::default();
-    initial_carryover.claude_hooks.insert(
+    let initial_hooks = initial_carryover
+        .owned_sub_entries
+        .entry("hooks".to_owned())
+        .or_default();
+    initial_hooks.insert(
         "01-a".to_owned(),
-        ManifestHookRef {
-            event: "PreToolUse".to_owned(),
-            matcher_hash: matcher_hash.clone(),
-            handler_hash: first_hook_hash,
+        ManifestSubEntry {
+            locator: vec!["PreToolUse".to_owned(), matcher_hash.clone()],
+            content_hash: first_hook_hash,
             store_path: "hooks/01-a.toml".to_owned(),
         },
     );
-    initial_carryover.claude_hooks.insert(
+    initial_hooks.insert(
         "02-b".to_owned(),
-        ManifestHookRef {
-            event: "PreToolUse".to_owned(),
-            matcher_hash: matcher_hash.clone(),
-            handler_hash: second_hook_hash.clone(),
+        ManifestSubEntry {
+            locator: vec!["PreToolUse".to_owned(), matcher_hash.clone()],
+            content_hash: second_hook_hash.clone(),
             store_path: "hooks/02-b.toml".to_owned(),
         },
     );
@@ -286,15 +288,18 @@ fn apply_json_patch_carries_over_failed_map_keys_and_claude_hooks() {
     // Second run: A updates, B fails in both `env` and `hooks`.
     let hook_a_v2 = json!({ "type": "command", "command": "echo a-2" });
     let mut second_carryover = PatchCarryover::default();
-    second_carryover.claude_hooks.insert(
-        "01-a".to_owned(),
-        ManifestHookRef {
-            event: "PreToolUse".to_owned(),
-            matcher_hash,
-            handler_hash: canonical_json_hash(&hook_a_v2).expect("hash hook a v2"),
-            store_path: "hooks/01-a.toml".to_owned(),
-        },
-    );
+    second_carryover
+        .owned_sub_entries
+        .entry("hooks".to_owned())
+        .or_default()
+        .insert(
+            "01-a".to_owned(),
+            ManifestSubEntry {
+                locator: vec!["PreToolUse".to_owned(), matcher_hash],
+                content_hash: canonical_json_hash(&hook_a_v2).expect("hash hook a v2"),
+                store_path: "hooks/01-a.toml".to_owned(),
+            },
+        );
     second_carryover.sections.insert(
         "env".to_owned(),
         SectionCarryover::MapKeys {
@@ -304,7 +309,7 @@ fn apply_json_patch_carries_over_failed_map_keys_and_claude_hooks() {
     );
     second_carryover.sections.insert(
         "hooks".to_owned(),
-        SectionCarryover::ClaudeHooks {
+        SectionCarryover::HarnessSubEntries {
             entries: BTreeMap::from([("02-b".to_owned(), "hooks/02-b.toml".to_owned())]),
         },
     );
@@ -356,10 +361,11 @@ fn apply_json_patch_carries_over_failed_map_keys_and_claude_hooks() {
     assert_eq!(
         second
             .manifest_entry
-            .claude_hooks
+            .owned_sub_entries
             .as_ref()
+            .and_then(|s| s.get("hooks"))
             .and_then(|h| h.get("02-b"))
-            .map(|r| r.handler_hash.as_str()),
+            .map(|r| r.content_hash.as_str()),
         Some(second_hook_hash.as_str())
     );
 }
@@ -486,7 +492,7 @@ fn apply_json_patch_and_stale_clean_preserve_user_key_order_and_floats() {
             "owned".to_owned(),
             canonical_json_hash(&json!(true)).expect("hash owned"),
         )])),
-        claude_hooks: None,
+        owned_sub_entries: None,
     };
     let cleaned =
         clean_stale_json_sections(&stale_target, seeded_with_owned, &entry, &BTreeSet::new())
@@ -548,7 +554,7 @@ fn debug_implementations_redact_substituted_contents() {
             "env".to_owned(),
             canonical_json_hash(&json!({ "TOK": fixture_val_three })).expect("hash"),
         )])),
-        claude_hooks: None,
+        owned_sub_entries: None,
     };
     let disk_with_secret = serde_json::to_vec(&json!({
         "env": { "TOK": fixture_val_three },

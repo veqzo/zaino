@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use zaino_config::{
-    DotenvError, MachineName, ManifestEntry, ManifestError, SecretMap, StateManifest,
-    StoreLoadError, load_store, parse_dotenv, sha256_hex,
+    DotenvError, MachineName, ManifestEntry, ManifestError, STATE_MANIFEST_VERSION, SecretMap,
+    StateManifest, StoreLoadError, load_store, parse_dotenv, sha256_hex,
 };
 use zaino_harness::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationWarning,
@@ -439,7 +439,7 @@ fn execute_prepared_run(
             sources: file.sources,
             content_hash: sha256_hex(&file.contents),
             owned_sections: None,
-            claude_hooks: None,
+            owned_sub_entries: None,
         };
         written_files.push(file.target_path.clone());
         committed_manifest.entries.insert(file.target_path, entry);
@@ -829,12 +829,22 @@ fn load_manifest(path: &Path) -> Result<Option<StateManifest>, GenerateError> {
             });
         }
     };
-    StateManifest::from_json_str(&raw)
-        .map(Some)
-        .map_err(|source| GenerateError::ParseManifest {
+    match StateManifest::from_json_str(&raw) {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(ManifestError::UnsupportedVersion { version }) if version < STATE_MANIFEST_VERSION => {
+            tracing::info!(
+                path = %path.display(),
+                found_version = version,
+                current_version = STATE_MANIFEST_VERSION,
+                "treating legacy state manifest version as empty baseline"
+            );
+            Ok(None)
+        }
+        Err(source) => Err(GenerateError::ParseManifest {
             path: path.to_path_buf(),
             source,
-        })
+        }),
+    }
 }
 
 fn prune_empty_parents(removed_file: &Path, boundaries: &[PathBuf]) {

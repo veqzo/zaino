@@ -636,7 +636,7 @@ fn stale_manifest_entry_outside_native_roots_errors_without_deleting_file() {
             sources: vec!["rules/forged.md".to_owned()],
             content_hash: sha256_hex(b"do not delete\n"),
             owned_sections: None,
-            claude_hooks: None,
+            owned_sub_entries: None,
         },
     );
     fs::write(
@@ -675,7 +675,7 @@ fn stale_manifest_entry_outside_native_roots_errors_without_deleting_file() {
             sources: vec!["rules/traversal.md".to_owned()],
             content_hash: sha256_hex(b"do not traverse\n"),
             owned_sections: None,
-            claude_hooks: None,
+            owned_sub_entries: None,
         },
     );
     fs::write(
@@ -874,4 +874,75 @@ fn case_only_rename_preserves_new_file_on_host_filesystem() {
             .expect("parse manifest3");
     assert!(manifest3.entries.contains_key(&claude_caps));
     assert!(!manifest3.entries.contains_key(&claude_lower));
+}
+
+#[test]
+fn legacy_v1_manifest_upgrades_as_fresh_while_future_version_fails() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(&store, "rules/fresh.md", b"# Fresh\n").expect("write rule");
+
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    let manifest_path = data_dir.join("state-manifest.json");
+    fs::write(
+        &manifest_path,
+        r#"{
+  "version": 1,
+  "machine": "workstation",
+  "entries": {
+    "/tmp/old.md": {
+      "harness": "claude",
+      "sources": ["rules/old.md"],
+      "content_hash": "deadbeef",
+      "claude_hooks": {}
+    }
+  }
+}
+"#,
+    )
+    .expect("write legacy v1 manifest");
+
+    let upgrade_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate on v1 manifest");
+    assert!(
+        upgrade_out.status.success(),
+        "{}",
+        stderr_text(&upgrade_out)
+    );
+    let upgraded =
+        StateManifest::from_json_str(&fs::read_to_string(&manifest_path).expect("read upgraded"))
+            .expect("parse upgraded manifest");
+    assert_eq!(upgraded.version, zaino_config::STATE_MANIFEST_VERSION);
+    assert!(
+        upgraded
+            .entries
+            .contains_key(&tmp.path().join(".claude").join("rules").join("fresh.md"))
+    );
+
+    let future_json = fs::read_to_string(&manifest_path)
+        .expect("read manifest")
+        .replacen(
+            &format!("\"version\": {}", zaino_config::STATE_MANIFEST_VERSION),
+            "\"version\": 99",
+            1,
+        );
+    fs::write(&manifest_path, future_json).expect("write v99 manifest");
+    let future_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate on v99 manifest");
+    assert!(
+        !future_out.status.success(),
+        "future manifest version must fail"
+    );
+    assert!(stderr_text(&future_out).contains("99"));
 }

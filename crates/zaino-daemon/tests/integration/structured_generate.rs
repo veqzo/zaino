@@ -1447,3 +1447,70 @@ fn mid_run_write_failure_saves_partial_manifest_for_written_files() {
     );
     assert!(!manifest.entries.contains_key(&claude_blocked));
 }
+
+fn collect_temp_artifacts(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with(".zaino-tmp-")
+        {
+            found.push(path.clone());
+        }
+        if path.is_dir() {
+            collect_temp_artifacts(&path, found);
+        }
+    }
+}
+
+#[test]
+fn atomic_writes_leave_no_temp_files_on_success_or_failed_persist() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_file(&store, "rules/01-ok.md", b"# OK\n").expect("write rule");
+    write_file(&store, "mcp/demo.toml", b"command = \"npx\"\n").expect("write mcp");
+    write_file(
+        &store,
+        "settings.toml",
+        b"[claude]\nmodel = \"sonnet\"\n[agy]\ntheme = \"dark\"\n",
+    )
+    .expect("write settings");
+
+    let ok_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run clean generate");
+    assert!(ok_out.status.success(), "{}", stderr_text(&ok_out));
+
+    let mut stray_after_ok = Vec::new();
+    collect_temp_artifacts(tmp.path(), &mut stray_after_ok);
+    assert_eq!(stray_after_ok, Vec::<std::path::PathBuf>::new());
+
+    // Add a blocked target so atomic persist fails and verify no .zaino-tmp-* leaks.
+    write_file(&store, "rules/02-blocked.md", b"# Blocked\n").expect("write blocked rule");
+    let blocked_dir = tmp
+        .path()
+        .join(".claude")
+        .join("rules")
+        .join("02-blocked.md");
+    fs::create_dir_all(&blocked_dir).expect("mkdir blocked dir");
+    fs::write(blocked_dir.join("blocker.txt"), b"keep").expect("write blocker");
+
+    let fail_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run failing generate");
+    assert!(!fail_out.status.success());
+
+    let mut stray_after_fail = Vec::new();
+    collect_temp_artifacts(tmp.path(), &mut stray_after_fail);
+    assert_eq!(stray_after_fail, Vec::<std::path::PathBuf>::new());
+}

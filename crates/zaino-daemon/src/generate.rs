@@ -11,10 +11,9 @@ use zaino_config::{
 };
 use zaino_harness::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationWarning,
-    HarnessGenerationError, JsonMergeError, JsonMergeResult, PlannedFile, StaleJsonCleanResult,
-    TargetPlatform, allowed_partial_json_targets, apply_json_patch,
-    apply_standalone_json_carryover, clean_stale_json_sections, native_cleanup_boundaries,
-    plan_generation,
+    HarnessGenerationError, JsonMergeError, PlannedFile, PlannedJsonPatch, TargetPlatform,
+    allowed_partial_json_targets, apply_json_patch, apply_standalone_json_carryover,
+    clean_stale_json_sections, native_cleanup_boundaries, plan_generation,
 };
 
 use crate::paths::{DaemonPaths, is_strictly_within, paths_lexically_equal};
@@ -141,8 +140,9 @@ pub enum GenerateError {
 }
 
 struct PreparedJsonPatch {
-    target_path: PathBuf,
-    merged: JsonMergeResult,
+    patch: PlannedJsonPatch,
+    previous_entry: Option<ManifestEntry>,
+    errored_sections: BTreeSet<String>,
 }
 
 enum PreparedStaleAction {
@@ -159,7 +159,8 @@ enum PreparedStaleAction {
     },
     CleanPartialJson {
         path: PathBuf,
-        cleaned: StaleJsonCleanResult,
+        old_entry: ManifestEntry,
+        errored_sections: BTreeSet<String>,
     },
     DeleteStandalone {
         path: PathBuf,
@@ -281,10 +282,11 @@ fn prepare_run(
             .unwrap_or(&empty_errored_sections);
 
         let existing = read_optional_bytes(&patch.target_path)?;
-        let merged = apply_json_patch(existing.as_deref(), &patch, prev_entry, errored_sections)?;
+        let _dry_run = apply_json_patch(existing.as_deref(), &patch, prev_entry, errored_sections)?;
         patches.push(PreparedJsonPatch {
-            target_path: patch.target_path,
-            merged,
+            patch,
+            previous_entry: prev_entry.cloned(),
+            errored_sections: errored_sections.clone(),
         });
     }
 
@@ -326,11 +328,12 @@ fn prepare_run(
                     .errored_json_sections
                     .get(old_path)
                     .unwrap_or(&empty_errored_sections);
-                let cleaned =
+                let _dry_clean =
                     clean_stale_json_sections(old_path, &existing, old_entry, errored_sections)?;
                 stale_actions.push(PreparedStaleAction::CleanPartialJson {
                     path: old_path.clone(),
-                    cleaned,
+                    old_entry: old_entry.clone(),
+                    errored_sections: errored_sections.clone(),
                 });
                 continue;
             }
@@ -389,7 +392,7 @@ fn execute_prepared_run(
 
     for file in prepared.files {
         ensure_parent_dir(&file.target_path)?;
-        write_file_with_permissions(&file.target_path, &file.contents, file.permissions)?;
+        write_native_atomic(&file.target_path, &file.contents, file.permissions)?;
         *any_disk_change = true;
         if let Ok(canon) = std::fs::canonicalize(&file.target_path) {
             written_canonical_paths.insert(canon);
@@ -412,34 +415,39 @@ fn execute_prepared_run(
     }
 
     for prep in prepared.patches {
-        if prep.merged.changed {
-            ensure_parent_dir(&prep.target_path)?;
-            write_file_with_permissions(
-                &prep.target_path,
-                &prep.merged.bytes,
-                prep.merged.permissions,
-            )?;
+        // Re-read right before merging and persisting to minimize the read-merge-write window.
+        let fresh_existing = read_optional_bytes(&prep.patch.target_path)?;
+        let merged = apply_json_patch(
+            fresh_existing.as_deref(),
+            &prep.patch,
+            prep.previous_entry.as_ref(),
+            &prep.errored_sections,
+        )?;
+
+        if merged.changed {
+            ensure_parent_dir(&prep.patch.target_path)?;
+            write_native_atomic(&prep.patch.target_path, &merged.bytes, merged.permissions)?;
             *any_disk_change = true;
-            if let Ok(canon) = std::fs::canonicalize(&prep.target_path) {
+            if let Ok(canon) = std::fs::canonicalize(&prep.patch.target_path) {
                 written_canonical_paths.insert(canon);
             }
-            written_files.push(prep.target_path.clone());
+            written_files.push(prep.patch.target_path.clone());
         }
-        if let Some(aliases) = prepared.aliased_old_paths.get(&prep.target_path) {
+        if let Some(aliases) = prepared.aliased_old_paths.get(&prep.patch.target_path) {
             for alias in aliases {
                 committed_manifest.entries.remove(alias);
             }
         }
 
-        if !prep.merged.drifted_stale_keys.is_empty() {
-            skipped_drifted.push(prep.target_path.clone());
+        if !merged.drifted_stale_keys.is_empty() {
+            skipped_drifted.push(prep.patch.target_path.clone());
         }
-        if prep.merged.manifest_entry.owned_sections.is_some() {
+        if merged.manifest_entry.owned_sections.is_some() {
             committed_manifest
                 .entries
-                .insert(prep.target_path, prep.merged.manifest_entry);
+                .insert(prep.patch.target_path, merged.manifest_entry);
         } else {
-            committed_manifest.entries.remove(&prep.target_path);
+            committed_manifest.entries.remove(&prep.patch.target_path);
         }
     }
 
@@ -455,14 +463,29 @@ fn execute_prepared_run(
             PreparedStaleAction::DropMissing { path } => {
                 committed_manifest.entries.remove(&path);
             }
-            PreparedStaleAction::CleanPartialJson { path, cleaned } => {
+            PreparedStaleAction::CleanPartialJson {
+                path,
+                old_entry,
+                errored_sections,
+            } => {
+                // Re-read right before cleaning and persisting to minimize the read-merge-write window.
+                let Some(fresh_existing) = read_optional_bytes(&path)? else {
+                    committed_manifest.entries.remove(&path);
+                    continue;
+                };
+                let cleaned = clean_stale_json_sections(
+                    &path,
+                    &fresh_existing,
+                    &old_entry,
+                    &errored_sections,
+                )?;
                 if let Some(updated_bytes) = cleaned.updated_bytes {
-                    std::fs::write(&path, updated_bytes).map_err(|source| {
-                        GenerateError::WriteNativeFile {
-                            path: path.clone(),
-                            source,
-                        }
-                    })?;
+                    let permissions = stale_json_clean_permissions(
+                        &path,
+                        cleaned.remaining_entry.as_ref(),
+                        paths.home_dir(),
+                    );
+                    write_native_atomic(&path, &updated_bytes, permissions)?;
                     *any_disk_change = true;
                 }
                 if !cleaned.drifted_keys.is_empty() {
@@ -533,7 +556,12 @@ fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), Ge
     let serialized = manifest
         .to_json_string()
         .map_err(GenerateError::SerializeManifest)?;
-    std::fs::write(&manifest_path, serialized).map_err(|source| GenerateError::WriteManifest {
+    write_bytes_atomic(
+        &manifest_path,
+        serialized.as_bytes(),
+        FilePermissions::Default,
+    )
+    .map_err(|source| GenerateError::WriteManifest {
         path: manifest_path,
         source,
     })
@@ -628,48 +656,82 @@ fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, GenerateError> {
     }
 }
 
-fn write_file_with_permissions(
+fn stale_json_clean_permissions(
+    path: &Path,
+    remaining_entry: Option<&ManifestEntry>,
+    home_dir: &Path,
+) -> FilePermissions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.permissions().mode() & 0o777 == 0o600
+        {
+            return FilePermissions::UserOnly;
+        }
+    }
+    let is_passthrough_mcp = paths_lexically_equal(path, &home_dir.join(".claude.json"));
+    if remaining_entry.is_some() && !is_passthrough_mcp {
+        FilePermissions::UserOnly
+    } else {
+        FilePermissions::Default
+    }
+}
+
+fn write_native_atomic(
     path: &Path,
     contents: &[u8],
     permissions: FilePermissions,
 ) -> Result<(), GenerateError> {
+    write_bytes_atomic(path, contents, permissions).map_err(|source| {
+        GenerateError::WriteNativeFile {
+            path: path.to_path_buf(),
+            source,
+        }
+    })
+}
+
+fn write_bytes_atomic(
+    path: &Path,
+    contents: &[u8],
+    permissions: FilePermissions,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "target path has no parent directory",
+            ));
+        }
+    };
+
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".zaino-tmp-");
+
     #[cfg(unix)]
-    if permissions == FilePermissions::UserOnly {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|source| GenerateError::WriteNativeFile {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|source| GenerateError::WriteNativeFile {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        file.write_all(contents)
-            .map_err(|source| GenerateError::WriteNativeFile {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        return Ok(());
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // `tempfile` defaults to 0600, so explicitly request 0666 (masked by umask) for Default targets.
+        let mode = match permissions {
+            FilePermissions::UserOnly => 0o600,
+            FilePermissions::Default => 0o666,
+        };
+        builder.permissions(std::fs::Permissions::from_mode(mode));
     }
-
     #[cfg(not(unix))]
     match permissions {
         FilePermissions::Default | FilePermissions::UserOnly => {}
     }
 
-    std::fs::write(path, contents).map_err(|source| GenerateError::WriteNativeFile {
-        path: path.to_path_buf(),
-        source,
-    })
+    let mut tmp = builder.tempfile_in(parent)?;
+    tmp.as_file_mut().write_all(contents)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 fn load_manifest(path: &Path) -> Result<Option<StateManifest>, GenerateError> {

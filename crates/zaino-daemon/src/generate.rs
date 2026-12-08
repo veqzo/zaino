@@ -167,6 +167,15 @@ pub enum GenerateError {
         #[source]
         source: std::io::Error,
     },
+    /// Canonicalizing a native target path failed with an unexpected I/O error.
+    #[error("failed to canonicalize native path `{path}`: {source}")]
+    CanonicalizePath {
+        /// Path that failed canonicalization.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 struct PreparedJsonPatch {
@@ -322,7 +331,7 @@ fn prepare_run(
     }
 
     let canonical_planned =
-        canonical_existing_targets(planned_file_paths.iter().chain(planned_patch_paths.iter()));
+        canonical_existing_targets(planned_file_paths.iter().chain(planned_patch_paths.iter()))?;
     let mut aliased_old_paths: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     let mut stale_actions = Vec::new();
     if let Some(prev) = previous {
@@ -332,7 +341,7 @@ fn prepare_run(
             }
             // Skip stale cleanup when an old path resolves to the same filesystem entry as a planned target
             // (for example, case-only renames on Windows or macOS).
-            if let Ok(canon_old) = std::fs::canonicalize(old_path)
+            if let Some(canon_old) = canonicalize_if_exists(old_path)?
                 && let Some(planned_target) = canonical_planned.get(&canon_old)
             {
                 aliased_old_paths
@@ -425,7 +434,7 @@ fn execute_prepared_run(
         ensure_parent_dir(&file.target_path)?;
         write_native_atomic(&file.target_path, &file.contents, file.permissions)?;
         *any_disk_change = true;
-        if let Ok(canon) = std::fs::canonicalize(&file.target_path) {
+        if let Some(canon) = canonicalize_if_exists(&file.target_path)? {
             written_canonical_paths.insert(canon);
         }
         if let Some(aliases) = prepared.aliased_old_paths.get(&file.target_path) {
@@ -459,7 +468,7 @@ fn execute_prepared_run(
             ensure_parent_dir(&prep.patch.target_path)?;
             write_native_atomic(&prep.patch.target_path, &merged.bytes, merged.permissions)?;
             *any_disk_change = true;
-            if let Ok(canon) = std::fs::canonicalize(&prep.patch.target_path) {
+            if let Some(canon) = canonicalize_if_exists(&prep.patch.target_path)? {
                 written_canonical_paths.insert(canon);
             }
             written_files.push(prep.patch.target_path.clone());
@@ -529,7 +538,7 @@ fn execute_prepared_run(
                 }
             }
             PreparedStaleAction::DeleteStandalone { path } => {
-                if let Ok(canon) = std::fs::canonicalize(&path)
+                if let Some(canon) = canonicalize_if_exists(&path)?
                     && written_canonical_paths.contains(&canon)
                 {
                     committed_manifest.entries.remove(&path);
@@ -565,16 +574,27 @@ fn execute_prepared_run(
     })
 }
 
+fn canonicalize_if_exists(path: &Path) -> Result<Option<PathBuf>, GenerateError> {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => Ok(Some(canonical)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(GenerateError::CanonicalizePath {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 fn canonical_existing_targets<'a>(
     paths: impl IntoIterator<Item = &'a PathBuf>,
-) -> BTreeMap<PathBuf, PathBuf> {
+) -> Result<BTreeMap<PathBuf, PathBuf>, GenerateError> {
     let mut out = BTreeMap::new();
     for path in paths {
-        if let Ok(canon) = std::fs::canonicalize(path) {
+        if let Some(canon) = canonicalize_if_exists(path)? {
             out.entry(canon).or_insert_with(|| path.clone());
         }
     }
-    out
+    Ok(out)
 }
 
 fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), GenerateError> {
@@ -602,14 +622,17 @@ fn load_secrets(paths: &DaemonPaths) -> Result<(SecretMap, Vec<GenerateWarning>)
     use std::io::Read as _;
 
     let mut secrets = SecretMap::new();
-    let mut warnings = Vec::new();
     let env_path = paths.env_file_path();
 
-    match std::fs::File::open(&env_path) {
+    let warnings = match std::fs::File::open(&env_path) {
         Ok(mut file) => {
-            if let Some(warning) = check_dotenv_permissions(&env_path, &file) {
-                warnings.push(warning);
-            }
+            #[cfg(unix)]
+            let dotenv_warnings = match check_dotenv_permissions(&env_path, &file)? {
+                Some(warning) => vec![warning],
+                None => Vec::new(),
+            };
+            #[cfg(not(unix))]
+            let dotenv_warnings = Vec::new();
             let mut raw = String::new();
             file.read_to_string(&mut raw)
                 .map_err(|source| GenerateError::ReadDotenv {
@@ -621,15 +644,16 @@ fn load_secrets(paths: &DaemonPaths) -> Result<(SecretMap, Vec<GenerateWarning>)
                 source,
             })?;
             secrets.extend_dotenv(parsed);
+            dotenv_warnings
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
         Err(source) => {
             return Err(GenerateError::ReadDotenv {
                 path: env_path,
                 source,
             });
         }
-    }
+    };
 
     // Daemon process environment variables take precedence over the optional local `.env` file.
     for (key, val) in std::env::vars_os() {
@@ -641,26 +665,27 @@ fn load_secrets(paths: &DaemonPaths) -> Result<(SecretMap, Vec<GenerateWarning>)
     Ok((secrets, warnings))
 }
 
-fn check_dotenv_permissions(path: &Path, file: &std::fs::File) -> Option<GenerateWarning> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
+#[cfg(unix)]
+fn check_dotenv_permissions(
+    path: &Path,
+    file: &std::fs::File,
+) -> Result<Option<GenerateWarning>, GenerateError> {
+    use std::os::unix::fs::PermissionsExt as _;
 
-        let meta = file.metadata().ok()?;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Some(GenerateWarning::InsecureDotenvPermissions {
-                path: path.to_path_buf(),
-                mode,
-            });
-        }
-        None
+    let meta = file
+        .metadata()
+        .map_err(|source| GenerateError::ReadDotenv {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Ok(Some(GenerateWarning::InsecureDotenvPermissions {
+            path: path.to_path_buf(),
+            mode,
+        }));
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, file);
-        None
-    }
+    Ok(None)
 }
 
 fn validate_stale_manifest_paths(

@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zaino_config::{ManifestEntry, StateManifest, sha256_hex};
+use zaino_config::{MachineName, ManifestEntry, StateManifest, init_store, sha256_hex};
 use zaino_daemon::{
-    ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, GenerateWarning,
+    DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, GenerateError,
+    GenerateWarning, PathOverrides, run_generate,
 };
 
 fn daemon_cmd(tmp: &TempDir) -> Command {
@@ -2102,5 +2103,82 @@ fn warns_when_inline_hook_substitutes_var_via_cli() {
     assert_eq!(
         claude_settings["hooks"]["SessionStart"][0]["hooks"][0]["command"],
         json!("echo token=inline-hook-payload")
+    );
+}
+
+fn create_loop_dir_link_pair(first: &Path, second: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(second, first)?;
+        std::os::unix::fs::symlink(first, second)?;
+    }
+    #[cfg(windows)]
+    {
+        for (link, target) in [(first, second), (second, first)] {
+            let output = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()?;
+            if !output.status.success() {
+                return Err(std::io::Error::other(format!(
+                    "mklink /J failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_loop_dir_link_pair(first: &Path, second: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::remove_file(first)?;
+        fs::remove_file(second)?;
+    }
+    #[cfg(windows)]
+    {
+        fs::remove_dir(first)?;
+        fs::remove_dir(second)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn circular_link_at_stale_target_propagates_canonicalize_error() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(tmp.path().to_path_buf()),
+        store_dir: Some(tmp.path().join(".zaino")),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+    })
+    .expect("resolve paths");
+    let store = paths.store_root();
+    init_store(store).expect("init store");
+
+    let machine = MachineName::new("workstation").expect("valid machine name");
+    write_file(store.as_path(), "rules/keep.md", b"# Keep rule\n").expect("write keep rule");
+    write_file(store.as_path(), "rules/stale.md", b"# Stale rule\n").expect("write stale rule");
+
+    let initial = run_generate(&paths, &machine).expect("initial generate succeeds");
+    assert_eq!(initial.entry_errors, Vec::new());
+
+    fs::remove_file(store.as_path().join("rules").join("stale.md")).expect("remove stale source");
+
+    let stale_claude: PathBuf = tmp.path().join(".claude").join("rules").join("stale.md");
+    let loop_peer = tmp.path().join("loop-peer");
+    fs::remove_file(&stale_claude).expect("remove generated stale file");
+    create_loop_dir_link_pair(&stale_claude, &loop_peer)
+        .expect("create circular link at stale path");
+
+    let result = run_generate(&paths, &machine);
+    remove_loop_dir_link_pair(&stale_claude, &loop_peer).expect("remove circular links");
+
+    let err = result.expect_err("circular link at stale target must return canonicalize error");
+    assert!(
+        matches!(err, GenerateError::CanonicalizePath { ref path, .. } if path == &stale_claude),
+        "expected CanonicalizePath for {stale_claude:?}, got: {err:?}"
     );
 }

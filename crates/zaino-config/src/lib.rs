@@ -21,8 +21,8 @@ pub use machine::{
     RemoteUrlError, ResolvedMachine, validate_remote_url,
 };
 pub use manifest::{
-    ManifestEntry, ManifestError, STATE_MANIFEST_VERSION, StateManifest, canonical_json_hash,
-    sha256_hex,
+    ManifestEntry, ManifestError, ManifestHookRef, STATE_MANIFEST_VERSION, StateManifest,
+    canonical_json_hash, sha256_hex,
 };
 pub use markdown_store::{
     AgentEntry, CommandEntry, MarkdownStore, RuleEntry, SkillEntry, StoreLoadError, SupportingFile,

@@ -12,7 +12,8 @@ use zaino_config::{
 use zaino_harness::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationWarning,
     HarnessGenerationError, JsonMergeError, TargetPlatform, allowed_partial_json_targets,
-    apply_json_patch, clean_stale_json_sections, native_cleanup_boundaries, plan_generation,
+    apply_json_patch, apply_standalone_json_carryover, clean_stale_json_sections,
+    native_cleanup_boundaries, plan_generation,
 };
 
 use crate::paths::{DaemonPaths, is_strictly_within, paths_lexically_equal};
@@ -146,7 +147,7 @@ pub fn run_generate(
 ) -> Result<GenerateReport, GenerateError> {
     let store = load_store(paths.store_root())?;
     let secrets = load_secrets(paths)?;
-    let plan = plan_generation(&GenerationContext {
+    let mut plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: paths.store_root(),
         machine,
@@ -154,6 +155,25 @@ pub fn run_generate(
         secrets: &secrets,
         platform: TargetPlatform::current(),
     })?;
+
+    for carryover in &plan.standalone_json_carryovers {
+        let existing = read_optional_bytes(&carryover.target_path)?;
+        let existing_idx = plan
+            .files
+            .iter()
+            .position(|file| file.target_path == carryover.target_path);
+        let planned_opt = existing_idx.map(|idx| &plan.files[idx]);
+        if let Some(merged_file) =
+            apply_standalone_json_carryover(planned_opt, existing.as_deref(), carryover)?
+        {
+            plan.errored_targets.remove(&carryover.target_path);
+            if let Some(idx) = existing_idx {
+                plan.files[idx] = merged_file;
+            } else {
+                plan.files.push(merged_file);
+            }
+        }
+    }
 
     let manifest_path = paths.state_manifest_path();
     let previous = load_manifest(&manifest_path)?;
@@ -194,6 +214,7 @@ pub fn run_generate(
             sources: file.sources,
             content_hash: sha256_hex(&file.contents),
             owned_sections: None,
+            claude_hooks: None,
         };
         written_files.push(file.target_path.clone());
         new_manifest.entries.insert(file.target_path, entry);
@@ -212,16 +233,20 @@ pub fn run_generate(
         let existing = read_optional_bytes(&patch.target_path)?;
         let merged = apply_json_patch(existing.as_deref(), &patch, prev_entry, errored_sections)?;
 
-        ensure_parent_dir(&patch.target_path)?;
-        write_file_with_permissions(&patch.target_path, &merged.bytes, patch.permissions)?;
+        if merged.changed {
+            ensure_parent_dir(&patch.target_path)?;
+            write_file_with_permissions(&patch.target_path, &merged.bytes, merged.permissions)?;
+            written_files.push(patch.target_path.clone());
+        }
 
         if !merged.drifted_stale_keys.is_empty() {
             skipped_drifted.push(patch.target_path.clone());
         }
-        written_files.push(patch.target_path.clone());
-        new_manifest
-            .entries
-            .insert(patch.target_path, merged.manifest_entry);
+        if merged.manifest_entry.owned_sections.is_some() {
+            new_manifest
+                .entries
+                .insert(patch.target_path, merged.manifest_entry);
+        }
     }
 
     let mut removed_files = Vec::new();

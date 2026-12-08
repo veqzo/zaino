@@ -81,6 +81,23 @@ pub struct ManifestEntry {
     /// Per-key canonical JSON SHA-256 digests when Zaino owns only a subset of keys in a shared JSON file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned_sections: Option<BTreeMap<String, String>>,
+    /// Per-hook handler references for Claude `settings.json`, keyed by hook stem name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_hooks: Option<BTreeMap<String, ManifestHookRef>>,
+}
+
+/// Non-secret metadata identifying one generated Claude hook handler in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestHookRef {
+    /// Hook event key in Claude `settings.json` (for example `"PreToolUse"`).
+    pub event: String,
+    /// Lowercase SHA-256 hex digest of the group's `matcher` string, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher_hash: Option<String>,
+    /// Canonical JSON SHA-256 digest of the rendered handler object.
+    pub handler_hash: String,
+    /// Store-relative path of the hook definition (`"hooks/<name>.toml"`).
+    pub store_path: String,
 }
 
 impl ManifestEntry {

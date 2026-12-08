@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use zaino_config::canonical_json_hash;
+use zaino_config::{ManifestHookRef, canonical_json_hash, sha256_hex};
 use zaino_harness::{
-    FilePermissions, Harness, JsonMergeError, PlannedJsonPatch, apply_json_patch,
+    FilePermissions, Harness, JsonMergeError, PatchCarryover, PlannedFile, PlannedJsonPatch,
+    SectionCarryover, StandaloneJsonCarryover, apply_json_patch, apply_standalone_json_carryover,
     clean_stale_json_sections,
 };
 
@@ -28,6 +29,7 @@ fn apply_json_patch_preserves_unrelated_keys_and_tracks_section_hashes() {
             json!({ "github": { "command": "npx", "args": ["-y", "server-github"] } }),
         )]),
         permissions: FilePermissions::Default,
+        carryover: PatchCarryover::default(),
     };
 
     let merged = apply_json_patch(Some(&existing), &patch, None, &BTreeSet::new())
@@ -75,6 +77,7 @@ fn apply_json_patch_removes_clean_stale_keys_and_retains_drifted_and_errored_key
             ("erroredKey".to_owned(), json!("initial")),
         ]),
         permissions: FilePermissions::Default,
+        carryover: PatchCarryover::default(),
     };
     let first = apply_json_patch(
         Some(br#"{"theme":"dark","custom":[1,2]}"#),
@@ -96,6 +99,7 @@ fn apply_json_patch_removes_clean_stale_keys_and_retains_drifted_and_errored_key
         sources: vec!["settings.toml".to_owned()],
         sections: BTreeMap::from([("permissions".to_owned(), json!({ "defaultMode": "auto" }))]),
         permissions: FilePermissions::Default,
+        carryover: PatchCarryover::default(),
     };
     let errored = BTreeSet::from(["erroredKey".to_owned()]);
     let second = apply_json_patch(
@@ -151,6 +155,7 @@ fn clean_stale_json_sections_keeps_file_when_empty_and_preserves_drifted_keys() 
             ("driftKey".to_owned(), json!(1)),
         ]),
         permissions: FilePermissions::Default,
+        carryover: PatchCarryover::default(),
     };
     let seeded = apply_json_patch(None, &initial, None, &BTreeSet::new()).expect("seed config");
 
@@ -211,6 +216,7 @@ fn rejects_non_object_or_invalid_existing_json() {
         sources: vec![],
         sections: BTreeMap::from([("mcpServers".to_owned(), json!({}))]),
         permissions: FilePermissions::Default,
+        carryover: PatchCarryover::default(),
     };
 
     assert!(matches!(
@@ -221,4 +227,195 @@ fn rejects_non_object_or_invalid_existing_json() {
         apply_json_patch(Some(b"{not-json"), &patch, None, &BTreeSet::new()),
         Err(JsonMergeError::ParseExisting { .. })
     ));
+}
+
+#[test]
+fn apply_json_patch_carries_over_failed_map_keys_and_claude_hooks() {
+    let target = PathBuf::from("/tmp/home/.claude/settings.json");
+    let first_hook = json!({ "type": "command", "command": "echo a-1" });
+    let second_hook = json!({ "type": "command", "command": "echo b-1" });
+    let first_hook_hash = canonical_json_hash(&first_hook).expect("hash hook a");
+    let second_hook_hash = canonical_json_hash(&second_hook).expect("hash hook b");
+    let matcher_hash = Some(sha256_hex(b"Bash|PowerShell"));
+
+    let mut initial_carryover = PatchCarryover::default();
+    initial_carryover.claude_hooks.insert(
+        "01-a".to_owned(),
+        ManifestHookRef {
+            event: "PreToolUse".to_owned(),
+            matcher_hash: matcher_hash.clone(),
+            handler_hash: first_hook_hash,
+            store_path: "hooks/01-a.toml".to_owned(),
+        },
+    );
+    initial_carryover.claude_hooks.insert(
+        "02-b".to_owned(),
+        ManifestHookRef {
+            event: "PreToolUse".to_owned(),
+            matcher_hash: matcher_hash.clone(),
+            handler_hash: second_hook_hash.clone(),
+            store_path: "hooks/02-b.toml".to_owned(),
+        },
+    );
+
+    let first_patch = PlannedJsonPatch {
+        target_path: target.clone(),
+        harness: Harness::Claude,
+        sources: vec![
+            "hooks/01-a.toml".to_owned(),
+            "hooks/02-b.toml".to_owned(),
+            "settings.toml".to_owned(),
+        ],
+        sections: BTreeMap::from([
+            ("env".to_owned(), json!({ "A": "1", "B": "old-b" })),
+            (
+                "hooks".to_owned(),
+                json!({
+                    "PreToolUse": [{
+                        "matcher": "Bash|PowerShell",
+                        "hooks": [first_hook, second_hook]
+                    }]
+                }),
+            ),
+        ]),
+        permissions: FilePermissions::UserOnly,
+        carryover: initial_carryover,
+    };
+    let first = apply_json_patch(None, &first_patch, None, &BTreeSet::new()).expect("first merge");
+
+    // Second run: A updates, B fails in both `env` and `hooks`.
+    let hook_a_v2 = json!({ "type": "command", "command": "echo a-2" });
+    let mut second_carryover = PatchCarryover::default();
+    second_carryover.claude_hooks.insert(
+        "01-a".to_owned(),
+        ManifestHookRef {
+            event: "PreToolUse".to_owned(),
+            matcher_hash,
+            handler_hash: canonical_json_hash(&hook_a_v2).expect("hash hook a v2"),
+            store_path: "hooks/01-a.toml".to_owned(),
+        },
+    );
+    second_carryover.sections.insert(
+        "env".to_owned(),
+        SectionCarryover::MapKeys {
+            entries: BTreeMap::from([("B".to_owned(), "settings.toml".to_owned())]),
+            requires_user_only: true,
+        },
+    );
+    second_carryover.sections.insert(
+        "hooks".to_owned(),
+        SectionCarryover::ClaudeHooks {
+            entries: BTreeMap::from([("02-b".to_owned(), "hooks/02-b.toml".to_owned())]),
+        },
+    );
+
+    let second_patch = PlannedJsonPatch {
+        target_path: target,
+        harness: Harness::Claude,
+        sources: vec!["hooks/01-a.toml".to_owned(), "settings.toml".to_owned()],
+        sections: BTreeMap::from([
+            ("env".to_owned(), json!({ "A": "2" })),
+            (
+                "hooks".to_owned(),
+                json!({
+                    "PreToolUse": [{
+                        "matcher": "Bash|PowerShell",
+                        "hooks": [hook_a_v2]
+                    }]
+                }),
+            ),
+        ]),
+        permissions: FilePermissions::Default,
+        carryover: second_carryover,
+    };
+
+    let second = apply_json_patch(
+        Some(&first.bytes),
+        &second_patch,
+        Some(&first.manifest_entry),
+        &BTreeSet::new(),
+    )
+    .expect("second merge with carryover");
+    assert!(second.changed);
+    assert_eq!(second.permissions, FilePermissions::UserOnly);
+
+    let parsed: Value = serde_json::from_slice(&second.bytes).expect("parse merged settings");
+    assert_eq!(parsed["env"], json!({ "A": "2", "B": "old-b" }));
+    let handlers = parsed["hooks"]["PreToolUse"][0]["hooks"]
+        .as_array()
+        .expect("handlers");
+    assert_eq!(handlers.len(), 2);
+    assert_eq!(handlers[0]["command"], json!("echo a-2"));
+    assert_eq!(handlers[1]["command"], json!("echo b-1"));
+    assert!(
+        second
+            .manifest_entry
+            .sources
+            .contains(&"hooks/02-b.toml".to_owned())
+    );
+    assert_eq!(
+        second
+            .manifest_entry
+            .claude_hooks
+            .as_ref()
+            .and_then(|h| h.get("02-b"))
+            .map(|r| r.handler_hash.as_str()),
+        Some(second_hook_hash.as_str())
+    );
+}
+
+#[test]
+fn standalone_json_carryover_preserves_failed_entries_and_drops_deleted_siblings() {
+    let target = PathBuf::from("/tmp/home/.gemini/config/mcp_config.json");
+    let carryover = StandaloneJsonCarryover {
+        target_path: target.clone(),
+        harness: Harness::Agy,
+        container_key: Some("mcpServers".to_owned()),
+        failed_entries: BTreeMap::from([("b".to_owned(), "mcp/b.toml".to_owned())]),
+    };
+
+    // When disk file does not exist and planned is None, nothing is created.
+    let absent = apply_standalone_json_carryover(None, None, &carryover).expect("absent disk");
+    assert!(absent.is_none());
+
+    // When sibling `a` was deleted and `b` failed, only `b` is preserved.
+    let existing = serde_json::to_vec_pretty(&json!({
+        "mcpServers": {
+            "a": { "command": "a-cmd" },
+            "b": { "command": "b-cmd", "env": { "TOK": "b1" } }
+        }
+    }))
+    .expect("serialize existing");
+    let carried = apply_standalone_json_carryover(None, Some(&existing), &carryover)
+        .expect("carryover without planned")
+        .expect("carried file");
+    assert_eq!(carried.permissions, FilePermissions::UserOnly);
+    assert_eq!(carried.sources, vec!["mcp/b.toml".to_owned()]);
+    let carried_json: Value = serde_json::from_slice(&carried.contents).expect("parse carried");
+    assert!(carried_json["mcpServers"].get("a").is_none());
+    assert_eq!(carried_json["mcpServers"]["b"]["env"]["TOK"], json!("b1"));
+
+    // When planned contains `a`, `b` is merged in alongside `a`.
+    let planned = PlannedFile {
+        target_path: target,
+        harness: Harness::Agy,
+        sources: vec!["mcp/a.toml".to_owned()],
+        contents: serde_json::to_vec_pretty(&json!({
+            "mcpServers": { "a": { "command": "a-new" } }
+        }))
+        .expect("serialize planned"),
+        approx_tokens: None,
+        permissions: FilePermissions::Default,
+    };
+    let merged = apply_standalone_json_carryover(Some(&planned), Some(&existing), &carryover)
+        .expect("merge planned with carryover")
+        .expect("merged file");
+    assert_eq!(merged.permissions, FilePermissions::UserOnly);
+    assert_eq!(
+        merged.sources,
+        vec!["mcp/a.toml".to_owned(), "mcp/b.toml".to_owned()]
+    );
+    let merged_json: Value = serde_json::from_slice(&merged.contents).expect("parse merged");
+    assert_eq!(merged_json["mcpServers"]["a"]["command"], json!("a-new"));
+    assert_eq!(merged_json["mcpServers"]["b"]["env"]["TOK"], json!("b1"));
 }

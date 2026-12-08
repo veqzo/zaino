@@ -12,11 +12,11 @@ use zaino_config::{
 
 use crate::{
     EntryGenerationError, ExpandedHookCommand, ExpandedMcp, FilePermissions, GenerationContext,
-    GenerationPlan, GenerationWarning, Harness, HarnessGenerationError, PlannedFile,
-    PlannedJsonPatch, TargetPlatform, evaluate_body, expand_collecting, expand_hook_command,
-    expand_mcp_entry, is_legacy_sync_hook, plan_root_rules, plan_skills, render_posix_shell_call,
-    render_powershell_call, render_with_frontmatter, serialize_json_pretty,
-    wrap_powershell_encoded_command,
+    GenerationPlan, GenerationWarning, Harness, HarnessGenerationError, PatchCarryover,
+    PlannedFile, PlannedJsonPatch, StandaloneJsonCarryover, TargetPlatform, evaluate_body,
+    expand_collecting, expand_hook_command, expand_mcp_entry, is_legacy_sync_hook, plan_root_rules,
+    plan_skills, render_posix_shell_call, render_powershell_call, render_with_frontmatter,
+    serialize_json_pretty, wrap_powershell_encoded_command,
 };
 
 /// Maximum UTF-8 byte size enforced by `agy` for any single rule file (24 KB).
@@ -167,6 +167,7 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
     let mut entry_errors = Vec::new();
     let mut errored_targets = BTreeSet::new();
     let mut errored_json_sections = BTreeMap::new();
+    let mut standalone_json_carryovers = Vec::new();
 
     plan_mcp(
         ctx,
@@ -174,6 +175,7 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
         &mut warnings,
         &mut entry_errors,
         &mut errored_targets,
+        &mut standalone_json_carryovers,
     )?;
     plan_hooks(
         ctx,
@@ -181,6 +183,7 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
         &mut warnings,
         &mut entry_errors,
         &mut errored_targets,
+        &mut standalone_json_carryovers,
     )?;
     plan_config_json(
         ctx,
@@ -196,6 +199,7 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
         entry_errors,
         errored_targets,
         errored_json_sections,
+        standalone_json_carryovers,
     })
 }
 
@@ -205,11 +209,12 @@ fn plan_mcp(
     warnings: &mut Vec<GenerationWarning>,
     entry_errors: &mut Vec<EntryGenerationError>,
     errored_targets: &mut BTreeSet<PathBuf>,
+    standalone_carryovers: &mut Vec<StandaloneJsonCarryover>,
 ) -> Result<(), HarnessGenerationError> {
     let mut servers = Map::new();
     let mut sources = Vec::new();
     let mut any_substituted = false;
-    let mut failed_count = 0usize;
+    let mut failed_servers = BTreeMap::new();
 
     for server in &ctx.store.structured.mcp_servers {
         if !server.enabled
@@ -235,7 +240,7 @@ fn plan_mcp(
                 sources.push(server.store_path.clone());
             }
             Err(err) => {
-                failed_count += 1;
+                failed_servers.insert(server.name.clone(), server.store_path.clone());
                 entry_errors.push(err);
             }
         }
@@ -247,7 +252,7 @@ fn plan_mcp(
         root_obj.insert("mcpServers".to_owned(), Value::Object(servers));
         let contents = serialize_json_pretty(&target, &Value::Object(root_obj))?;
         files.push(PlannedFile {
-            target_path: target,
+            target_path: target.clone(),
             harness: Harness::Agy,
             sources,
             contents,
@@ -258,8 +263,17 @@ fn plan_mcp(
                 FilePermissions::Default
             },
         });
-    } else if failed_count > 0 {
-        errored_targets.insert(target);
+    } else if !failed_servers.is_empty() {
+        errored_targets.insert(target.clone());
+    }
+
+    if !failed_servers.is_empty() {
+        standalone_carryovers.push(StandaloneJsonCarryover {
+            target_path: target,
+            harness: Harness::Agy,
+            container_key: Some("mcpServers".to_owned()),
+            failed_entries: failed_servers,
+        });
     }
 
     Ok(())
@@ -304,11 +318,12 @@ fn plan_hooks(
     warnings: &mut Vec<GenerationWarning>,
     entry_errors: &mut Vec<EntryGenerationError>,
     errored_targets: &mut BTreeSet<PathBuf>,
+    standalone_carryovers: &mut Vec<StandaloneJsonCarryover>,
 ) -> Result<(), HarnessGenerationError> {
     let mut hooks_root = Map::new();
     let mut sources = Vec::new();
     let mut any_substituted = false;
-    let mut failed_count = 0usize;
+    let mut failed_hooks = BTreeMap::new();
 
     for hook in &ctx.store.structured.hooks {
         if !hook.enabled
@@ -359,7 +374,7 @@ fn plan_hooks(
         };
 
         if !missing.is_empty() {
-            failed_count += 1;
+            failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
             entry_errors.push(EntryGenerationError {
                 harness: Harness::Agy,
                 store_path: hook.store_path.clone(),
@@ -437,7 +452,7 @@ fn plan_hooks(
     if !hooks_root.is_empty() {
         let contents = serialize_json_pretty(&target, &Value::Object(hooks_root))?;
         files.push(PlannedFile {
-            target_path: target,
+            target_path: target.clone(),
             harness: Harness::Agy,
             sources,
             contents,
@@ -448,8 +463,17 @@ fn plan_hooks(
                 FilePermissions::Default
             },
         });
-    } else if failed_count > 0 {
-        errored_targets.insert(target);
+    } else if !failed_hooks.is_empty() {
+        errored_targets.insert(target.clone());
+    }
+
+    if !failed_hooks.is_empty() {
+        standalone_carryovers.push(StandaloneJsonCarryover {
+            target_path: target,
+            harness: Harness::Agy,
+            container_key: None,
+            failed_entries: failed_hooks,
+        });
     }
 
     Ok(())
@@ -526,6 +550,10 @@ fn plan_config_json(
     let mut sections = BTreeMap::new();
     let mut errored_keys = BTreeSet::new();
     let mut any_substituted = false;
+    let mut carryover = PatchCarryover {
+        errored_section_requires_user_only: true,
+        ..PatchCarryover::default()
+    };
 
     for (key, val) in resolved.agy {
         match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
@@ -540,6 +568,9 @@ fn plan_config_json(
                     entry: format!("agy.{key}"),
                     source,
                 });
+                carryover
+                    .errored_section_sources
+                    .insert(key.clone(), vec!["settings.toml".to_owned()]);
                 errored_keys.insert(key);
             }
         }
@@ -560,6 +591,7 @@ fn plan_config_json(
             } else {
                 FilePermissions::Default
             },
+            carryover,
         });
     }
 }

@@ -636,6 +636,7 @@ fn stale_manifest_entry_outside_native_roots_errors_without_deleting_file() {
             sources: vec!["rules/forged.md".to_owned()],
             content_hash: sha256_hex(b"do not delete\n"),
             owned_sections: None,
+            claude_hooks: None,
         },
     );
     fs::write(
@@ -674,6 +675,7 @@ fn stale_manifest_entry_outside_native_roots_errors_without_deleting_file() {
             sources: vec!["rules/traversal.md".to_owned()],
             content_hash: sha256_hex(b"do not traverse\n"),
             owned_sections: None,
+            claude_hooks: None,
         },
     );
     fs::write(

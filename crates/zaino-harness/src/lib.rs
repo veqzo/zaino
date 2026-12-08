@@ -20,8 +20,9 @@ use zaino_config::{
 
 pub use agy::{AGY_ALWAYS_ON_TOKEN_BUDGET, AGY_ALWAYS_ON_WARN_THRESHOLD, AGY_RULE_MAX_BYTES};
 pub use json_merge::{
-    JsonMergeError, JsonMergeResult, PlannedJsonPatch, StaleJsonCleanResult, apply_json_patch,
-    clean_stale_json_sections,
+    JsonMergeError, JsonMergeResult, PatchCarryover, PlannedJsonPatch, SectionCarryover,
+    StaleJsonCleanResult, StandaloneJsonCarryover, apply_json_patch,
+    apply_standalone_json_carryover, clean_stale_json_sections,
 };
 
 /// Supported coding-agent Harnesses in Phase 1.
@@ -257,6 +258,8 @@ pub struct GenerationPlan {
     pub errored_targets: BTreeSet<PathBuf>,
     /// Shared JSON keys that failed per target file (skip stale deletion of those keys).
     pub errored_json_sections: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Standalone JSON targets with per-entry carryover instructions on missing `${VAR}`.
+    pub standalone_json_carryovers: Vec<StandaloneJsonCarryover>,
 }
 
 /// Errors returned while planning native Harness generation.
@@ -317,6 +320,15 @@ pub enum HarnessGenerationError {
         #[source]
         source: serde_json::Error,
     },
+    /// Computing a manifest SHA-256 hash failed while planning generation.
+    #[error("failed to compute manifest hash for `{target_path}`: {source}")]
+    ManifestHash {
+        /// Destination JSON path.
+        target_path: PathBuf,
+        /// Underlying manifest hashing error.
+        #[source]
+        source: zaino_config::ManifestError,
+    },
 }
 
 /// Plans native generation for a single [`Harness`] without touching the filesystem.
@@ -342,6 +354,9 @@ pub fn plan_generation(
         combined.warnings.append(&mut part.warnings);
         combined.entry_errors.append(&mut part.entry_errors);
         combined.errored_targets.extend(part.errored_targets);
+        combined
+            .standalone_json_carryovers
+            .append(&mut part.standalone_json_carryovers);
         for (path, keys) in part.errored_json_sections {
             combined
                 .errored_json_sections

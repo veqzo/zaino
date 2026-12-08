@@ -5,15 +5,16 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 use zaino_config::{
-    ConditionContext, ExpansionMode, HookEvent, HookMatcher, HookTool, SecretError, SecretMap,
-    expand_json_value, push_unique_var_names,
+    ConditionContext, ExpansionMode, HookEvent, HookMatcher, HookTool, ManifestHookRef,
+    SecretError, SecretMap, canonical_json_hash, expand_json_value, push_unique_var_names,
+    sha256_hex,
 };
 
 use crate::{
     EntryGenerationError, ExpandedHookCommand, ExpandedMcp, FilePermissions, GenerationContext,
-    GenerationPlan, GenerationWarning, Harness, HarnessGenerationError, PlannedJsonPatch,
-    evaluate_body, expand_collecting, expand_hook_command, expand_mcp_entry, is_legacy_sync_hook,
-    plan_root_rules, plan_skills, render_with_frontmatter,
+    GenerationPlan, GenerationWarning, Harness, HarnessGenerationError, PatchCarryover,
+    PlannedJsonPatch, SectionCarryover, evaluate_body, expand_collecting, expand_hook_command,
+    expand_mcp_entry, is_legacy_sync_hook, plan_root_rules, plan_skills, render_with_frontmatter,
 };
 
 pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {
@@ -144,12 +145,7 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
     let mut entry_errors = Vec::new();
     let mut errored_json_sections: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
 
-    plan_mcp(
-        ctx,
-        &mut json_patches,
-        &mut entry_errors,
-        &mut errored_json_sections,
-    );
+    plan_mcp(ctx, &mut json_patches, &mut entry_errors);
     plan_settings_json(
         ctx,
         &mut json_patches,
@@ -165,6 +161,7 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
         entry_errors,
         errored_targets: BTreeSet::new(),
         errored_json_sections,
+        standalone_json_carryovers: Vec::new(),
     })
 }
 
@@ -172,11 +169,10 @@ fn plan_mcp(
     ctx: &GenerationContext<'_>,
     json_patches: &mut Vec<PlannedJsonPatch>,
     entry_errors: &mut Vec<EntryGenerationError>,
-    errored_json_sections: &mut BTreeMap<PathBuf, BTreeSet<String>>,
 ) {
     let mut servers = Map::new();
     let mut sources = Vec::new();
-    let mut failed_count = 0usize;
+    let mut failed_servers = BTreeMap::new();
 
     for server in &ctx.store.structured.mcp_servers {
         if !server.enabled
@@ -197,26 +193,36 @@ fn plan_mcp(
                 sources.push(server.store_path.clone());
             }
             Err(err) => {
-                failed_count += 1;
+                failed_servers.insert(server.name.clone(), server.store_path.clone());
                 entry_errors.push(err);
             }
         }
     }
 
     let target = mcp_config_path(ctx.home_dir);
-    if !servers.is_empty() {
+    if !servers.is_empty() || !failed_servers.is_empty() {
+        let mut sections = BTreeMap::new();
+        if !servers.is_empty() {
+            sections.insert("mcpServers".to_owned(), Value::Object(servers));
+        }
+        let mut carryover = PatchCarryover::default();
+        if !failed_servers.is_empty() {
+            carryover.sections.insert(
+                "mcpServers".to_owned(),
+                SectionCarryover::MapKeys {
+                    entries: failed_servers,
+                    requires_user_only: false,
+                },
+            );
+        }
         json_patches.push(PlannedJsonPatch {
             target_path: target,
             harness: Harness::Claude,
             sources,
-            sections: BTreeMap::from([("mcpServers".to_owned(), Value::Object(servers))]),
+            sections,
             permissions: FilePermissions::Default,
+            carryover,
         });
-    } else if failed_count > 0 {
-        errored_json_sections
-            .entry(target)
-            .or_default()
-            .insert("mcpServers".to_owned());
     }
 }
 
@@ -284,6 +290,10 @@ fn plan_settings_json(
     let mut sources = BTreeSet::new();
     let mut errored_keys = BTreeSet::new();
     let mut any_substituted = false;
+    let mut carryover = PatchCarryover {
+        errored_section_requires_user_only: true,
+        ..PatchCarryover::default()
+    };
 
     if let Some(policy_id) = resolved_settings
         .as_ref()
@@ -296,27 +306,32 @@ fn plan_settings_json(
             .ok_or_else(|| HarnessGenerationError::UnknownDefaultPolicy {
                 policy: policy_id.clone(),
             })?;
+        let mut policy_sources = vec!["settings.toml".to_owned()];
+        if let Some(path) = &policy.store_path {
+            policy_sources.push(path.clone());
+        }
         match build_claude_permissions(&policy, ctx) {
             Ok((perm_val, sub)) => {
                 any_substituted |= sub;
-                sources.insert("settings.toml".to_owned());
-                if let Some(path) = policy.store_path {
-                    sources.insert(path);
-                }
+                sources.extend(policy_sources);
                 sections.insert("permissions".to_owned(), perm_val);
             }
             Err(err) => {
                 entry_errors.push(err);
                 errored_keys.insert("permissions".to_owned());
+                carryover
+                    .errored_section_sources
+                    .insert("permissions".to_owned(), policy_sources);
             }
         }
     }
 
     plan_claude_hooks(
         ctx,
+        &target,
         &mut sections,
         &mut sources,
-        &mut errored_keys,
+        &mut carryover,
         warnings,
         entry_errors,
         &mut any_substituted,
@@ -327,6 +342,7 @@ fn plan_settings_json(
             if key == "env" {
                 if let Some(env_obj) = val.as_object() {
                     let mut valid_env = Map::new();
+                    let mut failed_env = BTreeMap::new();
                     for (env_k, env_v) in env_obj {
                         match expand_json_value(env_v, ctx.secrets, ExpansionMode::Substitute) {
                             Ok((expanded, sub)) => {
@@ -334,6 +350,7 @@ fn plan_settings_json(
                                 valid_env.insert(env_k.clone(), expanded);
                             }
                             Err(source) => {
+                                failed_env.insert(env_k.clone(), "settings.toml".to_owned());
                                 entry_errors.push(EntryGenerationError {
                                     harness: Harness::Claude,
                                     store_path: "settings.toml".to_owned(),
@@ -346,8 +363,15 @@ fn plan_settings_json(
                     if !valid_env.is_empty() {
                         sources.insert("settings.toml".to_owned());
                         sections.insert("env".to_owned(), Value::Object(valid_env));
-                    } else if !env_obj.is_empty() {
-                        errored_keys.insert("env".to_owned());
+                    }
+                    if !failed_env.is_empty() {
+                        carryover.sections.insert(
+                            "env".to_owned(),
+                            SectionCarryover::MapKeys {
+                                entries: failed_env,
+                                requires_user_only: true,
+                            },
+                        );
                     }
                 }
             } else {
@@ -364,6 +388,9 @@ fn plan_settings_json(
                             entry: format!("claude.{key}"),
                             source,
                         });
+                        carryover
+                            .errored_section_sources
+                            .insert(key.clone(), vec!["settings.toml".to_owned()]);
                         errored_keys.insert(key);
                     }
                 }
@@ -378,7 +405,7 @@ fn plan_settings_json(
             .extend(errored_keys);
     }
 
-    if !sections.is_empty() {
+    if !sections.is_empty() || !carryover.sections.is_empty() {
         let permissions = if any_substituted {
             FilePermissions::UserOnly
         } else {
@@ -390,6 +417,7 @@ fn plan_settings_json(
             sources: sources.into_iter().collect(),
             sections,
             permissions,
+            carryover,
         });
     }
 
@@ -458,17 +486,22 @@ struct ClaudeHookGroup {
     handlers: Vec<Value>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal planner mutates hook sections and carryover accumulators"
+)]
 fn plan_claude_hooks(
     ctx: &GenerationContext<'_>,
+    target_path: &Path,
     sections: &mut BTreeMap<String, Value>,
     sources: &mut BTreeSet<String>,
-    errored_keys: &mut BTreeSet<String>,
+    carryover: &mut PatchCarryover,
     warnings: &mut Vec<GenerationWarning>,
     entry_errors: &mut Vec<EntryGenerationError>,
     any_substituted: &mut bool,
 ) -> Result<(), HarnessGenerationError> {
     let mut by_event: BTreeMap<HookEvent, Vec<ClaudeHookGroup>> = BTreeMap::new();
-    let mut failed_hooks = 0usize;
+    let mut failed_hooks = BTreeMap::new();
 
     for hook in &ctx.store.structured.hooks {
         if !hook.enabled
@@ -508,7 +541,7 @@ fn plan_claude_hooks(
         };
 
         if !missing.is_empty() {
-            failed_hooks += 1;
+            failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
             entry_errors.push(EntryGenerationError {
                 harness: Harness::Claude,
                 store_path: hook.store_path.clone(),
@@ -542,13 +575,32 @@ fn plan_claude_hooks(
             handler.insert("timeout".to_owned(), Value::from(timeout));
         }
 
+        let event_name = claude_hook_event_name(hook.event);
+        let matcher_hash = matcher.as_deref().map(|m| sha256_hex(m.as_bytes()));
+        let handler_val = Value::Object(handler);
+        let handler_hash = canonical_json_hash(&handler_val).map_err(|source| {
+            HarnessGenerationError::ManifestHash {
+                target_path: target_path.to_path_buf(),
+                source,
+            }
+        })?;
+        carryover.claude_hooks.insert(
+            hook.name.clone(),
+            ManifestHookRef {
+                event: event_name.to_owned(),
+                matcher_hash,
+                handler_hash,
+                store_path: hook.store_path.clone(),
+            },
+        );
+
         let groups = by_event.entry(hook.event).or_default();
         if let Some(existing) = groups.iter_mut().find(|g| g.matcher == matcher) {
-            existing.handlers.push(Value::Object(handler));
+            existing.handlers.push(handler_val);
         } else {
             groups.push(ClaudeHookGroup {
                 matcher,
-                handlers: vec![Value::Object(handler)],
+                handlers: vec![handler_val],
             });
         }
     }
@@ -556,12 +608,7 @@ fn plan_claude_hooks(
     if !by_event.is_empty() {
         let mut hooks_obj = Map::new();
         for (event, groups) in by_event {
-            let event_name = match event {
-                HookEvent::SessionStart => "SessionStart",
-                HookEvent::SessionEnd => "SessionEnd",
-                HookEvent::PreToolUse => "PreToolUse",
-                HookEvent::PostToolUse => "PostToolUse",
-            };
+            let event_name = claude_hook_event_name(event);
             let rendered_groups = groups
                 .into_iter()
                 .map(|g| {
@@ -576,11 +623,26 @@ fn plan_claude_hooks(
             hooks_obj.insert(event_name.to_owned(), Value::Array(rendered_groups));
         }
         sections.insert("hooks".to_owned(), Value::Object(hooks_obj));
-    } else if failed_hooks > 0 {
-        errored_keys.insert("hooks".to_owned());
+    }
+    if !failed_hooks.is_empty() {
+        carryover.sections.insert(
+            "hooks".to_owned(),
+            SectionCarryover::ClaudeHooks {
+                entries: failed_hooks,
+            },
+        );
     }
 
     Ok(())
+}
+
+const fn claude_hook_event_name(event: HookEvent) -> &'static str {
+    match event {
+        HookEvent::SessionStart => "SessionStart",
+        HookEvent::SessionEnd => "SessionEnd",
+        HookEvent::PreToolUse => "PreToolUse",
+        HookEvent::PostToolUse => "PostToolUse",
+    }
 }
 
 fn translate_claude_matcher(

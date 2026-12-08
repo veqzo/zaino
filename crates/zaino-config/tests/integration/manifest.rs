@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use serde_json::json;
 use zaino_config::{
-    MachineName, ManifestEntry, ManifestError, STATE_MANIFEST_VERSION, StateManifest,
-    canonical_json_hash, sha256_hex,
+    MachineName, ManifestEntry, ManifestError, ManifestHookRef, STATE_MANIFEST_VERSION,
+    StateManifest, canonical_json_hash, sha256_hex,
 };
 
 #[test]
@@ -41,6 +41,7 @@ fn state_manifest_json_round_trips_and_rejects_unsupported_version() {
             sources: vec!["rules/01-core.md".to_owned(), "rules/02-rust.md".to_owned()],
             content_hash: sha256_hex(b"hello"),
             owned_sections: None,
+            claude_hooks: None,
         },
     );
     manifest.entries.insert(
@@ -52,6 +53,15 @@ fn state_manifest_json_round_trips_and_rejects_unsupported_version() {
             owned_sections: Some(BTreeMap::from([(
                 "mcpServers".to_owned(),
                 sha256_hex(b"{}"),
+            )])),
+            claude_hooks: Some(BTreeMap::from([(
+                "guard".to_owned(),
+                ManifestHookRef {
+                    event: "PreToolUse".to_owned(),
+                    matcher_hash: Some(sha256_hex(b"Bash|PowerShell")),
+                    handler_hash: sha256_hex(b"{}"),
+                    store_path: "hooks/guard.toml".to_owned(),
+                },
             )])),
         },
     );

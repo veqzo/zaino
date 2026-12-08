@@ -176,6 +176,17 @@ pub enum GenerationWarning {
         /// Referenced variable name defined only in `.env`.
         var_name: String,
     },
+    /// Inline shell-form hook substituted `${VAR}` into command text instead of reading `$VAR` at runtime.
+    InlineHookVarSubstitution {
+        /// Target Harness for the hook.
+        harness: Harness,
+        /// Store-relative hook file path.
+        store_path: String,
+        /// Hook identifier.
+        hook_name: String,
+        /// Referenced variable name substituted into command text.
+        var_name: String,
+    },
 }
 
 impl fmt::Display for GenerationWarning {
@@ -242,6 +253,17 @@ impl fmt::Display for GenerationWarning {
                 write!(
                     f,
                     "MCP server `{server_name}` ({store_path}) for claude references `${{{var_name}}}` defined only in `.env`; Claude Code does not read Zaino's `.env`"
+                )
+            }
+            Self::InlineHookVarSubstitution {
+                harness,
+                store_path,
+                hook_name,
+                var_name,
+            } => {
+                write!(
+                    f,
+                    "inline hook `{hook_name}` ({store_path}) for {harness} substitutes `${{{var_name}}}` into command text; read `${var_name}` from the environment at runtime instead"
                 )
             }
         }

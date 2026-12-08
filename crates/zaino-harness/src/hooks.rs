@@ -1,10 +1,12 @@
 //! Shared hook command expansion, legacy sync filtering, and shell/PowerShell formatting.
 
 use base64::Engine as _;
-use zaino_config::{ExpansionMode, HookCommand, HookEntry, SecretError};
+use zaino_config::{ExpansionMode, HookCommand, HookEntry, SecretError, scan_var_names};
 
 use crate::mcp::expand_collecting;
-use crate::{EntryGenerationError, GenerationContext, Harness, HarnessGenerationError};
+use crate::{
+    EntryGenerationError, GenerationContext, GenerationWarning, Harness, HarnessGenerationError,
+};
 
 pub(crate) fn is_legacy_sync_hook(hook: &HookEntry) -> bool {
     match &hook.command {
@@ -32,17 +34,25 @@ pub(crate) enum ExpandedHookCommand {
     Script { command: String, args: Vec<String> },
 }
 
+pub(crate) struct ExpandedHookResult {
+    pub(crate) command: ExpandedHookCommand,
+    pub(crate) substituted: bool,
+    pub(crate) inline_substituted_vars: Vec<String>,
+}
+
 pub(crate) fn expand_hook_command(
     hook: &HookEntry,
     harness: Harness,
     ctx: &GenerationContext<'_>,
-) -> Result<Result<(ExpandedHookCommand, bool), EntryGenerationError>, HarnessGenerationError> {
+) -> Result<Result<ExpandedHookResult, EntryGenerationError>, HarnessGenerationError> {
     let mut missing = Vec::new();
     let mut substituted = false;
+    let mut inline_substituted_vars = Vec::new();
 
     let expanded_command = match &hook.command {
         HookCommand::Inline(raw) => {
             let with_harness = raw.replace("{harness}", harness.as_str());
+            inline_substituted_vars = scan_var_names(&with_harness);
             let expanded = expand_collecting(
                 &with_harness,
                 ctx.secrets,
@@ -102,7 +112,11 @@ pub(crate) fn expand_hook_command(
     };
 
     if missing.is_empty() {
-        Ok(Ok((expanded_command, substituted)))
+        Ok(Ok(ExpandedHookResult {
+            command: expanded_command,
+            substituted,
+            inline_substituted_vars,
+        }))
     } else {
         Ok(Err(EntryGenerationError {
             harness,
@@ -110,6 +124,22 @@ pub(crate) fn expand_hook_command(
             entry: format!("hooks.{}", hook.name),
             source: SecretError::MissingVars { names: missing },
         }))
+    }
+}
+
+pub(crate) fn push_inline_hook_warnings(
+    warnings: &mut Vec<GenerationWarning>,
+    harness: Harness,
+    hook: &HookEntry,
+    var_names: Vec<String>,
+) {
+    for var_name in var_names {
+        warnings.push(GenerationWarning::InlineHookVarSubstitution {
+            harness,
+            store_path: hook.store_path.clone(),
+            hook_name: hook.name.clone(),
+            var_name,
+        });
     }
 }
 

@@ -1816,3 +1816,51 @@ fn warns_when_claude_mcp_passthrough_uses_dotenv_only_variable() {
         json!("${DOTENV_TOKEN}")
     );
 }
+
+#[test]
+fn warns_when_inline_hook_substitutes_var_via_cli() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_file(
+        &store,
+        "hooks/warn-inline.toml",
+        b"event = \"SessionStart\"\ncommand = \"echo token=${HOOK_VAR}\"\n",
+    )
+    .expect("write inline hook");
+
+    let out = daemon_cmd(&tmp)
+        .env("HOOK_VAR", "inline-hook-payload")
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(out.status.success(), "{}", stderr_text(&out));
+
+    let err = stderr_text(&out);
+    assert!(
+        err.contains("warning:")
+            && err.contains("warn-inline")
+            && err.contains("HOOK_VAR")
+            && err.contains("$HOOK_VAR"),
+        "expected inline hook secret warning on stderr, got: {err}"
+    );
+    assert!(
+        !err.contains("inline-hook-payload"),
+        "warning must never print secret value: {err}"
+    );
+
+    let claude_settings: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude").join("settings.json"))
+            .expect("read settings.json"),
+    )
+    .expect("parse settings.json");
+    assert_eq!(
+        claude_settings["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        json!("echo token=inline-hook-payload")
+    );
+}

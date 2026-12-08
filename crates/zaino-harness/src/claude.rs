@@ -10,7 +10,9 @@ use zaino_config::{
     sha256_hex,
 };
 
-use crate::hooks::{ExpandedHookCommand, expand_hook_command, is_legacy_sync_hook};
+use crate::hooks::{
+    ExpandedHookCommand, expand_hook_command, is_legacy_sync_hook, push_inline_hook_warnings,
+};
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
 use crate::mcp::{ExpandedMcp, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry};
 use crate::{
@@ -546,10 +548,10 @@ fn plan_claude_hooks(
             &mut hook_sub,
         );
 
-        let expanded_cmd = match expand_hook_command(hook, Harness::Claude, ctx)? {
-            Ok((cmd, cmd_sub)) => {
-                hook_sub |= cmd_sub;
-                Some(cmd)
+        let expanded_res = match expand_hook_command(hook, Harness::Claude, ctx)? {
+            Ok(res) => {
+                hook_sub |= res.substituted;
+                Some(res)
             }
             Err(entry_err) => {
                 let SecretError::MissingVars { names } = entry_err.source;
@@ -568,16 +570,22 @@ fn plan_claude_hooks(
             });
             continue;
         }
-        let Some(expanded_cmd) = expanded_cmd else {
+        let Some(expanded_res) = expanded_res else {
             continue;
         };
 
+        push_inline_hook_warnings(
+            warnings,
+            Harness::Claude,
+            hook,
+            expanded_res.inline_substituted_vars,
+        );
         *any_substituted |= hook_sub;
         sources.insert(hook.store_path.clone());
 
         let mut handler = Map::new();
         handler.insert("type".to_owned(), Value::String("command".to_owned()));
-        match expanded_cmd {
+        match expanded_res.command {
             ExpandedHookCommand::Inline(cmd) => {
                 handler.insert("command".to_owned(), Value::String(cmd));
             }

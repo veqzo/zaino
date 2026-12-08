@@ -11,8 +11,8 @@ use zaino_config::{
 };
 
 use crate::hooks::{
-    ExpandedHookCommand, expand_hook_command, is_legacy_sync_hook, render_posix_shell_call,
-    render_powershell_call, wrap_powershell_encoded_command,
+    ExpandedHookCommand, expand_hook_command, is_legacy_sync_hook, push_inline_hook_warnings,
+    render_posix_shell_call, render_powershell_call, wrap_powershell_encoded_command,
 };
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
 use crate::mcp::{ExpandedMcp, expand_collecting, expand_mcp_entry};
@@ -365,10 +365,10 @@ fn plan_hooks(
             continue;
         };
 
-        let expanded_cmd = match expand_hook_command(hook, Harness::Agy, ctx)? {
-            Ok((cmd, cmd_sub)) => {
-                hook_sub |= cmd_sub;
-                Some(cmd)
+        let expanded_res = match expand_hook_command(hook, Harness::Agy, ctx)? {
+            Ok(res) => {
+                hook_sub |= res.substituted;
+                Some(res)
             }
             Err(entry_err) => {
                 let SecretError::MissingVars { names } = entry_err.source;
@@ -387,11 +387,18 @@ fn plan_hooks(
             });
             continue;
         }
-        let Some(expanded_cmd) = expanded_cmd else {
+        let Some(expanded_res) = expanded_res else {
             continue;
         };
 
-        let command_text = match expanded_cmd {
+        push_inline_hook_warnings(
+            warnings,
+            Harness::Agy,
+            hook,
+            expanded_res.inline_substituted_vars,
+        );
+
+        let command_text = match expanded_res.command {
             ExpandedHookCommand::Inline(cmd) => {
                 if ctx.platform == TargetPlatform::Windows {
                     wrap_powershell_encoded_command(&cmd)

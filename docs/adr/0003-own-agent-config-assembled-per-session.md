@@ -1,0 +1,24 @@
+# Own Agent config format, assembled per session
+
+Zaino keeps Agent config in its own format and assembles it for each session by Role. Each session gets its own Harness config dir with only the config its Role selects, and the Harness login is shared with the main install, not copied. Copied credentials diverge after a token refresh, and Codex refresh tokens are single-use, so a copy can break the main login.
+
+| Harness | Session config dir | Login |
+|---|---|---|
+| Claude Code | `CLAUDE_CONFIG_DIR`, plus `claudeMdExcludes` for the home `.claude/` through `--settings` | `CLAUDE_CODE_OAUTH_TOKEN` |
+| agy | `agy acp --gemini-dir` | OS keyring, shared by all dirs; the Daemon does nothing |
+| Codex | **Exception**: shared `~/.codex`, session config through `codex-acp` `-c` overrides | main `~/.codex` |
+
+Codex cannot keep the subscription login in a second `CODEX_HOME`, and `codex-acp` cannot skip the user-level `AGENTS.md`, `AGENTS.override.md` or `rules/*.rules`. So the Daemon owns these files and writes into them only the part of the Agent config that every Role shares. The Role-specific part goes to a session-level path. Skills, single MCP servers and history writes are switched off by `-c`. When the user sets an `OPENAI_API_KEY`, the Daemon gives each Codex session its own `CODEX_HOME` and isolates it fully, without the subscription.
+
+## Considered Options
+
+- **Copy credential files into each session dir**: works at first, but the copies diverge, and a Codex copy fails with `refresh_token_reused`.
+- **Codex only with `OPENAI_API_KEY`**: full isolation, but no ChatGPT subscription, which most users will not accept.
+- **Wait for `codex-acp` to pass `ignore_user_config` / `ephemeral`**: blocks on upstream. It stays a separate effort; if it lands, the Codex exception goes away.
+- **Generate config with rulesync or Ruler**: per repo and CLI only; no Roles, no Effective config, no sync.
+
+## Consequences
+
+- Project files in the cwd (AGENTS.md, CLAUDE.md, `.agents/skills`) always load. The Effective config view shows them.
+- For Codex, the Effective config view marks the shared part as "always loaded".
+- Codex joins in Phase 2. Phase 1 covers Claude Code and agy.

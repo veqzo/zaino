@@ -20,11 +20,11 @@ UI look, layout and motion of the Client: `docs/design/DESIGN.md`. Read it befor
 
 ## Rust Deterministic Rules
 
-These rules apply to all Rust crates in the Zaino workspace (`zaino-protocol`, `zaino-config`, `zaino-harness`, `zaino-daemon`, `zaino`). Root tool configs live in `clippy.toml`, `rustfmt.toml`, and `.cargo/config.toml`.
+Applies to all crates (`zaino-protocol`, `zaino-config`, `zaino-harness`, `zaino-daemon`, `zaino`). Root tool configs live in `clippy.toml`, `rustfmt.toml`, and `.cargo/config.toml`; crate boundaries and seams live in `ARCHITECTURE.md` (created in `#57`).
 
-### Mandatory workspace lints (scaffolding ticket `#57`)
+### Mandatory workspace lints (scaffolding ticket `#57` — delete this block once `Cargo.toml` exists)
 
-No `Cargo.toml` exists yet. When bootstrapping the workspace in `#57`, include this exact lint block in the root `Cargo.toml` and add `lints.workspace = true` to every member crate's `Cargo.toml`:
+When bootstrapping the workspace in `#57`, put this exact block in root `Cargo.toml` and add `lints.workspace = true` to every member crate's `Cargo.toml`:
 
 ```toml
 [workspace.lints.rust]
@@ -38,6 +38,10 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+let_underscore_must_use = "deny"
+exit = "deny"
 await_holding_lock = "deny"
 large_futures = "warn"
 print_stdout = "warn"
@@ -51,35 +55,25 @@ must_use_candidate = "allow"
 too_many_lines = "allow"
 ```
 
-### Error handling
+### Architecture & code shape
 
-- Use `anyhow::Result` at binary and app boundaries (`zaino-daemon`, `zaino`).
-- Use `thiserror` for structured domain errors in library crates (`zaino-protocol`, `zaino-config`, `zaino-harness`).
-- Never use `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or `dbg!()` in non-test code (`clippy.toml` allows `.unwrap()` and `.expect()` in tests only).
-
-### No silent bypasses
-
-- Never add `#[allow(clippy::...)]` without a brief inline justification comment explaining why the lint does not apply.
-
-### Simple ownership
-
-- Prefer owned types (`String`, `PathBuf`, `Arc<T>`) over complex explicit lifetimes (`'a`) unless zero-copy performance is required.
+- **Structure & visibility:** Use named module files (`foo.rs` + `foo/`, not `mod.rs`), flat 1–2 level module trees, `pub(crate)` by default, and a curated `lib.rs` facade. Omit `#[non_exhaustive]` on internal workspace enums so `match` stays exhaustive.
+- **Sync pure core & seams:** Keep `zaino-config` and `zaino-harness` synchronous (no `tokio`); run async only in `zaino-daemon` and `zaino`. Add traits only where two real adapters exist (`DaemonClient`, `McpProber`); dispatch Harnesses via a closed `enum Harness` and test filesystem/`git` against real temp dirs and bare repos.
+- **Types, errors & ownership:** Use modular `thiserror` enums per domain seam in library crates and `anyhow::Result` at binary/app edges. Use selective newtypes/enums to prevent swapped primitives (`StoreRoot`, `MachineName`, `WritePolicy`). Prefer owned types (`String`, `PathBuf`, `Arc<T>`) over explicit lifetimes unless zero-copy is required.
+- **Comments:** Write `///` doc comments on public crate items and short `//` comments only for non-obvious invariants or OS/Harness quirks. Put architectural rationale in `ARCHITECTURE.md` or `docs/adr/`. Do not narrate obvious code or leave `TODO`/`FIXME`/`HACK` comments.
+- **Tests:** Group integration tests under one `tests/integration/main.rs` per crate with submodules to avoid redundant linking.
 
 ### Stack rules
 
 - **GPUI UI thread (`zaino`):** Never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing on the UI thread. Offload them to background tasks and cache parsed files by content hash. Request animation frames only while an animation is active and honor Reduce motion.
 - **Child processes & external sessions:** Apply explicit timeouts and structured cleanup (kill and reap on drop or cancellation) to all spawned processes (`git`, MCP `tools/list` probes, auto-started local `zaino-daemon`, and future SSH Bridge / ACP Harnesses). Pass argument lists directly; never shell-interpolate untrusted input.
-- **Async hygiene:** Never hold a synchronous lock (`std::sync::Mutex` / `RwLock`) across an `.await` point. Propagate cancellation across WebSocket handlers and file watchers.
+- **Async hygiene:** Never hold a synchronous lock (`std::sync::Mutex` / `RwLock`) across an `.await` point. Offload blocking filesystem/`git` work with `spawn_blocking` and propagate cancellation (`CancellationToken`) across WebSocket handlers and file watchers.
 - **Secrets & Daemon transport:** Never log secret values or commit `.env` files. Write secret-substituted native files and the Daemon auth token with user-only permissions (`0600` on Unix). Validate `Host`, `Origin`, and the auth token on every `zaino-daemon serve` WebSocket upgrade.
-- **Logging vs CLI output:** Use `tracing` for Daemon and Client logs. Write intentional CLI output to explicit writers (`std::io::stdout()` / `stderr()`) instead of stray `println!` calls.
+- **Logging vs CLI output:** Use `tracing` for Daemon and Client logs. Write CLI output to explicit writers (`std::io::stdout()` / `stderr()`).
 
-### Definition of done
+### Agent discipline
 
-Every ticket must pass all three commands with zero warnings before completion:
-
-```sh
-cargo fmt --check
-cargo lint
-cargo test
-```
-
+- **Smallest complete diff:** Prefer deletion and the smallest change that fulfills the ticket. Collapse single-caller pass-through wrappers and do not add speculative Phase 2 abstractions.
+- **No shortcuts or tampering:** Fix root causes instead of adding defensive fallback branches for impossible states. Never swallow errors into `Default::default()` or `Ok(())`, weaken assertions, alter fixtures, or add bare `#[ignore]` to pass tests. When a lint genuinely does not apply, use `#[expect(lint, reason = "...")]` with a concrete reason.
+- **Honest verification:** Run `cargo fmt --check`, `cargo lint`, and `cargo test` after the final edit and observe zero warnings before reporting done. If a cross-OS path (e.g., Windows PowerShell or macOS GPUI) only compiled without running on this host, state explicitly what ran vs. what did not.
+- **Graduate repeated fixes:** When a mistake recurs, encode it in `clippy.toml` (`disallowed-methods`/`disallowed-types`), types, or tests and prune the prose note so this file stays lean.

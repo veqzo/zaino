@@ -130,17 +130,17 @@ Net-new behavioral guardrails and mechanical checks designed to stop coding agen
 | Guardrail | Enforcement | Decision | Main Reason |
 |---|---|---|---|
 | `allow_attributes = "deny"` + `allow_attributes_without_reason = "deny"` | Native Clippy | **Add (`#57`)** | Forces `#[expect(..., reason = "...")]`; stale suppressions fail to compile with zero scripts. |
-| `let_underscore_must_use = "deny"`, `map_err_ignore = "warn"`, `exit = "deny"` | Native Clippy | **Add (`#57`)** | Blocks the top AI Rust shortcuts (`let _ = res;`, error-context dropping, abrupt `exit()`). |
+| `let_underscore_must_use = "deny"`, `exit = "deny"` | Native Clippy | **Add (`#57`)** | Blocks the top AI Rust shortcuts (`let _ = res;`, abrupt `exit()` skipping destructors). |
 | Reactive `clippy.toml` `disallowed-methods` / `disallowed-types` (plus `set_current_dir`) | Native Clippy | **Add (`#57` / reactive)** | Implements pstack's *encode lessons in structure* natively without custom linters. |
 | Compact pstack rules (*Laziness Protocol*, *Minimize Reader Load*, *Prove It Works*) | `AGENTS.md` (3 lines) | **Add** | High behavioral leverage against speculative abstractions and unverified "done" claims. |
 | Positive comment rule (public `///` + "why"-only `//`; no narration or `TODO`/`HACK`) | `AGENTS.md` (1 line) + `/review` | **Add (prose only)** | Stops slop comments without breaking legitimate OS/Harness-quirk explanations. |
 | Targeted anti-rationalization invariants (4 Rust/Zaino traps) | `AGENTS.md` / `/review` | **Add (lean)** | Closes test-weakening, `#[ignore]`, fallback-swallowing, and headless verification loopholes. |
 | Lean `AGENTS.md` budget (~80–100 lines; delete `#57` TOML block once landed) | Repo discipline | **Add** | Prevents context bloat and "catastrophic remembering" shown to hurt agent success. |
-| Tiny Rust `tidy` `#[test]` (ban `TODO`/`FIXME`/`HACK`, bare `#[ignore]`, crate-wide `#![allow(`) | `cargo test` (~40 lines) | **Optional (`#57` or on first offense)** | Cross-OS and zero extra dependencies; catches exact gaps Clippy misses with ~0 false positives. |
+| Tiny Rust `tidy` `#[test]` (ban `TODO`/`FIXME`/`HACK`, bare `#[ignore]`, crate-wide `#![allow(`) | `cargo test` (~35 lines) | **Add (`#57`)** | Cross-OS and zero extra dependencies; catches exact gaps Clippy misses with ~0 false positives. |
 | Blanket mechanical ban on all inline `//` comments | Script | **Do not add** | High false positives on OS/Harness quirks; agents game it by stuffing slop into `///` or deleting real invariants. |
 | External bash/Node check script | Script | **Do not add** | Cross-OS friction (Windows 11 vs Linux/macOS) and an extra command agents forget; prefer Clippy or a Rust `#[test]`. |
 | Full 20-row Anti-Rationalization tables in root `AGENTS.md` | `AGENTS.md` | **Do not add** | Eats context every turn and triggers negation/over-engineering drag; keep long checklists in `/review`. |
-| `clippy::indexing_slicing`, `clippy::wildcard_enum_match_arm`, `clippy::arithmetic_side_effects` | Native Clippy | **Do not add** | High false positives on external enums (`pulldown_cmark`, `io::ErrorKind`) and UI math; agents game them with ugly boilerplate. |
+| `clippy::map_err_ignore`, `clippy::indexing_slicing`, `clippy::wildcard_enum_match_arm`, `clippy::arithmetic_side_effects` | Native Clippy | **Do not add** | High false positives on deliberate third-party error hiding, external enums (`pulldown_cmark`, `io::ErrorKind`), and UI math; agents game them with ugly boilerplate. |
 | Hard file-line-count linters (e.g., max 300 lines/file) | Script | **Do not add** | Agents game hard limits by splitting cohesive modules into arbitrary `part1`/`part2` files. |
 | Full `pstack` playbook router (`/poteto-mode`) | Workflow | **Do not add** | Conflicts with Zaino's existing Paseo + GitHub Issues workflow (`/implement-spec`, `/review`). |
 
@@ -161,7 +161,6 @@ Net-new behavioral guardrails and mechanical checks designed to stop coding agen
 
 ### 4.2 High-signal anti-slop Clippy restriction lints — **ADD (`#57`)**
 - **`let_underscore_must_use = "deny"`:** Blocks `let _ = send_result();`, the most common AI shortcut for silencing `unused_must_use` without handling errors.
-- **`map_err_ignore = "warn"`:** Flags `.map_err(|_| MyError::Failed)`, stopping agents from erasing root causes instead of preserving `.source()`.
 - **`exit = "deny"`:** Bans `std::process::exit()` inside library and Daemon handlers so destructors, child-process cleanup, and in-process tests always run. Return `ExitCode` or `anyhow::Result` from `main()` only.
 - *(Note: `cloned_instead_of_copied` is already enabled via `pedantic = "warn"`, so no duplicate entry is needed.)*
 
@@ -171,6 +170,7 @@ Net-new behavioral guardrails and mechanical checks designed to stop coding agen
 - **Day-1 candidate:** Disallow `std::env::set_current_dir` (global process cwd mutation causes flaky parallel tests; pass explicit paths instead). Note that Rust **Edition 2024** already marks `std::env::set_var` and `std::env::remove_var` as `unsafe`, so our existing `unsafe_code = "forbid"` automatically blocks env mutation in tests for free.
 
 ### 4.4 Restriction lints to **DO NOT ADD** (high false-positive / gaming risk)
+- **`map_err_ignore`:** Fires on deliberate error abstraction (e.g., mapping noisy third-party parse errors into clean domain errors), prompting `#[expect]` spam or leaking external error types across seams.
 - **`indexing_slicing`:** Fires constantly on valid slice/array indexing in parsers and GPUI motion math (Bayer dither `lit_cells`). Agents game it by writing noisy `.get(i).ok_or_else(|| anyhow!("..."))?` chains that hurt clarity.
 - **`wildcard_enum_match_arm`:** Useful for your own enums, but fires heavily on external large enums (`std::io::ErrorKind`, `pulldown_cmark::Event`, `toml::Value`, `gpui` events), triggering `#[expect]` spam. Keep internal enums exhaustive by omitting `#[non_exhaustive]` instead.
 - **`arithmetic_side_effects`, `str_to_string`, `shadow_reuse`:** High friction with negligible bug prevention for a config/ADE codebase; encourages ugly workarounds.
@@ -226,7 +226,7 @@ When a rule cannot be expressed in `rustc`/Clippy, evaluate the enforcement vehi
    - Adds cross-OS maintenance (Windows 11 Git Bash vs macOS vs Linux VPS) and creates a fourth command alongside `cargo fmt --check`, `cargo lint`, and `cargo test` that agents can forget to run.
 2. **Hard line-count / `//`-comment regex checks — DO NOT ADD.**
    - High false-positive rate and easy for agents to game into worse code (`foo_part1.rs`, `///` spam on private helpers).
-3. **Optional tiny Rust `tidy` `#[test]` (~40 lines, zero extra deps) — OPTIONAL (`#57` or add on first violation).**
+3. **Tiny Rust `tidy` `#[test]` (~35 lines, zero extra deps) — ADD (`#57`).**
    - Following `rust-analyzer` and Zed, a plain Rust integration test inside `cargo test` runs identically on Windows, macOS, and Linux with zero extra tooling. If added, restrict it strictly to **zero-false-positive** checks that Clippy misses:
      - No `// TODO`, `// FIXME`, or `// HACK` comments in `crates/` (tracked work belongs in GitHub Issues).
      - No bare `#[ignore]` without an issue link (e.g., `#[ignore = "#123"]`), closing the test-skipping loophole.

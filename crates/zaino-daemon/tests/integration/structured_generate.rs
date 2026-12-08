@@ -280,6 +280,15 @@ sound = true
         claude_settings["hooks"]["PreToolUse"][0]["matcher"],
         json!("Bash|PowerShell")
     );
+    let expected_claude_script = store.join("hooks").join("scripts").join("bash-guard.js");
+    assert_eq!(
+        claude_settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        json!("node")
+    );
+    assert_eq!(
+        claude_settings["hooks"]["PreToolUse"][0]["hooks"][0]["args"],
+        json!([expected_claude_script.to_string_lossy(), "--agent=claude"])
+    );
     assert_eq!(
         claude_settings["hooks"]["PreToolUse"][1]["matcher"],
         json!("Agent|Task")

@@ -11,10 +11,12 @@ use zaino_config::{
 };
 
 use crate::{
-    EntryGenerationError, ExpandedMcp, FilePermissions, GenerationContext, GenerationPlan,
-    GenerationWarning, Harness, HarnessGenerationError, PlannedFile, PlannedJsonPatch,
-    evaluate_body, expand_collecting, expand_mcp_entry, is_legacy_sync_hook, plan_root_rules,
-    plan_skills, render_with_frontmatter, resolve_hook_command, serialize_json_pretty,
+    EntryGenerationError, ExpandedHookCommand, ExpandedMcp, FilePermissions, GenerationContext,
+    GenerationPlan, GenerationWarning, Harness, HarnessGenerationError, PlannedFile,
+    PlannedJsonPatch, TargetPlatform, evaluate_body, expand_collecting, expand_hook_command,
+    expand_mcp_entry, is_legacy_sync_hook, plan_root_rules, plan_skills, render_posix_shell_call,
+    render_powershell_call, render_with_frontmatter, serialize_json_pretty,
+    wrap_powershell_encoded_command,
 };
 
 /// Maximum UTF-8 byte size enforced by `agy` for any single rule file (24 KB).
@@ -344,15 +346,15 @@ fn plan_hooks(
             continue;
         };
 
-        let command_text = match resolve_hook_command(hook, Harness::Agy, ctx)? {
+        let expanded_cmd = match expand_hook_command(hook, Harness::Agy, ctx)? {
             Ok((cmd, cmd_sub)) => {
                 hook_sub |= cmd_sub;
-                cmd
+                Some(cmd)
             }
             Err(entry_err) => {
                 let SecretError::MissingVars { names } = entry_err.source;
                 push_unique_var_names(&mut missing, names);
-                String::new()
+                None
             }
         };
 
@@ -366,6 +368,29 @@ fn plan_hooks(
             });
             continue;
         }
+        let Some(expanded_cmd) = expanded_cmd else {
+            continue;
+        };
+
+        let command_text = match expanded_cmd {
+            ExpandedHookCommand::Inline(cmd) => {
+                if ctx.platform == TargetPlatform::Windows {
+                    wrap_powershell_encoded_command(&cmd)
+                } else {
+                    cmd
+                }
+            }
+            ExpandedHookCommand::Script { command, args } => {
+                let mut tokens = Vec::with_capacity(1 + args.len());
+                tokens.push(command);
+                tokens.extend(args);
+                if ctx.platform == TargetPlatform::Windows {
+                    wrap_powershell_encoded_command(&render_powershell_call(&tokens))
+                } else {
+                    render_posix_shell_call(&tokens)
+                }
+            }
+        };
 
         any_substituted |= hook_sub;
         sources.push(hook.store_path.clone());

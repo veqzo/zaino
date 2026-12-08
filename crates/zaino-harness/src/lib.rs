@@ -632,15 +632,20 @@ fn is_legacy_sync_script_name(name: &str) -> bool {
     name == "sync.sh" || name == "push.sh"
 }
 
-pub(crate) fn resolve_hook_command(
+pub(crate) enum ExpandedHookCommand {
+    Inline(String),
+    Script { command: String, args: Vec<String> },
+}
+
+pub(crate) fn expand_hook_command(
     hook: &HookEntry,
     harness: Harness,
     ctx: &GenerationContext<'_>,
-) -> Result<Result<(String, bool), EntryGenerationError>, HarnessGenerationError> {
+) -> Result<Result<(ExpandedHookCommand, bool), EntryGenerationError>, HarnessGenerationError> {
     let mut missing = Vec::new();
     let mut substituted = false;
 
-    let command_text = match &hook.command {
+    let expanded_command = match &hook.command {
         HookCommand::Inline(raw) => {
             let with_harness = raw.replace("{harness}", harness.as_str());
             let expanded = expand_collecting(
@@ -650,11 +655,7 @@ pub(crate) fn resolve_hook_command(
                 &mut missing,
                 &mut substituted,
             );
-            if harness == Harness::Agy && ctx.platform == TargetPlatform::Windows {
-                wrap_powershell_encoded_command(&expanded)
-            } else {
-                expanded
-            }
+            ExpandedHookCommand::Inline(expanded)
         }
         HookCommand::Script(spec) => {
             if !ctx.store.structured.hook_scripts.contains(&spec.script) {
@@ -670,39 +671,43 @@ pub(crate) fn resolve_hook_command(
             );
             let script_str = script_path.to_string_lossy().into_owned();
 
-            let mut tokens = Vec::with_capacity(2 + spec.args.len());
-            if let Some(runtime) = &spec.runtime {
-                tokens.push(expand_collecting(
+            let expanded_args: Vec<String> = spec
+                .args
+                .iter()
+                .map(|arg| {
+                    let with_harness = arg.replace("{harness}", harness.as_str());
+                    expand_collecting(
+                        &with_harness,
+                        ctx.secrets,
+                        ExpansionMode::Substitute,
+                        &mut missing,
+                        &mut substituted,
+                    )
+                })
+                .collect();
+
+            let (command, args) = if let Some(runtime) = &spec.runtime {
+                let expanded_runtime = expand_collecting(
                     runtime,
                     ctx.secrets,
                     ExpansionMode::Substitute,
                     &mut missing,
                     &mut substituted,
-                ));
-            }
-            tokens.push(script_str);
-            for arg in &spec.args {
-                let with_harness = arg.replace("{harness}", harness.as_str());
-                tokens.push(expand_collecting(
-                    &with_harness,
-                    ctx.secrets,
-                    ExpansionMode::Substitute,
-                    &mut missing,
-                    &mut substituted,
-                ));
-            }
-
-            if harness == Harness::Agy && ctx.platform == TargetPlatform::Windows {
-                let ps_call = render_powershell_call(&tokens);
-                wrap_powershell_encoded_command(&ps_call)
+                );
+                let mut full_args = Vec::with_capacity(1 + expanded_args.len());
+                full_args.push(script_str);
+                full_args.extend(expanded_args);
+                (expanded_runtime, full_args)
             } else {
-                render_shell_call(&tokens, ctx.platform)
-            }
+                (script_str, expanded_args)
+            };
+
+            ExpandedHookCommand::Script { command, args }
         }
     };
 
     if missing.is_empty() {
-        Ok(Ok((command_text, substituted)))
+        Ok(Ok((expanded_command, substituted)))
     } else {
         Ok(Err(EntryGenerationError {
             harness,
@@ -713,13 +718,10 @@ pub(crate) fn resolve_hook_command(
     }
 }
 
-fn render_shell_call(tokens: &[String], platform: TargetPlatform) -> String {
+pub(crate) fn render_posix_shell_call(tokens: &[String]) -> String {
     tokens
         .iter()
-        .map(|tok| match platform {
-            TargetPlatform::Unix => posix_shell_quote(tok),
-            TargetPlatform::Windows => windows_cmd_quote(tok),
-        })
+        .map(|tok| posix_shell_quote(tok))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -736,38 +738,7 @@ fn posix_shell_quote(arg: &str) -> String {
     format!("'{escaped}'")
 }
 
-fn windows_cmd_quote(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'_' | b'-' | b'.' | b'\\' | b'/' | b':' | b'=' | b'@')
-        })
-    {
-        return arg.to_owned();
-    }
-    let mut out = String::from('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        match ch {
-            '\\' => backslashes += 1,
-            '"' => {
-                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-                out.push('"');
-                backslashes = 0;
-            }
-            other => {
-                out.extend(std::iter::repeat_n('\\', backslashes));
-                out.push(other);
-                backslashes = 0;
-            }
-        }
-    }
-    out.extend(std::iter::repeat_n('\\', backslashes * 2));
-    out.push('"');
-    out
-}
-
-fn render_powershell_call(tokens: &[String]) -> String {
+pub(crate) fn render_powershell_call(tokens: &[String]) -> String {
     let quoted: Vec<String> = tokens
         .iter()
         .map(|tok| format!("'{}'", tok.replace('\'', "''")))
@@ -775,7 +746,7 @@ fn render_powershell_call(tokens: &[String]) -> String {
     format!("& {}", quoted.join(" "))
 }
 
-fn wrap_powershell_encoded_command(script: &str) -> String {
+pub(crate) fn wrap_powershell_encoded_command(script: &str) -> String {
     // PowerShell `-EncodedCommand` requires standard Base64 of UTF-16LE bytes without a BOM.
     let mut utf16_le = Vec::with_capacity(script.len() * 2);
     for unit in script.encode_utf16() {

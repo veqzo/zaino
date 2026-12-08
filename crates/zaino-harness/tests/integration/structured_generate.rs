@@ -212,6 +212,23 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
         claude_hooks["PreToolUse"][0]["matcher"],
         json!("Bash|PowerShell")
     );
+    let expected_claude_script = store_root
+        .as_path()
+        .join("hooks")
+        .join("scripts")
+        .join("guard.js");
+    assert_eq!(
+        claude_hooks["PreToolUse"][0]["hooks"][0]["command"],
+        json!("node")
+    );
+    assert_eq!(
+        claude_hooks["PreToolUse"][0]["hooks"][0]["args"],
+        json!([
+            expected_claude_script.to_string_lossy(),
+            "--agent=claude",
+            "--key=tok-123"
+        ])
+    );
     assert_eq!(
         claude_hooks["PreToolUse"][1]["matcher"],
         json!("Agent|Task")
@@ -219,6 +236,15 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
     assert_eq!(
         claude_hooks["PostToolUse"][0]["matcher"],
         json!("Edit|Write")
+    );
+    assert_eq!(
+        claude_hooks["PostToolUse"][0]["hooks"][0]["command"],
+        json!("echo claude edited")
+    );
+    assert!(
+        claude_hooks["PostToolUse"][0]["hooks"][0]
+            .get("args")
+            .is_none()
     );
 
     // agy mcp_config.json substitutes secrets, skips sse, marks UserOnly.
@@ -494,4 +520,94 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
             names: vec!["MISSING_MCP_VAR".to_owned()],
         }
     );
+}
+
+#[test]
+fn claude_script_hooks_use_exec_form_without_shell_quoting_across_platforms() {
+    let tmp = TempDir::new().expect("temp dir");
+    let home = tmp.path();
+    let store_root = StoreRoot::new(home.join("my $store").join(".zaino"));
+    init_store(&store_root).expect("init store");
+
+    let script_with_runtime = store_root
+        .as_path()
+        .join("hooks")
+        .join("scripts")
+        .join("sub dir")
+        .join("check $1.js");
+    fs::create_dir_all(script_with_runtime.parent().expect("parent")).expect("mkdir script dir");
+    fs::write(&script_with_runtime, "console.log('ok');\n").expect("write runtime script");
+
+    let direct_script = store_root
+        .as_path()
+        .join("hooks")
+        .join("scripts")
+        .join("direct $2.sh");
+    fs::write(&direct_script, "#!/bin/sh\n").expect("write direct script");
+
+    fs::write(
+        store_root.as_path().join("hooks").join("01-runtime.toml"),
+        "event = \"PreToolUse\"\ntool = \"shell\"\n[command]\nruntime = \"node\"\nscript = \"sub dir/check $1.js\"\nargs = [\"--agent={harness}\", \"--val=${DANGEROUS}\"]\n",
+    )
+    .expect("write runtime hook");
+    fs::write(
+        store_root.as_path().join("hooks").join("02-direct.toml"),
+        "event = \"SessionStart\"\n[command]\nscript = \"direct $2.sh\"\n",
+    )
+    .expect("write direct hook");
+    fs::write(
+        store_root.as_path().join("hooks").join("03-inline.toml"),
+        "event = \"SessionEnd\"\ncommand = \"echo inline-{harness} ${DANGEROUS}\"\n",
+    )
+    .expect("write inline hook");
+
+    let store = load_store(&store_root).expect("load store");
+    let ws = MachineName::new("workstation").expect("valid machine");
+    let mut secrets = SecretMap::new();
+    let dangerous = "$(whoami) 'single' \"double\"";
+    secrets.insert("DANGEROUS".to_owned(), dangerous.to_owned());
+
+    for platform in [TargetPlatform::Windows, TargetPlatform::Unix] {
+        let plan = plan_harness_generation(
+            Harness::Claude,
+            &GenerationContext {
+                store: &store,
+                store_root: &store_root,
+                machine: &ws,
+                home_dir: home,
+                secrets: &secrets,
+                platform,
+            },
+        )
+        .expect("plan claude hooks");
+
+        let settings_patch = find_patch(&plan, &home.join(".claude").join("settings.json"))
+            .expect("claude settings patch");
+        let hooks = &settings_patch.sections["hooks"];
+
+        let runtime_handler = &hooks["PreToolUse"][0]["hooks"][0];
+        assert_eq!(runtime_handler["command"], json!("node"));
+        assert_eq!(
+            runtime_handler["args"],
+            json!([
+                script_with_runtime.to_string_lossy(),
+                "--agent=claude",
+                format!("--val={dangerous}")
+            ])
+        );
+
+        let direct_handler = &hooks["SessionStart"][0]["hooks"][0];
+        assert_eq!(
+            direct_handler["command"],
+            json!(direct_script.to_string_lossy())
+        );
+        assert_eq!(direct_handler["args"], json!([]));
+
+        let inline_handler = &hooks["SessionEnd"][0]["hooks"][0];
+        assert_eq!(
+            inline_handler["command"],
+            json!(format!("echo inline-claude {dangerous}"))
+        );
+        assert!(inline_handler.get("args").is_none());
+    }
 }

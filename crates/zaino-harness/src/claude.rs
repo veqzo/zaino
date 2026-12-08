@@ -10,10 +10,10 @@ use zaino_config::{
 };
 
 use crate::{
-    EntryGenerationError, ExpandedMcp, FilePermissions, GenerationContext, GenerationPlan,
-    GenerationWarning, Harness, HarnessGenerationError, PlannedJsonPatch, evaluate_body,
-    expand_collecting, expand_mcp_entry, is_legacy_sync_hook, plan_root_rules, plan_skills,
-    render_with_frontmatter, resolve_hook_command,
+    EntryGenerationError, ExpandedHookCommand, ExpandedMcp, FilePermissions, GenerationContext,
+    GenerationPlan, GenerationWarning, Harness, HarnessGenerationError, PlannedJsonPatch,
+    evaluate_body, expand_collecting, expand_hook_command, expand_mcp_entry, is_legacy_sync_hook,
+    plan_root_rules, plan_skills, render_with_frontmatter,
 };
 
 pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {
@@ -495,15 +495,15 @@ fn plan_claude_hooks(
             &mut hook_sub,
         );
 
-        let command_text = match resolve_hook_command(hook, Harness::Claude, ctx)? {
+        let expanded_cmd = match expand_hook_command(hook, Harness::Claude, ctx)? {
             Ok((cmd, cmd_sub)) => {
                 hook_sub |= cmd_sub;
-                cmd
+                Some(cmd)
             }
             Err(entry_err) => {
                 let SecretError::MissingVars { names } = entry_err.source;
                 push_unique_var_names(&mut missing, names);
-                String::new()
+                None
             }
         };
 
@@ -517,13 +517,27 @@ fn plan_claude_hooks(
             });
             continue;
         }
+        let Some(expanded_cmd) = expanded_cmd else {
+            continue;
+        };
 
         *any_substituted |= hook_sub;
         sources.insert(hook.store_path.clone());
 
         let mut handler = Map::new();
         handler.insert("type".to_owned(), Value::String("command".to_owned()));
-        handler.insert("command".to_owned(), Value::String(command_text));
+        match expanded_cmd {
+            ExpandedHookCommand::Inline(cmd) => {
+                handler.insert("command".to_owned(), Value::String(cmd));
+            }
+            ExpandedHookCommand::Script { command, args } => {
+                handler.insert("command".to_owned(), Value::String(command));
+                handler.insert(
+                    "args".to_owned(),
+                    Value::Array(args.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
         if let Some(timeout) = hook.timeout {
             handler.insert("timeout".to_owned(), Value::from(timeout));
         }

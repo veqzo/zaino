@@ -13,7 +13,7 @@ use zaino_harness::{
     GenerationWarning, HarnessGenerationError, native_cleanup_boundaries, plan_generation,
 };
 
-use crate::paths::DaemonPaths;
+use crate::paths::{DaemonPaths, is_strictly_within};
 
 /// Summary returned by [`run_generate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +24,8 @@ pub struct GenerateReport {
     pub written_files: Vec<PathBuf>,
     /// Stale native target file paths deleted during this run.
     pub removed_files: Vec<PathBuf>,
+    /// Stale native target file paths kept on disk because local Drift was detected.
+    pub skipped_drifted: Vec<PathBuf>,
     /// Non-fatal generation warnings (for example `agy` always-on token budget).
     pub warnings: Vec<GenerationWarning>,
 }
@@ -76,6 +78,21 @@ pub enum GenerateError {
         #[source]
         source: std::io::Error,
     },
+    /// A stale manifest entry pointed outside native Harness target directories.
+    #[error("refusing to clean up manifest path `{path}` outside native Harness directories")]
+    StalePathOutsideNativeRoots {
+        /// Offending manifest path outside native Harness boundaries.
+        path: PathBuf,
+    },
+    /// Reading a stale native file to check for local Drift failed.
+    #[error("failed to read stale generated file `{path}`: {source}")]
+    ReadStaleFile {
+        /// Stale native target path.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
     /// Deleting a stale generated native file failed.
     #[error("failed to remove stale generated file `{path}`: {source}")]
     RemoveStaleFile {
@@ -87,7 +104,7 @@ pub enum GenerateError {
     },
 }
 
-/// Loads `~/.zaino`, plans native files for `machine`, writes outputs, prunes stale files, and saves the state manifest.
+/// Loads `~/.zaino`, plans native files for `machine`, writes outputs, prunes non-drifted stale files, and saves the state manifest.
 pub fn run_generate(
     paths: &DaemonPaths,
     machine: &MachineName,
@@ -96,10 +113,29 @@ pub fn run_generate(
     let plan = plan_generation(&store, machine, paths.home_dir())?;
     let manifest_path = paths.state_manifest_path();
     let previous = load_manifest(&manifest_path)?;
+    let boundaries = native_cleanup_boundaries(paths.home_dir());
+    let planned_paths: BTreeSet<PathBuf> = plan
+        .files
+        .iter()
+        .map(|file| file.target_path.clone())
+        .collect();
+
+    if let Some(prev) = &previous {
+        for old_path in prev.entries.keys() {
+            if !planned_paths.contains(old_path)
+                && !boundaries
+                    .iter()
+                    .any(|boundary| is_strictly_within(old_path, boundary))
+            {
+                return Err(GenerateError::StalePathOutsideNativeRoots {
+                    path: old_path.clone(),
+                });
+            }
+        }
+    }
 
     let mut new_manifest = StateManifest::new(machine.clone());
     let mut written_files = Vec::with_capacity(plan.files.len());
-    let mut planned_paths = BTreeSet::new();
 
     for file in plan.files {
         if let Some(parent) = file.target_path.parent() {
@@ -120,27 +156,43 @@ pub fn run_generate(
             sources: file.sources,
             content_hash: sha256_hex(&file.contents),
         };
-        planned_paths.insert(file.target_path.clone());
         written_files.push(file.target_path.clone());
         new_manifest.entries.insert(file.target_path, entry);
     }
 
     let mut removed_files = Vec::new();
+    let mut skipped_drifted = Vec::new();
     if let Some(prev) = previous {
-        let boundaries = native_cleanup_boundaries(paths.home_dir());
-        for old_path in prev.entries.keys() {
-            if planned_paths.contains(old_path) {
+        for (old_path, old_entry) in prev.entries {
+            if planned_paths.contains(&old_path) {
                 continue;
             }
-            match std::fs::remove_file(old_path) {
+            let current_bytes = match std::fs::read(&old_path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(GenerateError::ReadStaleFile {
+                        path: old_path,
+                        source,
+                    });
+                }
+            };
+            if sha256_hex(&current_bytes) != old_entry.content_hash {
+                // Keep the original entry in the manifest so #62 can detect and resolve Drift later.
+                skipped_drifted.push(old_path.clone());
+                new_manifest.entries.insert(old_path, old_entry);
+                continue;
+            }
+
+            match std::fs::remove_file(&old_path) {
                 Ok(()) => {
                     removed_files.push(old_path.clone());
-                    prune_empty_parents(old_path, &boundaries);
+                    prune_empty_parents(&old_path, &boundaries);
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
                 Err(source) => {
                     return Err(GenerateError::RemoveStaleFile {
-                        path: old_path.clone(),
+                        path: old_path,
                         source,
                     });
                 }
@@ -165,6 +217,7 @@ pub fn run_generate(
         machine: machine.clone(),
         written_files,
         removed_files,
+        skipped_drifted,
         warnings: plan.warnings,
     })
 }
@@ -191,8 +244,9 @@ fn load_manifest(path: &Path) -> Result<Option<StateManifest>, GenerateError> {
 fn prune_empty_parents(removed_file: &Path, boundaries: &[PathBuf]) {
     let mut current = removed_file.parent();
     while let Some(dir) = current {
-        if boundaries.iter().any(|boundary| boundary == dir)
-            || !boundaries.iter().any(|boundary| dir.starts_with(boundary))
+        if !boundaries
+            .iter()
+            .any(|boundary| is_strictly_within(dir, boundary))
         {
             break;
         }

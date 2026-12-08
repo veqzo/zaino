@@ -148,22 +148,29 @@ fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
         writeln!(err, "warning: {warning}")?;
     }
 
-    if report.removed_files.is_empty() {
-        writeln!(
-            out,
-            "Generated {} file(s) for machine `{}`.",
-            report.written_files.len(),
-            report.machine
-        )?;
-    } else {
-        writeln!(
-            out,
-            "Generated {} file(s), removed {} stale file(s) for machine `{}`.",
-            report.written_files.len(),
-            report.removed_files.len(),
-            report.machine
-        )?;
+    for path in &report.skipped_drifted {
+        writeln!(out, "Skipped drifted stale file: {}", path.display())?;
     }
+
+    let mut summary_parts = vec![format!("Generated {} file(s)", report.written_files.len())];
+    if !report.removed_files.is_empty() {
+        summary_parts.push(format!(
+            "removed {} stale file(s)",
+            report.removed_files.len()
+        ));
+    }
+    if !report.skipped_drifted.is_empty() {
+        summary_parts.push(format!(
+            "skipped {} drifted stale file(s)",
+            report.skipped_drifted.len()
+        ));
+    }
+    writeln!(
+        out,
+        "{} for machine `{}`.",
+        summary_parts.join(", "),
+        report.machine
+    )?;
     Ok(())
 }
 

@@ -277,3 +277,10 @@ fn ensure_outside_store(
     }
     Ok(())
 }
+
+/// Returns `true` when `path` is strictly nested inside `dir` after lexical normalization.
+pub(crate) fn is_strictly_within(path: &Path, dir: &Path) -> bool {
+    let norm_path = normalize_lexical(path);
+    let norm_dir = normalize_lexical(dir);
+    !norm_dir.is_empty() && norm_path.len() > norm_dir.len() && norm_path.starts_with(&norm_dir)
+}

@@ -14,12 +14,17 @@ debug = "line-tables-only"
 
 [workspace.dependencies]
 zaino-protocol = { path = "crates/zaino-protocol" }
+zaino-config = { path = "crates/zaino-config" }
 zaino-harness = { path = "crates/zaino-harness" }
 
+directories = "6.0"
 gpui = { package = "gpui-pre", version = "0.3.16", default-features = false }
 gpui-platform = { package = "gpui-pre-platform", version = "0.3.16", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
+tempfile = "3.27"
+thiserror = { version = "2.0", default-features = false, features = ["std"] }
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse", "display"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
 

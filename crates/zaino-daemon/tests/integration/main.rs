@@ -1,3 +1,6 @@
+mod identity;
+mod paths;
+
 use zaino_harness::Harness;
 use zaino_protocol::PROTOCOL_VERSION;
 

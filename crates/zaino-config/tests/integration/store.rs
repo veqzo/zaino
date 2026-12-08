@@ -1,0 +1,39 @@
+use tempfile::TempDir;
+use zaino_config::{STORE_SUBDIRS, StoreError, StoreRoot, init_store};
+
+#[test]
+fn init_store_creates_expected_subdirectories_and_is_idempotent() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let root = StoreRoot::new(tmp.path().join(".zaino"));
+
+    let first = init_store(&root).expect("initialize store");
+    assert_eq!(first.root, root.as_path());
+    assert!(root.as_path().is_dir());
+    for subdir in STORE_SUBDIRS {
+        assert!(
+            root.as_path().join(subdir).is_dir(),
+            "missing subdir `{subdir}`"
+        );
+    }
+    assert_eq!(first.created_dirs.len(), 1 + STORE_SUBDIRS.len());
+
+    let existing_rule = root.as_path().join("rules").join("keep.md");
+    std::fs::write(&existing_rule, "# keep me\n").expect("write sample rule");
+
+    let second = init_store(&root).expect("re-initialize store idempotently");
+    assert_eq!(second.created_dirs, Vec::<std::path::PathBuf>::new());
+    assert_eq!(
+        std::fs::read_to_string(&existing_rule).expect("read existing rule"),
+        "# keep me\n"
+    );
+}
+
+#[test]
+fn init_store_fails_when_root_is_existing_file() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let file_path = tmp.path().join("not-a-dir");
+    std::fs::write(&file_path, "occupant").expect("create regular file");
+
+    let err = init_store(&StoreRoot::new(file_path)).expect_err("expected InvalidRoot error");
+    assert!(matches!(err, StoreError::InvalidRoot { .. }));
+}

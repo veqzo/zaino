@@ -1,0 +1,279 @@
+//! Store and Machine-local OS directory resolution for Zaino Daemon.
+
+use std::path::{Component, Path, PathBuf};
+
+use directories::{BaseDirs, ProjectDirs};
+use thiserror::Error;
+use zaino_config::StoreRoot;
+
+/// Environment variable overriding the user home directory for tests.
+pub const ENV_HOME: &str = "ZAINO_HOME";
+/// Environment variable overriding the plain-text Store directory.
+pub const ENV_STORE_DIR: &str = "ZAINO_STORE_DIR";
+/// Environment variable overriding the Daemon OS config directory.
+pub const ENV_CONFIG_DIR: &str = "ZAINO_CONFIG_DIR";
+/// Environment variable overriding the Daemon OS data directory.
+pub const ENV_DATA_DIR: &str = "ZAINO_DATA_DIR";
+/// Environment variable overriding the persisted Machine name.
+pub const ENV_MACHINE: &str = "ZAINO_MACHINE";
+
+/// Optional directory overrides used for tests and containerized runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathOverrides {
+    /// Override for the user home directory (`ZAINO_HOME`).
+    pub home_dir: Option<PathBuf>,
+    /// Override for the plain-text Store directory (`ZAINO_STORE_DIR`).
+    pub store_dir: Option<PathBuf>,
+    /// Override for the Daemon OS config directory (`ZAINO_CONFIG_DIR`).
+    pub config_dir: Option<PathBuf>,
+    /// Override for the Daemon OS data directory (`ZAINO_DATA_DIR`).
+    pub data_dir: Option<PathBuf>,
+}
+
+impl PathOverrides {
+    /// Reads directory overrides from `ZAINO_*` environment variables.
+    pub fn from_env() -> Result<Self, DaemonPathError> {
+        Ok(Self {
+            home_dir: read_optional_path_env(ENV_HOME)?,
+            store_dir: read_optional_path_env(ENV_STORE_DIR)?,
+            config_dir: read_optional_path_env(ENV_CONFIG_DIR)?,
+            data_dir: read_optional_path_env(ENV_DATA_DIR)?,
+        })
+    }
+}
+
+/// Errors produced when resolving Store and Machine-local directories.
+#[derive(Debug, Error)]
+pub enum DaemonPathError {
+    /// A `ZAINO_*` path override environment variable was set to an empty string.
+    #[error("environment variable `{name}` is set but empty")]
+    EmptyEnvVar {
+        /// Name of the empty environment variable.
+        name: &'static str,
+    },
+    /// The OS did not report a user home directory.
+    #[error("could not determine user home directory from OS")]
+    MissingHomeDir,
+    /// The OS did not report standard config/data directories for Zaino.
+    #[error("could not determine OS config/data directories for Zaino")]
+    MissingOsDirs,
+    /// A Machine-local config or data directory overlapped the synced Store directory.
+    #[error("Daemon {kind} directory `{local_dir}` must live outside Store `{store_root}`")]
+    LocalStateInsideStore {
+        /// Which directory violated the boundary (`config` or `data`).
+        kind: &'static str,
+        /// The Machine-local path that overlapped the Store.
+        local_dir: PathBuf,
+        /// The Store root path.
+        store_root: PathBuf,
+    },
+}
+
+/// Resolved paths for the Store and Machine-local Daemon state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonPaths {
+    home_dir: PathBuf,
+    store_root: StoreRoot,
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+}
+
+impl DaemonPaths {
+    /// Resolves Store and Machine-local paths using environment overrides.
+    pub fn resolve_from_env() -> Result<Self, DaemonPathError> {
+        let overrides = PathOverrides::from_env()?;
+        Self::resolve(&overrides)
+    }
+
+    /// Resolves Store and Machine-local paths from explicit [`PathOverrides`].
+    pub fn resolve(overrides: &PathOverrides) -> Result<Self, DaemonPathError> {
+        let home_dir = match &overrides.home_dir {
+            Some(home) => home.clone(),
+            None => BaseDirs::new()
+                .ok_or(DaemonPathError::MissingHomeDir)?
+                .home_dir()
+                .to_path_buf(),
+        };
+
+        let store_root = match &overrides.store_dir {
+            Some(store) => StoreRoot::new(store.clone()),
+            None => StoreRoot::new(home_dir.join(".zaino")),
+        };
+
+        let (default_config, default_data) = if overrides.home_dir.is_some() {
+            os_dirs_under_home(&home_dir)
+        } else if overrides.config_dir.is_some() && overrides.data_dir.is_some() {
+            (PathBuf::new(), PathBuf::new())
+        } else {
+            let project_dirs =
+                ProjectDirs::from("", "", "zaino").ok_or(DaemonPathError::MissingOsDirs)?;
+            (
+                project_dirs.config_dir().to_path_buf(),
+                project_dirs.data_dir().to_path_buf(),
+            )
+        };
+
+        let config_dir = overrides.config_dir.clone().unwrap_or(default_config);
+        let data_dir = overrides.data_dir.clone().unwrap_or(default_data);
+
+        ensure_outside_store("config", &config_dir, store_root.as_path())?;
+        ensure_outside_store("data", &data_dir, store_root.as_path())?;
+
+        Ok(Self {
+            home_dir,
+            store_root,
+            config_dir,
+            data_dir,
+        })
+    }
+
+    /// Returns the resolved home directory.
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+
+    /// Returns the plain-text Store root (`~/.zaino`).
+    pub fn store_root(&self) -> &StoreRoot {
+        &self.store_root
+    }
+
+    /// Returns the Machine-local OS config directory outside `~/.zaino`.
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    /// Returns the Machine-local OS data directory outside `~/.zaino`.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Returns the path to Machine-local Daemon settings (`daemon.toml`).
+    pub fn local_settings_path(&self) -> PathBuf {
+        self.config_dir.join("daemon.toml")
+    }
+
+    /// Returns the path to the Machine-local `.env` secret file.
+    pub fn env_file_path(&self) -> PathBuf {
+        self.config_dir.join(".env")
+    }
+
+    /// Returns the path to the Machine-local generated-file state manifest.
+    pub fn state_manifest_path(&self) -> PathBuf {
+        self.data_dir.join("state-manifest.json")
+    }
+
+    /// Returns the directory for the Machine-local MCP `tools/list` schema cache.
+    pub fn mcp_schema_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("cache").join("mcp-schemas")
+    }
+
+    /// Returns the directory for the Machine-local pristine Skill package cache.
+    pub fn skill_package_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("cache").join("packages")
+    }
+}
+
+fn read_optional_path_env(name: &'static str) -> Result<Option<PathBuf>, DaemonPathError> {
+    let Some(val) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    if val.is_empty() {
+        return Err(DaemonPathError::EmptyEnvVar { name });
+    }
+    Ok(Some(PathBuf::from(val)))
+}
+
+fn os_dirs_under_home(home: &Path) -> (PathBuf, PathBuf) {
+    #[cfg(target_os = "windows")]
+    {
+        (
+            home.join("AppData")
+                .join("Roaming")
+                .join("zaino")
+                .join("config"),
+            home.join("AppData")
+                .join("Local")
+                .join("zaino")
+                .join("data"),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let app_support = home
+            .join("Library")
+            .join("Application Support")
+            .join("zaino");
+        (app_support.clone(), app_support)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        (
+            home.join(".config").join("zaino"),
+            home.join(".local").join("share").join("zaino"),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NormalizedComponent {
+    Prefix(String),
+    RootDir,
+    ParentDir,
+    Normal(String),
+}
+
+fn normalize_component_text(raw: &std::ffi::OsStr) -> String {
+    let lossy = raw.to_string_lossy();
+    #[cfg(windows)]
+    {
+        lossy.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        lossy.into_owned()
+    }
+}
+
+fn normalize_lexical(path: &Path) -> Vec<NormalizedComponent> {
+    let mut out = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                out.push(NormalizedComponent::Prefix(normalize_component_text(
+                    prefix.as_os_str(),
+                )));
+            }
+            Component::RootDir => out.push(NormalizedComponent::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => match out.last() {
+                Some(NormalizedComponent::Normal(_)) => {
+                    out.pop();
+                }
+                Some(NormalizedComponent::RootDir) => {}
+                _ => out.push(NormalizedComponent::ParentDir),
+            },
+            Component::Normal(part) => {
+                out.push(NormalizedComponent::Normal(normalize_component_text(part)));
+            }
+        }
+    }
+    out
+}
+
+fn ensure_outside_store(
+    kind: &'static str,
+    local_dir: &Path,
+    store_root: &Path,
+) -> Result<(), DaemonPathError> {
+    let norm_local = normalize_lexical(local_dir);
+    let norm_store = normalize_lexical(store_root);
+
+    if !norm_store.is_empty() && norm_local.starts_with(&norm_store) {
+        return Err(DaemonPathError::LocalStateInsideStore {
+            kind,
+            local_dir: local_dir.to_path_buf(),
+            store_root: store_root.to_path_buf(),
+        });
+    }
+    Ok(())
+}

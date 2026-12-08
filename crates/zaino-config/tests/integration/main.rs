@@ -1,2 +1,2 @@
-#[test]
-fn config_crate_links() {}
+mod machine;
+mod store;

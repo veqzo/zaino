@@ -362,7 +362,7 @@ sound = true
         assert_eq!(
             decoded_shell,
             format!(
-                "& 'node' '{}' '--agent=agy'; exit $LASTEXITCODE",
+                "& 'node' '{}' '--agent=agy'; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit $LASTEXITCODE",
                 expected_script.to_string_lossy()
             )
         );

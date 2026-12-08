@@ -168,7 +168,10 @@ pub(crate) fn render_powershell_call(tokens: &[String]) -> String {
         .iter()
         .map(|tok| format!("'{}'", tok.replace('\'', "''")))
         .collect();
-    format!("& {}; exit $LASTEXITCODE", quoted.join(" "))
+    format!(
+        "& {}; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit $LASTEXITCODE",
+        quoted.join(" ")
+    )
 }
 
 pub(crate) fn wrap_powershell_encoded_command(script: &str) -> String {

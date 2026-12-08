@@ -297,7 +297,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
     assert_eq!(
         decoded_shell,
         format!(
-            "& 'node' '{}' '--agent=agy' '--key=tok-123'; exit $LASTEXITCODE",
+            "& 'node' '{}' '--agent=agy' '--key=tok-123'; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit $LASTEXITCODE",
             expected_script.to_string_lossy()
         )
     );
@@ -854,7 +854,7 @@ fn agy_windows_script_hooks_forward_exit_code_while_inline_stays_verbatim() {
     assert_eq!(
         decoded_runtime,
         format!(
-            "& 'node' '{}' '--agent=agy' 'it''s ok'; exit $LASTEXITCODE",
+            "& 'node' '{}' '--agent=agy' 'it''s ok'; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit $LASTEXITCODE",
             runtime_script.to_string_lossy().replace('\'', "''")
         )
     );
@@ -868,7 +868,7 @@ fn agy_windows_script_hooks_forward_exit_code_while_inline_stays_verbatim() {
     assert_eq!(
         decoded_direct,
         format!(
-            "& '{}'; exit $LASTEXITCODE",
+            "& '{}'; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit $LASTEXITCODE",
             direct_script.to_string_lossy().replace('\'', "''")
         )
     );

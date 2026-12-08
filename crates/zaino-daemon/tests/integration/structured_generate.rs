@@ -1,0 +1,1001 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use zaino_config::{ManifestEntry, StateManifest, sha256_hex};
+use zaino_daemon::{ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR};
+
+fn daemon_cmd(tmp: &TempDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    cmd.env_remove(ENV_HOME)
+        .env_remove(ENV_STORE_DIR)
+        .env_remove(ENV_CONFIG_DIR)
+        .env_remove(ENV_DATA_DIR)
+        .env_remove(ENV_MACHINE)
+        .env(ENV_HOME, tmp.path())
+        .env(ENV_CONFIG_DIR, tmp.path().join("config"))
+        .env(ENV_DATA_DIR, tmp.path().join("data"));
+    cmd
+}
+
+fn stdout_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn write_file(root: &Path, rel: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, bytes)
+}
+
+#[cfg(windows)]
+fn decode_ps_encoded_command(wrapped: &str) -> Result<String, String> {
+    use base64::Engine as _;
+
+    let b64 = wrapped
+        .strip_prefix("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")
+        .ok_or_else(|| format!("missing PowerShell -EncodedCommand prefix: {wrapped}"))?;
+    let utf16_le = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|err| format!("invalid base64: {err}"))?;
+    let (chunks, rem) = utf16_le.as_chunks::<2>();
+    if !rem.is_empty() {
+        return Err(format!("odd UTF-16LE byte count: {}", utf16_le.len()));
+    }
+    let units: Vec<u16> = chunks
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    String::from_utf16(&units).map_err(|err| format!("invalid UTF-16LE: {err}"))
+}
+
+#[test]
+fn generates_structured_targets_hook_translations_and_machine_overrides() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_file(
+        &store,
+        "mcp/01-local.toml",
+        br#"
+command = "npx"
+args = ["-y", "local-mcp"]
+
+[env]
+LOCAL_KEY = "plain-value"
+"#,
+    )
+    .expect("write local mcp");
+    write_file(
+        &store,
+        "mcp/02-remote.toml",
+        br#"
+url = "https://mcp.example.com/mcp"
+
+[headers]
+X-Mode = "streamable"
+"#,
+    )
+    .expect("write remote http mcp");
+    write_file(
+        &store,
+        "mcp/03-legacy.toml",
+        br#"
+transport = "sse"
+url = "https://legacy.example.com/sse"
+"#,
+    )
+    .expect("write legacy sse mcp");
+    write_file(
+        &store,
+        "mcp/04-vps-only.toml",
+        br#"
+machines = ["vps"]
+command = "vps-mcp"
+"#,
+    )
+    .expect("write vps mcp");
+
+    write_file(
+        &store,
+        "policies/custom-dev.toml",
+        br#"
+name = "Custom Dev"
+description = "Custom edit policy"
+mode = "accept_edits"
+allow = ["Bash(cargo test*)"]
+ask = ["Bash(git push *)"]
+deny = ["Read(~/.claude.json)"]
+"#,
+    )
+    .expect("write custom policy");
+
+    write_file(
+        &store,
+        "hooks/scripts/bash-guard.js",
+        b"console.log('{}');\n",
+    )
+    .expect("write hook script");
+    write_file(&store, "hooks/scripts/sync.sh", b"#!/bin/sh\n").expect("write legacy sync script");
+
+    write_file(
+        &store,
+        "hooks/01-shell.toml",
+        br#"
+event = "PreToolUse"
+tool = "shell"
+timeout = 45
+
+[command]
+runtime = "node"
+script = "bash-guard.js"
+args = ["--agent={harness}"]
+"#,
+    )
+    .expect("write shell hook");
+    write_file(
+        &store,
+        "hooks/02-edit.toml",
+        br#"
+event = "PostToolUse"
+tool = "edit"
+command = "echo edited-{harness}"
+"#,
+    )
+    .expect("write edit hook");
+    write_file(
+        &store,
+        "hooks/03-subagent.toml",
+        br#"
+harnesses = ["claude", "agy"]
+event = "PreToolUse"
+tool = "subagent"
+command = "echo subagent"
+"#,
+    )
+    .expect("write subagent hook");
+    write_file(
+        &store,
+        "hooks/04-start.toml",
+        br#"
+event = "SessionStart"
+command = "echo hello-{harness}"
+"#,
+    )
+    .expect("write start hook");
+    write_file(
+        &store,
+        "hooks/05-stop.toml",
+        br#"
+event = "SessionEnd"
+command = "echo bye-{harness}"
+"#,
+    )
+    .expect("write stop hook");
+    write_file(
+        &store,
+        "hooks/06-legacy-sync.toml",
+        br#"
+event = "SessionEnd"
+
+[command]
+script = "sync.sh"
+"#,
+    )
+    .expect("write legacy sync hook");
+
+    write_file(
+        &store,
+        "settings.toml",
+        br#"
+default_policy = "custom-dev"
+
+[claude]
+model = "sonnet"
+disableAllHooks = false
+
+[claude.env]
+BASE_FLAG = "1"
+SHARED_FLAG = "from-base"
+
+[agy]
+theme = "dark"
+
+[agy.ui]
+density = "compact"
+sound = false
+
+[machines.vps]
+default_policy = "readonly-audit"
+
+[machines.vps.claude]
+model = "opus"
+
+[machines.vps.claude.env]
+SHARED_FLAG = "from-vps"
+
+[machines.vps.agy.ui]
+sound = true
+"#,
+    )
+    .expect("write settings.toml");
+
+    let ws_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate workstation");
+    assert!(ws_out.status.success(), "{}", stderr_text(&ws_out));
+    let ws_err = stderr_text(&ws_out);
+    assert!(ws_err.contains("03-legacy"), "stderr: {ws_err}");
+    assert!(ws_err.contains("03-subagent"), "stderr: {ws_err}");
+    assert!(ws_err.contains("06-legacy-sync"), "stderr: {ws_err}");
+
+    let claude_json: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude.json")).expect("read .claude.json"),
+    )
+    .expect("parse .claude.json");
+    assert!(claude_json["mcpServers"].get("01-local").is_some());
+    assert_eq!(
+        claude_json["mcpServers"]["02-remote"]["type"],
+        json!("http")
+    );
+    assert_eq!(claude_json["mcpServers"]["03-legacy"]["type"], json!("sse"));
+    assert!(claude_json["mcpServers"].get("04-vps-only").is_none());
+
+    let claude_settings: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude").join("settings.json"))
+            .expect("read claude settings.json"),
+    )
+    .expect("parse claude settings.json");
+    assert_eq!(
+        claude_settings["permissions"],
+        json!({
+            "defaultMode": "acceptEdits",
+            "allow": ["Bash(cargo test*)"],
+            "ask": ["Bash(git push *)"],
+            "deny": ["Read(~/.claude.json)"]
+        })
+    );
+    assert_eq!(claude_settings["model"], json!("sonnet"));
+    assert_eq!(claude_settings["disableAllHooks"], json!(false));
+    assert_eq!(
+        claude_settings["env"],
+        json!({ "BASE_FLAG": "1", "SHARED_FLAG": "from-base" })
+    );
+    assert_eq!(
+        claude_settings["hooks"]["PreToolUse"][0]["matcher"],
+        json!("Bash|PowerShell")
+    );
+    assert_eq!(
+        claude_settings["hooks"]["PreToolUse"][1]["matcher"],
+        json!("Agent|Task")
+    );
+    assert_eq!(
+        claude_settings["hooks"]["PostToolUse"][0]["matcher"],
+        json!("Edit|Write")
+    );
+    assert!(
+        claude_settings["hooks"]["SessionStart"][0]
+            .get("matcher")
+            .is_none()
+    );
+    assert!(
+        claude_settings["hooks"]["SessionEnd"][0]
+            .get("matcher")
+            .is_none()
+    );
+
+    let agy_mcp: Value = serde_json::from_str(
+        &fs::read_to_string(
+            tmp.path()
+                .join(".gemini")
+                .join("config")
+                .join("mcp_config.json"),
+        )
+        .expect("read agy mcp_config.json"),
+    )
+    .expect("parse agy mcp_config.json");
+    assert!(agy_mcp["mcpServers"].get("01-local").is_some());
+    assert_eq!(
+        agy_mcp["mcpServers"]["02-remote"]["url"],
+        json!("https://mcp.example.com/mcp")
+    );
+    assert!(agy_mcp["mcpServers"]["02-remote"].get("type").is_none());
+    assert!(agy_mcp["mcpServers"].get("03-legacy").is_none());
+
+    let agy_hooks: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".gemini").join("config").join("hooks.json"))
+            .expect("read agy hooks.json"),
+    )
+    .expect("parse agy hooks.json");
+    assert_eq!(
+        agy_hooks["01-shell"]["PreToolUse"][0]["matcher"],
+        json!("run_command")
+    );
+    assert_eq!(
+        agy_hooks["02-edit"]["PostToolUse"][0]["matcher"],
+        json!("write_to_file|replace_file_content|multi_replace_file_content")
+    );
+    assert!(agy_hooks["04-start"]["SessionStart"].is_array());
+    assert!(
+        agy_hooks["04-start"]["SessionStart"][0]
+            .get("matcher")
+            .is_none()
+    );
+    assert!(agy_hooks["05-stop"]["Stop"].is_array());
+    assert!(agy_hooks.get("03-subagent").is_none());
+    assert!(agy_hooks.get("06-legacy-sync").is_none());
+
+    #[cfg(windows)]
+    {
+        let wrapped_shell = agy_hooks["01-shell"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("shell command string");
+        let decoded_shell =
+            decode_ps_encoded_command(wrapped_shell).expect("decode PowerShell -EncodedCommand");
+        let expected_script = store.join("hooks").join("scripts").join("bash-guard.js");
+        assert_eq!(
+            decoded_shell,
+            format!(
+                "& 'node' '{}' '--agent=agy'",
+                expected_script.to_string_lossy()
+            )
+        );
+        let wrapped_start = agy_hooks["04-start"]["SessionStart"][0]["command"]
+            .as_str()
+            .expect("start command string");
+        assert_eq!(
+            decode_ps_encoded_command(wrapped_start).expect("decode inline command"),
+            "echo hello-agy"
+        );
+    }
+
+    let agy_config: Value = serde_json::from_str(
+        &fs::read_to_string(
+            tmp.path()
+                .join(".gemini")
+                .join("config")
+                .join("config.json"),
+        )
+        .expect("read agy config.json"),
+    )
+    .expect("parse agy config.json");
+    assert_eq!(
+        agy_config,
+        json!({ "theme": "dark", "ui": { "density": "compact", "sound": false } })
+    );
+    assert!(agy_config.get("permissions").is_none());
+
+    // Machine override via ZAINO_MACHINE=vps switches policy and deep-merges settings.
+    let vps_out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "vps")
+        .arg("generate")
+        .output()
+        .expect("run generate vps");
+    assert!(vps_out.status.success(), "{}", stderr_text(&vps_out));
+
+    let vps_claude_json: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude.json")).expect("read vps .claude.json"),
+    )
+    .expect("parse vps .claude.json");
+    assert!(vps_claude_json["mcpServers"].get("04-vps-only").is_some());
+
+    let vps_settings: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude").join("settings.json"))
+            .expect("read vps settings.json"),
+    )
+    .expect("parse vps settings.json");
+    assert_eq!(
+        vps_settings["permissions"],
+        json!({ "defaultMode": "plan" })
+    );
+    assert_eq!(vps_settings["model"], json!("opus"));
+    assert_eq!(
+        vps_settings["env"],
+        json!({ "BASE_FLAG": "1", "SHARED_FLAG": "from-vps" })
+    );
+
+    let vps_agy_cfg: Value = serde_json::from_str(
+        &fs::read_to_string(
+            tmp.path()
+                .join(".gemini")
+                .join("config")
+                .join("config.json"),
+        )
+        .expect("read vps agy config.json"),
+    )
+    .expect("parse vps agy config.json");
+    assert_eq!(
+        vps_agy_cfg,
+        json!({ "theme": "dark", "ui": { "density": "compact", "sound": true } })
+    );
+}
+
+#[test]
+fn partial_json_ownership_preserves_unrelated_keys_and_never_deletes_shared_files() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success());
+
+    let claude_json_path = tmp.path().join(".claude.json");
+    let claude_settings_path = tmp.path().join(".claude").join("settings.json");
+    let agy_config_path = tmp
+        .path()
+        .join(".gemini")
+        .join("config")
+        .join("config.json");
+
+    fs::write(
+        &claude_json_path,
+        "{\n  \"numStartups\": 99,\n  \"projects\": { \"/repo\": { \"trusted\": true } }\n}\n",
+    )
+    .expect("seed .claude.json");
+    fs::create_dir_all(claude_settings_path.parent().expect("parent")).expect("mkdir .claude");
+    fs::write(
+        &claude_settings_path,
+        "{\n  \"theme\": \"dark-daltonized\",\n  \"uiCustom\": [1, true, null]\n}\n",
+    )
+    .expect("seed claude settings.json");
+    fs::create_dir_all(agy_config_path.parent().expect("parent")).expect("mkdir .gemini/config");
+    let untouched_agy_bytes =
+        "{\n  \"userPreference\": \"keep-exact-bytes\",\n  \"telemetry\": false\n}\n";
+    fs::write(&agy_config_path, untouched_agy_bytes).expect("seed agy config.json");
+
+    let store = tmp.path().join(".zaino");
+    write_file(&store, "mcp/demo.toml", b"command = \"npx\"\n").expect("write mcp");
+    write_file(
+        &store,
+        "settings.toml",
+        b"default_policy = \"standard-dev\"\n\n[claude]\nmodel = \"sonnet\"\n",
+    )
+    .expect("write settings without [agy]");
+
+    let first = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run first generate");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    // Without [agy], ~/.gemini/config/config.json stays untouched byte-for-byte.
+    assert_eq!(
+        fs::read_to_string(&agy_config_path).expect("read untouched agy config"),
+        untouched_agy_bytes
+    );
+
+    let c_json: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json_path).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert_eq!(c_json["numStartups"], json!(99));
+    assert_eq!(c_json["projects"], json!({ "/repo": { "trusted": true } }));
+    assert!(c_json["mcpServers"].get("demo").is_some());
+
+    let c_settings: Value = serde_json::from_str(
+        &fs::read_to_string(&claude_settings_path).expect("read settings.json"),
+    )
+    .expect("parse settings.json");
+    assert_eq!(c_settings["theme"], json!("dark-daltonized"));
+    assert_eq!(c_settings["uiCustom"], json!([1, true, null]));
+    assert_eq!(c_settings["model"], json!("sonnet"));
+    assert_eq!(c_settings["permissions"], json!({ "defaultMode": "auto" }));
+
+    // Add [agy] keys and regenerate -> merges [agy] while preserving `userPreference`.
+    write_file(
+        &store,
+        "settings.toml",
+        b"default_policy = \"standard-dev\"\n\n[claude]\nmodel = \"sonnet\"\n\n[agy]\ncompactMode = true\n",
+    )
+    .expect("update settings with [agy]");
+    let second = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run second generate");
+    assert!(second.status.success(), "{}", stderr_text(&second));
+
+    let agy_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(&agy_config_path).expect("read agy config.json"))
+            .expect("parse agy config.json");
+    assert_eq!(agy_cfg["userPreference"], json!("keep-exact-bytes"));
+    assert_eq!(agy_cfg["telemetry"], json!(false));
+    assert_eq!(agy_cfg["compactMode"], json!(true));
+
+    let manifest_path = tmp.path().join("data").join("state-manifest.json");
+    let manifest =
+        StateManifest::from_json_str(&fs::read_to_string(&manifest_path).expect("read manifest"))
+            .expect("parse manifest");
+    assert!(
+        manifest
+            .entries
+            .get(&claude_json_path)
+            .and_then(|e| e.owned_sections.as_ref())
+            .is_some_and(|s| s.contains_key("mcpServers"))
+    );
+    assert!(
+        manifest
+            .entries
+            .get(&claude_settings_path)
+            .and_then(|e| e.owned_sections.as_ref())
+            .is_some_and(|s| s.contains_key("model") && s.contains_key("permissions"))
+    );
+    assert!(
+        manifest
+            .entries
+            .get(&agy_config_path)
+            .and_then(|e| e.owned_sections.as_ref())
+            .is_some_and(|s| s.contains_key("compactMode"))
+    );
+
+    // Hand-edit `model` in ~/.claude/settings.json before deleting all structured Store entries.
+    let mut edited_settings: Value = serde_json::from_str(
+        &fs::read_to_string(&claude_settings_path).expect("read settings for drift"),
+    )
+    .expect("parse settings");
+    edited_settings["model"] = json!("haiku");
+    fs::write(
+        &claude_settings_path,
+        serde_json::to_string_pretty(&edited_settings).expect("serialize drifted settings"),
+    )
+    .expect("write drifted settings");
+
+    fs::remove_file(store.join("mcp").join("demo.toml")).expect("delete mcp");
+    fs::remove_file(store.join("settings.toml")).expect("delete settings.toml");
+
+    let third = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run third generate");
+    assert!(third.status.success(), "{}", stderr_text(&third));
+    let third_out = stdout_text(&third);
+    assert!(
+        third_out.contains(&claude_settings_path.display().to_string()),
+        "expected drifted settings path in stdout: {third_out}"
+    );
+
+    // Shared JSON files were NEVER deleted; non-drifted owned keys removed; drifted `model` preserved.
+    assert!(claude_json_path.exists());
+    assert!(claude_settings_path.exists());
+    assert!(agy_config_path.exists());
+    assert!(
+        !tmp.path()
+            .join(".gemini")
+            .join("config")
+            .join("mcp_config.json")
+            .exists(),
+        "standalone agy mcp_config.json must be removed when stale"
+    );
+
+    let after_clean_cjson: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json_path).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert!(after_clean_cjson.get("mcpServers").is_none());
+    assert_eq!(after_clean_cjson["numStartups"], json!(99));
+
+    let after_clean_settings: Value = serde_json::from_str(
+        &fs::read_to_string(&claude_settings_path).expect("read settings.json"),
+    )
+    .expect("parse settings.json");
+    assert!(after_clean_settings.get("permissions").is_none());
+    assert_eq!(after_clean_settings["model"], json!("haiku"));
+    assert_eq!(after_clean_settings["theme"], json!("dark-daltonized"));
+
+    let after_clean_agy: Value =
+        serde_json::from_str(&fs::read_to_string(&agy_config_path).expect("read agy config.json"))
+            .expect("parse agy config.json");
+    assert!(after_clean_agy.get("compactMode").is_none());
+    assert_eq!(after_clean_agy["userPreference"], json!("keep-exact-bytes"));
+
+    // Forged partial manifest entry outside allowed targets fails closed without deleting target.
+    let outside_json = tmp.path().join("outside.json");
+    fs::write(&outside_json, "{\"keep\":true}\n").expect("write outside json");
+    let mut forged = StateManifest::from_json_str(
+        &fs::read_to_string(&manifest_path).expect("read current manifest"),
+    )
+    .expect("parse manifest");
+    forged.entries.insert(
+        outside_json.clone(),
+        ManifestEntry {
+            harness: "claude".to_owned(),
+            sources: vec!["settings.toml".to_owned()],
+            content_hash: sha256_hex(b"{}"),
+            owned_sections: Some(BTreeMap::from([("keep".to_owned(), sha256_hex(b"true"))])),
+        },
+    );
+    fs::write(
+        &manifest_path,
+        forged.to_json_string().expect("serialize forged manifest"),
+    )
+    .expect("write forged manifest");
+    let forged_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate with forged partial manifest");
+    assert!(!forged_out.status.success());
+    assert!(stderr_text(&forged_out).contains("outside.json"));
+    assert_eq!(
+        fs::read_to_string(&outside_json).expect("outside json preserved"),
+        "{\"keep\":true}\n"
+    );
+
+    // Forged non-partial entry pointing at a shared JSON file inside ~/.claude must also fail closed.
+    let mut forged_whole = StateManifest::from_json_str(
+        &fs::read_to_string(&manifest_path).expect("read manifest before forged whole"),
+    )
+    .expect("parse manifest");
+    let settings_bytes = fs::read(&claude_settings_path).expect("read claude settings");
+    forged_whole.entries.insert(
+        claude_settings_path.clone(),
+        ManifestEntry {
+            harness: "claude".to_owned(),
+            sources: vec!["settings.toml".to_owned()],
+            content_hash: sha256_hex(&settings_bytes),
+            owned_sections: None,
+        },
+    );
+    fs::write(
+        &manifest_path,
+        forged_whole
+            .to_json_string()
+            .expect("serialize forged whole manifest"),
+    )
+    .expect("write forged whole manifest");
+    let forged_whole_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate with forged whole shared json entry");
+    assert!(!forged_whole_out.status.success());
+    assert!(stderr_text(&forged_whole_out).contains("settings.json"));
+    assert!(claude_settings_path.exists());
+}
+
+#[test]
+fn env_var_matrix_covers_precedence_escaping_markdown_passthrough_and_per_entry_failures() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success());
+
+    let store = tmp.path().join(".zaino");
+    // Markdown bodies must never scan or expand ${VAR}.
+    write_file(
+        &store,
+        "rules/docs.md",
+        b"# Docs\n\nKeep ${MISSING_MD_VAR} and ${SHARED_VAR} and $${LITERAL_MD} verbatim.\n",
+    )
+    .expect("write rule");
+    write_file(
+        &store,
+        "skills/demo/SKILL.md",
+        b"---\nname: demo\n---\n\nSkill mentions ${MISSING_SKILL_VAR}.\n",
+    )
+    .expect("write skill");
+
+    write_file(
+        &store,
+        "mcp/good.toml",
+        br#"
+command = "npx"
+args = ["--token=${SHARED_VAR}"]
+
+[env]
+FROM_DOTENV = "${DOTENV_ONLY}"
+ESCAPED = "$${LITERAL_VAR}"
+"#,
+    )
+    .expect("write good mcp");
+    write_file(
+        &store,
+        "mcp/broken.toml",
+        br#"
+command = "npx"
+
+[env]
+BROKEN = "${MISSING_MCP_VAR}"
+"#,
+    )
+    .expect("write broken mcp");
+
+    write_file(
+        &store,
+        "hooks/good-hook.toml",
+        br#"
+event = "SessionStart"
+command = "echo ${SHARED_VAR}-$${NO_EXPAND}"
+"#,
+    )
+    .expect("write good hook");
+    write_file(
+        &store,
+        "hooks/broken-hook.toml",
+        br#"
+event = "SessionEnd"
+command = "echo ${MISSING_HOOK_VAR}"
+"#,
+    )
+    .expect("write broken hook");
+
+    write_file(
+        &store,
+        "settings.toml",
+        br#"
+default_policy = "standard-dev"
+
+[claude]
+model = "sonnet"
+brokenKey = "${MISSING_SETTING_VAR}"
+
+[claude.env]
+PROC_WINS = "${SHARED_VAR}"
+FROM_FILE = "${DOTENV_ONLY}"
+LITERAL_VAL = "$${UNSET_ESCAPED}"
+BROKEN_ENV = "${MISSING_CLAUDE_ENV_VAR}"
+
+[agy]
+okKey = "${DOTENV_ONLY}"
+badAgyKey = "${MISSING_AGY_VAR}"
+"#,
+    )
+    .expect("write settings.toml");
+
+    // Local .env outside ~/.zaino in OS config dir.
+    let env_file = tmp.path().join("config").join(".env");
+    write_file(
+        &tmp.path().join("config"),
+        ".env",
+        b"# local secrets\nSHARED_VAR=dotenv-shadowed-value\nexport DOTENV_ONLY='dotenv-only-secret'\n",
+    )
+    .expect("write .env");
+    assert!(!store.join(".env").exists());
+    assert!(env_file.exists());
+
+    // Process env overrides SHARED_VAR while DOTENV_ONLY comes from .env.
+    let out = daemon_cmd(&tmp)
+        .env("SHARED_VAR", "proc-override-secret")
+        .arg("generate")
+        .output()
+        .expect("run generate with partial missing vars");
+
+    assert!(
+        !out.status.success(),
+        "missing env var entries must cause non-zero exit"
+    );
+    let out_str = stdout_text(&out);
+    let err_str = stderr_text(&out);
+
+    // Error output names every missing variable without leaking any actual secret value.
+    for missing_var in [
+        "MISSING_MCP_VAR",
+        "MISSING_HOOK_VAR",
+        "MISSING_SETTING_VAR",
+        "MISSING_CLAUDE_ENV_VAR",
+        "MISSING_AGY_VAR",
+    ] {
+        assert!(
+            err_str.contains(missing_var),
+            "stderr missing `{missing_var}`: {err_str}"
+        );
+    }
+    for secret_val in [
+        "proc-override-secret",
+        "dotenv-only-secret",
+        "dotenv-shadowed-value",
+    ] {
+        assert!(
+            !out_str.contains(secret_val) && !err_str.contains(secret_val),
+            "secret value `{secret_val}` leaked to CLI output"
+        );
+    }
+
+    // Markdown files stay untouched.
+    let claude_rule = fs::read_to_string(tmp.path().join(".claude").join("rules").join("docs.md"))
+        .expect("read claude docs.md");
+    assert!(claude_rule.contains("${MISSING_MD_VAR} and ${SHARED_VAR} and $${LITERAL_MD}"));
+    let claude_skill = fs::read_to_string(
+        tmp.path()
+            .join(".claude")
+            .join("skills")
+            .join("demo")
+            .join("SKILL.md"),
+    )
+    .expect("read claude skill");
+    assert!(claude_skill.contains("${MISSING_SKILL_VAR}"));
+
+    // Claude ~/.claude.json passes ${SHARED_VAR} & ${DOTENV_ONLY} through unchanged while unescaping $${LITERAL_VAR}.
+    let claude_json: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude.json")).expect("read .claude.json"),
+    )
+    .expect("parse .claude.json");
+    assert_eq!(
+        claude_json["mcpServers"]["good"]["args"],
+        json!(["--token=${SHARED_VAR}"])
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["good"]["env"]["FROM_DOTENV"],
+        json!("${DOTENV_ONLY}")
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["good"]["env"]["ESCAPED"],
+        json!("${LITERAL_VAR}")
+    );
+    assert!(claude_json["mcpServers"].get("broken").is_none());
+
+    // Claude ~/.claude/settings.json substitutes valid entries and omits broken ones.
+    let claude_settings: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude").join("settings.json"))
+            .expect("read claude settings.json"),
+    )
+    .expect("parse claude settings.json");
+    assert_eq!(claude_settings["model"], json!("sonnet"));
+    assert!(claude_settings.get("brokenKey").is_none());
+    assert_eq!(
+        claude_settings["env"],
+        json!({
+            "PROC_WINS": "proc-override-secret",
+            "FROM_FILE": "dotenv-only-secret",
+            "LITERAL_VAL": "${UNSET_ESCAPED}"
+        })
+    );
+    assert_eq!(
+        claude_settings["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        json!("echo proc-override-secret-${NO_EXPAND}")
+    );
+    assert!(claude_settings["hooks"].get("SessionEnd").is_none());
+
+    // agy mcp_config.json, hooks.json, and config.json substitute valid entries and skip broken ones.
+    let agy_mcp: Value = serde_json::from_str(
+        &fs::read_to_string(
+            tmp.path()
+                .join(".gemini")
+                .join("config")
+                .join("mcp_config.json"),
+        )
+        .expect("read agy mcp_config.json"),
+    )
+    .expect("parse agy mcp_config.json");
+    assert_eq!(
+        agy_mcp["mcpServers"]["good"]["args"],
+        json!(["--token=proc-override-secret"])
+    );
+    assert_eq!(
+        agy_mcp["mcpServers"]["good"]["env"]["FROM_DOTENV"],
+        json!("dotenv-only-secret")
+    );
+    assert_eq!(
+        agy_mcp["mcpServers"]["good"]["env"]["ESCAPED"],
+        json!("${LITERAL_VAR}")
+    );
+    assert!(agy_mcp["mcpServers"].get("broken").is_none());
+
+    let agy_hooks: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".gemini").join("config").join("hooks.json"))
+            .expect("read agy hooks.json"),
+    )
+    .expect("parse agy hooks.json");
+    assert!(agy_hooks.get("good-hook").is_some());
+    assert!(agy_hooks.get("broken-hook").is_none());
+
+    let agy_cfg: Value = serde_json::from_str(
+        &fs::read_to_string(
+            tmp.path()
+                .join(".gemini")
+                .join("config")
+                .join("config.json"),
+        )
+        .expect("read agy config.json"),
+    )
+    .expect("parse agy config.json");
+    assert_eq!(agy_cfg["okKey"], json!("dotenv-only-secret"));
+    assert!(agy_cfg.get("badAgyKey").is_none());
+
+    // All entries failing on an existing standalone target preserves the previous valid file.
+    fs::remove_file(store.join("mcp").join("good.toml")).expect("remove good mcp");
+    let all_fail_out = daemon_cmd(&tmp)
+        .env("SHARED_VAR", "proc-override-secret")
+        .arg("generate")
+        .output()
+        .expect("run generate when all mcp entries fail");
+    assert!(!all_fail_out.status.success());
+    assert!(
+        tmp.path()
+            .join(".gemini")
+            .join("config")
+            .join("mcp_config.json")
+            .exists(),
+        "pre-existing agy mcp_config.json must not be deleted when all entries fail"
+    );
+
+    // Malformed .env fails cleanly without printing values.
+    fs::write(
+        &env_file,
+        "BAD_LINE_WITHOUT_EQUALS_OR_SECRET\nKEY=\"unclosed-val\n",
+    )
+    .expect("write malformed .env");
+    let bad_env_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate with bad .env");
+    assert!(!bad_env_out.status.success());
+    let bad_env_err = stderr_text(&bad_env_out);
+    assert!(bad_env_err.contains("line 1"), "stderr: {bad_env_err}");
+    assert!(!bad_env_err.contains("unclosed-val"));
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_substituted_files_get_0600_while_passthrough_stays_default() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success());
+
+    let store = tmp.path().join(".zaino");
+    write_file(
+        &store,
+        "mcp/svc.toml",
+        b"command = \"npx\"\n[env]\nTOK = \"${UNIX_SECRET}\"\n",
+    )
+    .expect("write mcp");
+    write_file(
+        &store,
+        "hooks/hk.toml",
+        b"event = \"SessionStart\"\ncommand = \"echo ${UNIX_SECRET}\"\n",
+    )
+    .expect("write hook");
+    write_file(
+        &store,
+        "settings.toml",
+        b"[claude.env]\nTOK = \"${UNIX_SECRET}\"\n[agy]\nkey = \"${UNIX_SECRET}\"\n",
+    )
+    .expect("write settings.toml");
+
+    let out = daemon_cmd(&tmp)
+        .env("UNIX_SECRET", "unix-secret-value")
+        .arg("generate")
+        .output()
+        .expect("run generate on unix");
+    assert!(out.status.success(), "{}", stderr_text(&out));
+
+    for path in [
+        tmp.path().join(".claude").join("settings.json"),
+        tmp.path()
+            .join(".gemini")
+            .join("config")
+            .join("mcp_config.json"),
+        tmp.path().join(".gemini").join("config").join("hooks.json"),
+        tmp.path()
+            .join(".gemini")
+            .join("config")
+            .join("config.json"),
+    ] {
+        let mode = fs::metadata(&path).expect("stat file").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 on {}", path.display());
+    }
+
+    let claude_json_mode = fs::metadata(tmp.path().join(".claude.json"))
+        .expect("stat .claude.json")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_ne!(claude_json_mode, 0o600);
+}

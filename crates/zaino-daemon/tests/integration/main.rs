@@ -2,6 +2,7 @@ mod cli;
 mod generate;
 mod identity;
 mod paths;
+mod structured_generate;
 mod tidy;
 
 use zaino_harness::Harness;

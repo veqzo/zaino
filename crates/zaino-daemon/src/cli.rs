@@ -68,6 +68,12 @@ pub enum DaemonError {
     /// Generating native Agent config failed.
     #[error(transparent)]
     Generate(#[from] GenerateError),
+    /// One or more structured entries failed due to missing `${VAR}` environment variables.
+    #[error("generation failed for {count} entry/entries due to missing environment variables")]
+    GenerateEntryFailures {
+        /// Number of failed entries.
+        count: usize,
+    },
     /// Command is stubbed out in this phase after resolving Machine identity.
     #[error("command `{command}` for machine `{machine}` is not implemented in this phase")]
     NotYetImplemented {
@@ -147,6 +153,9 @@ fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
     for warning in &report.warnings {
         writeln!(err, "warning: {warning}")?;
     }
+    for entry_err in &report.entry_errors {
+        writeln!(err, "error: {entry_err}")?;
+    }
 
     for path in &report.skipped_drifted {
         writeln!(out, "Skipped drifted stale file: {}", path.display())?;
@@ -171,6 +180,11 @@ fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
         summary_parts.join(", "),
         report.machine
     )?;
+    if !report.entry_errors.is_empty() {
+        return Err(DaemonError::GenerateEntryFailures {
+            count: report.entry_errors.len(),
+        });
+    }
     Ok(())
 }
 

@@ -284,3 +284,8 @@ pub(crate) fn is_strictly_within(path: &Path, dir: &Path) -> bool {
     let norm_dir = normalize_lexical(dir);
     !norm_dir.is_empty() && norm_path.len() > norm_dir.len() && norm_path.starts_with(&norm_dir)
 }
+
+/// Returns `true` when `a` and `b` resolve to the same lexical path.
+pub(crate) fn paths_lexically_equal(a: &Path, b: &Path) -> bool {
+    normalize_lexical(a) == normalize_lexical(b)
+}

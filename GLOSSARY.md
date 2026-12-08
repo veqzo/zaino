@@ -72,6 +72,10 @@ _Avoid_: plugin, bundle, skill pack
 A difference between the native **Agent config** files of a **Harness** and the files that the **ADE** generated for it, for example after a hand edit.
 _Avoid_: out of sync, mismatch
 
+**Store**:
+The folder in which a **Daemon** keeps **Agent config** in Zaino's own format (`~/.zaino`). git syncs it between **Machines**. The generator writes the native files from it.
+_Avoid_: repo, source, vault, config folder
+
 **Machine**:
 A computer or container where a **Daemon** reads and writes native **Agent config**. Each Machine has a unique name.
 _Avoid_: device, host

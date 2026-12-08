@@ -624,3 +624,56 @@ Switching Files / Effective, Harness or Role: segmented highlight 200ms, stacked
 
 ### 14.7 Structure
 `src/model/effective.rs`, `src/ui/views/effective_config.rs`. Done means: every state in 14.4 is reproducible with mock data, and `effective.rs` has unit tests for the grouping and the token sum.
+
+# Extension: Phase 1 shell, Skill packages, sync row and Settings
+
+Decision: #51. There is no mockup. This text is the source. Use only the tokens and parts above.
+
+## 15. Phase 1 Client
+
+### 15.1 Shell
+The window layout of §3, with only the Phase 1 parts:
+- Sidebar: brand, nav rows **Agent config** (hint "n drift") and **Skill packages** (hint "n updates" after a check), spacer, **sync row** (15.3), **Settings** row.
+- No tab bar, no drawer, no usage notice. Pages fill the main panel (§9.3). The main panel keeps its margin, radius and border.
+- Phase 2 adds New session, Search, Lineups, the Workspace tree, the usage block, the tab bar and the drawer. Nothing in this section moves then.
+
+### 15.2 Skill packages page (column max 900, padding 20×24, gap 12)
+1. **Header:** title "Skill packages" (22/600) left; **Add package** (primary) right.
+2. **One card for each package** (`bg_card`, `border_card`, radius 16, padding 14×16):
+   - Head row: repo `owner/name` (13/600) · short pinned commit (mono 11, muted) · license (11, muted) · spacer · **Check for updates** (28px bordered). After a check it becomes **Update to `abc1234`** (primary), or the muted text "Up to date".
+   - Skill rows 40px, radius 9: skill name (mono 11.5) over upstream path (mono 10, muted) · spacer · "patched" pill (accent pill look, with `+n −n` in mono 11) when it has local changes · ≈ tokens (mono 11, tabular). A click opens the skill in Agent config Files mode (§12).
+   - **Update conflict:** a danger card (§2 tint) at the bottom of the package card: "Update stopped · 2 files conflict", the file list, then **Open in editor** and **Write conflict markers**.
+3. **Empty state:** centred "No Skill packages yet." and **Add package**.
+
+**Add dialog** (dialog look §4.12, 460px, no hold button): repo URL field, ref field (placeholder "default branch"), then "Find skills". The Daemon lists the skills it finds as rows with checkboxes (name, path, ≈ tokens). Primary **Add** is disabled until one skill is selected. Errors (repo not reachable, no skills found) show as one line in `danger` under the fields.
+
+### 15.3 Sync row (30px, radius 9, above Settings)
+Status dot · text (12px, `text_2`) · on hover a "Sync" text button right. A click anywhere on the row runs `sync`, except in the Conflict and Not set up states.
+
+| State | Dot | Text | Click |
+|---|---|---|---|
+| Clean | `success` | "Synced 4 min ago" | sync |
+| Local changes | `accent` | "3 changes to sync" | sync |
+| Syncing | `success` with pulse ring (§5.3) | "Syncing…" | – |
+| Conflict | `danger` | "Sync stopped · 2 conflicts" | popover with the files and **Open Store in editor** |
+| Remote not reachable | `warning` | "Remote not reachable" (tooltip: git error) | sync |
+| Not set up | idle `#6d6d74` | "Sync not set up" | opens Settings |
+
+After each sync, a toast (§4.14) reports the result, for example "Synced · 2 drifted files skipped".
+
+### 15.4 Settings (Phase 1)
+Column 600, cards as in §4.9, in this order:
+
+| Card | Content | Stored in |
+|---|---|---|
+| Daemon | local Daemon status dot, version, **Restart** | – |
+| Machine | Machine name field | Daemon local settings |
+| Sync | git remote URL, branch, Store path `~/.zaino` with **Open in editor**, last sync time | Daemon local settings |
+| Directories | roots for the repository search of §14.3; rows with remove `×`, **Add root** | Daemon local settings |
+| Editor | preset VS Code / Cursor / Zed / Custom, local template (§10.6) | Client settings for each device |
+| Motion | "Reduce motion" switch (§5.1) | Client settings for each device |
+
+Daemon local settings are never synced. `zaino-daemon init --machine <name> --remote <url>` sets the same values without a Client.
+
+### 15.5 Structure
+`src/ui/views/{skill_packages.rs, settings.rs}`, `src/ui/shell/sync_row.rs`, `src/model/{packages.rs, sync.rs}`. Done means: every state of 15.2 and 15.3 is reproducible with mock data.

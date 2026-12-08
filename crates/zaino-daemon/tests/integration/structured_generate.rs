@@ -1703,3 +1703,66 @@ fn unix_warns_when_dotenv_has_group_or_other_permissions() {
         stderr_text(&clean_out)
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_resolves_process_env_case_insensitively_while_dotenv_stays_exact() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_file(
+        &store,
+        "settings.toml",
+        br#"
+[claude.env]
+FROM_PROC = "${MIXEDCASEPROCVAR}"
+EXACT_DOTENV = "${ExactDotenvVar}"
+
+[agy]
+badCaseDotenv = "${EXACTDOTENVVAR}"
+"#,
+    )
+    .expect("write settings.toml");
+
+    write_file(
+        &tmp.path().join("config"),
+        ".env",
+        b"ExactDotenvVar=dotenv-exact-value\n",
+    )
+    .expect("write .env");
+
+    let out = daemon_cmd(&tmp)
+        .env("MixedCaseProcVar", "proc-case-value")
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(!out.status.success(), "wrong dotenv case must fail");
+    let err = stderr_text(&out);
+    assert!(
+        err.contains("EXACTDOTENVVAR"),
+        "stderr must name wrong-case dotenv var: {err}"
+    );
+    assert!(
+        !err.contains("MIXEDCASEPROCVAR"),
+        "process env var must resolve case-insensitively on Windows: {err}"
+    );
+
+    let claude_settings: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude").join("settings.json"))
+            .expect("read settings.json"),
+    )
+    .expect("parse settings.json");
+    assert_eq!(
+        claude_settings["env"]["FROM_PROC"],
+        json!("proc-case-value")
+    );
+    assert_eq!(
+        claude_settings["env"]["EXACT_DOTENV"],
+        json!("dotenv-exact-value")
+    );
+}

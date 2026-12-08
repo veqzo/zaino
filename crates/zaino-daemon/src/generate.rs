@@ -620,7 +620,7 @@ fn load_secrets(paths: &DaemonPaths) -> Result<(SecretMap, Vec<GenerateWarning>)
                 path: env_path,
                 source,
             })?;
-            secrets.extend(parsed);
+            secrets.extend_dotenv(parsed);
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(source) => {
@@ -634,7 +634,7 @@ fn load_secrets(paths: &DaemonPaths) -> Result<(SecretMap, Vec<GenerateWarning>)
     // Daemon process environment variables take precedence over the optional local `.env` file.
     for (key, val) in std::env::vars_os() {
         if let (Ok(k), Ok(v)) = (key.into_string(), val.into_string()) {
-            secrets.insert(k, v);
+            secrets.insert_env(k, v);
         }
     }
 

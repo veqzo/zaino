@@ -1,7 +1,7 @@
 use serde_json::json;
 use zaino_config::{
-    ExpandedText, ExpansionMode, SecretError, SecretMap, expand_json_value, expand_str,
-    is_valid_var_name,
+    ExpandedText, ExpansionMode, SecretError, SecretMap, SecretSource, expand_json_value,
+    expand_str, is_valid_var_name, scan_var_names,
 };
 
 #[test]
@@ -103,5 +103,79 @@ fn reports_missing_variables_in_both_modes_and_in_json_values() {
         SecretError::MissingVars {
             names: vec!["ALPHA".to_owned(), "BETA".to_owned()],
         }
+    );
+}
+
+#[test]
+fn resolves_process_env_case_insensitively_only_when_configured_while_dotenv_stays_exact() {
+    let mut win_map = SecretMap::with_case_insensitive_env(true);
+    win_map.insert_env("Path".to_owned(), "C:\\Windows\\System32".to_owned());
+    win_map.insert_env("SHARED_KEY".to_owned(), "from-process-env".to_owned());
+    win_map.insert_dotenv("MixedDotenv".to_owned(), "dotenv-val".to_owned());
+    win_map.insert_dotenv("SHARED_KEY".to_owned(), "from-dotenv".to_owned());
+
+    // Process env resolves case-insensitively on Windows.
+    assert_eq!(
+        win_map.get_with_source("PATH"),
+        Some(("C:\\Windows\\System32", SecretSource::ProcessEnv))
+    );
+    assert_eq!(
+        win_map.get_with_source("shared_key"),
+        Some(("from-process-env", SecretSource::ProcessEnv))
+    );
+    assert!(!win_map.is_dotenv_only("SHARED_KEY"));
+
+    // `.env` stays case-sensitive and is flagged as dotenv-only.
+    assert_eq!(
+        win_map.get_with_source("MixedDotenv"),
+        Some(("dotenv-val", SecretSource::Dotenv))
+    );
+    assert!(win_map.is_dotenv_only("MixedDotenv"));
+    assert_eq!(win_map.get_with_source("MIXEDDOTENV"), None);
+
+    let win_dbg = format!("{win_map:?}");
+    assert!(win_dbg.contains("SHARED_KEY"));
+    assert!(win_dbg.contains("MixedDotenv"));
+    assert!(!win_dbg.contains("from-process-env"));
+    assert!(!win_dbg.contains("dotenv-val"));
+
+    let expanded_win = expand_str(
+        "${PATH}:${MixedDotenv}",
+        &win_map,
+        ExpansionMode::Substitute,
+    )
+    .expect("expand windows vars");
+    assert_eq!(expanded_win.text, "C:\\Windows\\System32:dotenv-val");
+
+    let missing_dotenv_case = expand_str("${MIXEDDOTENV}", &win_map, ExpansionMode::Substitute)
+        .expect_err("wrong case in dotenv must fail");
+    assert_eq!(
+        missing_dotenv_case,
+        SecretError::MissingVars {
+            names: vec!["MIXEDDOTENV".to_owned()],
+        }
+    );
+
+    // Unix mode keeps both process env and .env exact.
+    let mut unix_map = SecretMap::with_case_insensitive_env(false);
+    unix_map.insert_env("Path".to_owned(), "/usr/bin".to_owned());
+    assert_eq!(
+        unix_map.get_with_source("Path"),
+        Some(("/usr/bin", SecretSource::ProcessEnv))
+    );
+    assert_eq!(unix_map.get_with_source("PATH"), None);
+    let unix_err = expand_str("${PATH}", &unix_map, ExpansionMode::Substitute)
+        .expect_err("wrong case in unix env must fail");
+    assert_eq!(
+        unix_err,
+        SecretError::MissingVars {
+            names: vec!["PATH".to_owned()],
+        }
+    );
+
+    // scan_var_names deduplicates in order and skips escapes and invalid names.
+    assert_eq!(
+        scan_var_names("a=${FIRST} b=$${ESCAPED} c=${SECOND} d=${FIRST} e=${bad-name}"),
+        vec!["FIRST".to_owned(), "SECOND".to_owned()]
     );
 }

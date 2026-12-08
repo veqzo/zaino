@@ -18,62 +18,158 @@ pub fn is_valid_var_name(name: &str) -> bool {
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Source layer that supplied a resolved `${VAR}` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretSource {
+    /// Inherited or configured process environment variable (also visible to child processes).
+    ProcessEnv,
+    /// Machine-local Zaino `.env` file (not loaded automatically by Claude Code).
+    Dotenv,
+}
+
 /// Redacting lookup map for resolved `${VAR}` secret/environment values.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SecretMap {
-    vars: BTreeMap<String, String>,
+    env_vars: BTreeMap<String, String>,
+    env_case_index: BTreeMap<String, String>,
+    dotenv_vars: BTreeMap<String, String>,
+    case_insensitive_env: bool,
+}
+
+impl Default for SecretMap {
+    fn default() -> Self {
+        Self::with_case_insensitive_env(cfg!(windows))
+    }
 }
 
 impl SecretMap {
-    /// Creates an empty [`SecretMap`].
+    /// Creates an empty [`SecretMap`] with host-appropriate process env case sensitivity.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Wraps an existing variable map as a [`SecretMap`].
+    /// Creates an empty [`SecretMap`] with explicit process env case sensitivity.
+    ///
+    /// `.env` keys always remain case-sensitive.
+    pub fn with_case_insensitive_env(case_insensitive_env: bool) -> Self {
+        Self {
+            env_vars: BTreeMap::new(),
+            env_case_index: BTreeMap::new(),
+            dotenv_vars: BTreeMap::new(),
+            case_insensitive_env,
+        }
+    }
+
+    /// Wraps an existing process-environment variable map as a [`SecretMap`].
     pub fn from_map(vars: BTreeMap<String, String>) -> Self {
-        Self { vars }
+        let mut map = Self::new();
+        map.extend_env(vars);
+        map
     }
 
-    /// Inserts or replaces a single variable value.
+    /// Inserts or replaces a process-environment variable.
+    pub fn insert_env(&mut self, key: String, value: String) {
+        self.env_case_index
+            .insert(key.to_ascii_lowercase(), key.clone());
+        self.env_vars.insert(key, value);
+    }
+
+    /// Inserts all process-environment `(key, value)` pairs, overwriting existing keys.
+    pub fn extend_env<I>(&mut self, iter: I)
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        for (key, value) in iter {
+            self.insert_env(key, value);
+        }
+    }
+
+    /// Inserts or replaces a Machine-local `.env` variable.
+    pub fn insert_dotenv(&mut self, key: String, value: String) {
+        self.dotenv_vars.insert(key, value);
+    }
+
+    /// Inserts all Machine-local `.env` `(key, value)` pairs, overwriting existing keys.
+    pub fn extend_dotenv<I>(&mut self, iter: I)
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        self.dotenv_vars.extend(iter);
+    }
+
+    /// Inserts or replaces a process-environment variable (alias for [`Self::insert_env`]).
     pub fn insert(&mut self, key: String, value: String) {
-        self.vars.insert(key, value);
+        self.insert_env(key, value);
     }
 
-    /// Inserts all `(key, value)` pairs, overwriting existing keys.
+    /// Inserts all process-environment `(key, value)` pairs (alias for [`Self::extend_env`]).
     pub fn extend<I>(&mut self, iter: I)
     where
         I: IntoIterator<Item = (String, String)>,
     {
-        self.vars.extend(iter);
+        self.extend_env(iter);
+    }
+
+    /// Looks up a variable value and its source layer without exposing values in debug logs.
+    pub fn get_with_source(&self, key: &str) -> Option<(&str, SecretSource)> {
+        if let Some(val) = self.env_vars.get(key) {
+            return Some((val.as_str(), SecretSource::ProcessEnv));
+        }
+        if self.case_insensitive_env
+            && let Some(actual_key) = self.env_case_index.get(&key.to_ascii_lowercase())
+            && let Some(val) = self.env_vars.get(actual_key)
+        {
+            return Some((val.as_str(), SecretSource::ProcessEnv));
+        }
+        self.dotenv_vars
+            .get(key)
+            .map(|val| (val.as_str(), SecretSource::Dotenv))
     }
 
     /// Looks up a variable value without exposing it in debug logs.
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.vars.get(key).map(String::as_str)
+        self.get_with_source(key).map(|(val, _)| val)
+    }
+
+    /// Returns `true` when `key` resolves only from `.env` and not from the process environment.
+    pub fn is_dotenv_only(&self, key: &str) -> bool {
+        matches!(self.get_with_source(key), Some((_, SecretSource::Dotenv)))
     }
 
     /// Returns `true` when `key` has a defined value.
     pub fn contains_key(&self, key: &str) -> bool {
-        self.vars.contains_key(key)
+        self.get_with_source(key).is_some()
     }
 
-    /// Returns the number of stored variables.
+    /// Returns the number of distinct addressable variables across process env and `.env`.
     pub fn len(&self) -> usize {
-        self.vars.len()
+        let dotenv_only = self
+            .dotenv_vars
+            .keys()
+            .filter(|key| {
+                !matches!(
+                    self.get_with_source(key),
+                    Some((_, SecretSource::ProcessEnv))
+                )
+            })
+            .count();
+        self.env_vars.len() + dotenv_only
     }
 
     /// Returns `true` when no variables are stored.
     pub fn is_empty(&self) -> bool {
-        self.vars.is_empty()
+        self.env_vars.is_empty() && self.dotenv_vars.is_empty()
     }
 }
 
 impl fmt::Debug for SecretMap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let keys: Vec<&str> = self.vars.keys().map(String::as_str).collect();
+        let env_keys: Vec<&str> = self.env_vars.keys().map(String::as_str).collect();
+        let dotenv_keys: Vec<&str> = self.dotenv_vars.keys().map(String::as_str).collect();
         f.debug_struct("SecretMap")
-            .field("keys", &keys)
+            .field("env_keys", &env_keys)
+            .field("dotenv_keys", &dotenv_keys)
+            .field("case_insensitive_env", &self.case_insensitive_env)
             .finish_non_exhaustive()
     }
 }
@@ -133,6 +229,28 @@ pub fn push_unique_var_names(dst: &mut Vec<String>, names: impl IntoIterator<Ite
     }
 }
 
+/// Collects deduplicated valid `${VAR}` names referenced in `input` in order of first appearance,
+/// skipping escaped `$${VAR}` literals.
+pub fn scan_var_names(input: &str) -> Vec<String> {
+    let mut vars = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        let rem = &input[cursor..];
+        if let Some((token, consumed)) = next_braced_token(rem) {
+            if let BracedToken::VarRef(name) = token {
+                push_unique_var_names(&mut vars, [name.to_owned()]);
+            }
+            cursor += consumed;
+            continue;
+        }
+        let Some(ch) = rem.chars().next() else {
+            break;
+        };
+        cursor += ch.len_utf8();
+    }
+    vars
+}
+
 /// Scans `input` for `${VAR}` references and `$${VAR}` escapes.
 pub fn expand_str(
     input: &str,
@@ -146,34 +264,29 @@ pub fn expand_str(
 
     while cursor < input.len() {
         let rem = &input[cursor..];
-        if rem.starts_with("$${")
-            && let Some((name, close_end)) = parse_braced_var(&rem[3..])
-        {
-            out.push_str("${");
-            out.push_str(name);
-            out.push('}');
-            cursor += 3 + close_end;
-            continue;
-        }
-
-        if rem.starts_with("${")
-            && let Some((name, close_end)) = parse_braced_var(&rem[2..])
-        {
-            match secrets.get(name) {
-                Some(val) => match mode {
-                    ExpansionMode::PassThrough => {
-                        out.push_str("${");
-                        out.push_str(name);
-                        out.push('}');
-                    }
-                    ExpansionMode::Substitute => {
-                        out.push_str(val);
-                        substituted = true;
-                    }
+        if let Some((token, consumed)) = next_braced_token(rem) {
+            match token {
+                BracedToken::Escaped(name) => {
+                    out.push_str("${");
+                    out.push_str(name);
+                    out.push('}');
+                }
+                BracedToken::VarRef(name) => match secrets.get(name) {
+                    Some(val) => match mode {
+                        ExpansionMode::PassThrough => {
+                            out.push_str("${");
+                            out.push_str(name);
+                            out.push('}');
+                        }
+                        ExpansionMode::Substitute => {
+                            out.push_str(val);
+                            substituted = true;
+                        }
+                    },
+                    None => push_unique_var_names(&mut missing, [name.to_owned()]),
                 },
-                None => push_unique_var_names(&mut missing, [name.to_owned()]),
             }
-            cursor += 2 + close_end;
+            cursor += consumed;
             continue;
         }
 
@@ -192,6 +305,25 @@ pub fn expand_str(
     } else {
         Err(SecretError::MissingVars { names: missing })
     }
+}
+
+enum BracedToken<'a> {
+    Escaped(&'a str),
+    VarRef(&'a str),
+}
+
+fn next_braced_token(rem: &str) -> Option<(BracedToken<'_>, usize)> {
+    if rem.starts_with("$${")
+        && let Some((name, close_end)) = parse_braced_var(&rem[3..])
+    {
+        return Some((BracedToken::Escaped(name), 3 + close_end));
+    }
+    if rem.starts_with("${")
+        && let Some((name, close_end)) = parse_braced_var(&rem[2..])
+    {
+        return Some((BracedToken::VarRef(name), 2 + close_end));
+    }
+    None
 }
 
 fn parse_braced_var(after_open: &str) -> Option<(&str, usize)> {

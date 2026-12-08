@@ -29,8 +29,8 @@ pub use markdown_store::{
     load_markdown_store,
 };
 pub use secrets::{
-    ExpandedText, ExpansionMode, SecretError, SecretMap, expand_json_value, expand_str,
-    is_valid_var_name, push_unique_var_names,
+    ExpandedText, ExpansionMode, SecretError, SecretMap, SecretSource, expand_json_value,
+    expand_str, is_valid_var_name, push_unique_var_names, scan_var_names,
 };
 pub use store::{STORE_SUBDIRS, StoreError, StoreInitReport, StoreRoot, init_store};
 pub use structured_store::{

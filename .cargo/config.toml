@@ -1,2 +1,3 @@
 [alias]
 lint = "clippy --workspace --all-targets --all-features -- -D warnings"
+lint-daemon = "clippy -p zaino-protocol -p zaino-config -p zaino-harness -p zaino-daemon --all-targets --all-features -- -D warnings"

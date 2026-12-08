@@ -20,40 +20,7 @@ UI look, layout and motion of the Client: `docs/design/DESIGN.md`. Read it befor
 
 ## Rust Deterministic Rules
 
-Applies to all crates (`zaino-protocol`, `zaino-config`, `zaino-harness`, `zaino-daemon`, `zaino`). Root tool configs live in `clippy.toml`, `rustfmt.toml`, and `.cargo/config.toml`; crate boundaries and seams live in `ARCHITECTURE.md` (created in `#57`).
-
-### Mandatory workspace lints (scaffolding ticket `#57` — delete this block once `Cargo.toml` exists)
-
-When bootstrapping the workspace in `#57`, put this exact block in root `Cargo.toml` and add `lints.workspace = true` to every member crate's `Cargo.toml`:
-
-```toml
-[workspace.lints.rust]
-unsafe_code = "forbid"
-unused_must_use = "deny"
-
-[workspace.lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-todo = "deny"
-unimplemented = "deny"
-dbg_macro = "deny"
-allow_attributes = "deny"
-allow_attributes_without_reason = "deny"
-let_underscore_must_use = "deny"
-exit = "deny"
-await_holding_lock = "deny"
-large_futures = "warn"
-print_stdout = "warn"
-pedantic = { level = "warn", priority = -1 }
-
-# Noisy pedantic lints that clash with Zaino's domain types and GPUI views
-module_name_repetitions = "allow"
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
-must_use_candidate = "allow"
-too_many_lines = "allow"
-```
+Applies to all crates (`zaino-protocol`, `zaino-config`, `zaino-harness`, `zaino-daemon`, `zaino`). Workspace lints live in root `Cargo.toml`; root tool configs live in `clippy.toml`, `rustfmt.toml`, and `.cargo/config.toml`; crate boundaries and seams live in `ARCHITECTURE.md`.
 
 ### Architecture & code shape
 

@@ -12,7 +12,7 @@ use zaino_config::{
 
 use crate::hooks::{ExpandedHookCommand, expand_hook_command, is_legacy_sync_hook};
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
-use crate::mcp::{ExpandedMcp, expand_collecting, expand_mcp_entry};
+use crate::mcp::{ExpandedMcp, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry};
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
     Harness, HarnessGenerationError, PatchCarryover, PlannedJsonPatch, SectionCarryover,
@@ -146,7 +146,7 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
     let mut entry_errors = Vec::new();
     let mut errored_json_sections: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
 
-    plan_mcp(ctx, &mut json_patches, &mut entry_errors);
+    plan_mcp(ctx, &mut json_patches, &mut warnings, &mut entry_errors);
     plan_settings_json(
         ctx,
         &mut json_patches,
@@ -169,6 +169,7 @@ pub(crate) fn plan(ctx: &GenerationContext<'_>) -> Result<GenerationPlan, Harnes
 fn plan_mcp(
     ctx: &GenerationContext<'_>,
     json_patches: &mut Vec<PlannedJsonPatch>,
+    warnings: &mut Vec<GenerationWarning>,
     entry_errors: &mut Vec<EntryGenerationError>,
 ) {
     let mut servers = Map::new();
@@ -190,6 +191,13 @@ fn plan_mcp(
             Harness::Claude,
         ) {
             Ok((expanded, _)) => {
+                for var_name in collect_mcp_dotenv_only_vars(server, ctx.secrets) {
+                    warnings.push(GenerationWarning::ClaudeMcpDotenvOnlyVar {
+                        store_path: server.store_path.clone(),
+                        server_name: server.name.clone(),
+                        var_name,
+                    });
+                }
                 servers.insert(server.name.clone(), mcp_to_claude_json(expanded));
                 sources.push(server.store_path.clone());
             }

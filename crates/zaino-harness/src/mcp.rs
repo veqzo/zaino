@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use zaino_config::{
     ExpansionMode, McpServerConfig, McpServerEntry, SecretError, SecretMap, expand_str,
-    push_unique_var_names,
+    push_unique_var_names, scan_var_names,
 };
 
 use crate::{EntryGenerationError, Harness};
@@ -84,6 +84,38 @@ pub(crate) fn expand_mcp_entry(
             source: SecretError::MissingVars { names: missing },
         })
     }
+}
+
+pub(crate) fn collect_mcp_dotenv_only_vars(
+    entry: &McpServerEntry,
+    secrets: &SecretMap,
+) -> Vec<String> {
+    let mut vars = Vec::new();
+    let collect_from = |input: &str, vars: &mut Vec<String>| {
+        let dotenv_vars = scan_var_names(input)
+            .into_iter()
+            .filter(|name| secrets.is_dotenv_only(name));
+        push_unique_var_names(vars, dotenv_vars);
+    };
+
+    match &entry.config {
+        McpServerConfig::Stdio { command, args, env } => {
+            collect_from(command, &mut vars);
+            for arg in args {
+                collect_from(arg, &mut vars);
+            }
+            for val in env.values() {
+                collect_from(val, &mut vars);
+            }
+        }
+        McpServerConfig::Http { url, headers } | McpServerConfig::Sse { url, headers } => {
+            collect_from(url, &mut vars);
+            for val in headers.values() {
+                collect_from(val, &mut vars);
+            }
+        }
+    }
+    vars
 }
 
 pub(crate) fn expand_collecting(

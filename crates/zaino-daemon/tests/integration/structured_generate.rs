@@ -1766,3 +1766,53 @@ badCaseDotenv = "${EXACTDOTENVVAR}"
         json!("dotenv-exact-value")
     );
 }
+
+#[test]
+fn warns_when_claude_mcp_passthrough_uses_dotenv_only_variable() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_file(
+        &store,
+        "mcp/github.toml",
+        b"command = \"npx\"\n[env]\nGITHUB_TOKEN = \"${DOTENV_TOKEN}\"\n",
+    )
+    .expect("write mcp");
+    write_file(
+        &tmp.path().join("config"),
+        ".env",
+        b"DOTENV_TOKEN=hidden-dotenv-payload\n",
+    )
+    .expect("write .env");
+
+    let out = daemon_cmd(&tmp)
+        .env_remove("DOTENV_TOKEN")
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(out.status.success(), "{}", stderr_text(&out));
+
+    let err = stderr_text(&out);
+    assert!(
+        err.contains("warning:") && err.contains("DOTENV_TOKEN") && err.contains("github"),
+        "expected dotenv-only MCP warning on stderr, got: {err}"
+    );
+    assert!(
+        !err.contains("hidden-dotenv-payload"),
+        "warning must never print value: {err}"
+    );
+
+    let claude_json: Value = serde_json::from_str(
+        &fs::read_to_string(tmp.path().join(".claude.json")).expect("read .claude.json"),
+    )
+    .expect("parse .claude.json");
+    assert_eq!(
+        claude_json["mcpServers"]["github"]["env"]["GITHUB_TOKEN"],
+        json!("${DOTENV_TOKEN}")
+    );
+}

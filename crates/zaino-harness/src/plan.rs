@@ -167,6 +167,15 @@ pub enum GenerationWarning {
         /// Store-relative hook file path.
         store_path: String,
     },
+    /// Claude `mcpServers` pass-through `${VAR}` resolved only from `.env` and not process env.
+    ClaudeMcpDotenvOnlyVar {
+        /// Store-relative MCP file path.
+        store_path: String,
+        /// MCP server identifier.
+        server_name: String,
+        /// Referenced variable name defined only in `.env`.
+        var_name: String,
+    },
 }
 
 impl fmt::Display for GenerationWarning {
@@ -223,6 +232,16 @@ impl fmt::Display for GenerationWarning {
                 write!(
                     f,
                     "skipping legacy git-sync hook `{store_path}`; use `zaino-daemon sync` instead"
+                )
+            }
+            Self::ClaudeMcpDotenvOnlyVar {
+                store_path,
+                server_name,
+                var_name,
+            } => {
+                write!(
+                    f,
+                    "MCP server `{server_name}` ({store_path}) for claude references `${{{var_name}}}` defined only in `.env`; Claude Code does not read Zaino's `.env`"
                 )
             }
         }

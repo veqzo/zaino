@@ -611,3 +611,64 @@ fn claude_script_hooks_use_exec_form_without_shell_quoting_across_platforms() {
         assert!(inline_handler.get("args").is_none());
     }
 }
+
+#[test]
+fn warns_when_claude_mcp_passthrough_var_is_only_in_dotenv() {
+    let tmp = TempDir::new().expect("temp dir");
+    let home = tmp.path();
+    let store_root = StoreRoot::new(home.join(".zaino"));
+    init_store(&store_root).expect("init store");
+
+    fs::write(
+        store_root.as_path().join("mcp").join("01-stdio.toml"),
+        "command = \"npx\"\nargs = [\"--a=${DOTENV_ONLY}\", \"--b=${BOTH_VAR}\", \"--c=${PROC_ONLY}\"]\n[env]\nDUP = \"${DOTENV_ONLY}\"\nESC = \"$${DOTENV_ONLY_LIT}\"\n",
+    )
+    .expect("write stdio mcp");
+    fs::write(
+        store_root.as_path().join("mcp").join("02-http.toml"),
+        "url = \"https://example.com/mcp\"\n[headers]\nAuthorization = \"Bearer ${DOTENV_HTTP}\"\n",
+    )
+    .expect("write http mcp");
+
+    let store = load_store(&store_root).expect("load store");
+    let ws = MachineName::new("workstation").expect("valid machine");
+    let mut secrets = SecretMap::new();
+    secrets.insert_dotenv("DOTENV_ONLY".to_owned(), "dotenv-val-1".to_owned());
+    secrets.insert_dotenv("DOTENV_HTTP".to_owned(), "dotenv-val-2".to_owned());
+    secrets.insert_dotenv("BOTH_VAR".to_owned(), "dotenv-shadowed".to_owned());
+    secrets.insert_env("BOTH_VAR".to_owned(), "env-wins".to_owned());
+    secrets.insert_env("PROC_ONLY".to_owned(), "env-only-val".to_owned());
+
+    let plan = plan_generation(&GenerationContext {
+        store: &store,
+        store_root: &store_root,
+        machine: &ws,
+        home_dir: home,
+        secrets: &secrets,
+        platform: TargetPlatform::Unix,
+    })
+    .expect("plan generation");
+
+    let dotenv_warnings: Vec<_> = plan
+        .warnings
+        .iter()
+        .filter_map(|w| match w {
+            GenerationWarning::ClaudeMcpDotenvOnlyVar {
+                server_name,
+                var_name,
+                ..
+            } => Some((server_name.as_str(), var_name.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dotenv_warnings,
+        vec![("01-stdio", "DOTENV_ONLY"), ("02-http", "DOTENV_HTTP")]
+    );
+
+    for warning in &plan.warnings {
+        let rendered = warning.to_string();
+        assert!(!rendered.contains("dotenv-val-1"));
+        assert!(!rendered.contains("dotenv-val-2"));
+    }
+}

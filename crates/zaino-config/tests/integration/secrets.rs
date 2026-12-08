@@ -1,0 +1,104 @@
+use serde_json::json;
+use zaino_config::{
+    ExpandedText, ExpansionMode, SecretError, SecretMap, expand_json_value, expand_str,
+    is_valid_var_name,
+};
+
+#[test]
+fn validates_var_names_and_redacts_secret_map_debug() {
+    assert!(is_valid_var_name("API_KEY"));
+    assert!(is_valid_var_name("_PRIVATE_2"));
+    assert!(!is_valid_var_name(""));
+    assert!(!is_valid_var_name("1ABC"));
+    assert!(!is_valid_var_name("FOO-BAR"));
+    assert!(!is_valid_var_name("FOO.BAR"));
+
+    let mut secrets = SecretMap::new();
+    secrets.insert("TOKEN".to_owned(), "super-sensitive-token".to_owned());
+    let debug_output = format!("{secrets:?}");
+    assert!(debug_output.contains("TOKEN"));
+    assert!(!debug_output.contains("super-sensitive-token"));
+}
+
+#[test]
+fn handles_passthrough_substitution_escaping_and_non_recursive_values() {
+    let mut secrets = SecretMap::new();
+    secrets.insert("TOKEN".to_owned(), "actual-secret".to_owned());
+    secrets.insert("NESTED".to_owned(), "${DO_NOT_EXPAND}".to_owned());
+
+    // PassThrough preserves ${TOKEN} while validating presence and unescaping $${VAR}.
+    let pass = expand_str(
+        "Bearer ${TOKEN} $${MISSING_LITERAL} ${not-a-var} {harness}",
+        &secrets,
+        ExpansionMode::PassThrough,
+    )
+    .expect("passthrough with present var");
+    assert_eq!(
+        pass,
+        ExpandedText {
+            text: "Bearer ${TOKEN} ${MISSING_LITERAL} ${not-a-var} {harness}".to_owned(),
+            substituted: false,
+        }
+    );
+
+    // Substitute replaces ${TOKEN} with value without recursively expanding ${DO_NOT_EXPAND}.
+    let sub = expand_str(
+        "tok=${TOKEN}; nested=${NESTED}; lit=$${TOKEN}",
+        &secrets,
+        ExpansionMode::Substitute,
+    )
+    .expect("substitute with present vars");
+    assert_eq!(
+        sub,
+        ExpandedText {
+            text: "tok=actual-secret; nested=${DO_NOT_EXPAND}; lit=${TOKEN}".to_owned(),
+            substituted: true,
+        }
+    );
+
+    // Escaped-only string reports substituted = false.
+    let escaped_only = expand_str("$${UNSET_VAR}", &secrets, ExpansionMode::Substitute)
+        .expect("escaped var does not require lookup");
+    assert_eq!(
+        escaped_only,
+        ExpandedText {
+            text: "${UNSET_VAR}".to_owned(),
+            substituted: false,
+        }
+    );
+}
+
+#[test]
+fn reports_missing_variables_in_both_modes_and_in_json_values() {
+    let secrets = SecretMap::new();
+
+    let err_pass = expand_str(
+        "${MISSING_A} $${IGNORED} ${MISSING_B} ${MISSING_A}",
+        &secrets,
+        ExpansionMode::PassThrough,
+    )
+    .expect_err("missing var must fail even in passthrough");
+    assert_eq!(
+        err_pass,
+        SecretError::MissingVars {
+            names: vec!["MISSING_A".to_owned(), "MISSING_B".to_owned()],
+        }
+    );
+
+    let err_json = expand_json_value(
+        &json!({
+            "nested": ["ok", "${ALPHA}", { "deep": "${BETA}" }],
+            "count": 3,
+            "flag": true
+        }),
+        &secrets,
+        ExpansionMode::Substitute,
+    )
+    .expect_err("missing vars in json must fail");
+    assert_eq!(
+        err_json,
+        SecretError::MissingVars {
+            names: vec!["ALPHA".to_owned(), "BETA".to_owned()],
+        }
+    );
+}

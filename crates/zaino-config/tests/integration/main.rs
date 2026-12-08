@@ -1,6 +1,9 @@
 mod conditionals;
+mod dotenv;
 mod frontmatter;
 mod machine;
 mod manifest;
 mod markdown_store;
+mod secrets;
 mod store;
+mod structured_store;

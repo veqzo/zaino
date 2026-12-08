@@ -155,6 +155,7 @@ pub fn run_generate(
             harness: file.harness.as_str().to_owned(),
             sources: file.sources,
             content_hash: sha256_hex(&file.contents),
+            owned_sections: None,
         };
         written_files.push(file.target_path.clone());
         new_manifest.entries.insert(file.target_path, entry);

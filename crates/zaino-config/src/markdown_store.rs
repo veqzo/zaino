@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use crate::StoreRoot;
 use crate::frontmatter::{FrontmatterError, MarkdownDocument, parse_markdown_document};
+use crate::structured_store::StructuredStoreError;
 
 /// Parsed rule Markdown entry from `~/.zaino/rules/*.md`.
 #[derive(Debug, Clone, PartialEq)]
@@ -147,30 +148,21 @@ pub enum StoreLoadError {
         #[source]
         source: FrontmatterError,
     },
+    /// Parsing or validating a structured TOML Store entry failed.
+    #[error("failed to parse `{store_path}`: {source}")]
+    Structured {
+        /// Store-relative path of the invalid TOML file.
+        store_path: String,
+        /// Underlying structured Store error.
+        #[source]
+        source: StructuredStoreError,
+    },
 }
 
 /// Loads and validates all Markdown rules, skills, commands, and agents from `root`.
 pub fn load_markdown_store(root: &StoreRoot) -> Result<MarkdownStore, StoreLoadError> {
     let root_path = root.as_path();
-    match std::fs::metadata(root_path) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return Err(StoreLoadError::NotADirectory {
-                path: root_path.to_path_buf(),
-            });
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Err(StoreLoadError::MissingStore {
-                path: root_path.to_path_buf(),
-            });
-        }
-        Err(err) => {
-            return Err(StoreLoadError::ReadDir {
-                path: root_path.to_path_buf(),
-                source: err,
-            });
-        }
-    }
+    ensure_store_root_exists(root_path)?;
 
     let rules = load_rules(&root_path.join("rules"))?;
     let skills = load_skills(&root_path.join("skills"))?;
@@ -430,7 +422,23 @@ fn collect_supporting_files(
     Ok(())
 }
 
-fn dir_exists_or_missing(dir: &Path) -> Result<bool, StoreLoadError> {
+pub(crate) fn ensure_store_root_exists(root_path: &Path) -> Result<(), StoreLoadError> {
+    match std::fs::metadata(root_path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(StoreLoadError::NotADirectory {
+            path: root_path.to_path_buf(),
+        }),
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(StoreLoadError::MissingStore {
+            path: root_path.to_path_buf(),
+        }),
+        Err(err) => Err(StoreLoadError::ReadDir {
+            path: root_path.to_path_buf(),
+            source: err,
+        }),
+    }
+}
+
+pub(crate) fn dir_exists_or_missing(dir: &Path) -> Result<bool, StoreLoadError> {
     match std::fs::metadata(dir) {
         Ok(meta) if meta.is_dir() => Ok(true),
         Ok(_) => Err(StoreLoadError::NotADirectory {
@@ -444,14 +452,17 @@ fn dir_exists_or_missing(dir: &Path) -> Result<bool, StoreLoadError> {
     }
 }
 
-fn os_name_to_utf8(path: &Path, name: std::ffi::OsString) -> Result<String, StoreLoadError> {
+pub(crate) fn os_name_to_utf8(
+    path: &Path,
+    name: std::ffi::OsString,
+) -> Result<String, StoreLoadError> {
     name.into_string()
         .map_err(|_| StoreLoadError::InvalidUtf8FileName {
             path: path.to_path_buf(),
         })
 }
 
-fn path_to_posix(rel: &Path) -> Result<String, StoreLoadError> {
+pub(crate) fn path_to_posix(rel: &Path) -> Result<String, StoreLoadError> {
     let mut parts = Vec::new();
     for component in rel.components() {
         let part =

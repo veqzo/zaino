@@ -1,6 +1,7 @@
 //! Native Agent config filesystem writer, `.env` lookup, partial JSON merge, and state manifest persistence.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,33 @@ use crate::paths::{
     DaemonPaths, create_private_dir_all, is_strictly_within, paths_lexically_equal,
 };
 
+/// Non-fatal warning surfaced during `zaino-daemon generate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerateWarning {
+    /// Warning produced by pure Harness generation planning.
+    Harness(GenerationWarning),
+    /// Machine-local `.env` file has group or world permission bits on Unix.
+    InsecureDotenvPermissions {
+        /// Path to the Machine-local `.env` file.
+        path: PathBuf,
+        /// Observed Unix permission bits (`mode & 0o777`).
+        mode: u32,
+    },
+}
+
+impl fmt::Display for GenerateWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Harness(warning) => fmt::Display::fmt(warning, f),
+            Self::InsecureDotenvPermissions { path, mode } => write!(
+                f,
+                "local `.env` file `{}` has overly permissive mode {mode:04o}; restrict it to 0600 (`chmod 600`)",
+                path.display()
+            ),
+        }
+    }
+}
+
 /// Summary returned by [`run_generate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerateReport {
@@ -31,8 +59,8 @@ pub struct GenerateReport {
     pub removed_files: Vec<PathBuf>,
     /// Stale native target file paths (or partial JSON files with drifted stale keys) preserved on disk.
     pub skipped_drifted: Vec<PathBuf>,
-    /// Non-fatal generation warnings (for example `agy` always-on token budget or skipped `sse` MCP).
-    pub warnings: Vec<GenerationWarning>,
+    /// Non-fatal generation warnings (for example `.env` permissions, `agy` budget, or skipped `sse` MCP).
+    pub warnings: Vec<GenerateWarning>,
     /// Per-entry `${VAR}` errors that prevented generating those specific entries.
     pub entry_errors: Vec<EntryGenerationError>,
 }
@@ -174,7 +202,7 @@ struct PreparedRun {
     patches: Vec<PreparedJsonPatch>,
     stale_actions: Vec<PreparedStaleAction>,
     aliased_old_paths: BTreeMap<PathBuf, Vec<PathBuf>>,
-    warnings: Vec<GenerationWarning>,
+    warnings: Vec<GenerateWarning>,
     entry_errors: Vec<EntryGenerationError>,
 }
 
@@ -223,7 +251,7 @@ fn prepare_run(
     boundaries: &[PathBuf],
 ) -> Result<PreparedRun, GenerateError> {
     let store = load_store(paths.store_root())?;
-    let secrets = load_secrets(paths)?;
+    let (secrets, mut warnings) = load_secrets(paths)?;
     let mut plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: paths.store_root(),
@@ -232,6 +260,7 @@ fn prepare_run(
         secrets: &secrets,
         platform: TargetPlatform::current(),
     })?;
+    warnings.extend(plan.warnings.into_iter().map(GenerateWarning::Harness));
 
     for carryover in &plan.standalone_json_carryovers {
         let existing = read_optional_bytes(&carryover.target_path)?;
@@ -374,7 +403,7 @@ fn prepare_run(
         patches,
         stale_actions,
         aliased_old_paths,
-        warnings: plan.warnings,
+        warnings,
         entry_errors: plan.entry_errors,
     })
 }
@@ -569,12 +598,24 @@ fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), Ge
     })
 }
 
-fn load_secrets(paths: &DaemonPaths) -> Result<SecretMap, GenerateError> {
+fn load_secrets(paths: &DaemonPaths) -> Result<(SecretMap, Vec<GenerateWarning>), GenerateError> {
+    use std::io::Read as _;
+
     let mut secrets = SecretMap::new();
+    let mut warnings = Vec::new();
     let env_path = paths.env_file_path();
 
-    match std::fs::read_to_string(&env_path) {
-        Ok(raw) => {
+    match std::fs::File::open(&env_path) {
+        Ok(mut file) => {
+            if let Some(warning) = check_dotenv_permissions(&env_path, &file) {
+                warnings.push(warning);
+            }
+            let mut raw = String::new();
+            file.read_to_string(&mut raw)
+                .map_err(|source| GenerateError::ReadDotenv {
+                    path: env_path.clone(),
+                    source,
+                })?;
             let parsed = parse_dotenv(&raw).map_err(|source| GenerateError::ParseDotenv {
                 path: env_path,
                 source,
@@ -597,7 +638,29 @@ fn load_secrets(paths: &DaemonPaths) -> Result<SecretMap, GenerateError> {
         }
     }
 
-    Ok(secrets)
+    Ok((secrets, warnings))
+}
+
+fn check_dotenv_permissions(path: &Path, file: &std::fs::File) -> Option<GenerateWarning> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let meta = file.metadata().ok()?;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Some(GenerateWarning::InsecureDotenvPermissions {
+                path: path.to_path_buf(),
+                mode,
+            });
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, file);
+        None
+    }
 }
 
 fn validate_stale_manifest_paths(

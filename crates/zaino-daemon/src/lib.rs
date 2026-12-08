@@ -9,7 +9,7 @@ use zaino_harness::Harness;
 use zaino_protocol::ProtocolVersion;
 
 pub use cli::{DaemonError, run_cli};
-pub use generate::{GenerateError, GenerateReport, run_generate};
+pub use generate::{GenerateError, GenerateReport, GenerateWarning, run_generate};
 pub use identity::{
     MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
     save_local_settings,

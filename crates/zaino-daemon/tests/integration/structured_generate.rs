@@ -6,7 +6,9 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zaino_config::{ManifestEntry, StateManifest, sha256_hex};
-use zaino_daemon::{ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR};
+use zaino_daemon::{
+    ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, GenerateWarning,
+};
 
 fn daemon_cmd(tmp: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
@@ -1642,4 +1644,62 @@ fn generate_preserves_unowned_json_key_order_and_float_values() {
             "expected float roundtrip in {raw}"
         );
     }
+}
+
+#[test]
+fn insecure_dotenv_warning_formats_path_and_mode_without_secrets() {
+    let warning = GenerateWarning::InsecureDotenvPermissions {
+        path: Path::new("/home/alice/.config/zaino/.env").to_path_buf(),
+        mode: 0o644,
+    };
+    let rendered = warning.to_string();
+    assert!(rendered.contains(".env"), "missing path: {rendered}");
+    assert!(rendered.contains("0644"), "missing mode: {rendered}");
+    assert!(rendered.contains("0600"), "missing 0600 hint: {rendered}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_warns_when_dotenv_has_group_or_other_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let env_path = tmp.path().join("config").join(".env");
+    fs::write(&env_path, "DOTENV_SECRET=secret-from-perm-test\n").expect("write .env");
+
+    for (mode, expected_octal) in [(0o644, "0644"), (0o640, "0640"), (0o604, "0604")] {
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(mode)).expect("chmod .env");
+        let out = daemon_cmd(&tmp)
+            .arg("generate")
+            .output()
+            .expect("run generate");
+        assert!(out.status.success(), "{}", stderr_text(&out));
+        let err = stderr_text(&out);
+        assert!(
+            err.contains("warning:") && err.contains(expected_octal) && err.contains("0600"),
+            "expected permission warning for mode {expected_octal}, got: {err}"
+        );
+        assert!(
+            !err.contains("secret-from-perm-test"),
+            "warning must never print secret value: {err}"
+        );
+    }
+
+    fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).expect("chmod .env 0600");
+    let clean_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate with 0600 .env");
+    assert!(clean_out.status.success(), "{}", stderr_text(&clean_out));
+    assert!(
+        stderr_text(&clean_out).trim().is_empty(),
+        "expected no warning for 0600 .env, got: {}",
+        stderr_text(&clean_out)
+    );
 }

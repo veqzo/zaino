@@ -1,5 +1,7 @@
 //! Shared hook command expansion, legacy sync filtering, and shell/PowerShell formatting.
 
+use std::path::Path;
+
 use base64::Engine as _;
 use zaino_config::{ExpansionMode, HookCommand, HookEntry, SecretError, scan_var_names};
 
@@ -27,6 +29,24 @@ pub(crate) fn is_legacy_sync_hook(hook: &HookEntry) -> bool {
 
 fn is_legacy_sync_script_name(name: &str) -> bool {
     name == "sync.sh" || name == "push.sh"
+}
+
+fn default_script_interpreter(script: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let ext = Path::new(script).extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("sh") {
+        Some(("bash", &[]))
+    } else if ext.eq_ignore_ascii_case("js")
+        || ext.eq_ignore_ascii_case("mjs")
+        || ext.eq_ignore_ascii_case("cjs")
+    {
+        Some(("node", &[]))
+    } else if ext.eq_ignore_ascii_case("py") {
+        Some(("python", &[]))
+    } else if ext.eq_ignore_ascii_case("ps1") {
+        Some(("powershell", &["-NoProfile", "-File"]))
+    } else {
+        None
+    }
 }
 
 pub(crate) enum ExpandedHookCommand {
@@ -104,7 +124,18 @@ pub(crate) fn expand_hook_command(
                 full_args.extend(expanded_args);
                 (expanded_runtime, full_args)
             } else {
-                (script_str, expanded_args)
+                let Some((interpreter, prefix_args)) = default_script_interpreter(&spec.script)
+                else {
+                    return Err(HarnessGenerationError::UnsupportedHookScriptExtension {
+                        store_path: hook.store_path.clone(),
+                        script: spec.script.clone(),
+                    });
+                };
+                let mut full_args = Vec::with_capacity(prefix_args.len() + 1 + expanded_args.len());
+                full_args.extend(prefix_args.iter().copied().map(str::to_owned));
+                full_args.push(script_str);
+                full_args.extend(expanded_args);
+                (interpreter.to_owned(), full_args)
             };
 
             ExpandedHookCommand::Script { command, args }

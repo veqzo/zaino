@@ -355,6 +355,16 @@ pub enum HarnessGenerationError {
         /// Relative script path inside `hooks/scripts/`.
         script: String,
     },
+    /// A hook entry omitted `command.runtime` for a script whose file extension has no default interpreter.
+    #[error(
+        "hook `{store_path}` references script `hooks/scripts/{script}` with no `command.runtime` and an unsupported extension; set `command.runtime` explicitly"
+    )]
+    UnsupportedHookScriptExtension {
+        /// Store-relative hook file path.
+        store_path: String,
+        /// Relative script path inside `hooks/scripts/`.
+        script: String,
+    },
     /// Serializing generated JSON output failed.
     #[error("failed to serialize generated JSON for `{target_path}`: {source}")]
     JsonSerialization {

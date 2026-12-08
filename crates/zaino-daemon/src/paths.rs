@@ -109,7 +109,7 @@ impl DaemonPaths {
                 ProjectDirs::from("", "", "zaino").ok_or(DaemonPathError::MissingOsDirs)?;
             (
                 project_dirs.config_dir().to_path_buf(),
-                project_dirs.data_dir().to_path_buf(),
+                project_dirs.data_local_dir().to_path_buf(),
             )
         };
 

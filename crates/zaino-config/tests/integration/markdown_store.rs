@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use tempfile::TempDir;
-use zaino_config::{StoreLoadError, StoreRoot, init_store, load_markdown_store};
+use zaino_config::{MarkdownStore, StoreLoadError, StoreRoot, init_store, load_markdown_store};
 
 #[test]
 fn loads_sorted_markdown_store_entries_and_binary_skill_files() {
@@ -94,10 +94,7 @@ fn missing_store_fails_while_missing_optional_subdirs_load_empty() {
     let sparse = StoreRoot::new(tmp.path().join("sparse-store"));
     fs::create_dir_all(sparse.as_path()).expect("create bare store root");
     let loaded = load_markdown_store(&sparse).expect("load sparse store");
-    assert!(loaded.rules.is_empty());
-    assert!(loaded.skills.is_empty());
-    assert!(loaded.commands.is_empty());
-    assert!(loaded.agents.is_empty());
+    assert_eq!(loaded, MarkdownStore::default());
 }
 
 #[test]

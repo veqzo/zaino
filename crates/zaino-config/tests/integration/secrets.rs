@@ -14,7 +14,7 @@ fn validates_var_names_and_redacts_secret_map_debug() {
     assert!(!is_valid_var_name("FOO.BAR"));
 
     let mut secrets = SecretMap::new();
-    secrets.insert("TOKEN".to_owned(), "super-sensitive-token".to_owned());
+    secrets.insert_env("TOKEN".to_owned(), "super-sensitive-token".to_owned());
     let debug_output = format!("{secrets:?}");
     assert!(debug_output.contains("TOKEN"));
     assert!(!debug_output.contains("super-sensitive-token"));
@@ -23,8 +23,8 @@ fn validates_var_names_and_redacts_secret_map_debug() {
 #[test]
 fn handles_passthrough_substitution_escaping_and_non_recursive_values() {
     let mut secrets = SecretMap::new();
-    secrets.insert("TOKEN".to_owned(), "actual-secret".to_owned());
-    secrets.insert("NESTED".to_owned(), "${DO_NOT_EXPAND}".to_owned());
+    secrets.insert_env("TOKEN".to_owned(), "actual-secret".to_owned());
+    secrets.insert_env("NESTED".to_owned(), "${DO_NOT_EXPAND}".to_owned());
 
     // PassThrough preserves ${TOKEN} while validating presence and unescaping $${VAR}.
     let pass = expand_str(

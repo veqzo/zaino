@@ -97,19 +97,6 @@ impl SecretMap {
         self.dotenv_vars.extend(iter);
     }
 
-    /// Inserts or replaces a process-environment variable (alias for [`Self::insert_env`]).
-    pub fn insert(&mut self, key: String, value: String) {
-        self.insert_env(key, value);
-    }
-
-    /// Inserts all process-environment `(key, value)` pairs (alias for [`Self::extend_env`]).
-    pub fn extend<I>(&mut self, iter: I)
-    where
-        I: IntoIterator<Item = (String, String)>,
-    {
-        self.extend_env(iter);
-    }
-
     /// Looks up a variable value and its source layer without exposing values in debug logs.
     pub fn get_with_source(&self, key: &str) -> Option<(&str, SecretSource)> {
         if let Some(val) = self.env_vars.get(key) {

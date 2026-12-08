@@ -137,8 +137,8 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
     let store = load_store(&store_root).expect("load store");
     let ws = MachineName::new("workstation").expect("valid machine");
     let mut secrets = SecretMap::new();
-    secrets.insert("API_TOKEN".to_owned(), "tok-123".to_owned());
-    secrets.insert("HTTP_TOKEN".to_owned(), "http-456".to_owned());
+    secrets.insert_env("API_TOKEN".to_owned(), "tok-123".to_owned());
+    secrets.insert_env("HTTP_TOKEN".to_owned(), "http-456".to_owned());
 
     // Windows platform plan: check PowerShell -EncodedCommand wrapping for agy hooks.
     let win_plan = plan_generation(&GenerationContext {
@@ -405,7 +405,7 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
     let store = load_store(&store_root).expect("load store");
     let ws = MachineName::new("workstation").expect("machine");
     let mut secrets = SecretMap::new();
-    secrets.insert("OK_VAR".to_owned(), "ok-secret".to_owned());
+    secrets.insert_env("OK_VAR".to_owned(), "ok-secret".to_owned());
 
     let plan = plan_generation(&GenerationContext {
         store: &store,
@@ -565,7 +565,7 @@ fn claude_script_hooks_use_exec_form_without_shell_quoting_across_platforms() {
     let ws = MachineName::new("workstation").expect("valid machine");
     let mut secrets = SecretMap::new();
     let dangerous = "$(whoami) 'single' \"double\"";
-    secrets.insert("DANGEROUS".to_owned(), dangerous.to_owned());
+    secrets.insert_env("DANGEROUS".to_owned(), dangerous.to_owned());
 
     for platform in [TargetPlatform::Windows, TargetPlatform::Unix] {
         let plan = plan_harness_generation(

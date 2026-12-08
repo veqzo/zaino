@@ -1144,6 +1144,172 @@ fn unix_atomic_write_preserves_existing_0600_and_tightens_user_only() {
     assert_eq!(settings_mode, 0o600);
 }
 
+fn try_create_native_file_symlink(original: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link)?;
+        Ok(true)
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_file(original, link) {
+            Ok(()) => Ok(true),
+            // Creating file symlinks on Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege (1314).
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn create_native_dir_link(original: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link)
+    }
+    #[cfg(windows)]
+    {
+        let output = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(original)
+            .output()?;
+        if !output.status.success() {
+            return Err(std::io::Error::other(format!(
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn atomic_write_preserves_symlinked_native_files() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let dotfiles = tmp.path().join("dotfiles");
+    fs::create_dir_all(&dotfiles).expect("create dotfiles dir");
+    let dot_claude_md = dotfiles.join("CLAUDE.md");
+    let dot_settings = dotfiles.join("settings.json");
+    fs::write(&dot_claude_md, "# old dotfile\n").expect("seed dot CLAUDE.md");
+    fs::write(&dot_settings, "{\"theme\":\"user-dark\"}\n").expect("seed dot settings.json");
+
+    let claude_dir = tmp.path().join(".claude");
+    fs::create_dir_all(&claude_dir).expect("create .claude");
+    let link_claude_md = claude_dir.join("CLAUDE.md");
+    let link_settings = claude_dir.join("settings.json");
+    if !try_create_native_file_symlink(&dot_claude_md, &link_claude_md)
+        .expect("create CLAUDE.md symlink")
+    {
+        // Windows requires elevated privileges for file symlinks.
+        return;
+    }
+    if !try_create_native_file_symlink(&dot_settings, &link_settings)
+        .expect("create settings.json symlink")
+    {
+        // Windows requires elevated privileges for file symlinks.
+        return;
+    }
+
+    let store = tmp.path().join(".zaino");
+    write_file(
+        &store,
+        "rules/00-core.md",
+        b"---\nroot: true\n---\n# Core Rule\n",
+    )
+    .expect("write root rule");
+    write_file(&store, "settings.toml", b"[claude]\nmodel = \"opus\"\n")
+        .expect("write settings.toml");
+
+    let gen_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    assert!(
+        fs::symlink_metadata(&link_claude_md)
+            .expect("lstat CLAUDE.md")
+            .file_type()
+            .is_symlink(),
+        "CLAUDE.md symlink must be preserved"
+    );
+    assert!(
+        fs::symlink_metadata(&link_settings)
+            .expect("lstat settings.json")
+            .file_type()
+            .is_symlink(),
+        "settings.json symlink must be preserved"
+    );
+
+    assert!(
+        fs::read_to_string(&dot_claude_md)
+            .expect("read dot CLAUDE.md")
+            .contains("# Core Rule")
+    );
+    let parsed_settings: Value =
+        serde_json::from_str(&fs::read_to_string(&dot_settings).expect("read dot settings.json"))
+            .expect("parse dot settings.json");
+    assert_eq!(parsed_settings["theme"], json!("user-dark"));
+    assert_eq!(parsed_settings["model"], json!("opus"));
+
+    let mut stray = Vec::new();
+    collect_temp_artifacts(&dotfiles, &mut stray);
+    assert_eq!(stray, Vec::<std::path::PathBuf>::new());
+}
+
+#[test]
+fn atomic_write_through_linked_native_directory_preserves_link() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let dot_rules = tmp.path().join("dotfiles").join("rules");
+    fs::create_dir_all(&dot_rules).expect("create dotfiles rules dir");
+    let claude_dir = tmp.path().join(".claude");
+    fs::create_dir_all(&claude_dir).expect("create .claude");
+    let linked_rules = claude_dir.join("rules");
+    create_native_dir_link(&dot_rules, &linked_rules).expect("link rules dir");
+
+    let store = tmp.path().join(".zaino");
+    write_file(&store, "rules/note.md", b"# Through Link\n").expect("write rule");
+
+    let gen_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    assert!(
+        fs::symlink_metadata(&linked_rules)
+            .expect("lstat linked rules dir")
+            .file_type()
+            .is_symlink(),
+        "linked native rules dir must remain a link"
+    );
+    assert_eq!(
+        fs::read_to_string(dot_rules.join("note.md")).expect("read dotfile note.md"),
+        "# Through Link\n"
+    );
+
+    let mut stray = Vec::new();
+    collect_temp_artifacts(&dot_rules, &mut stray);
+    assert_eq!(stray, Vec::<std::path::PathBuf>::new());
+}
+
 #[test]
 fn missing_var_preserves_previous_native_entries_across_all_targets_and_manifest() {
     let tmp = TempDir::new().expect("temp dir");

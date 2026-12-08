@@ -747,6 +747,15 @@ fn write_native_atomic(
     })
 }
 
+fn resolve_atomic_write_target(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(err) => Err(err),
+    }
+}
+
 fn write_bytes_atomic(
     path: &Path,
     contents: &[u8],
@@ -754,7 +763,8 @@ fn write_bytes_atomic(
 ) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let parent = match path.parent() {
+    let target = resolve_atomic_write_target(path)?;
+    let parent = match target.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         Some(_) => Path::new("."),
         None => {
@@ -769,7 +779,7 @@ fn write_bytes_atomic(
     let (create_mode, preserve_mode) = {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let existing_mode = match std::fs::metadata(path) {
+        let existing_mode = match std::fs::metadata(&target) {
             Ok(meta) => Some(meta.permissions().mode() & 0o777),
             Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => return Err(err),
@@ -804,7 +814,7 @@ fn write_bytes_atomic(
         tmp.as_file()
             .set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
-    tmp.persist(path).map_err(|err| err.error)?;
+    tmp.persist(&target).map_err(|err| err.error)?;
     Ok(())
 }
 

@@ -6,7 +6,10 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let mut stdout = std::io::stdout().lock();
-    zaino_daemon::run_cli(std::env::args_os(), &mut stdout)?;
+    zaino_daemon::run_cli(
+        std::env::args_os(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )?;
     Ok(())
 }

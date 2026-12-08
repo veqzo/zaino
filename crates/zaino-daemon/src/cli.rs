@@ -10,6 +10,7 @@ use zaino_config::{
     validate_remote_url,
 };
 
+use crate::generate::{GenerateError, run_generate};
 use crate::identity::{
     MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
     save_local_settings,
@@ -64,6 +65,9 @@ pub enum DaemonError {
     /// Writing CLI output failed.
     #[error("failed to write CLI output: {0}")]
     Output(#[from] std::io::Error),
+    /// Generating native Agent config failed.
+    #[error(transparent)]
+    Generate(#[from] GenerateError),
     /// Command is stubbed out in this phase after resolving Machine identity.
     #[error("command `{command}` for machine `{machine}` is not implemented in this phase")]
     NotYetImplemented {
@@ -75,32 +79,36 @@ pub enum DaemonError {
 }
 
 /// Parses CLI arguments and executes the requested `zaino-daemon` command.
-pub fn run_cli<I>(args: I, out: &mut dyn Write) -> Result<(), DaemonError>
+pub fn run_cli<I>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError>
 where
     I: IntoIterator<Item = OsString>,
 {
     let collected: Vec<OsString> = args.into_iter().collect();
-    run_cli_inner(&collected, out)
+    run_cli_inner(&collected, out, err)
 }
 
-fn run_cli_inner(args: &[OsString], out: &mut dyn Write) -> Result<(), DaemonError> {
+fn run_cli_inner(
+    args: &[OsString],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DaemonError> {
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
-        Err(err)
+        Err(clap_err)
             if matches!(
-                err.kind(),
+                clap_err.kind(),
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             ) =>
         {
-            write!(out, "{err}")?;
+            write!(out, "{clap_err}")?;
             return Ok(());
         }
-        Err(err) => return Err(DaemonError::Args(err)),
+        Err(clap_err) => return Err(DaemonError::Args(clap_err)),
     };
 
     match cli.command {
         Command::Init { machine, remote } => run_init(&machine, remote.as_deref(), out),
-        Command::Generate => run_identity_stub("generate"),
+        Command::Generate => run_generate_command(out, err),
         Command::Sync => run_identity_stub("sync"),
     }
 }
@@ -127,6 +135,35 @@ fn run_init(machine: &str, remote: Option<&str>, out: &mut dyn Write) -> Result<
         paths.store_root().as_path().display(),
         settings.machine
     )?;
+    Ok(())
+}
+
+fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {
+    let paths = DaemonPaths::resolve_from_env()?;
+    let env_machine = read_env_machine()?;
+    let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
+    let report = run_generate(&paths, &resolved.name)?;
+
+    for warning in &report.warnings {
+        writeln!(err, "warning: {warning}")?;
+    }
+
+    if report.removed_files.is_empty() {
+        writeln!(
+            out,
+            "Generated {} file(s) for machine `{}`.",
+            report.written_files.len(),
+            report.machine
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Generated {} file(s), removed {} stale file(s) for machine `{}`.",
+            report.written_files.len(),
+            report.removed_files.len(),
+            report.machine
+        )?;
+    }
     Ok(())
 }
 

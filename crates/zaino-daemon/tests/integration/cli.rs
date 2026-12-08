@@ -1,7 +1,7 @@
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
-use zaino_config::{LocalSettings, STORE_SUBDIRS};
+use zaino_config::{LocalSettings, STORE_SUBDIRS, StateManifest};
 use zaino_daemon::{ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR};
 
 fn daemon_cmd(tmp: &TempDir) -> Command {
@@ -15,6 +15,10 @@ fn daemon_cmd(tmp: &TempDir) -> Command {
         .env(ENV_CONFIG_DIR, tmp.path().join("config"))
         .env(ENV_DATA_DIR, tmp.path().join("data"));
     cmd
+}
+
+fn stdout_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn stderr_text(output: &Output) -> String {
@@ -133,7 +137,7 @@ fn generate_and_sync_fail_clearly_without_configured_machine() {
 }
 
 #[test]
-fn generate_and_sync_resolve_saved_machine_and_return_not_implemented_stub() {
+fn generate_runs_for_saved_machine_while_sync_remains_stubbed() {
     let tmp = TempDir::new().expect("create temp dir");
     let init_out = daemon_cmd(&tmp)
         .args(["init", "--machine", "workstation"])
@@ -141,41 +145,62 @@ fn generate_and_sync_resolve_saved_machine_and_return_not_implemented_stub() {
         .expect("run init");
     assert!(init_out.status.success());
 
-    for subcommand in ["generate", "sync"] {
-        let output = daemon_cmd(&tmp)
-            .arg(subcommand)
-            .output()
-            .expect("run stub subcommand");
-        assert!(!output.status.success());
-        let err = stderr_text(&output);
-        assert!(
-            err.contains("workstation"),
-            "stderr missing machine name: {err}"
-        );
-        assert!(
-            err.contains("not implemented in this phase"),
-            "stderr missing phase stub error: {err}"
-        );
-    }
+    let gen_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(
+        gen_out.status.success(),
+        "expected generate success, stderr: {}",
+        stderr_text(&gen_out)
+    );
+    assert!(stdout_text(&gen_out).contains("workstation"));
+
+    let sync_out = daemon_cmd(&tmp)
+        .arg("sync")
+        .output()
+        .expect("run stub sync");
+    assert!(!sync_out.status.success());
+    let err = stderr_text(&sync_out);
+    assert!(
+        err.contains("workstation"),
+        "stderr missing machine name: {err}"
+    );
+    assert!(
+        err.contains("not implemented in this phase"),
+        "stderr missing phase stub error: {err}"
+    );
 }
 
 #[test]
 fn zaino_machine_env_overrides_saved_machine_and_works_without_init() {
     let tmp = TempDir::new().expect("create temp dir");
 
-    for subcommand in ["generate", "sync"] {
-        let uninit_out = daemon_cmd(&tmp)
-            .env(ENV_MACHINE, "ephemeral-vps")
-            .arg(subcommand)
-            .output()
-            .expect("run with env override before init");
-        assert!(!uninit_out.status.success());
-        let err = stderr_text(&uninit_out);
-        assert!(
-            err.contains("ephemeral-vps"),
-            "stderr missing override name: {err}"
-        );
-    }
+    let uninit_gen = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "ephemeral-vps")
+        .arg("generate")
+        .output()
+        .expect("run generate with env override before init");
+    assert!(!uninit_gen.status.success());
+    let gen_err = stderr_text(&uninit_gen);
+    assert!(
+        gen_err.contains("does not exist"),
+        "expected missing store error before init, got: {gen_err}"
+    );
+    assert!(!gen_err.contains("no Machine name configured"));
+    assert!(!gen_err.contains("not implemented in this phase"));
+
+    let uninit_sync = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "ephemeral-vps")
+        .arg("sync")
+        .output()
+        .expect("run sync with env override before init");
+    assert!(!uninit_sync.status.success());
+    let sync_err = stderr_text(&uninit_sync);
+    assert!(
+        sync_err.contains("ephemeral-vps"),
+        "stderr missing override name: {sync_err}"
+    );
 
     let init_out = daemon_cmd(&tmp)
         .args(["init", "--machine", "workstation"])
@@ -183,23 +208,40 @@ fn zaino_machine_env_overrides_saved_machine_and_works_without_init() {
         .expect("run init");
     assert!(init_out.status.success());
 
-    for subcommand in ["generate", "sync"] {
-        let override_out = daemon_cmd(&tmp)
-            .env(ENV_MACHINE, "ephemeral-vps")
-            .arg(subcommand)
-            .output()
-            .expect("run with env override after init");
-        assert!(!override_out.status.success());
-        let err = stderr_text(&override_out);
-        assert!(
-            err.contains("ephemeral-vps"),
-            "stderr missing override name: {err}"
-        );
-        assert!(
-            !err.contains("workstation"),
-            "stderr should use override instead of saved name: {err}"
-        );
-    }
+    let override_gen = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "ephemeral-vps")
+        .arg("generate")
+        .output()
+        .expect("run generate with env override after init");
+    assert!(
+        override_gen.status.success(),
+        "stderr: {}",
+        stderr_text(&override_gen)
+    );
+    let gen_stdout = stdout_text(&override_gen);
+    assert!(gen_stdout.contains("ephemeral-vps"));
+    assert!(!gen_stdout.contains("workstation"));
+
+    let manifest_raw = std::fs::read_to_string(tmp.path().join("data").join("state-manifest.json"))
+        .expect("read manifest");
+    let manifest = StateManifest::from_json_str(&manifest_raw).expect("parse manifest");
+    assert_eq!(manifest.machine.as_str(), "ephemeral-vps");
+
+    let override_sync = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "ephemeral-vps")
+        .arg("sync")
+        .output()
+        .expect("run sync with env override after init");
+    assert!(!override_sync.status.success());
+    let err = stderr_text(&override_sync);
+    assert!(
+        err.contains("ephemeral-vps"),
+        "stderr missing override name: {err}"
+    );
+    assert!(
+        !err.contains("workstation"),
+        "stderr should use override instead of saved name: {err}"
+    );
 }
 
 #[test]

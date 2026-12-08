@@ -1,4 +1,5 @@
 mod cli;
+mod generate;
 mod identity;
 mod paths;
 mod tidy;

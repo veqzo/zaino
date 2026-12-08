@@ -1,6 +1,7 @@
 mod cli;
 mod identity;
 mod paths;
+mod tidy;
 
 use zaino_harness::Harness;
 use zaino_protocol::PROTOCOL_VERSION;

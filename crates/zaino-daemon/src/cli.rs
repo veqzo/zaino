@@ -89,15 +89,6 @@ pub fn run_cli<I>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> Result<(
 where
     I: IntoIterator<Item = OsString>,
 {
-    let collected: Vec<OsString> = args.into_iter().collect();
-    run_cli_inner(&collected, out, err)
-}
-
-fn run_cli_inner(
-    args: &[OsString],
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> Result<(), DaemonError> {
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(clap_err)

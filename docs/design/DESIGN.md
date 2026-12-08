@@ -2,7 +2,7 @@
 
 Zaino is a desktop manager for coding-agent sessions (Claude Code, Codex, Gemini CLI, agy), built in **Rust with GPUI**. Tagline: *"Pack only what each job needs."*
 
-This file is the source of truth for look, layout and motion.
+This file is the source of truth for look, layout and motion. Where it differs from the mockups or screenshots, this file applies.
 
 | Source | Use it for | Priority |
 |---|---|---|
@@ -81,7 +81,7 @@ Session status dot: needs permission `accent`, running `success` (+ pulse ring),
 
 ### Type
 
-**Figtree** (400/500/600) for UI, **Geist Mono** (400/500) for code, paths, branches, token counts. Both are OFL: bundle the TTFs in `assets/fonts/` and register them at startup. Percentages and counters use tabular figures so they do not jitter.
+**Figtree** (400/500/600) for UI, **Geist Mono** (400/500) for code, paths, branches, token counts. Both are OFL: bundle the TTFs in `crates/zaino/assets/fonts/` and register them at startup. Percentages and counters use tabular figures so they do not jitter.
 
 | Role | Size / weight |
 |---|---|
@@ -132,7 +132,18 @@ Scrollbars: thin, overlay, thumb `#2c2c31`, no track. (The white scrollbar in so
 - **Settings & daemons** row 30px, with the vps status dot on the right.
 
 ### 4.2 Tab bar
-Tabs 160px: title (ellipsis) + `×`. A 2px, 128px white underline slides to the active tab. Max 4 in the mockup; in the app, scroll horizontally on overflow. Right side: "Panel ⌘B".
+Tabs 160px: title (ellipsis) + `×`. A 2px, 128px white underline slides to the active tab. Scroll horizontally on overflow (the mockup stops at 4). Right side: "Panel ⌘B".
+
+Tab behaviour (the mockup shows one shared tab set; do not copy that):
+- Each workspace has its own tab set.
+- No tab opens automatically, also not for a session that an agent starts.
+- A click on a session in the sidebar opens its tab, or focuses it if it is open.
+- "Open in new tab" in the context menu of a session from another workspace adds it to the current tab set. That tab shows its workspace name.
+- Closing a tab does not stop the session. Archiving a session removes its tab.
+- A diff opens as a tab.
+- Tabs are restored on start.
+
+Not designed yet: the diff tab, the session context menu, and where tabs for views without a workspace (such as Lineups) belong.
 
 ### 4.3 Usage notice
 Shown when the Claude 5h window ≥ 80% and the active lineup is not "agy only". "Usage limit" badge, sentence, "Switch" button, dismiss `×`.
@@ -178,11 +189,15 @@ Lineups:
 ### 4.8 Agent config
 Split view. Left 250px: file rows 34px (mono name, drift dot, token count). Right: file name 22/600, scope + tokens, **drift card** (only for drifted files) with "Regenerate" and a 20px pixel bar, then the file preview card.
 
+"Open in editor" opens the selected file in the user's external editor; there is no editor inside the app. Optional, not decided: a rendered preview of a skill inside the app.
+
 ### 4.9 Settings
 Column 600. Daemon card (local, vps with Reconnect → "connecting…" → "connected"). Danger card for the worktree with "Delete…".
 
-### 4.10 Drawer (272px, ⌘B)
-**Effective config:** big token number, stacked category bar, one 40px row per item with a 28×16 switch. **Diff:** file list with `+/−`.
+There is no zoom. A font size setting may come later.
+
+### 4.10 Drawer (272px fixed, not resizable, ⌘B)
+**Effective config:** big token number, stacked category bar, one 40px row per item with a 28×16 switch. **Diff:** file list with `+/−`; a click on a file opens its diff as a tab.
 
 ### 4.11 Command palette (⌘K)
 540px, 110px from the top, scrim black 70%. Input row, then up to 7 results (36px) of actions and sessions with a category on the right. Type to filter, ↑↓ to move, Enter to run, Esc to close (the mockup only has mouse selection).
@@ -196,7 +211,7 @@ Floating black pill, 56px from the top of main, centred, border `#34343c`. Shown
 ### 4.14 Toast
 Bottom right of main, 16px inset, radius 11, auto-hide after 2.2s. A new toast replaces the current one.
 
-### Icons (16×16 viewBox, stroke 1.5, round caps; save as SVGs in `assets/icons/`)
+### Icons (16×16 viewBox, stroke 1.5, round caps; save as SVGs in `crates/zaino/assets/icons/`)
 
 ```
 claude      M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4
@@ -360,9 +375,12 @@ Orb dots are quads with corner radius = half their size. Put the math in pure fu
 
 ## 7. Suggested structure
 
+The repo is one cargo workspace with the crates `zaino-protocol`, `zaino-config`, `zaino-harness`, `zaino-daemon` and `zaino`. The GPUI Client is `crates/zaino`:
+
 ```
-assets/{fonts,icons}/
-src/
+crates/zaino/
+ assets/{fonts,icons}/
+ src/
   main.rs
   theme.rs            tokens
   motion/{tween.rs, dither.rs, orb.rs}

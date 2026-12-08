@@ -14,7 +14,8 @@ use zaino_harness::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationWarning,
     HarnessGenerationError, JsonMergeError, PlannedFile, PlannedJsonPatch, TargetPlatform,
     allowed_partial_json_targets, apply_json_patch, apply_standalone_json_carryover,
-    clean_stale_json_sections, native_cleanup_boundaries, plan_generation,
+    clean_stale_json_sections, native_cleanup_boundaries, passthrough_partial_json_targets,
+    plan_generation,
 };
 
 use crate::paths::{
@@ -751,7 +752,9 @@ fn stale_json_clean_permissions(
     remaining_entry: Option<&ManifestEntry>,
     home_dir: &Path,
 ) -> FilePermissions {
-    let is_passthrough_mcp = paths_lexically_equal(path, &home_dir.join(".claude.json"));
+    let is_passthrough_mcp = passthrough_partial_json_targets(home_dir)
+        .iter()
+        .any(|allowed| paths_lexically_equal(path, allowed));
     if remaining_entry.is_some() && !is_passthrough_mcp {
         FilePermissions::UserOnly
     } else {

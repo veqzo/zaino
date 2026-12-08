@@ -446,6 +446,12 @@ pub fn allowed_partial_json_targets(home_dir: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// Returns shared native JSON files whose Zaino-owned keys use pass-through `${VAR}` syntax
+/// rather than substituted secret values.
+pub fn passthrough_partial_json_targets(home_dir: &Path) -> Vec<PathBuf> {
+    vec![claude::mcp_config_path(home_dir)]
+}
+
 pub(crate) fn serialize_json_pretty(
     target_path: &Path,
     value: &serde_json::Value,

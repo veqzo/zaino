@@ -21,5 +21,5 @@ Codex cannot keep the subscription login in a second `CODEX_HOME`, and `codex-ac
 
 - Project files in the cwd (AGENTS.md, CLAUDE.md, `.agents/skills`) always load. The Effective config view shows them.
 - For Codex, the Effective config view marks the shared part as "always loaded".
-- Codex joins in Phase 2. Phase 1 covers Claude Code and agy.
+- Codex comes after Phase 2. Phase 1 and Phase 2 cover Claude Code and agy (#10, #19). The Codex design above applies when Codex joins.
 - agy on headless Linux: an empty `--gemini-dir` fails at `session/new`. A linked token file works (#37). A token refresh through the link and two Sessions that refresh at the same time are not tested yet.

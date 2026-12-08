@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Hold to delete</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
+<style>
+body{margin:0}
+button{font:inherit;color:inherit;background:transparent;border:0;padding:0;cursor:pointer;touch-action:none;user-select:none}
+button:focus-visible{outline:2px solid #ff8a8f;outline-offset:2px}
+</style>
+</helmet>
+<div style="width:560px;height:440px;display:flex;align-items:center;justify-content:center;background:#0d0d0f;color:#f2f2f4;font:13px/1.5 Geist,system-ui,sans-serif">
+  <div style="width:460px;box-sizing:border-box;padding:26px;border-radius:22px;background:#17171a;border:1px solid #27272c;box-shadow:0 30px 70px rgba(0,0,0,.6)">
+    <div style="display:flex;gap:16px">
+      <div style="width:44px;height:44px;flex:none;border-radius:12px;background:#2b1618;border:1px solid #4c2327;display:flex;align-items:center;justify-content:center"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="#ff7b81" stroke-width="1.5" aria-hidden="true"><path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.5 6.5v4.5M9.5 6.5v4.5"></path></svg></div>
+      <div><div style="font-size:17px;font-weight:600">Delete worktree</div><div style="color:#a3a3ad;margin-top:4px">This removes zaino-wt-login and its 2 sessions. It can’t be undone.</div></div>
+    </div>
+    <div style="margin-top:20px;height:52px;border-radius:12px;border:1px solid #2a2a30;display:flex;align-items:center;justify-content:space-between;padding:0 14px;font-family:'Geist Mono',monospace"><span>zaino-wt-login</span><span style="font-size:11.5px;color:#a3a3ad">feat/pkce-login</span></div>
+    <button onPointerDown="{{start}}" onPointerUp="{{stop}}" onPointerLeave="{{stop}}" onKeyDown="{{keyStart}}" onKeyUp="{{stop}}" aria-label="Hold to delete worktree" style="position:relative;margin-top:16px;width:406px;height:60px;border-radius:14px;overflow:hidden;background:#222226;display:block">
+      <svg width="406" height="60" viewBox="0 0 406 60" style="position:absolute;left:0;top:0" aria-hidden="true"><path d="{{offPath}}" fill="#34343a"></path><path d="{{onPath}}" fill="#d9434b"></path></svg>
+      <span style="position:absolute;left:0;right:0;top:19px;text-align:center;font-size:15px;font-weight:600;color:#fff;text-shadow:0 1px 6px rgba(0,0,0,.8)">{{label}}</span>
+    </button>
+    <div style="height:30px;margin-top:8px;display:flex;justify-content:center;align-items:center;color:#a3a3ad;font-size:12px">
+      <sc-if value="{{done}}" hint-placeholder-val="{{false}}"><button onClick="{{reset}}" style="color:#c9c9d1;text-decoration:underline">Replay</button></sc-if>
+      <sc-if value="{{notDone}}" hint-placeholder-val="{{true}}"><span>Release to cancel</span></sc-if>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"onDone":{"editor":null},"$preview":{"width":560,"height":440}}'>
+class Component extends DCLogic {
+  state = { p: 0, done: false };
+  componentWillUnmount() { cancelAnimationFrame(this.r); }
+  run(dir) {
+    cancelAnimationFrame(this.r);
+    let last = performance.now();
+    const step = (t) => {
+      const dt = Math.max(0, t - last); last = t;
+      const p = Math.min(1, Math.max(0, this.state.p + dir * dt / (dir > 0 ? 1600 : 350)));
+      this.setState({ p, done: p >= 1 });
+      if (p >= 1 && this.props.onDone) this.props.onDone();
+      if (p > 0 && p < 1) this.r = requestAnimationFrame(step);
+    };
+    this.r = requestAnimationFrame(step);
+  }
+  renderVals() {
+    const { p, done } = this.state;
+    const bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+    let on = '', off = '';
+    const front = p * (406 + 120);
+    for (let x = 0; x < 81; x++) {
+      if (x % 5 === 4) continue;
+      for (let y = 0; y < 12; y++) {
+        const px = x * 5 + 1, d = 'M' + px + ' ' + (y * 5 + 1) + 'h4v4h-4z';
+        const k = (front - px) / 120;
+        if (k > (bayer[(x % 4) + 4 * (y % 4)] + 0.5) / 16) on += d; else off += d;
+      }
+    }
+    const left = ((1 - p) * 1.6).toFixed(1);
+    return {
+      onPath: on, offPath: off, done, notDone: !done,
+      label: done ? '✓ Worktree deleted' : p > 0 ? 'Deleting in ' + left + 's' : 'Hold to delete',
+      start: () => { if (!done) this.run(1); },
+      stop: () => { if (!this.state.done && this.state.p > 0) this.run(-1); },
+      keyStart: (e) => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); if (!done) this.run(1); } },
+      reset: () => this.setState({ p: 0, done: false })
+    };
+  }
+}
+</script>
+</body>
+</html>

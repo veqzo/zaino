@@ -1,0 +1,600 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Zaino app</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
+<style>
+body{margin:0}a{color:#b3a8ff}a:hover{color:#d3ccff}
+button,input,textarea{font:inherit;color:inherit;background:transparent;border:0;padding:0;outline:none;text-align:left}button{cursor:pointer}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #8b7cff;outline-offset:1px}
+.cur{background-color:#17171a}.h{transition:background-color 120ms,border-color 120ms,color 120ms}.h:hover{background-color:#1d1d20}
+.w{transition:background-color 100ms}.w:hover{background-color:#fff}
+@keyframes rise{from{opacity:0;top:8px}to{opacity:1;top:0}}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+@keyframes wv{0%,100%{opacity:.3}50%{opacity:1}}
+@keyframes ring{0%{width:6px;height:6px;top:0;left:0;opacity:.7}70%,100%{width:18px;height:18px;top:-6px;left:-6px;opacity:0}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</helmet>
+<div data-root="1" style="width:1280px;height:800px;display:flex;background:#0c0c0d;color:#f3f3f4;font:13px/1.5 Figtree,system-ui,sans-serif;position:relative;overflow:hidden">
+
+<nav style="width:244px;flex:none;display:flex;flex-direction:column;padding:12px 10px 10px;box-sizing:border-box">
+  <div style="font-size:18px;font-weight:600;letter-spacing:-.02em;padding:0 10px 10px">zaino</div>
+  <sc-for list="{{nav}}" as="n" hint-placeholder-count="4"><button class="h" onClick="{{n.go}}" style="display:flex;justify-content:space-between;align-items:center;height:32px;flex:none;border-radius:9px;padding:0 10px;color:{{n.fg}};background-color:{{n.bg}}"><span>{{n.name}}</span><span style="font-size:11px;color:#8b8b92">{{n.hint}}</span></button></sc-for>
+  <div style="display:flex;justify-content:space-between;font-size:10.5px;letter-spacing:.09em;color:#8b8b92;padding:12px 10px 6px;margin-top:10px;border-top:1px solid #222224"><span>WORKSPACES</span><span>2 DAEMONS</span></div>
+  <div style="flex:1;min-height:0;overflow:auto">
+    <sc-for list="{{tree}}" as="w" hint-placeholder-count="4">
+      <div style="height:{{w.wrapH}};overflow:hidden;opacity:{{w.o}};transition:height 220ms cubic-bezier(.22,1,.36,1),opacity 160ms">
+        <button class="{{w.cls}}" onClick="{{w.toggle}}" aria-expanded="{{w.openState}}" style="width:100%;height:36px;border-radius:9px;display:flex;align-items:center;gap:9px;padding:0 8px"><span style="width:22px;height:22px;flex:none;border-radius:7px;background:{{w.tint}};color:{{w.color}};font-size:11px;font-weight:600;text-align:center;line-height:22px">{{w.letter}}</span><span style="flex:1;min-width:0"><span style="display:block;font-weight:600;font-size:13px;line-height:16px;white-space:nowrap">{{w.name}}</span><span style="display:block;font:10px/13px 'Geist Mono',monospace;color:#8b8b92;white-space:nowrap">{{w.branch}}</span></span><span style="font-size:11px;color:#8b8b92">{{w.tag}}</span><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="#8b8b92" stroke-width="1.7" aria-hidden="true"><path d="{{w.chev}}"></path></svg></button>
+        <div style="margin:2px 0 0 18px;border-left:1px solid #2c2c31;padding-left:7px">
+          <sc-for list="{{w.sessions}}" as="s" hint-placeholder-count="2"><button class="h" onClick="{{s.open}}" onContextMenu="{{s.menu}}" onAuxClick="{{s.aux}}" onKeyDown="{{s.key}}" style="width:100%;height:28px;border-radius:7px;display:flex;align-items:center;gap:9px;padding:0 8px;font-size:12.5px;color:{{s.fg}};background-color:{{s.bg}}"><span style="position:relative;width:6px;height:6px;flex:none"><span style="position:absolute;border-radius:20px;background:{{s.dot}};animation:{{s.ring}}"></span><span style="position:absolute;width:6px;height:6px;border-radius:6px;background:{{s.dot}}"></span></span><span style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{s.name}}</span><span style="font-size:11px;color:{{s.tagColor}}">{{s.tag}}</span></button></sc-for>
+        </div>
+      </div>
+    </sc-for>
+  </div>
+  <div style="position:relative;border-top:1px solid #222224;padding-top:8px">
+    <div style="display:flex;align-items:center;gap:6px;padding:0 4px 4px 10px">
+      <span style="flex:1;font-size:10.5px;letter-spacing:.09em;color:#8b8b92">USAGE</span>
+      <span style="position:relative;display:flex;background:#161618;border-radius:8px;padding:2px"><span style="position:absolute;top:2px;left:{{winLeft}};width:42px;height:20px;border-radius:6px;background:#2a2a2f;transition:left 200ms cubic-bezier(.22,1,.36,1)"></span><sc-for list="{{wins}}" as="w" hint-placeholder-count="2"><button onClick="{{w.pick}}" aria-pressed="{{w.on}}" style="position:relative;width:42px;height:20px;font-size:11px;text-align:center;color:{{w.fg}}">{{w.name}}</button></sc-for></span>
+      <button class="h" onClick="{{togglePins}}" aria-label="Choose pinned usage" aria-expanded="{{pinsOpen}}" style="width:24px;height:24px;border-radius:7px;text-align:center;color:#98989f;font-size:15px">+</button>
+    </div>
+    <sc-for list="{{pinned}}" as="u" hint-placeholder-count="3"><button class="h" onClick="{{u.open}}" style="width:100%;border-radius:9px;display:block;padding:5px 10px 7px"><span style="display:flex;align-items:center;gap:7px;font-size:12px;line-height:17px"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="{{u.color}}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{u.icon}}"></path></svg><span style="flex:1;color:#d4d4d8">{{u.name}}</span><span style="color:{{u.textColor}};font-variant-numeric:tabular-nums">{{u.text}}</span></span><span style="display:block;height:4px;margin-top:5px;border-radius:4px;background:#232327;overflow:hidden"><span style="display:block;height:4px;border-radius:4px;width:{{u.width}};background:{{u.bar}};transition:width 320ms cubic-bezier(.22,1,.36,1),background-color 200ms"></span></span></button></sc-for>
+    <sc-if value="{{pinsOpen}}" hint-placeholder-val="{{false}}"><div style="position:absolute;left:0;right:0;bottom:100%;margin-bottom:4px"><div style="position:relative;animation:rise 130ms ease-out;background:#19191c;border:1px solid #303036;border-radius:12px;padding:5px;box-shadow:0 18px 40px rgba(0,0,0,.55)"><sc-for list="{{pinList}}" as="p" hint-placeholder-count="4"><button class="h" onClick="{{p.toggle}}" aria-pressed="{{p.on}}" style="width:100%;height:30px;border-radius:8px;padding:0 10px;display:flex;justify-content:space-between;align-items:center"><span>{{p.name}}</span><span style="color:#b3a8ff">{{p.mark}}</span></button></sc-for></div></div></sc-if>
+  </div>
+  <button class="h" onClick="{{goSettings}}" style="margin-top:8px;height:30px;border-radius:8px;display:flex;justify-content:space-between;align-items:center;padding:0 10px;color:#b6b6bc"><span>Settings &amp; daemons</span><span style="display:flex;gap:6px;align-items:center;font-size:11px"><span style="width:6px;height:6px;border-radius:6px;background:{{vpsDot}}"></span>vps</span></button>
+</nav>
+
+<main style="flex:1;min-width:0;margin:8px 8px 8px 0;border-radius:16px;border:1px solid #232326;background:#101011;display:flex;flex-direction:column;position:relative;overflow:hidden">
+  <header style="height:46px;flex:none;border-bottom:1px solid #222224;display:flex;align-items:center;justify-content:space-between;padding:0 10px">
+    <div style="position:relative;display:flex;height:46px">
+      <sc-for list="{{tabs}}" as="t" hint-placeholder-count="3"><div style="width:160px;display:flex;align-items:center"><button onClick="{{t.pick}}" title="{{t.title}}" style="flex:1;min-width:0;height:46px;padding:0 4px 0 12px;display:flex;align-items:center;gap:7px;color:{{t.fg}}"><sc-if value="{{t.isDiff}}" hint-placeholder-val="{{false}}"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" style="flex:none" aria-hidden="true"><path d="M3.5 1.8h6l3 3v9.4h-9zM8 5.2v4M6 7.2h4M6 11.6h4"></path></svg></sc-if><span style="min-width:0;display:block"><span style="display:block;font:{{t.font}};line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{t.name}}</span><sc-if value="{{t.foreign}}" hint-placeholder-val="{{false}}"><span style="display:block;font:10px/13px 'Geist Mono',monospace;color:{{t.wsColor}};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{t.ws}}</span></sc-if></span></button><button class="h" onClick="{{t.close}}" aria-label="Close tab" style="width:20px;height:20px;flex:none;border-radius:6px;text-align:center;line-height:20px;color:#8b8b92;margin-right:6px">×</button></div></sc-for>
+      <span style="position:absolute;bottom:0;height:2px;width:128px;left:{{tabLeft}};opacity:{{tabO}};background:#f3f3f4;transition:left 200ms cubic-bezier(.22,1,.36,1),opacity 120ms"></span>
+    </div>
+    <button class="h" onClick="{{toggleDrawer}}" style="height:28px;padding:0 10px;border-radius:8px;color:#b6b6bc">Panel ⌘B</button>
+  </header>
+
+  <div style="height:{{noticeH}};flex:none;overflow:hidden;transition:height 200ms cubic-bezier(.22,1,.36,1)">
+    <div style="height:40px;display:flex;align-items:center;gap:10px;padding:0 16px;background:#17151f;border-bottom:1px solid #2d2845"><span style="font-size:11px;background:#2a2447;color:#c3baff;border-radius:6px;padding:1px 8px">Usage limit</span><span style="flex:1;color:#c9c9d0">Claude 5h window at 86%. Switch lineup to agy only?</span><button class="h" onClick="{{useAgy}}" style="height:26px;padding:0 10px;border-radius:8px;border:1px solid #3a3558">Switch</button><button class="h" onClick="{{dismiss}}" aria-label="Dismiss" style="width:24px;height:24px;border-radius:6px;text-align:center">×</button></div>
+  </div>
+
+  <sc-if value="{{isSession}}" hint-placeholder-val="{{true}}">
+    <div style="flex:1;min-height:0;overflow:auto"><div style="max-width:660px;margin:0 auto;padding:18px 20px;display:flex;flex-direction:column;gap:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;color:#8b8b92;font-size:12px;border-bottom:1px solid #222224;padding-bottom:8px"><span>{{meta}}</span><button class="h" onClick="{{archive}}" style="padding:2px 8px;border-radius:7px">Archive</button></div>
+      <sc-for list="{{msgs}}" as="m" hint-placeholder-count="2"><div style="position:relative;animation:rise 180ms cubic-bezier(.22,1,.36,1);align-self:{{m.align}};max-width:{{m.max}};background:{{m.bg}};border-radius:14px;padding:{{m.pad}};color:#e4e4e7;line-height:1.6">{{m.text}}</div></sc-for>
+      <sc-if value="{{isFocus}}" hint-placeholder-val="{{true}}">
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div style="border:1px solid #242427;border-radius:16px;background:#141416;padding:14px 16px">
+            <div style="display:flex;justify-content:space-between"><span style="font-weight:600">Plan</span><span style="color:#98989f">{{planCount}}</span></div>
+            <div style="display:flex;gap:3px;margin:8px 0"><sc-for list="{{planBar}}" as="b" hint-placeholder-count="4"><span style="flex:1;height:5px;border-radius:3px;background:{{b.c}};transition:background-color 300ms"></span></sc-for></div>
+            <sc-for list="{{plan}}" as="p" hint-placeholder-count="4"><div style="display:flex;gap:10px;align-items:center;height:24px;color:{{p.fg}}"><span style="width:7px;height:7px;border-radius:7px;background:{{p.dot}}"></span>{{p.text}}</div></sc-for>
+          </div>
+          <button class="h" onClick="{{toggleTool}}" style="font:12px 'Geist Mono',monospace;color:#98989f;border-radius:7px;padding:2px 4px">{{toolMark}} rg 'fn close_tab' crates/zaino-ui/src · 42ms</button>
+          <div style="height:{{toolH}};overflow:hidden;margin-top:-12px;transition:height 180ms cubic-bezier(.22,1,.36,1)"><div style="margin-top:6px;border-left:2px solid #2c2c31;padding:4px 12px;font:11.5px 'Geist Mono',monospace;color:#b6b6bc">tab_bar.rs:142: pub fn close_tab(&amp;mut self, ix: usize)</div></div>
+          <div style="border:1px solid {{permBorder}};border-radius:16px;background:#151519;padding:14px 16px;transition:border-color 200ms">
+            <div style="display:flex;justify-content:space-between"><span style="font-weight:600">{{permTitle}}</span><span style="font:11px 'Geist Mono',monospace;color:#8b8b92">standard-dev.toml</span></div>
+            <div style="margin-top:8px;font:12px 'Geist Mono',monospace;background:#0c0c0d;border-radius:9px;padding:9px 12px">cargo test -p zaino-ui tab_bar_test</div>
+            <div style="height:{{permH}};overflow:hidden;transition:height 200ms cubic-bezier(.22,1,.36,1)"><div style="display:flex;gap:8px;padding-top:12px"><button class="w" onClick="{{allow}}" style="height:30px;padding:0 14px;border-radius:9px;background-color:#ececee;color:#101011;font-weight:600">Allow once</button><button class="h" onClick="{{deny}}" style="height:30px;padding:0 12px;border-radius:9px;color:#b6b6bc">Deny</button></div></div>
+          </div>
+          <div style="border:1px solid #242427;border-radius:14px;overflow:hidden;font:12px/1.8 'Geist Mono',monospace"><div style="display:flex;justify-content:space-between;padding:7px 14px;background:#151517"><span>crates/zaino-ui/src/tab_bar.rs</span><span><span style="color:#5fe0a8">+14</span> <span style="color:#ff8a8f">−5</span></span></div><div style="padding:3px 14px;background:rgba(255,123,129,.08);color:#ffadb1">− self.tabs.remove(ix);</div><div style="padding:3px 14px;background:rgba(95,224,168,.08);color:#9aedc6">+ let was_active = self.active_ix == ix;<br>+ if was_active { self.focus_tab(next_ix, cx); }</div></div>
+        </div>
+      </sc-if>
+      <sc-if value="{{isSub}}" hint-placeholder-val="{{false}}">
+        <div style="position:relative;height:{{deckH}};transition:height 260ms cubic-bezier(.22,1,.36,1)">
+          <sc-for list="{{cards}}" as="c" hint-placeholder-count="3"><button onClick="{{fan}}" style="position:absolute;z-index:{{c.z}};top:{{c.top}};left:{{c.side}};right:{{c.side}};height:56px;border-radius:14px;background:{{c.bg}};border:1px solid #303036;box-shadow:0 10px 24px rgba(0,0,0,.4);padding:0 16px;display:flex;align-items:center;justify-content:space-between;transition:top 260ms cubic-bezier(.22,1,.36,1),left 260ms cubic-bezier(.22,1,.36,1),right 260ms cubic-bezier(.22,1,.36,1)"><span><span style="display:block;font-weight:500">{{c.name}}</span><span style="font:11px 'Geist Mono',monospace;color:#98989f">{{c.sub}}</span></span><span style="color:{{c.color}}">{{c.state}}</span></button></sc-for>
+        </div>
+      </sc-if>
+      <sc-if value="{{thinking}}" hint-placeholder-val="{{false}}"><div style="display:flex;color:#b3a8ff"><sc-for list="{{wave}}" as="c" hint-placeholder-count="8"><span style="white-space:pre;animation:wv 1.2s ease-in-out {{c.d}} infinite">{{c.ch}}</span></sc-for></div></sc-if>
+    </div></div>
+    <div style="flex:none;padding:0 20px 14px"><div style="max-width:620px;margin:0 auto">
+      <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:8px">
+        <span title="{{sWs.name}}" style="height:30px;min-width:0;display:flex;align-items:center;gap:7px;padding:0 10px 0 6px;border-radius:10px;border:1px solid #26262a;background:#151517;font:11.5px 'Geist Mono',monospace;color:#b6b6bc"><span style="width:18px;height:18px;flex:none;border-radius:6px;background:{{sWs.tint}};color:{{sWs.color}};font:600 10.5px/18px Figtree,sans-serif;text-align:center">{{sWs.letter}}</span><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="#8b8b92" stroke-width="1.5" style="flex:none" aria-hidden="true"><path d="M5 2.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 10.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M11 5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 5.5v5M5 10.5c0-2 6-1.5 6-2.5"></path></svg><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{sWs.branch}}</span></span>
+        <span style="margin-right:auto;flex:none;height:30px;display:flex;align-items:center;gap:9px;padding:0 12px;border-radius:10px;border:1px solid #26262a;background:#151517;font-size:12px"><span style="color:#8b8b92">#42</span>Login flow<span style="display:flex;gap:2px"><sc-for list="{{ticket}}" as="t" hint-placeholder-count="7"><span style="width:9px;height:6px;border-radius:2px;background:{{t.c}};transition:background-color 400ms"></span></sc-for></span><span style="color:#98989f">{{ticketCount}}</span></span>
+        <sc-if value="{{hasDiff}}" hint-placeholder-val="{{true}}"><button class="h" onClick="{{openDiff}}" style="height:30px;flex:none;padding:0 12px;border-radius:10px;border:1px solid #26262a;font:12px 'Geist Mono',monospace"><span style="color:#5fe0a8">{{pillAdd}}</span> <span style="color:#ff8a8f">{{pillDel}}</span></button></sc-if>
+      </div>
+      <div style="position:relative;border:1px solid #2b2b30;border-radius:16px;background:#151517;padding:12px 12px 10px 15px;box-shadow:0 14px 34px rgba(0,0,0,.4)">
+        <textarea aria-label="Message" rows="1" value="{{draft}}" onChange="{{onDraft}}" onKeyDown="{{onKey}}" placeholder="Ask the agent or reference @files…" style="width:100%;resize:none;height:24px"></textarea>
+        <div style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;color:#b6b6bc"><button class="h" onClick="{{toggleMenu}}" style="height:28px;padding:0 11px;border-radius:28px;background-color:#1d1d20">{{model}} ▾</button><button class="h" onClick="{{toggleDrawer}}" style="height:28px;padding:0 11px;border-radius:28px">implementer</button><span style="flex:1"></span><button class="w" onClick="{{send}}" aria-label="Send" style="width:30px;height:30px;border-radius:30px;background-color:#ececee;color:#101011;text-align:center;font-weight:600">↑</button></div>
+        <sc-if value="{{menu}}" hint-placeholder-val="{{false}}"><div style="position:absolute;left:12px;bottom:52px;width:220px"><div style="position:relative;animation:rise 130ms ease-out;background:#19191c;border:1px solid #303036;border-radius:12px;padding:5px;box-shadow:0 18px 40px rgba(0,0,0,.55)"><sc-for list="{{models}}" as="m" hint-placeholder-count="4"><button class="h" onClick="{{m.pick}}" style="width:100%;height:30px;border-radius:8px;padding:0 10px">{{m.name}}</button></sc-for></div></div></sc-if>
+      </div>
+    </div></div>
+  </sc-if>
+
+  <sc-if value="{{isDiff}}" hint-placeholder-val="{{false}}">
+    <div style="flex:1;min-height:0;display:flex;flex-direction:column">
+      <div style="height:44px;flex:none;display:flex;align-items:center;gap:12px;padding:0 12px 0 16px;border-bottom:1px solid #222224">
+        <span style="flex:none;font-size:11px;border-radius:6px;padding:1px 8px;color:{{dv.badgeFg}};background:{{dv.badgeBg}}">{{dv.badge}}</span>
+        <span title="{{dv.path}}" style="min-width:0;display:flex;font:12.5px 'Geist Mono',monospace;white-space:nowrap"><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;color:#8b8b92">{{dv.dir}}</span><span style="flex:none">{{dv.file}}</span></span>
+        <span style="flex:none;font:12px 'Geist Mono',monospace"><span style="color:#5fe0a8">{{dv.add}}</span> <span style="color:#ff8a8f">{{dv.del}}</span></span>
+        <span style="flex:1"></span>
+        <span style="flex:none;color:#8b8b92;font-size:11.5px">{{dv.note}}</span>
+        <button class="h" onClick="{{dv.openEditor}}" aria-disabled="{{dv.disabled}}" title="{{dv.openTitle}}" style="flex:none;height:28px;padding:0 11px;border-radius:9px;border:1px solid #26262a;color:#e4e4e7;opacity:{{dv.btnO}}">Open in editor ↗</button>
+      </div>
+      <sc-if value="{{dv.isText}}" hint-placeholder-val="{{true}}">
+        <div data-diff="1" style="flex:1;min-height:0;overflow:auto;font:12px/20px 'Geist Mono',monospace">
+          <div style="width:max-content;min-width:100%;padding-bottom:12px">
+            <sc-for list="{{dv.rows}}" as="r" hint-placeholder-count="12">
+              <sc-if value="{{r.sep}}" hint-placeholder-val="{{false}}"><div style="position:sticky;top:0;z-index:2;height:28px;background:#141416;border-top:1px solid #222224;border-bottom:1px solid #222224;box-sizing:border-box"><span style="position:sticky;left:0;display:inline-flex;gap:14px;padding:0 14px;line-height:26px;color:#98989f;white-space:pre"><span style="color:#b3a8ff">{{r.range}}</span><span>{{r.context}}</span><span style="color:#8b8b92">{{r.skipped}}</span></span></div></sc-if>
+              <sc-if value="{{r.line}}" hint-placeholder-val="{{true}}"><div style="display:flex;height:20px;background:{{r.bg}}"><span style="position:sticky;left:0;z-index:1;flex:none;display:flex;background:{{r.gbg}};color:#8b8b92;user-select:none"><span style="width:44px;text-align:right">{{r.o}}</span><span style="width:44px;text-align:right">{{r.n}}</span><span style="width:24px;text-align:center;color:{{r.signColor}}">{{r.sign}}</span></span><span style="white-space:pre;padding-right:24px;color:{{r.fg}}">{{r.text}}</span></div></sc-if>
+            </sc-for>
+          </div>
+        </div>
+      </sc-if>
+      <sc-if value="{{dv.isBinary}}" hint-placeholder-val="{{false}}">
+        <div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px">
+          <span style="width:44px;height:44px;border-radius:12px;background:#1d1d20;display:flex;align-items:center;justify-content:center"><svg width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="#b6b6bc" stroke-width="1.3" aria-hidden="true"><path d="M3.5 1.8h6l3 3v9.4h-9zM9.5 1.8v3h3"></path></svg></span>
+          <span style="font-weight:600">Binary file</span>
+          <span style="color:#98989f">There is no text diff to show.</span>
+          <span style="font:12px 'Geist Mono',monospace;color:#b6b6bc">{{dv.size}}</span>
+        </div>
+      </sc-if>
+    </div>
+  </sc-if>
+
+  <sc-if value="{{isNew}}" hint-placeholder-val="{{false}}">
+    <div style="flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column">
+    <div style="width:680px;margin:auto;padding:24px 0 40px;display:flex;flex-direction:column;gap:14px;position:relative;animation:rise 180ms ease-out">
+      <div style="font-size:26px;font-weight:500;letter-spacing:-.02em">New session</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;position:relative;z-index:3">
+        <div style="display:flex;align-items:center;gap:14px;color:#98989f">
+          <span style="position:relative">
+            <button class="h" onClick="{{toggleWs}}" style="height:30px;padding:0 8px;border-radius:8px;display:flex;align-items:center;gap:8px;color:#f3f3f4;font-weight:500"><span style="width:18px;height:18px;border-radius:6px;background:{{nsWs.tint}};color:{{nsWs.color}};font-size:10.5px;text-align:center;line-height:18px">{{nsWs.letter}}</span>{{nsWs.name}} ▾</button>
+            <sc-if value="{{wsMenu}}" hint-placeholder-val="{{false}}"><span style="position:absolute;left:0;top:34px;width:240px"><span style="display:block;position:relative;animation:rise 130ms ease-out;background:#19191c;border:1px solid #303036;border-radius:12px;padding:5px;box-shadow:0 18px 40px rgba(0,0,0,.55)"><sc-for list="{{wsList}}" as="w" hint-placeholder-count="4"><button class="h" onClick="{{w.pick}}" style="width:100%;height:32px;border-radius:8px;padding:0 10px;display:flex;justify-content:space-between;align-items:center;color:#f3f3f4"><span>{{w.name}}</span><span style="font-size:11px;color:#8b8b92">{{w.daemon}}</span></button></sc-for></span></span></sc-if>
+          </span>
+          <span style="display:flex;align-items:center;gap:6px"><span style="width:6px;height:6px;border-radius:6px;background:{{nsWs.dot}}"></span>{{nsWs.daemon}}</span>
+          <span style="font:12px 'Geist Mono',monospace">{{nsWs.branch}}</span>
+        </div>
+        <span style="position:relative">
+          <button class="h" onClick="{{toggleLu}}" style="height:30px;padding:0 8px;border-radius:8px;color:#b6b6bc">{{lineupFull}} ▾</button>
+          <sc-if value="{{luMenu}}" hint-placeholder-val="{{false}}"><span style="position:absolute;right:0;top:34px;width:260px"><span style="display:block;position:relative;animation:rise 130ms ease-out;background:#19191c;border:1px solid #303036;border-radius:12px;padding:5px;box-shadow:0 18px 40px rgba(0,0,0,.55)"><sc-for list="{{luList}}" as="l" hint-placeholder-count="3"><button class="h" onClick="{{l.pick}}" style="width:100%;border-radius:8px;padding:6px 10px"><span style="display:block;font-weight:500">{{l.name}}</span><span style="display:block;font-size:11.5px;color:#98989f">{{l.sub}}</span></button></sc-for></span></span></sc-if>
+        </span>
+      </div>
+      <div style="display:flex;gap:6px"><sc-for list="{{roles}}" as="r" hint-placeholder-count="4"><button onClick="{{r.pick}}" aria-pressed="{{r.on}}" style="height:32px;padding:0 12px;border-radius:10px;display:flex;align-items:center;gap:7px;border:1px solid {{r.border}};background:{{r.bg}};color:{{r.fg}};transition:background-color 140ms,border-color 140ms,color 140ms"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="{{r.ic}}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{r.icon}}"></path></svg>{{r.name}}</button></sc-for></div>
+      <div style="position:relative;z-index:2;border:1px solid #2b2b30;border-radius:18px;background:#151517;padding:14px 12px 10px 16px;box-shadow:0 14px 34px rgba(0,0,0,.4)">
+        <textarea aria-label="Job description" rows="2" value="{{draft}}" onChange="{{onDraft}}" onKeyDown="{{onNsKey}}" placeholder="Describe the job for this session, or reference @files…" style="width:100%;resize:none;height:46px;font-size:14px"></textarea>
+        <div style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;color:#b6b6bc">
+          <button class="h" aria-label="Attach file" style="width:28px;height:28px;border-radius:28px;text-align:center;font-size:16px">+</button>
+          <button class="h" onClick="{{toggleNsModel}}" style="height:28px;padding:0 11px;border-radius:28px;background-color:#1d1d20;display:flex;align-items:center;gap:7px"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="{{nsColor}}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{nsIcon}}"></path></svg>{{nsModelLabel}} ▾</button>
+          <span style="padding:0 6px;color:#8b8b92">{{policy}}</span>
+          <span style="flex:1"></span>
+          <button class="w" onClick="{{startSession}}" aria-label="Start session" style="width:32px;height:32px;border-radius:32px;background-color:#ececee;color:#101011;text-align:center;font-weight:600">↑</button>
+        </div>
+        <sc-if value="{{modelMenu}}" hint-placeholder-val="{{false}}"><div style="position:absolute;left:46px;top:112px;width:240px"><div style="position:relative;animation:rise 130ms ease-out;background:#19191c;border:1px solid #303036;border-radius:12px;padding:5px;box-shadow:0 18px 40px rgba(0,0,0,.55)"><sc-for list="{{nsModels}}" as="m" hint-placeholder-count="6"><button class="h" onClick="{{m.pick}}" style="width:100%;height:30px;border-radius:8px;padding:0 10px;display:flex;justify-content:space-between;align-items:center"><span>{{m.model}}</span><span style="font-size:11px;color:#8b8b92">{{m.harness}}</span></button></sc-for></div></div></sc-if>
+      </div>
+      <div>
+        <button class="h" onClick="{{togglePack}}" aria-expanded="{{packOpen}}" style="height:34px;padding:0 13px;border-radius:10px;border:1px solid #26262a;display:inline-flex;align-items:center;gap:10px;color:#b6b6bc"><span>{{packSummary}}</span><span style="font:12px 'Geist Mono',monospace;color:#b3a8ff;font-variant-numeric:tabular-nums">{{pack}} tok</span><span>{{packMark}}</span></button>
+        <div style="height:{{packH}};overflow:hidden;transition:height 220ms cubic-bezier(.22,1,.36,1)">
+          <div style="margin-top:8px;border:1px solid #242427;border-radius:14px;background:#141416;padding:12px 14px">
+            <div style="display:flex;gap:3px;height:7px;margin-bottom:6px"><sc-for list="{{packBar}}" as="b" hint-placeholder-count="4"><span style="width:{{b.w}};background:{{b.c}};border-radius:3px;transition:width 260ms cubic-bezier(.22,1,.36,1)"></span></sc-for></div>
+            <sc-for list="{{pitems}}" as="p" hint-placeholder-count="4"><div style="display:flex;align-items:center;gap:10px;height:28px"><span style="width:6px;height:6px;border-radius:6px;background:{{p.c}}"></span><span style="flex:1;font:12px 'Geist Mono',monospace;color:{{p.fg}}">{{p.name}}</span><span style="font-size:11.5px;color:#8b8b92">{{p.kind}}</span><span style="width:44px;text-align:right;font:11.5px 'Geist Mono',monospace;color:#98989f">{{p.tok}}</span></div></sc-for>
+          </div>
+        </div>
+      </div>
+    </div></div>
+  </sc-if>
+
+  <sc-if value="{{isConfig}}" hint-placeholder-val="{{false}}">
+    <div style="flex:1;display:flex;min-height:0">
+      <div style="width:250px;flex:none;border-right:1px solid #222224;padding:10px"><sc-for list="{{files}}" as="f" hint-placeholder-count="6"><button class="h" onClick="{{f.pick}}" style="width:100%;height:34px;border-radius:9px;padding:0 10px;display:flex;align-items:center;justify-content:space-between;background-color:{{f.bg}};font:12px 'Geist Mono',monospace"><span>{{f.name}}</span><span style="display:flex;gap:7px;align-items:center;color:#8b8b92"><span style="width:6px;height:6px;border-radius:6px;background:{{f.dot}}"></span>{{f.tok}}</span></button></sc-for></div>
+      <div data-cfg="1" style="flex:1;min-width:0;overflow:auto">
+        <div style="padding:20px 24px;display:flex;flex-direction:column;gap:14px;max-width:720px">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px"><div><div style="font-size:22px;font-weight:600">{{fileName}}</div><div style="color:#98989f">{{fileDesc}}</div></div><sc-if value="{{isFile}}" hint-placeholder-val="{{true}}"><button class="h" onClick="{{openFile}}" style="flex:none;height:28px;padding:0 11px;border-radius:9px;border:1px solid #26262a;color:#e4e4e7">Open in editor ↗</button></sc-if></div>
+          <sc-if value="{{showDrift}}" hint-placeholder-val="{{false}}"><div style="border:1px solid #3a3558;background:#17151f;border-radius:14px;padding:14px"><div style="display:flex;justify-content:space-between;align-items:center"><span>{{driftText}}</span><button class="w" onClick="{{regen}}" style="height:30px;padding:0 12px;border-radius:9px;background-color:#ececee;color:#101011;font-weight:600">Regenerate</button></div><svg width="100%" height="20" viewBox="0 0 400 20" preserveAspectRatio="none" style="margin-top:10px" aria-hidden="true"><path d="{{regenOff}}" fill="#2b2740"></path><path d="{{regenOn}}" fill="#8b7cff"></path></svg></div></sc-if>
+          <sc-if value="{{hasFm}}" hint-placeholder-val="{{true}}"><div style="border:1px solid #242427;background:#141416;border-radius:16px;padding:12px 18px 6px">
+            <div style="font-size:10.5px;letter-spacing:.09em;color:#8b8b92;margin-bottom:6px">FRONTMATTER</div>
+            <sc-for list="{{fm}}" as="k" hint-placeholder-count="4"><div style="display:flex;gap:14px;padding:6px 0;border-top:1px solid #222224"><span style="width:130px;flex:none;font:11.5px/20px 'Geist Mono',monospace;color:#8b8b92">{{k.key}}</span><span style="flex:1;min-width:0;font-family:{{k.ff}};font-size:{{k.fs}};line-height:20px;color:#e4e4e7;overflow-wrap:anywhere">{{k.value}}</span></div></sc-for>
+          </div></sc-if>
+          <sc-if value="{{noFm}}" hint-placeholder-val="{{false}}"><div style="color:#8b8b92;font-size:12px">No frontmatter in this file.</div></sc-if>
+          <sc-if value="{{isPlain}}" hint-placeholder-val="{{false}}"><div style="border:1px solid #242427;background:#141416;border-radius:16px;padding:16px 18px;color:#c9c9d0;line-height:1.7">{{fileBody}}</div></sc-if>
+          <sc-if value="{{isMd}}" hint-placeholder-val="{{true}}"><div style="border:1px solid #242427;background:#141416;border-radius:16px;padding:6px 22px 18px;color:#c9c9d0">
+            <sc-for list="{{md}}" as="b" hint-placeholder-count="6">
+              <sc-if value="{{b.isText}}" hint-placeholder-val="{{true}}"><div style="position:relative;margin-top:{{b.top}};padding-left:{{b.indent}};font-size:{{b.size}};font-weight:{{b.weight}};line-height:1.65;color:{{b.color}}"><span style="position:absolute;left:3px;color:#8b8b92">{{b.marker}}</span><sc-for list="{{b.runs}}" as="x" hint-placeholder-count="2"><span style="font-family:{{x.ff}};font-size:{{x.fs}};color:{{x.color}};background:{{x.bg}};text-decoration:{{x.deco}};white-space:pre-wrap">{{x.t}}</span></sc-for></div></sc-if>
+              <sc-if value="{{b.isCode}}" hint-placeholder-val="{{false}}"><div style="margin-top:10px;background:#0c0c0d;border-radius:10px;padding:8px 14px 10px"><div style="font:10.5px 'Geist Mono',monospace;color:#8b8b92">{{b.lang}}</div><div style="overflow-x:auto;white-space:pre;font:12px/1.7 'Geist Mono',monospace;color:#e4e4e7">{{b.code}}</div></div></sc-if>
+            </sc-for>
+          </div></sc-if>
+        </div>
+      </div>
+    </div>
+  </sc-if>
+
+  <sc-if value="{{isLineups}}" hint-placeholder-val="{{false}}">
+    <div style="flex:1;min-height:0;overflow:auto">
+    <div style="max-width:900px;margin:0 auto;padding:20px 24px;display:flex;flex-direction:column;gap:12px;position:relative;animation:rise 180ms ease-out">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <div style="font-size:22px;font-weight:600;letter-spacing:-.02em">Lineups</div>
+        <div style="position:relative;display:flex;background:#161618;border:1px solid #242427;border-radius:12px;padding:3px"><span style="position:absolute;top:3px;left:{{luLeft}};width:156px;height:30px;border-radius:9px;background:#2a2a2f;transition:left 240ms cubic-bezier(.22,1,.36,1)"></span><sc-for list="{{lineups}}" as="l" hint-placeholder-count="3"><button onClick="{{l.pick}}" aria-pressed="{{l.on}}" style="position:relative;width:156px;height:30px;text-align:center;color:{{l.fg}}">{{l.name}}</button></sc-for></div>
+      </div>
+      <div style="display:flex;border:1px solid #242427;border-radius:16px;background:#141416;overflow:hidden;height:274px">
+        <div style="flex:1;min-width:0;padding:14px 16px;display:flex;flex-direction:column">
+          <div style="color:#98989f;padding:0 8px 8px">{{lineupDesc}}</div>
+          <sc-for list="{{assign}}" as="a" hint-placeholder-count="4"><button class="h" onClick="{{a.pick}}" aria-pressed="{{a.on}}" style="height:52px;flex:none;border-radius:10px;border-top:1px solid #222224;padding:0 8px;display:flex;align-items:center;gap:12px;background-color:{{a.bg}}"><span style="width:30px;height:30px;flex:none;border-radius:9px;background:#1d1d20;display:flex;align-items:center;justify-content:center"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="{{a.color}}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{a.icon}}"></path></svg></span><span style="width:110px;font-weight:600">{{a.role}}</span><span style="flex:1">{{a.harness}}</span><span style="font:12px 'Geist Mono',monospace;color:#98989f">{{a.model}}</span></button></sc-for>
+        </div>
+        <div style="width:310px;flex:none;border-left:1px solid #222224;position:relative">
+          <svg width="310" height="274" viewBox="0 0 310 274" aria-hidden="true"><sc-for list="{{dots}}" as="d" hint-placeholder-count="8"><path d="{{d.path}}" fill="{{d.color}}" opacity="{{d.o}}"></path></sc-for></svg>
+          <div style="position:absolute;left:14px;right:14px;bottom:10px;display:flex;justify-content:center;gap:10px;font-size:11px;white-space:nowrap;color:#b6b6bc"><sc-for list="{{mix}}" as="m" hint-placeholder-count="3"><span style="display:flex;align-items:center;gap:6px"><span style="width:6px;height:6px;border-radius:6px;background:{{m.color}}"></span>{{m.name}} {{m.pct}}</span></sc-for></div>
+        </div>
+      </div>
+      <div style="font-size:10.5px;letter-spacing:.09em;color:#8b8b92;margin-top:6px">USAGE LIMITS</div>
+      <div style="border:1px solid #242427;border-radius:16px;background:#141416;padding:2px 16px">
+        <div style="display:flex;gap:20px;height:32px;align-items:center;font-size:11.5px;color:#8b8b92"><span style="width:170px">Harness</span><span style="flex:1">5-hour window</span><span style="flex:1">Weekly window</span></div>
+        <sc-for list="{{usage}}" as="u" hint-placeholder-count="4"><div style="display:flex;gap:20px;height:46px;align-items:center;border-top:1px solid #222224"><span style="width:170px"><span style="display:block;font-weight:600;line-height:17px">{{u.name}}</span><span style="display:block;font:10.5px/14px 'Geist Mono',monospace;color:#8b8b92">{{u.account}}</span></span><span style="flex:1;display:flex;align-items:center;gap:10px"><span style="flex:1;display:flex;gap:2px"><sc-for list="{{u.day}}" as="t" hint-placeholder-count="24"><span style="flex:1;height:12px;border-radius:2px;background:{{t.c}}"></span></sc-for></span><span style="width:34px;text-align:right;font-variant-numeric:tabular-nums">{{u.dayText}}</span></span><span style="flex:1;display:flex;align-items:center;gap:10px"><span style="flex:1;display:flex;gap:2px"><sc-for list="{{u.week}}" as="t" hint-placeholder-count="24"><span style="flex:1;height:12px;border-radius:2px;background:{{t.c}}"></span></sc-for></span><span style="width:34px;text-align:right;font-variant-numeric:tabular-nums">{{u.weekText}}</span></span></div></sc-for>
+      </div>
+    </div></div>
+  </sc-if>
+
+  <sc-if value="{{isSettings}}" hint-placeholder-val="{{false}}">
+    <div style="width:600px;margin:0 auto;padding-top:28px;display:flex;flex-direction:column;gap:14px">
+      <div style="font-size:24px;font-weight:600">Settings</div>
+      <div style="border:1px solid #242427;border-radius:16px;background:#141416;padding:14px 16px"><div style="display:flex;justify-content:space-between;height:34px;align-items:center"><span>local · Windows laptop</span><span style="color:#5fe0a8">connected</span></div><div style="display:flex;justify-content:space-between;height:34px;align-items:center;border-top:1px solid #222224"><span>vps · ubuntu-dev.internal</span><button class="h" onClick="{{reconnect}}" style="padding:3px 10px;border-radius:8px;color:{{vpsDot}}">{{vpsLabel}}</button></div></div>
+      <sc-if value="{{hasWorktree}}" hint-placeholder-val="{{true}}"><div style="border:1px solid #442428;border-radius:16px;background:#181213;padding:14px 16px;display:flex;justify-content:space-between;align-items:center"><span><span style="display:block;font-weight:600">zaino-wt-login</span><span style="color:#b6a4a6;font-size:12px">Delete this worktree and its sessions</span></span><button class="h" onClick="{{openDelete}}" style="height:30px;padding:0 12px;border-radius:9px;border:1px solid #5c2d32;color:#ff8a8f">Delete…</button></div></sc-if>
+    </div>
+  </sc-if>
+
+  <sc-if value="{{isEmpty}}" hint-placeholder-val="{{false}}"><div style="flex:1;display:flex;align-items:center;justify-content:center;color:#98989f">No open tabs. Pick a session on the left.</div></sc-if>
+
+  <sc-if value="{{showIsland}}" hint-placeholder-val="{{false}}">
+    <div style="position:absolute;top:{{iTop}};left:{{iLeft}};width:{{iW}};height:{{iH}};border-radius:21px;background:#000;border:1px solid #34343c;box-shadow:0 18px 44px rgba(0,0,0,.65);overflow:hidden;transition:left 280ms cubic-bezier(.22,1,.36,1),width 280ms cubic-bezier(.22,1,.36,1),height 280ms cubic-bezier(.22,1,.36,1)">
+      <button onClick="{{toggleIsland}}" style="width:100%;height:40px;display:flex;align-items:center;gap:10px;padding:0 16px;white-space:nowrap"><span style="width:7px;height:7px;border-radius:7px;background:{{iDot}};flex:none"></span><span style="font-weight:500">{{iText}}</span></button>
+      <div style="width:392px;box-sizing:border-box;padding:2px 14px;opacity:{{iO}};transition:opacity 160ms"><div style="font:12px 'Geist Mono',monospace;background:#141418;border-radius:10px;padding:9px 12px">cargo test -p zaino-ui tab_bar_test</div><button class="w" onClick="{{allow}}" style="margin-top:10px;width:100%;height:32px;border-radius:10px;text-align:center;background-color:#ececee;color:#101011;font-weight:600">Allow once</button></div>
+    </div>
+  </sc-if>
+
+  <svg width="1020" height="784" viewBox="0 0 1020 784" style="position:absolute;left:0;top:0;pointer-events:none" aria-hidden="true"><path d="{{waveA}}" fill="#8b7cff" opacity=".55"></path><path d="{{waveB}}" fill="#5fe0a8" opacity=".55"></path></svg>
+  <div style="position:absolute;right:16px;bottom:{{toastB}};opacity:{{toastO}};pointer-events:none;background:#1d1d20;border:1px solid #333339;border-radius:11px;padding:9px 14px;box-shadow:0 14px 34px rgba(0,0,0,.5);transition:bottom 200ms cubic-bezier(.22,1,.36,1),opacity 160ms">{{toast}}</div>
+</main>
+
+<aside style="width:{{drawerW}};flex:none;overflow:hidden;transition:width 220ms cubic-bezier(.22,1,.36,1)">
+  <div style="width:264px;height:784px;margin-top:8px;box-sizing:border-box;border:1px solid #232326;border-radius:16px;background:#101011;padding:14px">
+    <div style="font-weight:600">{{drawerTitle}}</div>
+    <sc-if value="{{drawerEff}}" hint-placeholder-val="{{true}}"><div><div style="font-size:34px;font-weight:500;font-variant-numeric:tabular-nums;margin-top:8px">{{pack}}</div><div style="color:#98989f;font-size:12px">tokens packed</div><div style="display:flex;gap:3px;height:8px;margin:10px 0 14px"><sc-for list="{{packBar}}" as="b" hint-placeholder-count="4"><span style="width:{{b.w}};background:{{b.c}};border-radius:3px;transition:width 260ms cubic-bezier(.22,1,.36,1)"></span></sc-for></div><sc-for list="{{pitems}}" as="p" hint-placeholder-count="4"><button class="h" onClick="{{p.toggle}}" aria-pressed="{{p.on}}" style="width:100%;height:40px;border-radius:9px;display:flex;align-items:center;gap:9px;padding:0 6px"><span style="width:3px;height:20px;border-radius:3px;background:{{p.c}}"></span><span style="flex:1;font:11.5px 'Geist Mono',monospace;color:{{p.fg}}">{{p.name}}</span><span style="position:relative;width:28px;height:16px;border-radius:16px;background:{{p.track}};transition:background-color 140ms"><span style="position:absolute;top:2px;left:{{p.knob}};width:12px;height:12px;border-radius:12px;background:#fff;transition:left 140ms ease-out"></span></span></button></sc-for></div></sc-if>
+    <sc-if value="{{drawerDiff}}" hint-placeholder-val="{{false}}"><div style="margin-top:2px">
+      <div style="color:#98989f;font-size:12px;margin-bottom:8px">{{diffCount}}</div>
+      <sc-for list="{{diffFiles}}" as="f" hint-placeholder-count="6"><button class="h" onClick="{{f.open}}" title="{{f.path}}" style="width:100%;height:40px;border-radius:9px;display:flex;align-items:center;gap:9px;padding:0 8px;background-color:{{f.bg}}"><span style="width:12px;flex:none;font:600 11px 'Geist Mono',monospace;color:{{f.color}}">{{f.letter}}</span><span style="flex:1;min-width:0"><span style="display:block;font:11.5px/16px 'Geist Mono',monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{f.name}}</span><span style="display:block;font:10px/13px 'Geist Mono',monospace;color:#8b8b92;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{f.dir}}</span></span><span style="flex:none;font:11px 'Geist Mono',monospace"><span style="color:#5fe0a8">{{f.add}}</span> <span style="color:#ff8a8f">{{f.del}}</span></span></button></sc-for>
+    </div></sc-if>
+  </div>
+</aside>
+
+<sc-if value="{{ctxOpen}}" hint-placeholder-val="{{false}}">
+  <button onClick="{{closeCtx}}" onContextMenu="{{closeCtx}}" aria-label="Close menu" style="position:absolute;inset:0;cursor:default"></button>
+  <div role="menu" style="position:absolute;left:{{ctxX}};top:{{ctxY}};width:220px"><div style="position:relative;animation:rise 130ms ease-out;background:#19191c;border:1px solid #303036;border-radius:12px;padding:5px;box-shadow:0 18px 40px rgba(0,0,0,.55)"><sc-for list="{{ctxItems}}" as="c" hint-placeholder-count="4"><div style="border-top:{{c.line}};margin-top:{{c.gap}};padding-top:{{c.gap}}"><button class="h" role="menuitem" onClick="{{c.run}}" style="width:100%;height:30px;border-radius:8px;padding:0 10px;display:flex;justify-content:space-between;align-items:center"><span>{{c.name}}</span><span style="font-size:11px;color:#8b8b92">{{c.hint}}</span></button></div></sc-for></div></div>
+</sc-if>
+
+<sc-if value="{{palette}}" hint-placeholder-val="{{false}}">
+  <button onClick="{{closePalette}}" aria-label="Close search" style="position:absolute;inset:0;background:rgba(0,0,0,.7);animation:fade 120ms"></button>
+  <div style="position:absolute;left:370px;top:110px;width:540px"><div style="position:relative;animation:rise 150ms cubic-bezier(.22,1,.36,1);background:#161618;border:1px solid #303036;border-radius:16px;box-shadow:0 30px 70px rgba(0,0,0,.65);overflow:hidden"><input aria-label="Search" value="{{query}}" onChange="{{onQuery}}" placeholder="Open session, switch lineup, open config…" style="width:100%;box-sizing:border-box;padding:14px 16px;border-bottom:1px solid #262629"><div style="padding:6px"><sc-for list="{{commands}}" as="c" hint-placeholder-count="5"><button class="h" onClick="{{c.run}}" style="width:100%;height:36px;border-radius:9px;padding:0 10px;display:flex;align-items:center;justify-content:space-between"><span>{{c.name}}</span><span style="color:#8b8b92;font-size:12px">{{c.cat}}</span></button></sc-for></div></div></div>
+</sc-if>
+
+<sc-if value="{{modal}}" hint-placeholder-val="{{false}}">
+  <button onClick="{{closeDelete}}" aria-label="Close dialog" style="position:absolute;inset:0;background:rgba(0,0,0,.74);animation:fade 140ms"></button>
+  <div style="position:absolute;left:360px;top:180px;width:560px;height:440px"><div style="position:relative;border-radius:24px;overflow:hidden;animation:rise 200ms cubic-bezier(.22,1,.36,1)"><dc-import name="HoldDelete" on-done="{{deleted}}" hint-size="560px,440px"></dc-import></div></div>
+</sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const PACK = [['rust-gpui-views.md', 740, '#8b7cff'], ['CLAUDE.md', 920, '#f5e53b'], ['postgres-ro', 840, '#5fe0a8'], ['cargo-nextest.md', 410, '#8b7cff'], ['git-worktree.md', 380, '#8b7cff'], ['standard-dev.toml', 210, '#a6a6ad'], ['github-mcp', 1120, '#5fe0a8'], ['readonly-audit.toml', 180, '#a6a6ad']];
+const ROLE_PACK = [[0, 1, 6, 5], [0, 1, 2, 3, 4, 5], [1, 3, 7], [1, 2, 6, 7]];
+const ROLES = [['Planner', 'M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11M10.2 5.8L8.9 8.9L5.8 10.2L7.1 7.1z'], ['Implementer', 'M5.5 5L2.5 8l3 3M10.5 5l3 3-3 3M9 3.5L7 12.5'], ['Explorer', 'M7 2.8a4.2 4.2 0 1 0 0 8.4a4.2 4.2 0 1 0 0-8.4M10.4 10.4L13.5 13.5'], ['Reviewer', 'M8 2.2l4.8 1.8v3.8c0 3-2 5.2-4.8 6-2.8-.8-4.8-3-4.8-6V4zM6 8l1.4 1.4L10.3 6.5']];
+const H = { c: ['Claude Code', '#8b7cff', 'M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4'], x: ['Codex', '#5fe0a8', 'M8 1.8l5.3 3.1v6.2L8 14.2l-5.3-3.1V4.9z'], g: ['Gemini CLI', '#6fb0ff', 'M8 1.8C8.5 5.4 10.6 7.5 14.2 8C10.6 8.5 8.5 10.6 8 14.2C7.5 10.6 5.4 8.5 1.8 8C5.4 7.5 7.5 5.4 8 1.8z'], a: ['agy', '#f5e53b', 'M9.2 1.8L3.8 8.8H8l-1.2 5.4 5.4-7H8z'] };
+const LINEUPS = [['Claude orchestrates', 'Claude plans and implements, Gemini explores, Codex reviews.', [['c', 'Opus 4.1'], ['c', 'Sonnet 4.5'], ['g', '2.5 Pro'], ['x', '5.2']]], ['agy only', 'Every role runs on agy while Claude is near its limit.', [['a', 'agy-pro-2'], ['a', 'agy-fast-2'], ['a', 'agy-fast-2'], ['a', 'agy-pro-2']]], ['Codex reviews', 'Fast agy edits, with Codex on every review.', [['c', 'Sonnet 4.5'], ['a', 'agy-fast-2'], ['g', '2.5 Pro'], ['x', '5.2']]]];
+const MODELS = [['c', 'Opus 4.1'], ['c', 'Sonnet 4.5'], ['x', '5.2'], ['g', '2.5 Pro'], ['a', 'agy-pro-2'], ['a', 'agy-fast-2']];
+const USAGE = [['c', 'Claude', 86, 41], ['x', 'Codex', 12, 9], ['g', 'Gemini', 24, 15], ['a', 'agy', null, null]];
+const WS = [['zaino', 'Z', '#ff7ab8', 'main', 'local'], ['zaino-wt-login', 'L', '#b3a8ff', 'feat/pkce-login', 'local'], ['dotfiles', 'D', '#6fb0ff', 'main', 'local'], ['blog', 'B', '#5fe0a8', 'main', 'vps']];
+const BASEWS = { s1: 'zaino', s7: 'zaino', s2: 'zaino-wt-login', s3: 'zaino-wt-login', s5: 'dotfiles' };
+const PAGES = ['lineups', 'config', 'settings'];
+const hunk = (o, n, context, lines) => ({ o, n, context, lines });
+const longHunks = ['open_workspace', 'activate_tab', 'close_tab', 'restore_tabs', 'split_pane', 'focus_pane', 'move_item', 'serialize', 'on_daemon_event'].map((fn, i) => hunk(40 + i * 130, 40 + i * 143, 'impl Workspace', [
+  '     pub fn ' + fn + '(&mut self, cx: &mut Context<Self>) {', '         let Some(set) = self.tab_sets.get_mut(&self.active) else {', '             return;', '         };',
+  ...Array.from({ length: 9 + (i % 3) }, (_, k) => '-        let tab_' + k + ' = self.tabs.get(' + k + ').cloned();'),
+  ...Array.from({ length: 20 + (i % 4) * 2 }, (_, k) => '+        let entry_' + k + ' = set.entry(' + k + ').or_default();'),
+  '         cx.notify();', '     }', ' ']));
+const DIFFS = {
+  s1: [
+    { path: 'crates/zaino-ui/src/tab_bar.rs', kind: 'M', hunks: [
+      hunk(138, 138, 'impl TabBar', ['     /// Closes the tab at `ix`.', '     pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {', '         if ix >= self.tabs.len() {', '             return;', '         }', '-        self.tabs.remove(ix);', '-        self.active_ix = ix.saturating_sub(1);', '+        let was_active = self.active_ix == ix;', '+        self.tabs.remove(ix);', '+', '+        if self.tabs.is_empty() {', '+            self.active_ix = 0;', '+            window.focus(&self.focus_handle);', '+            cx.notify();', '+            return;', '+        }', '         cx.notify();', '     }']),
+      hunk(181, 189, 'fn focus_tab', ['     fn focus_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {', '-        self.active_ix = ix;', '-        cx.notify();', '-        // focus is handled by the root view', '+        self.active_ix = ix.min(self.tabs.len().saturating_sub(1));', '+        if let Some(tab) = self.tabs.get(self.active_ix) {', '+            window.focus(&tab.focus_handle(cx));', '+        }', '+        cx.notify();', '     }'])] },
+    { path: 'crates/zaino-ui/src/tab_bar_test.rs', kind: 'A', hunks: [hunk(0, 1, '', ['+use super::*;', '+use gpui::TestAppContext;', '+', '+#[gpui::test]', '+fn closing_active_tab_moves_focus(cx: &mut TestAppContext) {', '+    let (tab_bar, cx) = cx.add_window_view(|window, cx| {', '+        let mut bar = TabBar::new(window, cx);', '+        bar.push(Tab::session("one"), cx);', '+        bar.push(Tab::session("two"), cx);', '+        bar', '+    });', '+', '+    tab_bar.update_in(cx, |bar, window, cx| {', '+        bar.focus_tab(1, window, cx);', '+        bar.close_tab(1, window, cx);', '+    });', '+', '+    tab_bar.update_in(cx, |bar, window, cx| {', '+        assert_eq!(bar.active_ix, 0);', '+        assert!(bar.tabs[0].focus_handle(cx).is_focused(window));', '+    });', '+}', '+', '+fn _assert_send<T: Send>() {}', '+', '+// regression: Ctrl+W left focus on the window root'])] },
+    { path: 'crates/zaino-ui/src/workspace.rs', kind: 'M', hunks: longHunks },
+    { path: 'assets/keymaps/default.json', kind: 'M', hunks: [hunk(12, 12, '', ['   {', '     "context": "TabBar",', '-    "bindings": { "cmd-w": "tab_bar::CloseActiveTab", "cmd-shift-w": "tab_bar::CloseAllTabs", "cmd-}": "tab_bar::ActivateNextTab", "cmd-{": "tab_bar::ActivatePreviousTab", "cmd-t": "workspace::NewSession" }', '+    "bindings": { "cmd-w": "tab_bar::CloseActiveTab", "cmd-shift-w": "tab_bar::CloseAllTabs", "cmd-}": "tab_bar::ActivateNextTab", "cmd-{": "tab_bar::ActivatePreviousTab", "cmd-n": "workspace::NewSession", "cmd-enter": "sidebar::OpenInNewTab" }', '   },', '   {', '-    "context": "Workspace", "bindings": { "cmd-k": "command_palette::Toggle", "cmd-b": "workspace::ToggleRightPanel", "cmd-,": "workspace::OpenSettings" }', '-    "use_key_equivalents": false', '+    "context": "Workspace", "bindings": { "cmd-k": "command_palette::Toggle", "cmd-b": "workspace::ToggleRightPanel", "cmd-,": "workspace::OpenSettings", "shift-f10": "sidebar::OpenContextMenu" }', '+    "use_key_equivalents": true', '   }'])] },
+    { path: 'crates/zaino-ui/src/legacy_focus.rs', kind: 'D', hunks: [hunk(1, 0, '', ['-//! Focus bookkeeping from the first prototype.', '-use gpui::{FocusHandle, Window};', '-', '-pub struct LegacyFocus {', '-    stack: Vec<FocusHandle>,', '-}', '-', '-impl LegacyFocus {', '-    pub fn push(&mut self, handle: FocusHandle) {', '-        self.stack.push(handle);', '-    }', '-', '-    pub fn restore(&mut self, window: &mut Window) {', '-        if let Some(handle) = self.stack.pop() {', '-            window.focus(&handle);', '-        }', '-    }', '-}'])] },
+    { path: 'assets/icons/tab_close.png', kind: 'B', size: '2.1 KB → 3.4 KB', hunks: [] }
+  ],
+  s2: [{ path: 'crates/zaino-auth/src/pkce.rs', kind: 'M', hunks: [hunk(64, 64, 'impl TokenStore', ['     pub async fn refresh(&self) -> Result<Token> {', '-        self.request_token().await', '+        let _guard = self.refresh_lock.lock().await;', '+        if let Some(token) = self.cached_valid() {', '+            return Ok(token);', '+        }', '+        self.request_token().await', '     }'])] }]
+};
+const lineCount = (f, sign) => f.hunks.reduce((n, h) => n + h.lines.filter((l) => l[0] === sign).length, 0);
+const KINDS = { M: ['Modified', '#b3a8ff', '#201d33'], A: ['New', '#5fe0a8', '#12261d'], D: ['Deleted', '#ff8a8f', '#2a1719'], B: ['Binary', '#b6b6bc', '#1d1d20'] };
+const SKILLS = {
+  'auth-oauth-pkce.md': { fm: [['name', 'auth-oauth-pkce'], ['description', 'Use when changing OAuth, token refresh or the local callback server.'], ['allowed-tools', 'Read, Grep, Edit'], ['globs', 'crates/zaino-auth/**'], ['version', '3']], md: '# OAuth with PKCE\n\nRules for every change to the sign-in flow. Background: [RFC 7636](https://www.rfc-editor.org/rfc/rfc7636).\n\n## Always\n\n- Generate a 64-byte `code_verifier` with the `S256` method\n- Store refresh tokens in the OS keychain only\n- Guard refresh with a single-flight lock\n\n## Never\n\n- Log authorization codes or tokens\n\n```rust\nlet verifier = PkceVerifier::random(64);\nlet challenge = verifier.s256_challenge();\n```' },
+  'rust-gpui-views.md': { fm: [['name', 'rust-gpui-views'], ['description', 'Use when writing or reviewing GPUI views.'], ['allowed-tools', 'Read, Edit'], ['model', 'sonnet']], md: '# GPUI views\n\nHow views are written in this repo. See the [GPUI examples](https://github.com/zed-industries/zed/tree/main/crates/gpui/examples).\n\n## Layout\n\n1. Prefer flat surfaces with `1px` borders\n2. Keep transitions short\n\n## State\n\nNever call `cx.new()` inside `render()`.\n\n```rust\nif self.drawer.active() {\n    window.request_animation_frame();\n}\n```\n\n### Checks\n\n- `cargo clippy -- -D warnings`' },
+  'cargo-nextest.md': { fm: null, md: '# Running tests\n\nUse `cargo nextest` instead of `cargo test`. Docs: [nexte.st](https://nexte.st).\n\n## Commands\n\n```sh\ncargo nextest run -p zaino-ui\ncargo nextest run --no-capture tab_bar\n```\n\n## Notes\n\n- Doc tests still need `cargo test --doc`\n- Flaky tests go into the `ci` profile with retries' }
+};
+const inline = (text) => text.split(/(`[^`]+`|\[[^\]]+\]\([^)]+\))/).filter(Boolean).map((part) => {
+  const base = { t: part, ff: 'inherit', fs: 'inherit', color: 'inherit', bg: 'transparent', deco: 'none' };
+  if (part[0] === '`') return { ...base, t: part.slice(1, -1), ff: "'Geist Mono',monospace", fs: '0.92em', color: '#f3f3f4', bg: '#242428' };
+  const link = part.match(/^\[([^\]]+)\]/);
+  return link ? { ...base, t: link[1], color: '#b3a8ff', deco: 'underline' } : base;
+});
+const markdown = (src) => {
+  const out = []; let code = null, prevList = false;
+  src.split('\n').forEach((line) => {
+    if (line.startsWith('```')) { if (code) { out.push({ isCode: true, lang: code.lang, code: code.lines.join('\n') }); code = null; } else code = { lang: line.slice(3), lines: [] }; return; }
+    if (code) { code.lines.push(line); return; }
+    if (!line) return;
+    const h = line.match(/^(#{1,3}) (.*)/), li = line.match(/^(- |\d+\. )(.*)/);
+    const lv = h ? h[1].length : 0;
+    out.push({ isText: true, runs: inline(h ? h[2] : li ? li[2] : line), marker: li ? (li[1] === '- ' ? '•' : li[1].trim()) : '', indent: li ? '20px' : '0px',
+      size: lv === 1 ? '18px' : lv === 2 ? '15px' : '13px', weight: lv ? 600 : 400, color: lv ? '#f3f3f4' : '#c9c9d0', top: lv === 2 ? '16px' : lv ? '12px' : li && prevList ? '3px' : '8px' });
+    prevList = !!li;
+  });
+  return out;
+};
+class Component extends DCLogic {
+  state = { page: '', cws: 'zaino', sets: { zaino: { tabs: ['s1', 's7'], active: 's1' }, 'zaino-wt-login': { tabs: ['s2', 's3'], active: 's2' }, dotfiles: { tabs: ['s5'], active: 's5' } }, ctx: null, closed: {}, perm: 'ask', island: false, notice: true, lineup: 0, tool: false, fan: false, drawer: false, dtab: 'eff', off: {}, shown: 3500, role: 1, draft: '', extra: {}, added: [], thinking: false, menu: false, model: 'Sonnet 4.5', archived: {}, deleted: false, modal: false, palette: false, query: '', file: 0, drift: 'yes', rp: 0, vps: 'off', toast: '', toastOn: false, a: 0, w: 0, cat: -1, ws: 0, pop: '', nsModel: null, packOpen: false, prevLu: 0, sw: 1, u: 0, win: 0, pins: { c: true, x: true, g: true, a: false }, pinsOpen: false };
+  componentDidMount() {
+    this.timers = [];
+    let last = 0;
+    const step = (t) => {
+      const s = this.state;
+      if (t - last > 16) {
+        const dt = last ? Math.min(60, t - last) : 16; last = t;
+        const up = {};
+        if (s.page === 'lineups') { up.a = s.a + dt / 5200; if (s.sw < 1) up.sw = Math.min(1, s.sw + dt / 700); if (s.u < 1) up.u = Math.min(1, s.u + dt / 600); }
+        if (s.w > 0) up.w = s.w + dt / 1100 >= 1 ? 0 : s.w + dt / 1100;
+        if (s.drift === 'run') { up.rp = Math.min(1, s.rp + dt / 1200); if (up.rp >= 1) up.drift = 'done'; }
+        const target = ROLE_PACK[s.role].reduce((n, i) => n + (s.off[i] ? 0 : PACK[i][1]), 0);
+        if (s.shown !== target) { const d = target - s.shown; up.shown = Math.abs(d) < 6 ? target : Math.round(s.shown + d * 0.2); }
+        if (Object.keys(up).length) this.setState(up);
+      }
+      this.r = requestAnimationFrame(step);
+    };
+    this.r = requestAnimationFrame(step);
+  }
+  componentWillUnmount() { cancelAnimationFrame(this.r); (this.timers || []).forEach(clearTimeout); }
+  later(fn, ms) { this.timers = this.timers || []; this.timers.push(setTimeout(fn, ms)); }
+  say(msg) { this.setState({ toast: msg, toastOn: true }); clearTimeout(this.tt); this.tt = setTimeout(() => this.setState({ toastOn: false }), 2200); }
+  wsOf(id, s) {
+    const sid = id.startsWith('d:') ? id.split(':')[1] : id, a = s.added.find((x) => x.id === sid);
+    return BASEWS[sid] || (a ? WS[a.ws][0] : s.cws);
+  }
+  open(id, here) {
+    this.setState((s) => {
+      const base = { palette: false, query: '', menu: false, draft: '', pop: '', island: false, ctx: null };
+      if (PAGES.includes(id)) return { ...base, page: id, u: id === 'lineups' ? 0 : s.u };
+      const ws = here || id === 'new' || id.startsWith('d:') ? s.cws : this.wsOf(id, s);
+      const set = s.sets[ws] || { tabs: [], active: '' };
+      return { ...base, page: '', cws: ws, sets: { ...s.sets, [ws]: { tabs: set.tabs.includes(id) ? set.tabs : set.tabs.concat(id).slice(-4), active: id } } };
+    });
+  }
+  allow() {
+    this.setState({ perm: 'run', island: false });
+    this.later(() => { this.setState({ perm: 'done', w: 0.001 }); this.say('1 test passed · ticket step complete'); }, 1300);
+  }
+  send() {
+    const text = this.state.draft.trim(), id = (this.state.sets[this.state.cws] || {}).active;
+    if (!text) return;
+    const push = (m) => this.setState((s) => ({ extra: { ...s.extra, [id]: (s.extra[id] || []).concat(m) } }));
+    push({ u: true, text }); this.setState({ draft: '', thinking: true });
+    this.later(() => { this.setState({ thinking: false }); push({ u: false, text: 'On it, using only the packed config for this role.' }); }, 1400);
+  }
+  pickLineup(i) {
+    if (i !== this.state.lineup) this.setState({ prevLu: this.state.lineup, lineup: i, sw: 0, nsModel: null, pop: '' });
+    else this.setState({ pop: '' });
+    this.say('Active lineup: ' + LINEUPS[i][0]);
+  }
+  start() {
+    const st = this.state, id = 'n' + (st.added.length + 1), title = st.draft.trim().slice(0, 28) || 'New session';
+    const m = st.nsModel || LINEUPS[st.lineup][2][st.role];
+    this.setState({ added: st.added.concat({ id, title, ws: st.ws, harness: H[m[0]][0] }), w: 0.001, closed: { ...st.closed, [WS[st.ws][0]]: false } });
+    this.open(id); this.say('Session started');
+  }
+  showMenu(e, id) {
+    e.preventDefault();
+    const row = e.currentTarget.getBoundingClientRect(), root = e.currentTarget.closest('[data-root]').getBoundingClientRect(), k = root.width / 1280;
+    const x = ((e.clientX || row.left + 40) - root.left) / k, y = ((e.clientY || row.bottom) - root.top) / k;
+    this.setState({ ctx: { id, x: Math.min(x, 1050), y: Math.min(y, 620) } });
+  }
+  renderVals() {
+    const st = this.state, p = st.perm;
+    const S = {
+      s1: ['zaino', 'Fix GPUI focus ring', p === 'ask' ? '#8b7cff' : p === 'run' ? '#5fe0a8' : '#6d6d74', p === 'ask' ? 'Allow?' : '', 'zaino / main · Claude Code', 'Closing the active tab with Ctrl+W drops focus to the root window. Fix it and add a test.', 'Found it. close_tab changes active_ix without moving focus. I patched it and added a regression test.'],
+      s7: ['zaino', 'Trace SSH reconnect loop', '#5fe0a8', 'now', 'zaino / main · Gemini CLI', 'Why does the vps daemon take 12s to notice a dropped tunnel?', 'Checking keepalive probe timeouts in ssh.rs.'],
+      s2: ['zaino-wt-login', 'PKCE token refresh flow', '#5fe0a8', 'now', 'zaino-wt-login / feat/pkce-login · Claude Code', 'Prevent duplicate OAuth refreshes when the token expires.', 'I added a single-flight mutex and started sub-agents to check the callers.'],
+      s3: ['zaino-wt-login', 'Audit session cookie flags', '#6fb0ff', 'Reply', 'zaino-wt-login / feat/pkce-login · Codex', 'Review the callback server for cookie and CSRF handling.', 'One question: should the state cookie be SameSite=Lax, or should state go only in query parameters?'],
+      s5: ['dotfiles', 'Sync Neovim LSP keymaps', '#ff7b81', 'Error', 'dotfiles / main · agy', 'Update my LSP mappings to the 0.11 defaults.', 'Stopped: unmatched closing brace in lsp.lua, line 31.']
+    };
+    st.added.forEach((x) => { S[x.id] = [WS[x.ws][0], x.title, '#5fe0a8', 'now', WS[x.ws][0] + ' / ' + WS[x.ws][3] + ' · ' + x.harness, x.title, 'Session started with the packed config.']; });
+    const names = { new: 'New session' };
+    const alive = (id) => !st.archived[id] && !(st.deleted && S[id] && S[id][0] === 'zaino-wt-login');
+    const exists = (id) => id === 'new' || (id.startsWith('d:') ? alive(id.split(':')[1]) : !!S[id] && alive(id));
+    const cws = st.deleted && st.cws === 'zaino-wt-login' ? 'zaino' : st.cws;
+    const set = st.sets[cws] || { tabs: [], active: '' };
+    const tabIds = set.tabs.filter(exists);
+    const active = tabIds.includes(set.active) ? set.active : (tabIds[0] || '');
+    const view = st.page || active;
+    const isDiff = view.startsWith('d:');
+    const sid = active.startsWith('d:') ? active.split(':')[1] : active;
+    const files = DIFFS[sid] || [];
+    const wsColor = (name) => (WS.find((w) => w[0] === name) || WS[0])[2];
+    const cur = S[view];
+    const tree = WS.map((w) => {
+      const ids = Object.keys(S).filter((id) => S[id][0] === w[0] && !st.archived[id]);
+      const closed = st.closed[w[0]] !== undefined ? st.closed[w[0]] : (w[0] === 'blog');
+      const gone = st.deleted && w[0] === 'zaino-wt-login';
+      return { cls: w[0] === cws ? 'h cur' : 'h', name: w[0], letter: w[1], color: w[2], tint: w[2] + '26', branch: w[3], tag: w[4] === 'vps' ? 'vps' : (closed ? String(ids.length) : ''), o: gone ? 0 : 1,
+        chev: closed ? 'M6 3.5L10.5 8 6 12.5' : 'M3.5 6L8 10.5 12.5 6', openState: !closed,
+        wrapH: gone ? '0px' : (36 + (closed || !ids.length ? 0 : ids.length * 28 + 2) + 8) + 'px',
+        toggle: () => this.setState({ closed: { ...st.closed, [w[0]]: !closed } }),
+        sessions: ids.map((id) => ({ name: S[id][1], dot: S[id][2], tag: S[id][3], tagColor: S[id][3] === 'Allow?' ? '#b3a8ff' : S[id][3] === 'Error' ? '#ff8a8f' : '#8b8b92', ring: S[id][2] === '#5fe0a8' ? 'ring 2s ease-out infinite' : 'none', fg: id === view || (isDiff && id === sid) ? '#f3f3f4' : '#a9a9b0', bg: id === view || (isDiff && id === sid) ? '#222226' : st.ctx && st.ctx.id === id ? '#1d1d20' : 'transparent',
+          open: (e) => this.open(id, !!(e && (e.metaKey || e.ctrlKey))),
+          aux: (e) => { if (e.button === 1) { e.preventDefault(); this.open(id, true); } },
+          menu: (e) => this.showMenu(e, id),
+          key: (e) => { if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) this.showMenu(e, id); } })) };
+    });
+    const msgs = !cur ? [] : [{ u: true, text: cur[5] }, { u: false, text: cur[6] }].concat(st.extra[view] || []).map((m) => ({ text: m.text, align: m.u ? 'flex-end' : 'stretch', max: m.u ? '82%' : '100%', bg: m.u ? '#1b1b1e' : 'transparent', pad: m.u ? '10px 15px' : '0' }));
+    const done = p === 'done' ? 4 : 2;
+    let waveA = '', waveB = '';
+    if (st.w > 0) {
+      const front = -160 + st.w * 1340;
+      for (let x = Math.max(0, Math.floor((front - 150) / 10)); x < Math.min(102, (front + 150) / 10); x++) for (let y = 0; y < 79; y++) {
+        const px = x * 10, py = y * 10, k = 1 - Math.abs(px - front - Math.sin(py / 60 + st.w * 6) * 40) / 110;
+        if (k > (BAYER[(x % 4) + 4 * (y % 4)] + 0.5) / 16) { const d = 'M' + px + ' ' + py + 'h6v6h-6z'; if (px > front) waveA += d; else waveB += d; }
+      }
+    }
+    let regenOn = '', regenOff = '';
+    for (let x = 0; x < 80; x++) for (let y = 0; y < 4; y++) { const d = 'M' + (x * 5) + ' ' + (y * 5) + 'h4v4h-4z'; if ((st.rp * 480 - x * 5) / 80 > (BAYER[(x % 4) + 4 * y] + 0.5) / 16) regenOn += d; else regenOff += d; }
+    const LU = LINEUPS[st.lineup], prev = LINEUPS[st.prevLu];
+    const dots = [];
+    if (view === 'lineups') {
+      const groups = {};
+      for (let i = 0; i < 380; i++) {
+        const y = 1 - 2 * (i + 0.5) / 380, r = Math.sqrt(1 - y * y), base = (i * 2.39996) % 6.28318;
+        const role = Math.floor(base / 6.28318 * 4) % 4, th = base + st.a, z = Math.sin(th) * r;
+        if (z < -0.25) continue;
+        const color = H[((1 - y) / 2 < st.sw ? LU : prev)[2][role][0]][1];
+        const o = (z > 0.45 ? 1 : 0.4) * (st.cat >= 0 && st.cat !== role ? 0.14 : 1);
+        const x = 155 + Math.cos(th) * r * 108, py = 128 - y * 108, rad = +(0.9 + Math.max(0, z) * 1.9).toFixed(1);
+        const key = color + '|' + o;
+        groups[key] = (groups[key] || '') + 'M' + (x - rad).toFixed(1) + ' ' + py.toFixed(1) + 'a' + rad + ' ' + rad + ' 0 1 0 ' + 2 * rad + ' 0a' + rad + ' ' + rad + ' 0 1 0 ' + (-2 * rad) + ' 0';
+      }
+      Object.keys(groups).forEach((k) => dots.push({ color: k.split('|')[0], o: k.split('|')[1], path: groups[k] }));
+    }
+    const mix = Object.keys(H).map((k) => ({ k, n: LU[2].filter((a) => a[0] === k).length })).filter((x) => x.n).map((x) => ({ name: H[x.k][0], color: H[x.k][1], pct: (x.n * 25) + '%' }));
+    const bar = (v, color) => Array.from({ length: 24 }, (_, i) => ({ c: v !== null && i < Math.round(v / 100 * 24 * st.u) ? color : '#2a2a2e' }));
+    const usage = [['Claude Code', 'personal-pro', 86, 41, '#b69cff'], ['Codex', 'openai-plus', 12, 9, '#5fe0a8'], ['Gemini CLI', 'workspace', 24, 15, '#6fb0ff'], ['agy', 'team-key', null, null, '#f5e53b']].map((u) => ({ name: u[0], account: u[1], day: bar(u[2], u[2] >= 80 ? '#f5e53b' : u[4]), week: bar(u[3], u[4]), dayText: u[2] === null ? '—' : Math.round(u[2] * st.u) + '%', weekText: u[3] === null ? '—' : Math.round(u[3] * st.u) + '%' }));
+    const nsAssign = st.nsModel || LU[2][st.role];
+    const w0 = WS[st.deleted && st.ws === 1 ? 0 : st.ws];
+    const items = ROLE_PACK[st.role];
+    const count = (c) => items.filter((i) => PACK[i][2] === c && !st.off[i]).length;
+    const KIND = { '#8b7cff': 'skill', '#f5e53b': 'rules', '#5fe0a8': 'MCP', '#a6a6ad': 'policy' };
+    const F = [['auth-oauth-pkce.md', 890, 'Workspace: zaino-wt-login', 'Always generate a 64-byte S256 code_verifier. Store refresh tokens in the OS keychain only. Never log authorization codes.'], ['rust-gpui-views.md', 740, 'Workspace: zaino', 'Prefer flat surfaces with 1px borders. Keep transitions short. Never call cx.new() inside render().'], ['cargo-nextest.md', 410, 'Global', ''], ['CLAUDE.md', 920, 'Workspace: zaino', 'Rust 2024 and GPUI. Never push directly to main. Run clippy before finishing.'], ['SECURITY_RULES.md', 540, 'Global', 'No unsafe blocks without a SAFETY comment. Never print tokens or SSH keys.'], ['github-mcp', 1120, 'Global', 'get_issue, get_pr_diff, list_checks. Loaded only for planner and reviewer.'], ['standard-dev.toml', 210, 'Global', 'Reads and edits allowed in the workspace. Shell commands ask first.']];
+    const cmds = [['New session', 'Action', () => this.open('new')], ['Open agent config', 'Action', () => this.open('config')], ['Lineups & usage', 'Action', () => this.open('lineups')], ['Settings & daemons', 'Action', () => this.open('settings')]]
+      .concat(Object.keys(S).filter(alive).map((id) => [S[id][1], 'Session', () => this.open(id)]));
+    const q = st.query.toLowerCase();
+    const islandOn = (p === 'ask' && view !== 's1') || p === 'run' && view !== 's1';
+    const skill = SKILLS[F[st.file][0]];
+    const dFile = isDiff ? files[+view.split(':')[2]] : null;
+    const rows = [];
+    if (dFile) {
+      let prevEnd = 1;
+      dFile.hunks.forEach((h) => {
+        const olds = h.lines.filter((l) => l[0] !== '+').length, news = h.lines.filter((l) => l[0] !== '-').length;
+        if (dFile.kind === 'M') { const gap = h.n - prevEnd; rows.push({ sep: true, range: '@@ -' + h.o + ',' + olds + ' +' + h.n + ',' + news + ' @@', context: h.context, skipped: gap > 0 ? gap + ' unchanged lines above' : '' }); }
+        let o = h.o, n = h.n;
+        h.lines.forEach((l) => {
+          const g = l[0], add = g === '+', del = g === '-';
+          rows.push({ line: true, o: add ? '' : o++, n: del ? '' : n++, sign: add ? '+' : del ? '−' : '', text: l.slice(1), bg: add ? '#16211d' : del ? '#23191a' : 'transparent', gbg: add ? '#16211d' : del ? '#23191a' : '#101011', signColor: add ? '#5fe0a8' : '#ff8a8f', fg: add ? '#d3f5e5' : del ? '#ffd5d7' : '#c9c9d0' });
+        });
+        prevEnd = h.n + news;
+      });
+    }
+    const dName = (p) => p.slice(p.lastIndexOf('/') + 1), dDir = (p) => p.slice(0, p.lastIndexOf('/') + 1);
+    const K = dFile ? KINDS[dFile.kind] : KINDS.M;
+    const dv = !dFile ? {} : { path: dFile.path, dir: dDir(dFile.path), file: dName(dFile.path), badge: K[0], badgeFg: K[1], badgeBg: K[2],
+      add: lineCount(dFile, '+') ? '+' + lineCount(dFile, '+') : '', del: lineCount(dFile, '-') ? '−' + lineCount(dFile, '-') : '',
+      note: dFile.hunks.length > 1 ? dFile.hunks.length + ' hunks' : '', rows, isText: dFile.kind !== 'B', isBinary: dFile.kind === 'B', size: dFile.size || '',
+      disabled: dFile.kind === 'D', btnO: dFile.kind === 'D' ? 0.45 : 1, openTitle: dFile.kind === 'D' ? 'This file was deleted' : 'Open in your editor',
+      openEditor: () => { if (dFile.kind !== 'D') this.say('Opened ' + dName(dFile.path) + ' in editor'); } };
+    const ctxId = st.ctx && st.ctx.id;
+    const iw = st.island ? 394 : 264;
+    const total = st.shown, sum = items.reduce((n, i) => n + (st.off[i] ? 0 : PACK[i][1]), 0) || 1;
+    const idx = st.page ? -1 : tabIds.indexOf(view);
+    return {
+      nav: [['new', 'New session', '⌘N'], ['search', 'Search', '⌘K'], ['config', 'Agent config', st.drift === 'done' ? '' : '1 drift'], ['lineups', 'Lineups', '']].map((n) => ({ name: n[1], hint: n[2], fg: view === n[0] ? '#f3f3f4' : '#b6b6bc', bg: view === n[0] ? '#1d1d20' : 'transparent', go: n[0] === 'search' ? () => this.setState({ palette: true }) : () => this.open(n[0]) })),
+      tree,
+      wins: ['5h', 'Week'].map((name, i) => ({ name, on: st.win === i, fg: st.win === i ? '#f3f3f4' : '#8b8b92', pick: () => this.setState({ win: i }) })),
+      winLeft: (2 + st.win * 42) + 'px',
+      pinned: USAGE.filter((u) => st.pins[u[0]]).map((u) => { const v = u[2 + st.win], high = v >= 80; return { name: u[1], icon: H[u[0]][2], color: H[u[0]][1], text: v === null ? 'unknown' : v + '%', textColor: v === null ? '#8b8b92' : high ? '#f5e53b' : '#b6b6bc', width: (v || 0) + '%', bar: high ? '#f5e53b' : H[u[0]][1], open: () => this.open('lineups') }; }),
+      pinsOpen: st.pinsOpen, togglePins: () => this.setState({ pinsOpen: !st.pinsOpen }),
+      pinList: USAGE.map((u) => ({ name: u[1], on: !!st.pins[u[0]], mark: st.pins[u[0]] ? '✓' : '', toggle: () => this.setState({ pins: { ...st.pins, [u[0]]: !st.pins[u[0]] } }) })),
+      goSettings: () => this.open('settings'),
+      vpsDot: st.vps === 'on' ? '#5fe0a8' : '#f5e53b', vpsLabel: st.vps === 'on' ? 'connected' : st.vps === 'busy' ? 'connecting…' : 'Reconnect',
+      reconnect: () => { this.setState({ vps: 'busy' }); this.later(() => { this.setState({ vps: 'on' }); this.say('vps connected'); }, 1200); },
+      tabs: tabIds.map((id, i) => {
+        const diff = id.startsWith('d:'), parts = id.split(':');
+        const home = id === 'new' ? cws : this.wsOf(id, st);
+        const name = diff ? dName(DIFFS[parts[1]][+parts[2]].path) : names[id] || S[id][1];
+        return { name, isDiff: diff, foreign: home !== cws, ws: home, wsColor: wsColor(home), title: diff ? DIFFS[parts[1]][+parts[2]].path : name,
+          font: diff ? "400 12px 'Geist Mono',monospace" : '400 13px Figtree,sans-serif', fg: !st.page && id === view ? '#f3f3f4' : '#98989f',
+          pick: () => this.setState({ page: '', cws, sets: { ...st.sets, [cws]: { tabs: set.tabs, active: id } }, island: false, menu: false, draft: '' }),
+          close: () => { const rest = tabIds.filter((x) => x !== id); this.setState({ sets: { ...st.sets, [cws]: { tabs: rest, active: id === active ? (diff && rest.includes(parts[1]) ? parts[1] : rest[Math.max(0, i - 1)] || '') : active } } }); } };
+      }),
+      tabLeft: (Math.max(0, idx) * 160 + 12) + 'px', tabO: idx < 0 ? 0 : 1,
+      noticeH: st.notice && st.lineup !== 1 ? '41px' : '0px',
+      useAgy: () => this.pickLineup(1), dismiss: () => this.setState({ notice: false }),
+      isSession: !!cur, isDiff, dv, isNew: view === 'new', isConfig: view === 'config', isLineups: view === 'lineups', isSettings: view === 'settings', isEmpty: !view,
+      sWs: (() => { const w = WS.find((x) => cur && x[0] === cur[0]) || WS[0]; return { name: w[0], letter: w[1], color: w[2], tint: w[2] + '26', branch: w[3] }; })(),
+      meta: cur ? cur[4] : '', msgs, isFocus: view === 's1', isSub: view === 's2', thinking: st.thinking || view === 's7',
+      wave: 'Thinking…'.split('').map((ch, i) => ({ ch, d: (i * 0.07) + 's' })),
+      archive: () => { this.setState({ archived: { ...st.archived, [view]: true } }); this.say('Session archived'); },
+      planCount: done + '/4', planBar: [0, 1, 2, 3].map((i) => ({ c: i < done ? '#5fe0a8' : i === done ? '#8b7cff' : '#2a2a2e' })),
+      plan: ['Inspect close_tab and focus wiring', 'Restore focus to the adjacent tab', 'Add a GPUI test', 'Run UI tests and verify'].map((text, i) => ({ text, fg: i < done ? '#8b8b92' : '#e4e4e7', dot: i < done ? '#5fe0a8' : i === done ? '#8b7cff' : '#3a3a40' })),
+      toggleTool: () => this.setState({ tool: !st.tool }), toolH: st.tool ? '34px' : '0px', toolMark: st.tool ? '▾' : '▸',
+      permTitle: p === 'ask' ? 'Permission required' : p === 'run' ? 'Running tests…' : p === 'done' ? 'Allowed · 1 passed' : 'Denied · skipped',
+      permBorder: p === 'ask' ? '#4b4480' : p === 'done' ? '#235c43' : '#2c2c31', permH: p === 'ask' ? '42px' : '0px',
+      allow: () => this.allow(), deny: () => this.setState({ perm: 'denied' }),
+      cards: [['Trace AuthClient callers', '4 crates · 7 call sites', 'Running', '#5fe0a8'], ['Check zaino-sync retries', 'retry.rs', 'Queued', '#98989f'], ['Review refresh mutex', 'pkce.rs', 'Done', '#b3a8ff']].map((c, i) => ({ name: c[0], sub: c[1], state: c[2], color: c[3], z: 3 - i, bg: ['#1f1f23', '#1a1a1e', '#161619'][i], top: (st.fan ? i * 64 : i * 12) + 'px', side: (st.fan ? 0 : i * 16) + 'px' })),
+      deckH: st.fan ? '186px' : '82px', fan: () => this.setState({ fan: !st.fan }),
+      ticket: Array.from({ length: 7 }, (_, i) => ({ c: i < (p === 'done' ? 4 : 3) ? '#5fe0a8' : '#2d2d32' })), ticketCount: (p === 'done' ? 4 : 3) + '/7',
+      openDiff: () => this.setState({ drawer: true, dtab: 'diff' }),
+      hasDiff: files.length > 0, pillAdd: '+' + files.reduce((n, f) => n + lineCount(f, '+'), 0), pillDel: '−' + files.reduce((n, f) => n + lineCount(f, '-'), 0),
+      diffCount: files.length ? files.length + (files.length === 1 ? ' file changed' : ' files changed') : 'No changes yet',
+      diffFiles: files.map((f, i) => ({ path: f.path, name: dName(f.path), dir: dDir(f.path), letter: f.kind, color: KINDS[f.kind][1], add: lineCount(f, '+') ? '+' + lineCount(f, '+') : '', del: lineCount(f, '-') ? '−' + lineCount(f, '-') : f.kind === 'B' ? 'bin' : '', bg: view === 'd:' + sid + ':' + i ? '#222226' : 'transparent', open: () => this.open('d:' + sid + ':' + i) })),
+      ctxOpen: !!st.ctx, ctxX: (st.ctx ? st.ctx.x : 0) + 'px', ctxY: (st.ctx ? st.ctx.y : 0) + 'px',
+      closeCtx: (e) => { if (e) e.preventDefault(); this.setState({ ctx: null }); },
+      ctxItems: !ctxId ? [] : [['Open', '↵', () => this.open(ctxId)], ['Open in new tab', '⌘↵', () => this.open(ctxId, true)], ['Copy branch name', '', () => { this.setState({ ctx: null }); this.say('Copied ' + (WS.find((w) => w[0] === S[ctxId][0]) || WS[0])[3]); }, true], ['Archive session', '', () => { this.setState({ ctx: null, archived: { ...st.archived, [ctxId]: true } }); this.say('Session archived'); }]].map((c) => ({ name: c[0], hint: c[1], run: c[2], line: c[3] ? '1px solid #2a2a2f' : '0', gap: c[3] ? '4px' : '0px' })),
+      draft: st.draft, onDraft: (e) => this.setState({ draft: e.target.value }),
+      onKey: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); this.send(); } }, send: () => this.send(),
+      model: st.model, menu: st.menu, toggleMenu: () => this.setState({ menu: !st.menu }),
+      models: ['Opus 4.1', 'Sonnet 4.5', 'Codex 5.2', 'agy-pro-2'].map((m) => ({ name: m, pick: () => this.setState({ model: m, menu: false }) })),
+      roles: ROLES.map((r, i) => { const on = i === st.role; return { name: r[0], icon: r[1], on, fg: on ? '#f3f3f4' : '#b6b6bc', ic: on ? '#b3a8ff' : '#8b8b92', bg: on ? '#201d33' : '#161618', border: on ? '#51479a' : '#26262a', pick: () => this.setState({ role: i, nsModel: null, pop: '' }) }; }),
+      startSession: () => this.start(),
+      onNsKey: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); this.start(); } },
+      nsWs: { name: w0[0], letter: w0[1], color: w0[2], tint: w0[2] + '26', branch: w0[3], daemon: w0[4], dot: w0[4] === 'vps' && st.vps !== 'on' ? '#f5e53b' : '#5fe0a8' },
+      wsMenu: st.pop === 'ws', toggleWs: () => this.setState({ pop: st.pop === 'ws' ? '' : 'ws' }),
+      wsList: WS.map((w, i) => ({ name: w[0], daemon: w[4], i })).filter((w) => !(st.deleted && w.i === 1)).map((w) => ({ name: w.name, daemon: w.daemon, pick: () => this.setState({ ws: w.i, pop: '' }) })),
+      lineupFull: LU[0], luMenu: st.pop === 'lu', toggleLu: () => this.setState({ pop: st.pop === 'lu' ? '' : 'lu' }),
+      luList: LINEUPS.map((l, i) => ({ name: l[0], sub: H[l[2][st.role][0]][0] + ' · ' + l[2][st.role][1], pick: () => this.pickLineup(i) })),
+      modelMenu: st.pop === 'model', toggleNsModel: () => this.setState({ pop: st.pop === 'model' ? '' : 'model' }),
+      nsModelLabel: H[nsAssign[0]][0] + ' · ' + nsAssign[1], nsColor: H[nsAssign[0]][1], nsIcon: H[nsAssign[0]][2],
+      nsModels: MODELS.map((m) => ({ model: m[1], harness: H[m[0]][0], pick: () => this.setState({ nsModel: m, pop: '' }) })),
+      policy: st.role >= 2 ? 'readonly-audit' : 'standard-dev',
+      packOpen: st.packOpen, togglePack: () => this.setState({ packOpen: !st.packOpen, pop: '' }), packMark: st.packOpen ? '▾' : '▸',
+      packSummary: 'Loads ' + count('#8b7cff') + ' of 14 skills, ' + count('#f5e53b') + ' rules, ' + count('#5fe0a8') + ' MCP',
+      packH: st.packOpen ? (8 + 39 + items.length * 28) + 'px' : '0px',
+      pack: '~' + total.toLocaleString('en-US'),
+      packBar: ['#8b7cff', '#5fe0a8', '#f5e53b', '#a6a6ad'].map((c) => ({ c, w: (items.reduce((n, i) => n + (PACK[i][2] === c && !st.off[i] ? PACK[i][1] : 0), 0) / sum * 100) + '%' })),
+      pitems: items.map((i) => { const x = PACK[i], on = !st.off[i]; return { name: x[0], c: x[2], kind: KIND[x[2]], tok: on ? x[1] : 0, on, fg: on ? '#e4e4e7' : '#8b8b92', track: on ? '#6a58e0' : '#34343a', knob: on ? '14px' : '2px', toggle: () => this.setState({ off: { ...st.off, [i]: on } }) }; }),
+      files: F.map((f, i) => ({ name: f[0], tok: f[1], bg: i === st.file ? '#1d1d20' : 'transparent', dot: i === 0 && st.drift !== 'done' ? '#8b7cff' : 'transparent', pick: () => this.setState({ file: i }) })),
+      fileName: F[st.file][0], fileDesc: F[st.file][2] + ' · ~' + F[st.file][1] + ' tokens', fileBody: F[st.file][3],
+      isFile: F[st.file][0].includes('.'), openFile: () => this.say('Opened ' + F[st.file][0] + ' in editor'),
+      hasFm: !!(skill && skill.fm), noFm: !!(skill && !skill.fm), isMd: !!skill, isPlain: !skill,
+      fm: skill && skill.fm ? skill.fm.map((k) => ({ key: k[0], value: k[1], ff: k[0] === 'description' ? 'Figtree,sans-serif' : "'Geist Mono',monospace", fs: k[0] === 'description' ? '13px' : '12px' })) : [],
+      md: skill ? markdown(skill.md) : [],
+      showDrift: st.file === 0, driftText: st.drift === 'done' ? 'Back in sync' : st.drift === 'run' ? 'Regenerating…' : 'Drift: the file on disk differs from what Zaino generated.',
+      regenOn, regenOff, regen: () => { if (st.drift === 'yes') this.setState({ drift: 'run', rp: 0 }); },
+      lineups: LINEUPS.map((l, i) => ({ name: l[0], on: i === st.lineup, fg: i === st.lineup ? '#f3f3f4' : '#98989f', pick: () => this.pickLineup(i) })),
+      luLeft: (3 + st.lineup * 156) + 'px', lineupDesc: LU[1],
+      assign: LU[2].map((a, i) => ({ role: ROLES[i][0], harness: H[a[0]][0], model: a[1], color: H[a[0]][1], icon: H[a[0]][2], on: st.cat === i, bg: st.cat === i ? '#1d1d20' : 'transparent', pick: () => this.setState({ cat: st.cat === i ? -1 : i }) })),
+      dots, mix, usage,
+      hasWorktree: !st.deleted,
+      openDelete: () => this.setState({ modal: true }), closeDelete: () => this.setState({ modal: false }), modal: st.modal,
+      deleted: () => this.later(() => { this.setState({ modal: false, deleted: true, cws: this.state.cws === 'zaino-wt-login' ? 'zaino' : this.state.cws }); this.say('Worktree deleted'); }, 900),
+      showIsland: islandOn, iTop: (isDiff ? 98 + (st.notice && st.lineup !== 1 ? 41 : 0) : 56) + 'px', iLeft: ((1018 - iw) / 2) + 'px', iW: iw + 'px', iH: st.island ? '136px' : '40px', iO: st.island ? 1 : 0,
+      iDot: p === 'run' ? '#5fe0a8' : '#8b7cff', iText: p === 'run' ? 'Running tests…' : 'Fix GPUI focus ring needs you',
+      toggleIsland: () => this.setState({ island: !st.island && p === 'ask' }),
+      waveA, waveB, toast: st.toast, toastO: st.toastOn ? 1 : 0, toastB: st.toastOn ? '16px' : '6px',
+      drawerW: st.drawer ? '272px' : '0px', toggleDrawer: () => this.setState({ drawer: !st.drawer, dtab: isDiff ? 'diff' : 'eff' }),
+      drawerTitle: st.dtab === 'eff' ? 'Effective config' : 'Diff', drawerEff: st.dtab === 'eff', drawerDiff: st.dtab === 'diff',
+      palette: st.palette, query: st.query, onQuery: (e) => this.setState({ query: e.target.value }), closePalette: () => this.setState({ palette: false, query: '' }),
+      commands: cmds.filter((c) => c[0].toLowerCase().includes(q)).slice(0, 7).map((c) => ({ name: c[0], cat: c[1], run: c[2] }))
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -289,3 +289,22 @@ pub(crate) fn is_strictly_within(path: &Path, dir: &Path) -> bool {
 pub(crate) fn paths_lexically_equal(a: &Path, b: &Path) -> bool {
     normalize_lexical(a) == normalize_lexical(b)
 }
+
+/// Creates `dir` and any missing parents, restricting `dir` itself to `0700` on Unix.
+pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}

@@ -16,7 +16,9 @@ use zaino_harness::{
     clean_stale_json_sections, native_cleanup_boundaries, plan_generation,
 };
 
-use crate::paths::{DaemonPaths, is_strictly_within, paths_lexically_equal};
+use crate::paths::{
+    DaemonPaths, create_private_dir_all, is_strictly_within, paths_lexically_equal,
+};
 
 /// Summary returned by [`run_generate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -548,7 +550,7 @@ fn canonical_existing_targets<'a>(
 
 fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), GenerateError> {
     let data_dir = paths.data_dir();
-    std::fs::create_dir_all(data_dir).map_err(|source| GenerateError::WriteManifest {
+    create_private_dir_all(data_dir).map_err(|source| GenerateError::WriteManifest {
         path: data_dir.to_path_buf(),
         source,
     })?;
@@ -559,7 +561,7 @@ fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), Ge
     write_bytes_atomic(
         &manifest_path,
         serialized.as_bytes(),
-        FilePermissions::Default,
+        FilePermissions::UserOnly,
     )
     .map_err(|source| GenerateError::WriteManifest {
         path: manifest_path,

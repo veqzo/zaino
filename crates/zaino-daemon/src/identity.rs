@@ -9,7 +9,7 @@ use zaino_config::{
     ResolvedMachine,
 };
 
-use crate::paths::{DaemonPaths, ENV_MACHINE};
+use crate::paths::{DaemonPaths, ENV_MACHINE, create_private_dir_all};
 
 /// Errors produced when loading, saving, or resolving Machine identity.
 #[derive(Debug, Error)]
@@ -79,7 +79,7 @@ pub fn save_local_settings(
     settings: &LocalSettings,
 ) -> Result<(), MachineIdentityError> {
     let config_dir = paths.config_dir();
-    std::fs::create_dir_all(config_dir).map_err(|err| MachineIdentityError::WriteSettings {
+    create_private_dir_all(config_dir).map_err(|err| MachineIdentityError::WriteSettings {
         path: config_dir.to_path_buf(),
         source: err,
     })?;

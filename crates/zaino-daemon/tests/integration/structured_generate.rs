@@ -1011,6 +1011,63 @@ fn unix_substituted_files_get_0600_while_passthrough_stays_default() {
     assert_ne!(claude_json_mode, 0o600);
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_manifest_gets_0600_and_daemon_dirs_get_0700() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_file(&store, "rules/plain.md", b"# Plain rule\n").expect("write rule");
+
+    let gen_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    let config_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+    let manifest_path = data_dir.join("state-manifest.json");
+
+    let config_mode = fs::metadata(&config_dir)
+        .expect("stat config dir")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        config_mode,
+        0o700,
+        "expected 0700 on {}",
+        config_dir.display()
+    );
+
+    let data_mode = fs::metadata(&data_dir)
+        .expect("stat data dir")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(data_mode, 0o700, "expected 0700 on {}", data_dir.display());
+
+    let manifest_mode = fs::metadata(&manifest_path)
+        .expect("stat manifest")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        manifest_mode,
+        0o600,
+        "expected 0600 on {}",
+        manifest_path.display()
+    );
+}
+
 #[test]
 fn missing_var_preserves_previous_native_entries_across_all_targets_and_manifest() {
     let tmp = TempDir::new().expect("temp dir");

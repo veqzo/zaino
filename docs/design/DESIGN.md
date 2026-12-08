@@ -1,0 +1,383 @@
+# Zaino — Design Specification
+
+Zaino is a desktop manager for coding-agent sessions (Claude Code, Codex, Gemini CLI, agy), built in **Rust with GPUI**. Tagline: *"Pack only what each job needs."*
+
+This file is the source of truth for look, layout and motion.
+
+| Source | Use it for | Priority |
+|---|---|---|
+| `DESIGN.md` (this file) | tokens, measurements, behaviour, motion | 1 |
+| `reference/App.dc.html` | exact values, markup, interaction logic | 2 |
+| `screenshots/*.png` | visual target (rendered with a fallback font) | 3 |
+| `reference/original-prototype.html` | product features only. **Ignore its styling.** | 4 |
+
+`reference/*.dc.html` are design-tool mockups, not runnable web apps. Read them as code: the markup between `<x-dc>` tags holds the styles, `{{name}}` is filled by `renderVals()` in the script at the bottom. All data in them is fake demo data. Do not port the HTML/JS architecture.
+
+---
+
+## 1. Design principles
+
+1. **Quiet and flat.** Near-black surfaces, 1px borders, generous spacing. Depth comes from borders and a few soft shadows, not gradients or blur.
+2. **Colour carries meaning.** Chrome is greyscale. Colour is only used for status, harness identity and data.
+3. **Fast first.** Input responds on the same frame. Motion is 100–320ms, decelerating, never blocking. Only a few "moments" are bigger.
+4. **One primary action per view**, always the off-white button.
+5. **Hierarchy by shape, not only colour:** workspaces are two-line headers with an icon tile; sessions are smaller, indented rows on a tree line.
+
+---
+
+## 2. Tokens
+
+Define these once in `theme.rs`. No hex literals in views.
+
+### Colours
+
+| Token | Hex | Use |
+|---|---|---|
+| `bg_window` | `#0c0c0d` | window, sidebar, code inset |
+| `bg_surface` | `#101011` | main panel, drawer |
+| `bg_card` | `#141416` | cards |
+| `bg_input` | `#151517` | composer, chips |
+| `bg_raised` | `#161618` | palette, segmented track |
+| `bg_popover` | `#19191c` | popovers, menus |
+| `bg_hover` | `#1d1d20` | hover, active nav, user message `#1b1b1e` |
+| `bg_selected` | `#222226` | selected session row |
+| `bg_segment` | `#2a2a2f` | sliding segment highlight |
+| `track` | `#232327` | progress track (`#2a2a2e` for tick bars) |
+| `border_faint` | `#222224` | dividers |
+| `border_card` | `#242427` | cards |
+| `border` | `#26262a` | chips, pills |
+| `border_strong` | `#2b2b30` | composer |
+| `border_popover` | `#303036` | popovers |
+| `tree_line` | `#2c2c31` | sidebar tree line |
+| `text` | `#f3f3f4` | primary |
+| `text_body` | `#e4e4e7` | message text |
+| `text_2` | `#b6b6bc` | secondary |
+| `text_3` | `#98989f` | descriptions |
+| `text_muted` | `#8b8b92` | labels, hints (lowest allowed for text) |
+| `primary_bg` / `primary_fg` | `#ececee` / `#101011` | primary button (hover `#ffffff`) |
+| `accent` | `#8b7cff` | selection, focus ring, "needs you" |
+| `accent_text` | `#b3a8ff` | accent text |
+| `accent_border` | `#51479a` | selected pill (bg `#201d33`) |
+| `success` | `#5fe0a8` | running, done, additions |
+| `warning` | `#f5e53b` | usage ≥ 80%, reconnect |
+| `danger` | `#ff8a8f` | errors, removals (hold fill `#d9434b`) |
+| `info` | `#6fb0ff` | waiting for reply |
+
+Tinted surfaces: usage notice bg `#17151f`, border `#2d2845`. Danger card bg `#181213`, border `#442428`. Permission card bg `#151519`, border `#4b4480` (pending), `#235c43` (done). Diff add/remove rows: success/danger at 8% alpha.
+
+### Identity colours
+
+| Harness | Colour |
+|---|---|
+| Claude Code | `#8b7cff` (lighter `#b69cff` for its bars in the usage table) |
+| Codex | `#5fe0a8` |
+| Gemini CLI | `#6fb0ff` |
+| agy | `#f5e53b` |
+
+Context categories: skill `#8b7cff`, MCP `#5fe0a8`, rules `#f5e53b`, policy `#a6a6ad`.
+Workspace icon tiles: own colour for the letter, same colour at 15% alpha for the tile (zaino `#ff7ab8`, login worktree `#b3a8ff`, dotfiles `#6fb0ff`, blog `#5fe0a8`). Assign from a fixed palette by hashing the workspace id.
+
+Session status dot: needs permission `accent`, running `success` (+ pulse ring), waiting for reply `info`, error `danger`, idle `#6d6d74`.
+
+### Type
+
+**Figtree** (400/500/600) for UI, **Geist Mono** (400/500) for code, paths, branches, token counts. Both are OFL: bundle the TTFs in `assets/fonts/` and register them at startup. Percentages and counters use tabular figures so they do not jitter.
+
+| Role | Size / weight |
+|---|---|
+| Body | 13px / 400, line height 1.5 (messages 1.6) |
+| Section label | 10.5px, uppercase, letter spacing 0.09em, muted |
+| Meta / hint | 11–12px |
+| Page title | 22px / 600 (New session 26px / 500) |
+| Brand "zaino" | 18px / 600 |
+| Big number | 34px / 500 |
+
+(If GPUI offers no letter spacing in your version, skip it.)
+
+### Radius, spacing, shadow
+
+- Radius: window panels 16, cards 16, composer 16 (New session 18), popovers 12, buttons 9–10, rows 7–9, round buttons full, ticks 2, bars 3–4.
+- Spacing on a 2px grid; common gaps 6, 8, 10, 12, 14; card padding 14×16.
+- Shadows only on floating things: popover `0 18 40 / 55%`, composer `0 14 34 / 40%`, palette `0 30 70 / 65%`, island `0 18 44 / 65%` (x y blur / black alpha). No inset shadows.
+
+---
+
+## 3. Window layout
+
+Design size 1280×800. Must resize: sidebar and drawer are fixed width, main flexes, content columns are centred with a max width, views scroll.
+
+```
+┌ sidebar 244 ┬ main (flex, margin 8 8 8 0, radius 16, 1px) ┬ drawer 0 | 272 ┐
+│ brand       │ tab bar 46                                  │ Effective      │
+│ nav         │ usage notice 40 (collapsible)               │ config / Diff  │
+│ WORKSPACES  │ view                                        │                │
+│  tree (scroll)                                            │                │
+│ USAGE       │                    [island] [wave] [toast]  │                │
+│ settings    │                                             │                │
+└─────────────┴─────────────────────────────────────────────┴────────────────┘
+```
+
+Scrollbars: thin, overlay, thumb `#2c2c31`, no track. (The white scrollbar in some screenshots is a browser artefact.)
+
+---
+
+## 4. Components
+
+### 4.1 Sidebar (padding 12 10 10)
+- **Nav rows** 32px, radius 9: New session (⌘N), Search (⌘K), Agent config (hint "1 drift"), Lineups.
+- **"WORKSPACES · 2 DAEMONS"** label above a top divider.
+- **Workspace header** 36px: 22px icon tile (radius 7, letter 11/600) · name 13/600 with branch under it (mono 10) · tag ("vps", or session count when collapsed) · 12px chevron. Click toggles.
+- **Sessions** under it: container with left margin 18, 1px `tree_line` left border, padding-left 7. Rows 28px, 12.5px, `#a9a9b0`; 6px status dot, title with ellipsis, right tag ("Allow?", "Reply", "Error", "now"). 8px gap between workspace groups.
+- **Usage block** (top divider): label "USAGE", segmented `5h | Week` (two 42×20 cells, sliding highlight), `+` button opening a pin popover with check marks. One row per pinned harness: 11px harness icon, name, percentage, then a 4px bar. ≥80% turns bar and number `warning`. Unknown limit shows "unknown" with an empty bar. Click a row → Lineups.
+- **Settings & daemons** row 30px, with the vps status dot on the right.
+
+### 4.2 Tab bar
+Tabs 160px: title (ellipsis) + `×`. A 2px, 128px white underline slides to the active tab. Max 4 in the mockup; in the app, scroll horizontally on overflow. Right side: "Panel ⌘B".
+
+### 4.3 Usage notice
+Shown when the Claude 5h window ≥ 80% and the active lineup is not "agy only". "Usage limit" badge, sentence, "Switch" button, dismiss `×`.
+
+### 4.4 Session view (column max 660, padding 18×20, gap 14)
+1. Meta line `workspace / branch · harness` + "Archive", bottom divider.
+2. Messages: user = right-aligned bubble, max 82%, radius 14, padding 10×15. Agent = plain full-width text.
+3. **Plan card:** title + `2/4`, 5px segmented bar (done `success`, current `accent`, rest track), step list with 7px dots.
+4. **Tool line:** mono 12, `▸ command · 42ms`, expands to output with a 2px left rule.
+5. **Permission card:** title, policy file name, command in an inset box, "Allow once" (primary) and "Deny". After a decision the buttons collapse and the title becomes "Running tests…" → "Allowed · 1 passed" or "Denied · skipped". It sits **above** the diff so it is visible.
+6. **Diff card:** header with path and `+14 −5`, tinted rows, mono 12/1.8.
+7. **Sub-agent deck** (sessions with sub-agents): 3 stacked cards of 56px; collapsed offsets top 0/12/24 and side inset 0/16/32; fanned top 0/64/128, inset 0. Click toggles.
+8. **Thinking:** "Thinking…" with an opacity wave across the letters.
+
+### 4.5 Composer dock (max 620, padding 0 20 14)
+- **Context row** above the box, 30px chips: **branch chip** (18px workspace tile, branch icon, branch in mono 11.5) · **ticket pill** `#42 Login flow` + 7 segments + `3/7` · spacer · **diff pill** `+40 −5` (opens the drawer on Diff).
+- **Box:** multiline input, placeholder "Ask the agent or reference @files…", model button (popover opens upward), role button (opens drawer), round 30px send. Enter sends, Shift+Enter inserts a newline.
+
+### 4.6 New session (column 680, vertically centred, gap 14)
+1. Title "New session".
+2. Context bar: workspace dropdown · daemon dot + name · branch; right: lineup dropdown.
+3. **Role pills** 32px with icon: Planner, Implementer, Explorer, Reviewer. Selected: `accent_border`, bg `#201d33`.
+4. **Composer:** 2-row input; `+` attach, `Harness · model` button with harness icon, policy name, round 32px start.
+5. **Pack summary** button: "Loads 3 of 14 skills, 1 rules, 1 MCP · ~3,500 tok ▸". Expands to a card with a 7px stacked category bar and one row per item (dot, file, kind, tokens).
+
+Role defaults come from the active lineup; a manual model choice resets when role or lineup changes. Explorer and Reviewer use policy `readonly-audit`, the others `standard-dev`.
+
+### 4.7 Lineups (column max 900, gap 12)
+1. Title left; segmented lineup switch right (3 cells of 156×30, sliding highlight).
+2. **Card, 274px high, split:**
+   - Left: description, then 4 role rows (52px): harness icon tile · role · harness · model (mono). Click highlights that role in the orb.
+   - Right (310px): **dot orb** + legend with harness share (each role = 25%).
+3. "USAGE LIMITS" table: columns Harness (170px, with account under the name) · 5-hour window · Weekly window. Each window = 24 ticks of 12px + percentage. Unknown = empty ticks and "—".
+
+Lineups:
+
+| Lineup | Planner | Implementer | Explorer | Reviewer |
+|---|---|---|---|---|
+| Claude orchestrates | Claude Code · Opus 4.1 | Claude Code · Sonnet 4.5 | Gemini CLI · 2.5 Pro | Codex · 5.2 |
+| agy only | agy-pro-2 | agy-fast-2 | agy-fast-2 | agy-pro-2 |
+| Codex reviews | Claude Code · Sonnet 4.5 | agy-fast-2 | Gemini CLI · 2.5 Pro | Codex · 5.2 |
+
+### 4.8 Agent config
+Split view. Left 250px: file rows 34px (mono name, drift dot, token count). Right: file name 22/600, scope + tokens, **drift card** (only for drifted files) with "Regenerate" and a 20px pixel bar, then the file preview card.
+
+### 4.9 Settings
+Column 600. Daemon card (local, vps with Reconnect → "connecting…" → "connected"). Danger card for the worktree with "Delete…".
+
+### 4.10 Drawer (272px, ⌘B)
+**Effective config:** big token number, stacked category bar, one 40px row per item with a 28×16 switch. **Diff:** file list with `+/−`.
+
+### 4.11 Command palette (⌘K)
+540px, 110px from the top, scrim black 70%. Input row, then up to 7 results (36px) of actions and sessions with a category on the right. Type to filter, ↑↓ to move, Enter to run, Esc to close (the mockup only has mouse selection).
+
+### 4.12 Hold-to-delete dialog
+Card 460px, radius 22, padding 26, on a 74% scrim. Red icon tile, title, explanation, item row (name + branch), 406×60 hold button, hint "Release to cancel". Use Figtree and the tokens above (the mockup file still uses Geist).
+
+### 4.13 Session island
+Floating black pill, 56px from the top of main, centred, border `#34343c`. Shown when a permission is pending in a session you are **not** looking at. Collapsed 264×40 ("<session> needs you"); expanded 394×136 with command and "Allow once". Collapses on navigation.
+
+### 4.14 Toast
+Bottom right of main, 16px inset, radius 11, auto-hide after 2.2s. A new toast replaces the current one.
+
+### Icons (16×16 viewBox, stroke 1.5, round caps; save as SVGs in `assets/icons/`)
+
+```
+claude      M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4
+codex       M8 1.8l5.3 3.1v6.2L8 14.2l-5.3-3.1V4.9z
+gemini      M8 1.8C8.5 5.4 10.6 7.5 14.2 8C10.6 8.5 8.5 10.6 8 14.2C7.5 10.6 5.4 8.5 1.8 8C5.4 7.5 7.5 5.4 8 1.8z
+agy         M9.2 1.8L3.8 8.8H8l-1.2 5.4 5.4-7H8z
+planner     M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11M10.2 5.8L8.9 8.9L5.8 10.2L7.1 7.1z
+implementer M5.5 5L2.5 8l3 3M10.5 5l3 3-3 3M9 3.5L7 12.5
+explorer    M7 2.8a4.2 4.2 0 1 0 0 8.4a4.2 4.2 0 1 0 0-8.4M10.4 10.4L13.5 13.5
+reviewer    M8 2.2l4.8 1.8v3.8c0 3-2 5.2-4.8 6-2.8-.8-4.8-3-4.8-6V4zM6 8l1.4 1.4L10.3 6.5
+branch      M5 2.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 10.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M11 5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M5 5.5v5M5 10.5c0-2 6-1.5 6-2.5
+trash       M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.5 6.5v4.5M9.5 6.5v4.5
+```
+
+These are simple placeholders, not official vendor logos.
+
+---
+
+## 5. Motion
+
+### 5.1 Rules
+- **Ease out** = `cubic-bezier(.22, 1, .36, 1)`; in GPUI use `ease_out_quint()` or the same bezier.
+- Hover is instant or ≤120ms. Never animate text input, scrolling or tab content swapping beyond an 8px rise.
+- Animate only: opacity, colour, position, size, radius, shadow, and SVG rotate/scale. **Do not scale or translate `div`s**, and do not use blur.
+- Every animation is interruptible: a new target starts from the current value.
+- No frames are requested when nothing moves. Loops stop when their view or window is hidden.
+- A "Reduce motion" setting makes every tween jump to its end and disables loops and the wave.
+
+### 5.2 Micro-interactions
+
+| What | Property | Duration |
+|---|---|---|
+| Hover rows/buttons | background | 100–120ms |
+| Popover, menu | opacity 0→1, top 8→0 | 130ms |
+| Palette | rise + scrim fade | 150ms / 120ms |
+| Dialog | rise + scrim fade | 200ms / 140ms |
+| View enter | rise | 180ms |
+| New message | rise | 180ms |
+| Tool output, permission buttons | height | 180–200ms |
+| Notice collapse | height | 200ms |
+| Sidebar group collapse | height + opacity | 220ms |
+| Drawer | width | 220ms |
+| Pack list | height | 220ms |
+| Tab underline | left | 200ms |
+| Segmented highlight (5h/Week, lineups) | left | 200–240ms |
+| Switch knob / track | left / colour | 140ms |
+| Stacked bar segments | width | 260ms |
+| Sidebar usage bars | width, colour | 320ms |
+| Deck fan | top, left, right, container height | 260ms |
+| Island morph | left, width, height (+ content fade 160ms) | 280ms |
+| Toast | bottom 6→16, opacity | 200ms |
+| Plan / ticket segments | colour | 300–400ms |
+
+### 5.3 Continuous (isolate each in its own Entity)
+
+| What | Spec |
+|---|---|
+| Running pulse ring | behind the 6px dot: diameter 6→18, opacity .7→0 over 70% of a 2s loop |
+| Thinking wave | per letter opacity .3→1→.3, 1.2s loop, 70ms stagger |
+| Dot orb | one radian per 5.2s |
+
+### 5.4 Big moments
+
+**A. Pixel wave** — plays when a test run passes or a session starts. 1.1s, linear, once. Overlay on the main panel, never blocks input.
+```
+cell = 10px grid, each square 6px
+front = -160 + t * 1340                       (scale to panel width + 320)
+k = 1 - |x - front - sin(y/60 + t*6) * 40| / 110
+draw if k > (BAYER[(cx%4) + 4*(cy%4)] + 0.5) / 16
+colour = x > front ? accent : success;  alpha .55
+BAYER = [0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5]
+```
+
+**B. Hold to delete** — progress rises over 1600ms while held (mouse, Space or Enter), drains over 350ms on release. Pixel bar: 5px grid, 4px squares, 81 columns × 12 rows, every 5th column left empty as a gap. `front = p * (406 + 120)`; a pixel is red if `(front - px) / 120 > bayer threshold`, else `#34343a`. Label: "Hold to delete" → "Deleting in 1.2s" → "✓ Worktree deleted". 900ms after completion the dialog closes, the workspace collapses out of the sidebar, a toast appears. Delete only on completion.
+
+**C. Regenerate bar** — same dither, 80×4 squares (4px on a 5px grid), 1.2s, `front = p * 480`, width of the soft edge 80, `#8b7cff` over `#2b2740`.
+
+**D. Dot orb** — 380 points on a Fibonacci sphere, radius 108 in a 310×274 box, centre (155, 128).
+```
+y = 1 - 2*(i+.5)/380;  r = sqrt(1 - y*y);  base = (i * 2.39996) mod 2π
+role  = floor(base / 2π * 4)          -> one quarter per role
+th    = base + angle;  z = sin(th) * r
+skip if z < -0.25
+screen = (155 + cos(th)*r*108, 128 - y*108)
+dot radius = 0.9 + max(0,z)*1.9
+alpha = (z > .45 ? 1 : .4) * (a role is selected and role != it ? .14 : 1)
+colour = harness colour of that role
+```
+Lineup switch: **colour sweep** top to bottom over 700ms (`(1-y)/2 < sweep` uses the new lineup, else the previous one).
+
+**E. Count-up** — token totals ease toward the target by 20% per frame (snap within 6). Usage table ticks and numbers fill from 0 over 600ms each time Lineups opens.
+
+---
+
+## 6. GPUI implementation notes
+
+**Check the pinned GPUI first.** Upstream Zed `gpui`, the crates.io release and `gpui-ce` differ (gpui-ce also has style transitions and springs). Read the examples shipped with the exact version before writing code. The sketches below are **not compiled**.
+
+### 6.1 Retargetable tween (covers almost all of 5.2)
+`with_animation` is ideal for one-shot enters and loops. For state changes that can be interrupted, keep a tween in view state:
+
+```rust
+#[derive(Clone, Copy)]
+pub struct Tween { from: f32, to: f32, start: Instant, dur: Duration }
+
+impl Tween {
+    pub fn value(&self) -> f32 {
+        let t = (self.start.elapsed().as_secs_f32() / self.dur.as_secs_f32()).min(1.0);
+        self.from + (self.to - self.from) * (1.0 - (1.0 - t).powi(5)) // ease out quint
+    }
+    pub fn active(&self) -> bool { self.start.elapsed() < self.dur }
+    pub fn retarget(&mut self, to: f32) {
+        if to != self.to { *self = Tween { from: self.value(), to, start: Instant::now(), dur: self.dur }; }
+    }
+}
+
+// in render():
+if self.drawer.active() { window.request_animation_frame(); }
+div().w(px(self.drawer.value())).overflow_hidden()
+```
+
+For content of unknown height, measure it or compute it from row counts, then tween `h()` with `overflow_hidden()`.
+
+### 6.2 One-shot and loop
+```rust
+div().relative().child(popover).with_animation(
+    "popover-in",
+    Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
+    |el, t| el.opacity(t).top(px(8.0 * (1.0 - t))),
+)
+```
+Loops: `Animation::new(..).repeat()`.
+
+### 6.3 Pixel effects and orb: `canvas()` + `paint_quad`
+```rust
+canvas(
+    |_, _, _| (),
+    move |bounds, _, window, _| {
+        for (x, y) in lit_cells(t) {
+            let origin = bounds.origin + point(px(x), px(y));
+            window.paint_quad(fill(Bounds::new(origin, size(px(6.), px(6.))), color));
+        }
+    },
+)
+.size_full()
+```
+Orb dots are quads with corner radius = half their size. Put the math in pure functions (`lit_cells`, `orb_points`) with unit tests.
+
+### 6.4 Performance
+- Each animated thing (orb, wave, pulse, thinking text, island, toast) is its own `Entity`, so a frame does not re-render the app.
+- Use `uniform_list` / virtualised lists for timelines, session lists and diffs.
+- No allocation-heavy work or I/O in `render()`. Never call `cx.new()` inside `render()`.
+
+### 6.5 Things GPUI does not hand you
+- **Text input / textarea:** use the version's input example or a component crate such as `gpui-component`. Decide this early.
+- **Popovers and menus:** `deferred(anchored()...)`, close on outside click and Esc.
+- **Focus:** `FocusHandle` per interactive element, 2px `accent` focus ring, full keyboard operation.
+- **Shortcuts:** actions + keymap; ⌘ on macOS, Ctrl on Windows/Linux for N, K, B.
+
+---
+
+## 7. Suggested structure
+
+```
+assets/{fonts,icons}/
+src/
+  main.rs
+  theme.rs            tokens
+  motion/{tween.rs, dither.rs, orb.rs}
+  model/              workspaces, sessions, lineups, usage (plain Rust, no UI)
+  data/mock.rs        demo data behind a trait, swappable for real daemons
+  ui/
+    components/       button, segmented, switch, popover, progress, ticks, toast, input
+    shell/            sidebar, tab_bar, notice, drawer
+    views/            session, new_session, lineups, agent_config, settings
+    overlays/         palette, hold_delete, island, pixel_wave
+```
+
+## 8. Done means
+- Every view matches its screenshot at 1280×800 and still works at 1024×700 and maximised.
+- Every interaction in section 4 works with mouse and keyboard.
+- Every row of 5.2–5.4 is implemented, interruptible, and off under Reduce motion.
+- Idle CPU is near zero (no stray frame requests).
+- `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` pass.

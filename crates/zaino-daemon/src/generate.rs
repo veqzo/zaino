@@ -11,9 +11,10 @@ use zaino_config::{
 };
 use zaino_harness::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationWarning,
-    HarnessGenerationError, JsonMergeError, TargetPlatform, allowed_partial_json_targets,
-    apply_json_patch, apply_standalone_json_carryover, clean_stale_json_sections,
-    native_cleanup_boundaries, plan_generation,
+    HarnessGenerationError, JsonMergeError, JsonMergeResult, PlannedFile, StaleJsonCleanResult,
+    TargetPlatform, allowed_partial_json_targets, apply_json_patch,
+    apply_standalone_json_carryover, clean_stale_json_sections, native_cleanup_boundaries,
+    plan_generation,
 };
 
 use crate::paths::{DaemonPaths, is_strictly_within, paths_lexically_equal};
@@ -139,12 +140,84 @@ pub enum GenerateError {
     },
 }
 
-/// Loads `~/.zaino` and secrets, plans native files and partial JSON updates for `machine`,
-/// writes outputs, prunes non-drifted stale state, and persists the state manifest.
+struct PreparedJsonPatch {
+    target_path: PathBuf,
+    merged: JsonMergeResult,
+}
+
+enum PreparedStaleAction {
+    KeepErrored {
+        path: PathBuf,
+        entry: ManifestEntry,
+    },
+    KeepDrifted {
+        path: PathBuf,
+        entry: ManifestEntry,
+    },
+    DropMissing {
+        path: PathBuf,
+    },
+    CleanPartialJson {
+        path: PathBuf,
+        cleaned: StaleJsonCleanResult,
+    },
+    DeleteStandalone {
+        path: PathBuf,
+    },
+}
+
+struct PreparedRun {
+    files: Vec<PlannedFile>,
+    patches: Vec<PreparedJsonPatch>,
+    stale_actions: Vec<PreparedStaleAction>,
+    warnings: Vec<GenerationWarning>,
+    entry_errors: Vec<EntryGenerationError>,
+}
+
+/// Loads `~/.zaino` and secrets, prepares all native files, partial JSON merges, and stale-cleanup
+/// decisions before any disk write, writes outputs, and persists the state manifest.
 pub fn run_generate(
     paths: &DaemonPaths,
     machine: &MachineName,
 ) -> Result<GenerateReport, GenerateError> {
+    let manifest_path = paths.state_manifest_path();
+    let previous = load_manifest(&manifest_path)?;
+    let boundaries = native_cleanup_boundaries(paths.home_dir());
+    let prepared = prepare_run(paths, machine, previous.as_ref(), &boundaries)?;
+
+    let mut committed_manifest = previous.unwrap_or_else(|| StateManifest::new(machine.clone()));
+    committed_manifest.machine = machine.clone();
+    let mut any_disk_change = false;
+
+    match execute_prepared_run(
+        paths,
+        machine,
+        prepared,
+        &boundaries,
+        &mut committed_manifest,
+        &mut any_disk_change,
+    ) {
+        Ok(report) => Ok(report),
+        Err(err) => {
+            if any_disk_change && let Err(manifest_err) = save_manifest(paths, &committed_manifest)
+            {
+                tracing::warn!(
+                    path = %manifest_path.display(),
+                    error = %manifest_err,
+                    "failed to persist partial state manifest after mid-run generation error"
+                );
+            }
+            Err(err)
+        }
+    }
+}
+
+fn prepare_run(
+    paths: &DaemonPaths,
+    machine: &MachineName,
+    previous: Option<&StateManifest>,
+    boundaries: &[PathBuf],
+) -> Result<PreparedRun, GenerateError> {
     let store = load_store(paths.store_root())?;
     let secrets = load_secrets(paths)?;
     let mut plan = plan_generation(&GenerationContext {
@@ -175,11 +248,7 @@ pub fn run_generate(
         }
     }
 
-    let manifest_path = paths.state_manifest_path();
-    let previous = load_manifest(&manifest_path)?;
-    let boundaries = native_cleanup_boundaries(paths.home_dir());
     let partial_targets = allowed_partial_json_targets(paths.home_dir());
-
     let planned_file_paths: BTreeSet<PathBuf> = plan
         .files
         .iter()
@@ -191,23 +260,120 @@ pub fn run_generate(
         .map(|patch| patch.target_path.clone())
         .collect();
 
-    if let Some(prev) = &previous {
+    if let Some(prev) = previous {
         validate_stale_manifest_paths(
             prev,
             &planned_file_paths,
             &planned_patch_paths,
-            &boundaries,
+            boundaries,
             &partial_targets,
         )?;
     }
 
-    let mut new_manifest = StateManifest::new(machine.clone());
-    let mut written_files = Vec::with_capacity(plan.files.len() + plan.json_patches.len());
+    let empty_errored_sections = BTreeSet::new();
+    let mut patches = Vec::with_capacity(plan.json_patches.len());
+    for patch in plan.json_patches {
+        let prev_entry = previous.and_then(|prev| prev.entries.get(&patch.target_path));
+        let errored_sections = plan
+            .errored_json_sections
+            .get(&patch.target_path)
+            .unwrap_or(&empty_errored_sections);
+
+        let existing = read_optional_bytes(&patch.target_path)?;
+        let merged = apply_json_patch(existing.as_deref(), &patch, prev_entry, errored_sections)?;
+        patches.push(PreparedJsonPatch {
+            target_path: patch.target_path,
+            merged,
+        });
+    }
+
+    let mut stale_actions = Vec::new();
+    if let Some(prev) = previous {
+        for (old_path, old_entry) in &prev.entries {
+            if planned_file_paths.contains(old_path) || planned_patch_paths.contains(old_path) {
+                continue;
+            }
+            if plan.errored_targets.contains(old_path) {
+                stale_actions.push(PreparedStaleAction::KeepErrored {
+                    path: old_path.clone(),
+                    entry: old_entry.clone(),
+                });
+                continue;
+            }
+            if old_entry.is_partial_json() {
+                let Some(existing) = read_optional_bytes(old_path)? else {
+                    stale_actions.push(PreparedStaleAction::DropMissing {
+                        path: old_path.clone(),
+                    });
+                    continue;
+                };
+                let errored_sections = plan
+                    .errored_json_sections
+                    .get(old_path)
+                    .unwrap_or(&empty_errored_sections);
+                let cleaned =
+                    clean_stale_json_sections(old_path, &existing, old_entry, errored_sections)?;
+                stale_actions.push(PreparedStaleAction::CleanPartialJson {
+                    path: old_path.clone(),
+                    cleaned,
+                });
+                continue;
+            }
+
+            let current_bytes = match std::fs::read(old_path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    stale_actions.push(PreparedStaleAction::DropMissing {
+                        path: old_path.clone(),
+                    });
+                    continue;
+                }
+                Err(source) => {
+                    return Err(GenerateError::ReadStaleFile {
+                        path: old_path.clone(),
+                        source,
+                    });
+                }
+            };
+            if sha256_hex(&current_bytes) == old_entry.content_hash {
+                stale_actions.push(PreparedStaleAction::DeleteStandalone {
+                    path: old_path.clone(),
+                });
+            } else {
+                // Keep the original entry in the manifest so #62 can detect and resolve Drift later.
+                stale_actions.push(PreparedStaleAction::KeepDrifted {
+                    path: old_path.clone(),
+                    entry: old_entry.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(PreparedRun {
+        files: plan.files,
+        patches,
+        stale_actions,
+        warnings: plan.warnings,
+        entry_errors: plan.entry_errors,
+    })
+}
+
+fn execute_prepared_run(
+    paths: &DaemonPaths,
+    machine: &MachineName,
+    prepared: PreparedRun,
+    boundaries: &[PathBuf],
+    committed_manifest: &mut StateManifest,
+    any_disk_change: &mut bool,
+) -> Result<GenerateReport, GenerateError> {
+    let mut written_files = Vec::with_capacity(prepared.files.len() + prepared.patches.len());
+    let mut removed_files = Vec::new();
     let mut skipped_drifted = Vec::new();
 
-    for file in plan.files {
+    for file in prepared.files {
         ensure_parent_dir(&file.target_path)?;
         write_file_with_permissions(&file.target_path, &file.contents, file.permissions)?;
+        *any_disk_change = true;
 
         let entry = ManifestEntry {
             harness: file.harness.as_str().to_owned(),
@@ -217,129 +383,106 @@ pub fn run_generate(
             claude_hooks: None,
         };
         written_files.push(file.target_path.clone());
-        new_manifest.entries.insert(file.target_path, entry);
+        committed_manifest.entries.insert(file.target_path, entry);
     }
 
-    let empty_errored_sections = BTreeSet::new();
-    for patch in plan.json_patches {
-        let prev_entry = previous
-            .as_ref()
-            .and_then(|prev| prev.entries.get(&patch.target_path));
-        let errored_sections = plan
-            .errored_json_sections
-            .get(&patch.target_path)
-            .unwrap_or(&empty_errored_sections);
-
-        let existing = read_optional_bytes(&patch.target_path)?;
-        let merged = apply_json_patch(existing.as_deref(), &patch, prev_entry, errored_sections)?;
-
-        if merged.changed {
-            ensure_parent_dir(&patch.target_path)?;
-            write_file_with_permissions(&patch.target_path, &merged.bytes, merged.permissions)?;
-            written_files.push(patch.target_path.clone());
+    for prep in prepared.patches {
+        if prep.merged.changed {
+            ensure_parent_dir(&prep.target_path)?;
+            write_file_with_permissions(
+                &prep.target_path,
+                &prep.merged.bytes,
+                prep.merged.permissions,
+            )?;
+            *any_disk_change = true;
+            written_files.push(prep.target_path.clone());
         }
 
-        if !merged.drifted_stale_keys.is_empty() {
-            skipped_drifted.push(patch.target_path.clone());
+        if !prep.merged.drifted_stale_keys.is_empty() {
+            skipped_drifted.push(prep.target_path.clone());
         }
-        if merged.manifest_entry.owned_sections.is_some() {
-            new_manifest
+        if prep.merged.manifest_entry.owned_sections.is_some() {
+            committed_manifest
                 .entries
-                .insert(patch.target_path, merged.manifest_entry);
+                .insert(prep.target_path, prep.merged.manifest_entry);
+        } else {
+            committed_manifest.entries.remove(&prep.target_path);
         }
     }
 
-    let mut removed_files = Vec::new();
-    if let Some(prev) = previous {
-        for (old_path, old_entry) in prev.entries {
-            if planned_file_paths.contains(&old_path) || planned_patch_paths.contains(&old_path) {
-                continue;
+    for action in prepared.stale_actions {
+        match action {
+            PreparedStaleAction::KeepErrored { path, entry } => {
+                committed_manifest.entries.insert(path, entry);
             }
-            if plan.errored_targets.contains(&old_path) {
-                new_manifest.entries.insert(old_path, old_entry);
-                continue;
+            PreparedStaleAction::KeepDrifted { path, entry } => {
+                skipped_drifted.push(path.clone());
+                committed_manifest.entries.insert(path, entry);
             }
-
-            if old_entry.is_partial_json() {
-                let Some(existing) = read_optional_bytes(&old_path)? else {
-                    continue;
-                };
-                let errored_sections = plan
-                    .errored_json_sections
-                    .get(&old_path)
-                    .unwrap_or(&empty_errored_sections);
-                let cleaned =
-                    clean_stale_json_sections(&old_path, &existing, &old_entry, errored_sections)?;
+            PreparedStaleAction::DropMissing { path } => {
+                committed_manifest.entries.remove(&path);
+            }
+            PreparedStaleAction::CleanPartialJson { path, cleaned } => {
                 if let Some(updated_bytes) = cleaned.updated_bytes {
-                    std::fs::write(&old_path, updated_bytes).map_err(|source| {
+                    std::fs::write(&path, updated_bytes).map_err(|source| {
                         GenerateError::WriteNativeFile {
-                            path: old_path.clone(),
+                            path: path.clone(),
                             source,
                         }
                     })?;
+                    *any_disk_change = true;
                 }
                 if !cleaned.drifted_keys.is_empty() {
-                    skipped_drifted.push(old_path.clone());
+                    skipped_drifted.push(path.clone());
                 }
                 if let Some(remaining_entry) = cleaned.remaining_entry {
-                    new_manifest.entries.insert(old_path, remaining_entry);
+                    committed_manifest.entries.insert(path, remaining_entry);
+                } else {
+                    committed_manifest.entries.remove(&path);
                 }
-                continue;
             }
-
-            let current_bytes = match std::fs::read(&old_path) {
-                Ok(bytes) => bytes,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(source) => {
-                    return Err(GenerateError::ReadStaleFile {
-                        path: old_path,
-                        source,
-                    });
-                }
-            };
-            if sha256_hex(&current_bytes) != old_entry.content_hash {
-                // Keep the original entry in the manifest so #62 can detect and resolve Drift later.
-                skipped_drifted.push(old_path.clone());
-                new_manifest.entries.insert(old_path, old_entry);
-                continue;
-            }
-
-            match std::fs::remove_file(&old_path) {
+            PreparedStaleAction::DeleteStandalone { path } => match std::fs::remove_file(&path) {
                 Ok(()) => {
-                    removed_files.push(old_path.clone());
-                    prune_empty_parents(&old_path, &boundaries);
+                    *any_disk_change = true;
+                    committed_manifest.entries.remove(&path);
+                    removed_files.push(path.clone());
+                    prune_empty_parents(&path, boundaries);
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    committed_manifest.entries.remove(&path);
+                }
                 Err(source) => {
-                    return Err(GenerateError::RemoveStaleFile {
-                        path: old_path,
-                        source,
-                    });
+                    return Err(GenerateError::RemoveStaleFile { path, source });
                 }
-            }
+            },
         }
     }
 
-    let data_dir = paths.data_dir();
-    std::fs::create_dir_all(data_dir).map_err(|source| GenerateError::WriteManifest {
-        path: data_dir.to_path_buf(),
-        source,
-    })?;
-    let serialized = new_manifest
-        .to_json_string()
-        .map_err(GenerateError::SerializeManifest)?;
-    std::fs::write(&manifest_path, serialized).map_err(|source| GenerateError::WriteManifest {
-        path: manifest_path,
-        source,
-    })?;
+    save_manifest(paths, committed_manifest)?;
 
     Ok(GenerateReport {
         machine: machine.clone(),
         written_files,
         removed_files,
         skipped_drifted,
-        warnings: plan.warnings,
-        entry_errors: plan.entry_errors,
+        warnings: prepared.warnings,
+        entry_errors: prepared.entry_errors,
+    })
+}
+
+fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), GenerateError> {
+    let data_dir = paths.data_dir();
+    std::fs::create_dir_all(data_dir).map_err(|source| GenerateError::WriteManifest {
+        path: data_dir.to_path_buf(),
+        source,
+    })?;
+    let manifest_path = paths.state_manifest_path();
+    let serialized = manifest
+        .to_json_string()
+        .map_err(GenerateError::SerializeManifest)?;
+    std::fs::write(&manifest_path, serialized).map_err(|source| GenerateError::WriteManifest {
+        path: manifest_path,
+        source,
     })
 }
 

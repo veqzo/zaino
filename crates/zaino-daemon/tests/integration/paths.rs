@@ -179,3 +179,69 @@ fn symlinked_local_state_inside_store_is_rejected() {
     })
     .expect("symlink resolving outside store must succeed");
 }
+
+fn create_loop_link_pair(dir: &Path) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let first = dir.join("loop-first");
+    let second = dir.join("loop-second");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&second, &first)?;
+        std::os::unix::fs::symlink(&first, &second)?;
+    }
+    #[cfg(windows)]
+    {
+        for (link, target) in [(&first, &second), (&second, &first)] {
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()?;
+            if !output.status.success() {
+                return Err(std::io::Error::other(format!(
+                    "mklink /J failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+        }
+    }
+    Ok((first, second))
+}
+
+fn remove_loop_link_pair(first: &Path, second: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(first)?;
+        std::fs::remove_file(second)?;
+    }
+    #[cfg(windows)]
+    {
+        std::fs::remove_dir(first)?;
+        std::fs::remove_dir(second)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn circular_link_in_local_state_propagates_canonicalize_error() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let store = tmp.path().join("store");
+    std::fs::create_dir_all(&store).expect("create store dir");
+
+    let (loop_first, loop_second) =
+        create_loop_link_pair(tmp.path()).expect("create circular directory links");
+
+    let result = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(tmp.path().to_path_buf()),
+        store_dir: Some(store),
+        config_dir: Some(loop_first.clone()),
+        data_dir: Some(tmp.path().join("data")),
+    });
+
+    remove_loop_link_pair(&loop_first, &loop_second).expect("remove circular directory links");
+
+    let err = result.expect_err("circular link in config_dir must return canonicalize error");
+    assert!(matches!(
+        err,
+        DaemonPathError::CanonicalizePath { ref path, .. } if path == &loop_first
+    ));
+}

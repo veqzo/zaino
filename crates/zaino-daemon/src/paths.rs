@@ -67,6 +67,15 @@ pub enum DaemonPathError {
         /// The Store root path.
         store_root: PathBuf,
     },
+    /// Canonicalizing a Store or Machine-local path failed with an unexpected I/O error.
+    #[error("failed to canonicalize path `{path}`: {source}")]
+    CanonicalizePath {
+        /// Path that failed canonicalization.
+        path: PathBuf,
+        /// Underlying filesystem I/O error.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Resolved paths for the Store and Machine-local Daemon state.
@@ -267,9 +276,9 @@ fn ensure_outside_store(
 ) -> Result<(), DaemonPathError> {
     check_not_within(kind, local_dir, store_root, local_dir, store_root)?;
 
-    if let (Ok(canon_local), Ok(canon_store)) = (
-        canonicalize_existing_or_ancestor(local_dir),
-        canonicalize_existing_or_ancestor(store_root),
+    if let (Some(canon_local), Some(canon_store)) = (
+        canonicalize_existing_or_ancestor(local_dir)?,
+        canonicalize_existing_or_ancestor(store_root)?,
     ) {
         check_not_within(kind, local_dir, store_root, &canon_local, &canon_store)?;
     }
@@ -296,27 +305,34 @@ fn check_not_within(
     Ok(())
 }
 
-fn canonicalize_existing_or_ancestor(path: &Path) -> std::io::Result<PathBuf> {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return Ok(canonical);
-    }
+fn canonicalize_existing_or_ancestor(path: &Path) -> Result<Option<PathBuf>, DaemonPathError> {
     let mut remainder = Vec::new();
     let mut current = Some(path);
     while let Some(candidate) = current {
-        if let Ok(canonical) = std::fs::canonicalize(candidate) {
-            let mut resolved = canonical;
-            for component in remainder.iter().rev() {
-                resolved.push(component);
+        match std::fs::canonicalize(candidate) {
+            Ok(canonical) => {
+                let mut resolved = canonical;
+                for component in remainder.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(Some(resolved));
             }
-            return Ok(resolved);
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = candidate.file_name() else {
+                    return Ok(None);
+                };
+                remainder.push(name.to_os_string());
+                current = candidate.parent();
+            }
+            Err(source) => {
+                return Err(DaemonPathError::CanonicalizePath {
+                    path: candidate.to_path_buf(),
+                    source,
+                });
+            }
         }
-        let Some(name) = candidate.file_name() else {
-            break;
-        };
-        remainder.push(name.to_os_string());
-        current = candidate.parent();
     }
-    std::fs::canonicalize(path)
+    Ok(None)
 }
 
 /// Returns `true` when `path` is strictly nested inside `dir` after lexical normalization.

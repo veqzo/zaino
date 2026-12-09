@@ -6,7 +6,9 @@ use tempfile::TempDir;
 use zaino_config::{PackageManifest, StoreRoot};
 
 use super::PackageError;
-use super::cache::{read_dir_files, read_tree_files, write_tree_files};
+use super::cache::{
+    read_dir_files, read_root_license_files, read_tree_files, store_skills_root, write_tree_files,
+};
 use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw};
 
 /// Summary of computed local patches for one skill in a package.
@@ -37,16 +39,18 @@ pub(super) fn sync_package_patches(
 
     let mut summaries = Vec::with_capacity(manifest.skills.len());
     let mut active_patch_files = Vec::new();
+    let skills_root = store_skills_root(store_root.as_path())?;
 
     for skill in &manifest.skills {
-        let mut pristine = read_tree_files(cache_dir, &manifest.commit, &skill.upstream_path)?;
+        let mut pristine =
+            read_tree_files(cache_dir, &manifest.commit, &skill.upstream_path)?.files;
 
         // Include the auto-copied root license in the pristine baseline so copying a root
         // license during `package add`/`update` is not reported as a local edit.
         if skill.license_from_root
             && let Some(license_file) = &skill.license_file
         {
-            let root_files = read_tree_files(cache_dir, &manifest.commit, ".")?;
+            let root_files = read_root_license_files(cache_dir, &manifest.commit)?.files;
             if let Some(bytes) = root_files.get(&PathBuf::from(license_file)) {
                 pristine
                     .entry(PathBuf::from(license_file))
@@ -55,7 +59,7 @@ pub(super) fn sync_package_patches(
         }
 
         let vendored_dir = store_root.as_path().join("skills").join(&skill.name);
-        let vendored = read_dir_files(&vendored_dir)?;
+        let vendored = read_dir_files(&vendored_dir, std::slice::from_ref(&skills_root))?.files;
 
         let diff_bytes = compute_dir_diff(&skill.name, &pristine, &vendored)?;
         let patch_file = patches_dir.join(format!("{}.patch", skill.name));

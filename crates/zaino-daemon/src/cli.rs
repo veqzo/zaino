@@ -146,6 +146,9 @@ enum PackageCommand {
     Remove {
         /// Installed package name to remove.
         name: String,
+        /// Remove modified or unverified skills anyway.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -405,7 +408,7 @@ fn run_import_command(
         writeln!(
             err,
             "conflict: skipped existing Store file {} (pass --force to overwrite)",
-            conflict.display()
+            escape_output_path(&conflict.display().to_string())
         )?;
     }
     for skipped in &report.skipped_secrets {
@@ -470,6 +473,9 @@ fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(
                 report.manifest.name,
                 report.manifest.skills.len()
             )?;
+            for path in &report.skipped_symlinks {
+                writeln!(out, "Skipped symlink: {}", escape_output_path(path))?;
+            }
             Ok(())
         }
         PackageCommand::List => {
@@ -554,14 +560,17 @@ fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(
                         outcome.conflicts.len()
                     )?;
                     for conflict in outcome.conflicts {
-                        writeln!(out, "  conflict: {conflict}")?;
+                        writeln!(out, "  conflict: {}", escape_output_path(&conflict))?;
                     }
+                }
+                for path in &outcome.skipped_symlinks {
+                    writeln!(out, "Skipped symlink: {}", escape_output_path(path))?;
                 }
             }
             Ok(())
         }
-        PackageCommand::Remove { name } => {
-            let report = remove_package(&paths, &name)?;
+        PackageCommand::Remove { name, force } => {
+            let report = remove_package(&paths, &name, force)?;
             writeln!(
                 out,
                 "Removed package `{}` ({} skill(s)).",
@@ -601,4 +610,31 @@ fn run_status_command(
 
 fn short_commit(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
+}
+
+/// Escapes control characters in repository-controlled paths so they cannot move the cursor.
+fn escape_output_path(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            out.extend(character.escape_debug());
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_output_path;
+
+    #[test]
+    fn escape_output_path_neutralizes_terminal_control_characters() {
+        assert_eq!(
+            escape_output_path("alpha/\u{1b}[2Jleak\n.txt"),
+            "alpha/\\u{1b}[2Jleak\\n.txt"
+        );
+        assert_eq!(escape_output_path("alpha/leak.txt"), "alpha/leak.txt");
+    }
 }

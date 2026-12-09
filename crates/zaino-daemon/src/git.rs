@@ -366,7 +366,24 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_with_protocol(cwd, args, timeout, false)
+    run_git_raw_full(cwd, args, timeout, false, None)
+}
+
+/// Runs `git` with explicit arguments, timeout, and a `GIT_CEILING_DIRECTORIES` boundary.
+///
+/// The ceiling stops git from reading configuration or attributes from a repository above
+/// `ceiling` when the caller works inside an unrelated temporary directory.
+pub(crate) fn run_git_raw_with_ceiling<I, S>(
+    cwd: Option<&Path>,
+    args: I,
+    timeout: Duration,
+    ceiling: Option<&Path>,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_raw_full(cwd, args, timeout, false, ceiling)
 }
 
 /// Runs `git` with explicit arguments, timeout, and optional `file://` protocol allowance.
@@ -375,6 +392,20 @@ pub(crate) fn run_git_raw_with_protocol<I, S>(
     args: I,
     timeout: Duration,
     allow_file: bool,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_raw_full(cwd, args, timeout, allow_file, None)
+}
+
+fn run_git_raw_full<I, S>(
+    cwd: Option<&Path>,
+    args: I,
+    timeout: Duration,
+    allow_file: bool,
+    ceiling: Option<&Path>,
 ) -> Result<GitOutput, GitError>
 where
     I: IntoIterator<Item = S>,
@@ -394,6 +425,9 @@ where
     let mut cmd = Command::new("git");
     for var in GIT_ENV_OVERRIDES_TO_REMOVE {
         cmd.env_remove(var);
+    }
+    if let Some(ceiling) = ceiling {
+        cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
     }
     cmd.args(&arg_list)
         .env("GIT_TERMINAL_PROMPT", "0")

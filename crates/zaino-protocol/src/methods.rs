@@ -602,6 +602,9 @@ pub struct PackagesUpdateResult {
 pub struct PackagesRemoveParams {
     /// Installed package name to remove.
     pub name: String,
+    /// Remove modified or unverified skills instead of refusing.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Result returned by `packages.remove`.

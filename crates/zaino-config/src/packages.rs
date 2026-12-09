@@ -115,6 +115,11 @@ pub struct PackageSkill {
     /// Whether `license_file` was copied from the repository root rather than `upstream_path`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub license_from_root: bool,
+    /// SHA-256 of the vendored skill tree recorded when the package was added or updated.
+    ///
+    /// Older manifests omit this field; such skills are treated as unverified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
 }
 
 #[expect(
@@ -211,6 +216,12 @@ impl PackageManifest {
                     reason: "cannot be empty",
                 });
             }
+            if has_unsafe_inline_text(&skill.upstream_path) {
+                return Err(PackageManifestError::InvalidField {
+                    field: "skills.upstream_path",
+                    reason: "must not contain control characters or backticks",
+                });
+            }
             if let Some(license_file) = &skill.license_file
                 && !is_relative_normal_path(license_file)
             {
@@ -222,6 +233,11 @@ impl PackageManifest {
         }
         Ok(())
     }
+}
+
+/// Returns `true` when `value` contains characters that break rendered inline code.
+fn has_unsafe_inline_text(value: &str) -> bool {
+    value.chars().any(|c| c.is_control() || c == '`')
 }
 
 /// Accepts only paths made of normal components, checked for `/` and `\` separators on every OS.
@@ -416,6 +432,44 @@ pub struct ThirdPartyNoticeEntry {
     pub license_texts: Vec<(String, String)>,
 }
 
+/// Returns the length of the longest backtick run inside `text`.
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0;
+    let mut current = 0;
+    for byte in text.bytes() {
+        if byte == b'`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    longest
+}
+
+/// Returns a backtick code fence longer than any backtick run inside `text`.
+///
+/// This keeps license text that contains its own fences from closing the outer block.
+fn code_fence(text: &str) -> String {
+    "`".repeat(longest_backtick_run(text).max(2) + 1)
+}
+
+/// Renders `value` as inline code on a single line.
+///
+/// Control characters are escaped, and the fence grows past any backtick run in the value.
+fn inline_code(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_debug());
+        } else {
+            escaped.push(character);
+        }
+    }
+    let fence = "`".repeat(longest_backtick_run(&escaped) + 1);
+    format!("{fence}{escaped}{fence}")
+}
+
 /// Renders `~/.zaino/THIRD_PARTY_NOTICES.md` deterministically from installed packages.
 pub fn render_third_party_notices(entries: &[ThirdPartyNoticeEntry]) -> String {
     let mut out = String::from(
@@ -427,21 +481,21 @@ pub fn render_third_party_notices(entries: &[ThirdPartyNoticeEntry]) -> String {
         out.push_str("\n## ");
         out.push_str(m.name.as_str());
         out.push('\n');
-        out.push_str("- Repository: `");
-        out.push_str(&m.repo);
-        out.push_str("`\n");
+        out.push_str("- Repository: ");
+        out.push_str(&inline_code(&m.repo));
+        out.push('\n');
         if let Some(git_ref) = &m.git_ref {
-            out.push_str("- Ref: `");
-            out.push_str(git_ref);
-            out.push_str("`\n");
+            out.push_str("- Ref: ");
+            out.push_str(&inline_code(git_ref));
+            out.push('\n');
         }
-        out.push_str("- Commit: `");
-        out.push_str(&m.commit);
-        out.push_str("`\n");
+        out.push_str("- Commit: ");
+        out.push_str(&inline_code(&m.commit));
+        out.push('\n');
         if let Some(license) = &m.license {
-            out.push_str("- License: `");
-            out.push_str(license);
-            out.push_str("`\n");
+            out.push_str("- License: ");
+            out.push_str(&inline_code(license));
+            out.push('\n');
         } else {
             out.push_str("- License: none found\n");
         }
@@ -450,20 +504,24 @@ pub fn render_third_party_notices(entries: &[ThirdPartyNoticeEntry]) -> String {
             if idx > 0 {
                 out.push_str(", ");
             }
-            out.push('`');
-            out.push_str(&skill.name);
-            out.push_str("` (`");
-            out.push_str(&skill.upstream_path);
-            out.push_str("`)");
+            out.push_str(&inline_code(&skill.name));
+            out.push_str(" (");
+            out.push_str(&inline_code(&skill.upstream_path));
+            out.push(')');
         }
         out.push('\n');
 
         for (label, text) in &entry.license_texts {
             out.push_str("\n### ");
             out.push_str(label);
-            out.push_str("\n\n```text\n");
+            out.push_str("\n\n");
+            let fence = code_fence(text);
+            out.push_str(&fence);
+            out.push_str("text\n");
             out.push_str(text.trim_end());
-            out.push_str("\n```\n");
+            out.push('\n');
+            out.push_str(&fence);
+            out.push('\n');
         }
     }
 
@@ -519,8 +577,86 @@ mod tests {
                 upstream_path: ".".to_owned(),
                 license_file: Some(license_file.to_owned()),
                 license_from_root: false,
+                content_hash: None,
             }],
         }
+    }
+
+    #[test]
+    fn validate_rejects_control_characters_and_backticks_in_upstream_path() {
+        for bad in ["skills/a`b", "skills/a\nb", "skills/a\u{1b}b"] {
+            let mut manifest = manifest_with_license("LICENSE");
+            manifest.skills[0].upstream_path = bad.to_owned();
+            assert!(
+                matches!(
+                    manifest.validate(),
+                    Err(PackageManifestError::InvalidField {
+                        field: "skills.upstream_path",
+                        ..
+                    })
+                ),
+                "`{bad}` must be rejected"
+            );
+        }
+        for good in [".", "skills/alpha", "skills/a.b-c_d"] {
+            let mut manifest = manifest_with_license("LICENSE");
+            manifest.skills[0].upstream_path = good.to_owned();
+            assert!(manifest.validate().is_ok(), "`{good}` must be accepted");
+        }
+    }
+
+    #[test]
+    fn notices_render_refs_and_paths_as_single_line_inline_code() {
+        let mut manifest = manifest_with_license("LICENSE");
+        manifest.git_ref = Some("v``1\n### injected".to_owned());
+        manifest.skills[0].upstream_path = "```\n## injected".to_owned();
+        let entry = ThirdPartyNoticeEntry {
+            manifest,
+            license_texts: Vec::new(),
+        };
+
+        let rendered = render_third_party_notices(&[entry]);
+
+        assert!(
+            !rendered.contains("\n### injected"),
+            "newline escaped: {rendered}"
+        );
+        assert!(
+            !rendered.contains("\n## injected"),
+            "newline escaped: {rendered}"
+        );
+        assert!(
+            rendered.contains("```v``1\\n### injected```"),
+            "ref fence must outgrow its backticks: {rendered}"
+        );
+        let path_fence = "`".repeat(4);
+        assert!(
+            rendered.contains(&format!("({path_fence}```\\n## injected{path_fence})")),
+            "path fence must outgrow its backticks: {rendered}"
+        );
+    }
+
+    #[test]
+    fn notices_use_a_fence_longer_than_any_backtick_run_in_the_license_text() {
+        let mut manifest = manifest_with_license("LICENSE");
+        manifest.license = Some("MIT".to_owned());
+        let entry = ThirdPartyNoticeEntry {
+            manifest,
+            license_texts: vec![(
+                "demo".to_owned(),
+                "before\n```\nfenced\n```\nafter\n````\nstill inside\n".to_owned(),
+            )],
+        };
+        let rendered = render_third_party_notices(&[entry]);
+        assert!(
+            rendered
+                .contains("`````text\nbefore\n```\nfenced\n```\nafter\n````\nstill inside\n`````"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("\n````\nstill inside\n````\n"),
+            "shorter fence closed the block:\n{rendered}"
+        );
     }
 
     #[test]

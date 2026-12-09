@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use zaino_config::{detect_license_name, has_embedded_repo_credentials};
 
 use super::PackageError;
@@ -11,6 +12,40 @@ use crate::git::{
     DEFAULT_GIT_TIMEOUT, GitError, GitOutput, format_git_args, is_local_repo, run_git,
     run_git_raw_with_protocol, run_git_with_protocol,
 };
+
+/// Largest single file accepted from an upstream package.
+const MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
+/// Largest total tree accepted for one package read.
+const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
+/// Largest number of files accepted for one package read.
+const MAX_FILE_COUNT: usize = 2000;
+
+/// Read limits applied to one package tree.
+#[derive(Debug, Clone, Copy)]
+struct PackageLimits {
+    blob_bytes: u64,
+    total_bytes: u64,
+    file_count: usize,
+}
+
+impl Default for PackageLimits {
+    fn default() -> Self {
+        Self {
+            blob_bytes: MAX_BLOB_BYTES,
+            total_bytes: MAX_PACKAGE_BYTES,
+            file_count: MAX_FILE_COUNT,
+        }
+    }
+}
+
+/// Which part of a commit `read_tree` inspects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeScope {
+    /// Every blob below the given upstream path.
+    Subtree,
+    /// Only top-level files whose names are license candidates.
+    RootLicenses,
+}
 
 const LICENSE_CANDIDATES: [&str; 9] = [
     "LICENSE",
@@ -31,6 +66,24 @@ pub(super) struct DiscoveredSkill {
     pub(super) local_name: String,
     /// POSIX path inside the upstream repository (`"."` for repository root).
     pub(super) upstream_path: String,
+}
+
+/// Files read from an upstream tree or a vendored skill directory.
+#[derive(Debug, Default)]
+pub(super) struct ReadFiles {
+    /// File contents keyed by relative path.
+    pub(super) files: BTreeMap<PathBuf, Vec<u8>>,
+    /// Symlinked entries that were skipped.
+    pub(super) skipped_symlinks: Vec<String>,
+}
+
+/// Returns the canonical `skills/` directory under `store_root`.
+pub(super) fn store_skills_root(store_root: &Path) -> Result<PathBuf, PackageError> {
+    let canonical = std::fs::canonicalize(store_root).map_err(|source| PackageError::Io {
+        path: store_root.to_path_buf(),
+        source,
+    })?;
+    Ok(canonical.join("skills"))
 }
 
 /// Rejects a user-supplied repo or ref that git could parse as an option.
@@ -301,28 +354,54 @@ pub(super) fn read_tree_files(
     cache_dir: &Path,
     commit: &str,
     upstream_path: &str,
-) -> Result<BTreeMap<PathBuf, Vec<u8>>, PackageError> {
-    let mut args = vec![
-        "ls-tree",
-        "-r",
-        "-z",
-        "--full-tree",
-        "--end-of-options",
+) -> Result<ReadFiles, PackageError> {
+    read_tree(
+        cache_dir,
         commit,
-    ];
-    if upstream_path != "." {
+        Some(upstream_path),
+        TreeScope::Subtree,
+        PackageLimits::default(),
+    )
+}
+
+/// Reads only top-level license candidates at `commit` without walking subdirectories.
+pub(super) fn read_root_license_files(
+    cache_dir: &Path,
+    commit: &str,
+) -> Result<ReadFiles, PackageError> {
+    read_tree(
+        cache_dir,
+        commit,
+        None,
+        TreeScope::RootLicenses,
+        PackageLimits::default(),
+    )
+}
+
+fn read_tree(
+    cache_dir: &Path,
+    commit: &str,
+    upstream_path: Option<&str>,
+    scope: TreeScope,
+    limits: PackageLimits,
+) -> Result<ReadFiles, PackageError> {
+    let mut args = vec!["ls-tree"];
+    if scope == TreeScope::Subtree {
+        args.push("-r");
+    }
+    args.extend(["-l", "-z", "--full-tree", "--end-of-options", commit]);
+    if let Some(path) = upstream_path.filter(|path| *path != ".") {
         args.push("--");
-        args.push(upstream_path);
+        args.push(path);
     }
 
     let output = run_git(Some(cache_dir), args)?;
-    let prefix = if upstream_path == "." {
-        String::new()
-    } else {
-        format!("{}/", upstream_path.trim_matches('/'))
-    };
+    let prefix = upstream_path
+        .filter(|path| *path != ".")
+        .map_or_default(|path| format!("{}/", path.trim_matches('/')));
 
-    let mut files = BTreeMap::new();
+    let mut read = ReadFiles::default();
+    let mut total_bytes = 0_u64;
     for record in output.stdout.split(|b| *b == 0) {
         if record.is_empty() {
             continue;
@@ -339,11 +418,7 @@ pub(super) fn read_tree_files(
         let Some(blob_sha) = parts.next() else {
             continue;
         };
-        if matches!(mode, "120000" | "160000") || obj_type != Some("blob") {
-            continue;
-        }
-
-        validate_tree_path(raw_path)?;
+        let size = parts.next().and_then(|value| value.parse::<u64>().ok());
 
         let rel_str = if prefix.is_empty() {
             raw_path
@@ -355,13 +430,75 @@ pub(super) fn read_tree_files(
         if rel_str.is_empty() {
             continue;
         }
+        if scope == TreeScope::RootLicenses
+            && (raw_path.contains('/') || !is_license_candidate(raw_path))
+        {
+            continue;
+        }
+
+        if mode == "120000" {
+            read.skipped_symlinks.push(rel_str.to_owned());
+            continue;
+        }
+        if mode == "160000" || obj_type != Some("blob") {
+            continue;
+        }
+
+        validate_tree_path(raw_path)?;
         validate_tree_path(rel_str)?;
 
+        let Some(size) = size else {
+            return Err(PackageError::MissingTreeSize {
+                path: rel_str.to_owned(),
+            });
+        };
+        check_blob_size(rel_str, size, limits)?;
+        total_bytes = check_total_size(total_bytes, size, limits)?;
+        check_file_count(read.files.len(), limits)?;
+
         let blob = run_git(Some(cache_dir), ["cat-file", "blob", blob_sha])?;
-        files.insert(PathBuf::from(rel_str), blob.stdout);
+        read.files.insert(PathBuf::from(rel_str), blob.stdout);
     }
 
-    Ok(files)
+    Ok(read)
+}
+
+fn is_license_candidate(name: &str) -> bool {
+    LICENSE_CANDIDATES
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(name))
+}
+
+fn check_blob_size(path: &str, size: u64, limits: PackageLimits) -> Result<(), PackageError> {
+    if size > limits.blob_bytes {
+        return Err(PackageError::BlobTooLarge {
+            path: path.to_owned(),
+            size,
+            limit: limits.blob_bytes,
+        });
+    }
+    Ok(())
+}
+
+fn check_total_size(total: u64, size: u64, limits: PackageLimits) -> Result<u64, PackageError> {
+    let total = total.saturating_add(size);
+    if total > limits.total_bytes {
+        return Err(PackageError::PackageTooLarge {
+            size: total,
+            limit: limits.total_bytes,
+        });
+    }
+    Ok(total)
+}
+
+fn check_file_count(count: usize, limits: PackageLimits) -> Result<(), PackageError> {
+    if count >= limits.file_count {
+        return Err(PackageError::TooManyFiles {
+            count: count + 1,
+            limit: limits.file_count,
+        });
+    }
+    Ok(())
 }
 
 /// Discovers all directories containing `SKILL.md` inside `repo_dir`.
@@ -419,6 +556,11 @@ fn collect_skill_dirs(
                 .collect::<Vec<_>>()
                 .join("/")
         };
+        if upstream_path.chars().any(|c| c.is_control() || c == '`') {
+            return Err(PackageError::UnsafeUpstreamPath {
+                path: upstream_path,
+            });
+        }
         let local_name = if upstream_path == "." {
             package_name.to_owned()
         } else {
@@ -559,6 +701,13 @@ fn find_license_in_dir(dir: &Path) -> Result<Option<(String, Vec<u8>)>, PackageE
 
     for candidate in LICENSE_CANDIDATES {
         if let Some((actual_name, path)) = files.get(&candidate.to_ascii_lowercase()) {
+            let size = std::fs::metadata(path)
+                .map_err(|source| PackageError::Io {
+                    path: path.clone(),
+                    source,
+                })?
+                .len();
+            check_blob_size(actual_name.as_str(), size, PackageLimits::default())?;
             let bytes = std::fs::read(path).map_err(|source| PackageError::Io {
                 path: path.clone(),
                 source,
@@ -586,34 +735,42 @@ pub(super) fn ensure_not_symlink(path: &Path) -> Result<bool, PackageError> {
 }
 
 /// Reads all files under `dir` recursively (excluding `.git` and symlinks) keyed by relative path.
-pub(super) fn read_dir_files(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PackageError> {
-    let mut out = BTreeMap::new();
+///
+/// Every real path must stay under one of `allowed_roots` after canonicalization.
+pub(super) fn read_dir_files(
+    dir: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<ReadFiles, PackageError> {
+    let mut read = ReadFiles::default();
     if !ensure_not_symlink(dir)? {
-        return Ok(out);
+        return Ok(read);
     }
     let canon_dir = std::fs::canonicalize(dir).map_err(|source| PackageError::Io {
         path: dir.to_path_buf(),
         source,
     })?;
-    if let Some(parent) = dir.parent() {
-        let canon_parent = std::fs::canonicalize(parent).map_err(|source| PackageError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        if !canon_dir.starts_with(&canon_parent) {
-            return Err(PackageError::UnsafeTreePath {
-                path: dir.display().to_string(),
-            });
-        }
+    if !allowed_roots.iter().any(|root| canon_dir.starts_with(root)) {
+        return Err(PackageError::UnsafeTreePath {
+            path: dir.display().to_string(),
+        });
     }
-    collect_dir_files(&canon_dir, &canon_dir, &mut out)?;
-    Ok(out)
+    let mut total_bytes = 0_u64;
+    collect_dir_files(
+        &canon_dir,
+        &canon_dir,
+        allowed_roots,
+        &mut read,
+        &mut total_bytes,
+    )?;
+    Ok(read)
 }
 
 fn collect_dir_files(
     root: &Path,
     current: &Path,
-    out: &mut BTreeMap<PathBuf, Vec<u8>>,
+    allowed_roots: &[PathBuf],
+    read: &mut ReadFiles,
+    total_bytes: &mut u64,
 ) -> Result<(), PackageError> {
     let entries = std::fs::read_dir(current).map_err(|source| PackageError::Io {
         path: current.to_path_buf(),
@@ -633,21 +790,58 @@ fn collect_dir_files(
             path: path.clone(),
             source,
         })?;
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
         if file_type.is_symlink() {
+            read.skipped_symlinks.push(rel.display().to_string());
             continue;
         }
         if file_type.is_dir() {
-            collect_dir_files(root, &path, out)?;
+            let canon_path = std::fs::canonicalize(&path).map_err(|source| PackageError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if !allowed_roots
+                .iter()
+                .any(|allowed| canon_path.starts_with(allowed))
+            {
+                return Err(PackageError::UnsafeTreePath {
+                    path: rel.display().to_string(),
+                });
+            }
+            collect_dir_files(root, &canon_path, allowed_roots, read, total_bytes)?;
         } else if file_type.is_file() {
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            let size = entry
+                .metadata()
+                .map_err(|source| PackageError::Io {
+                    path: path.clone(),
+                    source,
+                })?
+                .len();
+            let rel_str = rel.to_string_lossy();
+            check_blob_size(&rel_str, size, PackageLimits::default())?;
+            *total_bytes = check_total_size(*total_bytes, size, PackageLimits::default())?;
+            check_file_count(read.files.len(), PackageLimits::default())?;
             let bytes = std::fs::read(&path).map_err(|source| PackageError::Io {
                 path: path.clone(),
                 source,
             })?;
-            out.insert(rel, bytes);
+            read.files.insert(rel, bytes);
         }
     }
     Ok(())
+}
+
+/// Hashes a skill tree deterministically for package ownership checks.
+pub(super) fn content_hash(files: &BTreeMap<PathBuf, Vec<u8>>) -> String {
+    let mut hasher = Sha256::new();
+    for (rel, bytes) in files {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        hasher.update((rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    format!("sha256:{:x}", hasher.finalize())
 }
 
 /// Writes `files` into `dest_dir`, creating parent directories as needed.
@@ -746,6 +940,65 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn read_dir_files_rejects_paths_outside_allowed_roots_through_symlinked_parent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = temp.path().join("store");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(store.join("skills")).expect("store skills");
+        std::fs::create_dir_all(outside.join("sub")).expect("outside sub");
+        std::fs::write(outside.join("sub/secret.txt"), "secret").expect("secret");
+        std::fs::remove_dir(store.join("skills")).expect("remove skills dir");
+        std::os::unix::fs::symlink(&outside, store.join("skills")).expect("symlink skills");
+
+        let allowed = store_skills_root(&store).expect("allowed root");
+        let escaped = store.join("skills/sub");
+        assert!(
+            matches!(
+                read_dir_files(&escaped, &[allowed]),
+                Err(PackageError::UnsafeTreePath { .. })
+            ),
+            "a directory behind a symlinked `skills/` must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_dir_files_skips_and_reports_symlinks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("skills");
+        std::fs::create_dir_all(&root).expect("skills dir");
+        std::fs::write(root.join("SKILL.md"), "body").expect("skill");
+        std::fs::write(temp.path().join("outside.txt"), "secret").expect("outside");
+        std::os::unix::fs::symlink(temp.path().join("outside.txt"), root.join("leak.txt"))
+            .expect("symlink");
+
+        let allowed = std::fs::canonicalize(&root).expect("canonical root");
+        let read = read_dir_files(&root, &[allowed]).expect("read files");
+        assert_eq!(read.files.len(), 1);
+        assert!(read.files.contains_key(Path::new("SKILL.md")));
+        assert_eq!(read.skipped_symlinks, vec!["leak.txt".to_owned()]);
+    }
+
+    #[test]
+    fn read_dir_files_rejects_oversized_blobs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("skill");
+        std::fs::create_dir_all(&root).expect("skill dir");
+        let oversized = usize::try_from(MAX_BLOB_BYTES + 1).expect("limit fits usize");
+        std::fs::write(root.join("big.bin"), vec![0_u8; oversized]).expect("big file");
+
+        let allowed = std::fs::canonicalize(&root).expect("canonical root");
+        assert!(matches!(
+            read_dir_files(&root, &[allowed]),
+            Err(PackageError::BlobTooLarge {
+                limit: MAX_BLOB_BYTES,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn write_tree_files_rejects_ntfs_and_hfs_git_aliases() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -754,6 +1007,153 @@ mod tests {
         assert!(matches!(
             write_tree_files(dir.path(), &files),
             Err(PackageError::UnsafeTreePath { .. })
+        ));
+    }
+
+    fn commit_fixture(dir: &Path, files: &[(&str, &[u8])]) -> String {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Zaino Test")
+                .env("GIT_AUTHOR_EMAIL", "test@zaino.local")
+                .env("GIT_COMMITTER_NAME", "Zaino Test")
+                .env("GIT_COMMITTER_EMAIL", "test@zaino.local")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init", "--initial-branch=main"]);
+        for (rel, bytes) in files {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+            std::fs::write(&path, bytes).expect("write fixture file");
+        }
+        run(&["add", "-A"]);
+        run(&["commit", "-m", "fixture"]);
+        run(&["rev-parse", "HEAD"])
+    }
+
+    fn small_limits(blob_bytes: u64, total_bytes: u64, file_count: usize) -> PackageLimits {
+        PackageLimits {
+            blob_bytes,
+            total_bytes,
+            file_count,
+        }
+    }
+
+    #[test]
+    fn read_tree_files_applies_limits_to_the_skill_subtree() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path();
+        let commit = commit_fixture(
+            dir,
+            &[
+                ("skills/alpha/SKILL.md", b"body"),
+                ("skills/alpha/big.txt", b"12345"),
+                ("skills/alpha/other.txt", b"1234"),
+            ],
+        );
+
+        assert!(matches!(
+            read_tree(
+                dir,
+                &commit,
+                Some("skills/alpha"),
+                TreeScope::Subtree,
+                small_limits(4, 1000, 100),
+            ),
+            Err(PackageError::BlobTooLarge { limit: 4, .. })
+        ));
+        assert!(matches!(
+            read_tree(
+                dir,
+                &commit,
+                Some("skills/alpha"),
+                TreeScope::Subtree,
+                small_limits(100, 8, 100),
+            ),
+            Err(PackageError::PackageTooLarge { limit: 8, .. })
+        ));
+        assert!(matches!(
+            read_tree(
+                dir,
+                &commit,
+                Some("skills/alpha"),
+                TreeScope::Subtree,
+                small_limits(100, 1000, 2),
+            ),
+            Err(PackageError::TooManyFiles { count: 3, limit: 2 })
+        ));
+        let read = read_tree(
+            dir,
+            &commit,
+            Some("skills/alpha"),
+            TreeScope::Subtree,
+            PackageLimits::default(),
+        )
+        .expect("read subtree");
+        assert_eq!(read.files.len(), 3);
+    }
+
+    #[test]
+    fn read_root_license_files_ignores_nested_and_unrelated_top_level_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path();
+        let commit = commit_fixture(
+            dir,
+            &[
+                ("LICENSE", b"MIT"),
+                ("README.md", b"readme"),
+                ("skills/alpha/LICENSE", b"nested"),
+                ("skills/alpha/SKILL.md", b"body"),
+            ],
+        );
+
+        let read = read_tree(
+            dir,
+            &commit,
+            None,
+            TreeScope::RootLicenses,
+            small_limits(100, 1000, 1),
+        )
+        .expect("read root licenses");
+        assert_eq!(read.files.len(), 1);
+        assert_eq!(
+            read.files.get(Path::new("LICENSE")).map(Vec::as_slice),
+            Some(&b"MIT"[..])
+        );
+    }
+
+    #[test]
+    fn discover_skills_rejects_backticks_in_upstream_paths() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let skill_dir = temp.path().join("skills").join("bad`name");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        std::fs::write(skill_dir.join("SKILL.md"), "body").expect("skill file");
+
+        assert!(matches!(
+            discover_skills(temp.path(), "pkg"),
+            Err(PackageError::UnsafeUpstreamPath { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_skills_rejects_control_characters_in_upstream_paths() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let skill_dir = temp.path().join("skills").join("bad\nname");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        std::fs::write(skill_dir.join("SKILL.md"), "body").expect("skill file");
+
+        assert!(matches!(
+            discover_skills(temp.path(), "pkg"),
+            Err(PackageError::UnsafeUpstreamPath { .. })
         ));
     }
 }

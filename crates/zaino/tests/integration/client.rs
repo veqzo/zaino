@@ -42,9 +42,17 @@ async fn mock_daemon_client_supports_offline_and_notifications() -> anyhow::Resu
 #[tokio::test]
 async fn launch_reports_spawn_error_when_daemon_binary_is_missing() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
+    let data_dir = tmp.path().join("data");
+    write_token(&data_dir)?;
+
+    // A free port with nothing listening makes the first connect fail with ConnectionRefused.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let bind_addr = listener.local_addr()?;
+    drop(listener);
+
     let config = DaemonLaunchConfig {
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        data_dir: tmp.path().to_path_buf(),
+        bind_addr,
+        data_dir,
         daemon_bin: Some(tmp.path().join("missing-zaino-daemon")),
         startup_timeout: Duration::from_millis(50),
         env_overrides: Vec::new(),
@@ -52,6 +60,47 @@ async fn launch_reports_spawn_error_when_daemon_binary_is_missing() -> anyhow::R
 
     let result = connect_or_launch(&config).await;
     assert!(matches!(result, Err(DaemonLaunchError::Spawn { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_returns_non_refused_connect_errors_instead_of_spawning() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let data_dir = tmp.path().join("data");
+    write_token(&data_dir)?;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let bind_addr = listener.local_addr()?;
+    let _accept = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            drop(stream);
+        }
+    });
+
+    let config = DaemonLaunchConfig {
+        bind_addr,
+        data_dir,
+        daemon_bin: Some(tmp.path().join("missing-zaino-daemon")),
+        startup_timeout: Duration::from_millis(50),
+        env_overrides: Vec::new(),
+    };
+
+    let result = connect_or_launch(&config).await;
+    assert!(matches!(result, Err(DaemonLaunchError::Client(_))));
+    Ok(())
+}
+
+fn write_token(data_dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join("auth-token");
+    std::fs::write(&path, "client-it-token")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
     Ok(())
 }
 

@@ -1,8 +1,11 @@
 //! On-demand local `zaino-daemon` launcher and lifecycle guard.
 
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use directories::ProjectDirs;
@@ -17,6 +20,9 @@ pub const DEFAULT_DAEMON_PORT: u16 = 7432;
 pub const ENV_DAEMON_BIN: &str = "ZAINO_DAEMON_BIN";
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const STDERR_TAIL_LINES: usize = 40;
+
+type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
 /// Configuration for connecting to or auto-starting the local `zaino-daemon`.
 #[derive(Debug, Clone)]
@@ -71,10 +77,12 @@ pub enum DaemonLaunchError {
         source: std::io::Error,
     },
     /// Spawned `zaino-daemon` exited before becoming ready.
-    #[error("zaino-daemon exited before becoming ready (status: {status})")]
+    #[error("zaino-daemon exited before becoming ready (status: {status}){stderr}")]
     ExitedEarly {
         /// Child process exit status description.
         status: String,
+        /// Tail of the child's stderr, formatted for display.
+        stderr: String,
     },
     /// Waiting on the spawned `zaino-daemon` child failed.
     #[error("failed to wait for the zaino-daemon child process: {source}")]
@@ -84,12 +92,14 @@ pub enum DaemonLaunchError {
         source: std::io::Error,
     },
     /// Spawned `zaino-daemon` did not become reachable before `startup_timeout`.
-    #[error("timed out waiting for zaino-daemon on {addr} ({last_error})")]
+    #[error("timed out waiting for zaino-daemon on {addr} ({last_error}){stderr}")]
     StartupTimeout {
         /// Target bind address.
         addr: SocketAddr,
         /// Last connection error observed while polling.
         last_error: String,
+        /// Tail of the child's stderr, formatted for display.
+        stderr: String,
     },
     /// Failed to connect to an already-running Daemon.
     #[error(transparent)]
@@ -145,16 +155,26 @@ pub async fn connect_or_launch(
     config: &DaemonLaunchConfig,
 ) -> Result<LaunchedDaemon, DaemonLaunchError> {
     let token_path = config.token_path();
-    if token_path.exists()
-        && let Ok((client, init)) =
-            WsDaemonClient::connect_with_token_file(config.bind_addr, &token_path).await
-    {
-        tracing::info!(addr = %config.bind_addr, "connected to running zaino-daemon");
-        return Ok(LaunchedDaemon {
-            client,
-            init,
-            process: None,
-        });
+    if token_path.exists() {
+        match WsDaemonClient::connect_with_token_file(config.bind_addr, &token_path).await {
+            Ok((client, init)) => {
+                tracing::info!(addr = %config.bind_addr, "connected to running zaino-daemon");
+                return Ok(LaunchedDaemon {
+                    client,
+                    init,
+                    process: None,
+                });
+            }
+            Err(DaemonClientError::ConnectIo { source, .. })
+                if source.kind() == std::io::ErrorKind::ConnectionRefused =>
+            {
+                tracing::debug!(
+                    addr = %config.bind_addr,
+                    "no zaino-daemon listening; auto-starting"
+                );
+            }
+            Err(err) => return Err(DaemonLaunchError::Client(err)),
+        }
     }
 
     let bin = resolve_daemon_binary(config.daemon_bin.as_deref());
@@ -164,15 +184,19 @@ pub async fn connect_or_launch(
     cmd.args(["serve", "--bind", &config.bind_addr.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     for (k, v) in &config.env_overrides {
         cmd.env(k, v);
     }
 
-    let child = cmd.spawn().map_err(|source| DaemonLaunchError::Spawn {
+    let mut child = cmd.spawn().map_err(|source| DaemonLaunchError::Spawn {
         bin: bin.display().to_string(),
         source,
     })?;
+    let stderr_tail = child
+        .stderr
+        .take()
+        .map_or_else(StderrTail::default, capture_stderr_tail);
     let mut managed = ManagedDaemonProcess::new(child);
 
     let deadline = Instant::now() + config.startup_timeout;
@@ -185,6 +209,7 @@ pub async fn connect_or_launch(
                     drop(managed.child.take());
                     return Err(DaemonLaunchError::ExitedEarly {
                         status: status.to_string(),
+                        stderr: format_stderr_tail(&stderr_tail),
                     });
                 }
                 Ok(None) => {}
@@ -213,7 +238,43 @@ pub async fn connect_or_launch(
     Err(DaemonLaunchError::StartupTimeout {
         addr: config.bind_addr,
         last_error,
+        stderr: format_stderr_tail(&stderr_tail),
     })
+}
+
+fn capture_stderr_tail(stderr: ChildStderr) -> StderrTail {
+    let tail: StderrTail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
+    let sink = Arc::clone(&tail);
+
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let mut guard = sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() == STDERR_TAIL_LINES {
+                guard.pop_front();
+            }
+            guard.push_back(line);
+        }
+    });
+
+    tail
+}
+
+fn format_stderr_tail(tail: &StderrTail) -> String {
+    let guard = tail
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nDaemon stderr:\n{}",
+        guard.iter().cloned().collect::<Vec<_>>().join("\n")
+    )
 }
 
 fn resolve_daemon_binary(explicit: Option<&Path>) -> PathBuf {

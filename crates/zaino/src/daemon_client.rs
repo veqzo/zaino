@@ -64,13 +64,22 @@ pub enum DaemonClientError {
         /// Observed Unix permission bits.
         mode: u32,
     },
-    /// Failed to construct or connect the WebSocket request.
+    /// Failed to construct the WebSocket request or complete the handshake.
     #[error("failed to connect to Daemon WebSocket `{url}`: {detail}")]
     Connect {
         /// Target WebSocket URL.
         url: String,
         /// Connection failure description.
         detail: String,
+    },
+    /// Failed to open the TCP connection to the Daemon.
+    #[error("failed to connect to Daemon WebSocket `{url}`: {source}")]
+    ConnectIo {
+        /// Target WebSocket URL.
+        url: String,
+        /// Underlying TCP I/O error.
+        #[source]
+        source: std::io::Error,
     },
     /// WebSocket connection or RPC call timed out.
     #[error("Daemon RPC `{operation}` timed out")]

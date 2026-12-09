@@ -152,9 +152,15 @@ impl WsDaemonClient {
             .map_err(|_| DaemonClientError::Timeout {
                 operation: "websocket.connect".to_owned(),
             })?
-            .map_err(|err| DaemonClientError::Connect {
-                url: url.clone(),
-                detail: err.to_string(),
+            .map_err(|err| match err {
+                tokio_tungstenite::tungstenite::Error::Io(source) => DaemonClientError::ConnectIo {
+                    url: url.clone(),
+                    source,
+                },
+                other => DaemonClientError::Connect {
+                    url: url.clone(),
+                    detail: other.to_string(),
+                },
             })?;
 
         let (tx, rx) = mpsc::channel::<OutboundCommand>(64);

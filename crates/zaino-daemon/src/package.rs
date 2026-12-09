@@ -746,12 +746,11 @@ pub fn remove_package(
             if !skill_dir.exists() {
                 continue;
             }
-            let matches = match (
-                &skill.content_hash,
-                read_dir_files(&skill_dir, &allowed_roots),
-            ) {
-                (Some(expected), Ok(read)) => content_hash(&read.files) == *expected,
-                _ => false,
+            let matches = match &skill.content_hash {
+                Some(expected) => {
+                    content_hash(&read_dir_files(&skill_dir, &allowed_roots)?.files) == *expected
+                }
+                None => false,
             };
             if matches {
                 continue;

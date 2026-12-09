@@ -582,6 +582,54 @@ fn package_add_rejects_an_oversized_upstream_blob() {
 }
 
 #[test]
+fn package_remove_propagates_read_errors_instead_of_reporting_a_hash_mismatch() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("grow-pack");
+    fixture.write_file(
+        "skills/grow/SKILL.md",
+        "---\nname: grow\ndescription: Grow\n---\n\nv1\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let skill_dir = home.path().join(".zaino/skills/grow");
+    fs::write(
+        skill_dir.join("too-big.bin"),
+        vec![b'x'; 5 * 1024 * 1024 + 1],
+    )
+    .expect("write oversized file");
+
+    let refused = daemon_cmd(&home)
+        .args(["package", "remove", "grow-pack"])
+        .output()
+        .expect("run package remove");
+    assert!(!refused.status.success());
+    let err = stderr_text(&refused);
+    assert!(
+        err.contains("exceeds the 5242880-byte limit"),
+        "expected the size error, got: {err}"
+    );
+    assert!(!err.contains("content hash mismatch"), "stderr: {err}");
+
+    let forced = daemon_cmd(&home)
+        .args(["package", "remove", "grow-pack", "--force"])
+        .output()
+        .expect("run package remove with --force");
+    assert!(forced.status.success(), "stderr: {}", stderr_text(&forced));
+}
+
+#[test]
 fn package_add_and_update_ignore_monorepo_content_outside_the_skill_directory() {
     let home = TempDir::new().expect("create home dir");
     init_daemon(&home);

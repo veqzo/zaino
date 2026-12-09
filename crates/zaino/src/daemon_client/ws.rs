@@ -14,18 +14,21 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use zaino_protocol::{
     ClientCapabilities, ConfigChangedNotification, ConfigListParams, ConfigListResult,
     ConfigReadParams, ConfigReadResult, DaemonRestartResult, DaemonStatusResult, InitializeParams,
     InitializeResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS,
-    METHOD_INITIALIZE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN,
-    METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED,
-    PackagesChangedNotification, ProtocolVersion, RequestId, SettingsGetResult,
-    SettingsUpdateParams, SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
+    MAX_FRAME_SIZE_BYTES, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_DAEMON_RESTART,
+    METHOD_DAEMON_STATUS, METHOD_INITIALIZE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
+    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
+    NOTIFY_SYNC_STATUS_CHANGED, PackagesChangedNotification, ProtocolVersion, RequestId,
+    SettingsGetResult, SettingsUpdateParams, SyncRunResult, SyncStatusChangedNotification,
+    SyncStatusResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -85,6 +88,9 @@ enum OutboundCommand {
         payload: String,
         reply: oneshot::Sender<Result<Value, DaemonClientError>>,
     },
+    Cancel {
+        id: i64,
+    },
     Shutdown,
 }
 
@@ -94,7 +100,6 @@ pub struct WsDaemonClient {
     next_id: AtomicI64,
     tx: mpsc::Sender<OutboundCommand>,
     notifications: broadcast::Sender<DaemonNotification>,
-    io_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl fmt::Debug for WsDaemonClient {
@@ -107,10 +112,9 @@ impl fmt::Debug for WsDaemonClient {
 
 impl Drop for WsDaemonClient {
     fn drop(&mut self) {
+        // Let the I/O loop send a close frame and release the socket. It exits on Shutdown,
+        // or when the channel closes after this sender drops.
         drop(self.tx.try_send(OutboundCommand::Shutdown));
-        if let Some(handle) = self.io_task.take() {
-            handle.abort();
-        }
     }
 }
 
@@ -137,43 +141,48 @@ impl WsDaemonClient {
                     url: url.clone(),
                     detail: err.to_string(),
                 })?;
-        let auth_header =
+        let mut auth_header: tokio_tungstenite::tungstenite::http::HeaderValue =
             format!("Bearer {}", token.trim())
                 .parse()
                 .map_err(|_| DaemonClientError::Connect {
                     url: url.clone(),
                     detail: "invalid Bearer authorization header".to_owned(),
                 })?;
-        req.headers_mut()
-            .insert(http::header::AUTHORIZATION, auth_header);
+        auth_header.set_sensitive(true);
+        req.headers_mut().insert(AUTHORIZATION, auth_header);
 
-        let (ws_stream, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(req))
-            .await
-            .map_err(|_| DaemonClientError::Timeout {
-                operation: "websocket.connect".to_owned(),
-            })?
-            .map_err(|err| match err {
-                tokio_tungstenite::tungstenite::Error::Io(source) => DaemonClientError::ConnectIo {
-                    url: url.clone(),
-                    source,
-                },
-                other => DaemonClientError::Connect {
-                    url: url.clone(),
-                    detail: other.to_string(),
-                },
-            })?;
+        let ws_config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_FRAME_SIZE_BYTES))
+            .max_frame_size(Some(MAX_FRAME_SIZE_BYTES));
+        let (ws_stream, _) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_async_with_config(req, Some(ws_config), false),
+        )
+        .await
+        .map_err(|_| DaemonClientError::Timeout {
+            operation: "websocket.connect".to_owned(),
+        })?
+        .map_err(|err| match err {
+            tokio_tungstenite::tungstenite::Error::Io(source) => DaemonClientError::ConnectIo {
+                url: url.clone(),
+                source,
+            },
+            other => DaemonClientError::Connect {
+                url: url.clone(),
+                detail: other.to_string(),
+            },
+        })?;
 
         let (tx, rx) = mpsc::channel::<OutboundCommand>(64);
         let (notif_tx, _) = broadcast::channel::<DaemonNotification>(NOTIFICATION_CAPACITY);
         let notif_tx_bg = notif_tx.clone();
-        let io_task = tokio::spawn(run_ws_loop(ws_stream, rx, notif_tx_bg));
+        drop(tokio::spawn(run_ws_loop(ws_stream, rx, notif_tx_bg)));
 
         let client = Self {
             addr,
             next_id: AtomicI64::new(1),
             tx,
             notifications: notif_tx,
-            io_task: Some(io_task),
         };
 
         let init = client.initialize().await?;
@@ -215,14 +224,18 @@ impl WsDaemonClient {
                 detail: "WebSocket client loop is closed".to_owned(),
             })?;
 
-        let value = tokio::time::timeout(RPC_TIMEOUT, reply_rx)
-            .await
-            .map_err(|_| DaemonClientError::Timeout {
-                operation: method.to_owned(),
-            })?
-            .map_err(|_| DaemonClientError::Transport {
+        let value = if let Ok(reply) = tokio::time::timeout(RPC_TIMEOUT, reply_rx).await {
+            reply.map_err(|_| DaemonClientError::Transport {
                 detail: "WebSocket connection closed before RPC response".to_owned(),
-            })??;
+            })??
+        } else {
+            if let Err(err) = self.tx.try_send(OutboundCommand::Cancel { id }) {
+                tracing::debug!(error = %err, id, "failed to cancel timed-out RPC");
+            }
+            return Err(DaemonClientError::Timeout {
+                operation: method.to_owned(),
+            });
+        };
 
         Ok(serde_json::from_value(value)?)
     }
@@ -310,6 +323,9 @@ async fn run_ws_loop(
                             break;
                         }
                     }
+                    Some(OutboundCommand::Cancel { id }) => {
+                        drop(pending.remove(&id));
+                    }
                     Some(OutboundCommand::Shutdown) | None => {
                         requested_shutdown = true;
                         drop(sink.close().await);
@@ -373,52 +389,84 @@ fn handle_text_frame(
     };
 
     if raw.get("id").is_some() {
-        let Ok(resp) = serde_json::from_value::<JsonRpcResponse>(raw) else {
-            tracing::warn!("ignoring invalid JSON-RPC response frame from Daemon");
+        let resp = match serde_json::from_value::<JsonRpcResponse>(raw) {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::warn!(error = %err, "ignoring invalid JSON-RPC response frame from Daemon");
+                return;
+            }
+        };
+        let Some(RequestId::Number(id)) = resp.id else {
+            tracing::debug!(id = ?resp.id, "ignoring response with an unusable request id");
             return;
         };
-        if let Some(RequestId::Number(id)) = resp.id
-            && let Some(waiter) = pending.remove(&id)
-        {
-            let outcome = if let Some(err) = resp.error {
-                Err(DaemonClientError::Rpc {
-                    code: err.code,
-                    message: err.message,
-                })
-            } else if let Some(result) = resp.result {
-                Ok(result)
-            } else {
-                Err(DaemonClientError::MissingResult {
-                    method: format!("id:{id}"),
-                })
-            };
-            drop(waiter.send(outcome));
-        }
+        let Some(waiter) = pending.remove(&id) else {
+            tracing::debug!(id, "ignoring response for an unknown or timed-out request");
+            return;
+        };
+        let outcome = if let Some(err) = resp.error {
+            Err(DaemonClientError::Rpc {
+                code: err.code,
+                message: err.message,
+            })
+        } else if let Some(result) = resp.result {
+            Ok(result)
+        } else {
+            Err(DaemonClientError::MissingResult {
+                method: format!("id:{id}"),
+            })
+        };
+        drop(waiter.send(outcome));
         return;
     }
 
-    if let Ok(notif) = serde_json::from_value::<JsonRpcNotification>(raw)
-        && let Some(parsed) = parse_notification(notif)
-    {
-        drop(notif_tx.send(parsed));
+    match serde_json::from_value::<JsonRpcNotification>(raw) {
+        Ok(notif) => {
+            if let Some(parsed) = parse_notification(notif) {
+                drop(notif_tx.send(parsed));
+            }
+        }
+        Err(err) => tracing::warn!(error = %err, "ignoring invalid JSON-RPC notification frame"),
     }
 }
 
 fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> {
-    let params = notif.params?;
+    let Some(params) = notif.params else {
+        tracing::debug!(method = %notif.method, "ignoring notification without params");
+        return None;
+    };
     match notif.method.as_str() {
-        NOTIFY_CONFIG_CHANGED => serde_json::from_value::<ConfigChangedNotification>(params)
-            .ok()
-            .map(DaemonNotification::ConfigChanged),
-        NOTIFY_SYNC_STATUS_CHANGED => {
-            serde_json::from_value::<SyncStatusChangedNotification>(params)
-                .ok()
-                .map(DaemonNotification::SyncStatusChanged)
+        NOTIFY_CONFIG_CHANGED => {
+            match serde_json::from_value::<ConfigChangedNotification>(params) {
+                Ok(notification) => Some(DaemonNotification::ConfigChanged(notification)),
+                Err(err) => {
+                    tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
+                    None
+                }
+            }
         }
-        NOTIFY_PACKAGES_CHANGED => serde_json::from_value::<PackagesChangedNotification>(params)
-            .ok()
-            .map(DaemonNotification::PackagesChanged),
-        _ => None,
+        NOTIFY_SYNC_STATUS_CHANGED => {
+            match serde_json::from_value::<SyncStatusChangedNotification>(params) {
+                Ok(notification) => Some(DaemonNotification::SyncStatusChanged(notification)),
+                Err(err) => {
+                    tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
+                    None
+                }
+            }
+        }
+        NOTIFY_PACKAGES_CHANGED => {
+            match serde_json::from_value::<PackagesChangedNotification>(params) {
+                Ok(notification) => Some(DaemonNotification::PackagesChanged(notification)),
+                Err(err) => {
+                    tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
+                    None
+                }
+            }
+        }
+        other => {
+            tracing::debug!(method = other, "ignoring unknown Daemon notification");
+            None
+        }
     }
 }
 

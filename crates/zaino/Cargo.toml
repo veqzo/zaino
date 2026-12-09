@@ -12,7 +12,6 @@ directories.workspace = true
 futures-util.workspace = true
 gpui.workspace = true
 gpui-platform.workspace = true
-http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

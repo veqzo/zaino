@@ -6254,7 +6254,6 @@ dependencies = [
  "futures-util",
  "gpui-pre",
  "gpui-pre-platform",
- "http",
  "serde",
  "serde_json",
  "tempfile",

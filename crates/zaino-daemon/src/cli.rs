@@ -195,11 +195,14 @@ fn run_sync_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), Daem
     if let Some(sha) = &report.commit_sha {
         writeln!(
             out,
-            "Committed {} Store change(s) ({}) for machine `{}`.",
+            "Committed {} Store change(s) ({}) for machine `{}`:",
             report.committed_paths.len(),
             short_commit(sha),
             report.machine
         )?;
+        for path in &report.committed_paths {
+            writeln!(out, "  {}", path.display())?;
+        }
     }
     if report.pulled_rebased {
         writeln!(

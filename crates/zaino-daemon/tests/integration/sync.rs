@@ -115,6 +115,12 @@ fn sync_round_trip_between_two_machines_commits_pulls_pushes_and_generates() {
         stderr_text(&alpha_first_sync)
     );
 
+    let out_a = stdout_text(&alpha_first_sync);
+    assert!(
+        out_a.contains("Committed") && out_a.contains("rules/shared.md"),
+        "sync output must list committed paths: {out_a}"
+    );
+
     let log_a =
         String::from_utf8_lossy(&git_cmd(&remote, &["log", "-1", "--pretty=%B", "main"]).stdout)
             .into_owned();

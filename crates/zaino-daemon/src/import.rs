@@ -17,7 +17,7 @@ use zaino_harness::{
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::paths::DaemonPaths;
 
-use markdown::{import_all_markdown, import_single_skill_file, read_utf8};
+use markdown::{import_all_markdown, import_single_skill_file, read_utf8, sanitize_markdown_secrets};
 use structured::{
     import_agy_hooks_file, import_agy_mcp_file, import_agy_settings_file, import_all_structured,
     import_claude_mcp_file, import_claude_settings_file,
@@ -268,7 +268,7 @@ pub fn run_import(
     let home_dir = paths.home_dir();
     let mut report = ImportReport::default();
 
-    import_all_markdown(home_dir, store_root, &mut report)?;
+    import_all_markdown(home_dir, store_root, prompter, &mut report)?;
     import_all_structured(home_dir, store_root, prompter, &mut report)?;
 
     Ok(report)
@@ -302,6 +302,7 @@ pub fn import_path(
                     tag_claude_only: false,
                     force_harness_tag: Some(Harness::Claude),
                 },
+                prompter,
                 &mut report,
             )?;
         }
@@ -315,6 +316,7 @@ pub fn import_path(
                     tag_claude_only: false,
                     force_harness_tag: Some(Harness::Agy),
                 },
+                prompter,
                 &mut report,
             )?;
         }
@@ -328,6 +330,7 @@ pub fn import_path(
                     tag_claude_only: false,
                     force_harness_tag: None,
                 },
+                prompter,
                 &mut report,
             )?;
         }
@@ -341,6 +344,7 @@ pub fn import_path(
                     tag_claude_only: false,
                     force_harness_tag: None,
                 },
+                prompter,
                 &mut report,
             )?;
         }
@@ -354,6 +358,7 @@ pub fn import_path(
                 &rel_path,
                 Harness::Claude,
                 store_root,
+                prompter,
                 &mut report,
             )?;
         }
@@ -367,6 +372,7 @@ pub fn import_path(
                 &rel_path,
                 Harness::Agy,
                 store_root,
+                prompter,
                 &mut report,
             )?;
         }
@@ -380,6 +386,7 @@ pub fn import_path(
                     tag_claude_only: true,
                     force_harness_tag: None,
                 },
+                prompter,
                 &mut report,
             )?;
         }
@@ -393,6 +400,7 @@ pub fn import_path(
                     tag_claude_only: true,
                     force_harness_tag: None,
                 },
+                prompter,
                 &mut report,
             )?;
         }
@@ -412,7 +420,7 @@ pub fn import_path(
             import_agy_settings_file(&abs_path, store_root, prompter, &mut report)?;
         }
         None => {
-            import_unclassified_markdown(&abs_path, store_root, &mut report)?;
+            import_unclassified_markdown(&abs_path, store_root, prompter, &mut report)?;
         }
     }
 
@@ -423,9 +431,10 @@ fn import_single_markdown(
     src_path: &Path,
     dest_path: &Path,
     opts: MarkdownImportOptions,
+    prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let raw = read_utf8(src_path)?;
+    let raw = sanitize_markdown_secrets(src_path, &read_utf8(src_path)?, prompter, report)?;
     let converted = convert_markdown_for_store(&raw, opts)?;
     write_store_file(dest_path, converted.as_bytes(), report)
 }
@@ -433,6 +442,7 @@ fn import_single_markdown(
 fn import_unclassified_markdown(
     src_path: &Path,
     store_root: &Path,
+    prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let Some(file_name) = src_path.file_name().and_then(|s| s.to_str()) else {
@@ -462,6 +472,7 @@ fn import_unclassified_markdown(
             tag_claude_only: false,
             force_harness_tag: None,
         },
+        prompter,
         report,
     )
 }

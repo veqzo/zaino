@@ -215,3 +215,76 @@ fn hook_commands_and_json_numbers_with_secret_hints_are_prompted() {
     assert!(!raw_settings.contains("123456789"));
     assert!(raw_settings.contains("timeout = 30"));
 }
+
+#[test]
+fn markdown_import_scans_secrets_in_rules_commands_agents_and_skills() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+
+    write_fixture(
+        &home.join(".claude/rules/sec.md"),
+        "# Rule\n\nSafe line.\nUse sk_live_fake00000000 here.\n",
+    );
+    write_fixture(
+        &home.join(".claude/commands/sec-cmd.md"),
+        "---\ndescription: Cmd\n---\n\nRun with ghp_fake000000000000\nKeep me.\n",
+    );
+    write_fixture(
+        &home.join(".claude/agents/sec-agent.md"),
+        "---\ndescription: Agent\n---\n\nToken: tvly-fake00000000\n",
+    );
+    write_fixture(
+        &home.join(".claude/skills/sec-skill/SKILL.md"),
+        "---\nname: sec-skill\nnote: fc-fake00000000\n---\n\nBody pplx-fake00000000\nSafe body.\n",
+    );
+
+    // 1. Non-interactive (Skip): drops secret lines and warns without raw secret.
+    let paths_skip = test_paths(&home);
+    let mut skip_prompter = NonInteractiveSecretPrompter;
+    let skip_report = run_import(&paths_skip, &mut skip_prompter).expect("run import skip");
+
+    let store_root = paths_skip.store_root().as_path();
+    for rel in [
+        "rules/sec.md",
+        "commands/sec-cmd.md",
+        "agents/sec-agent.md",
+        "skills/sec-skill/SKILL.md",
+    ] {
+        let content = fs::read_to_string(store_root.join(rel)).expect("read store md");
+        assert!(!content.contains("sk_live_fake00000000"), "{rel}: {content}");
+        assert!(!content.contains("ghp_fake000000000000"), "{rel}: {content}");
+        assert!(!content.contains("tvly-fake00000000"), "{rel}: {content}");
+        assert!(!content.contains("fc-fake00000000"), "{rel}: {content}");
+        assert!(!content.contains("pplx-fake00000000"), "{rel}: {content}");
+    }
+    assert!(fs::read_to_string(store_root.join("rules/sec.md")).unwrap().contains("Safe line."));
+    assert!(fs::read_to_string(store_root.join("commands/sec-cmd.md")).unwrap().contains("Keep me."));
+    assert!(fs::read_to_string(store_root.join("skills/sec-skill/SKILL.md")).unwrap().contains("Safe body."));
+
+    let joined_warnings = skip_report.warnings.join("\n");
+    assert!(!joined_warnings.is_empty(), "expected warnings for dropped lines");
+    for raw in [
+        "sk_live_fake00000000",
+        "ghp_fake000000000000",
+        "tvly-fake00000000",
+        "fc-fake00000000",
+        "pplx-fake00000000",
+    ] {
+        assert!(!joined_warnings.contains(raw), "warning leaked raw secret: {joined_warnings}");
+    }
+
+    // 2. AcceptAllPrompter: replaces secret tokens with ${VAR}.
+    let tmp2 = TempDir::new().expect("create temp dir 2");
+    let home2 = tmp2.path().join("home");
+    write_fixture(
+        &home2.join(".claude/rules/sec.md"),
+        "Use sk_live_fake00000000 here.\n",
+    );
+    let paths_acc = test_paths(&home2);
+    let mut acc_prompter = AcceptAllPrompter;
+    let acc_report = run_import(&paths_acc, &mut acc_prompter).expect("run import accept");
+    assert_eq!(acc_report.replaced_secrets.len(), 1);
+    let rule_content = fs::read_to_string(paths_acc.store_root().as_path().join("rules/sec.md")).unwrap();
+    assert!(!rule_content.contains("sk_live_fake00000000"));
+    assert!(rule_content.contains("${"));
+}

@@ -4,33 +4,45 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use zaino_config::{
+    is_secret_value_pattern, is_valid_var_name, redact_secret_preview, suggest_var_name,
+};
 use zaino_harness::{Harness, MarkdownImportOptions, convert_markdown_for_store};
 
-use super::{ImportError, ImportReport, write_store_file};
+use super::{
+    ImportError, ImportReport, ReplacedSecret, SecretCandidate, SecretDecision, SecretPrompter,
+    SkippedSecret, write_store_file,
+};
 
 pub(super) fn import_all_markdown(
     home_dir: &Path,
     store_root: &Path,
+    prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    import_root_rules(home_dir, store_root, report)?;
-    import_topic_rules(home_dir, store_root, report)?;
-    import_skills(home_dir, store_root, report)?;
-    import_claude_commands(home_dir, store_root, report)?;
-    import_claude_agents(home_dir, store_root, report)?;
+    import_root_rules(home_dir, store_root, prompter, report)?;
+    import_topic_rules(home_dir, store_root, prompter, report)?;
+    import_skills(home_dir, store_root, prompter, report)?;
+    import_claude_commands(home_dir, store_root, prompter, report)?;
+    import_claude_agents(home_dir, store_root, prompter, report)?;
     Ok(())
 }
 
 fn import_root_rules(
     home_dir: &Path,
     store_root: &Path,
+    prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let claude_path = home_dir.join(".claude").join("CLAUDE.md");
     let agy_path = home_dir.join(".gemini").join("config").join("AGENTS.md");
 
-    let claude_raw = read_optional_utf8(&claude_path)?;
-    let agy_raw = read_optional_utf8(&agy_path)?;
+    let claude_raw = read_optional_utf8(&claude_path)?
+        .map(|raw| sanitize_markdown_secrets(&claude_path, &raw, prompter, report))
+        .transpose()?;
+    let agy_raw = read_optional_utf8(&agy_path)?
+        .map(|raw| sanitize_markdown_secrets(&agy_path, &raw, prompter, report))
+        .transpose()?;
 
     match (claude_raw, agy_raw) {
         (None, None) => {}
@@ -120,6 +132,7 @@ fn import_root_rules(
 fn import_topic_rules(
     home_dir: &Path,
     store_root: &Path,
+    prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let claude_dir = home_dir.join(".claude").join("rules");
@@ -130,7 +143,7 @@ fn import_topic_rules(
 
     let mut seen_claude: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (name, path) in claude_files {
-        let raw = read_utf8(&path)?;
+        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -144,7 +157,7 @@ fn import_topic_rules(
     }
 
     for (name, path) in agy_files {
-        let raw = read_utf8(&path)?;
+        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
         let agy_converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -216,6 +229,7 @@ fn import_topic_rules(
 fn import_skills(
     home_dir: &Path,
     store_root: &Path,
+    prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let claude_skills = collect_skill_dirs(&home_dir.join(".claude").join("skills"))?;
@@ -231,6 +245,7 @@ fn import_skills(
                     &c_files,
                     &store_root.join("skills").join(name),
                     None,
+                    prompter,
                     report,
                 )?;
             } else {
@@ -239,6 +254,7 @@ fn import_skills(
                     &c_files,
                     &store_root.join("skills").join(name),
                     Some(Harness::Claude),
+                    prompter,
                     report,
                 )?;
                 write_skill_dir(
@@ -246,6 +262,7 @@ fn import_skills(
                     &a_files,
                     &store_root.join("skills").join(format!("{name}-agy")),
                     Some(Harness::Agy),
+                    prompter,
                     report,
                 )?;
             }
@@ -255,6 +272,7 @@ fn import_skills(
                 &c_files,
                 &store_root.join("skills").join(name),
                 None,
+                prompter,
                 report,
             )?;
         }
@@ -268,6 +286,7 @@ fn import_skills(
                 &a_files,
                 &store_root.join("skills").join(name),
                 None,
+                prompter,
                 report,
             )?;
         }
@@ -282,6 +301,7 @@ pub(super) fn import_single_skill_file(
     rel_path: &Path,
     harness: Harness,
     store_root: &Path,
+    prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let valid_skill_name = !skill_name.is_empty()
@@ -317,7 +337,12 @@ pub(super) fn import_single_skill_file(
     }
     let target = store_root.join("skills").join(skill_name).join(rel_path);
     if rel_path == Path::new("SKILL.md") {
-        let raw = read_utf8(skill_src_file)?;
+        let raw = sanitize_markdown_secrets(
+            skill_src_file,
+            &read_utf8(skill_src_file)?,
+            prompter,
+            report,
+        )?;
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -342,6 +367,7 @@ fn write_skill_dir(
     rel_files: &[PathBuf],
     dest_dir: &Path,
     force_harness: Option<Harness>,
+    prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     for rel in rel_files {
@@ -359,7 +385,8 @@ fn write_skill_dir(
         }
         let dest_file = dest_dir.join(rel);
         if rel == Path::new("SKILL.md") {
-            let raw = read_utf8(&src_file)?;
+            let raw =
+                sanitize_markdown_secrets(&src_file, &read_utf8(&src_file)?, prompter, report)?;
             let converted = convert_markdown_for_store(
                 &raw,
                 MarkdownImportOptions {
@@ -435,11 +462,12 @@ fn skills_equal(
 fn import_claude_commands(
     home_dir: &Path,
     store_root: &Path,
+    prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let dir = home_dir.join(".claude").join("commands");
     for (name, path) in collect_md_files(&dir)? {
-        let raw = read_utf8(&path)?;
+        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -461,11 +489,12 @@ fn import_claude_commands(
 fn import_claude_agents(
     home_dir: &Path,
     store_root: &Path,
+    prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let dir = home_dir.join(".claude").join("agents");
     for (name, path) in collect_md_files(&dir)? {
-        let raw = read_utf8(&path)?;
+        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -636,4 +665,94 @@ pub(super) fn read_utf8(path: &Path) -> Result<String, ImportError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+pub(super) fn sanitize_markdown_secrets(
+    src_path: &Path,
+    raw: &str,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<String, ImportError> {
+    let file_stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("MARKDOWN");
+    let mut kept_lines = Vec::new();
+
+    for (line_idx, line) in raw.lines().enumerate() {
+        let line_num = line_idx + 1;
+        let field_path = format!("line {line_num}");
+        let mut rebuilt = String::with_capacity(line.len());
+        let mut cursor = 0usize;
+        let mut drop_line = false;
+
+        for (start, end) in whitespace_token_spans(line) {
+            rebuilt.push_str(&line[cursor..start]);
+            let tok = &line[start..end];
+            if is_secret_value_pattern(tok) {
+                let candidate = SecretCandidate {
+                    source_path: src_path.to_path_buf(),
+                    field_path: field_path.clone(),
+                    suggested_var: suggest_var_name(file_stem, Some(&format!("LINE_{line_num}"))),
+                    redacted_preview: redact_secret_preview(tok),
+                };
+                match prompter.confirm_secret(&candidate)? {
+                    SecretDecision::ReplaceWithVar(var_name) => {
+                        if !is_valid_var_name(&var_name) {
+                            return Err(ImportError::InvalidVarName { name: var_name });
+                        }
+                        rebuilt.push_str(&format!("${{{var_name}}}"));
+                        report.replaced_secrets.push(ReplacedSecret {
+                            field_path: field_path.clone(),
+                            var_name,
+                        });
+                    }
+                    SecretDecision::Skip => {
+                        report.skipped_secrets.push(SkippedSecret {
+                            source_path: src_path.to_path_buf(),
+                            field_path: field_path.clone(),
+                        });
+                        report.warnings.push(format!(
+                            "dropped line {line_num} in {} containing secret-like value",
+                            src_path.display()
+                        ));
+                        drop_line = true;
+                        break;
+                    }
+                }
+            } else {
+                rebuilt.push_str(tok);
+            }
+            cursor = end;
+        }
+
+        if !drop_line {
+            rebuilt.push_str(&line[cursor..]);
+            kept_lines.push(rebuilt);
+        }
+    }
+
+    let mut out = kept_lines.join("\n");
+    if raw.ends_with('\n') && !kept_lines.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn whitespace_token_spans(line: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut in_tok = None;
+    for (idx, ch) in line.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(start) = in_tok.take() {
+                spans.push((start, idx));
+            }
+        } else if in_tok.is_none() {
+            in_tok = Some(idx);
+        }
+    }
+    if let Some(start) = in_tok {
+        spans.push((start, line.len()));
+    }
+    spans
 }

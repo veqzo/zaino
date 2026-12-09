@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use tempfile::TempDir;
@@ -224,11 +224,9 @@ fn allocate_free_loopback_port() -> anyhow::Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-fn resolve_or_build_daemon_bin() -> anyhow::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("ZAINO_DAEMON_BIN").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(path));
-    }
+const DAEMON_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 
+fn resolve_or_build_daemon_bin() -> anyhow::Result<PathBuf> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()
@@ -240,22 +238,82 @@ fn resolve_or_build_daemon_bin() -> anyhow::Result<PathBuf> {
         "zaino-daemon"
     };
 
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map_or_else(|| workspace_root.join("target"), PathBuf::from);
-    let candidate = target_dir.join("debug").join(exe_name);
-    if candidate.is_file() {
-        return Ok(candidate);
-    }
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            if dir.is_absolute() {
+                dir
+            } else {
+                workspace_root.join(dir)
+            }
+        }
+        None => workspace_root.join("target"),
+    };
 
-    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let out = Command::new(cargo_bin)
-        .current_dir(workspace_root)
-        .args(["build", "-p", "zaino-daemon", "--bin", "zaino-daemon"])
-        .output()?;
+    build_daemon_binary(workspace_root)?;
+
+    let candidate = target_dir.join("debug").join(exe_name);
     anyhow::ensure!(
-        out.status.success(),
-        "failed to build zaino-daemon: {}",
-        String::from_utf8_lossy(&out.stderr)
+        candidate.is_file(),
+        "zaino-daemon binary not found at {} after build",
+        candidate.display()
     );
     Ok(candidate)
+}
+
+fn build_daemon_binary(workspace_root: &Path) -> anyhow::Result<()> {
+    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let stderr_file = tempfile::NamedTempFile::new()?;
+    let mut child = Command::new(cargo_bin)
+        .current_dir(workspace_root)
+        .args(["build", "-p", "zaino-daemon", "--bin", "zaino-daemon"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file.reopen()?))
+        .spawn()
+        .context("spawn cargo build for zaino-daemon")?;
+
+    let deadline = Instant::now() + DAEMON_BUILD_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("poll cargo build for zaino-daemon")?
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            if let Err(err) = child.kill() {
+                anyhow::bail!(
+                    "zaino-daemon build timed out and could not be killed: {err}\n{}",
+                    read_stderr(stderr_file.path())
+                );
+            }
+            if let Err(err) = child.wait() {
+                anyhow::bail!(
+                    "zaino-daemon build timed out and could not be reaped: {err}\n{}",
+                    read_stderr(stderr_file.path())
+                );
+            }
+            anyhow::bail!(
+                "zaino-daemon build timed out after {}s\n{}",
+                DAEMON_BUILD_TIMEOUT.as_secs(),
+                read_stderr(stderr_file.path())
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    anyhow::ensure!(
+        status.success(),
+        "zaino-daemon build failed ({status})\n{}",
+        read_stderr(stderr_file.path())
+    );
+    Ok(())
+}
+
+fn read_stderr(path: &Path) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(stderr) => stderr,
+        Err(err) => format!("<failed to read build stderr: {err}>"),
+    }
 }

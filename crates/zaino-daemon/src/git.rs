@@ -9,27 +9,27 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Default timeout for a single `git` subprocess invocation.
-pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Captured output from a `git` subprocess.
 #[derive(Debug, Clone)]
-pub struct GitOutput {
+pub(crate) struct GitOutput {
     /// Exit status of the `git` process.
-    pub status: ExitStatus,
+    pub(crate) status: ExitStatus,
     /// Captured standard output bytes.
-    pub stdout: Vec<u8>,
+    pub(crate) stdout: Vec<u8>,
     /// Captured standard error bytes.
-    pub stderr: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
 impl GitOutput {
     /// Returns `stdout` decoded as lossy UTF-8.
-    pub fn stdout_lossy(&self) -> String {
+    pub(crate) fn stdout_lossy(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
 
     /// Returns `stderr` decoded as lossy UTF-8.
-    pub fn stderr_lossy(&self) -> String {
+    pub(crate) fn stderr_lossy(&self) -> String {
         String::from_utf8_lossy(&self.stderr).into_owned()
     }
 }
@@ -107,7 +107,7 @@ impl Drop for ChildGuard {
 }
 
 /// Runs `git` with explicit arguments and timeout, returning raw status and output.
-pub fn run_git_raw<I, S>(
+pub(crate) fn run_git_raw<I, S>(
     cwd: Option<&Path>,
     args: I,
     timeout: Duration,
@@ -226,7 +226,7 @@ where
 }
 
 /// Runs `git` with [`DEFAULT_GIT_TIMEOUT`] and requires a zero exit status.
-pub fn run_git<I, S>(cwd: Option<&Path>, args: I) -> Result<GitOutput, GitError>
+pub(crate) fn run_git<I, S>(cwd: Option<&Path>, args: I) -> Result<GitOutput, GitError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,

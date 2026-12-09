@@ -470,9 +470,8 @@ mod tests {
     #[test]
     fn validate_accepts_relative_license_file() {
         for good in ["LICENSE", "LICENSE.md", "legal/COPYING"] {
-            manifest_with_license(good)
-                .validate()
-                .unwrap_or_else(|err| panic!("`{good}` must be accepted: {err}"));
+            let result = manifest_with_license(good).validate();
+            assert!(result.is_ok(), "`{good}` must be accepted: {result:?}");
         }
     }
 }

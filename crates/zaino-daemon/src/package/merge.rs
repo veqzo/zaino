@@ -12,10 +12,10 @@ use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw};
 
 /// Staged result of merging one skill directory during `package update`.
 pub(super) struct StagedSkillMerge {
-    pub skill: PackageSkill,
-    pub merged_files: BTreeMap<PathBuf, Vec<u8>>,
-    pub conflicts: Vec<String>,
-    pub detected_license: Option<String>,
+    pub(super) skill: PackageSkill,
+    pub(super) merged_files: BTreeMap<PathBuf, Vec<u8>>,
+    pub(super) conflicts: Vec<String>,
+    pub(super) detected_license: Option<String>,
 }
 
 const LICENSE_CANDIDATES: [&str; 9] = [

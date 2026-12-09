@@ -24,9 +24,9 @@ const LICENSE_CANDIDATES: [&str; 9] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DiscoveredSkill {
     /// Local skill directory name under `~/.zaino/skills/<name>/`.
-    pub local_name: String,
+    pub(super) local_name: String,
     /// POSIX path inside the upstream repository (`"."` for repository root).
-    pub upstream_path: String,
+    pub(super) upstream_path: String,
 }
 
 /// Rejects a user-supplied repo or ref that git could parse as an option.
@@ -409,10 +409,10 @@ pub(super) fn select_skills(
 
 /// License file resolved from a skill directory or repository root.
 pub(super) struct ResolvedLicense {
-    pub file_name: String,
-    pub bytes: Vec<u8>,
-    pub from_root: bool,
-    pub label: String,
+    pub(super) file_name: String,
+    pub(super) bytes: Vec<u8>,
+    pub(super) from_root: bool,
+    pub(super) label: String,
 }
 
 /// Finds a license file in `skill_dir` first, falling back to `repo_root`.

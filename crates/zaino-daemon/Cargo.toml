@@ -10,6 +10,8 @@ repository.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -20,7 +22,6 @@ zaino-protocol.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

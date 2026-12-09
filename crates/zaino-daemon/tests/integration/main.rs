@@ -5,6 +5,7 @@ mod identity;
 mod junctions;
 mod packages;
 mod paths;
+mod status;
 mod structured_generate;
 mod tidy;
 

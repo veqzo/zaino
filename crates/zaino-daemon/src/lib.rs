@@ -6,6 +6,7 @@ mod git;
 mod identity;
 mod package;
 mod paths;
+mod status;
 
 use zaino_harness::Harness;
 use zaino_protocol::ProtocolVersion;
@@ -24,6 +25,11 @@ pub use package::{
 pub use paths::{
     DaemonPathError, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
     ENV_STORE_DIR, PathOverrides,
+};
+pub use status::{
+    ConfigCategory, EffectiveConfigReport, EffectiveConfigRequest, EffectiveConfigRow, ItemSource,
+    LiveMcpProber, LoadTiming, McpProbeTarget, McpProber, StatusError, TokenEstimate,
+    evaluate_effective_config, format_effective_config,
 };
 
 /// Returns the wire protocol version spoken by the Daemon.

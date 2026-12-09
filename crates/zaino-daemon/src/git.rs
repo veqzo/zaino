@@ -145,8 +145,23 @@ fn attach_kill_on_close_job(child: &Child) -> Option<win32job::Job> {
 
     let mut info = win32job::ExtendedLimitInfo::new();
     info.limit_kill_on_job_close();
-    let job = win32job::Job::create_with_limit_info(&info).ok()?;
-    job.assign_process(child.as_raw_handle() as isize).ok()?;
+    let job = match win32job::Job::create_with_limit_info(&info) {
+        Ok(job) => job,
+        Err(err) => {
+            tracing::debug!(
+                ?err,
+                "failed to create Windows Job Object; falling back to leader-only kill"
+            );
+            return None;
+        }
+    };
+    if let Err(err) = job.assign_process(child.as_raw_handle() as isize) {
+        tracing::debug!(
+            ?err,
+            "failed to assign git child to Windows Job Object; falling back to leader-only kill"
+        );
+        return None;
+    }
     Some(job)
 }
 

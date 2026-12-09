@@ -427,13 +427,18 @@ pub fn replace_secret_with_var(value: &str, var_name: &str) -> String {
 
 /// Returns a redacted preview of a secret value for terminal prompts.
 pub fn redact_secret_preview(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 8 {
-        return "***".to_owned();
+    let len = value.chars().count();
+    if len < 20 {
+        return format!("*** (len {len})");
     }
-    let head: String = chars[..4].iter().collect();
-    let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("{head}...{tail}")
+    if let Some(prefix) = SECRET_VALUE_PREFIXES
+        .iter()
+        .filter(|p| value.starts_with(*p))
+        .max_by_key(|p| p.len())
+    {
+        return format!("{prefix}*** (len {len})");
+    }
+    format!("*** (len {len})")
 }
 
 /// Builds a valid uppercase POSIX variable name from `context_prefix` and optional `key`.

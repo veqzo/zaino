@@ -388,3 +388,21 @@ fn detects_extended_secret_key_names_without_false_positives() {
     );
     assert!(zaino_config::detect_secret_value("meta", Some("author"), "alice").is_none());
 }
+
+#[test]
+fn redact_secret_preview_never_exposes_tail_or_arbitrary_head() {
+    let short = zaino_config::redact_secret_preview("short_secret");
+    assert!(short.starts_with("***"), "short: {short}");
+    assert!(short.contains("12"), "short: {short}");
+    assert!(!short.contains("shor") && !short.contains("cret"));
+
+    let prefixed = zaino_config::redact_secret_preview("ghp_fake0000000000001234");
+    assert!(prefixed.starts_with("ghp_"), "prefixed: {prefixed}");
+    assert!(prefixed.contains("24"), "prefixed: {prefixed}");
+    assert!(!prefixed.contains("1234") && !prefixed.contains("0000"));
+
+    let unprefixed = zaino_config::redact_secret_preview("opaque_very_long_secret_1234");
+    assert!(unprefixed.starts_with("***"), "unprefixed: {unprefixed}");
+    assert!(unprefixed.contains("28"), "unprefixed: {unprefixed}");
+    assert!(!unprefixed.contains("opaq") && !unprefixed.contains("1234"));
+}

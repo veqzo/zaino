@@ -29,7 +29,7 @@ fn resolve_atomic_write_target(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-pub(super) fn write_bytes_atomic(
+pub(crate) fn write_bytes_atomic(
     path: &Path,
     contents: &[u8],
     permissions: FilePermissions,

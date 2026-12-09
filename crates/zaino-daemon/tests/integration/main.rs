@@ -3,6 +3,7 @@ mod generate;
 mod identity;
 #[cfg(windows)]
 mod junctions;
+mod packages;
 mod paths;
 mod structured_generate;
 mod tidy;

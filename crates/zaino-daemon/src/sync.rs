@@ -8,8 +8,8 @@ use zaino_config::MachineName;
 
 use crate::generate::{GenerateError, GenerateReport, run_generate_for_sync};
 use crate::git::{
-    DEFAULT_GIT_TIMEOUT, GitError, is_local_repo, redact_git_arg, run_git, run_git_raw,
-    run_git_raw_with_protocol, run_git_with_protocol,
+    DEFAULT_GIT_TIMEOUT, GitError, is_local_repo, redact_git_arg, redact_git_text, run_git,
+    run_git_raw, run_git_raw_with_protocol, run_git_with_protocol,
 };
 use crate::identity::{MachineIdentityError, load_local_settings};
 use crate::paths::DaemonPaths;
@@ -80,6 +80,12 @@ pub enum SyncError {
         remote: String,
         /// Trimmed git stderr detail.
         detail: String,
+    },
+    /// The remote default branch name is not a valid git branch name.
+    #[error("remote default branch `{branch}` is not a valid git branch name")]
+    InvalidRemoteBranch {
+        /// Branch name reported by the remote.
+        branch: String,
     },
     /// `git pull --rebase` hit a conflict; rebase was aborted and Store was restored.
     #[error("{0}")]
@@ -156,7 +162,7 @@ pub fn run_sync(paths: &DaemonPaths, machine: &MachineName) -> Result<SyncReport
     if !fetch_out.status.success() {
         return Err(SyncError::RemoteUnreachable {
             remote: redact_git_arg(&remote),
-            detail: fetch_out.stderr_lossy().trim().to_owned(),
+            detail: redact_git_text(fetch_out.stderr_lossy().trim()),
         });
     }
 
@@ -164,18 +170,20 @@ pub fn run_sync(paths: &DaemonPaths, machine: &MachineName) -> Result<SyncReport
     if !has_remote_branch
         && pre_sync_head.is_none()
         && let Some(remote_default) = detect_remote_default_branch(store_root, allow_file)?
-        && ref_exists(store_root, &format!("refs/remotes/origin/{remote_default}"))?
     {
-        run_git(
-            Some(store_root),
-            [
-                "symbolic-ref",
-                "HEAD",
-                &format!("refs/heads/{remote_default}"),
-            ],
-        )?;
-        branch = remote_default;
-        has_remote_branch = true;
+        validate_branch_name(store_root, &remote_default)?;
+        if ref_exists(store_root, &format!("refs/remotes/origin/{remote_default}"))? {
+            run_git(
+                Some(store_root),
+                [
+                    "symbolic-ref",
+                    "HEAD",
+                    &format!("refs/heads/{remote_default}"),
+                ],
+            )?;
+            branch = remote_default;
+            has_remote_branch = true;
+        }
     }
 
     let (committed_paths, commit_sha) = auto_commit_pending_changes(store_root, machine)?;
@@ -183,56 +191,59 @@ pub fn run_sync(paths: &DaemonPaths, machine: &MachineName) -> Result<SyncReport
 
     let mut pulled_rebased = false;
     if has_remote_branch {
-        let pull_args = ["pull", "--rebase", "origin", "--", &branch];
-        let pull_out = run_git_raw_with_protocol(
+        let pull_refspec = format!("refs/heads/{branch}");
+        let pull_args = ["pull", "--rebase", "origin", "--", pull_refspec.as_str()];
+        let pull_out = match run_git_raw_with_protocol(
             Some(store_root),
             pull_args,
             DEFAULT_GIT_TIMEOUT,
             allow_file,
-        )?;
+        ) {
+            Ok(output) => output,
+            Err(err) => {
+                cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit);
+                return Err(SyncError::Git(err));
+            }
+        };
         if !pull_out.status.success() {
-            let in_rebase = is_rebase_in_progress(store_root)?;
-            let unmerged = list_unmerged_files(store_root)?;
+            let (in_rebase, unmerged) = match is_rebase_in_progress(store_root) {
+                Ok(in_rebase) => match list_unmerged_files(store_root) {
+                    Ok(unmerged) => (in_rebase, unmerged),
+                    Err(err) => {
+                        cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit);
+                        return Err(SyncError::Git(err));
+                    }
+                },
+                Err(err) => {
+                    cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit);
+                    return Err(SyncError::Git(err));
+                }
+            };
+            cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit);
             if in_rebase || !unmerged.is_empty() {
-                if in_rebase {
-                    run_git(Some(store_root), ["rebase", "--abort"])?;
-                }
-                if created_commit {
-                    restore_pre_sync_head(store_root, pre_sync_head.as_deref())?;
-                }
                 return Err(SyncError::RebaseConflict(RebaseConflictError {
                     files: unmerged,
                     store_root: store_root.to_path_buf(),
                 }));
-            }
-
-            if created_commit
-                && let Err(restore_err) =
-                    restore_pre_sync_head(store_root, pre_sync_head.as_deref())
-            {
-                tracing::warn!(
-                    store = %store_root.display(),
-                    error = %restore_err,
-                    "failed to restore pre-sync HEAD after pull --rebase error"
-                );
             }
             let code = pull_out
                 .status
                 .code()
                 .map_or_else(|| "signal".to_owned(), |c| c.to_string());
             return Err(SyncError::Git(GitError::CommandFailed {
-                args: format!("pull --rebase origin -- {branch}"),
+                args: format!("pull --rebase origin -- {pull_refspec}"),
                 code,
-                stderr: pull_out.stderr_lossy().trim().to_owned(),
+                stderr: redact_git_text(pull_out.stderr_lossy().trim()),
             }));
         }
         pulled_rebased = true;
     }
 
     let pushed = if rev_parse_head_opt(store_root)?.is_some() {
+        let push_refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
         run_git_with_protocol(
             Some(store_root),
-            ["push", "-u", "origin", "--", &branch],
+            ["push", "-u", "origin", "--", push_refspec.as_str()],
             allow_file,
         )?;
         true
@@ -312,6 +323,25 @@ fn ref_exists(store_root: &Path, full_ref: &str) -> Result<bool, GitError> {
         DEFAULT_GIT_TIMEOUT,
     )?;
     Ok(out.status.success())
+}
+
+fn validate_branch_name(store_root: &Path, branch: &str) -> Result<(), SyncError> {
+    if branch.starts_with('+') || branch.starts_with('-') {
+        return Err(SyncError::InvalidRemoteBranch {
+            branch: branch.to_owned(),
+        });
+    }
+    let out = run_git_raw(
+        Some(store_root),
+        ["check-ref-format", "--branch", branch],
+        DEFAULT_GIT_TIMEOUT,
+    )?;
+    if !out.status.success() {
+        return Err(SyncError::InvalidRemoteBranch {
+            branch: branch.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn detect_remote_default_branch(
@@ -416,9 +446,38 @@ fn list_unmerged_files(store_root: &Path) -> Result<Vec<PathBuf>, GitError> {
     Ok(parse_nul_paths(&out.stdout))
 }
 
+fn cleanup_failed_sync(store_root: &Path, pre_sync_head: Option<&str>, created_commit: bool) {
+    match is_rebase_in_progress(store_root) {
+        Ok(true) => {
+            if let Err(err) = run_git(Some(store_root), ["rebase", "--abort"]) {
+                tracing::warn!(
+                    store = %store_root.display(),
+                    error = %err,
+                    "failed to abort in-progress rebase during sync cleanup"
+                );
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(
+                store = %store_root.display(),
+                error = %err,
+                "failed to inspect rebase state during sync cleanup"
+            );
+        }
+    }
+    if created_commit && let Err(err) = restore_pre_sync_head(store_root, pre_sync_head) {
+        tracing::warn!(
+            store = %store_root.display(),
+            error = %err,
+            "failed to restore pre-sync HEAD during sync cleanup"
+        );
+    }
+}
+
 fn restore_pre_sync_head(store_root: &Path, pre_sync_head: Option<&str>) -> Result<(), GitError> {
     if let Some(sha) = pre_sync_head {
-        run_git(Some(store_root), ["reset", "--mixed", sha])?;
+        run_git(Some(store_root), ["reset", "--mixed", sha, "--"])?;
     } else {
         run_git(Some(store_root), ["update-ref", "-d", "HEAD"])?;
         run_git(Some(store_root), ["read-tree", "--empty"])?;
@@ -431,6 +490,80 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn validate_branch_name_rejects_option_like_and_invalid_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        run_git(Some(tmp.path()), ["init"])?;
+
+        assert!(validate_branch_name(tmp.path(), "main").is_ok());
+        assert!(validate_branch_name(tmp.path(), "feature/x").is_ok());
+        for bad in ["-evil", "+evil", "bad..name", "bad name", ""] {
+            assert!(
+                matches!(
+                    validate_branch_name(tmp.path(), bad),
+                    Err(SyncError::InvalidRemoteBranch { .. })
+                ),
+                "expected `{bad}` to be rejected"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_failed_sync_restores_pre_sync_head_after_auto_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let root = tmp.path();
+        run_git(Some(root), ["init", "-b", "main"])?;
+        fs::write(root.join("a.txt"), b"one\n")?;
+        run_git(Some(root), ["add", "-A"])?;
+        run_git(
+            Some(root),
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-m",
+                "one",
+            ],
+        )?;
+        let pre_sync_head = rev_parse_head_opt(root)?.expect("first commit");
+
+        fs::write(root.join("b.txt"), b"two\n")?;
+        run_git(Some(root), ["add", "-A"])?;
+        run_git(
+            Some(root),
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-m",
+                "two",
+            ],
+        )?;
+        assert_ne!(
+            pre_sync_head,
+            rev_parse_head_opt(root)?.expect("second commit")
+        );
+
+        cleanup_failed_sync(root, Some(&pre_sync_head), true);
+
+        assert_eq!(
+            rev_parse_head_opt(root)?.expect("restored HEAD"),
+            pre_sync_head
+        );
+        assert!(
+            root.join("b.txt").exists(),
+            "working tree changes must be preserved"
+        );
+        Ok(())
+    }
 
     #[test]
     fn restore_pre_sync_head_reports_failed_unborn_head_deletion()

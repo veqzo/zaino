@@ -1,4 +1,9 @@
-use zaino_protocol::{PROTOCOL_VERSION, ProtocolVersion};
+use serde_json::json;
+use zaino_protocol::{
+    ClientCapabilities, EffectiveComputeParams, HarnessKind, InitializeParams, JsonRpcError,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_INITIALIZE, NOTIFY_CONFIG_CHANGED,
+    PROTOCOL_VERSION, ProtocolVersion, RequestId,
+};
 
 #[test]
 fn protocol_version_round_trips_as_integer() {
@@ -11,4 +16,49 @@ fn protocol_version_round_trips_as_integer() {
     let decoded: ProtocolVersion =
         serde_json::from_str(&encoded).expect("deserialize ProtocolVersion");
     assert_eq!(decoded, version);
+}
+
+#[test]
+fn jsonrpc_envelopes_and_phase1_schemas_round_trip() {
+    let init_params = InitializeParams {
+        protocol_version: ProtocolVersion::CURRENT,
+        client_name: "zaino".to_owned(),
+        client_version: "0.1.0".to_owned(),
+        capabilities: ClientCapabilities {
+            live_notifications: true,
+        },
+    };
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: Some(RequestId::Number(1)),
+        method: METHOD_INITIALIZE.to_owned(),
+        params: Some(serde_json::to_value(&init_params).expect("serialize init params")),
+    };
+    let raw = serde_json::to_string(&req).expect("serialize request");
+    let parsed: JsonRpcRequest = serde_json::from_str(&raw).expect("parse request");
+    assert_eq!(parsed, req);
+
+    let ok = JsonRpcResponse::ok(RequestId::String("abc".to_owned()), json!({"ok": true}));
+    let ok_json = serde_json::to_value(&ok).expect("serialize ok response");
+    assert_eq!(ok_json["jsonrpc"], "2.0");
+    assert_eq!(ok_json["id"], "abc");
+    assert_eq!(ok_json["result"]["ok"], true);
+    assert!(ok_json.get("error").is_none());
+
+    let err = JsonRpcResponse::err(None, JsonRpcError::method_not_found("unknown"));
+    let err_json = serde_json::to_value(&err).expect("serialize err response");
+    assert_eq!(err_json["error"]["code"], -32601);
+
+    let notif = JsonRpcNotification::new(NOTIFY_CONFIG_CHANGED, json!({"paths": ["rules/a.md"]}));
+    let notif_json = serde_json::to_value(&notif).expect("serialize notification");
+    assert_eq!(notif_json["method"], "config.changed");
+
+    let eff = EffectiveComputeParams {
+        dir: "/tmp/repo".to_owned(),
+        harness: HarnessKind::Claude,
+        role: Some("implementer".to_owned()),
+        probe_project_mcp: false,
+    };
+    let eff_val = serde_json::to_value(&eff).expect("serialize effective params");
+    assert_eq!(eff_val["harness"], "claude");
 }

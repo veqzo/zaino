@@ -34,9 +34,37 @@ pub(crate) fn write_bytes_atomic(
     contents: &[u8],
     permissions: FilePermissions,
 ) -> std::io::Result<()> {
+    let target = resolve_atomic_write_target(path)?;
+    write_bytes_atomic_inner(&target, contents, permissions)
+}
+
+/// Atomically writes `contents` to `path` without following symlinks at the destination.
+pub(crate) fn write_bytes_atomic_nofollow(
+    path: &Path,
+    contents: &[u8],
+    permissions: FilePermissions,
+) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("refusing to write through symlink `{}`", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    write_bytes_atomic_inner(path, contents, permissions)
+}
+
+fn write_bytes_atomic_inner(
+    target: &Path,
+    contents: &[u8],
+    permissions: FilePermissions,
+) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let target = resolve_atomic_write_target(path)?;
     let parent = match target.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         Some(_) => Path::new("."),
@@ -52,7 +80,7 @@ pub(crate) fn write_bytes_atomic(
     let (create_mode, preserve_mode) = {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let existing_mode = match std::fs::metadata(&target) {
+        let existing_mode = match std::fs::symlink_metadata(target) {
             Ok(meta) => Some(meta.permissions().mode() & 0o777),
             Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => return Err(err),
@@ -87,6 +115,6 @@ pub(crate) fn write_bytes_atomic(
         tmp.as_file()
             .set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
-    tmp.persist(&target).map_err(|err| err.error)?;
+    tmp.persist(target).map_err(|err| err.error)?;
     Ok(())
 }

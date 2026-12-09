@@ -102,11 +102,13 @@ pub enum SyncError {
     RebaseConflict(RebaseConflictError),
     /// `git pull --rebase` failed and restoring the Store to its pre-sync state also failed.
     #[error(
-        "sync failed and rollback could not restore Store `{store_root}` ({source}); the Store needs manual repair with plain `git`"
+        "sync failed ({cause}) and rollback could not restore Store `{store_root}` ({source}); the Store needs manual repair with plain `git`"
     )]
     RollbackFailed {
         /// Store root path requiring manual repair.
         store_root: PathBuf,
+        /// Original failure that triggered the rollback.
+        cause: Box<SyncError>,
         /// Underlying git failure during rollback.
         #[source]
         source: GitError,
@@ -353,13 +355,12 @@ fn run_sync_inner(
         ) {
             Ok(output) => output,
             Err(err) => {
-                cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit).map_err(
-                    |source| SyncError::RollbackFailed {
-                        store_root: store_root.to_path_buf(),
-                        source,
-                    },
-                )?;
-                return Err(SyncError::Git(err));
+                return Err(rollback_or(
+                    store_root,
+                    pre_sync_head.as_deref(),
+                    created_commit,
+                    SyncError::Git(err),
+                ));
             }
         };
         if !pull_out.status.success() {
@@ -367,44 +368,45 @@ fn run_sync_inner(
                 Ok(in_rebase) => match list_unmerged_files(store_root) {
                     Ok(unmerged) => (in_rebase, unmerged),
                     Err(err) => {
-                        cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit)
-                            .map_err(|source| SyncError::RollbackFailed {
-                            store_root: store_root.to_path_buf(),
-                            source,
-                        })?;
-                        return Err(SyncError::Git(err));
+                        return Err(rollback_or(
+                            store_root,
+                            pre_sync_head.as_deref(),
+                            created_commit,
+                            SyncError::Git(err),
+                        ));
                     }
                 },
                 Err(err) => {
-                    cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit)
-                        .map_err(|source| SyncError::RollbackFailed {
-                            store_root: store_root.to_path_buf(),
-                            source,
-                        })?;
-                    return Err(SyncError::Git(err));
+                    return Err(rollback_or(
+                        store_root,
+                        pre_sync_head.as_deref(),
+                        created_commit,
+                        SyncError::Git(err),
+                    ));
                 }
             };
-            cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit).map_err(
-                |source| SyncError::RollbackFailed {
-                    store_root: store_root.to_path_buf(),
-                    source,
-                },
-            )?;
-            if in_rebase || !unmerged.is_empty() {
-                return Err(SyncError::RebaseConflict(RebaseConflictError {
+            let cause = if in_rebase || !unmerged.is_empty() {
+                SyncError::RebaseConflict(RebaseConflictError {
                     files: unmerged,
                     store_root: store_root.to_path_buf(),
-                }));
-            }
-            let code = pull_out
-                .status
-                .code()
-                .map_or_else(|| "signal".to_owned(), |c| c.to_string());
-            return Err(SyncError::Git(GitError::CommandFailed {
-                args: format!("pull --rebase origin -- {pull_refspec}"),
-                code,
-                stderr: redact_git_text(pull_out.stderr_lossy().trim()),
-            }));
+                })
+            } else {
+                let code = pull_out
+                    .status
+                    .code()
+                    .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+                SyncError::Git(GitError::CommandFailed {
+                    args: format!("pull --rebase origin -- {pull_refspec}"),
+                    code,
+                    stderr: redact_git_text(pull_out.stderr_lossy().trim()),
+                })
+            };
+            return Err(rollback_or(
+                store_root,
+                pre_sync_head.as_deref(),
+                created_commit,
+                cause,
+            ));
         }
         let head_after_pull = rev_parse_head_opt(store_root)?;
         head_moved = head_before_pull != head_after_pull;
@@ -672,6 +674,22 @@ fn list_unmerged_files(store_root: &Path) -> Result<Vec<PathBuf>, GitError> {
     Ok(parse_nul_paths(&out.stdout))
 }
 
+fn rollback_or(
+    store_root: &Path,
+    pre_sync_head: Option<&str>,
+    created_commit: bool,
+    cause: SyncError,
+) -> SyncError {
+    match cleanup_failed_sync(store_root, pre_sync_head, created_commit) {
+        Ok(()) => cause,
+        Err(source) => SyncError::RollbackFailed {
+            store_root: store_root.to_path_buf(),
+            cause: Box::new(cause),
+            source,
+        },
+    }
+}
+
 fn cleanup_failed_sync(
     store_root: &Path,
     pre_sync_head: Option<&str>,
@@ -831,6 +849,54 @@ mod tests {
         let result = cleanup_failed_sync(root, Some(&pre_sync_head), true);
 
         assert!(matches!(result, Err(GitError::CommandFailed { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_failed_reports_original_cause() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let root = tmp.path();
+        run_git(Some(root), ["init", "-b", "main"])?;
+        fs::write(root.join("a.txt"), b"one\n")?;
+        run_git(Some(root), ["add", "-A"])?;
+        run_git(
+            Some(root),
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-m",
+                "one",
+            ],
+        )?;
+        let pre_sync_head = rev_parse_head_opt(root)?.expect("first commit");
+        fs::write(root.join(".git").join("index.lock"), b"locked")?;
+
+        let cause = SyncError::RemoteUnreachable {
+            remote: "https://example.test/store.git".to_owned(),
+            detail: "connection refused".to_owned(),
+        };
+        let cause_message = cause.to_string();
+        let err = rollback_or(root, Some(&pre_sync_head), true, cause);
+
+        let SyncError::RollbackFailed {
+            cause,
+            source: rollback_source,
+            ..
+        } = &err
+        else {
+            return Err(format!("expected RollbackFailed, got {err}").into());
+        };
+        assert!(matches!(
+            cause.as_ref(),
+            SyncError::RemoteUnreachable { .. }
+        ));
+        assert!(matches!(rollback_source, GitError::CommandFailed { .. }));
+        let message = err.to_string();
+        assert!(message.contains(&cause_message), "{message}");
+        assert!(message.contains("rollback could not restore"), "{message}");
         Ok(())
     }
 

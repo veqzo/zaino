@@ -137,6 +137,9 @@ pub(crate) fn is_local_repo(repo: &str) -> bool {
     if trimmed.starts_with("file://") {
         return true;
     }
+    if trimmed.starts_with("//") || trimmed.starts_with("\\\\") {
+        return false;
+    }
     if trimmed.contains("://") || trimmed.starts_with("ext::") {
         return false;
     }
@@ -391,5 +394,8 @@ mod tests {
         assert!(!is_local_repo("ssh://git@example.test/repo.git"));
         assert!(!is_local_repo("git@example.test:org/repo.git"));
         assert!(!is_local_repo("ext::sh -c evil"));
+        assert!(!is_local_repo("\\\\host\\share\\repo"));
+        assert!(!is_local_repo("//host/share/repo"));
+        assert!(is_local_repo("/tmp/absolute/repo.git"));
     }
 }

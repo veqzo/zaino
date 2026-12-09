@@ -912,3 +912,48 @@ fn project_mcp_servers_are_not_spawned_without_probe_flag() {
         "Project MCP command did not run with --probe-project-mcp"
     );
 }
+
+#[test]
+fn mcp_probe_child_does_not_inherit_unrelated_parent_env() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success());
+
+    let store_root = tmp.path().join(".zaino");
+    let dump = tmp.path().join("child-env.txt");
+    let script = format!("env > '{}'; exec cat > /dev/null", dump.display());
+    fs::write(
+        store_root.join("mcp").join("env-dump.toml"),
+        format!("command = \"sh\"\nargs = [\"-c\", \"{script}\"]\n"),
+    )
+    .expect("write env-dump mcp");
+
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).expect("create work");
+
+    let out = daemon_cmd(&tmp)
+        .env("ZAINO_TEST_UNRELATED_SECRET", "super-secret-value")
+        .args(["status"])
+        .arg(&work)
+        .args(["--harness", "claude"])
+        .output()
+        .expect("run status");
+    assert!(
+        out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let dumped = fs::read_to_string(&dump).expect("read child env dump");
+    assert!(
+        !dumped.contains("super-secret-value"),
+        "child inherited unrelated parent variable:\n{dumped}"
+    );
+    assert!(
+        dumped.contains("PATH="),
+        "allowlisted PATH missing:\n{dumped}"
+    );
+}

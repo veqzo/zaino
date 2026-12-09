@@ -19,6 +19,15 @@ use crate::paths::{DaemonPaths, create_private_dir_all};
 const CACHE_VERSION: u32 = 1;
 const CACHE_FILE_NAME: &str = "mcp-schema-cache.json";
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const ENV_ALLOWLIST: [&str; 7] = [
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "LANG",
+];
 
 /// Transport target for an on-demand MCP `tools/list` probe.
 #[derive(Clone, PartialEq, Eq)]
@@ -156,10 +165,17 @@ fn probe_stdio_tools_list(
 ) -> Result<usize, String> {
     let mut cmd = Command::new(command);
     cmd.args(args)
-        .envs(env)
+        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+
+    for key in ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.envs(env);
 
     let child = cmd
         .spawn()

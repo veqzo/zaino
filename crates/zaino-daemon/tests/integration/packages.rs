@@ -857,3 +857,46 @@ fn package_add_resolves_relative_revision_refs() {
     .expect("parse manifest");
     assert_eq!(manifest.commit, v1);
 }
+
+#[test]
+fn package_list_matches_full_ref_name_pins_for_annotated_tags() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("fullref-pack");
+    fixture.write_file(
+        "skills/one/SKILL.md",
+        "---\nname: one\ndescription: One\n---\n\nBody\n",
+    );
+    fixture.commit_and_push("v1");
+    run_git_ok(&fixture.work_dir, &["tag", "-a", "v1", "-m", "release v1"]);
+    run_git_ok(&fixture.work_dir, &["push", "origin", "v1"]);
+
+    let add_out = daemon_cmd(&home)
+        .args([
+            "package",
+            "add",
+            &fixture.repo_arg(),
+            "--ref",
+            "refs/tags/v1",
+        ])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let list_out = daemon_cmd(&home)
+        .args(["package", "list"])
+        .output()
+        .expect("run package list");
+    assert!(list_out.status.success());
+    let stdout = stdout_text(&list_out);
+    assert!(stdout.contains("up to date"), "stdout: {stdout}");
+    assert!(
+        !stdout.contains("upstream check failed"),
+        "stdout: {stdout}"
+    );
+}

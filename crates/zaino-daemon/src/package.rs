@@ -664,7 +664,12 @@ fn sync_third_party_notices(store_root: &StoreRoot) -> Result<PathBuf, PackageEr
 
 fn check_upstream_ref(manifest: &PackageManifest) -> UpstreamStatus {
     let target = manifest.git_ref.as_deref().unwrap_or("HEAD");
-    let output = match run_git(None, ["ls-remote", "--", &manifest.repo, target]) {
+    // The second pattern makes git also list the peeled commit of an annotated tag.
+    let peeled_pattern = format!("{target}^{{}}");
+    let output = match run_git(
+        None,
+        ["ls-remote", "--", &manifest.repo, target, &peeled_pattern],
+    ) {
         Ok(out) => out,
         Err(err) => return UpstreamStatus::CheckFailed(err.to_string()),
     };
@@ -679,6 +684,8 @@ fn check_upstream_ref(manifest: &PackageManifest) -> UpstreamStatus {
     };
     let matched_sha = if target == "HEAD" {
         find("HEAD")
+    } else if target.starts_with("refs/") {
+        find(&format!("{target}^{{}}")).or_else(|| find(target))
     } else {
         find(&format!("refs/heads/{target}"))
             .or_else(|| find(&format!("refs/tags/{target}^{{}}")))

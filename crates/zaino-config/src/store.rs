@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Canonical subdirectories created inside `~/.zaino` (`docs/store-format.md`).
-pub const STORE_SUBDIRS: [&str; 10] = [
+pub const STORE_SUBDIRS: [&str; 11] = [
     "rules",
     "skills",
     "mcp",
     "roles",
+    "lineups",
     "commands",
     "agents",
     "packages",

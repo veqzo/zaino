@@ -366,7 +366,8 @@ pub(super) fn select_skills(
 
     let mut selected = Vec::with_capacity(requested.len());
     for req in requested {
-        let normalized = req.trim().trim_start_matches("./").trim_matches('/');
+        let unified = req.trim().replace('\\', "/");
+        let normalized = unified.trim_start_matches("./").trim_matches('/');
         let target = if normalized.is_empty() {
             "."
         } else {
@@ -555,6 +556,16 @@ pub(super) fn write_tree_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_skills_accepts_backslash_separated_selectors() {
+        let discovered = vec![DiscoveredSkill {
+            local_name: "alpha".to_owned(),
+            upstream_path: "skills/alpha".to_owned(),
+        }];
+        let selected = select_skills(&discovered, &["skills\\alpha".to_owned()]);
+        assert_eq!(selected.ok(), Some(discovered));
+    }
 
     #[test]
     fn resolve_target_commit_propagates_git_spawn_errors_instead_of_reporting_a_missing_ref() {

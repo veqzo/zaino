@@ -1,0 +1,30 @@
+//! Zaino Daemon library and CLI orchestration.
+
+mod cli;
+mod generate;
+mod identity;
+mod paths;
+
+use zaino_harness::Harness;
+use zaino_protocol::ProtocolVersion;
+
+pub use cli::{DaemonError, run_cli};
+pub use generate::{GenerateError, GenerateReport, GenerateWarning, run_generate};
+pub use identity::{
+    MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
+    save_local_settings,
+};
+pub use paths::{
+    DaemonPathError, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
+    ENV_STORE_DIR, PathOverrides,
+};
+
+/// Returns the wire protocol version spoken by the Daemon.
+pub const fn protocol_version() -> ProtocolVersion {
+    ProtocolVersion::CURRENT
+}
+
+/// Returns the Harnesses supported by the Daemon in Phase 1.
+pub const fn supported_harnesses() -> &'static [Harness] {
+    &Harness::ALL
+}

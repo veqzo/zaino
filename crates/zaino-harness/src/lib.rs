@@ -1,0 +1,22 @@
+//! Synchronous Harness adapters and dispatch types for Zaino.
+
+mod agy;
+mod claude;
+mod hooks;
+mod json_merge;
+mod markdown;
+mod mcp;
+mod plan;
+
+pub use agy::{AGY_ALWAYS_ON_TOKEN_BUDGET, AGY_ALWAYS_ON_WARN_THRESHOLD, AGY_RULE_MAX_BYTES};
+pub use json_merge::{
+    JsonMergeError, JsonMergeResult, PatchCarryover, PlannedJsonPatch, SectionCarryover,
+    StaleJsonCleanResult, StandaloneJsonCarryover, apply_json_patch,
+    apply_standalone_json_carryover, clean_stale_json_sections,
+};
+pub use plan::{
+    EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
+    Harness, HarnessGenerationError, PlannedFile, TargetPlatform, allowed_partial_json_targets,
+    native_cleanup_boundaries, passthrough_partial_json_targets, plan_generation,
+    plan_harness_generation,
+};

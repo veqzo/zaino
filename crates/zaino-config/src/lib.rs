@@ -1,0 +1,41 @@
+//! Pure synchronous Store domain crate for Zaino.
+
+mod conditionals;
+mod dotenv;
+mod frontmatter;
+mod machine;
+mod manifest;
+mod markdown_store;
+mod secrets;
+mod store;
+mod structured_store;
+
+pub use conditionals::{ConditionContext, ConditionKind, ConditionalError, evaluate_conditionals};
+pub use dotenv::{DotenvError, parse_dotenv};
+pub use frontmatter::{
+    Frontmatter, FrontmatterError, MarkdownDocument, ROUTING_KEYS, RoutingFilter, estimate_tokens,
+    extract_first_h1, parse_markdown_document,
+};
+pub use machine::{
+    LocalSettings, LocalSettingsError, MachineName, MachineNameError, MachineSource,
+    RemoteUrlError, ResolvedMachine, validate_remote_url,
+};
+pub use manifest::{
+    ManifestEntry, ManifestError, ManifestSubEntry, STATE_MANIFEST_VERSION, StateManifest,
+    canonical_json_hash, sha256_hex,
+};
+pub use markdown_store::{
+    AgentEntry, CommandEntry, MarkdownStore, RuleEntry, SkillEntry, StoreLoadError, SupportingFile,
+    load_markdown_store,
+};
+pub use secrets::{
+    ExpandedText, ExpansionMode, SecretError, SecretMap, SecretSource, expand_json_value,
+    expand_str, is_valid_var_name, push_unique_var_names, scan_var_names,
+};
+pub use store::{STORE_SUBDIRS, StoreError, StoreInitReport, StoreRoot, init_store};
+pub use structured_store::{
+    HookCommand, HookEntry, HookEvent, HookMatcher, HookTool, MachineSettingsOverride,
+    McpServerConfig, McpServerEntry, McpTransport, PolicyEntry, PolicyMode, ResolvedPolicy,
+    ResolvedSettings, ScriptHookCommand, StoreSettings, StoreSnapshot, StructuredStore,
+    StructuredStoreError, builtin_policies, load_store, load_structured_store,
+};

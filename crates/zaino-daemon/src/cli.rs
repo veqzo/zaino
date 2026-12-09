@@ -1,0 +1,190 @@
+//! CLI argument parsing and command dispatch for `zaino-daemon`.
+
+use std::ffi::OsString;
+use std::io::Write;
+
+use clap::{Parser, Subcommand};
+use thiserror::Error;
+use zaino_config::{
+    LocalSettings, MachineName, MachineNameError, RemoteUrlError, StoreError, init_store,
+    validate_remote_url,
+};
+
+use crate::generate::{GenerateError, run_generate};
+use crate::identity::{
+    MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
+    save_local_settings,
+};
+use crate::paths::{DaemonPathError, DaemonPaths};
+
+#[derive(Debug, Parser)]
+#[command(name = "zaino-daemon", version, about = "Zaino Daemon CLI")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Initialize the Store and Machine-local Daemon configuration.
+    Init {
+        /// Unique name for this Machine.
+        #[arg(long)]
+        machine: String,
+        /// Optional git remote URL for Store synchronization.
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Generate native Harness Agent config from the Store.
+    Generate,
+    /// Commit, pull --rebase, push, and generate native Harness Agent config.
+    Sync,
+}
+
+/// Errors returned by `zaino-daemon` CLI commands.
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    /// CLI argument parsing failed.
+    #[error(transparent)]
+    Args(#[from] clap::Error),
+    /// Resolving Store or OS directories failed.
+    #[error(transparent)]
+    Paths(#[from] DaemonPathError),
+    /// Resolving or persisting Machine identity failed.
+    #[error(transparent)]
+    Identity(#[from] MachineIdentityError),
+    /// Initializing the plain-text Store failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Validating the `--machine` argument failed.
+    #[error(transparent)]
+    InvalidMachine(#[from] MachineNameError),
+    /// Validating the `--remote` argument failed.
+    #[error(transparent)]
+    InvalidRemote(#[from] RemoteUrlError),
+    /// Writing CLI output failed.
+    #[error("failed to write CLI output: {0}")]
+    Output(#[from] std::io::Error),
+    /// Generating native Agent config failed.
+    #[error(transparent)]
+    Generate(#[from] GenerateError),
+    /// One or more structured entries failed due to missing `${VAR}` environment variables.
+    #[error("generation failed for {count} entry/entries due to missing environment variables")]
+    GenerateEntryFailures {
+        /// Number of failed entries.
+        count: usize,
+    },
+    /// Command is stubbed out in this phase after resolving Machine identity.
+    #[error("command `{command}` for machine `{machine}` is not implemented in this phase")]
+    NotYetImplemented {
+        /// CLI subcommand name.
+        command: &'static str,
+        /// Resolved Machine identity.
+        machine: MachineName,
+    },
+}
+
+/// Parses CLI arguments and executes the requested `zaino-daemon` command.
+pub fn run_cli<I>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(clap_err)
+            if matches!(
+                clap_err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            write!(out, "{clap_err}")?;
+            return Ok(());
+        }
+        Err(clap_err) => return Err(DaemonError::Args(clap_err)),
+    };
+
+    match cli.command {
+        Command::Init { machine, remote } => run_init(&machine, remote.as_deref(), out),
+        Command::Generate => run_generate_command(out, err),
+        Command::Sync => run_identity_stub("sync"),
+    }
+}
+
+fn run_init(machine: &str, remote: Option<&str>, out: &mut dyn Write) -> Result<(), DaemonError> {
+    let machine = MachineName::new(machine)?;
+    let validated_remote = remote.map(validate_remote_url).transpose()?;
+    let paths = DaemonPaths::resolve_from_env()?;
+
+    let existing = load_local_settings(&paths)?;
+    let effective_remote = validated_remote.or_else(|| existing.and_then(|s| s.remote));
+
+    init_store(paths.store_root())?;
+
+    let settings = LocalSettings {
+        machine,
+        remote: effective_remote,
+    };
+    save_local_settings(&paths, &settings)?;
+
+    writeln!(
+        out,
+        "Initialized store at {} (machine: {})",
+        paths.store_root().as_path().display(),
+        settings.machine
+    )?;
+    Ok(())
+}
+
+fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {
+    let paths = DaemonPaths::resolve_from_env()?;
+    let env_machine = read_env_machine()?;
+    let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
+    let report = run_generate(&paths, &resolved.name)?;
+
+    for warning in &report.warnings {
+        writeln!(err, "warning: {warning}")?;
+    }
+    for entry_err in &report.entry_errors {
+        writeln!(err, "error: {entry_err}")?;
+    }
+
+    for path in &report.skipped_drifted {
+        writeln!(out, "Skipped drifted stale file: {}", path.display())?;
+    }
+
+    let mut summary_parts = vec![format!("Generated {} file(s)", report.written_files.len())];
+    if !report.removed_files.is_empty() {
+        summary_parts.push(format!(
+            "removed {} stale file(s)",
+            report.removed_files.len()
+        ));
+    }
+    if !report.skipped_drifted.is_empty() {
+        summary_parts.push(format!(
+            "skipped {} drifted stale file(s)",
+            report.skipped_drifted.len()
+        ));
+    }
+    writeln!(
+        out,
+        "{} for machine `{}`.",
+        summary_parts.join(", "),
+        report.machine
+    )?;
+    if !report.entry_errors.is_empty() {
+        return Err(DaemonError::GenerateEntryFailures {
+            count: report.entry_errors.len(),
+        });
+    }
+    Ok(())
+}
+
+fn run_identity_stub(command: &'static str) -> Result<(), DaemonError> {
+    let paths = DaemonPaths::resolve_from_env()?;
+    let env_machine = read_env_machine()?;
+    let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
+    Err(DaemonError::NotYetImplemented {
+        command,
+        machine: resolved.name,
+    })
+}

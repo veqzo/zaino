@@ -682,7 +682,7 @@ pub struct SettingsUpdateParams {
 pub struct ConfigChangedNotification {
     /// Affected relative or native paths.
     pub paths: Vec<String>,
-    /// Reason for the notification (`"filesystem"`, `"adopt"`, `"import_file"`, `"regenerate"`).
+    /// Reason for the notification (`"filesystem"`, `"adopt"`, `"import_file"`, `"regenerate"`, `"sync"`).
     pub reason: String,
 }
 

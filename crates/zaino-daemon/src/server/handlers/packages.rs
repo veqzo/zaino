@@ -177,7 +177,9 @@ pub(super) async fn handle_packages_update(
     })
     .await?;
 
-    emit_packages_changed(&state.notifications, "update");
+    if result.outcomes.iter().any(|o| o.updated) {
+        emit_packages_changed(&state.notifications, "update");
+    }
     to_json(&result)
 }
 

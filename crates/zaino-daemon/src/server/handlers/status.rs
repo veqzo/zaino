@@ -325,7 +325,9 @@ pub(super) async fn handle_sync_run(
     .await?;
 
     emit_sync_status_changed(&state.notifications, status);
-    emit_config_changed(&state.notifications, Vec::new(), "sync");
+    if result.committed || result.rebased {
+        emit_config_changed(&state.notifications, Vec::new(), "sync");
+    }
     to_json(&result)
 }
 

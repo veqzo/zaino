@@ -644,9 +644,15 @@ async fn phase1_rpc_parity_and_live_notifications() {
         .await
         .expect("rpc");
     assert_eq!(pkg_update["result"]["outcomes"][0]["updated"], false);
-    recv_notification(&mut ws, NOTIFY_PACKAGES_CHANGED)
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            recv_notification(&mut ws, NOTIFY_PACKAGES_CHANGED),
+        )
         .await
-        .expect("notif");
+        .is_err(),
+        "packages.update with updated=false must not emit packages.changed"
+    );
 
     let pkg_remove = send_rpc(
         &mut ws,
@@ -1015,4 +1021,102 @@ async fn watcher_upgrades_when_store_is_created_after_startup() {
     );
 
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn sync_run_aborts_failed_rebase_and_skips_config_changed_when_unchanged() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect");
+    assert!(
+        initialize_client(&mut ws, 1)
+            .await
+            .expect("init")
+            .get("result")
+            .is_some()
+    );
+
+    let store = harness.paths.store_root().as_path();
+    let bare = harness.tmp.path().join("remote.git");
+    git_cmd(
+        harness.tmp.path(),
+        &["init", "--bare", bare.to_str().expect("utf8")],
+    )
+    .expect("init bare");
+
+    git_cmd(store, &["init", "-b", "main"]).expect("git init");
+    git_cmd(store, &["config", "user.name", "Zaino Test"]).expect("git config");
+    git_cmd(store, &["config", "user.email", "test@zaino.local"]).expect("git config");
+    git_cmd(
+        store,
+        &["remote", "add", "origin", bare.to_str().expect("utf8")],
+    )
+    .expect("add remote");
+
+    std::fs::write(store.join("rules/shared.md"), "# Base\n").expect("write base");
+    git_cmd(store, &["add", "-A"]).expect("add");
+    git_cmd(store, &["commit", "-m", "base"]).expect("commit");
+    git_cmd(store, &["push", "-u", "origin", "main"]).expect("push");
+
+    // Second sync.run with no changes and already-generated files must not emit config.changed ("sync").
+    let first_sync = send_rpc(&mut ws, 2, METHOD_SYNC_RUN, None)
+        .await
+        .expect("first sync");
+    assert!(
+        first_sync.get("result").is_some(),
+        "first_sync={first_sync}"
+    );
+    // Drain notifications from setup.
+    while tokio::time::timeout(Duration::from_millis(200), ws.next())
+        .await
+        .is_ok()
+    {}
+
+    let noop_sync = send_rpc(&mut ws, 3, METHOD_SYNC_RUN, None)
+        .await
+        .expect("noop sync");
+    assert_eq!(noop_sync["result"]["committed"], false);
+    assert_eq!(noop_sync["result"]["rebased"], false);
+
+    let mut saw_sync_config_changed = false;
+    while let Ok(Some(Ok(Message::Text(text)))) =
+        tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+    {
+        let val: Value = serde_json::from_str(&text).expect("json");
+        if val.get("method").and_then(Value::as_str) == Some(NOTIFY_CONFIG_CHANGED)
+            && val["params"]["reason"] == "sync"
+        {
+            saw_sync_config_changed = true;
+        }
+    }
+    assert!(!saw_sync_config_changed);
+
+    // Create a conflicting upstream commit in a peer clone, and a local conflicting commit.
+    let peer = harness.tmp.path().join("peer");
+    git_cmd(
+        harness.tmp.path(),
+        &[
+            "clone",
+            "-b",
+            "main",
+            bare.to_str().expect("utf8"),
+            peer.to_str().expect("utf8"),
+        ],
+    )
+    .expect("clone peer");
+    git_cmd(&peer, &["config", "user.name", "Peer"]).expect("peer config");
+    git_cmd(&peer, &["config", "user.email", "peer@zaino.local"]).expect("peer config");
+    std::fs::write(peer.join("rules/shared.md"), "# Peer Change\n").expect("write peer");
+    git_cmd(&peer, &["add", "-A"]).expect("peer add");
+    git_cmd(&peer, &["commit", "-m", "peer change"]).expect("peer commit");
+    git_cmd(&peer, &["push", "origin", "main"]).expect("peer push");
+
+    std::fs::write(store.join("rules/shared.md"), "# Local Change\n").expect("write local");
+    let conflict_sync = send_rpc(&mut ws, 4, METHOD_SYNC_RUN, None)
+        .await
+        .expect("conflict sync");
+    assert!(conflict_sync.get("error").is_some());
+    assert!(!store.join(".git/rebase-merge").exists());
+    assert!(!store.join(".git/rebase-apply").exists());
+
+    harness.handle.shutdown().await;
 }

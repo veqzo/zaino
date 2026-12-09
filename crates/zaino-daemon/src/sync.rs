@@ -7,7 +7,9 @@ use zaino_config::MachineName;
 use zaino_protocol::{SyncRunResult, SyncStatusResult};
 
 use crate::generate::{GenerateError, run_generate};
-use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw};
+use crate::git::{
+    DEFAULT_GIT_TIMEOUT, GitError, is_local_repo, run_git_raw, run_git_raw_with_protocol,
+};
 use crate::identity::{MachineIdentityError, load_local_settings};
 use crate::paths::DaemonPaths;
 
@@ -24,6 +26,12 @@ pub enum SyncError {
     #[error("store directory `{path}` is not a git repository")]
     NotGitRepo {
         /// Store path without `.git`.
+        path: PathBuf,
+    },
+    /// Store repository is in detached HEAD state.
+    #[error("store repository `{path}` is in detached HEAD state")]
+    DetachedHead {
+        /// Store path.
         path: PathBuf,
     },
     /// Loading Machine-local settings failed.
@@ -55,23 +63,13 @@ pub fn sync_status(paths: &DaemonPaths) -> Result<SyncStatusResult, SyncError> {
         });
     }
 
-    let branch_out = run_git_raw(
+    let branch = current_branch(store)?;
+
+    let status_out = run_git_raw(
         Some(store),
-        ["rev-parse", "--abbrev-ref", "HEAD"],
+        ["--no-optional-locks", "status", "--porcelain"],
         DEFAULT_GIT_TIMEOUT,
     )?;
-    let branch = if branch_out.status.success() {
-        let name = branch_out.stdout_lossy().trim().to_owned();
-        if name.is_empty() || name == "HEAD" {
-            None
-        } else {
-            Some(name)
-        }
-    } else {
-        None
-    };
-
-    let status_out = run_git_raw(Some(store), ["status", "--porcelain"], DEFAULT_GIT_TIMEOUT)?;
     let dirty = status_out.status.success() && !status_out.stdout_lossy().trim().is_empty();
 
     let remote_out = run_git_raw(
@@ -132,7 +130,11 @@ pub fn run_sync(paths: &DaemonPaths, machine: &MachineName) -> Result<SyncRunRes
         });
     }
 
-    let status_out = run_git_raw(Some(store), ["status", "--porcelain"], DEFAULT_GIT_TIMEOUT)?;
+    let status_out = run_git_raw(
+        Some(store),
+        ["--no-optional-locks", "status", "--porcelain"],
+        DEFAULT_GIT_TIMEOUT,
+    )?;
     let has_changes = status_out.status.success() && !status_out.stdout_lossy().trim().is_empty();
 
     let mut committed = false;
@@ -162,26 +164,51 @@ pub fn run_sync(paths: &DaemonPaths, machine: &MachineName) -> Result<SyncRunRes
         ["remote", "get-url", "origin"],
         DEFAULT_GIT_TIMEOUT,
     )?;
-    let has_remote = remote_out.status.success() && !remote_out.stdout_lossy().trim().is_empty();
+    let remote_url = if remote_out.status.success() {
+        let url = remote_out.stdout_lossy().trim().to_owned();
+        if url.is_empty() { None } else { Some(url) }
+    } else {
+        None
+    };
 
     let mut rebased = false;
     let mut pushed = false;
-    if has_remote {
-        let pull_out = run_git_raw(
+    if let Some(remote_url) = remote_url {
+        let allow_file = is_local_repo(&remote_url);
+        let branch = current_branch(store)?.ok_or_else(|| SyncError::DetachedHead {
+            path: store.to_path_buf(),
+        })?;
+        let head_before = rev_parse_head(store);
+        let pull_out = run_git_raw_with_protocol(
             Some(store),
-            ["pull", "--rebase", "origin"],
+            ["pull", "--rebase", "origin", "--", &branch],
             DEFAULT_GIT_TIMEOUT,
+            allow_file,
         )?;
         if !pull_out.status.success() {
+            if store.join(".git/rebase-merge").exists() || store.join(".git/rebase-apply").exists()
+            {
+                drop(run_git_raw(
+                    Some(store),
+                    ["rebase", "--abort"],
+                    DEFAULT_GIT_TIMEOUT,
+                ));
+            }
             return Err(SyncError::Git(GitError::CommandFailed {
-                args: "pull --rebase origin".to_owned(),
+                args: format!("pull --rebase origin -- {branch}"),
                 code: exit_code_label(pull_out.status),
                 stderr: pull_out.stderr_lossy().trim().to_owned(),
             }));
         }
-        rebased = true;
+        let head_after = rev_parse_head(store);
+        rebased = head_before != head_after;
 
-        let push_out = run_git_raw(Some(store), ["push", "origin", "HEAD"], DEFAULT_GIT_TIMEOUT)?;
+        let push_out = run_git_raw_with_protocol(
+            Some(store),
+            ["push", "origin", "HEAD"],
+            DEFAULT_GIT_TIMEOUT,
+            allow_file,
+        )?;
         if !push_out.status.success() {
             return Err(SyncError::Git(GitError::CommandFailed {
                 args: "push origin HEAD".to_owned(),
@@ -205,6 +232,30 @@ pub fn run_sync(paths: &DaemonPaths, machine: &MachineName) -> Result<SyncRunRes
         generated_files,
         message,
     })
+}
+
+fn current_branch(store: &std::path::Path) -> Result<Option<String>, SyncError> {
+    let branch_out = run_git_raw(
+        Some(store),
+        ["rev-parse", "--abbrev-ref", "HEAD"],
+        DEFAULT_GIT_TIMEOUT,
+    )?;
+    if !branch_out.status.success() {
+        return Ok(None);
+    }
+    let name = branch_out.stdout_lossy().trim().to_owned();
+    if name.is_empty() || name == "HEAD" {
+        Ok(None)
+    } else {
+        Ok(Some(name))
+    }
+}
+
+fn rev_parse_head(store: &std::path::Path) -> Option<String> {
+    let out = run_git_raw(Some(store), ["rev-parse", "HEAD"], DEFAULT_GIT_TIMEOUT).ok()?;
+    out.status
+        .success()
+        .then(|| out.stdout_lossy().trim().to_owned())
 }
 
 fn read_ahead_behind(store: &std::path::Path) -> (u32, u32) {

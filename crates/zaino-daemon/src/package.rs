@@ -423,16 +423,16 @@ pub fn add_package(
     let mut skipped_symlinks = Vec::new();
 
     for skill in &selected {
-        let (package_skill, files, skipped) =
-            match prepare_skill(&cache_root, skill, &mut detected_licenses) {
-                Ok(prepared) => prepared,
-                Err(err) => {
-                    rollback_written(&written_dirs);
-                    return Err(err);
-                }
-            };
+        let prepared = match prepare_skill(&cache_root, skill, &mut detected_licenses) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                rollback_written(&written_dirs);
+                return Err(err);
+            }
+        };
         skipped_symlinks.extend(
-            skipped
+            prepared
+                .skipped_symlinks
                 .into_iter()
                 .map(|path| format!("{}/{path}", skill.local_name)),
         );
@@ -442,13 +442,13 @@ pub fn add_package(
             .as_path()
             .join("skills")
             .join(&skill.local_name);
-        if let Err(err) = write_tree_files(&dest_dir, &files) {
+        if let Err(err) = write_tree_files(&dest_dir, &prepared.files) {
             rollback_written(&written_dirs);
             rollback_dir(&dest_dir);
             return Err(err);
         }
         written_dirs.push(dest_dir);
-        manifest_skills.push(package_skill);
+        manifest_skills.push(prepared.skill);
     }
 
     let license = if detected_licenses.is_empty() {
@@ -483,12 +483,19 @@ pub fn add_package(
     })
 }
 
+/// One selected skill prepared for writing during `package add`.
+struct PreparedSkill {
+    skill: PackageSkill,
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    skipped_symlinks: Vec<String>,
+}
+
 /// Reads one selected skill from the cache checkout and prepares its manifest entry.
 fn prepare_skill(
     cache_root: &Path,
     skill: &DiscoveredSkill,
     detected_licenses: &mut BTreeSet<String>,
-) -> Result<(PackageSkill, BTreeMap<PathBuf, Vec<u8>>, Vec<String>), PackageError> {
+) -> Result<PreparedSkill, PackageError> {
     let src_dir = if skill.upstream_path == "." {
         cache_root.to_path_buf()
     } else {
@@ -520,7 +527,11 @@ fn prepare_skill(
         license_from_root,
         content_hash: Some(content_hash(&files)),
     };
-    Ok((package_skill, files, read.skipped_symlinks))
+    Ok(PreparedSkill {
+        skill: package_skill,
+        files,
+        skipped_symlinks: read.skipped_symlinks,
+    })
 }
 
 /// Removes skill directories written before a failed add.

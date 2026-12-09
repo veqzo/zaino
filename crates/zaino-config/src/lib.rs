@@ -31,8 +31,9 @@ pub use markdown_store::{
 };
 pub use packages::{
     PackageManifest, PackageManifestError, PackageName, PackageNameError, PackageSkill,
-    ThirdPartyNoticeEntry, detect_license_name, is_safe_single_segment, load_package_manifest_file,
-    load_package_manifests, render_third_party_notices,
+    ThirdPartyNoticeEntry, detect_license_name, has_embedded_repo_credentials,
+    is_safe_single_segment, load_package_manifest_file, load_package_manifests,
+    render_third_party_notices,
 };
 pub use secrets::{
     ExpandedText, ExpansionMode, SecretError, SecretMap, SecretSource, expand_json_value,

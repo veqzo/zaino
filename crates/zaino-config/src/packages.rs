@@ -174,10 +174,16 @@ impl PackageManifest {
                 reason: "cannot be empty",
             });
         }
-        if self.commit.trim().is_empty() {
+        if has_embedded_repo_credentials(&self.repo) {
+            return Err(PackageManifestError::InvalidField {
+                field: "repo",
+                reason: "must not contain embedded credentials (user:pass@); configure a git credential helper instead",
+            });
+        }
+        if !is_valid_commit_sha(&self.commit) {
             return Err(PackageManifestError::InvalidField {
                 field: "commit",
-                reason: "cannot be empty",
+                reason: "must be a 40- or 64-character lowercase hex SHA",
             });
         }
         if self.skills.is_empty() {
@@ -242,6 +248,39 @@ fn normalize_relative_path(path: &str) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Returns whether `repo` embeds a password or token in URL userinfo (`user:pass@`).
+pub fn has_embedded_repo_credentials(repo: &str) -> bool {
+    let trimmed = repo.trim();
+    if let Some((_, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            return userinfo.contains(':');
+        }
+        return false;
+    }
+    let is_windows_drive = trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':';
+    if !is_windows_drive
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with("./")
+        && !trimmed.starts_with("../")
+    {
+        let head = trimmed.split('/').next().unwrap_or("");
+        if let Some((userinfo, _)) = head.rsplit_once('@') {
+            return userinfo.contains(':');
+        }
+    }
+    false
+}
+
+fn is_valid_commit_sha(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64)
+        && commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Returns whether `name` is a single safe directory name (no separators, no `..`).
@@ -459,12 +498,14 @@ pub fn detect_license_name(text: &str, file_name: &str) -> String {
 mod tests {
     use super::*;
 
+    const TEST_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
     fn manifest_with_license(license_file: &str) -> PackageManifest {
         PackageManifest {
             name: PackageName::new("demo").expect("valid package name"),
             repo: "https://example.test/demo.git".to_owned(),
             git_ref: None,
-            commit: "abc123".to_owned(),
+            commit: TEST_COMMIT.to_owned(),
             license: None,
             skills: vec![PackageSkill {
                 name: "demo".to_owned(),
@@ -516,7 +557,7 @@ mod tests {
                 r#"
 name = "demo"
 repo = "https://example.test/demo.git"
-commit = "abc123"
+commit = "0123456789abcdef0123456789abcdef01234567"
 
 [[skills]]
 name = "demo"
@@ -527,6 +568,65 @@ license_from_root = true
             );
             let manifest = PackageManifest::from_toml_str(&toml).expect("parse manifest");
             assert_eq!(manifest.skills[0].license_file.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn validate_requires_40_or_64_lowercase_hex_commit_sha() {
+        let mut manifest = manifest_with_license("LICENSE");
+        manifest.commit = "0".repeat(64);
+        assert!(manifest.validate().is_ok());
+
+        for bad in [
+            "",
+            "abc123",
+            &"A".repeat(40),
+            &"g".repeat(40),
+            &"0".repeat(39),
+            &"0".repeat(41),
+            "--option",
+        ] {
+            manifest.commit = bad.to_owned();
+            assert!(
+                matches!(
+                    manifest.validate(),
+                    Err(PackageManifestError::InvalidField {
+                        field: "commit",
+                        ..
+                    })
+                ),
+                "`{bad}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_embedded_repo_credentials_with_password() {
+        let mut manifest = manifest_with_license("LICENSE");
+        for bad in [
+            "https://user:secret@example.test/demo.git",
+            "https://:token@example.test/demo.git",
+            "ssh://user:pass@example.test/demo.git",
+            "user:pass@example.test:org/demo.git",
+        ] {
+            manifest.repo = bad.to_owned();
+            assert!(
+                matches!(
+                    manifest.validate(),
+                    Err(PackageManifestError::InvalidField { field: "repo", .. })
+                ),
+                "`{bad}` must be rejected"
+            );
+        }
+
+        for ok in [
+            "https://git@example.test/demo.git",
+            "ssh://git@example.test:2222/demo.git",
+            "git@example.test:org/demo.git",
+            "/tmp/local/demo.git",
+        ] {
+            manifest.repo = ok.to_owned();
+            assert!(manifest.validate().is_ok(), "`{ok}` must be accepted");
         }
     }
 }

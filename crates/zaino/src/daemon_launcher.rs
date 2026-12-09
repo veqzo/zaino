@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -14,8 +14,6 @@ use zaino_protocol::InitializeResult;
 
 use crate::daemon_client::{DaemonClientError, WsDaemonClient};
 
-/// Default localhost port used by `zaino-daemon serve`.
-pub const DEFAULT_DAEMON_PORT: u16 = 7432;
 /// Environment variable overriding the `zaino-daemon` executable path.
 pub const ENV_DAEMON_BIN: &str = "ZAINO_DAEMON_BIN";
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,8 +44,13 @@ impl DaemonLaunchConfig {
         let daemon_bin = std::env::var_os(ENV_DAEMON_BIN)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let bind_addr = zaino_protocol::resolve_bind_addr(None, false).map_err(|err| {
+            DaemonLaunchError::BindAddress {
+                detail: err.to_string(),
+            }
+        })?;
         Ok(Self {
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_DAEMON_PORT),
+            bind_addr,
             data_dir,
             daemon_bin,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
@@ -67,6 +70,12 @@ pub enum DaemonLaunchError {
     /// Could not determine the OS data directory for `auth-token`.
     #[error("could not determine Zaino data directory for auth-token")]
     MissingDataDir,
+    /// `ZAINO_BIND` was set but is not a valid loopback Daemon address.
+    #[error("invalid Daemon bind address: {detail}")]
+    BindAddress {
+        /// Underlying bind-address error.
+        detail: String,
+    },
     /// Spawning `zaino-daemon serve` failed.
     #[error("failed to spawn `{bin}`: {source}")]
     Spawn {

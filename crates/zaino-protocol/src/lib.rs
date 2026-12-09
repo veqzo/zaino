@@ -1,10 +1,12 @@
 //! Shared JSON-RPC 2.0 protocol types and handshake primitives for Zaino.
 
+mod bind;
 mod jsonrpc;
 mod methods;
 
 use serde::{Deserialize, Serialize};
 
+pub use bind::{BindAddrError, DEFAULT_DAEMON_PORT, ENV_BIND, resolve_bind_addr};
 pub use jsonrpc::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
     JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,

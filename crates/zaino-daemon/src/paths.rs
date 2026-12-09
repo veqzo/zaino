@@ -16,10 +16,7 @@ pub const ENV_CONFIG_DIR: &str = "ZAINO_CONFIG_DIR";
 pub const ENV_DATA_DIR: &str = "ZAINO_DATA_DIR";
 /// Environment variable overriding the persisted Machine name.
 pub const ENV_MACHINE: &str = "ZAINO_MACHINE";
-/// Environment variable overriding the WebSocket bind address (`127.0.0.1` by default).
-pub const ENV_BIND: &str = "ZAINO_BIND";
-/// Default TCP port for `zaino-daemon serve`.
-pub const DEFAULT_DAEMON_PORT: u16 = 7432;
+pub use zaino_protocol::{DEFAULT_DAEMON_PORT, ENV_BIND};
 
 /// Optional directory overrides used for tests and containerized runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

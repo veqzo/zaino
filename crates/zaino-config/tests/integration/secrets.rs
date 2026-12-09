@@ -179,3 +179,230 @@ fn resolves_process_env_case_insensitively_only_when_configured_while_dotenv_sta
         vec!["FIRST".to_owned(), "SECOND".to_owned()]
     );
 }
+
+#[test]
+fn detects_secret_like_values_and_skips_existing_var_refs_and_normal_settings() {
+    assert!(
+        zaino_config::detect_secret_value("github", Some("GITHUB_TOKEN"), "ghp_fake000000000000")
+            .is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value("openai", Some("KEY"), "sk-fake000000000000").is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value("api", Some("Authorization"), "Bearer fake_tok_0000")
+            .is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value("db", Some("URL"), "https://user:pass@db.example.com")
+            .is_some()
+    );
+
+    assert!(
+        zaino_config::detect_secret_value("github", Some("GITHUB_TOKEN"), "${GITHUB_TOKEN}")
+            .is_none()
+    );
+    assert!(zaino_config::detect_secret_value("claude", Some("model"), "sonnet").is_none());
+    assert!(
+        zaino_config::detect_secret_value("mcp", Some("url"), "https://mcp.example.com/sse")
+            .is_none()
+    );
+
+    assert_eq!(
+        zaino_config::replace_secret_with_var("Bearer fake_tok_0000", "API_AUTH"),
+        "Bearer ${API_AUTH}"
+    );
+    assert_eq!(
+        zaino_config::replace_secret_with_var("ghp_fake000000000000", "GITHUB_TOKEN"),
+        "${GITHUB_TOKEN}"
+    );
+}
+
+#[test]
+fn detects_partial_var_bypass_and_embedded_or_new_secret_shapes() {
+    // Secret alongside a ${VAR} reference must still be detected.
+    assert!(
+        zaino_config::detect_secret_value("db", Some("URL"), "https://admin:s3cr3t@${DB_HOST}/app")
+            .is_some()
+    );
+    assert!(zaino_config::detect_secret_value("github", None, "ghp_real_${ENV}").is_some());
+    assert!(
+        zaino_config::detect_secret_value("github", Some("GITHUB_TOKEN"), "ghp_real_${ENV}")
+            .is_some()
+    );
+
+    // Pure var references in secret positions must still be skipped.
+    assert!(
+        zaino_config::detect_secret_value("api", Some("Authorization"), "Bearer ${API_TOKEN}")
+            .is_none()
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "db",
+            Some("URL"),
+            "https://${DB_USER}:${DB_PASS}@db.example.com/app"
+        )
+        .is_none()
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "hook",
+            None,
+            "curl -H \"Authorization: Bearer ${API_TOKEN}\" https://example.com"
+        )
+        .is_none()
+    );
+
+    // Embedded prefixes in hook commands/args.
+    assert!(
+        zaino_config::detect_secret_value("hook", None, "--token=ghp_fake000000000000").is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "hook",
+            None,
+            "curl -H \"Authorization: Bearer sk-fake000000000000\" https://example.com"
+        )
+        .is_some()
+    );
+
+    // Hyphenated key names.
+    assert!(
+        zaino_config::detect_secret_value("mcp", Some("X-Api-Key"), "opaque-fake-key-value")
+            .is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value("mcp", Some("api-key"), "opaque-fake-key-value")
+            .is_some()
+    );
+
+    // AWS ASIA, Stripe rk_live_, JWT eyJ...
+    assert!(zaino_config::detect_secret_value("aws", None, "ASIA000000000000").is_some());
+    assert!(zaino_config::detect_secret_value("stripe", None, "rk_live_fake00000000").is_some());
+    assert!(
+        zaino_config::detect_secret_value(
+            "jwt",
+            None,
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.fake_sig"
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn avoids_false_positives_on_pat_and_auth_substrings() {
+    assert!(
+        zaino_config::detect_secret_value("env", Some("PATH"), "/usr/local/bin:/usr/bin").is_none()
+    );
+    assert!(
+        zaino_config::detect_secret_value("hook", Some("outputPattern"), "error: .*").is_none()
+    );
+    assert!(zaino_config::detect_secret_value("meta", Some("author"), "alice").is_none());
+}
+
+#[test]
+fn detects_url_query_params_and_extended_prefixes() {
+    // (a) URL query parameters
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://mcp.example.com/sse?api_key=opaque_secret_123"
+        )
+        .is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://mcp.example.com/sse?foo=sk_live_fake00000000"
+        )
+        .is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://mcp.example.com/sse?api_key=${MY_API_KEY}"
+        )
+        .is_none()
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://mcp.example.com/sse?page=2&sort=asc"
+        )
+        .is_none()
+    );
+
+    // (c) Extended prefix list
+    for sample in [
+        "sk_live_fake00000000",
+        "sk_test_fake00000000",
+        "tvly-fake00000000",
+        "fc-fake00000000",
+        "pplx-fake00000000",
+        "gsk_fake00000000",
+        "lin_api_fake00000000",
+        "ntn_fake00000000",
+        "sbp_fake00000000",
+        "ya29.fake00000000",
+        "SG.fake00000000",
+        "xapp-fake00000000",
+        "ATATTfake00000000",
+        "glpat-fake00000000",
+    ] {
+        assert!(
+            zaino_config::detect_secret_value("mcp", None, sample).is_some(),
+            "expected prefix sample `{sample}` to be detected"
+        );
+    }
+}
+
+#[test]
+fn detects_extended_secret_key_names_without_false_positives() {
+    for key in [
+        "PGPASSWORD",
+        "APITOKEN",
+        "CLIENTSECRET",
+        "STRIPE_KEY",
+        "CUSTOM_KEY",
+        "PASS",
+        "COOKIE",
+        "SESSION",
+        "PASSPHRASE",
+        "DSN",
+    ] {
+        assert!(
+            zaino_config::detect_secret_value("cfg", Some(key), "opaque-value").is_some(),
+            "expected key `{key}` to be treated as secret"
+        );
+    }
+
+    assert!(
+        zaino_config::detect_secret_value("env", Some("PATH"), "/usr/local/bin:/usr/bin").is_none()
+    );
+    assert!(
+        zaino_config::detect_secret_value("hook", Some("outputPattern"), "error: .*").is_none()
+    );
+    assert!(zaino_config::detect_secret_value("meta", Some("author"), "alice").is_none());
+}
+
+#[test]
+fn redact_secret_preview_never_exposes_tail_or_arbitrary_head() {
+    let short = zaino_config::redact_secret_preview("short_secret");
+    assert!(short.starts_with("***"), "short: {short}");
+    assert!(short.contains("12"), "short: {short}");
+    assert!(!short.contains("shor") && !short.contains("cret"));
+
+    let prefixed = zaino_config::redact_secret_preview("ghp_fake0000000000001234");
+    assert!(prefixed.starts_with("ghp_"), "prefixed: {prefixed}");
+    assert!(prefixed.contains("24"), "prefixed: {prefixed}");
+    assert!(!prefixed.contains("1234") && !prefixed.contains("0000"));
+
+    let unprefixed = zaino_config::redact_secret_preview("opaque_very_long_secret_1234");
+    assert!(unprefixed.starts_with("***"), "unprefixed: {unprefixed}");
+    assert!(unprefixed.contains("28"), "unprefixed: {unprefixed}");
+    assert!(!unprefixed.contains("opaq") && !unprefixed.contains("1234"));
+}

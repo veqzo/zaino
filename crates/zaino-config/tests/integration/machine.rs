@@ -28,10 +28,38 @@ fn remote_url_validation_rejects_empty_and_whitespace() {
         validate_remote_url("  git@github.com:veqzo/store.git  ").expect("valid remote"),
         "git@github.com:veqzo/store.git"
     );
-    for bad in ["", "   ", "https://example.com/my repo.git", "bad\nurl"] {
+    for bad in [
+        "",
+        "   ",
+        "https://example.com/my repo.git",
+        "bad\nurl",
+        "https://user:secret@example.com/repo.git",
+        "https://ghp_token@github.com/org/repo.git",
+        "ssh://user:pass@example.com/repo.git",
+    ] {
         assert!(
             validate_remote_url(bad).is_err(),
             "expected `{bad}` to be rejected"
+        );
+    }
+}
+
+#[test]
+fn remote_url_validation_rejects_git_protocol_and_embedded_passwords() {
+    assert!(validate_remote_url("git://example.test/repo.git").is_err());
+    assert!(validate_remote_url("GIT://example.test/repo.git").is_err());
+    assert!(validate_remote_url("https://user:secret@example.test/repo.git").is_err());
+    assert!(validate_remote_url("user:secret@example.test:org/repo.git").is_err());
+
+    for ok in [
+        "https://example.test/repo.git",
+        "ssh://git@example.test:2222/org/repo.git",
+        "git@example.test:org/repo.git",
+    ] {
+        assert_eq!(
+            validate_remote_url(ok).expect("valid remote"),
+            ok,
+            "expected `{ok}` to be valid"
         );
     }
 }

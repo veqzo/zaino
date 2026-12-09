@@ -101,6 +101,14 @@ pub enum RemoteUrlError {
         /// The rejected remote string after trimming.
         value: String,
     },
+    /// The remote used the unauthenticated `git://` protocol.
+    #[error("insecure remote URL: `git://` is not allowed; use `https://` or `ssh://`")]
+    GitProtocol,
+    /// The remote URL embedded credentials (`user:pass@` or HTTP(S) userinfo).
+    #[error(
+        "remote URL must not contain embedded credentials; configure a git credential helper instead"
+    )]
+    EmbeddedCredentials,
 }
 
 /// Validates and trims a Store git remote URL or path.
@@ -116,6 +124,12 @@ pub fn validate_remote_url(raw: &str) -> Result<String, RemoteUrlError> {
         return Err(RemoteUrlError::Invalid {
             value: trimmed.to_owned(),
         });
+    }
+    if trimmed.to_ascii_lowercase().starts_with("git://") {
+        return Err(RemoteUrlError::GitProtocol);
+    }
+    if crate::packages::has_embedded_repo_credentials(trimmed) {
+        return Err(RemoteUrlError::EmbeddedCredentials);
     }
     Ok(trimmed.to_owned())
 }
@@ -151,7 +165,8 @@ pub struct LocalSettings {
 impl LocalSettings {
     /// Parses and validates [`LocalSettings`] from TOML text.
     pub fn from_toml_str(input: &str) -> Result<Self, LocalSettingsError> {
-        let mut settings: Self = toml::from_str(input)?;
+        let mut settings: Self =
+            toml::from_str(input).map_err(|err| LocalSettingsError::Deserialize(Box::new(err)))?;
         if let Some(remote) = &settings.remote {
             settings.remote = Some(validate_remote_url(remote)?);
         }
@@ -169,7 +184,7 @@ impl LocalSettings {
 pub enum LocalSettingsError {
     /// TOML parsing or field validation failed.
     #[error("failed to parse local settings TOML: {0}")]
-    Deserialize(#[from] toml::de::Error),
+    Deserialize(#[source] Box<toml::de::Error>),
     /// TOML serialization failed.
     #[error("failed to serialize local settings TOML: {0}")]
     Serialize(#[from] toml::ser::Error),

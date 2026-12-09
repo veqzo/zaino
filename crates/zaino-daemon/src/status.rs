@@ -1,0 +1,934 @@
+//! Effective config evaluation, Drift/Override classification, and CLI formatting.
+
+mod discovery;
+mod mcp_probe;
+
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+use zaino_config::{
+    ConditionContext, ConditionalError, ExpansionMode, MachineName, McpServerConfig, SecretMap,
+    StateManifest, StoreLoadError, estimate_tokens, evaluate_conditionals, expand_str, load_store,
+    parse_dotenv, sha256_hex,
+};
+use zaino_harness::Harness;
+
+use crate::paths::DaemonPaths;
+
+use discovery::{discover_project_items, discover_unmanaged_items};
+use mcp_probe::McpSchemaCache;
+
+pub use mcp_probe::{LiveMcpProber, McpProbeTarget, McpProber};
+
+/// Request parameters for evaluating Effective config.
+#[derive(Debug, Clone, Copy)]
+pub struct EffectiveConfigRequest<'a> {
+    /// Target directory to inspect for Project files and parent `Leak`s.
+    pub dir: &'a Path,
+    /// Target Harness (`claude` or `agy`).
+    pub harness: Harness,
+    /// Optional Role identifier for Role preview (`None` = `Default`).
+    pub role: Option<&'a str>,
+    /// Whether to probe MCP servers discovered in untrusted Project/ancestor config.
+    pub probe_project_mcp: bool,
+}
+
+/// Whether an item loads at session start or on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LoadTiming {
+    /// Loaded into the initial session context (`At start`).
+    AtStart,
+    /// Loaded lazily when triggered or invoked (`On demand`).
+    OnDemand,
+}
+
+/// Effective config category used for grouping, bar breakdown, and legends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConfigCategory {
+    /// Rules (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `rules/*.md`, Role `instructions`).
+    Rules,
+    /// Skills (`SKILL.md` name/description at start, body on demand).
+    Skills,
+    /// MCP server tool schemas.
+    Mcp,
+    /// Permission policies, hooks, and Project `.claude/settings*.json` permissions/hooks.
+    Policy,
+}
+
+impl ConfigCategory {
+    /// Display label for this category.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::Skills => "skills",
+            Self::Mcp => "mcp",
+            Self::Policy => "policy",
+        }
+    }
+}
+
+/// Provenance classification for an Effective config row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemSource {
+    /// Generated from the Zaino Store.
+    Zaino {
+        /// Store-relative source path.
+        store_path: String,
+        /// Whether the native target on disk has drifted from the last generated hash.
+        drifted: bool,
+        /// Whether a same-name Project item overrides this Store item.
+        overridden_by_project: bool,
+    },
+    /// Discovered in the target directory or an allowed parent directory.
+    Project,
+    /// Native Harness file/entry not managed by Zaino.
+    Unmanaged,
+    /// `~/.claude/` discovered as a parent directory under `$HOME` for Claude Code.
+    Leak {
+        /// Why this item loads.
+        reason: String,
+        /// How to avoid the leak.
+        hint: String,
+    },
+}
+
+/// Estimated `≈` token count for an Effective config row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenEstimate {
+    /// Known `chars / 4` estimate.
+    Exact(usize),
+    /// Unreachable or unexpanded item (rendered as `≈?` / `0` with hint).
+    Unknown {
+        /// Explanation shown next to the row.
+        hint: String,
+    },
+}
+
+impl TokenEstimate {
+    /// Numeric value used in `At start` sums (`0` when `Unknown`).
+    pub const fn numeric_or_zero(&self) -> usize {
+        match self {
+            Self::Exact(n) => *n,
+            Self::Unknown { .. } => 0,
+        }
+    }
+}
+
+/// Single row in the Effective config report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveConfigRow {
+    /// Display name (file name, skill name, MCP server name, or policy/hook name).
+    pub name: String,
+    /// Native, Project, or Store path shown for this row.
+    pub path: String,
+    /// Category (`rules`, `skills`, `mcp`, `policy`).
+    pub category: ConfigCategory,
+    /// Whether this row loads `At start` or `On demand`.
+    pub timing: LoadTiming,
+    /// Provenance (`Zaino`, `Project`, `Unmanaged`, or `Leak`).
+    pub source: ItemSource,
+    /// Estimated `≈` tokens.
+    pub tokens: TokenEstimate,
+}
+
+/// Complete Effective config evaluation returned by [`evaluate_effective_config`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveConfigReport {
+    /// Evaluated directory path.
+    pub dir: PathBuf,
+    /// Evaluated Harness.
+    pub harness: Harness,
+    /// Active Machine identity.
+    pub machine: MachineName,
+    /// Previewed Role identifier (`None` = `Default`).
+    pub role_id: Option<String>,
+    /// Previewed Role display name, if any.
+    pub role_name: Option<String>,
+    /// Whether the Harness executable is installed on `PATH`.
+    pub harness_installed: bool,
+    /// Notice shown when the Harness is not installed on this Machine.
+    pub harness_notice: Option<String>,
+    /// Notice shown when previewing a Role in Phase 1.
+    pub role_notice: Option<String>,
+    /// Non-fatal issue if the target directory is missing or unreadable.
+    pub directory_issue: Option<String>,
+    /// Total `≈` tokens across `At start` rows only.
+    pub at_start_tokens: usize,
+    /// `At start` `≈` token sums broken down by category.
+    pub at_start_by_category: BTreeMap<ConfigCategory, usize>,
+    /// Whether any `At start` row had an `Unknown` (`≈?`) token estimate.
+    pub has_unknown_tokens: bool,
+    /// All `At start` rows.
+    pub at_start_rows: Vec<EffectiveConfigRow>,
+    /// All `On demand` rows.
+    pub on_demand_rows: Vec<EffectiveConfigRow>,
+}
+
+/// Errors returned while evaluating Effective config.
+#[derive(Debug, Error)]
+pub enum StatusError {
+    /// Loading the Store failed.
+    #[error(transparent)]
+    LoadStore(#[from] StoreLoadError),
+    /// Requested `--role` was not found in `roles/*.toml`.
+    #[error("unknown role `{role}`; no matching file in `roles/{role}.toml`")]
+    UnknownRole {
+        /// Requested Role identifier.
+        role: String,
+    },
+    /// The active Role or settings referenced a policy that does not exist.
+    #[error("unknown policy `{policy}`; no `policies/{policy}.toml` and no built-in policy")]
+    UnknownPolicy {
+        /// Missing policy identifier.
+        policy: String,
+    },
+    /// Evaluating a Markdown conditional block failed.
+    #[error("invalid conditional block in `{store_path}`: {source}")]
+    Conditional {
+        /// Store-relative file path.
+        store_path: String,
+        /// Underlying conditional error.
+        #[source]
+        source: ConditionalError,
+    },
+}
+
+/// Evaluates the Effective config for `request` on `machine` using `prober` for uncached MCP servers.
+pub fn evaluate_effective_config(
+    paths: &DaemonPaths,
+    machine: &MachineName,
+    request: &EffectiveConfigRequest<'_>,
+    prober: &dyn McpProber,
+) -> Result<EffectiveConfigReport, StatusError> {
+    let store = load_store(paths.store_root())?;
+    let role_entry =
+        match request.role {
+            Some(role_id) => {
+                let found = store.structured.resolve_role(role_id).ok_or_else(|| {
+                    StatusError::UnknownRole {
+                        role: role_id.to_owned(),
+                    }
+                })?;
+                Some(found)
+            }
+            None => None,
+        };
+
+    let harness_installed = is_harness_installed(request.harness);
+    let harness_notice = (!harness_installed).then(|| {
+        format!(
+            "{} is not installed on this Machine. This is what it would load.",
+            request.harness.display_name()
+        )
+    });
+    let role_notice = role_entry.map(|_| {
+        "Preview. Today the Default loads. From Phase 2, Sessions with this Role load this."
+            .to_owned()
+    });
+
+    let directory_issue = check_directory(request.dir);
+    let manifest = load_optional_manifest(paths);
+    let mut cache = McpSchemaCache::load(paths);
+    let mut cache_dirty = false;
+
+    let project_discovery = if directory_issue.is_none() {
+        Some(discover_project_items(
+            request.dir,
+            paths.home_dir(),
+            request.harness,
+            manifest.as_ref(),
+            &mut cache,
+            prober,
+            &mut cache_dirty,
+            request.probe_project_mcp,
+        ))
+    } else {
+        None
+    };
+
+    let empty_set = std::collections::BTreeSet::new();
+    let project_skills = project_discovery
+        .as_ref()
+        .map_or(&empty_set, |d| &d.project_skills);
+    let project_mcp = project_discovery
+        .as_ref()
+        .map_or(&empty_set, |d| &d.project_mcp);
+
+    let secrets = load_optional_secrets(paths);
+    let cond_ctx = ConditionContext {
+        harness: Some(request.harness.as_str()),
+        role: role_entry.map(|r| r.id.as_str()),
+        machine: Some(machine.as_str()),
+    };
+
+    let mut rows = Vec::new();
+
+    // 1. Store rules
+    for rule in &store.markdown.rules {
+        let selected = match role_entry {
+            Some(role) => role.selects_rule(rule, request.harness.as_str(), machine),
+            None => rule
+                .doc
+                .routing
+                .matches_default_generate(request.harness.as_str(), machine),
+        };
+        if !selected {
+            continue;
+        }
+        let body = evaluate_conditionals(&rule.doc.body, &cond_ctx).map_err(|source| {
+            StatusError::Conditional {
+                store_path: rule.store_path.clone(),
+                source,
+            }
+        })?;
+        let timing = if !rule.is_root && rule.paths.as_deref().is_some_and(|p| !p.is_empty()) {
+            LoadTiming::OnDemand
+        } else {
+            LoadTiming::AtStart
+        };
+        let native_path = native_rule_path(
+            paths.home_dir(),
+            request.harness,
+            rule.is_root,
+            &rule.file_name,
+        );
+        let drifted = role_entry.is_none() && is_file_drifted(manifest.as_ref(), &native_path);
+
+        rows.push(EffectiveConfigRow {
+            name: rule.file_name.clone(),
+            path: native_path.display().to_string(),
+            category: ConfigCategory::Rules,
+            timing,
+            source: ItemSource::Zaino {
+                store_path: rule.store_path.clone(),
+                drifted,
+                overridden_by_project: false,
+            },
+            tokens: TokenEstimate::Exact(estimate_tokens(&body)),
+        });
+    }
+
+    // 2. Role instructions (on Role preview)
+    if let Some(role) = role_entry
+        && let Some(instructions) = &role.instructions
+    {
+        let evaluated = evaluate_conditionals(instructions, &cond_ctx).map_err(|source| {
+            StatusError::Conditional {
+                store_path: role.store_path.clone(),
+                source,
+            }
+        })?;
+        rows.push(EffectiveConfigRow {
+            name: format!("role:{} instructions", role.id),
+            path: role.store_path.clone(),
+            category: ConfigCategory::Rules,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Zaino {
+                store_path: role.store_path.clone(),
+                drifted: false,
+                overridden_by_project: false,
+            },
+            tokens: TokenEstimate::Exact(estimate_tokens(&evaluated)),
+        });
+    }
+
+    // 3. Store skills
+    for skill in &store.markdown.skills {
+        if request.harness == Harness::Agy
+            && skill.disable_model_invocation
+            && !skill.doc.routing.explicitly_includes_harness("agy")
+        {
+            continue;
+        }
+        let selected = match role_entry {
+            Some(role) => role.selects_skill(skill, request.harness.as_str(), machine),
+            None => skill
+                .doc
+                .routing
+                .matches_default_generate(request.harness.as_str(), machine),
+        };
+        if !selected {
+            continue;
+        }
+        let body = evaluate_conditionals(&skill.doc.body, &cond_ctx).map_err(|source| {
+            StatusError::Conditional {
+                store_path: skill.store_path.clone(),
+                source,
+            }
+        })?;
+        let display_name = skill
+            .doc
+            .frontmatter
+            .get_string("name")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| skill.name.clone());
+        let description = skill
+            .doc
+            .frontmatter
+            .get_string("description")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let at_start_text = if description.trim().is_empty() {
+            display_name.clone()
+        } else {
+            format!("{display_name}\n{description}")
+        };
+        let overridden =
+            project_skills.contains(&skill.name) || project_skills.contains(&display_name);
+        let native_path = native_skill_path(paths.home_dir(), request.harness, &skill.name);
+        let drifted = role_entry.is_none() && is_file_drifted(manifest.as_ref(), &native_path);
+        let source = ItemSource::Zaino {
+            store_path: skill.store_path.clone(),
+            drifted,
+            overridden_by_project: overridden,
+        };
+
+        rows.push(EffectiveConfigRow {
+            name: display_name.clone(),
+            path: native_path.display().to_string(),
+            category: ConfigCategory::Skills,
+            timing: LoadTiming::AtStart,
+            source: source.clone(),
+            tokens: TokenEstimate::Exact(estimate_tokens(&at_start_text)),
+        });
+        rows.push(EffectiveConfigRow {
+            name: display_name,
+            path: native_path.display().to_string(),
+            category: ConfigCategory::Skills,
+            timing: LoadTiming::OnDemand,
+            source,
+            tokens: TokenEstimate::Exact(estimate_tokens(&body)),
+        });
+    }
+
+    // 4. Active policy and hooks
+    let resolved_settings = store
+        .structured
+        .settings
+        .as_ref()
+        .map_or_default(|s| s.resolve_for_machine(machine));
+    let policy_id = role_entry
+        .and_then(|r| r.policy.as_deref())
+        .or(resolved_settings.default_policy.as_deref())
+        .unwrap_or("standard-dev");
+    let policy =
+        store
+            .structured
+            .resolve_policy(policy_id)
+            .ok_or_else(|| StatusError::UnknownPolicy {
+                policy: policy_id.to_owned(),
+            })?;
+    let summary = format!(
+        "mode={:?} allow={:?} ask={:?} deny={:?}",
+        policy.mode, policy.allow, policy.ask, policy.deny
+    );
+    let store_path = policy
+        .store_path
+        .unwrap_or_else(|| format!("builtin:{policy_id}"));
+    let native_policy_path = match request.harness {
+        Harness::Claude => paths.home_dir().join(".claude").join("settings.json"),
+        Harness::Agy => paths
+            .home_dir()
+            .join(".gemini")
+            .join("config")
+            .join("config.json"),
+    };
+    rows.push(EffectiveConfigRow {
+        name: format!("policy:{}", policy.id),
+        path: native_policy_path.display().to_string(),
+        category: ConfigCategory::Policy,
+        timing: LoadTiming::AtStart,
+        source: ItemSource::Zaino {
+            store_path,
+            drifted: false,
+            overridden_by_project: false,
+        },
+        tokens: TokenEstimate::Exact(estimate_tokens(&summary)),
+    });
+
+    for hook in &store.structured.hooks {
+        if !hook.enabled {
+            continue;
+        }
+        let selected = match role_entry {
+            Some(role) => role.selects_hook(hook, request.harness.as_str(), machine),
+            None => hook
+                .routing
+                .matches_default_generate(request.harness.as_str(), machine),
+        };
+        if !selected {
+            continue;
+        }
+        let native_hooks_path = match request.harness {
+            Harness::Claude => paths.home_dir().join(".claude").join("settings.json"),
+            Harness::Agy => paths
+                .home_dir()
+                .join(".gemini")
+                .join("config")
+                .join("hooks.json"),
+        };
+        let hook_summary = format!("{:?} {:?} {:?}", hook.event, hook.matcher, hook.command);
+        rows.push(EffectiveConfigRow {
+            name: format!("hook:{}", hook.name),
+            path: native_hooks_path.display().to_string(),
+            category: ConfigCategory::Policy,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Zaino {
+                store_path: hook.store_path.clone(),
+                drifted: false,
+                overridden_by_project: false,
+            },
+            tokens: TokenEstimate::Exact(estimate_tokens(&hook_summary)),
+        });
+    }
+
+    // 5. Store MCP servers
+    for mcp in &store.structured.mcp_servers {
+        if !mcp.enabled {
+            continue;
+        }
+        if request.harness == Harness::Agy && matches!(mcp.config, McpServerConfig::Sse { .. }) {
+            continue;
+        }
+        let selected = match role_entry {
+            Some(role) => role.selects_mcp(mcp, request.harness.as_str(), machine),
+            None => mcp
+                .routing
+                .matches_default_generate(request.harness.as_str(), machine),
+        };
+        if !selected {
+            continue;
+        }
+        let overridden = project_mcp.contains(&mcp.name);
+        let native_mcp_path = match request.harness {
+            Harness::Claude => paths.home_dir().join(".claude.json"),
+            Harness::Agy => paths
+                .home_dir()
+                .join(".gemini")
+                .join("config")
+                .join("mcp_config.json"),
+        };
+        let tokens = match build_store_mcp_target(&mcp.config, &secrets) {
+            Ok(target) => {
+                let cache_key = format!("store:{}:{}", request.harness.as_str(), mcp.name);
+                match cache.lookup_or_probe(
+                    &cache_key,
+                    &mcp.name,
+                    &target,
+                    prober,
+                    &mut cache_dirty,
+                ) {
+                    Ok(count) => TokenEstimate::Exact(count),
+                    Err(hint) => TokenEstimate::Unknown { hint },
+                }
+            }
+            Err(hint) => TokenEstimate::Unknown { hint },
+        };
+
+        rows.push(EffectiveConfigRow {
+            name: mcp.name.clone(),
+            path: native_mcp_path.display().to_string(),
+            category: ConfigCategory::Mcp,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Zaino {
+                store_path: mcp.store_path.clone(),
+                drifted: false,
+                overridden_by_project: overridden,
+            },
+            tokens,
+        });
+    }
+
+    // 6. Unmanaged native items
+    rows.extend(discover_unmanaged_items(
+        paths.home_dir(),
+        request.harness,
+        manifest.as_ref(),
+        &mut cache,
+        prober,
+        &mut cache_dirty,
+    ));
+
+    // 7. Project items & Leaks
+    if let Some(discovery) = project_discovery {
+        rows.extend(discovery.rows);
+    }
+
+    if cache_dirty && let Err(err) = cache.save(paths) {
+        tracing::debug!(?err, "failed to persist MCP schema cache");
+    }
+
+    let mut at_start_rows = Vec::new();
+    let mut on_demand_rows = Vec::new();
+    let mut at_start_tokens = 0usize;
+    let mut at_start_by_category = BTreeMap::new();
+    let mut has_unknown_tokens = false;
+
+    for row in rows {
+        match row.timing {
+            LoadTiming::AtStart => {
+                let val = row.tokens.numeric_or_zero();
+                if matches!(row.tokens, TokenEstimate::Unknown { .. }) {
+                    has_unknown_tokens = true;
+                }
+                at_start_tokens += val;
+                *at_start_by_category.entry(row.category).or_insert(0) += val;
+                at_start_rows.push(row);
+            }
+            LoadTiming::OnDemand => {
+                on_demand_rows.push(row);
+            }
+        }
+    }
+
+    Ok(EffectiveConfigReport {
+        dir: request.dir.to_path_buf(),
+        harness: request.harness,
+        machine: machine.clone(),
+        role_id: role_entry.map(|r| r.id.clone()),
+        role_name: role_entry.map(|r| r.name.clone()),
+        harness_installed,
+        harness_notice,
+        role_notice,
+        directory_issue,
+        at_start_tokens,
+        at_start_by_category,
+        has_unknown_tokens,
+        at_start_rows,
+        on_demand_rows,
+    })
+}
+
+/// Formats an [`EffectiveConfigReport`] for `zaino-daemon status` CLI output.
+pub fn format_effective_config(
+    report: &EffectiveConfigReport,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let role_label = report.role_id.as_deref().unwrap_or("Default");
+    writeln!(
+        out,
+        "Effective config for {} ({}, role: {}, machine: {})",
+        report.dir.display(),
+        report.harness.display_name(),
+        role_label,
+        report.machine
+    )?;
+
+    if let Some(notice) = &report.harness_notice {
+        writeln!(out, "Notice: {notice}")?;
+    }
+    if let Some(notice) = &report.role_notice {
+        writeln!(out, "Notice: {notice}")?;
+    }
+    if let Some(issue) = &report.directory_issue {
+        writeln!(out, "Directory unavailable: {issue}")?;
+    }
+
+    let unknown_suffix = if report.has_unknown_tokens {
+        " (incomplete: unreachable MCP)"
+    } else {
+        ""
+    };
+    writeln!(
+        out,
+        "Summary: ≈{} tokens at start{unknown_suffix}",
+        report.at_start_tokens
+    )?;
+
+    let mut legend = Vec::new();
+    for cat in [
+        ConfigCategory::Rules,
+        ConfigCategory::Skills,
+        ConfigCategory::Mcp,
+        ConfigCategory::Policy,
+    ] {
+        let count = report.at_start_by_category.get(&cat).copied().unwrap_or(0);
+        legend.push(format!("{}: ≈{count}", cat.label()));
+    }
+    writeln!(out, "Breakdown: {}", legend.join(" · "))?;
+
+    writeln!(out, "\nAT START")?;
+    if report.at_start_rows.is_empty() {
+        writeln!(out, "  (none)")?;
+    } else {
+        for row in &report.at_start_rows {
+            write_row(row, out)?;
+        }
+    }
+
+    writeln!(out, "\nON DEMAND")?;
+    if report.on_demand_rows.is_empty() {
+        writeln!(out, "  (none)")?;
+    } else {
+        for row in &report.on_demand_rows {
+            write_row(row, out)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn write_row(row: &EffectiveConfigRow, out: &mut dyn Write) -> std::io::Result<()> {
+    let source_label = match &row.source {
+        ItemSource::Zaino {
+            drifted,
+            overridden_by_project,
+            ..
+        } => {
+            let mut flags = Vec::new();
+            if *drifted {
+                flags.push("drifted");
+            }
+            if *overridden_by_project {
+                flags.push("overridden by Project");
+            }
+            if flags.is_empty() {
+                "Zaino".to_owned()
+            } else {
+                format!("Zaino ({})", flags.join(", "))
+            }
+        }
+        ItemSource::Project => "Project".to_owned(),
+        ItemSource::Unmanaged => "Unmanaged".to_owned(),
+        ItemSource::Leak { .. } => "Leak".to_owned(),
+    };
+
+    let token_label = match &row.tokens {
+        TokenEstimate::Exact(n) => format!("≈{n}"),
+        TokenEstimate::Unknown { .. } => "≈? (0)".to_owned(),
+    };
+
+    writeln!(
+        out,
+        "  [{}] {} ({}) [{}] {}",
+        row.category.label(),
+        sanitize_display(&row.name),
+        sanitize_display(&row.path),
+        source_label,
+        token_label
+    )?;
+
+    if let ItemSource::Leak { reason, hint } = &row.source {
+        writeln!(
+            out,
+            "    leak: {} ({})",
+            sanitize_display(reason),
+            sanitize_display(hint)
+        )?;
+    }
+    if let TokenEstimate::Unknown { hint } = &row.tokens {
+        writeln!(out, "    hint: {}", sanitize_display(hint))?;
+    }
+
+    Ok(())
+}
+
+fn sanitize_display(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn check_directory(dir: &Path) -> Option<String> {
+    match std::fs::metadata(dir) {
+        Ok(meta) if !meta.is_dir() => Some(format!("`{}` is not a directory", dir.display())),
+        Ok(_) => match std::fs::read_dir(dir) {
+            Ok(_) => None,
+            Err(err) => Some(format!("cannot read `{}`: {err}", dir.display())),
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            Some(format!("directory `{}` does not exist", dir.display()))
+        }
+        Err(err) => Some(format!("cannot access `{}`: {err}", dir.display())),
+    }
+}
+
+fn is_harness_installed(harness: Harness) -> bool {
+    let bin = harness.as_str();
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if has_executable_in_dir(&dir, bin) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn has_executable_in_dir(dir: &Path, bin: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    let candidate = dir.join(bin);
+    let Ok(meta) = std::fs::metadata(&candidate) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(windows)]
+fn has_executable_in_dir(dir: &Path, bin: &str) -> bool {
+    for ext in ["", ".exe", ".cmd", ".bat"] {
+        let candidate = dir.join(format!("{bin}{ext}"));
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn load_optional_manifest(paths: &DaemonPaths) -> Option<StateManifest> {
+    let raw = std::fs::read_to_string(paths.state_manifest_path()).ok()?;
+    StateManifest::from_json_str(&raw).ok()
+}
+
+fn load_optional_secrets(paths: &DaemonPaths) -> SecretMap {
+    let mut secrets = SecretMap::new();
+    let env_path = paths.env_file_path();
+    if let Ok(raw) = std::fs::read_to_string(&env_path)
+        && let Ok(parsed) = parse_dotenv(&raw)
+    {
+        secrets.extend_dotenv(parsed);
+    }
+    for (key, val) in std::env::vars_os() {
+        if let (Ok(k), Ok(v)) = (key.into_string(), val.into_string()) {
+            secrets.insert_env(k, v);
+        }
+    }
+    secrets
+}
+
+fn native_rule_path(home_dir: &Path, harness: Harness, is_root: bool, file_name: &str) -> PathBuf {
+    match harness {
+        Harness::Claude => {
+            let root = home_dir.join(".claude");
+            if is_root {
+                root.join("CLAUDE.md")
+            } else {
+                root.join("rules").join(file_name)
+            }
+        }
+        Harness::Agy => {
+            let root = home_dir.join(".gemini").join("config");
+            if is_root {
+                root.join("AGENTS.md")
+            } else {
+                root.join("rules").join(file_name)
+            }
+        }
+    }
+}
+
+fn native_skill_path(home_dir: &Path, harness: Harness, skill_name: &str) -> PathBuf {
+    match harness {
+        Harness::Claude => home_dir
+            .join(".claude")
+            .join("skills")
+            .join(skill_name)
+            .join("SKILL.md"),
+        Harness::Agy => home_dir
+            .join(".gemini")
+            .join("config")
+            .join("skills")
+            .join(skill_name)
+            .join("SKILL.md"),
+    }
+}
+
+fn is_file_drifted(manifest: Option<&StateManifest>, target_path: &Path) -> bool {
+    let Some(entry) = manifest.and_then(|m| m.entries.get(target_path)) else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(target_path) else {
+        return true;
+    };
+    sha256_hex(&bytes) != entry.content_hash
+}
+
+fn build_store_mcp_target(
+    config: &McpServerConfig,
+    secrets: &SecretMap,
+) -> Result<McpProbeTarget, String> {
+    let expand = |val: &str| -> Result<String, String> {
+        expand_str(val, secrets, ExpansionMode::Substitute)
+            .map(|res| res.text)
+            .map_err(|err| err.to_string())
+    };
+    let expand_map = |map: &BTreeMap<String, String>| -> Result<BTreeMap<String, String>, String> {
+        let mut out = BTreeMap::new();
+        for (k, v) in map {
+            out.insert(k.clone(), expand(v)?);
+        }
+        Ok(out)
+    };
+
+    match config {
+        McpServerConfig::Stdio { command, args, env } => {
+            let cmd = expand(command)?;
+            let exp_args = args
+                .iter()
+                .map(|a| expand(a))
+                .collect::<Result<Vec<_>, _>>()?;
+            let exp_env = expand_map(env)?;
+            Ok(McpProbeTarget::Stdio {
+                command: cmd,
+                args: exp_args,
+                env: exp_env,
+            })
+        }
+        McpServerConfig::Http { url, headers } => Ok(McpProbeTarget::Http {
+            url: expand(url)?,
+            headers: expand_map(headers)?,
+        }),
+        McpServerConfig::Sse { url, headers } => Ok(McpProbeTarget::Sse {
+            url: expand(url)?,
+            headers: expand_map(headers)?,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ConfigCategory, EffectiveConfigRow, ItemSource, LoadTiming, TokenEstimate, write_row,
+    };
+
+    #[test]
+    fn write_row_replaces_control_characters() {
+        let row = EffectiveConfigRow {
+            name: "bad\u{1b}server".to_owned(),
+            path: "path\u{1b}value".to_owned(),
+            category: ConfigCategory::Mcp,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Leak {
+                reason: "reason\u{1b}text".to_owned(),
+                hint: "hint\u{1b}text".to_owned(),
+            },
+            tokens: TokenEstimate::Unknown {
+                hint: "token\u{1b}hint".to_owned(),
+            },
+        };
+
+        let mut out = Vec::new();
+        write_row(&row, &mut out).expect("write row");
+        let text = String::from_utf8(out).expect("utf8");
+
+        assert!(!text.contains('\u{1b}'), "control character leaked: {text}");
+        assert!(text.contains("bad?server"), "name not sanitized: {text}");
+        assert!(text.contains("path?value"), "path not sanitized: {text}");
+        assert!(
+            text.contains("hint?text"),
+            "leak hint not sanitized: {text}"
+        );
+        assert!(
+            text.contains("token?hint"),
+            "token hint not sanitized: {text}"
+        );
+    }
+}

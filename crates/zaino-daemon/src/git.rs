@@ -77,12 +77,19 @@ pub enum GitError {
 
 struct ChildGuard {
     child: Child,
+    #[cfg(windows)]
+    job: Option<win32job::Job>,
     armed: bool,
 }
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child, armed: true }
+    fn new(child: Child, #[cfg(windows)] job: Option<win32job::Job>) -> Self {
+        Self {
+            child,
+            #[cfg(windows)]
+            job,
+            armed: true,
+        }
     }
 
     fn child_mut(&mut self) -> &mut Child {
@@ -96,15 +103,66 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if self.armed {
+        if !self.armed {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let killed_pg = i32::try_from(self.child.id()).is_ok_and(|pgid| {
+                nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .is_ok()
+            });
+            if !killed_pg && let Err(err) = self.child.kill() {
+                tracing::debug!(?err, "failed to kill git child process on drop");
+            }
+        }
+        #[cfg(windows)]
+        {
+            if self.job.take().is_none()
+                && let Err(err) = self.child.kill()
+            {
+                tracing::debug!(?err, "failed to kill git child process on drop");
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
             if let Err(err) = self.child.kill() {
                 tracing::debug!(?err, "failed to kill git child process on drop");
             }
-            if let Err(err) = self.child.wait() {
-                tracing::debug!(?err, "failed to reap git child process on drop");
-            }
+        }
+        if let Err(err) = self.child.wait() {
+            tracing::debug!(?err, "failed to reap git child process on drop");
         }
     }
+}
+
+#[cfg(windows)]
+fn attach_kill_on_close_job(child: &Child) -> Option<win32job::Job> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let mut info = win32job::ExtendedLimitInfo::new();
+    info.limit_kill_on_job_close();
+    let job = match win32job::Job::create_with_limit_info(&info) {
+        Ok(job) => job,
+        Err(err) => {
+            tracing::debug!(
+                ?err,
+                "failed to create Windows Job Object; falling back to leader-only kill"
+            );
+            return None;
+        }
+    };
+    if let Err(err) = job.assign_process(child.as_raw_handle() as isize) {
+        tracing::debug!(
+            ?err,
+            "failed to assign git child to Windows Job Object; falling back to leader-only kill"
+        );
+        return None;
+    }
+    Some(job)
 }
 
 const GIT_ENV_OVERRIDES_TO_REMOVE: &[&str] = &[
@@ -154,15 +212,20 @@ pub(crate) fn is_local_repo(repo: &str) -> bool {
     !is_scp_remote
 }
 
-/// Redacts embedded userinfo (`user@` / `user:pass@`) from a single git argument.
+/// Redacts embedded userinfo (`user@` / `user:pass@`) and URL query/fragment components.
 pub(crate) fn redact_git_arg(arg: &str) -> String {
     if let Some((scheme, rest)) = arg.split_once("://") {
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let (authority, suffix) = rest.split_at(authority_end);
-        if let Some((_, host)) = authority.rsplit_once('@') {
-            return format!("{scheme}://***@{host}{suffix}");
-        }
-        return arg.to_owned();
+        let trimmed_end = rest.trim_end_matches(char::is_whitespace);
+        let trailing_ws = &rest[trimmed_end.len()..];
+        let without_qf = trimmed_end.split(['?', '#']).next().unwrap_or(trimmed_end);
+        let authority_end = without_qf.find('/').unwrap_or(without_qf.len());
+        let (authority, path_suffix) = without_qf.split_at(authority_end);
+        let redacted_authority = if let Some((_, host)) = authority.rsplit_once('@') {
+            format!("***@{host}")
+        } else {
+            authority.to_owned()
+        };
+        return format!("{scheme}://{redacted_authority}{path_suffix}{trailing_ws}");
     }
     if !is_windows_drive_prefix(arg)
         && !arg.starts_with('/')
@@ -186,6 +249,111 @@ pub(crate) fn format_git_args<S: AsRef<OsStr>>(args: &[S]) -> String {
         .map(|arg| redact_git_arg(&arg.as_ref().to_string_lossy()))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Redacts userinfo from URL- and SCP-like tokens inside free-form git stderr text.
+pub(crate) fn redact_git_text(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(redact_git_arg)
+        .collect()
+}
+
+fn join_reader(
+    handle: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+    stream: &str,
+    args_display: &str,
+) -> Result<Vec<u8>, GitError> {
+    handle
+        .join()
+        .map_err(|_| GitError::Wait {
+            args: args_display.to_owned(),
+            source: std::io::Error::other(format!("git {stream} reader thread panicked")),
+        })?
+        .map_err(|source| GitError::Wait {
+            args: args_display.to_owned(),
+            source,
+        })
+}
+
+/// Spawns a command with piped stdio, enforces `timeout`, and returns captured output.
+///
+/// Reader threads are not scoped: on timeout the child is killed and reaped, then the
+/// function returns without joining the readers. This prevents git helper processes
+/// (for example `git-remote-https` or `ssh`) that keep the pipes open from blocking a
+/// timed-out call forever.
+fn spawn_and_capture(
+    mut cmd: Command,
+    args_display: String,
+    timeout: Duration,
+) -> Result<GitOutput, GitError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(|source| GitError::Spawn {
+        args: args_display.clone(),
+        source,
+    })?;
+    #[cfg(windows)]
+    let job = attach_kill_on_close_job(&child);
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            pipe.read_to_end(&mut buf)?;
+        }
+        Ok(buf)
+    });
+    let stderr_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            pipe.read_to_end(&mut buf)?;
+        }
+        Ok(buf)
+    });
+
+    #[cfg(windows)]
+    let mut guard = ChildGuard::new(child, job);
+    #[cfg(not(windows))]
+    let mut guard = ChildGuard::new(child);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match guard.child_mut().try_wait() {
+            Ok(Some(status)) => {
+                guard.disarm();
+                break status;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(guard);
+                    return Err(GitError::Timeout {
+                        args: args_display,
+                        timeout_secs: timeout.as_secs(),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(source) => {
+                drop(guard);
+                return Err(GitError::Wait {
+                    args: args_display,
+                    source,
+                });
+            }
+        }
+    };
+
+    let stdout = join_reader(stdout_handle, "stdout", &args_display)?;
+    let stderr = join_reader(stderr_handle, "stderr", &args_display)?;
+    Ok(GitOutput {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Runs `git` with explicit arguments and timeout, returning raw status and output.
@@ -246,9 +414,9 @@ where
         .collect();
     let args_display = format_git_args(&arg_list);
     let allow_protocol = if allow_file {
-        "https:ssh:git:file"
+        "https:ssh:file"
     } else {
-        "https:ssh:git"
+        "https:ssh"
     };
 
     let mut cmd = Command::new("git");
@@ -257,11 +425,17 @@ where
     }
     cmd.args(&arg_list)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
         // English stderr: cache.rs matches git error text to detect a clean not-found.
         .env("LC_ALL", "C")
         .env("GIT_ALLOW_PROTOCOL", allow_protocol)
         .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "30")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2",
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -272,86 +446,7 @@ where
         cmd.current_dir(dir);
     }
 
-    let mut child = cmd.spawn().map_err(|source| GitError::Spawn {
-        args: args_display.clone(),
-        source,
-    })?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let mut guard = ChildGuard::new(child);
-
-    std::thread::scope(|scope| {
-        let stdout_handle = scope.spawn(move || -> std::io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stdout_pipe {
-                pipe.read_to_end(&mut buf)?;
-            }
-            Ok(buf)
-        });
-        let stderr_handle = scope.spawn(move || -> std::io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stderr_pipe {
-                pipe.read_to_end(&mut buf)?;
-            }
-            Ok(buf)
-        });
-
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            match guard.child_mut().try_wait() {
-                Ok(Some(status)) => {
-                    guard.disarm();
-                    break status;
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        drop(guard);
-                        return Err(GitError::Timeout {
-                            args: args_display,
-                            timeout_secs: timeout.as_secs(),
-                        });
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(source) => {
-                    drop(guard);
-                    return Err(GitError::Wait {
-                        args: args_display,
-                        source,
-                    });
-                }
-            }
-        };
-
-        let stdout = stdout_handle
-            .join()
-            .map_err(|_| GitError::Wait {
-                args: args_display.clone(),
-                source: std::io::Error::other("git stdout reader thread panicked"),
-            })?
-            .map_err(|source| GitError::Wait {
-                args: args_display.clone(),
-                source,
-            })?;
-
-        let stderr = stderr_handle
-            .join()
-            .map_err(|_| GitError::Wait {
-                args: args_display.clone(),
-                source: std::io::Error::other("git stderr reader thread panicked"),
-            })?
-            .map_err(|source| GitError::Wait {
-                args: args_display,
-                source,
-            })?;
-
-        Ok(GitOutput {
-            status,
-            stdout,
-            stderr,
-        })
-    })
+    spawn_and_capture(cmd, args_display, timeout)
 }
 
 /// Runs `git` with [`DEFAULT_GIT_TIMEOUT`] and requires a zero exit status.
@@ -385,7 +480,7 @@ where
             .status
             .code()
             .map_or_else(|| "signal".to_owned(), |c| c.to_string());
-        let stderr = output.stderr_lossy().trim().to_owned();
+        let stderr = redact_git_text(output.stderr_lossy().trim());
         return Err(GitError::CommandFailed {
             args: args_display,
             code,
@@ -406,7 +501,15 @@ mod tests {
             "https://***@example.test/org/repo.git"
         );
         assert_eq!(
-            redact_git_arg("ssh://git@example.test:2222/org/repo.git"),
+            redact_git_arg("https://user:secret@example.test/org/repo.git?access_token=tok#frag"),
+            "https://***@example.test/org/repo.git"
+        );
+        assert_eq!(
+            redact_git_arg("https://example.test/org/repo.git?access_token=tok"),
+            "https://example.test/org/repo.git"
+        );
+        assert_eq!(
+            redact_git_arg("ssh://git@example.test:2222/org/repo.git#main"),
             "ssh://***@example.test:2222/org/repo.git"
         );
         assert_eq!(
@@ -414,6 +517,78 @@ mod tests {
             "***@example.test:org/repo.git"
         );
         assert_eq!(redact_git_arg("/tmp/local/repo.git"), "/tmp/local/repo.git");
+    }
+
+    #[test]
+    fn redact_git_text_masks_userinfo_in_free_form_stderr() {
+        let text = "fatal: unable to access 'https://user:secret@example.test/repo.git/?access_token=tok#frag': host\n\
+                    remote: user:secret@example.test:org/repo.git\n";
+
+        let redacted = redact_git_text(text);
+
+        assert!(!redacted.contains("secret"), "secret leaked: {redacted}");
+        assert!(
+            !redacted.contains("access_token"),
+            "query leaked: {redacted}"
+        );
+        assert!(!redacted.contains("frag"), "fragment leaked: {redacted}");
+        assert!(
+            redacted.contains("https://***@example.test/repo.git/"),
+            "URL userinfo was not redacted: {redacted}"
+        );
+        assert!(
+            redacted.contains("***@example.test:org/repo.git"),
+            "SCP userinfo was not redacted: {redacted}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_and_capture_times_out_when_grandchild_holds_pipes() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let pid_file = tmp.path().join("grandchild.pid");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "sleep 30 & echo $! > \"$1\"; sleep 30",
+            "sh",
+            pid_file.to_str().expect("utf8 pid path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let result = spawn_and_capture(cmd, "test".to_owned(), Duration::from_millis(200));
+
+        assert!(
+            matches!(result, Err(GitError::Timeout { .. })),
+            "expected timeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+
+        let pid_text = std::fs::read_to_string(&pid_file).expect("read grandchild pid");
+        let grandchild_pid: i32 = pid_text.trim().parse().expect("parse grandchild pid");
+        let pid = nix::unistd::Pid::from_raw(grandchild_pid);
+        let mut gone = false;
+        for _ in 0..40 {
+            if matches!(
+                nix::sys::signal::kill(pid, None),
+                Err(nix::errno::Errno::ESRCH)
+            ) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            gone,
+            "grandchild process {grandchild_pid} survived process-group kill"
+        );
     }
 
     #[test]

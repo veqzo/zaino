@@ -50,6 +50,28 @@ pub struct PackageAddReport {
     pub skipped_symlinks: Vec<String>,
 }
 
+/// Discovered skill metadata returned by `discover_package`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredSkillInfo {
+    /// Skill name.
+    pub name: String,
+    /// Repository-relative POSIX path to the skill directory.
+    pub rel_path: String,
+    /// Detected license name, if any.
+    pub license: Option<String>,
+}
+
+/// Summary returned by `discover_package`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageDiscoverReport {
+    /// Repository URL or path.
+    pub repo: String,
+    /// Resolved commit SHA.
+    pub commit: String,
+    /// Discovered skills inside the repository.
+    pub skills: Vec<DiscoveredSkillInfo>,
+}
+
 /// Upstream status returned by `package list` via `git ls-remote`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamStatus {
@@ -275,6 +297,49 @@ pub enum PackageError {
         #[source]
         source: std::io::Error,
     },
+}
+
+/// Discovers skills inside a git repository without installing them into the Store.
+pub fn discover_package(
+    paths: &DaemonPaths,
+    repo: &str,
+    git_ref: Option<&str>,
+) -> Result<PackageDiscoverReport, PackageError> {
+    reject_option_like("repo", repo)?;
+    if has_embedded_repo_credentials(repo) {
+        return Err(PackageError::EmbeddedRepoCredentials);
+    }
+    if let Some(r) = git_ref {
+        reject_option_like("ref", r)?;
+    }
+    let pkg_name = PackageName::from_repo(repo)?;
+    let allow_file = is_local_repo(repo);
+    let cache_dir = paths.skill_package_cache_dir().join(pkg_name.as_str());
+    sync_cache_repo(&cache_dir, repo)?;
+    let (_resolved_ref, commit) = resolve_target_commit(&cache_dir, git_ref, allow_file)?;
+    checkout_cache_commit(&cache_dir, &commit)?;
+
+    let discovered = discover_skills(&cache_dir, pkg_name.as_str())?;
+    let mut skills = Vec::with_capacity(discovered.len());
+    for skill in discovered {
+        let skill_dir = if skill.upstream_path == "." {
+            cache_dir.clone()
+        } else {
+            cache_dir.join(&skill.upstream_path)
+        };
+        let license = resolve_skill_license(&skill_dir, &cache_dir)?.map(|resolved| resolved.label);
+        skills.push(DiscoveredSkillInfo {
+            name: skill.local_name,
+            rel_path: skill.upstream_path,
+            license,
+        });
+    }
+
+    Ok(PackageDiscoverReport {
+        repo: repo.to_owned(),
+        commit,
+        skills,
+    })
 }
 
 /// Installs a Skill package from a git repository into the Store.

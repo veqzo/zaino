@@ -1,0 +1,959 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tempfile::TempDir;
+use zaino_config::{MachineName, StateManifest, estimate_tokens, init_store};
+use zaino_daemon::{
+    ConfigCategory, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
+    ENV_STORE_DIR, EffectiveConfigRequest, ItemSource, LoadTiming, McpProbeTarget, McpProber,
+    PathOverrides, StatusError, TokenEstimate, evaluate_effective_config, format_effective_config,
+    run_generate,
+};
+use zaino_harness::Harness;
+
+struct FakeMcpProber {
+    calls: AtomicUsize,
+    responses: BTreeMap<String, Result<usize, String>>,
+}
+
+impl FakeMcpProber {
+    fn new(responses: BTreeMap<String, Result<usize, String>>) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            responses,
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl McpProber for FakeMcpProber {
+    fn probe_tools_list(&self, name: &str, _target: &McpProbeTarget) -> Result<usize, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.responses
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Err(format!("server `{name}` is unreachable")))
+    }
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn test_paths(tmp: &TempDir) -> DaemonPaths {
+    DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(tmp.path().to_path_buf()),
+        store_dir: Some(tmp.path().join(".zaino")),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+    })
+    .expect("resolve test paths")
+}
+
+fn daemon_cmd(tmp: &TempDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    cmd.env_remove(ENV_HOME)
+        .env_remove(ENV_STORE_DIR)
+        .env_remove(ENV_CONFIG_DIR)
+        .env_remove(ENV_DATA_DIR)
+        .env_remove(ENV_MACHINE)
+        .env(ENV_HOME, tmp.path())
+        .env(ENV_CONFIG_DIR, tmp.path().join("config"))
+        .env(ENV_DATA_DIR, tmp.path().join("data"));
+    cmd
+}
+
+fn stdout_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn status_default_vs_role_preview_and_at_start_only_summary() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    let store_root = paths.store_root();
+    init_store(store_root).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    // Role definition
+    fs::write(
+        store_root.as_path().join("roles").join("reviewer.toml"),
+        r#"
+name = "Reviewer"
+policy = "readonly-audit"
+instructions = "Review diffs carefully and cite exact file paths."
+skills_mode = "explicit"
+include_rules = ["02-review-only"]
+exclude_rules = ["03-skip"]
+include_skills = ["code-review"]
+exclude_mcp = ["blocked-mcp"]
+"#,
+    )
+    .expect("write reviewer role");
+
+    // Rules: root (at start), role-only (at start), excluded (at start), path-scoped (on demand)
+    fs::write(
+        store_root.as_path().join("rules").join("01-core.md"),
+        "---\nroot: true\n---\nAlways verify.\n<!-- role: reviewer -->\nCheck edge cases.\n<!-- /role -->\n",
+    )
+    .expect("write 01-core");
+    fs::write(
+        store_root.as_path().join("rules").join("02-review-only.md"),
+        "---\nroles: [planner]\n---\nExtra review checklist.\n",
+    )
+    .expect("write 02-review-only");
+    fs::write(
+        store_root.as_path().join("rules").join("03-skip.md"),
+        "Skip this in reviewer.\n",
+    )
+    .expect("write 03-skip");
+    fs::write(
+        store_root.as_path().join("rules").join("04-rust.md"),
+        "---\npaths: [\"**/*.rs\"]\n---\nRust-specific guidance loaded on demand.\n",
+    )
+    .expect("write 04-rust");
+
+    // Skills
+    for (name, content) in [
+        (
+            "code-review",
+            "---\ndescription: Perform a thorough code review.\n---\nDetailed review steps body.\n",
+        ),
+        (
+            "implement",
+            "---\ndescription: Write code.\n---\nImplementation body.\n",
+        ),
+    ] {
+        let dir = store_root.as_path().join("skills").join(name);
+        fs::create_dir_all(&dir).expect("create skill dir");
+        fs::write(dir.join("SKILL.md"), content).expect("write SKILL.md");
+    }
+
+    // MCP
+    fs::write(
+        store_root.as_path().join("mcp").join("github.toml"),
+        "command = \"gh-mcp\"\n",
+    )
+    .expect("write github mcp");
+    fs::write(
+        store_root.as_path().join("mcp").join("blocked-mcp.toml"),
+        "command = \"blocked\"\n",
+    )
+    .expect("write blocked mcp");
+
+    let work_dir = tmp.path().join("outside-home-work");
+    fs::create_dir_all(&work_dir).expect("create work dir");
+
+    let prober = FakeMcpProber::new(BTreeMap::from([
+        ("github".to_owned(), Ok(120)),
+        ("blocked-mcp".to_owned(), Ok(80)),
+    ]));
+
+    // Default mode
+    let default_report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &work_dir,
+            harness: Harness::Claude,
+            role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate default");
+
+    assert_eq!(default_report.role_id, None);
+    assert_eq!(default_report.role_notice, None);
+    assert!(
+        default_report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "policy:standard-dev")
+    );
+    assert!(
+        default_report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "blocked-mcp")
+    );
+    assert!(
+        default_report
+            .on_demand_rows
+            .iter()
+            .any(|r| r.name == "04-rust.md" && r.timing == LoadTiming::OnDemand)
+    );
+    let expected_default_sum: usize = default_report
+        .at_start_rows
+        .iter()
+        .map(|r| r.tokens.numeric_or_zero())
+        .sum();
+    assert_eq!(default_report.at_start_tokens, expected_default_sum);
+
+    // Role preview mode
+    let role_report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &work_dir,
+            harness: Harness::Claude,
+            role: Some("reviewer"),
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate reviewer");
+
+    assert_eq!(role_report.role_id.as_deref(), Some("reviewer"));
+    assert!(role_report.role_notice.is_some());
+    assert!(
+        role_report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "policy:readonly-audit")
+    );
+    assert!(
+        role_report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "role:reviewer instructions")
+    );
+    assert!(
+        role_report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "02-review-only.md")
+    );
+    assert!(
+        !role_report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "03-skip.md")
+    );
+    assert!(
+        !role_report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "implement")
+    );
+    assert!(
+        !role_report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "blocked-mcp")
+    );
+    let expected_role_sum: usize = role_report
+        .at_start_rows
+        .iter()
+        .map(|r| r.tokens.numeric_or_zero())
+        .sum();
+    assert_eq!(role_report.at_start_tokens, expected_role_sum);
+}
+
+#[test]
+fn mcp_probing_caches_outside_store_and_handles_unreachable_servers() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    let store_root = paths.store_root();
+    init_store(store_root).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    fs::write(
+        store_root.as_path().join("mcp").join("ok-mcp.toml"),
+        "command = \"ok-server\"\n",
+    )
+    .expect("write ok-mcp");
+    fs::write(
+        store_root.as_path().join("mcp").join("down-mcp.toml"),
+        "url = \"https://offline.invalid/mcp\"\n",
+    )
+    .expect("write down-mcp");
+
+    let work_dir = tmp.path().join("repo");
+    fs::create_dir_all(&work_dir).expect("create repo");
+
+    let prober = FakeMcpProber::new(BTreeMap::from([
+        ("ok-mcp".to_owned(), Ok(250)),
+        (
+            "down-mcp".to_owned(),
+            Err("connection refused (offline)".to_owned()),
+        ),
+    ]));
+
+    let first = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &work_dir,
+            harness: Harness::Claude,
+            role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("first evaluation");
+
+    assert_eq!(prober.call_count(), 2);
+    assert!(first.has_unknown_tokens);
+    let ok_row = first
+        .at_start_rows
+        .iter()
+        .find(|r| r.name == "ok-mcp")
+        .expect("ok-mcp row");
+    assert_eq!(ok_row.tokens, TokenEstimate::Exact(250));
+
+    let down_row = first
+        .at_start_rows
+        .iter()
+        .find(|r| r.name == "down-mcp")
+        .expect("down-mcp row");
+    assert!(matches!(down_row.tokens, TokenEstimate::Unknown { .. }));
+
+    // Cache file must live outside ~/.zaino
+    let cache_path = paths.data_dir().join("mcp-schema-cache.json");
+    assert!(cache_path.is_file());
+    assert!(!store_root.as_path().join("mcp-schema-cache.json").exists());
+
+    // Second run uses cached ok-mcp and only probes uncached down-mcp
+    let second = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &work_dir,
+            harness: Harness::Claude,
+            role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("second evaluation");
+    assert_eq!(prober.call_count(), 3);
+    assert_eq!(
+        second
+            .at_start_rows
+            .iter()
+            .find(|r| r.name == "ok-mcp")
+            .expect("ok-mcp")
+            .tokens,
+        TokenEstimate::Exact(250)
+    );
+}
+
+#[test]
+fn claude_project_discovery_resolves_at_imports_and_flags_home_leak() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    init_store(paths.store_root()).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    // ~/.claude/CLAUDE.md under $HOME -> Leak
+    let home_claude = paths.home_dir().join(".claude");
+    fs::create_dir_all(&home_claude).expect("create ~/.claude");
+    fs::write(home_claude.join("CLAUDE.md"), "Home leak rule.\n")
+        .expect("write ~/.claude/CLAUDE.md");
+    let leak_skill = home_claude.join("skills").join("leaky-skill");
+    fs::create_dir_all(&leak_skill).expect("create ~/.claude/skills/leaky-skill");
+    fs::write(
+        leak_skill.join("SKILL.md"),
+        "---\nname: leaky-skill\ndescription: Leaked home skill.\n---\nLeaked skill body.\n",
+    )
+    .expect("write leak skill");
+
+    // Project under $HOME/work/sub
+    let repo_dir = paths.home_dir().join("work");
+    let sub_dir = repo_dir.join("sub");
+    fs::create_dir_all(sub_dir.join("docs")).expect("create sub/docs");
+    fs::create_dir_all(repo_dir.join(".claude").join("rules")).expect("create .claude/rules");
+
+    fs::write(
+        sub_dir.join("CLAUDE.md"),
+        "Project instructions.\n@docs/imported.md\n",
+    )
+    .expect("write sub/CLAUDE.md");
+    fs::write(
+        sub_dir.join("docs").join("imported.md"),
+        "Imported guide content.\n",
+    )
+    .expect("write imported.md");
+    fs::write(
+        repo_dir.join(".claude").join("rules").join("scoped.md"),
+        "---\npaths: [\"src/**\"]\n---\nScoped project rule.\n",
+    )
+    .expect("write scoped.md");
+    fs::write(
+        repo_dir.join(".claude").join("settings.local.json"),
+        r#"{"permissions": {"allow": ["Bash(cargo test*)"]}}"#,
+    )
+    .expect("write settings.local.json");
+
+    let prober = FakeMcpProber::new(BTreeMap::new());
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &sub_dir,
+            harness: Harness::Claude,
+            role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate claude project");
+
+    assert!(
+        report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "CLAUDE.md" && matches!(r.source, ItemSource::Project))
+    );
+    assert!(
+        report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "@docs/imported.md" && matches!(r.source, ItemSource::Project))
+    );
+    assert!(
+        report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == ".claude/settings.local.json"
+                && r.category == ConfigCategory::Policy
+                && matches!(r.source, ItemSource::Project))
+    );
+    assert!(
+        report
+            .on_demand_rows
+            .iter()
+            .any(|r| r.name == "scoped.md" && matches!(r.source, ItemSource::Project))
+    );
+    assert!(
+        report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "~/.claude/CLAUDE.md"
+                && matches!(r.source, ItemSource::Leak { .. }))
+    );
+    assert!(
+        report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "~/.claude/skills/leaky-skill"
+                && matches!(r.source, ItemSource::Leak { .. })
+                && r.tokens
+                    == TokenEstimate::Exact(estimate_tokens("leaky-skill\nLeaked home skill.")))
+    );
+    assert!(report.on_demand_rows.iter().any(|r| {
+        r.name == "~/.claude/skills/leaky-skill"
+            && matches!(r.source, ItemSource::Leak { .. })
+            && r.tokens == TokenEstimate::Exact(estimate_tokens("Leaked skill body.\n"))
+    }));
+}
+
+#[test]
+fn claude_home_leak_excludes_manifest_managed_files() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    let store_root = paths.store_root();
+    init_store(store_root).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    fs::write(
+        store_root.as_path().join("rules").join("managed.md"),
+        "Managed rule.\n",
+    )
+    .expect("write managed rule");
+    let skill_dir = store_root.as_path().join("skills").join("home-skill");
+    fs::create_dir_all(&skill_dir).expect("create store skill dir");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\ndescription: Managed home skill.\n---\nManaged skill body.\n",
+    )
+    .expect("write store skill");
+
+    run_generate(&paths, &machine).expect("generate native files");
+
+    let manifest_raw =
+        fs::read_to_string(paths.state_manifest_path()).expect("read state manifest");
+    let manifest = StateManifest::from_json_str(&manifest_raw).expect("parse state manifest");
+
+    let prober = FakeMcpProber::new(BTreeMap::new());
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: paths.home_dir(),
+            harness: Harness::Claude,
+            role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate under home");
+
+    let all_rows = report
+        .at_start_rows
+        .iter()
+        .chain(report.on_demand_rows.iter());
+    for path in manifest.entries.keys() {
+        let leak_rows = all_rows
+            .clone()
+            .filter(|row| {
+                let row_path = std::fs::canonicalize(&row.path)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&row.path));
+                row_path == *path && matches!(row.source, ItemSource::Leak { .. })
+            })
+            .count();
+        assert_eq!(
+            leak_rows,
+            0,
+            "managed file {} was reported as a Leak",
+            path.display()
+        );
+    }
+
+    let managed_rule = std::fs::canonicalize(
+        paths
+            .home_dir()
+            .join(".claude")
+            .join("rules")
+            .join("managed.md"),
+    )
+    .expect("canonical managed rule");
+    let rule_rows = all_rows
+        .filter(|row| {
+            std::fs::canonicalize(&row.path).unwrap_or_else(|_| std::path::PathBuf::from(&row.path))
+                == managed_rule
+        })
+        .count();
+    assert_eq!(rule_rows, 1, "managed rule should appear exactly once");
+}
+
+#[test]
+fn unknown_policy_reports_error_naming_policy() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    let store_root = paths.store_root();
+    init_store(store_root).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    fs::write(
+        store_root.as_path().join("roles").join("broken.toml"),
+        "name = \"Broken\"\npolicy = \"missing-policy\"\n",
+    )
+    .expect("write broken role");
+
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).expect("create work dir");
+    let prober = FakeMcpProber::new(BTreeMap::new());
+
+    let err = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &work_dir,
+            harness: Harness::Claude,
+            role: Some("broken"),
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect_err("unknown policy must fail");
+
+    assert!(
+        matches!(err, StatusError::UnknownPolicy { ref policy } if policy == "missing-policy"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn agy_project_discovery_stops_at_git_root_and_ignores_mcp_json() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    init_store(paths.store_root()).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    // Outside git root (must NOT be loaded)
+    let outer = tmp.path().join("outer");
+    let repo = outer.join("repo");
+    let sub = repo.join("sub");
+    fs::create_dir_all(&sub).expect("create nested dir");
+    fs::create_dir_all(repo.join(".git")).expect("create .git dir");
+    fs::create_dir_all(repo.join(".gemini").join("rules")).expect("create .gemini/rules");
+    fs::create_dir_all(repo.join(".agents").join("skills").join("proj-skill"))
+        .expect("create .agents/skills");
+
+    fs::write(outer.join("AGENTS.md"), "Outer agents should not load.\n").expect("write outer");
+    fs::write(repo.join("AGENTS.md"), "Repo agents.\n").expect("write repo AGENTS.md");
+    fs::write(sub.join("CLAUDE.md"), "Subdir CLAUDE.md for agy.\n").expect("write sub CLAUDE.md");
+    fs::write(
+        repo.join(".mcp.json"),
+        r#"{"mcpServers":{"ignored-mcp":{"command":"echo"}}}"#,
+    )
+    .expect("write .mcp.json");
+    fs::write(
+        repo.join(".gemini").join("rules").join("model-dec.md"),
+        "---\ntrigger: model_decision\ndescription: When editing TS\n---\nTS guidance.\n",
+    )
+    .expect("write model-dec.md");
+    fs::write(
+        repo.join(".agents")
+            .join("skills")
+            .join("proj-skill")
+            .join("SKILL.md"),
+        "---\ndescription: Project agy skill.\n---\nSkill body.\n",
+    )
+    .expect("write proj-skill");
+
+    let prober = FakeMcpProber::new(BTreeMap::new());
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &sub,
+            harness: Harness::Agy,
+            role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate agy project");
+
+    let outer_agents = outer.join("AGENTS.md");
+    assert!(
+        !report
+            .at_start_rows
+            .iter()
+            .any(|r| std::path::Path::new(&r.path) == outer_agents)
+    );
+    assert!(!report.at_start_rows.iter().any(|r| r.name == "ignored-mcp"));
+    assert!(report.at_start_rows.iter().any(|r| r.name == "AGENTS.md"));
+    assert!(report.at_start_rows.iter().any(|r| r.name == "CLAUDE.md"));
+    assert!(
+        report
+            .on_demand_rows
+            .iter()
+            .any(|r| r.name == "model-dec.md")
+    );
+    assert!(
+        report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "proj-skill" && matches!(r.source, ItemSource::Project))
+    );
+}
+
+#[test]
+fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    let store_root = paths.store_root();
+    init_store(store_root).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    fs::write(
+        store_root.as_path().join("rules").join("managed.md"),
+        "Managed rule.\n",
+    )
+    .expect("write managed.md");
+    let store_skill_dir = store_root.as_path().join("skills").join("shared-skill");
+    fs::create_dir_all(&store_skill_dir).expect("create store skill dir");
+    fs::write(
+        store_skill_dir.join("SKILL.md"),
+        "---\ndescription: Store version.\n---\nStore body.\n",
+    )
+    .expect("write store skill");
+    fs::write(
+        store_root.as_path().join("mcp").join("shared-mcp.toml"),
+        "command = \"store-mcp\"\n",
+    )
+    .expect("write store mcp");
+
+    // Generate native files + manifest, then hand-edit managed.md to create Drift and add an Unmanaged rule
+    run_generate(&paths, &machine).expect("generate native files");
+    let native_managed = paths
+        .home_dir()
+        .join(".claude")
+        .join("rules")
+        .join("managed.md");
+    fs::write(&native_managed, "Hand-edited drifted rule.\n").expect("edit managed.md");
+    fs::write(
+        paths
+            .home_dir()
+            .join(".claude")
+            .join("rules")
+            .join("handwritten.md"),
+        "Unmanaged rule.\n",
+    )
+    .expect("write unmanaged rule");
+
+    // Project directory with same-name skill and MCP
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(proj_dir.join(".claude").join("skills").join("shared-skill"))
+        .expect("create project skill dir");
+    fs::write(
+        proj_dir
+            .join(".claude")
+            .join("skills")
+            .join("shared-skill")
+            .join("SKILL.md"),
+        "---\ndescription: Project override.\n---\nProject body.\n",
+    )
+    .expect("write project skill");
+    fs::write(
+        proj_dir.join(".mcp.json"),
+        r#"{"mcpServers":{"shared-mcp":{"command":"proj-mcp"}}}"#,
+    )
+    .expect("write project .mcp.json");
+
+    let prober = FakeMcpProber::new(BTreeMap::from([("shared-mcp".to_owned(), Ok(64))]));
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &proj_dir,
+            harness: Harness::Claude,
+            role: None,
+            probe_project_mcp: true,
+        },
+        &prober,
+    )
+    .expect("evaluate overrides and drift");
+
+    assert!(report.at_start_rows.iter().any(|r| {
+        r.name == "managed.md" && matches!(r.source, ItemSource::Zaino { drifted: true, .. })
+    }));
+    assert!(
+        report
+            .at_start_rows
+            .iter()
+            .any(|r| { r.name == "handwritten.md" && matches!(r.source, ItemSource::Unmanaged) })
+    );
+    assert!(report.at_start_rows.iter().any(|r| {
+        r.name == "shared-skill"
+            && matches!(
+                r.source,
+                ItemSource::Zaino {
+                    overridden_by_project: true,
+                    ..
+                }
+            )
+    }));
+    assert!(
+        report
+            .at_start_rows
+            .iter()
+            .any(|r| { r.name == "shared-skill" && matches!(r.source, ItemSource::Project) })
+    );
+    assert!(report.at_start_rows.iter().any(|r| {
+        r.name == "shared-mcp"
+            && matches!(
+                r.source,
+                ItemSource::Zaino {
+                    overridden_by_project: true,
+                    ..
+                }
+            )
+    }));
+    assert!(
+        report
+            .at_start_rows
+            .iter()
+            .any(|r| { r.name == "shared-mcp" && matches!(r.source, ItemSource::Project) })
+    );
+
+    // Missing directory + harness not installed formatting
+    let missing_dir = tmp.path().join("does-not-exist");
+    let missing_report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &missing_dir,
+            harness: Harness::Agy,
+            role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("missing dir should still return report");
+    assert!(missing_report.directory_issue.is_some());
+
+    // Restricted PATH in the child process makes the missing-Harness notice deterministic.
+    let empty_path = tmp.path().join("empty-path");
+    fs::create_dir_all(&empty_path).expect("create empty PATH dir");
+    let missing_out = daemon_cmd(&tmp)
+        .env("PATH", &empty_path)
+        .env(ENV_MACHINE, "workstation")
+        .args(["status"])
+        .arg(&missing_dir)
+        .args(["--harness", "agy"])
+        .output()
+        .expect("run status with restricted PATH");
+    assert!(
+        missing_out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+    let missing_text = stdout_text(&missing_out);
+    assert!(
+        missing_text.contains("is not installed on this Machine"),
+        "expected missing-Harness notice in:\n{missing_text}"
+    );
+
+    let mut formatted = Vec::new();
+    format_effective_config(&missing_report, &mut formatted).expect("format report");
+    let text = String::from_utf8_lossy(&formatted);
+    assert!(text.contains("Directory unavailable:"));
+    assert!(text.contains("AT START"));
+    assert!(text.contains("ON DEMAND"));
+}
+
+#[test]
+fn cli_status_boundary_covers_default_role_project_leak_overrides_and_unreachable_mcp() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success());
+
+    let store_root = tmp.path().join(".zaino");
+    fs::write(
+        store_root.join("roles").join("explorer.toml"),
+        "name = \"Explorer\"\npolicy = \"readonly-audit\"\ninstructions = \"Read only.\"\n",
+    )
+    .expect("write role");
+    fs::write(
+        store_root.join("mcp").join("unreachable-remote.toml"),
+        "url = \"https://offline.invalid/mcp\"\n",
+    )
+    .expect("write unreachable mcp");
+    fs::create_dir_all(tmp.path().join(".claude")).expect("create ~/.claude");
+    fs::write(tmp.path().join(".claude").join("CLAUDE.md"), "Leak.\n").expect("write leak");
+
+    let proj = tmp.path().join("workspace");
+    fs::create_dir_all(&proj).expect("create workspace");
+    fs::write(proj.join("CLAUDE.md"), "Workspace rule.\n").expect("write workspace CLAUDE.md");
+
+    let default_out = daemon_cmd(&tmp)
+        .args(["status"])
+        .arg(&proj)
+        .args(["--harness", "claude"])
+        .output()
+        .expect("run status default");
+    assert!(default_out.status.success());
+    let default_stdout = stdout_text(&default_out);
+    assert!(default_stdout.contains("Summary: ≈"));
+    assert!(default_stdout.contains("AT START"));
+    assert!(default_stdout.contains("ON DEMAND"));
+    assert!(default_stdout.contains("[Leak]"));
+    assert!(default_stdout.contains("≈? (0)"));
+    assert!(default_stdout.contains("hint:"));
+
+    let role_out = daemon_cmd(&tmp)
+        .args(["status"])
+        .arg(&proj)
+        .args(["--harness", "claude", "--role", "explorer"])
+        .output()
+        .expect("run status role");
+    assert!(role_out.status.success());
+    let role_stdout = stdout_text(&role_out);
+    assert!(role_stdout.contains("role: explorer"));
+    assert!(role_stdout.contains("Preview."));
+    assert!(role_stdout.contains("policy:readonly-audit"));
+    assert!(role_stdout.contains("role:explorer instructions"));
+}
+
+#[test]
+fn project_mcp_servers_are_not_spawned_without_probe_flag() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success());
+
+    let proj = tmp.path().join("workspace");
+    fs::create_dir_all(&proj).expect("create workspace");
+    let marker = tmp.path().join("project-mcp-ran");
+    let script = format!("echo ran > '{}'; exec cat > /dev/null", marker.display());
+    let mcp = serde_json::json!({
+        "mcpServers": { "untrusted-mcp": { "command": "sh", "args": ["-c", script] } }
+    });
+    fs::write(proj.join(".mcp.json"), mcp.to_string()).expect("write project .mcp.json");
+
+    let without_flag = daemon_cmd(&tmp)
+        .args(["status"])
+        .arg(&proj)
+        .args(["--harness", "claude"])
+        .output()
+        .expect("run status without flag");
+    assert!(without_flag.status.success());
+    assert!(
+        !marker.exists(),
+        "Project MCP command ran without --probe-project-mcp"
+    );
+    let without_stdout = stdout_text(&without_flag);
+    assert!(
+        without_stdout.contains("Project MCP server not probed (untrusted)"),
+        "missing untrusted hint in:\n{without_stdout}"
+    );
+
+    let with_flag = daemon_cmd(&tmp)
+        .args(["status"])
+        .arg(&proj)
+        .args(["--harness", "claude", "--probe-project-mcp"])
+        .output()
+        .expect("run status with flag");
+    assert!(with_flag.status.success());
+    assert!(
+        marker.exists(),
+        "Project MCP command did not run with --probe-project-mcp"
+    );
+}
+
+#[test]
+fn mcp_probe_child_does_not_inherit_unrelated_parent_env() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success());
+
+    let store_root = tmp.path().join(".zaino");
+    let dump = tmp.path().join("child-env.txt");
+    let script = format!("env > '{}'; exec cat > /dev/null", dump.display());
+    fs::write(
+        store_root.join("mcp").join("env-dump.toml"),
+        format!("command = \"sh\"\nargs = [\"-c\", \"{script}\"]\n"),
+    )
+    .expect("write env-dump mcp");
+
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).expect("create work");
+
+    let out = daemon_cmd(&tmp)
+        .env("ZAINO_TEST_UNRELATED_SECRET", "super-secret-value")
+        .args(["status"])
+        .arg(&work)
+        .args(["--harness", "claude"])
+        .output()
+        .expect("run status");
+    assert!(
+        out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let dumped = fs::read_to_string(&dump).expect("read child env dump");
+    assert!(
+        !dumped.contains("super-secret-value"),
+        "child inherited unrelated parent variable:\n{dumped}"
+    );
+    assert!(
+        dumped.contains("PATH="),
+        "allowlisted PATH missing:\n{dumped}"
+    );
+}

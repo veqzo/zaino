@@ -673,7 +673,11 @@ pub fn update_packages(
             .collect();
         let skipped_symlinks: Vec<String> = staged
             .iter()
-            .flat_map(|item| item.skipped_symlinks.iter().cloned())
+            .flat_map(|item| {
+                item.skipped_symlinks
+                    .iter()
+                    .map(|path| format!("{}/{path}", item.skill.name))
+            })
             .collect();
         let updated_skills: Vec<PackageSkill> =
             staged.iter().map(|item| item.skill.clone()).collect();

@@ -1462,7 +1462,7 @@ fn package_add_and_update_skip_upstream_symlinks() {
     );
     assert!(!home.path().join(".zaino/skills/alpha/leak.txt").exists());
     assert!(
-        stdout_text(&update_out).contains("Skipped symlink: leak.txt"),
+        stdout_text(&update_out).contains("Skipped symlink: alpha/leak.txt"),
         "stdout: {}",
         stdout_text(&update_out)
     );

@@ -264,8 +264,7 @@ fn validate_tree_path(path: &str) -> Result<(), PackageError> {
         if part.is_empty()
             || part == "."
             || part == ".."
-            || part.eq_ignore_ascii_case(".git")
-            || part.eq_ignore_ascii_case("git~1")
+            || is_git_alias_component(part)
             || part.contains(['\\', ':', '\0'])
         {
             return Err(PackageError::UnsafeTreePath {
@@ -274,6 +273,27 @@ fn validate_tree_path(path: &str) -> Result<(), PackageError> {
         }
     }
     Ok(())
+}
+
+/// Rejects `.git` spellings that NTFS and HFS+ alias to the repository directory.
+fn is_git_alias_component(part: &str) -> bool {
+    let stripped: String = part
+        .chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{200C}'
+                    | '\u{200D}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{206A}'..='\u{206F}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect();
+    let trimmed = stripped.trim_end_matches([' ', '.']);
+    trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case("git~1")
 }
 
 /// Reads all files inside `upstream_path` at `commit` from the cache git object database.
@@ -642,10 +662,7 @@ pub(super) fn write_tree_files(
                 Component::Normal(part) => {
                     has_parts = true;
                     let part_str = part.to_string_lossy();
-                    if part_str.eq_ignore_ascii_case(".git")
-                        || part_str.eq_ignore_ascii_case("git~1")
-                        || part_str.contains(['\\', ':', '\0'])
-                    {
+                    if is_git_alias_component(&part_str) || part_str.contains(['\\', ':', '\0']) {
                         return Err(PackageError::UnsafeTreePath {
                             path: rel.display().to_string(),
                         });
@@ -711,5 +728,32 @@ mod tests {
                 "ref {git_ref:?} must surface the spawn error"
             );
         }
+    }
+
+    #[test]
+    fn validate_tree_path_rejects_ntfs_and_hfs_git_aliases() {
+        for bad in [".git.", ".git ", ".GIT", ".g\u{200c}it", "git~1"] {
+            assert!(
+                matches!(
+                    validate_tree_path(bad),
+                    Err(PackageError::UnsafeTreePath { .. })
+                ),
+                "`{bad}` must be rejected"
+            );
+        }
+        for ok in [".gitignore", ".github", "a.b"] {
+            assert!(validate_tree_path(ok).is_ok(), "`{ok}` must be accepted");
+        }
+    }
+
+    #[test]
+    fn write_tree_files_rejects_ntfs_and_hfs_git_aliases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut files = BTreeMap::new();
+        files.insert(PathBuf::from(".git."), Vec::new());
+        assert!(matches!(
+            write_tree_files(dir.path(), &files),
+            Err(PackageError::UnsafeTreePath { .. })
+        ));
     }
 }

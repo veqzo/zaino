@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{BufRead, BufReader, ErrorKind, Write as _};
+use std::io::{BufRead, BufReader, ErrorKind, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -28,6 +28,8 @@ const ENV_ALLOWLIST: [&str; 7] = [
     "TMP",
     "LANG",
 ];
+const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Transport target for an on-demand MCP `tools/list` probe.
 #[derive(Clone, PartialEq, Eq)]
@@ -163,6 +165,24 @@ fn probe_stdio_tools_list(
     env: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Result<usize, String> {
+    probe_stdio_tools_list_with_limits(
+        command,
+        args,
+        env,
+        timeout,
+        DEFAULT_MAX_OUTPUT_BYTES,
+        DEFAULT_MAX_LINE_BYTES,
+    )
+}
+
+fn probe_stdio_tools_list_with_limits(
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    timeout: Duration,
+    max_output_bytes: usize,
+    max_line_bytes: usize,
+) -> Result<usize, String> {
     let mut cmd = Command::new(command);
     cmd.args(args)
         .env_clear()
@@ -221,13 +241,36 @@ fn probe_stdio_tools_list(
     drop(stdin);
 
     let deadline = Instant::now() + timeout;
-    let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
+    let (line_tx, line_rx) = mpsc::channel::<Result<String, String>>();
     std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let failed = line.is_err();
-            if line_tx.send(line).is_err() || failed {
-                break;
+        let mut reader = BufReader::new(stdout);
+        let mut total = 0usize;
+        loop {
+            let mut buf = Vec::new();
+            let read = (&mut reader)
+                .take((max_line_bytes as u64).saturating_add(1))
+                .read_until(b'\n', &mut buf);
+            match read {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() > max_line_bytes {
+                        drop(line_tx.send(Err(output_limit_error(max_line_bytes))));
+                        break;
+                    }
+                    total += n;
+                    if total > max_output_bytes {
+                        drop(line_tx.send(Err(output_limit_error(max_output_bytes))));
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    if line_tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    drop(line_tx.send(Err(format!("failed reading MCP stdout: {err}"))));
+                    break;
+                }
             }
         }
     });
@@ -252,13 +295,17 @@ fn probe_stdio_tools_list(
                     return Ok(estimate_tokens(&encoded));
                 }
             }
-            Ok(Err(err)) => return Err(format!("failed reading MCP stdout: {err}")),
+            Ok(Err(hint)) => return Err(hint),
             Err(RecvTimeoutError::Timeout) => return Err(timeout_error(timeout)),
             Err(RecvTimeoutError::Disconnected) => {
                 return Err("MCP server exited before answering `tools/list`".to_owned());
             }
         }
     }
+}
+
+fn output_limit_error(limit: usize) -> String {
+    format!("MCP server output exceeded {limit} byte limit")
 }
 
 fn timeout_error(timeout: Duration) -> String {
@@ -355,7 +402,7 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use super::probe_stdio_tools_list;
+    use super::{probe_stdio_tools_list, probe_stdio_tools_list_with_limits};
 
     fn process_exists(pid: u32) -> bool {
         Command::new("sh")
@@ -394,6 +441,28 @@ mod tests {
             .parse()
             .expect("child pid");
         assert!(!process_exists(pid), "probe child process {pid} still runs");
+    }
+
+    #[test]
+    fn probe_stops_endless_output_without_newline_at_cap() {
+        let args = vec!["-c".to_owned(), "while :; do printf 'x'; done".to_owned()];
+        let started = Instant::now();
+        let err = probe_stdio_tools_list_with_limits(
+            "sh",
+            &args,
+            &BTreeMap::new(),
+            Duration::from_secs(5),
+            2048,
+            2048,
+        )
+        .expect_err("endless output must exceed the cap");
+
+        assert!(err.contains("exceeded"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "probe did not abort at the output cap: {:?}",
+            started.elapsed()
+        );
     }
 }
 

@@ -12,12 +12,19 @@ use zaino_harness::Harness;
 use super::mcp_probe::{McpProber, McpSchemaCache, probe_target_from_json};
 use super::{ConfigCategory, EffectiveConfigRow, ItemSource, LoadTiming, TokenEstimate};
 
+const MAX_IMPORT_DEPTH: usize = 5;
+const MAX_IMPORT_BYTES: u64 = 1024 * 1024;
+
 pub(crate) struct ProjectDiscovery {
     pub(crate) rows: Vec<EffectiveConfigRow>,
     pub(crate) project_skills: BTreeSet<String>,
     pub(crate) project_mcp: BTreeSet<String>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "project discovery threads shared probe state and policy flags"
+)]
 pub(crate) fn discover_project_items(
     dir: &Path,
     home_dir: &Path,
@@ -195,7 +202,7 @@ fn discover_claude_root_files(
                 source: ItemSource::Project,
                 tokens: TokenEstimate::Exact(estimate_tokens(&content)),
             });
-            resolve_at_imports(&path, &content, visited_imports, rows);
+            resolve_at_imports(&path, &content, visited_imports, rows, 0);
         }
     }
 }
@@ -227,6 +234,7 @@ fn discover_claude_dir(
             &content,
             visited_imports,
             &mut discovery.rows,
+            0,
         );
     }
 
@@ -333,7 +341,11 @@ fn resolve_at_imports(
     content: &str,
     visited: &mut BTreeSet<PathBuf>,
     rows: &mut Vec<EffectiveConfigRow>,
+    depth: usize,
 ) {
+    if depth >= MAX_IMPORT_DEPTH {
+        return;
+    }
     let Some(base_dir) = source_path.parent() else {
         return;
     };
@@ -355,6 +367,20 @@ fn resolve_at_imports(
             if !canon.is_file() || !visited.insert(canon.clone()) {
                 continue;
             }
+            let size = std::fs::metadata(&canon).map_or(0, |meta| meta.len());
+            if size > MAX_IMPORT_BYTES {
+                rows.push(EffectiveConfigRow {
+                    name: format!("@{token}"),
+                    path: canon.display().to_string(),
+                    category: ConfigCategory::Rules,
+                    timing: LoadTiming::AtStart,
+                    source: ItemSource::Project,
+                    tokens: TokenEstimate::Unknown {
+                        hint: format!("import exceeds {MAX_IMPORT_BYTES} byte limit (not read)"),
+                    },
+                });
+                continue;
+            }
             if let Some(imported) = read_optional_string(&canon) {
                 rows.push(EffectiveConfigRow {
                     name: format!("@{token}"),
@@ -364,7 +390,7 @@ fn resolve_at_imports(
                     source: ItemSource::Project,
                     tokens: TokenEstimate::Exact(estimate_tokens(&imported)),
                 });
-                resolve_at_imports(&canon, &imported, visited, rows);
+                resolve_at_imports(&canon, &imported, visited, rows, depth + 1);
             }
         }
     }
@@ -895,4 +921,69 @@ fn list_skill_mds(skills_dir: &Path) -> Vec<(String, PathBuf)> {
 fn file_name_string(path: &Path) -> String {
     path.file_name()
         .map_or_default(|n| n.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{MAX_IMPORT_BYTES, resolve_at_imports};
+
+    #[test]
+    fn at_import_depth_is_capped() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = tmp.path().join("root.md");
+        std::fs::write(&root, "@l1.md\n").expect("write root");
+        for level in 1..=6 {
+            let path = tmp.path().join(format!("l{level}.md"));
+            let content = if level < 6 {
+                format!("@l{}.md\n", level + 1)
+            } else {
+                "leaf\n".to_owned()
+            };
+            std::fs::write(path, content).expect("write import level");
+        }
+
+        let content = std::fs::read_to_string(&root).expect("read root");
+        let mut visited = BTreeSet::new();
+        let mut rows = Vec::new();
+        resolve_at_imports(&root, &content, &mut visited, &mut rows, 0);
+
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        for level in 1..=5 {
+            assert!(
+                names.contains(&format!("@l{level}.md").as_str()),
+                "missing import at depth {level}: {names:?}"
+            );
+        }
+        assert!(
+            !names.contains(&"@l6.md"),
+            "import depth 6 must be skipped: {names:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_at_import_is_reported_not_read() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = tmp.path().join("root.md");
+        std::fs::write(&root, "@big.md\n").expect("write root");
+        let big = tmp.path().join("big.md");
+        let big_len = usize::try_from(MAX_IMPORT_BYTES).expect("limit fits in usize") + 1;
+        std::fs::write(&big, "x".repeat(big_len)).expect("write big import");
+
+        let content = std::fs::read_to_string(&root).expect("read root");
+        let mut visited = BTreeSet::new();
+        let mut rows = Vec::new();
+        resolve_at_imports(&root, &content, &mut visited, &mut rows, 0);
+
+        let row = rows
+            .iter()
+            .find(|row| row.name == "@big.md")
+            .expect("oversized import row");
+        assert!(
+            matches!(row.tokens, crate::status::TokenEstimate::Unknown { .. }),
+            "oversized import must be Unknown: {:?}",
+            row.tokens
+        );
+    }
 }

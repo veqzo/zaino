@@ -62,11 +62,9 @@ pub enum McpProbeTarget {
 impl fmt::Debug for McpProbeTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Stdio { command, args, env } => f
+            Self::Stdio { args, .. } => f
                 .debug_struct("Stdio")
-                .field("command", command)
-                .field("args", args)
-                .field("env_keys", &env.keys().collect::<Vec<_>>())
+                .field("args_len", &args.len())
                 .finish(),
             Self::Http { url, headers } => f
                 .debug_struct("Http")
@@ -197,9 +195,12 @@ fn probe_stdio_tools_list_with_limits(
     }
     cmd.envs(env);
 
-    let child = cmd
-        .spawn()
-        .map_err(|err| format!("failed to start `{command}`: {err}"))?;
+    let child = cmd.spawn().map_err(|err| {
+        let shown = std::path::Path::new(command)
+            .file_name()
+            .map_or(command, |name| name.to_str().unwrap_or(command));
+        format!("failed to start `{shown}`: {err}")
+    })?;
     let mut guard = ChildGuard::new(child);
 
     let Some(mut stdin) = guard.child_mut().stdin.take() else {
@@ -402,7 +403,7 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use super::{probe_stdio_tools_list, probe_stdio_tools_list_with_limits};
+    use super::{McpProbeTarget, probe_stdio_tools_list, probe_stdio_tools_list_with_limits};
 
     fn process_exists(pid: u32) -> bool {
         Command::new("sh")
@@ -441,6 +442,20 @@ mod tests {
             .parse()
             .expect("child pid");
         assert!(!process_exists(pid), "probe child process {pid} still runs");
+    }
+
+    #[test]
+    fn debug_redacts_stdio_command_args_and_env() {
+        let target = McpProbeTarget::Stdio {
+            command: "secret-command".to_owned(),
+            args: vec!["--token".to_owned(), "hunter2".to_owned()],
+            env: BTreeMap::from([("API_KEY".to_owned(), "abc123".to_owned())]),
+        };
+        let debug = format!("{target:?}");
+        for leaked in ["secret-command", "--token", "hunter2", "API_KEY", "abc123"] {
+            assert!(!debug.contains(leaked), "Debug leaked `{leaked}`: {debug}");
+        }
+        assert!(debug.contains("args_len"), "missing args_len: {debug}");
     }
 
     #[test]

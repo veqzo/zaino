@@ -707,20 +707,32 @@ fn write_row(row: &EffectiveConfigRow, out: &mut dyn Write) -> std::io::Result<(
         out,
         "  [{}] {} ({}) [{}] {}",
         row.category.label(),
-        row.name,
-        row.path,
+        sanitize_display(&row.name),
+        sanitize_display(&row.path),
         source_label,
         token_label
     )?;
 
     if let ItemSource::Leak { reason, hint } = &row.source {
-        writeln!(out, "    leak: {reason} ({hint})")?;
+        writeln!(
+            out,
+            "    leak: {} ({})",
+            sanitize_display(reason),
+            sanitize_display(hint)
+        )?;
     }
     if let TokenEstimate::Unknown { hint } = &row.tokens {
-        writeln!(out, "    hint: {hint}")?;
+        writeln!(out, "    hint: {}", sanitize_display(hint))?;
     }
 
     Ok(())
+}
+
+fn sanitize_display(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 fn check_directory(dir: &Path) -> Option<String> {
@@ -878,5 +890,45 @@ fn build_store_mcp_target(
             url: expand(url)?,
             headers: expand_map(headers)?,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ConfigCategory, EffectiveConfigRow, ItemSource, LoadTiming, TokenEstimate, write_row,
+    };
+
+    #[test]
+    fn write_row_replaces_control_characters() {
+        let row = EffectiveConfigRow {
+            name: "bad\u{1b}server".to_owned(),
+            path: "path\u{1b}value".to_owned(),
+            category: ConfigCategory::Mcp,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Leak {
+                reason: "reason\u{1b}text".to_owned(),
+                hint: "hint\u{1b}text".to_owned(),
+            },
+            tokens: TokenEstimate::Unknown {
+                hint: "token\u{1b}hint".to_owned(),
+            },
+        };
+
+        let mut out = Vec::new();
+        write_row(&row, &mut out).expect("write row");
+        let text = String::from_utf8(out).expect("utf8");
+
+        assert!(!text.contains('\u{1b}'), "control character leaked: {text}");
+        assert!(text.contains("bad?server"), "name not sanitized: {text}");
+        assert!(text.contains("path?value"), "path not sanitized: {text}");
+        assert!(
+            text.contains("hint?text"),
+            "leak hint not sanitized: {text}"
+        );
+        assert!(
+            text.contains("token?hint"),
+            "token hint not sanitized: {text}"
+        );
     }
 }

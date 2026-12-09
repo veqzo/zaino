@@ -677,10 +677,18 @@ async fn phase1_rpc_parity_and_live_notifications() {
         .await
         .expect("rpc");
     assert_eq!(s_run["result"]["committed"], true);
-    let sync_notif = recv_notification(&mut ws, NOTIFY_SYNC_STATUS_CHANGED)
-        .await
-        .expect("notif");
-    assert_eq!(sync_notif["params"]["status"]["dirty"], false);
+    // The watcher may emit an earlier `sync.status_changed` (`dirty: true`) from `git init`.
+    let mut clean_seen = false;
+    for _ in 0..4 {
+        let sync_notif = recv_notification(&mut ws, NOTIFY_SYNC_STATUS_CHANGED)
+            .await
+            .expect("notif");
+        if sync_notif["params"]["status"]["dirty"] == false {
+            clean_seen = true;
+            break;
+        }
+    }
+    assert!(clean_seen, "expected sync.status_changed with dirty=false");
 
     // daemon.restart triggers clean shutdown
     let restart = send_rpc(&mut ws, 20, METHOD_DAEMON_RESTART, None)
@@ -944,4 +952,67 @@ async fn settings_update_rejects_embedded_credentials_and_serializes_mutations()
     assert!(prefs_val["search_roots"].is_array());
 
     harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn watcher_upgrades_when_store_is_created_after_startup() {
+    let tmp = TempDir::new().expect("temp dir");
+    let overrides = PathOverrides {
+        home_dir: Some(tmp.path().to_path_buf()),
+        store_dir: Some(tmp.path().join(".zaino")),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+    };
+    let paths = DaemonPaths::resolve(&overrides).expect("resolve paths");
+    // Intentionally start server before store_root exists.
+    let handle = start_server(ServeConfig {
+        paths: paths.clone(),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        shutdown: CancellationToken::new(),
+    })
+    .await
+    .expect("start server");
+    let token = std::fs::read_to_string(&handle.token_path).expect("read token");
+
+    let mut req = format!("ws://{}", handle.local_addr)
+        .into_client_request()
+        .expect("req");
+    req.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {token}").parse().expect("auth"),
+    );
+    let (mut ws, _) = connect_async(req).await.expect("connect");
+    assert!(
+        initialize_client(&mut ws, 1)
+            .await
+            .expect("init")
+            .get("result")
+            .is_some()
+    );
+
+    // Now create the Store and write a rule file; watcher must upgrade to recursive watch.
+    init_store(paths.store_root()).expect("init store");
+    let first_notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+        .await
+        .expect("initial config.changed");
+    assert_eq!(first_notif["params"]["reason"], "filesystem");
+
+    std::fs::write(
+        paths.store_root().as_path().join("rules/late.md"),
+        "# Late\n",
+    )
+    .expect("write late rule");
+    let late_notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+        .await
+        .expect("late config.changed");
+    assert_eq!(late_notif["params"]["reason"], "filesystem");
+    assert!(
+        late_notif["params"]["paths"]
+            .as_array()
+            .expect("paths")
+            .iter()
+            .any(|p| p == "rules/late.md")
+    );
+
+    handle.shutdown().await;
 }

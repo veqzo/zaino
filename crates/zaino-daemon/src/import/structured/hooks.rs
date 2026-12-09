@@ -1,0 +1,307 @@
+//! Hook import for Claude Code `settings.json` and `agy` `hooks.json`.
+
+use std::path::Path;
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+use zaino_config::{HookEvent, HookTool};
+use zaino_harness::{Harness, is_legacy_sync_command_text, reverse_map_hook_tool};
+
+use super::super::{ImportError, ImportReport, SecretPrompter, write_store_file};
+use super::sanitize_filename_stem;
+use super::secrets::resolve_secret_string;
+
+#[derive(Serialize)]
+struct HookTomlFile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harnesses: Option<Vec<String>>,
+    enabled: bool,
+    event: HookEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<HookTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matcher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout: Option<u64>,
+    command: String,
+}
+
+pub(super) fn import_claude_hooks(
+    source_path: &Path,
+    hooks_obj: &Map<String, Value>,
+    store_root: &Path,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    for (event_key, groups_val) in hooks_obj {
+        let Some(event) = parse_claude_hook_event(event_key) else {
+            continue;
+        };
+        let Some(groups) = groups_val.as_array() else {
+            continue;
+        };
+
+        let mut counter = 0usize;
+        for group_val in groups {
+            let Some(group_obj) = group_val.as_object() else {
+                continue;
+            };
+            let raw_matcher = group_obj
+                .get("matcher")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && *m != "*");
+
+            let Some(handlers) = group_obj.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            for handler_val in handlers {
+                let Some(handler_obj) = handler_val.as_object() else {
+                    continue;
+                };
+                let Some(cmd_raw) = handler_obj.get("command").and_then(Value::as_str) else {
+                    continue;
+                };
+                let full_cmd = format_claude_hook_command(cmd_raw, handler_obj.get("args"));
+                if is_legacy_sync_command_text(&full_cmd) {
+                    report.skipped_legacy_hooks.push(full_cmd);
+                    continue;
+                }
+
+                counter += 1;
+                let hook_name = format!("claude-{}-{}", event_key.to_ascii_lowercase(), counter);
+                let Some(command) = resolve_secret_string(
+                    source_path,
+                    &format!("hooks.{event_key}[{counter}].command"),
+                    &hook_name,
+                    Some("COMMAND"),
+                    &full_cmd,
+                    prompter,
+                    report,
+                )?
+                else {
+                    continue;
+                };
+
+                let (tool, matcher) = classify_imported_matcher(Harness::Claude, raw_matcher);
+                let timeout = handler_obj
+                    .get("timeout")
+                    .and_then(Value::as_u64)
+                    .filter(|&t| t > 0);
+                let doc = HookTomlFile {
+                    harnesses: Some(vec![Harness::Claude.as_str().to_owned()]),
+                    enabled: true,
+                    event,
+                    tool,
+                    matcher,
+                    timeout,
+                    command,
+                };
+                let target = store_root.join("hooks").join(format!("{hook_name}.toml"));
+                let rendered =
+                    toml::to_string_pretty(&doc).map_err(|source| ImportError::SerializeToml {
+                        path: target.clone(),
+                        source,
+                    })?;
+                write_store_file(&target, rendered.as_bytes(), report)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn import_agy_hooks_str(
+    source_path: &Path,
+    raw: &str,
+    store_root: &Path,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|source| ImportError::ParseJson {
+        path: source_path.to_path_buf(),
+        source,
+    })?;
+    let Some(root_obj) = parsed.as_object() else {
+        return Ok(());
+    };
+
+    for (hook_name, spec_val) in root_obj {
+        let Some(spec_obj) = spec_val.as_object() else {
+            continue;
+        };
+        for (event_key, entries_val) in spec_obj {
+            let Some(event) = parse_agy_hook_event(event_key) else {
+                continue;
+            };
+            let Some(entries) = entries_val.as_array() else {
+                continue;
+            };
+            for (idx, item) in entries.iter().enumerate() {
+                let Some(item_obj) = item.as_object() else {
+                    continue;
+                };
+                let event_stem = sanitize_filename_stem(&event_key.to_ascii_lowercase());
+                if let Some(nested_hooks) = item_obj.get("hooks").and_then(Value::as_array) {
+                    let raw_matcher = item_obj
+                        .get("matcher")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty() && *m != "*");
+                    for (h_idx, h_val) in nested_hooks.iter().enumerate() {
+                        let stem = if entries.len() == 1 && nested_hooks.len() == 1 {
+                            format!("{}-{event_stem}", sanitize_filename_stem(hook_name))
+                        } else {
+                            format!(
+                                "{}-{event_stem}-{}-{}",
+                                sanitize_filename_stem(hook_name),
+                                idx + 1,
+                                h_idx + 1
+                            )
+                        };
+                        write_agy_hook_handler(
+                            source_path,
+                            store_root,
+                            &stem,
+                            event,
+                            raw_matcher,
+                            h_val,
+                            prompter,
+                            report,
+                        )?;
+                    }
+                } else {
+                    let stem = if entries.len() == 1 {
+                        format!("{}-{event_stem}", sanitize_filename_stem(hook_name))
+                    } else {
+                        format!(
+                            "{}-{event_stem}-{}",
+                            sanitize_filename_stem(hook_name),
+                            idx + 1
+                        )
+                    };
+                    write_agy_hook_handler(
+                        source_path,
+                        store_root,
+                        &stem,
+                        event,
+                        None,
+                        item,
+                        prompter,
+                        report,
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper passing parsed hook handler fields"
+)]
+fn write_agy_hook_handler(
+    source_path: &Path,
+    store_root: &Path,
+    stem: &str,
+    event: HookEvent,
+    raw_matcher: Option<&str>,
+    handler_val: &Value,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    let Some(handler_obj) = handler_val.as_object() else {
+        return Ok(());
+    };
+    let Some(cmd_raw) = handler_obj.get("command").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if is_legacy_sync_command_text(cmd_raw) {
+        report.skipped_legacy_hooks.push(cmd_raw.to_owned());
+        return Ok(());
+    }
+    let Some(command) = resolve_secret_string(
+        source_path,
+        &format!("hooks.{stem}.command"),
+        stem,
+        Some("COMMAND"),
+        cmd_raw,
+        prompter,
+        report,
+    )?
+    else {
+        return Ok(());
+    };
+    let (tool, matcher) = classify_imported_matcher(Harness::Agy, raw_matcher);
+    let timeout = handler_obj
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .filter(|&t| t > 0);
+    let doc = HookTomlFile {
+        harnesses: Some(vec![Harness::Agy.as_str().to_owned()]),
+        enabled: true,
+        event,
+        tool,
+        matcher,
+        timeout,
+        command,
+    };
+    let target = store_root.join("hooks").join(format!("{stem}.toml"));
+    let rendered = toml::to_string_pretty(&doc).map_err(|source| ImportError::SerializeToml {
+        path: target.clone(),
+        source,
+    })?;
+    write_store_file(&target, rendered.as_bytes(), report)
+}
+
+fn parse_claude_hook_event(raw: &str) -> Option<HookEvent> {
+    match raw {
+        "SessionStart" => Some(HookEvent::SessionStart),
+        "SessionEnd" => Some(HookEvent::SessionEnd),
+        "PreToolUse" => Some(HookEvent::PreToolUse),
+        "PostToolUse" => Some(HookEvent::PostToolUse),
+        _ => None,
+    }
+}
+
+fn parse_agy_hook_event(raw: &str) -> Option<HookEvent> {
+    match raw {
+        "SessionStart" => Some(HookEvent::SessionStart),
+        "Stop" | "SessionEnd" => Some(HookEvent::SessionEnd),
+        "PreToolUse" => Some(HookEvent::PreToolUse),
+        "PostToolUse" => Some(HookEvent::PostToolUse),
+        _ => None,
+    }
+}
+
+fn classify_imported_matcher(
+    harness: Harness,
+    raw_matcher: Option<&str>,
+) -> (Option<HookTool>, Option<String>) {
+    let Some(raw) = raw_matcher else {
+        return (None, None);
+    };
+    if let Some(tool) = reverse_map_hook_tool(harness, raw) {
+        (Some(tool), None)
+    } else {
+        (None, Some(raw.to_owned()))
+    }
+}
+
+fn format_claude_hook_command(cmd: &str, args: Option<&Value>) -> String {
+    let Some(arr) = args.and_then(Value::as_array) else {
+        return cmd.to_owned();
+    };
+    let mut parts = vec![cmd.to_owned()];
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            if s.contains(' ') || s.contains('\t') {
+                parts.push(format!("\"{s}\""));
+            } else {
+                parts.push(s.to_owned());
+            }
+        }
+    }
+    parts.join(" ")
+}

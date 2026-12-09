@@ -19,7 +19,7 @@ use self::cache::{
     checkout_cache_commit, discover_skills, read_dir_files, reject_option_like,
     resolve_skill_license, resolve_target_commit, select_skills, sync_cache_repo, write_tree_files,
 };
-use self::merge::{apply_staged_skill_trees, stage_package_merge};
+use self::merge::{StagedSkillMerge, apply_staged_skill_trees, stage_package_merge};
 use self::patches::{read_existing_patch_summaries, sync_package_patches};
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::git::{GitError, run_git};
@@ -195,13 +195,14 @@ pub enum PackageError {
     RefWithoutPackageName,
     /// Three-way merge hit conflicts and `--write-conflicts` was not passed.
     #[error(
-        "update aborted for package `{package}` due to conflicts (store unchanged):\n{}",
+        "update aborted for package(s) `{}` due to conflicts (store unchanged):\n{}",
+        packages.join("`, `"),
         conflicts.iter().map(|c| format!("  {c}")).collect::<Vec<_>>().join("\n")
     )]
     MergeConflict {
-        /// Package that hit merge conflicts.
-        package: String,
-        /// Conflicting Store-relative paths.
+        /// Packages that hit merge conflicts.
+        packages: Vec<String>,
+        /// Conflicting Store-relative paths across all packages.
         conflicts: Vec<String>,
     },
     /// Filesystem I/O failed.
@@ -387,7 +388,8 @@ pub fn update_packages(
         None => load_package_manifests(paths.store_root())?,
     };
 
-    let mut outcomes = Vec::with_capacity(manifests.len());
+    // Phase 1: stage every package merge without touching the Store.
+    let mut planned = Vec::with_capacity(manifests.len());
     for manifest in manifests {
         let cache_dir = paths.skill_package_cache_dir().join(manifest.name.as_str());
         sync_cache_repo(&cache_dir, &manifest.repo)?;
@@ -395,7 +397,59 @@ pub fn update_packages(
         let requested_ref = opts.git_ref.as_deref().or(manifest.git_ref.as_deref());
         let (resolved_ref, new_commit) = resolve_target_commit(&cache_dir, requested_ref)?;
 
-        if new_commit == manifest.commit && opts.git_ref.is_none() {
+        let staged = if new_commit == manifest.commit && opts.git_ref.is_none() {
+            None
+        } else {
+            Some(stage_package_merge(
+                paths.store_root(),
+                &cache_dir,
+                &manifest,
+                &new_commit,
+            )?)
+        };
+        planned.push(PlannedUpdate {
+            manifest,
+            cache_dir,
+            resolved_ref,
+            new_commit,
+            staged,
+        });
+    }
+
+    if !opts.write_conflicts {
+        let mut packages = Vec::new();
+        let mut conflicts = Vec::new();
+        for plan in &planned {
+            let found: Vec<String> = plan
+                .staged
+                .iter()
+                .flatten()
+                .flat_map(|item| item.conflicts.iter().cloned())
+                .collect();
+            if !found.is_empty() {
+                packages.push(plan.manifest.name.as_str().to_owned());
+                conflicts.extend(found);
+            }
+        }
+        if !conflicts.is_empty() {
+            return Err(PackageError::MergeConflict {
+                packages,
+                conflicts,
+            });
+        }
+    }
+
+    // Phase 2: apply. Reached only when no package conflicts or `--write-conflicts` is set.
+    let mut outcomes = Vec::with_capacity(planned.len());
+    for plan in planned {
+        let PlannedUpdate {
+            manifest,
+            cache_dir,
+            resolved_ref,
+            new_commit,
+            staged,
+        } = plan;
+        let Some(staged) = staged else {
             checkout_cache_commit(&cache_dir, &manifest.commit)?;
             sync_package_patches(paths.store_root(), &cache_dir, &manifest)?;
             outcomes.push(PackageUpdateOutcome {
@@ -406,20 +460,11 @@ pub fn update_packages(
                 conflicts: Vec::new(),
             });
             continue;
-        }
-
-        let staged = stage_package_merge(paths.store_root(), &cache_dir, &manifest, &new_commit)?;
+        };
         let conflicts: Vec<String> = staged
             .iter()
             .flat_map(|item| item.conflicts.iter().cloned())
             .collect();
-
-        if !conflicts.is_empty() && !opts.write_conflicts {
-            return Err(PackageError::MergeConflict {
-                package: manifest.name.as_str().to_owned(),
-                conflicts,
-            });
-        }
 
         apply_staged_skill_trees(paths.store_root(), &staged)?;
 
@@ -640,4 +685,14 @@ fn check_upstream_ref(manifest: &PackageManifest) -> UpstreamStatus {
         Some(commit) => UpstreamStatus::UpdateAvailable { commit },
         None => UpstreamStatus::CheckFailed(format!("ref `{target}` not found on remote")),
     }
+}
+
+/// One package merge staged by `package update` before anything is written.
+struct PlannedUpdate {
+    manifest: PackageManifest,
+    cache_dir: PathBuf,
+    resolved_ref: Option<String>,
+    new_commit: String,
+    /// `None` when the package is already at the target commit.
+    staged: Option<Vec<StagedSkillMerge>>,
 }

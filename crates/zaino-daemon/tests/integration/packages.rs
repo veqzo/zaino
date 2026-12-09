@@ -584,3 +584,70 @@ fn package_add_and_update_reject_option_like_repo_and_ref_without_running_git() 
         stderr_text(&bad_update)
     );
 }
+
+#[test]
+fn package_update_all_is_all_or_nothing_when_a_later_package_conflicts() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let clean = BareRepoFixture::new("aaa-clean");
+    clean.write_file(
+        "skills/clean/SKILL.md",
+        "---\nname: clean\ndescription: Clean\n---\n\nold\n",
+    );
+    let clean_v1 = clean.commit_and_push("v1");
+    let clash = BareRepoFixture::new("zzz-clash");
+    clash.write_file(
+        "skills/clash/SKILL.md",
+        "---\nname: clash\ndescription: Clash\n---\n\nshared\n",
+    );
+    let clash_v1 = clash.commit_and_push("v1");
+
+    for repo in [clean.repo_arg(), clash.repo_arg()] {
+        let out = daemon_cmd(&home)
+            .args(["package", "add", &repo])
+            .output()
+            .expect("run package add");
+        assert!(out.status.success(), "stderr: {}", stderr_text(&out));
+    }
+
+    let store = home.path().join(".zaino");
+    let clean_md = store.join("skills/clean/SKILL.md");
+    let clash_md = store.join("skills/clash/SKILL.md");
+    let clash_local = "---\nname: clash\ndescription: Clash\n---\n\nlocal\n";
+    fs::write(&clash_md, clash_local).expect("write local edit");
+    let clean_before = fs::read_to_string(&clean_md).expect("read clean skill");
+    let notices_before = fs::read(store.join("THIRD_PARTY_NOTICES.md")).ok();
+
+    clean.write_file(
+        "skills/clean/SKILL.md",
+        "---\nname: clean\ndescription: Clean\n---\n\nnew\n",
+    );
+    clean.commit_and_push("v2");
+    clash.write_file(
+        "skills/clash/SKILL.md",
+        "---\nname: clash\ndescription: Clash\n---\n\nupstream\n",
+    );
+    clash.commit_and_push("v2");
+
+    let out = daemon_cmd(&home)
+        .args(["package", "update"])
+        .output()
+        .expect("run package update");
+    assert!(!out.status.success());
+    assert!(stderr_text(&out).contains("skills/clash/SKILL.md"));
+
+    assert_eq!(fs::read_to_string(&clean_md).expect("read"), clean_before);
+    assert_eq!(fs::read_to_string(&clash_md).expect("read"), clash_local);
+    assert_eq!(
+        fs::read(store.join("THIRD_PARTY_NOTICES.md")).ok(),
+        notices_before
+    );
+    for (name, v1) in [("aaa-clean", clean_v1), ("zzz-clash", clash_v1)] {
+        let manifest = PackageManifest::from_toml_str(
+            &fs::read_to_string(store.join(format!("packages/{name}.toml"))).expect("manifest"),
+        )
+        .expect("parse manifest");
+        assert_eq!(manifest.commit, v1, "{name} must stay at v1");
+    }
+}

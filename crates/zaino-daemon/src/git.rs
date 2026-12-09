@@ -382,6 +382,7 @@ where
     }
     cmd.args(&arg_list)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
         // English stderr: cache.rs matches git error text to detect a clean not-found.
         .env("LC_ALL", "C")
         .env("GIT_ALLOW_PROTOCOL", allow_protocol)

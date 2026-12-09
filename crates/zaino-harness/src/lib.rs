@@ -12,7 +12,7 @@ pub use agy::{AGY_ALWAYS_ON_TOKEN_BUDGET, AGY_ALWAYS_ON_WARN_THRESHOLD, AGY_RULE
 pub use json_merge::{
     JsonMergeError, JsonMergeResult, PatchCarryover, PlannedJsonPatch, SectionCarryover,
     StaleJsonCleanResult, StandaloneJsonCarryover, apply_json_patch,
-    apply_standalone_json_carryover, clean_stale_json_sections,
+    apply_standalone_json_carryover, clean_stale_json_sections, owned_sections_drifted,
 };
 pub use plan::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,

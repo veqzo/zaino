@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use zaino_daemon::{ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR};
 
@@ -294,6 +295,107 @@ fn sync_skips_and_reports_drifted_native_files_without_overwriting() {
     assert_eq!(
         fs::read_to_string(&agy_drift).expect("read updated non-drifted agy file"),
         "---\ntrigger: always_on\n---\n\n# Updated from alpha\n"
+    );
+}
+
+#[test]
+fn sync_skips_drifted_partial_json_patches_and_reports_them() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine_a = TempDir::new().expect("create machine A");
+    let machine_b = TempDir::new().expect("create machine B");
+
+    assert!(
+        daemon_cmd(&machine_a)
+            .args(["init", "--machine", "alpha", "--remote", remote_str])
+            .output()
+            .expect("init alpha")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .args(["init", "--machine", "beta", "--remote", remote_str])
+            .output()
+            .expect("init beta")
+            .status
+            .success()
+    );
+
+    write_store_file(
+        &machine_a.path().join(".zaino"),
+        "mcp/demo.toml",
+        b"\ncommand = \"npx\"\nargs = [\"-y\", \"demo-mcp\"]\n",
+    );
+    assert!(
+        daemon_cmd(&machine_a)
+            .arg("sync")
+            .output()
+            .expect("sync alpha 1")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .arg("sync")
+            .output()
+            .expect("sync beta 1")
+            .status
+            .success()
+    );
+
+    let claude_json_b = machine_b.path().join(".claude.json");
+    let mut hand_edited: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json_b).expect("read beta .claude.json"))
+            .expect("parse beta .claude.json");
+    hand_edited["mcpServers"]["demo"]["args"] = json!(["-y", "hand-edited"]);
+    fs::write(
+        &claude_json_b,
+        serde_json::to_string_pretty(&hand_edited).expect("serialize hand edit"),
+    )
+    .expect("hand-edit beta .claude.json");
+
+    write_store_file(
+        &machine_a.path().join(".zaino"),
+        "mcp/demo.toml",
+        b"\ncommand = \"npx\"\nargs = [\"-y\", \"demo-mcp-v2\"]\n",
+    );
+    assert!(
+        daemon_cmd(&machine_a)
+            .arg("sync")
+            .output()
+            .expect("sync alpha 2")
+            .status
+            .success()
+    );
+
+    let sync_b2 = daemon_cmd(&machine_b)
+        .arg("sync")
+        .output()
+        .expect("sync beta 2");
+    assert!(sync_b2.status.success(), "{}", stderr_text(&sync_b2));
+    let out_b2 = stdout_text(&sync_b2);
+    let drift_str = claude_json_b.display().to_string();
+    assert!(
+        out_b2.contains("drifted"),
+        "stdout missing drifted: {out_b2}"
+    );
+    assert!(
+        out_b2.contains(&drift_str),
+        "stdout missing drifted path `{drift_str}`: {out_b2}"
+    );
+
+    let after_sync: Value = serde_json::from_str(
+        &fs::read_to_string(&claude_json_b).expect("read .claude.json after sync"),
+    )
+    .expect("parse .claude.json after sync");
+    assert_eq!(
+        after_sync["mcpServers"]["demo"]["args"],
+        json!(["-y", "hand-edited"]),
+        "hand-edited MCP entry must be preserved"
     );
 }
 

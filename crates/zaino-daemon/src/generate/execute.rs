@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use zaino_config::{MachineName, ManifestEntry, StateManifest, sha256_hex};
 use zaino_harness::{
-    FilePermissions, apply_json_patch, clean_stale_json_sections, passthrough_partial_json_targets,
+    FilePermissions, apply_json_patch, clean_stale_json_sections, owned_sections_drifted,
+    passthrough_partial_json_targets,
 };
 
 use crate::paths::{DaemonPaths, is_strictly_within, paths_lexically_equal};
@@ -64,6 +65,14 @@ pub(super) fn execute_prepared_run(
     }
 
     for prep in prepared.patches {
+        if skip_drifted_targets
+            && let Some(prev_entry) = committed_manifest.entries.get(&prep.patch.target_path)
+            && let Some(disk_bytes) = read_optional_bytes(&prep.patch.target_path)?
+            && owned_sections_drifted(&prep.patch.target_path, &disk_bytes, prev_entry)?
+        {
+            skipped_drifted.push(prep.patch.target_path);
+            continue;
+        }
         // Re-read right before merging and persisting to minimize the read-merge-write window.
         let fresh_existing = read_optional_bytes(&prep.patch.target_path)?;
         let merged = apply_json_patch(

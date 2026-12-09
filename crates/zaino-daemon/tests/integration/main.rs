@@ -1,6 +1,8 @@
 mod cli;
 mod generate;
 mod identity;
+#[cfg(windows)]
+mod junctions;
 mod paths;
 mod structured_generate;
 mod tidy;

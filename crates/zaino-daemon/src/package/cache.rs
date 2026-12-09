@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use zaino_config::detect_license_name;
 
 use super::PackageError;
-use crate::git::run_git;
+use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, GitOutput, run_git, run_git_raw};
 
 const LICENSE_CANDIDATES: [&str; 9] = [
     "LICENSE",
@@ -80,6 +80,58 @@ pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), Packag
     Ok(())
 }
 
+/// Runs a git lookup in `cache_dir`; only a clean "not found" exit yields `None`.
+///
+/// `not_found` receives the exit code and trimmed stderr of a failed run. Spawn, wait and
+/// timeout errors, and every other failure, propagate as typed errors.
+fn lookup(
+    cache_dir: &Path,
+    args: &[&str],
+    not_found: impl Fn(Option<i32>, &str) -> bool,
+) -> Result<Option<GitOutput>, PackageError> {
+    let output = run_git_raw(Some(cache_dir), args, DEFAULT_GIT_TIMEOUT)?;
+    if output.status.success() {
+        return Ok(Some(output));
+    }
+    let stderr = output.stderr_lossy().trim().to_owned();
+    if not_found(output.status.code(), &stderr) {
+        return Ok(None);
+    }
+    Err(GitError::CommandFailed {
+        args: args.join(" "),
+        code: output
+            .status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |c| c.to_string()),
+        stderr,
+    }
+    .into())
+}
+
+/// Silent exit 1 is how `--quiet` git plumbing reports a missing object or ref.
+fn quiet_miss(code: Option<i32>, stderr: &str) -> bool {
+    code == Some(1) && stderr.is_empty()
+}
+
+/// Resolves a revision expression to a commit SHA; `None` when it does not exist.
+fn rev_parse_commit(cache_dir: &Path, rev: &str) -> Result<Option<String>, PackageError> {
+    let spec = format!("{rev}^{{commit}}");
+    let found = lookup(
+        cache_dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
+        quiet_miss,
+    )?;
+    Ok(found
+        .map(|out| out.stdout_lossy().trim().to_owned())
+        .filter(|sha| !sha.is_empty()))
+}
+
 /// Resolves `git_ref` (or the repository's default branch) to `(resolved_ref, commit_sha)`.
 pub(super) fn resolve_target_commit(
     cache_dir: &Path,
@@ -92,41 +144,31 @@ pub(super) fn resolve_target_commit(
                 git_ref: requested.to_owned(),
             });
         }
-
         reject_option_like("ref", trimmed)?;
 
         // Try fetching the explicit ref in case it is not in the default refspec.
-        if run_git(Some(cache_dir), ["fetch", "--", "origin", trimmed]).is_ok()
-            && let Ok(out) = run_git(
-                Some(cache_dir),
-                [
-                    "rev-parse",
-                    "--verify",
-                    "--end-of-options",
-                    "FETCH_HEAD^{commit}",
-                ],
-            )
+        let fetched = lookup(
+            cache_dir,
+            &["fetch", "--", "origin", trimmed],
+            |_, stderr| {
+                stderr.contains("couldn't find remote ref")
+                    || stderr.contains("not our ref")
+                    || stderr.contains("unadvertised object")
+            },
+        )?;
+        if fetched.is_some()
+            && let Some(sha) = rev_parse_commit(cache_dir, "FETCH_HEAD")?
         {
-            let sha = out.stdout_lossy().trim().to_owned();
-            if !sha.is_empty() {
-                return Ok((Some(trimmed.to_owned()), sha));
-            }
+            return Ok((Some(trimmed.to_owned()), sha));
         }
 
-        let candidates = [
-            format!("refs/remotes/origin/{trimmed}^{{commit}}"),
-            format!("refs/tags/{trimmed}^{{commit}}"),
-            format!("{trimmed}^{{commit}}"),
-        ];
-        for candidate in candidates {
-            if let Ok(out) = run_git(
-                Some(cache_dir),
-                ["rev-parse", "--verify", "--end-of-options", &candidate],
-            ) {
-                let sha = out.stdout_lossy().trim().to_owned();
-                if !sha.is_empty() {
-                    return Ok((Some(trimmed.to_owned()), sha));
-                }
+        for candidate in [
+            format!("refs/remotes/origin/{trimmed}"),
+            format!("refs/tags/{trimmed}"),
+            trimmed.to_owned(),
+        ] {
+            if let Some(sha) = rev_parse_commit(cache_dir, &candidate)? {
+                return Ok((Some(trimmed.to_owned()), sha));
             }
         }
         return Err(PackageError::InvalidRef {
@@ -134,23 +176,24 @@ pub(super) fn resolve_target_commit(
         });
     }
 
-    if let Ok(sym) = run_git(
-        Some(cache_dir),
-        ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-    ) {
-        let branch_ref = sym.stdout_lossy().trim().to_owned();
-        if let Ok(sha_out) = run_git(
-            Some(cache_dir),
-            ["rev-parse", "--verify", &format!("{branch_ref}^{{commit}}")],
-        ) {
-            let sha = sha_out.stdout_lossy().trim().to_owned();
+    let symbolic = lookup(
+        cache_dir,
+        &[
+            "symbolic-ref",
+            "--short",
+            "--quiet",
+            "refs/remotes/origin/HEAD",
+        ],
+        quiet_miss,
+    )?;
+    if let Some(out) = symbolic {
+        let branch_ref = out.stdout_lossy().trim().to_owned();
+        if let Some(sha) = rev_parse_commit(cache_dir, &branch_ref)? {
             let short_branch = branch_ref
                 .strip_prefix("origin/")
                 .unwrap_or(&branch_ref)
                 .to_owned();
-            if !sha.is_empty() {
-                return Ok((Some(short_branch), sha));
-            }
+            return Ok((Some(short_branch), sha));
         }
     }
 
@@ -159,18 +202,11 @@ pub(super) fn resolve_target_commit(
         "refs/remotes/origin/master",
         "HEAD",
     ] {
-        if let Ok(out) = run_git(
-            Some(cache_dir),
-            ["rev-parse", "--verify", &format!("{fallback}^{{commit}}")],
-        ) {
-            let sha = out.stdout_lossy().trim().to_owned();
-            if !sha.is_empty() {
-                let branch = fallback
-                    .strip_prefix("refs/remotes/origin/")
-                    .filter(|_| fallback != "HEAD")
-                    .map(str::to_owned);
-                return Ok((branch, sha));
-            }
+        if let Some(sha) = rev_parse_commit(cache_dir, fallback)? {
+            let branch = fallback
+                .strip_prefix("refs/remotes/origin/")
+                .map(str::to_owned);
+            return Ok((branch, sha));
         }
     }
 
@@ -514,4 +550,23 @@ pub(super) fn write_tree_files(
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_target_commit_propagates_git_spawn_errors_instead_of_reporting_a_missing_ref() {
+        let missing = Path::new("/nonexistent/zaino-cache-dir");
+        for git_ref in [Some("main"), None] {
+            assert!(
+                matches!(
+                    resolve_target_commit(missing, git_ref),
+                    Err(PackageError::Git(GitError::Spawn { .. }))
+                ),
+                "ref {git_ref:?} must surface the spawn error"
+            );
+        }
+    }
 }

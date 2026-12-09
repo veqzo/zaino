@@ -129,6 +129,7 @@ where
     let mut cmd = Command::new("git");
     cmd.args(&arg_list)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

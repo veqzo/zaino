@@ -651,3 +651,33 @@ fn package_update_all_is_all_or_nothing_when_a_later_package_conflicts() {
         assert_eq!(manifest.commit, v1, "{name} must stay at v1");
     }
 }
+
+#[test]
+fn package_add_reports_unknown_ref_as_invalid_ref() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("noref-pack");
+    fixture.write_file(
+        "skills/one/SKILL.md",
+        "---\nname: one\ndescription: One\n---\n\nBody\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let out = daemon_cmd(&home)
+        .args([
+            "package",
+            "add",
+            &fixture.repo_arg(),
+            "--ref",
+            "no-such-ref",
+        ])
+        .output()
+        .expect("run package add");
+    assert!(!out.status.success());
+    assert!(
+        stderr_text(&out).contains("could not resolve ref `no-such-ref`"),
+        "stderr: {}",
+        stderr_text(&out)
+    );
+}

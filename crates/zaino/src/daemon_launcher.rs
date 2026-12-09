@@ -76,6 +76,13 @@ pub enum DaemonLaunchError {
         /// Child process exit status description.
         status: String,
     },
+    /// Waiting on the spawned `zaino-daemon` child failed.
+    #[error("failed to wait for the zaino-daemon child process: {source}")]
+    Wait {
+        /// Underlying OS wait error.
+        #[source]
+        source: std::io::Error,
+    },
     /// Spawned `zaino-daemon` did not become reachable before `startup_timeout`.
     #[error("timed out waiting for zaino-daemon on {addr} ({last_error})")]
     StartupTimeout {
@@ -106,8 +113,12 @@ impl ManagedDaemonProcess {
     /// Terminates and reaps the managed child process if still running.
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            drop(child.kill());
-            drop(child.wait());
+            if let Err(err) = child.kill() {
+                tracing::debug!(error = %err, "failed to kill zaino-daemon child");
+            }
+            if let Err(err) = child.wait() {
+                tracing::debug!(error = %err, "failed to reap zaino-daemon child");
+            }
         }
     }
 }
@@ -168,13 +179,17 @@ pub async fn connect_or_launch(
     let mut last_error = String::from("auth-token not created yet");
 
     while Instant::now() < deadline {
-        if let Some(child) = managed.child.as_mut()
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            let _ = managed.child.take();
-            return Err(DaemonLaunchError::ExitedEarly {
-                status: status.to_string(),
-            });
+        if let Some(child) = managed.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    drop(managed.child.take());
+                    return Err(DaemonLaunchError::ExitedEarly {
+                        status: status.to_string(),
+                    });
+                }
+                Ok(None) => {}
+                Err(source) => return Err(DaemonLaunchError::Wait { source }),
+            }
         }
 
         if token_path.exists() {

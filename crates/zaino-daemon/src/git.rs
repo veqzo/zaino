@@ -197,15 +197,20 @@ pub(crate) fn is_local_repo(repo: &str) -> bool {
     !is_scp_remote
 }
 
-/// Redacts embedded userinfo (`user@` / `user:pass@`) from a single git argument.
+/// Redacts embedded userinfo (`user@` / `user:pass@`) and URL query/fragment components.
 pub(crate) fn redact_git_arg(arg: &str) -> String {
     if let Some((scheme, rest)) = arg.split_once("://") {
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let (authority, suffix) = rest.split_at(authority_end);
-        if let Some((_, host)) = authority.rsplit_once('@') {
-            return format!("{scheme}://***@{host}{suffix}");
-        }
-        return arg.to_owned();
+        let trimmed_end = rest.trim_end_matches(char::is_whitespace);
+        let trailing_ws = &rest[trimmed_end.len()..];
+        let without_qf = trimmed_end.split(['?', '#']).next().unwrap_or(trimmed_end);
+        let authority_end = without_qf.find('/').unwrap_or(without_qf.len());
+        let (authority, path_suffix) = without_qf.split_at(authority_end);
+        let redacted_authority = if let Some((_, host)) = authority.rsplit_once('@') {
+            format!("***@{host}")
+        } else {
+            authority.to_owned()
+        };
+        return format!("{scheme}://{redacted_authority}{path_suffix}{trailing_ws}");
     }
     if !is_windows_drive_prefix(arg)
         && !arg.starts_with('/')
@@ -449,7 +454,15 @@ mod tests {
             "https://***@example.test/org/repo.git"
         );
         assert_eq!(
-            redact_git_arg("ssh://git@example.test:2222/org/repo.git"),
+            redact_git_arg("https://user:secret@example.test/org/repo.git?access_token=tok#frag"),
+            "https://***@example.test/org/repo.git"
+        );
+        assert_eq!(
+            redact_git_arg("https://example.test/org/repo.git?access_token=tok"),
+            "https://example.test/org/repo.git"
+        );
+        assert_eq!(
+            redact_git_arg("ssh://git@example.test:2222/org/repo.git#main"),
             "ssh://***@example.test:2222/org/repo.git"
         );
         assert_eq!(
@@ -461,12 +474,17 @@ mod tests {
 
     #[test]
     fn redact_git_text_masks_userinfo_in_free_form_stderr() {
-        let text = "fatal: unable to access 'https://user:secret@example.test/repo.git/': host\n\
+        let text = "fatal: unable to access 'https://user:secret@example.test/repo.git/?access_token=tok#frag': host\n\
                     remote: user:secret@example.test:org/repo.git\n";
 
         let redacted = redact_git_text(text);
 
         assert!(!redacted.contains("secret"), "secret leaked: {redacted}");
+        assert!(
+            !redacted.contains("access_token"),
+            "query leaked: {redacted}"
+        );
+        assert!(!redacted.contains("frag"), "fragment leaked: {redacted}");
         assert!(
             redacted.contains("https://***@example.test/repo.git/"),
             "URL userinfo was not redacted: {redacted}"

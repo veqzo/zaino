@@ -14,8 +14,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tokio_util::sync::CancellationToken;
 use zaino_config::{LocalSettings, MachineName, init_store};
 use zaino_daemon::{
-    DEFAULT_DAEMON_PORT, DaemonPaths, PathOverrides, ServeConfig, ServeHandle, resolve_bind_addr,
-    save_local_settings, start_server,
+    DEFAULT_DAEMON_PORT, DaemonPaths, PathOverrides, ServeConfig, ServeHandle, ServerError,
+    resolve_bind_addr, save_local_settings, start_server,
 };
 use zaino_protocol::{
     INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
@@ -181,20 +181,67 @@ fn assert_http_status(err: tokio_tungstenite::tungstenite::Error, expected: Stat
 
 #[test]
 fn bind_address_defaults_to_loopback_and_accepts_explicit_override() {
-    let default_addr = resolve_bind_addr(None).expect("default bind addr");
+    let default_addr = resolve_bind_addr(None, false).expect("default bind addr");
     assert_eq!(
         default_addr,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_DAEMON_PORT)
     );
 
-    let ip_only = resolve_bind_addr(Some("0.0.0.0")).expect("ip-only override");
+    let rejected = resolve_bind_addr(Some("0.0.0.0"), false)
+        .expect_err("non-loopback bind without opt-in must be rejected");
+    assert!(matches!(rejected, ServerError::RemoteBindDisallowed { .. }));
+
+    let ip_only = resolve_bind_addr(Some("0.0.0.0"), true).expect("ip-only override with opt-in");
     assert_eq!(
         ip_only,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_DAEMON_PORT)
     );
 
-    let sock = resolve_bind_addr(Some("127.0.0.1:9001")).expect("socket override");
+    let sock = resolve_bind_addr(Some("127.0.0.1:9001"), false).expect("socket override");
     assert_eq!(sock, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9001));
+}
+
+#[tokio::test]
+async fn non_loopback_bind_rejects_localhost_host_header() {
+    let tmp = TempDir::new().expect("temp dir");
+    let overrides = PathOverrides {
+        home_dir: Some(tmp.path().to_path_buf()),
+        store_dir: Some(tmp.path().join(".zaino")),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+    };
+    let paths = DaemonPaths::resolve(&overrides).expect("resolve paths");
+    init_store(paths.store_root()).expect("init store");
+
+    let bind_addr = resolve_bind_addr(Some("0.0.0.0:0"), true).expect("opt-in non-loopback");
+    let handle = start_server(ServeConfig {
+        paths,
+        bind_addr,
+        shutdown: CancellationToken::new(),
+    })
+    .await
+    .expect("start server");
+    let token = std::fs::read_to_string(&handle.token_path).expect("read token");
+
+    let mut req = format!("ws://127.0.0.1:{}", handle.local_addr.port())
+        .into_client_request()
+        .expect("build req");
+    req.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {token}").parse().expect("auth"),
+    );
+    req.headers_mut().insert(
+        http::header::HOST,
+        format!("localhost:{}", handle.local_addr.port())
+            .parse()
+            .expect("host"),
+    );
+    let err = connect_async(req)
+        .await
+        .expect_err("localhost Host must be rejected on non-loopback bind");
+    assert_http_status(err, StatusCode::FORBIDDEN);
+
+    handle.shutdown().await;
 }
 
 #[tokio::test]

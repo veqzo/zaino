@@ -63,6 +63,14 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
+    /// Refused to bind plaintext `ws://` on a non-loopback address without opt-in.
+    #[error(
+        "refusing to bind plaintext ws:// on non-loopback address `{addr}` without `--allow-remote-bind`"
+    )]
+    RemoteBindDisallowed {
+        /// Rejected non-loopback socket address.
+        addr: SocketAddr,
+    },
     /// Failed to initialize the Tokio runtime.
     #[error("failed to start async runtime: {0}")]
     Runtime(#[source] std::io::Error),
@@ -101,35 +109,51 @@ impl ServeHandle {
 }
 
 /// Resolves the WebSocket bind address from `--bind`, `ZAINO_BIND`, or `127.0.0.1:7432`.
-pub fn resolve_bind_addr(cli_bind: Option<&str>) -> Result<SocketAddr, ServerError> {
+///
+/// Non-loopback addresses are rejected unless `allow_remote_bind` (`--allow-remote-bind`) is set,
+/// because `ws://` is plaintext and requires an SSH tunnel or TLS-terminating proxy.
+pub fn resolve_bind_addr(
+    cli_bind: Option<&str>,
+    allow_remote_bind: bool,
+) -> Result<SocketAddr, ServerError> {
     let env_bind = match cli_bind {
         Some(_) => None,
         None => std::env::var(ENV_BIND).ok(),
     };
     let raw_opt = cli_bind.or(env_bind.as_deref());
 
-    let Some(raw) = raw_opt else {
-        return Ok(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            DEFAULT_DAEMON_PORT,
-        ));
+    let addr = match raw_opt {
+        None => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_DAEMON_PORT),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidBindAddress {
+                    raw: raw.to_owned(),
+                });
+            }
+            if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+                sock
+            } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                SocketAddr::new(ip, DEFAULT_DAEMON_PORT)
+            } else {
+                return Err(ServerError::InvalidBindAddress {
+                    raw: raw.to_owned(),
+                });
+            }
+        }
     };
 
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ServerError::InvalidBindAddress {
-            raw: raw.to_owned(),
-        });
+    if !addr.ip().is_loopback() {
+        if !allow_remote_bind {
+            return Err(ServerError::RemoteBindDisallowed { addr });
+        }
+        tracing::warn!(
+            %addr,
+            "binding plaintext ws:// on non-loopback address; an SSH tunnel or TLS-terminating proxy is required"
+        );
     }
-    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-        return Ok(sock);
-    }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, DEFAULT_DAEMON_PORT));
-    }
-    Err(ServerError::InvalidBindAddress {
-        raw: raw.to_owned(),
-    })
+
+    Ok(addr)
 }
 
 /// Starts the WebSocket JSON-RPC server in the current Tokio runtime.

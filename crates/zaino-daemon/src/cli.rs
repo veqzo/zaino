@@ -73,6 +73,9 @@ enum Command {
         /// Optional bind address (`<ip>` or `<ip>:<port>`, defaults to `ZAINO_BIND` or `127.0.0.1:7432`).
         #[arg(long)]
         bind: Option<String>,
+        /// Allow binding plaintext `ws://` to a non-loopback IP (requires an SSH tunnel or TLS proxy).
+        #[arg(long)]
+        allow_remote_bind: bool,
     },
     /// Commit, pull --rebase, push, and generate native Harness Agent config.
     Sync,
@@ -213,9 +216,12 @@ where
             probe_project_mcp,
             out,
         ),
-        Command::Serve { bind } => {
+        Command::Serve {
+            bind,
+            allow_remote_bind,
+        } => {
             let paths = DaemonPaths::resolve_from_env()?;
-            let bind_addr = resolve_bind_addr(bind.as_deref())?;
+            let bind_addr = resolve_bind_addr(bind.as_deref(), allow_remote_bind)?;
             run_serve(paths, bind_addr)?;
             Ok(())
         }

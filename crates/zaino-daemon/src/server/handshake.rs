@@ -72,17 +72,14 @@ fn is_valid_host(req: &Request, expected_port: u16, bind_ip: IpAddr) -> bool {
         return false;
     }
 
-    let is_loopback_name = host.eq_ignore_ascii_case("localhost")
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host == "[::1]";
-    if is_loopback_name {
-        return true;
+    if bind_ip.is_loopback() {
+        return host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]";
     }
 
-    if !bind_ip.is_loopback()
-        && let Ok(parsed_ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
-    {
+    if let Ok(parsed_ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         return parsed_ip == bind_ip;
     }
 

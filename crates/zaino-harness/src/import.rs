@@ -64,17 +64,22 @@ pub enum NativeTargetKind {
 
 /// Classifies `path` if it matches a known Claude Code or `agy` native config location under `home_dir`.
 pub fn classify_native_path(home_dir: &Path, path: &Path) -> Option<NativeTargetKind> {
-    if path == claude::mcp_config_path(home_dir) {
+    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let claude_mcp = claude::mcp_config_path(home_dir);
+    let canonical_claude_mcp = std::fs::canonicalize(&claude_mcp).unwrap_or(claude_mcp);
+    if canonical_path == canonical_claude_mcp {
         return Some(NativeTargetKind::ClaudeMcpConfig);
     }
 
-    let claude_root = claude::root_dir(home_dir);
-    if let Ok(rel) = path.strip_prefix(&claude_root) {
+    let claude_root_raw = claude::root_dir(home_dir);
+    let claude_root = std::fs::canonicalize(&claude_root_raw).unwrap_or(claude_root_raw);
+    if let Ok(rel) = canonical_path.strip_prefix(&claude_root) {
         return classify_claude_rel(rel);
     }
 
-    let agy_root = agy::root_dir(home_dir);
-    if let Ok(rel) = path.strip_prefix(&agy_root) {
+    let agy_root_raw = agy::root_dir(home_dir);
+    let agy_root = std::fs::canonicalize(&agy_root_raw).unwrap_or(agy_root_raw);
+    if let Ok(rel) = canonical_path.strip_prefix(&agy_root) {
         return classify_agy_rel(rel);
     }
 
@@ -209,15 +214,17 @@ fn prepend_root_true(fm: &Frontmatter) -> Result<Frontmatter, FrontmatterError> 
     Ok(parse_markdown_document(&combined)?.frontmatter)
 }
 
+/// Returns the legacy sync script name (`sync.sh` or `push.sh`) when an inline hook command references it.
+pub fn legacy_sync_script_name(cmd: &str) -> Option<&str> {
+    cmd.split_whitespace().find_map(|token| {
+        let name = token.trim_matches(['"', '\'']).rsplit(['/', '\\']).next()?;
+        crate::hooks::is_legacy_sync_script_name(name).then_some(name)
+    })
+}
+
 /// Returns `true` when an inline hook command references legacy `sync.sh` or `push.sh`.
 pub fn is_legacy_sync_command_text(cmd: &str) -> bool {
-    cmd.split_whitespace().any(|token| {
-        token
-            .trim_matches(['"', '\''])
-            .rsplit(['/', '\\'])
-            .next()
-            .is_some_and(crate::hooks::is_legacy_sync_script_name)
-    })
+    legacy_sync_script_name(cmd).is_some()
 }
 
 /// Maps a native hook matcher pattern back to Zaino's abstract [`HookTool`] when exact.

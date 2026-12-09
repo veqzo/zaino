@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use zaino_harness::Harness;
+use zaino_harness::{FilePermissions, Harness};
 
 use super::super::markdown::read_optional_utf8;
 use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
@@ -481,7 +481,14 @@ fn write_mcp_doc_to_stem(
         path: target.clone(),
         source,
     })?;
-    write_store_file(&target, rendered.as_bytes(), overwrite, report)
+    write_store_file(
+        store_root,
+        &target,
+        rendered.as_bytes(),
+        FilePermissions::UserOnly,
+        overwrite,
+        report,
+    )
 }
 
 fn is_secret_cli_flag(flag: &str) -> bool {

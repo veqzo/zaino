@@ -272,6 +272,12 @@ pub enum ImportError {
         /// Requested path.
         path: PathBuf,
     },
+    /// Refused to write into or through a symlink inside the Store.
+    #[error("refusing to write Store file through symlink `{path}`")]
+    SymlinkTarget {
+        /// Symlink path encountered inside the Store.
+        path: PathBuf,
+    },
 }
 
 /// Imports all existing native Claude Code and `agy` Agent config into the Store.
@@ -324,6 +330,7 @@ pub fn import_path(
     match classify_native_path(&canonical_home, &abs_path) {
         Some(NativeTargetKind::ClaudeRootRule) => {
             import_single_markdown(
+                store_root,
                 &abs_path,
                 &store_root.join("rules").join("claude.md"),
                 MarkdownImportOptions {
@@ -338,6 +345,7 @@ pub fn import_path(
         }
         Some(NativeTargetKind::AgyRootRule) => {
             import_single_markdown(
+                store_root,
                 &abs_path,
                 &store_root.join("rules").join("agents.md"),
                 MarkdownImportOptions {
@@ -352,6 +360,7 @@ pub fn import_path(
         }
         Some(NativeTargetKind::ClaudeTopicRule { file_name }) => {
             import_single_markdown(
+                store_root,
                 &abs_path,
                 &store_root.join("rules").join(file_name),
                 MarkdownImportOptions {
@@ -366,6 +375,7 @@ pub fn import_path(
         }
         Some(NativeTargetKind::AgyTopicRule { file_name }) => {
             import_single_markdown(
+                store_root,
                 &abs_path,
                 &store_root.join("rules").join(file_name),
                 MarkdownImportOptions {
@@ -408,6 +418,7 @@ pub fn import_path(
         }
         Some(NativeTargetKind::ClaudeCommand { file_name }) => {
             import_single_markdown(
+                store_root,
                 &abs_path,
                 &store_root.join("commands").join(file_name),
                 MarkdownImportOptions {
@@ -422,6 +433,7 @@ pub fn import_path(
         }
         Some(NativeTargetKind::ClaudeAgent { file_name }) => {
             import_single_markdown(
+                store_root,
                 &abs_path,
                 &store_root.join("agents").join(file_name),
                 MarkdownImportOptions {
@@ -458,6 +470,7 @@ pub fn import_path(
 }
 
 fn import_single_markdown(
+    store_root: &Path,
     src_path: &Path,
     dest_path: &Path,
     opts: MarkdownImportOptions,
@@ -467,8 +480,10 @@ fn import_single_markdown(
     let raw = sanitize_markdown_secrets(src_path, &read_utf8(src_path)?, prompter, report)?;
     let converted = convert_markdown_for_store(&raw, opts)?;
     write_store_file(
+        store_root,
         dest_path,
         converted.as_bytes(),
+        FilePermissions::Default,
         OverwriteMode::Overwrite,
         report,
     )
@@ -499,6 +514,7 @@ fn import_unclassified_markdown(
         });
     }
     import_single_markdown(
+        store_root,
         src_path,
         &store_root.join("rules").join(file_name),
         MarkdownImportOptions {
@@ -553,11 +569,14 @@ fn resolve_input_path(path: &Path) -> Result<PathBuf, ImportError> {
 }
 
 pub(super) fn write_store_file(
+    store_root: &Path,
     path: &Path,
     contents: &[u8],
+    permissions: FilePermissions,
     overwrite: OverwriteMode,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
+    refuse_store_symlinks(store_root, path)?;
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_file()
     {
@@ -579,12 +598,41 @@ pub(super) fn write_store_file(
             source,
         })?;
     }
-    write_bytes_atomic(path, contents, FilePermissions::Default).map_err(|source| {
-        ImportError::WriteFile {
-            path: path.to_path_buf(),
-            source,
-        }
+    write_bytes_atomic(path, contents, permissions).map_err(|source| ImportError::WriteFile {
+        path: path.to_path_buf(),
+        source,
     })?;
     report.imported_files.push(path.to_path_buf());
+    Ok(())
+}
+
+fn refuse_store_symlinks(store_root: &Path, target: &Path) -> Result<(), ImportError> {
+    if fs::symlink_metadata(store_root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(ImportError::SymlinkTarget {
+            path: store_root.to_path_buf(),
+        });
+    }
+    if let Ok(rel) = target.strip_prefix(store_root) {
+        let mut cur = store_root.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(ImportError::SymlinkTarget { path: cur });
+            }
+        }
+        return Ok(());
+    }
+    if fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(ImportError::SymlinkTarget {
+            path: target.to_path_buf(),
+        });
+    }
+    if let Some(parent) = target.parent()
+        && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(ImportError::SymlinkTarget {
+            path: parent.to_path_buf(),
+        });
+    }
     Ok(())
 }

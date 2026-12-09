@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zaino_config::PolicyMode;
-use zaino_harness::parse_claude_policy_mode;
+use zaino_harness::{FilePermissions, parse_claude_policy_mode};
 
 use super::super::markdown::read_optional_utf8;
 use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
@@ -182,7 +182,14 @@ fn import_claude_permissions(
             path: target.clone(),
             source,
         })?;
-    write_store_file(&target, rendered.as_bytes(), overwrite, report)?;
+    write_store_file(
+        store_root,
+        &target,
+        rendered.as_bytes(),
+        FilePermissions::Default,
+        overwrite,
+        report,
+    )?;
     if settings_file.default_policy.is_none() {
         settings_file.default_policy = Some("imported".to_owned());
     }
@@ -252,5 +259,12 @@ pub(super) fn write_settings_if_nonempty(
             path: target.clone(),
             source,
         })?;
-    write_store_file(&target, rendered.as_bytes(), OverwriteMode::Overwrite, report)
+    write_store_file(
+        store_root,
+        &target,
+        rendered.as_bytes(),
+        FilePermissions::UserOnly,
+        OverwriteMode::Overwrite,
+        report,
+    )
 }

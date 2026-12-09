@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use zaino_config::{
     is_secret_value_pattern, is_valid_var_name, redact_secret_preview, suggest_var_name,
 };
-use zaino_harness::{Harness, MarkdownImportOptions, convert_markdown_for_store};
+use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
 
 use super::{
     ImportError, ImportReport, OverwriteMode, ReplacedSecret, SecretCandidate, SecretDecision,
@@ -59,7 +59,14 @@ fn import_root_rules(
                 },
             )?;
             let target = store_root.join("rules").join("claude.md");
-            write_store_file(&target, converted.as_bytes(), overwrite, report)?;
+            write_store_file(
+                store_root,
+                &target,
+                converted.as_bytes(),
+                FilePermissions::Default,
+                overwrite,
+                report,
+            )?;
         }
         (None, Some(raw)) => {
             let converted = convert_markdown_for_store(
@@ -72,7 +79,14 @@ fn import_root_rules(
                 },
             )?;
             let target = store_root.join("rules").join("agents.md");
-            write_store_file(&target, converted.as_bytes(), overwrite, report)?;
+            write_store_file(
+                store_root,
+                &target,
+                converted.as_bytes(),
+                FilePermissions::Default,
+                overwrite,
+                report,
+            )?;
         }
         (Some(c_raw), Some(a_raw)) => {
             let c_shared = convert_markdown_for_store(
@@ -95,7 +109,14 @@ fn import_root_rules(
             )?;
             if c_shared == a_shared {
                 let target = store_root.join("rules").join("root.md");
-                write_store_file(&target, c_shared.as_bytes(), overwrite, report)?;
+                write_store_file(
+                    store_root,
+                    &target,
+                    c_shared.as_bytes(),
+                    FilePermissions::Default,
+                    overwrite,
+                    report,
+                )?;
             } else {
                 let c_tagged = convert_markdown_for_store(
                     &c_raw,
@@ -116,14 +137,18 @@ fn import_root_rules(
                     },
                 )?;
                 write_store_file(
+                    store_root,
                     &store_root.join("rules").join("claude.md"),
                     c_tagged.as_bytes(),
+                    FilePermissions::Default,
                     overwrite,
                     report,
                 )?;
                 write_store_file(
+                    store_root,
                     &store_root.join("rules").join("agents.md"),
                     a_tagged.as_bytes(),
+                    FilePermissions::Default,
                     overwrite,
                     report,
                 )?;
@@ -176,8 +201,10 @@ fn import_topic_rules(
         if let Some((claude_raw, claude_converted)) = seen_claude.remove(&name) {
             if claude_converted == agy_converted {
                 write_store_file(
+                    store_root,
                     &store_root.join("rules").join(&name),
                     claude_converted.as_bytes(),
+                    FilePermissions::Default,
                     overwrite,
                     report,
                 )?;
@@ -202,22 +229,28 @@ fn import_topic_rules(
                 )?;
                 let agy_name = disambiguate_md_name(&name, "agy");
                 write_store_file(
+                    store_root,
                     &store_root.join("rules").join(&name),
                     c_tagged.as_bytes(),
+                    FilePermissions::Default,
                     overwrite,
                     report,
                 )?;
                 write_store_file(
+                    store_root,
                     &store_root.join("rules").join(&agy_name),
                     a_tagged.as_bytes(),
+                    FilePermissions::Default,
                     overwrite,
                     report,
                 )?;
             }
         } else {
             write_store_file(
+                store_root,
                 &store_root.join("rules").join(&name),
                 agy_converted.as_bytes(),
+                FilePermissions::Default,
                 overwrite,
                 report,
             )?;
@@ -226,8 +259,10 @@ fn import_topic_rules(
 
     for (name, (_, converted)) in seen_claude {
         write_store_file(
+            store_root,
             &store_root.join("rules").join(&name),
             converted.as_bytes(),
+            FilePermissions::Default,
             overwrite,
             report,
         )?;
@@ -369,8 +404,10 @@ pub(super) fn import_single_skill_file(
             },
         )?;
         write_store_file(
+            store_root,
             &target,
             converted.as_bytes(),
+            FilePermissions::Default,
             OverwriteMode::Overwrite,
             report,
         )
@@ -379,7 +416,14 @@ pub(super) fn import_single_skill_file(
             path: skill_src_file.to_path_buf(),
             source,
         })?;
-        write_store_file(&target, &bytes, OverwriteMode::Overwrite, report)
+        write_store_file(
+            store_root,
+            &target,
+            &bytes,
+            FilePermissions::Default,
+            OverwriteMode::Overwrite,
+            report,
+        )
     }
 }
 
@@ -392,6 +436,10 @@ fn write_skill_dir(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
+    let store_root = dest_dir
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(dest_dir);
     for rel in rel_files {
         let src_file = src_dir.join(rel);
         let meta = fs::symlink_metadata(&src_file).map_err(|source| ImportError::ReadFile {
@@ -418,13 +466,27 @@ fn write_skill_dir(
                     force_harness_tag: force_harness,
                 },
             )?;
-            write_store_file(&dest_file, converted.as_bytes(), overwrite, report)?;
+            write_store_file(
+                store_root,
+                &dest_file,
+                converted.as_bytes(),
+                FilePermissions::Default,
+                overwrite,
+                report,
+            )?;
         } else {
             let bytes = fs::read(&src_file).map_err(|source| ImportError::ReadFile {
                 path: src_file,
                 source,
             })?;
-            write_store_file(&dest_file, &bytes, overwrite, report)?;
+            write_store_file(
+                store_root,
+                &dest_file,
+                &bytes,
+                FilePermissions::Default,
+                overwrite,
+                report,
+            )?;
         }
     }
     Ok(())
@@ -501,8 +563,10 @@ fn import_claude_commands(
             },
         )?;
         write_store_file(
+            store_root,
             &store_root.join("commands").join(&name),
             converted.as_bytes(),
+            FilePermissions::Default,
             overwrite,
             report,
         )?;
@@ -530,8 +594,10 @@ fn import_claude_agents(
             },
         )?;
         write_store_file(
+            store_root,
             &store_root.join("agents").join(&name),
             converted.as_bytes(),
+            FilePermissions::Default,
             overwrite,
             report,
         )?;

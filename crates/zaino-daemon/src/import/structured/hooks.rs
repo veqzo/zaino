@@ -8,7 +8,7 @@ use zaino_config::{
     DetectedSecret, HookEvent, HookTool, detect_secret_value, is_only_var_refs,
     is_secret_key_name, redact_secret_preview, suggest_var_name,
 };
-use zaino_harness::{Harness, is_legacy_sync_command_text, reverse_map_hook_tool};
+use zaino_harness::{FilePermissions, Harness, legacy_sync_script_name, reverse_map_hook_tool};
 
 use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
 use super::sanitize_filename_stem;
@@ -67,8 +67,8 @@ pub(super) fn import_claude_hooks(
                     continue;
                 };
                 let full_cmd = format_claude_hook_command(cmd_raw, handler_obj.get("args"));
-                if is_legacy_sync_command_text(&full_cmd) {
-                    report.skipped_legacy_hooks.push(full_cmd);
+                if let Some(script_name) = legacy_sync_script_name(&full_cmd) {
+                    report.skipped_legacy_hooks.push(script_name.to_owned());
                     continue;
                 }
 
@@ -106,7 +106,14 @@ pub(super) fn import_claude_hooks(
                         path: target.clone(),
                         source,
                     })?;
-                write_store_file(&target, rendered.as_bytes(), overwrite, report)?;
+                write_store_file(
+                    store_root,
+                    &target,
+                    rendered.as_bytes(),
+                    FilePermissions::UserOnly,
+                    overwrite,
+                    report,
+                )?;
             }
         }
     }
@@ -224,8 +231,8 @@ fn write_agy_hook_handler(
     let Some(cmd_raw) = handler_obj.get("command").and_then(Value::as_str) else {
         return Ok(());
     };
-    if is_legacy_sync_command_text(cmd_raw) {
-        report.skipped_legacy_hooks.push(cmd_raw.to_owned());
+    if let Some(script_name) = legacy_sync_script_name(cmd_raw) {
+        report.skipped_legacy_hooks.push(script_name.to_owned());
         return Ok(());
     }
     let Some(command) = resolve_hook_command(
@@ -258,7 +265,14 @@ fn write_agy_hook_handler(
         path: target.clone(),
         source,
     })?;
-    write_store_file(&target, rendered.as_bytes(), overwrite, report)
+    write_store_file(
+        store_root,
+        &target,
+        rendered.as_bytes(),
+        FilePermissions::UserOnly,
+        overwrite,
+        report,
+    )
 }
 
 fn parse_claude_hook_event(raw: &str) -> Option<HookEvent> {

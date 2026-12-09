@@ -389,3 +389,115 @@ fn full_import_skips_conflicts_merges_settings_and_rejects_unclassified_root_rul
             .contains("Imported Policy")
     );
 }
+
+#[test]
+fn store_permissions_symlink_refusal_legacy_hook_names_and_symlinked_roots() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+
+    #[cfg(unix)]
+    {
+        let real_claude = tmp.path().join("real-claude");
+        write_fixture(&real_claude.join("rules/topic.md"), "# Topic\n");
+        write_fixture(
+            &real_claude.join("settings.json"),
+            r#"{
+  "model": "sonnet",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "bash /opt/scripts/sync.sh --token=secret" },
+          { "type": "command", "command": "echo ok" }
+        ]
+      }
+    ]
+  }
+}"#,
+        );
+        fs::create_dir_all(&home).expect("create home");
+        std::os::unix::fs::symlink(&real_claude, home.join(".claude"))
+            .expect("symlink .claude");
+    }
+    #[cfg(not(unix))]
+    {
+        write_fixture(&home.join(".claude/rules/topic.md"), "# Topic\n");
+        write_fixture(
+            &home.join(".claude/settings.json"),
+            r#"{
+  "model": "sonnet",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "bash /opt/scripts/sync.sh --token=secret" },
+          { "type": "command", "command": "echo ok" }
+        ]
+      }
+    ]
+  }
+}"#,
+        );
+    }
+
+    write_fixture(
+        &home.join(".claude.json"),
+        r#"{
+  "mcpServers": {
+    "srv": { "command": "npx", "args": ["-y", "pkg"] }
+  }
+}"#,
+    );
+
+    let paths = test_paths(&home);
+    let mut prompter = NonInteractiveSecretPrompter;
+
+    // Item 10: single-file import with symlinked ~/.claude root classifies as ClaudeTopicRule.
+    import_path(&paths, &home.join(".claude/rules/topic.md"), &mut prompter)
+        .expect("import symlinked root rule");
+    assert!(paths.store_root().as_path().join("rules/topic.md").is_file());
+
+    // Item 7 & 9: full import writes 0600 for mcp/hooks/settings and keeps only script name in skipped_legacy_hooks.
+    let report = run_import(&paths, &mut prompter).expect("run import");
+    assert_eq!(report.skipped_legacy_hooks, vec!["sync.sh".to_owned()]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let store_root = paths.store_root().as_path();
+        for rel in [
+            "settings.toml",
+            "mcp/srv.toml",
+            "hooks/claude-pretooluse-1.toml",
+        ] {
+            let mode = fs::metadata(store_root.join(rel))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{rel} mode was {mode:o}");
+        }
+
+        // Item 8: Store write refuses symlink target and symlink parent.
+        let outside = tmp.path().join("outside.md");
+        write_fixture(&outside, "outside");
+        std::os::unix::fs::symlink(&outside, store_root.join("rules/evil.md"))
+            .expect("symlink target in store");
+        write_fixture(&home.join(".claude/rules/evil.md"), "# Evil\n");
+        let err = import_path(&paths, &home.join(".claude/rules/evil.md"), &mut prompter)
+            .expect_err("must refuse symlink target in store");
+        assert!(err.to_string().contains("symlink"), "err: {err}");
+
+        let evil_dir = tmp.path().join("evil-dir");
+        fs::create_dir_all(&evil_dir).expect("create evil dir");
+        fs::remove_dir_all(store_root.join("commands")).expect("remove commands dir");
+        std::os::unix::fs::symlink(&evil_dir, store_root.join("commands"))
+            .expect("symlink parent in store");
+        write_fixture(&home.join(".claude/commands/cmd.md"), "# Cmd\n");
+        let err2 = import_path(&paths, &home.join(".claude/commands/cmd.md"), &mut prompter)
+            .expect_err("must refuse symlink parent in store");
+        assert!(err2.to_string().contains("symlink"), "err2: {err2}");
+    }
+}

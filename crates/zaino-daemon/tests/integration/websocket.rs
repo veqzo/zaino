@@ -1,0 +1,614 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use http::StatusCode;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_util::sync::CancellationToken;
+use zaino_config::{LocalSettings, MachineName, init_store};
+use zaino_daemon::{
+    DEFAULT_DAEMON_PORT, DaemonPaths, PathOverrides, ServeConfig, ServeHandle, resolve_bind_addr,
+    save_local_settings, start_server,
+};
+use zaino_protocol::{
+    INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
+    METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
+    METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
+    METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_NOT_FOUND, METHOD_PACKAGES_ADD,
+    METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
+    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
+    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOT_INITIALIZED, NOTIFY_CONFIG_CHANGED,
+    NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PARSE_ERROR, PROTOCOL_VERSION,
+};
+
+type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct TestHarness {
+    tmp: TempDir,
+    paths: DaemonPaths,
+    handle: ServeHandle,
+    token: String,
+}
+
+impl TestHarness {
+    async fn start() -> anyhow::Result<Self> {
+        let tmp = TempDir::new()?;
+        let overrides = PathOverrides {
+            home_dir: Some(tmp.path().to_path_buf()),
+            store_dir: Some(tmp.path().join(".zaino")),
+            config_dir: Some(tmp.path().join("config")),
+            data_dir: Some(tmp.path().join("data")),
+        };
+        let paths = DaemonPaths::resolve(&overrides)?;
+        init_store(paths.store_root())?;
+        save_local_settings(
+            &paths,
+            &LocalSettings {
+                machine: MachineName::new("ws-test")?,
+                remote: None,
+            },
+        )?;
+
+        let handle = start_server(ServeConfig {
+            paths: paths.clone(),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            shutdown: CancellationToken::new(),
+        })
+        .await?;
+
+        let token = std::fs::read_to_string(&handle.token_path)?;
+        Ok(Self {
+            tmp,
+            paths,
+            handle,
+            token,
+        })
+    }
+
+    fn ws_url(&self) -> String {
+        format!("ws://{}", self.handle.local_addr)
+    }
+
+    async fn connect(&self) -> anyhow::Result<WsClient> {
+        let mut req = self.ws_url().into_client_request()?;
+        req.headers_mut().insert(
+            http::header::AUTHORIZATION,
+            format!("Bearer {}", self.token).parse()?,
+        );
+        let (ws, _) = connect_async(req).await?;
+        Ok(ws)
+    }
+}
+
+async fn send_rpc(
+    ws: &mut WsClient,
+    id: i64,
+    method: &str,
+    params: Option<Value>,
+) -> anyhow::Result<Value> {
+    let mut payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+    });
+    if let Some(p) = params {
+        payload["params"] = p;
+    }
+    ws.send(Message::Text(payload.to_string().into())).await?;
+
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("ws stream closed"))??;
+        if let Message::Text(text) = msg {
+            let val: Value = serde_json::from_str(&text)?;
+            if val.get("id").and_then(Value::as_i64) == Some(id) {
+                return Ok(val);
+            }
+        }
+    }
+}
+
+async fn initialize_client(ws: &mut WsClient, id: i64) -> anyhow::Result<Value> {
+    send_rpc(
+        ws,
+        id,
+        METHOD_INITIALIZE,
+        Some(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "client_name": "zaino-test",
+            "client_version": "0.1.0",
+            "capabilities": { "live_notifications": true }
+        })),
+    )
+    .await
+}
+
+async fn recv_notification(ws: &mut WsClient, expected_method: &str) -> anyhow::Result<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("timed out waiting for `{expected_method}`");
+        }
+        let msg = tokio::time::timeout(remaining, ws.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("ws stream closed"))??;
+        if let Message::Text(text) = msg {
+            let val: Value = serde_json::from_str(&text)?;
+            if val.get("method").and_then(Value::as_str) == Some(expected_method) {
+                return Ok(val);
+            }
+        }
+    }
+}
+
+fn git_cmd(cwd: &Path, args: &[&str]) -> anyhow::Result<()> {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Zaino Test")
+        .env("GIT_AUTHOR_EMAIL", "test@zaino.local")
+        .env("GIT_COMMITTER_NAME", "Zaino Test")
+        .env("GIT_COMMITTER_EMAIL", "test@zaino.local")
+        .output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+fn assert_http_status(err: tokio_tungstenite::tungstenite::Error, expected: StatusCode) {
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), expected);
+        }
+        other => {
+            assert_eq!(format!("{other:?}"), format!("Http({expected})"));
+        }
+    }
+}
+
+#[test]
+fn bind_address_defaults_to_loopback_and_accepts_explicit_override() {
+    let default_addr = resolve_bind_addr(None).expect("default bind addr");
+    assert_eq!(
+        default_addr,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_DAEMON_PORT)
+    );
+
+    let ip_only = resolve_bind_addr(Some("0.0.0.0")).expect("ip-only override");
+    assert_eq!(
+        ip_only,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_DAEMON_PORT)
+    );
+
+    let sock = resolve_bind_addr(Some("127.0.0.1:9001")).expect("socket override");
+    assert_eq!(sock, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9001));
+}
+
+#[tokio::test]
+async fn token_file_permissions_and_upgrade_security_rejections() {
+    let harness = TestHarness::start().await.expect("start harness");
+
+    assert_eq!(harness.token.len(), 64);
+    assert!(harness.token.chars().all(|c| c.is_ascii_hexdigit()));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&harness.handle.token_path)
+            .expect("stat token file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 1. Missing Authorization header -> 401
+    let no_auth = harness.ws_url().into_client_request().expect("build req");
+    let err = connect_async(no_auth)
+        .await
+        .expect_err("missing token must fail");
+    assert_http_status(err, StatusCode::UNAUTHORIZED);
+
+    // 2. Invalid Bearer token -> 401
+    let mut bad_auth = harness.ws_url().into_client_request().expect("build req");
+    bad_auth.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        "Bearer 0000000000000000".parse().expect("header"),
+    );
+    let err = connect_async(bad_auth)
+        .await
+        .expect_err("wrong token must fail");
+    assert_http_status(err, StatusCode::UNAUTHORIZED);
+
+    // 3. Cross-origin Origin header -> 403
+    let mut bad_origin = harness.ws_url().into_client_request().expect("build req");
+    bad_origin.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {}", harness.token).parse().expect("header"),
+    );
+    bad_origin.headers_mut().insert(
+        http::header::ORIGIN,
+        "https://evil.example".parse().expect("origin"),
+    );
+    let err = connect_async(bad_origin)
+        .await
+        .expect_err("origin header must be rejected");
+    assert_http_status(err, StatusCode::FORBIDDEN);
+
+    // 4. Non-loopback Host header -> 403
+    let mut bad_host = harness.ws_url().into_client_request().expect("build req");
+    bad_host.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {}", harness.token).parse().expect("header"),
+    );
+    bad_host.headers_mut().insert(
+        http::header::HOST,
+        "evil.example:7432".parse().expect("host"),
+    );
+    let err = connect_async(bad_host)
+        .await
+        .expect_err("non-loopback host must be rejected");
+    assert_http_status(err, StatusCode::FORBIDDEN);
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn jsonrpc_validation_and_initialize_handshake() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+
+    // Calling method before initialize -> -32001
+    let pre_init = send_rpc(&mut ws, 1, METHOD_DAEMON_STATUS, None)
+        .await
+        .expect("rpc");
+    assert_eq!(pre_init["error"]["code"], NOT_INITIALIZED);
+
+    // Malformed JSON -> -32700
+    ws.send(Message::Text("{not-json".into()))
+        .await
+        .expect("send malformed json");
+    let msg = ws.next().await.expect("stream").expect("msg");
+    let val: Value = serde_json::from_str(&msg.into_text().expect("text")).expect("json");
+    assert_eq!(val["error"]["code"], PARSE_ERROR);
+
+    // Invalid JSON-RPC version -> -32600
+    ws.send(Message::Text(
+        json!({"jsonrpc": "1.0", "id": 2, "method": "daemon.status"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send invalid version");
+    let msg = ws.next().await.expect("stream").expect("msg");
+    let val: Value = serde_json::from_str(&msg.into_text().expect("text")).expect("json");
+    assert_eq!(val["error"]["code"], INVALID_REQUEST);
+
+    // Incompatible protocol version on initialize -> -32002
+    let bad_ver = send_rpc(
+        &mut ws,
+        3,
+        METHOD_INITIALIZE,
+        Some(json!({
+            "protocol_version": 999,
+            "client_name": "zaino-test",
+            "client_version": "0.1.0"
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(bad_ver["error"]["code"], INCOMPATIBLE_VERSION);
+
+    // Valid initialize
+    let init = initialize_client(&mut ws, 4).await.expect("init");
+    assert_eq!(init["result"]["protocol_version"], PROTOCOL_VERSION);
+    assert_eq!(init["result"]["machine"], "ws-test");
+    assert_eq!(init["result"]["capabilities"]["live_notifications"], true);
+
+    // Unknown method -> -32601
+    let unknown = send_rpc(&mut ws, 5, "no.such.method", None)
+        .await
+        .expect("rpc");
+    assert_eq!(unknown["error"]["code"], METHOD_NOT_FOUND);
+
+    // Invalid params -> -32602
+    let bad_params = send_rpc(&mut ws, 6, METHOD_CONFIG_READ, Some(json!({})))
+        .await
+        .expect("rpc");
+    assert_eq!(bad_params["error"]["code"], INVALID_PARAMS);
+
+    // Path traversal rejected -> -32602
+    let traversal = send_rpc(
+        &mut ws,
+        7,
+        METHOD_CONFIG_READ,
+        Some(json!({"path": "../secret.txt"})),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(traversal["error"]["code"], INVALID_PARAMS);
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase1_rpc_parity_and_live_notifications() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    // daemon.status
+    let status = send_rpc(&mut ws, 2, METHOD_DAEMON_STATUS, None)
+        .await
+        .expect("rpc");
+    assert_eq!(status["result"]["machine"], "ws-test");
+
+    // settings.get & settings.update + directories.suggest
+    let repo_root = harness.tmp.path().join("repos");
+    let sample_repo = repo_root.join("alpha-project");
+    std::fs::create_dir_all(sample_repo.join(".git")).expect("create fake git repo");
+    let recent_dir = harness.tmp.path().join("recent-ws");
+    std::fs::create_dir_all(&recent_dir).expect("create recent dir");
+
+    let updated = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SETTINGS_UPDATE,
+        Some(json!({
+            "search_roots": [repo_root.display().to_string()],
+            "recent_directories": [recent_dir.display().to_string()]
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        updated["result"]["search_roots"][0],
+        repo_root.display().to_string()
+    );
+
+    let got_settings = send_rpc(&mut ws, 4, METHOD_SETTINGS_GET, None)
+        .await
+        .expect("rpc");
+    assert_eq!(got_settings["result"]["machine"], "ws-test");
+
+    let suggested = send_rpc(&mut ws, 5, METHOD_DIRECTORIES_SUGGEST, None)
+        .await
+        .expect("rpc");
+    let dirs = suggested["result"]["directories"]
+        .as_array()
+        .expect("directories array");
+    assert_eq!(dirs.len(), 2);
+
+    // config.import_file + config.adopt + config.list + config.read + config.regenerate
+    let import_src = harness.tmp.path().join("external-rule.md");
+    std::fs::write(
+        &import_src,
+        "---\nroot: true\n---\n# Imported Rule\nHello.\n",
+    )
+    .expect("write external rule");
+    let imported = send_rpc(
+        &mut ws,
+        6,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": import_src.display().to_string(),
+            "store_path": "rules/01-imported.md",
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(imported["result"]["store_path"], "rules/01-imported.md");
+    let notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+        .await
+        .expect("notif");
+    assert_eq!(notif["params"]["reason"], "import_file");
+
+    let adopt_src = harness.tmp.path().join("native-rule.md");
+    std::fs::write(&adopt_src, "# Adopted Rule\nBody.\n").expect("write native rule");
+    let adopted = send_rpc(
+        &mut ws,
+        7,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": adopt_src.display().to_string(),
+            "store_path": "rules/02-adopted.md",
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(adopted["result"]["store_path"], "rules/02-adopted.md");
+    recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+        .await
+        .expect("notif");
+
+    let listed = send_rpc(
+        &mut ws,
+        8,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "rules"})),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        listed["result"]["entries"].as_array().expect("arr").len(),
+        2
+    );
+
+    let read_back = send_rpc(
+        &mut ws,
+        9,
+        METHOD_CONFIG_READ,
+        Some(json!({"path": "rules/01-imported.md"})),
+    )
+    .await
+    .expect("rpc");
+    assert!(
+        read_back["result"]["content"]
+            .as_str()
+            .expect("content")
+            .contains("# Imported Rule")
+    );
+
+    let regen = send_rpc(&mut ws, 10, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("rpc");
+    assert_eq!(regen["result"]["machine"], "ws-test");
+    assert_ne!(
+        regen["result"]["written_files"]
+            .as_array()
+            .expect("written_files")
+            .len(),
+        0
+    );
+    recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+        .await
+        .expect("notif");
+
+    // effective.compute
+    let eff = send_rpc(
+        &mut ws,
+        11,
+        METHOD_EFFECTIVE_COMPUTE,
+        Some(json!({
+            "dir": sample_repo.display().to_string(),
+            "harness": "claude"
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(eff["result"]["machine"], "ws-test");
+    assert!(eff["result"]["total_at_start_tokens"].as_u64().is_some());
+
+    // Live file-watcher notification when Store file changes on disk
+    let watched_file = harness
+        .paths
+        .store_root()
+        .as_path()
+        .join("rules/03-watched.md");
+    std::fs::write(&watched_file, "# Watched\nDisk edit.\n").expect("write watched file");
+    let fs_notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+        .await
+        .expect("notif");
+    assert_eq!(fs_notif["params"]["reason"], "filesystem");
+
+    // Skill packages RPCs against a real temp git repo
+    let pkg_repo = harness.tmp.path().join("demo-skills");
+    std::fs::create_dir_all(pkg_repo.join("skills/hello-skill")).expect("mkdir skill");
+    std::fs::write(
+        pkg_repo.join("skills/hello-skill/SKILL.md"),
+        "---\nname: hello-skill\ndescription: Demo skill\n---\nHello!\n",
+    )
+    .expect("write skill");
+    git_cmd(&pkg_repo, &["init"]).expect("git init");
+    git_cmd(&pkg_repo, &["add", "-A"]).expect("git add");
+    git_cmd(&pkg_repo, &["commit", "-m", "initial skill"]).expect("git commit");
+
+    let discovered = send_rpc(
+        &mut ws,
+        12,
+        METHOD_PACKAGES_DISCOVER,
+        Some(json!({"repo": pkg_repo.display().to_string()})),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(discovered["result"]["skills"][0]["name"], "hello-skill");
+
+    let added = send_rpc(
+        &mut ws,
+        13,
+        METHOD_PACKAGES_ADD,
+        Some(json!({"repo": pkg_repo.display().to_string()})),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(added["result"]["name"], "demo-skills");
+    let pkg_notif = recv_notification(&mut ws, NOTIFY_PACKAGES_CHANGED)
+        .await
+        .expect("notif");
+    assert_eq!(pkg_notif["params"]["reason"], "add");
+
+    let pkg_list = send_rpc(&mut ws, 14, METHOD_PACKAGES_LIST, None)
+        .await
+        .expect("rpc");
+    assert_eq!(
+        pkg_list["result"]["packages"]
+            .as_array()
+            .expect("arr")
+            .len(),
+        1
+    );
+
+    let check_updates = send_rpc(&mut ws, 15, METHOD_PACKAGES_CHECK_UPDATES, None)
+        .await
+        .expect("rpc");
+    assert_eq!(
+        check_updates["result"]["packages"][0]["upstream"]["kind"],
+        "up_to_date"
+    );
+
+    let pkg_update = send_rpc(&mut ws, 16, METHOD_PACKAGES_UPDATE, None)
+        .await
+        .expect("rpc");
+    assert_eq!(pkg_update["result"]["outcomes"][0]["updated"], false);
+    recv_notification(&mut ws, NOTIFY_PACKAGES_CHANGED)
+        .await
+        .expect("notif");
+
+    let pkg_remove = send_rpc(
+        &mut ws,
+        17,
+        METHOD_PACKAGES_REMOVE,
+        Some(json!({"name": "demo-skills"})),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(pkg_remove["result"]["name"], "demo-skills");
+    recv_notification(&mut ws, NOTIFY_PACKAGES_CHANGED)
+        .await
+        .expect("notif");
+
+    // sync.status & sync.run against a git-initialized Store
+    let store = harness.paths.store_root().as_path();
+    git_cmd(store, &["init"]).expect("git init store");
+    git_cmd(store, &["config", "user.name", "Zaino Test"]).expect("git config");
+    git_cmd(store, &["config", "user.email", "test@zaino.local"]).expect("git config");
+
+    let s_status = send_rpc(&mut ws, 18, METHOD_SYNC_STATUS, None)
+        .await
+        .expect("rpc");
+    assert_eq!(s_status["result"]["initialized"], true);
+    assert_eq!(s_status["result"]["dirty"], true);
+
+    let s_run = send_rpc(&mut ws, 19, METHOD_SYNC_RUN, None)
+        .await
+        .expect("rpc");
+    assert_eq!(s_run["result"]["committed"], true);
+    let sync_notif = recv_notification(&mut ws, NOTIFY_SYNC_STATUS_CHANGED)
+        .await
+        .expect("notif");
+    assert_eq!(sync_notif["params"]["status"]["dirty"], false);
+
+    // daemon.restart triggers clean shutdown
+    let restart = send_rpc(&mut ws, 20, METHOD_DAEMON_RESTART, None)
+        .await
+        .expect("rpc");
+    assert_eq!(restart["result"]["accepted"], true);
+
+    harness.handle.shutdown().await;
+}

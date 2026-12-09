@@ -122,3 +122,48 @@ pub fn read_env_machine() -> Result<Option<String>, MachineIdentityError> {
             .map_err(|_| MachineIdentityError::NonUnicodeEnvMachine),
     }
 }
+
+/// Machine-local workspace directory preferences persisted outside `~/.zaino`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DaemonPreferences {
+    /// Search roots scanned by `directories.suggest` for git repositories.
+    #[serde(default)]
+    pub search_roots: Vec<String>,
+    /// Recently opened workspace directories.
+    #[serde(default)]
+    pub recent_directories: Vec<String>,
+}
+
+/// Loads persisted Machine-local workspace preferences, returning defaults if absent.
+pub fn load_preferences(paths: &DaemonPaths) -> Result<DaemonPreferences, MachineIdentityError> {
+    let path = paths.preferences_path();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(DaemonPreferences::default()),
+        Err(err) => return Err(MachineIdentityError::ReadSettings { path, source: err }),
+    };
+    serde_json::from_str(&raw).map_err(|err| MachineIdentityError::ReadSettings {
+        path,
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+    })
+}
+
+/// Persists Machine-local workspace preferences into the Daemon OS config directory.
+pub fn save_preferences(
+    paths: &DaemonPaths,
+    prefs: &DaemonPreferences,
+) -> Result<(), MachineIdentityError> {
+    let config_dir = paths.config_dir();
+    create_private_dir_all(config_dir).map_err(|err| MachineIdentityError::WriteSettings {
+        path: config_dir.to_path_buf(),
+        source: err,
+    })?;
+    let path = paths.preferences_path();
+    let serialized =
+        serde_json::to_string_pretty(prefs).map_err(|err| MachineIdentityError::WriteSettings {
+            path: path.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+        })?;
+    std::fs::write(&path, serialized)
+        .map_err(|err| MachineIdentityError::WriteSettings { path, source: err })
+}

@@ -57,6 +57,14 @@ pub enum SyncError {
         /// Active Machine identity.
         machine: MachineName,
     },
+    /// A `git rebase` was already in progress when `sync` started.
+    #[error(
+        "store repository `{store_root}` has a rebase in progress; finish or abort it with plain `git` before running sync"
+    )]
+    RebaseInProgress {
+        /// Store root path.
+        store_root: PathBuf,
+    },
     /// The Store repository is in detached `HEAD` state.
     #[error(
         "store repository `{store_root}` is in detached HEAD state; checkout a branch before syncing"
@@ -125,6 +133,12 @@ pub fn run_sync(paths: &DaemonPaths, machine: &MachineName) -> Result<SyncReport
     let allow_file = is_local_repo(&remote);
 
     ensure_store_git_repo(store_root, &remote)?;
+
+    if is_rebase_in_progress(store_root)? {
+        return Err(SyncError::RebaseInProgress {
+            store_root: store_root.to_path_buf(),
+        });
+    }
 
     let pre_sync_head = rev_parse_head_opt(store_root)?;
     let mut branch = current_branch(store_root)?;

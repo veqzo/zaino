@@ -400,6 +400,95 @@ fn sync_skips_drifted_partial_json_patches_and_reports_them() {
 }
 
 #[test]
+fn sync_refuses_to_start_while_a_rebase_is_in_progress() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine_a = TempDir::new().expect("create machine A");
+    let machine_b = TempDir::new().expect("create machine B");
+
+    assert!(
+        daemon_cmd(&machine_a)
+            .args(["init", "--machine", "alpha", "--remote", remote_str])
+            .output()
+            .expect("init alpha")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .args(["init", "--machine", "beta", "--remote", remote_str])
+            .output()
+            .expect("init beta")
+            .status
+            .success()
+    );
+
+    let store_b = machine_b.path().join(".zaino");
+    write_store_file(&store_b, "rules/base.md", b"base\n");
+    assert!(
+        daemon_cmd(&machine_b)
+            .arg("sync")
+            .output()
+            .expect("sync beta 1")
+            .status
+            .success()
+    );
+
+    // Leave a real rebase conflicted in progress before the next sync.
+    git_cmd(&store_b, &["checkout", "-b", "topic"]);
+    write_store_file(&store_b, "rules/base.md", b"topic edit\n");
+    git_cmd(&store_b, &["add", "-A"]);
+    git_cmd(&store_b, &["commit", "-m", "topic edit"]);
+    git_cmd(&store_b, &["checkout", "main"]);
+    write_store_file(&store_b, "rules/base.md", b"main edit\n");
+    git_cmd(&store_b, &["add", "-A"]);
+    git_cmd(&store_b, &["commit", "-m", "main edit"]);
+    git_cmd(&store_b, &["checkout", "topic"]);
+    let conflicted_rebase = Command::new("git")
+        .current_dir(&store_b)
+        .args(["rebase", "main"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "Zaino Test")
+        .env("GIT_AUTHOR_EMAIL", "zaino-test@example.com")
+        .env("GIT_COMMITTER_NAME", "Zaino Test")
+        .env("GIT_COMMITTER_EMAIL", "zaino-test@example.com")
+        .output()
+        .expect("start conflicting rebase");
+    assert!(
+        !conflicted_rebase.status.success(),
+        "expected rebase conflict"
+    );
+    let pre_sync_head = String::from_utf8_lossy(&git_cmd(&store_b, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_owned();
+
+    let sync = daemon_cmd(&machine_b)
+        .arg("sync")
+        .output()
+        .expect("sync beta with rebase in progress");
+    assert!(!sync.status.success(), "sync must refuse to run");
+    let err = stderr_text(&sync);
+    assert!(
+        err.contains("rebase in progress"),
+        "stderr missing rebase-in-progress error: {err}"
+    );
+
+    // The user's rebase must still be in progress and HEAD must be unchanged.
+    assert!(
+        store_b.join(".git").join("rebase-merge").exists()
+            || store_b.join(".git").join("rebase-apply").exists(),
+        "user rebase was aborted"
+    );
+    let post_sync_head = String::from_utf8_lossy(&git_cmd(&store_b, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_owned();
+    assert_eq!(post_sync_head, pre_sync_head);
+}
+
+#[test]
 fn sync_rebase_conflict_aborts_restores_pre_sync_store_and_writes_no_native_files() {
     let root = TempDir::new().expect("create root temp dir");
     let remote = root.path().join("remote.git");

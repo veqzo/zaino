@@ -582,6 +582,67 @@ fn package_add_rejects_an_oversized_upstream_blob() {
 }
 
 #[test]
+fn package_remove_after_update_refuses_local_edits_without_force() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("edited-pack");
+    fixture.write_file(
+        "skills/edited/SKILL.md",
+        "---\nname: edited\ndescription: Edited\n---\n\nv1\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let skill_dir = home.path().join(".zaino/skills/edited");
+    fs::write(skill_dir.join("local-notes.md"), "local only\n").expect("write local file");
+
+    fixture.write_file(
+        "skills/edited/SKILL.md",
+        "---\nname: edited\ndescription: Edited\n---\n\nv2\n",
+    );
+    fixture.commit_and_push("v2");
+
+    let update_out = daemon_cmd(&home)
+        .args(["package", "update"])
+        .output()
+        .expect("run package update");
+    assert!(
+        update_out.status.success(),
+        "stderr: {}",
+        stderr_text(&update_out)
+    );
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("local-notes.md")).expect("local file survives"),
+        "local only\n"
+    );
+
+    let refused = daemon_cmd(&home)
+        .args(["package", "remove", "edited-pack"])
+        .output()
+        .expect("run package remove");
+    assert!(!refused.status.success(), "removal must be refused");
+    let err = stderr_text(&refused);
+    assert!(err.contains("content hash mismatch"), "stderr: {err}");
+    assert!(skill_dir.join("local-notes.md").is_file());
+
+    let forced = daemon_cmd(&home)
+        .args(["package", "remove", "edited-pack", "--force"])
+        .output()
+        .expect("run package remove with --force");
+    assert!(forced.status.success(), "stderr: {}", stderr_text(&forced));
+}
+
+#[test]
 fn package_remove_propagates_read_errors_instead_of_reporting_a_hash_mismatch() {
     let home = TempDir::new().expect("create home dir");
     init_daemon(&home);

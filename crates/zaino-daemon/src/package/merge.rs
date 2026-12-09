@@ -8,7 +8,7 @@ use zaino_config::{PackageManifest, PackageSkill, StoreRoot, detect_license_name
 
 use super::PackageError;
 use super::cache::{
-    ensure_not_symlink, read_dir_files, read_root_license_files, read_tree_files,
+    content_hash, ensure_not_symlink, read_dir_files, read_root_license_files, read_tree_files,
     store_skills_root, write_tree_files,
 };
 use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw_with_ceiling};
@@ -102,7 +102,9 @@ pub(super) fn stage_package_merge(
                 upstream_path: skill.upstream_path.clone(),
                 license_file,
                 license_from_root,
-                content_hash: skill.content_hash.clone(),
+                // Hash the pristine upstream tree, not the merged result, so local edits
+                // keep removal guarded by `--force`.
+                content_hash: Some(content_hash(&other_files)),
             },
             merged_files: merge_result.merged,
             conflicts: merge_result.conflicts,

@@ -669,14 +669,8 @@ pub fn update_packages(
             .iter()
             .flat_map(|item| item.skipped_symlinks.iter().cloned())
             .collect();
-        let updated_skills: Vec<PackageSkill> = staged
-            .iter()
-            .map(|item| {
-                let mut skill = item.skill.clone();
-                skill.content_hash = Some(content_hash(&item.merged_files));
-                skill
-            })
-            .collect();
+        let updated_skills: Vec<PackageSkill> =
+            staged.iter().map(|item| item.skill.clone()).collect();
 
         apply_staged_skill_trees(paths.store_root(), &staged)?;
 

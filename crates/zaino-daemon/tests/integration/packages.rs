@@ -521,3 +521,66 @@ fn generate_runs_completely_offline_after_upstream_repo_is_removed() {
             .is_file()
     );
 }
+
+#[test]
+fn package_add_and_update_reject_option_like_repo_and_ref_without_running_git() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+    let cache = home.path().join("data/cache/packages");
+
+    let fixture = BareRepoFixture::new("inject-pack");
+    fixture.write_file(
+        "skills/one/SKILL.md",
+        "---\nname: one\ndescription: One\n---\n\nBody\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let bad_ref = daemon_cmd(&home)
+        .args([
+            "package",
+            "add",
+            &fixture.repo_arg(),
+            "--ref=--upload-pack=x",
+        ])
+        .output()
+        .expect("run package add with option-like ref");
+    assert!(!bad_ref.status.success());
+    assert!(
+        stderr_text(&bad_ref).contains("must not start with `-`"),
+        "stderr: {}",
+        stderr_text(&bad_ref)
+    );
+
+    let bad_repo = daemon_cmd(&home)
+        .args(["package", "add", "--", "--upload-pack=x"])
+        .output()
+        .expect("run package add with option-like repo");
+    assert!(!bad_repo.status.success());
+    assert!(
+        stderr_text(&bad_repo).contains("must not start with `-`"),
+        "stderr: {}",
+        stderr_text(&bad_repo)
+    );
+    assert!(!cache.exists(), "no git clone may run for rejected input");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let bad_update = daemon_cmd(&home)
+        .args(["package", "update", "inject-pack", "--ref=--upload-pack=x"])
+        .output()
+        .expect("run package update with option-like ref");
+    assert!(!bad_update.status.success());
+    assert!(
+        stderr_text(&bad_update).contains("must not start with `-`"),
+        "stderr: {}",
+        stderr_text(&bad_update)
+    );
+}

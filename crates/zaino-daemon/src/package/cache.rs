@@ -29,10 +29,22 @@ pub(super) struct DiscoveredSkill {
     pub upstream_path: String,
 }
 
+/// Rejects a user-supplied repo or ref that git could parse as an option.
+pub(super) fn reject_option_like(field: &'static str, value: &str) -> Result<(), PackageError> {
+    if value.trim_start().starts_with('-') {
+        return Err(PackageError::OptionLikeArgument {
+            field,
+            value: value.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Ensures the upstream cache repository exists and is fetched from `repo`.
 pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), PackageError> {
+    reject_option_like("repo", repo)?;
     if cache_dir.join(".git").is_dir() {
-        run_git(Some(cache_dir), ["remote", "set-url", "origin", repo])?;
+        run_git(Some(cache_dir), ["remote", "set-url", "origin", "--", repo])?;
         run_git(Some(cache_dir), ["fetch", "--prune", "--tags", "origin"])?;
         return Ok(());
     }
@@ -52,7 +64,13 @@ pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), Packag
 
     if let Err(err) = run_git(
         None,
-        ["clone", "--no-checkout", repo, &cache_dir.to_string_lossy()],
+        [
+            "clone",
+            "--no-checkout",
+            "--",
+            repo,
+            &cache_dir.to_string_lossy(),
+        ],
     ) {
         if let Err(rm_err) = std::fs::remove_dir_all(cache_dir) {
             tracing::debug!(?rm_err, path = %cache_dir.display(), "failed to clean partial cache clone");
@@ -75,11 +93,18 @@ pub(super) fn resolve_target_commit(
             });
         }
 
+        reject_option_like("ref", trimmed)?;
+
         // Try fetching the explicit ref in case it is not in the default refspec.
-        if run_git(Some(cache_dir), ["fetch", "origin", trimmed]).is_ok()
+        if run_git(Some(cache_dir), ["fetch", "--", "origin", trimmed]).is_ok()
             && let Ok(out) = run_git(
                 Some(cache_dir),
-                ["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+                [
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    "FETCH_HEAD^{commit}",
+                ],
             )
         {
             let sha = out.stdout_lossy().trim().to_owned();
@@ -94,7 +119,10 @@ pub(super) fn resolve_target_commit(
             format!("{trimmed}^{{commit}}"),
         ];
         for candidate in candidates {
-            if let Ok(out) = run_git(Some(cache_dir), ["rev-parse", "--verify", &candidate]) {
+            if let Ok(out) = run_git(
+                Some(cache_dir),
+                ["rev-parse", "--verify", "--end-of-options", &candidate],
+            ) {
                 let sha = out.stdout_lossy().trim().to_owned();
                 if !sha.is_empty() {
                     return Ok((Some(trimmed.to_owned()), sha));

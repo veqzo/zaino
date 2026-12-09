@@ -16,8 +16,8 @@ use zaino_config::{
 use zaino_harness::FilePermissions;
 
 use self::cache::{
-    checkout_cache_commit, discover_skills, read_dir_files, resolve_skill_license,
-    resolve_target_commit, select_skills, sync_cache_repo, write_tree_files,
+    checkout_cache_commit, discover_skills, read_dir_files, reject_option_like,
+    resolve_skill_license, resolve_target_commit, select_skills, sync_cache_repo, write_tree_files,
 };
 use self::merge::{apply_staged_skill_trees, stage_package_merge};
 use self::patches::{read_existing_patch_summaries, sync_package_patches};
@@ -179,6 +179,14 @@ pub enum PackageError {
         /// Unresolved ref string.
         git_ref: String,
     },
+    /// A repo or ref starts with `-` and could be parsed by git as an option.
+    #[error("{field} `{value}` must not start with `-`")]
+    OptionLikeArgument {
+        /// Rejected input field (`repo` or `ref`).
+        field: &'static str,
+        /// Rejected value.
+        value: String,
+    },
     /// Upstream repository had no default branch or HEAD commit.
     #[error("could not resolve default commit from upstream repository")]
     NoDefaultCommit,
@@ -212,6 +220,10 @@ pub fn add_package(
     paths: &DaemonPaths,
     opts: &PackageAddOptions,
 ) -> Result<PackageAddReport, PackageError> {
+    reject_option_like("repo", &opts.repo)?;
+    if let Some(git_ref) = &opts.git_ref {
+        reject_option_like("ref", git_ref)?;
+    }
     ensure_store_initialized(paths.store_root())?;
     let pkg_name = PackageName::from_repo(&opts.repo)?;
     let manifest_path = manifest_file_path(paths.store_root(), &pkg_name);
@@ -353,6 +365,9 @@ pub fn update_packages(
     paths: &DaemonPaths,
     opts: &PackageUpdateOptions,
 ) -> Result<PackageUpdateReport, PackageError> {
+    if let Some(git_ref) = &opts.git_ref {
+        reject_option_like("ref", git_ref)?;
+    }
     ensure_store_initialized(paths.store_root())?;
     if opts.git_ref.is_some() && opts.name.is_none() {
         return Err(PackageError::RefWithoutPackageName);
@@ -595,7 +610,7 @@ fn sync_third_party_notices(store_root: &StoreRoot) -> Result<PathBuf, PackageEr
 
 fn check_upstream_ref(manifest: &PackageManifest) -> UpstreamStatus {
     let target = manifest.git_ref.as_deref().unwrap_or("HEAD");
-    let output = match run_git(None, ["ls-remote", &manifest.repo, target]) {
+    let output = match run_git(None, ["ls-remote", "--", &manifest.repo, target]) {
         Ok(out) => out,
         Err(err) => return UpstreamStatus::CheckFailed(err.to_string()),
     };

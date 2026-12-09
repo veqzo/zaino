@@ -37,6 +37,27 @@ fn remote_url_validation_rejects_empty_and_whitespace() {
 }
 
 #[test]
+fn remote_url_validation_rejects_git_protocol_and_embedded_passwords() {
+    assert!(validate_remote_url("git://example.test/repo.git").is_err());
+    assert!(validate_remote_url("GIT://example.test/repo.git").is_err());
+    assert!(validate_remote_url("https://user:secret@example.test/repo.git").is_err());
+    assert!(validate_remote_url("user:secret@example.test:org/repo.git").is_err());
+
+    for ok in [
+        "https://example.test/repo.git",
+        "https://user@example.test/repo.git",
+        "ssh://git@example.test:2222/org/repo.git",
+        "git@example.test:org/repo.git",
+    ] {
+        assert_eq!(
+            validate_remote_url(ok).expect("valid remote"),
+            ok,
+            "expected `{ok}` to be valid"
+        );
+    }
+}
+
+#[test]
 fn local_settings_toml_round_trips_with_and_without_remote() {
     let with_remote = LocalSettings {
         machine: MachineName::new("workstation").expect("valid machine"),

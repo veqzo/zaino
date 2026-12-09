@@ -1,0 +1,817 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use zaino_config::{StateManifest, canonical_json_hash};
+use zaino_daemon::{
+    DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR,
+    NativeDriftState, PathOverrides, detect_drift,
+};
+
+fn daemon_cmd(tmp: &TempDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    cmd.env_remove(ENV_HOME)
+        .env_remove(ENV_STORE_DIR)
+        .env_remove(ENV_CONFIG_DIR)
+        .env_remove(ENV_DATA_DIR)
+        .env_remove(ENV_MACHINE)
+        .env(ENV_HOME, tmp.path())
+        .env(ENV_CONFIG_DIR, tmp.path().join("config"))
+        .env(ENV_DATA_DIR, tmp.path().join("data"));
+    cmd
+}
+
+fn daemon_paths(tmp: &TempDir) -> DaemonPaths {
+    let res = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(tmp.path().to_path_buf()),
+        store_dir: Some(tmp.path().join(".zaino")),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+    });
+    assert!(res.is_ok(), "resolve daemon paths: {res:?}");
+    match res {
+        Ok(paths) => paths,
+        Err(_) => unreachable!(),
+    }
+}
+
+fn stdout_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn write_store_file(store_root: &Path, rel: &str, content: &[u8]) {
+    let path = store_root.join(rel);
+    if let Some(parent) = path.parent() {
+        let dir_res = fs::create_dir_all(parent);
+        assert!(dir_res.is_ok(), "create store parent: {dir_res:?}");
+    }
+    let write_res = fs::write(path, content);
+    assert!(write_res.is_ok(), "write store file: {write_res:?}");
+}
+
+fn write_native_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        let dir_res = fs::create_dir_all(parent);
+        assert!(dir_res.is_ok(), "create native parent: {dir_res:?}");
+    }
+    let write_res = fs::write(path, content);
+    assert!(write_res.is_ok(), "write native file: {write_res:?}");
+}
+
+#[test]
+fn drift_detection_distinguishes_in_sync_drifted_and_unmanaged_for_standalone_and_partial_json() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "rules/00-core.md",
+        b"---\nroot: true\n---\n# Core\n",
+    );
+    write_store_file(&store, "rules/clean.md", b"# Clean Rule\n");
+    write_store_file(
+        &store,
+        "mcp/demo.toml",
+        b"transport = \"stdio\"\ncommand = \"npx\"\n",
+    );
+    write_store_file(
+        &store,
+        "settings.toml",
+        b"default_policy = \"standard-dev\"\n\n[claude]\nmodel = \"sonnet\"\n\n[agy]\ntheme = \"dark\"\n",
+    );
+
+    let gen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
+    let clean_rule = tmp.path().join(".claude").join("rules").join("clean.md");
+    let claude_json = tmp.path().join(".claude.json");
+    let claude_settings = tmp.path().join(".claude").join("settings.json");
+    let agy_config = tmp
+        .path()
+        .join(".gemini")
+        .join("config")
+        .join("config.json");
+
+    // Mutate only undeclared runtime/UI keys in partial JSON files; Drift must remain empty.
+    for (path, extra_key, extra_val) in [
+        (&claude_json, "numStartups", json!(42)),
+        (&claude_settings, "uiTheme", json!("dark-daltonized")),
+        (&agy_config, "telemetry", json!(false)),
+    ] {
+        let mut obj: Value = serde_json::from_str(&fs::read_to_string(path).expect("read json"))
+            .expect("parse json");
+        obj.as_object_mut()
+            .expect("json object")
+            .insert(extra_key.to_owned(), extra_val);
+        fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&obj).expect("pretty")),
+        )
+        .expect("write json with runtime key");
+    }
+
+    let paths = daemon_paths(&tmp);
+    let initial_report = detect_drift(&paths).expect("detect drift with runtime keys");
+    assert!(
+        initial_report.drifted.is_empty(),
+        "undeclared runtime keys must not trigger drift: {:?}",
+        initial_report.drifted
+    );
+    assert!(
+        initial_report
+            .in_sync
+            .iter()
+            .any(|s| s.path == claude_md && s.state == NativeDriftState::InSync)
+    );
+    assert!(
+        initial_report
+            .in_sync
+            .iter()
+            .any(|s| s.path == claude_json && s.state == NativeDriftState::InSync)
+    );
+
+    // Introduce local Drift in standalone + owned JSON sections, plus an Unmanaged native file.
+    fs::write(&claude_md, "# Hand-edited CLAUDE.md\n").expect("edit CLAUDE.md");
+
+    let mut cj: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    cj["mcpServers"]["demo"]["command"] = json!("uvx");
+    fs::write(
+        &claude_json,
+        format!("{}\n", serde_json::to_string_pretty(&cj).expect("pretty")),
+    )
+    .expect("write drifted .claude.json");
+
+    let mut cs: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_settings).expect("read settings.json"))
+            .expect("parse settings.json");
+    cs["permissions"]["defaultMode"] = json!("plan");
+    fs::write(
+        &claude_settings,
+        format!("{}\n", serde_json::to_string_pretty(&cs).expect("pretty")),
+    )
+    .expect("write drifted settings.json");
+
+    let mut ac: Value =
+        serde_json::from_str(&fs::read_to_string(&agy_config).expect("read config.json"))
+            .expect("parse config.json");
+    ac["theme"] = json!("light");
+    fs::write(
+        &agy_config,
+        format!("{}\n", serde_json::to_string_pretty(&ac).expect("pretty")),
+    )
+    .expect("write drifted config.json");
+
+    let unmanaged_rule = tmp
+        .path()
+        .join(".claude")
+        .join("rules")
+        .join("hand-written.md");
+    write_native_file(&unmanaged_rule, "# Unmanaged hand-written rule\n");
+
+    let report = detect_drift(&paths).expect("detect drift after edits");
+    assert!(
+        report
+            .in_sync
+            .iter()
+            .any(|s| s.path == clean_rule && s.state == NativeDriftState::InSync),
+        "clean.md should be InSync: {:?}",
+        report.in_sync
+    );
+
+    for expected_drifted in [&claude_md, &claude_json, &claude_settings, &agy_config] {
+        assert!(
+            report
+                .drifted
+                .iter()
+                .any(|s| &s.path == expected_drifted && s.state == NativeDriftState::Drifted),
+            "expected {} to be Drifted: {:?}",
+            expected_drifted.display(),
+            report.drifted
+        );
+    }
+    let cj_status = report
+        .drifted
+        .iter()
+        .find(|s| s.path == claude_json)
+        .expect(".claude.json status");
+    assert_eq!(cj_status.drifted_sections, vec!["mcpServers".to_owned()]);
+
+    assert!(
+        report
+            .unmanaged
+            .iter()
+            .any(|s| s.path == unmanaged_rule && s.state == NativeDriftState::Unmanaged),
+        "expected {} to be Unmanaged: {:?}",
+        unmanaged_rule.display(),
+        report.unmanaged
+    );
+}
+
+#[test]
+fn generate_skips_drifted_standalone_and_partial_json_files_and_reports_paths() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(&store, "rules/drifted.md", b"# Original\n");
+    write_store_file(&store, "rules/clean.md", b"# Clean v1\n");
+    write_store_file(
+        &store,
+        "mcp/demo.toml",
+        b"transport = \"stdio\"\ncommand = \"npx\"\n",
+    );
+
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let drifted_rule = tmp.path().join(".claude").join("rules").join("drifted.md");
+    let clean_rule = tmp.path().join(".claude").join("rules").join("clean.md");
+    let claude_json = tmp.path().join(".claude.json");
+
+    fs::write(&drifted_rule, "# Hand edit in native file\n").expect("edit drifted.md");
+    let mut cj: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    cj["mcpServers"]["demo"]["command"] = json!("custom-bin");
+    fs::write(
+        &claude_json,
+        format!("{}\n", serde_json::to_string_pretty(&cj).expect("pretty")),
+    )
+    .expect("edit .claude.json");
+
+    // Update all Store entries, then run generate without --overwrite.
+    write_store_file(&store, "rules/drifted.md", b"# Store v2\n");
+    write_store_file(&store, "rules/clean.md", b"# Clean v2\n");
+    write_store_file(&store, "mcp/demo.toml", b"command = \"node\"\n");
+
+    let second = daemon_cmd(&tmp).arg("generate").output().expect("second");
+    assert!(second.status.success(), "{}", stderr_text(&second));
+    let out = stdout_text(&second);
+
+    assert!(out.contains(&drifted_rule.display().to_string()), "{out}");
+    assert!(out.contains(&claude_json.display().to_string()), "{out}");
+
+    assert_eq!(
+        fs::read_to_string(&drifted_rule).expect("read drifted.md"),
+        "# Hand edit in native file\n"
+    );
+    let cj_after: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert_eq!(
+        cj_after["mcpServers"]["demo"]["command"],
+        json!("custom-bin")
+    );
+    assert_eq!(
+        fs::read_to_string(&clean_rule).expect("read clean.md"),
+        "# Clean v2\n"
+    );
+}
+
+#[test]
+fn deleting_store_entry_preserves_drifted_native_file_and_reports_it() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(&store, "rules/keep-drifted.md", b"# Original\n");
+    write_store_file(&store, "rules/delete-clean.md", b"# Clean\n");
+
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let drifted_path = tmp
+        .path()
+        .join(".claude")
+        .join("rules")
+        .join("keep-drifted.md");
+    let clean_path = tmp
+        .path()
+        .join(".claude")
+        .join("rules")
+        .join("delete-clean.md");
+    fs::write(&drifted_path, "# Hand edited before delete\n").expect("edit drifted rule");
+
+    fs::remove_file(store.join("rules/keep-drifted.md")).expect("remove keep-drifted");
+    fs::remove_file(store.join("rules/delete-clean.md")).expect("remove delete-clean");
+
+    let second = daemon_cmd(&tmp).arg("generate").output().expect("second");
+    assert!(second.status.success(), "{}", stderr_text(&second));
+    let out = stdout_text(&second);
+
+    assert!(drifted_path.exists(), "drifted native file must survive");
+    assert!(!clean_path.exists(), "clean stale file must be deleted");
+    assert!(out.contains(&drifted_path.display().to_string()), "{out}");
+}
+
+#[test]
+fn generate_overwrite_restores_store_version_for_standalone_and_partial_json_and_clears_drift() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "rules/00-core.md",
+        b"---\nroot: true\n---\n# Store Core\n",
+    );
+    write_store_file(
+        &store,
+        "mcp/demo.toml",
+        b"transport = \"stdio\"\ncommand = \"npx\"\n",
+    );
+
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
+    let claude_json = tmp.path().join(".claude.json");
+
+    fs::write(&claude_md, "# Drifted CLAUDE.md\n").expect("drift CLAUDE.md");
+    let mut cj: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    cj.as_object_mut()
+        .expect("obj")
+        .insert("numStartups".to_owned(), json!(7));
+    cj["mcpServers"]["demo"]["command"] = json!("drifted-cmd");
+    fs::write(
+        &claude_json,
+        format!("{}\n", serde_json::to_string_pretty(&cj).expect("pretty")),
+    )
+    .expect("drift .claude.json");
+
+    let overwrite_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .arg("--overwrite")
+        .arg(&claude_md)
+        .arg("--overwrite")
+        .arg(&claude_json)
+        .output()
+        .expect("generate --overwrite");
+    assert!(
+        overwrite_out.status.success(),
+        "{}",
+        stderr_text(&overwrite_out)
+    );
+
+    assert!(
+        fs::read_to_string(&claude_md)
+            .expect("read restored CLAUDE.md")
+            .contains("# Store Core")
+    );
+    let restored_cj: Value = serde_json::from_str(
+        &fs::read_to_string(&claude_json).expect("read restored .claude.json"),
+    )
+    .expect("parse restored .claude.json");
+    assert_eq!(restored_cj["mcpServers"]["demo"]["command"], json!("npx"));
+    assert_eq!(restored_cj["numStartups"], json!(7));
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after overwrite");
+    assert!(
+        report.drifted.is_empty(),
+        "drift should be cleared: {report:?}"
+    );
+}
+
+#[test]
+fn import_path_adopts_drifted_standalone_and_partial_json_and_clears_drift() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "rules/claude.md",
+        b"---\nroot: true\nharness: claude\n---\n# Original\n",
+    );
+    write_store_file(
+        &store,
+        "mcp/demo.toml",
+        b"harnesses = [\"claude\"]\ntransport = \"stdio\"\ncommand = \"npx\"\n",
+    );
+
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
+    let claude_json = tmp.path().join(".claude.json");
+
+    fs::write(&claude_md, "# Adopted native edit\n").expect("edit CLAUDE.md");
+    let mut cj: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    cj.as_object_mut()
+        .expect("obj")
+        .insert("numStartups".to_owned(), json!(11));
+    cj["mcpServers"]["demo"]["command"] = json!("adopted-bin");
+    fs::write(
+        &claude_json,
+        format!("{}\n", serde_json::to_string_pretty(&cj).expect("pretty")),
+    )
+    .expect("edit .claude.json");
+
+    let import_md = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&claude_md)
+        .arg("--non-interactive")
+        .output()
+        .expect("import CLAUDE.md");
+    assert!(import_md.status.success(), "{}", stderr_text(&import_md));
+
+    let import_cj = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&claude_json)
+        .arg("--non-interactive")
+        .output()
+        .expect("import .claude.json");
+    assert!(import_cj.status.success(), "{}", stderr_text(&import_cj));
+
+    assert!(
+        fs::read_to_string(store.join("rules/claude.md"))
+            .expect("read store claude.md")
+            .contains("# Adopted native edit")
+    );
+    assert!(
+        fs::read_to_string(store.join("mcp/demo.toml"))
+            .expect("read store demo.toml")
+            .contains("adopted-bin")
+    );
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after adopt");
+    assert!(
+        report.drifted.is_empty(),
+        "drift should be cleared: {report:?}"
+    );
+
+    let regen = daemon_cmd(&tmp).arg("generate").output().expect("regen");
+    assert!(regen.status.success(), "{}", stderr_text(&regen));
+    let regen_out = stdout_text(&regen);
+    assert!(!regen_out.contains("Skipped drifted"), "{regen_out}");
+    assert!(
+        fs::read_to_string(&claude_md)
+            .expect("read CLAUDE.md after regen")
+            .contains("# Adopted native edit")
+    );
+    let cj_after: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert_eq!(
+        cj_after["mcpServers"]["demo"]["command"],
+        json!("adopted-bin")
+    );
+    assert_eq!(cj_after["numStartups"], json!(11));
+}
+
+#[test]
+fn first_generate_skips_unmanaged_native_file_and_reports_it_until_overwritten() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
+    write_native_file(&claude_md, "# Hand-written existing CLAUDE.md\n");
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "rules/00-core.md",
+        b"---\nroot: true\n---\n# Zaino Core\n",
+    );
+
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+    let out = stdout_text(&first);
+
+    assert!(out.contains("Skipped unmanaged file:"), "{out}");
+    assert!(out.contains(&claude_md.display().to_string()), "{out}");
+    assert_eq!(
+        fs::read_to_string(&claude_md).expect("read untouched unmanaged CLAUDE.md"),
+        "# Hand-written existing CLAUDE.md\n"
+    );
+
+    let report_before = detect_drift(&daemon_paths(&tmp)).expect("detect unmanaged");
+    assert!(
+        report_before
+            .unmanaged
+            .iter()
+            .any(|s| s.path == claude_md && s.state == NativeDriftState::Unmanaged)
+    );
+
+    let overwrite = daemon_cmd(&tmp)
+        .arg("generate")
+        .arg("--overwrite")
+        .arg(&claude_md)
+        .output()
+        .expect("generate --overwrite");
+    assert!(overwrite.status.success(), "{}", stderr_text(&overwrite));
+
+    assert!(
+        fs::read_to_string(&claude_md)
+            .expect("read overwritten CLAUDE.md")
+            .contains("# Zaino Core")
+    );
+    let report_after = detect_drift(&daemon_paths(&tmp)).expect("detect in-sync");
+    assert!(
+        report_after
+            .in_sync
+            .iter()
+            .any(|s| s.path == claude_md && s.state == NativeDriftState::InSync)
+    );
+    assert_eq!(report_after.unmanaged, Vec::new());
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn read_state_manifest(tmp: &TempDir) -> StateManifest {
+    let path = tmp.path().join("data").join("state-manifest.json");
+    StateManifest::from_json_str(&fs::read_to_string(&path).expect("read state manifest"))
+        .expect("parse state manifest")
+}
+
+#[test]
+fn detect_drift_reports_unmanaged_agy_config_files() {
+    let tmp = TempDir::new().expect("temp dir");
+    let agy_root = tmp.path().join(".gemini").join("config");
+    let agents_md = agy_root.join("AGENTS.md");
+    let custom_rule = agy_root.join("rules").join("custom.md");
+    write_native_file(&agents_md, "# Hand-written agy root\n");
+    write_native_file(&custom_rule, "# Hand-written agy rule\n");
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect unmanaged agy files");
+    for path in [&agents_md, &custom_rule] {
+        assert!(
+            report
+                .unmanaged
+                .iter()
+                .any(|s| &s.path == path && s.state == NativeDriftState::Unmanaged),
+            "expected {} to be Unmanaged: {:?}",
+            path.display(),
+            report.unmanaged
+        );
+    }
+}
+
+#[test]
+fn first_generate_skips_unmanaged_partial_json_owned_keys_without_overwrite() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "mcp/demo.toml",
+        b"transport = \"stdio\"\ncommand = \"npx\"\n",
+    );
+
+    let claude_json = tmp.path().join(".claude.json");
+    write_native_file(
+        &claude_json,
+        "{\n  \"mcpServers\": {\"local\": {\"command\": \"local-cmd\"}},\n  \"numStartups\": 5\n}\n",
+    );
+
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+    let out = stdout_text(&first);
+    assert!(out.contains("Skipped unmanaged file:"), "{out}");
+    assert!(out.contains(&claude_json.display().to_string()), "{out}");
+
+    let untouched: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert_eq!(
+        untouched["mcpServers"]["local"]["command"],
+        json!("local-cmd")
+    );
+    assert!(untouched["mcpServers"].get("demo").is_none());
+
+    let overwrite = daemon_cmd(&tmp)
+        .arg("generate")
+        .arg("--overwrite")
+        .arg(&claude_json)
+        .output()
+        .expect("generate --overwrite");
+    assert!(overwrite.status.success(), "{}", stderr_text(&overwrite));
+
+    let replaced: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert_eq!(replaced["mcpServers"]["demo"]["command"], json!("npx"));
+    assert!(replaced["mcpServers"].get("local").is_none());
+    assert_eq!(replaced["numStartups"], json!(5));
+}
+
+#[test]
+fn overwrite_stale_partial_json_keeps_manifest_entry_for_errored_sections() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "settings.toml",
+        b"[agy]\nalpha = \"one\"\nbeta = \"two\"\n",
+    );
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let agy_config = tmp
+        .path()
+        .join(".gemini")
+        .join("config")
+        .join("config.json");
+    let mut edited: Value =
+        serde_json::from_str(&fs::read_to_string(&agy_config).expect("read config.json"))
+            .expect("parse config.json");
+    edited["alpha"] = json!("changed");
+    fs::write(
+        &agy_config,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&edited).expect("pretty")
+        ),
+    )
+    .expect("write drifted config.json");
+
+    write_store_file(
+        &store,
+        "settings.toml",
+        b"[agy]\nbeta = \"${MISSING_SETTINGS_VAR}\"\n",
+    );
+    let overwrite = daemon_cmd(&tmp)
+        .arg("generate")
+        .arg("--overwrite")
+        .arg(&agy_config)
+        .output()
+        .expect("generate --overwrite with errored section");
+    assert!(
+        !overwrite.status.success(),
+        "entry errors must fail the run: {}",
+        stdout_text(&overwrite)
+    );
+
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(&agy_config).expect("read config.json"))
+            .expect("parse config.json");
+    assert!(after.get("alpha").is_none(), "{after}");
+    assert_eq!(after["beta"], json!("two"));
+
+    let manifest = read_state_manifest(&tmp);
+    let entry = manifest
+        .entries
+        .get(&agy_config)
+        .expect("errored section must stay owned");
+    let sections = entry.owned_sections.as_ref().expect("owned sections");
+    assert_eq!(sections.keys().cloned().collect::<Vec<_>>(), vec!["beta"]);
+}
+
+#[test]
+fn import_path_adopts_hooks_sub_entries_and_new_top_level_sections() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(&store, "settings.toml", b"[claude]\nmodel = \"sonnet\"\n");
+    write_store_file(
+        &store,
+        "hooks/h.toml",
+        b"event = \"SessionStart\"\ncommand = \"echo original\"\n",
+    );
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let settings_json = tmp.path().join(".claude").join("settings.json");
+    let mut edited: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_json).expect("read settings.json"))
+            .expect("parse settings.json");
+    edited["hooks"]["SessionStart"][0]["hooks"][0]["command"] = json!("echo adopted");
+    edited["statusLine"] = json!({"type": "command", "command": "status"});
+    fs::write(
+        &settings_json,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&edited).expect("pretty")
+        ),
+    )
+    .expect("write adopted settings.json");
+
+    let import = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&settings_json)
+        .arg("--non-interactive")
+        .output()
+        .expect("import settings.json");
+    assert!(import.status.success(), "{}", stderr_text(&import));
+
+    let adopted_handler = &edited["hooks"]["SessionStart"][0]["hooks"][0];
+    let expected_hash = canonical_json_hash(adopted_handler).expect("hash adopted hook");
+    let manifest = read_state_manifest(&tmp);
+    let entry = manifest
+        .entries
+        .get(&settings_json)
+        .expect("settings entry");
+    assert!(
+        entry
+            .owned_sections
+            .as_ref()
+            .is_some_and(|sections| sections.contains_key("statusLine")),
+        "newly present section must be owned: {:?}",
+        entry.owned_sections
+    );
+    assert_eq!(
+        entry
+            .owned_sub_entries
+            .as_ref()
+            .and_then(|sections| sections.get("hooks"))
+            .and_then(|hooks| hooks.get("h"))
+            .map(|sub| sub.content_hash.clone()),
+        Some(expected_hash)
+    );
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after adopt");
+    assert!(
+        report
+            .in_sync
+            .iter()
+            .any(|s| s.path == settings_json && s.state == NativeDriftState::InSync),
+        "settings.json should be InSync: {report:?}"
+    );
+}
+
+#[test]
+fn import_path_creates_manifest_entry_when_manifest_is_absent() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
+    write_native_file(&claude_md, "# Imported before first generate\n");
+
+    let import = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&claude_md)
+        .arg("--non-interactive")
+        .output()
+        .expect("import CLAUDE.md");
+    assert!(import.status.success(), "{}", stderr_text(&import));
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after import");
+    assert!(
+        report
+            .in_sync
+            .iter()
+            .any(|s| s.path == claude_md && s.state == NativeDriftState::InSync),
+        "imported file must be InSync: {report:?}"
+    );
+    assert!(
+        !report.unmanaged.iter().any(|s| s.path == claude_md),
+        "imported file must not stay Unmanaged: {report:?}"
+    );
+}

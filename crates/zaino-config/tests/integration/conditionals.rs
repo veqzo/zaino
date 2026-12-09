@@ -176,3 +176,34 @@ fn reports_malformed_or_unbalanced_conditional_blocks() {
         })
     );
 }
+
+#[test]
+fn converts_legacy_claude_only_and_orchestrator_comments_outside_code() {
+    let input = "\
+<!-- claude-only -->
+Claude instruction.
+<!-- /claude-only -->
+
+<!-- orchestrator -->
+Orchestrator step.
+<!-- /orchestrator -->
+
+```markdown
+<!-- claude-only -->
+Inside fence.
+<!-- /claude-only -->
+```
+
+Inline `<!-- orchestrator -->` stays literal.
+";
+
+    let converted = zaino_config::convert_legacy_conditionals(input);
+    assert!(converted.contains("<!-- harness: claude -->\nClaude instruction.\n<!-- /harness -->"));
+    assert!(converted.contains("<!-- role: orchestrator -->\nOrchestrator step.\n<!-- /role -->"));
+    assert!(
+        converted.contains(
+            "```markdown\n<!-- claude-only -->\nInside fence.\n<!-- /claude-only -->\n```"
+        )
+    );
+    assert!(converted.contains("Inline `<!-- orchestrator -->` stays literal."));
+}

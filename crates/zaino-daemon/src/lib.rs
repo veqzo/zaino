@@ -1,9 +1,11 @@
 //! Zaino Daemon library and CLI orchestration.
 
 mod cli;
+mod drift;
 mod generate;
 mod git;
 mod identity;
+mod import;
 mod package;
 mod paths;
 mod server;
@@ -14,10 +16,19 @@ use zaino_harness::Harness;
 use zaino_protocol::ProtocolVersion;
 
 pub use cli::{DaemonError, run_cli};
-pub use generate::{GenerateError, GenerateReport, GenerateWarning, run_generate};
+pub use drift::{DriftError, DriftReport, NativeDriftState, NativeFileStatus, detect_drift};
+pub use generate::{
+    GenerateError, GenerateOptions, GenerateReport, GenerateWarning, run_generate,
+    run_generate_with_options,
+};
 pub use identity::{
     DaemonPreferences, MachineIdentityError, load_local_settings, load_preferences,
     read_env_machine, resolve_machine_identity, save_local_settings, save_preferences,
+};
+pub use import::{
+    ImportError, ImportReport, NonInteractiveSecretPrompter, ReplacedSecret, SecretCandidate,
+    SecretDecision, SecretPrompter, SkippedSecret, TerminalSecretPrompter, import_path, run_import,
+    run_import_with_options,
 };
 pub use package::{
     DiscoveredSkillInfo, PackageAddOptions, PackageAddReport, PackageDiscoverReport, PackageError,
@@ -37,7 +48,7 @@ pub use status::{
     LiveMcpProber, LoadTiming, McpProbeTarget, McpProber, StatusError, TokenEstimate,
     evaluate_effective_config, format_effective_config,
 };
-pub use sync::{SyncError, run_sync, sync_status};
+pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync, run_sync_rpc, sync_status};
 
 /// Returns the wire protocol version spoken by the Daemon.
 pub const fn protocol_version() -> ProtocolVersion {

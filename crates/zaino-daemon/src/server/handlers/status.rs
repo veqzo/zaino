@@ -21,7 +21,7 @@ use crate::status::{
     ConfigCategory, EffectiveConfigReport, EffectiveConfigRequest, ItemSource, LiveMcpProber,
     LoadTiming, TokenEstimate, evaluate_effective_config,
 };
-use crate::sync::{run_sync, sync_status};
+use crate::sync::{run_sync_rpc, sync_status};
 
 use super::{
     ServerState, emit_config_changed, emit_sync_status_changed, parse_params,
@@ -316,7 +316,7 @@ pub(super) async fn handle_sync_run(
     let paths = state.paths.clone();
     let (result, status) = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
-        let res = run_sync(&paths, &machine)
+        let res = run_sync_rpc(&paths, &machine)
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         let status =
             sync_status(&paths).map_err(|err| JsonRpcError::domain_error(err.to_string()))?;

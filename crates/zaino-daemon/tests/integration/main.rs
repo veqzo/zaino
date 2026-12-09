@@ -1,12 +1,16 @@
 mod cli;
+mod drift;
 mod generate;
 mod identity;
+mod import;
+mod import_security;
 #[cfg(windows)]
 mod junctions;
 mod packages;
 mod paths;
 mod status;
 mod structured_generate;
+mod sync;
 mod tidy;
 mod websocket;
 

@@ -1,0 +1,682 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use tempfile::TempDir;
+use zaino_config::{
+    HookEvent, HookTool, PolicyMode, StoreRoot, load_store, parse_markdown_document,
+};
+use zaino_daemon::{
+    DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, ImportError,
+    PathOverrides, SecretCandidate, SecretDecision, SecretPrompter, TerminalSecretPrompter,
+    import_path,
+};
+
+#[derive(Debug, Default, Clone)]
+struct ScriptedSecretPrompter {
+    decisions: VecDeque<SecretDecision>,
+}
+
+impl ScriptedSecretPrompter {
+    fn new<I>(decisions: I) -> Self
+    where
+        I: IntoIterator<Item = SecretDecision>,
+    {
+        Self {
+            decisions: decisions.into_iter().collect(),
+        }
+    }
+}
+
+impl SecretPrompter for ScriptedSecretPrompter {
+    fn confirm_secret(
+        &mut self,
+        _candidate: &SecretCandidate,
+    ) -> Result<SecretDecision, ImportError> {
+        Ok(self.decisions.pop_front().unwrap_or(SecretDecision::Skip))
+    }
+}
+
+fn daemon_cmd(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    cmd.env_remove(ENV_HOME)
+        .env_remove(ENV_STORE_DIR)
+        .env_remove(ENV_CONFIG_DIR)
+        .env_remove(ENV_DATA_DIR)
+        .env_remove(ENV_MACHINE)
+        .env(ENV_HOME, home)
+        .env(ENV_CONFIG_DIR, home.join("config"))
+        .env(ENV_DATA_DIR, home.join("data"));
+    cmd
+}
+
+fn write_fixture(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        assert!(
+            fs::create_dir_all(parent).is_ok(),
+            "create fixture parent dir: {}",
+            parent.display()
+        );
+    }
+    assert!(
+        fs::write(path, content).is_ok(),
+        "write fixture file: {}",
+        path.display()
+    );
+}
+
+#[test]
+fn cli_import_migrates_claude_and_agy_fixtures_with_conversions_and_secret_confirmation() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path();
+
+    // Claude Code fixtures
+    write_fixture(
+        &home.join(".claude/CLAUDE.md"),
+        "<!-- claude-only -->\nUse Claude.\n<!-- /claude-only -->\n\n<!-- orchestrator -->\nDelegate.\n<!-- /orchestrator -->\n",
+    );
+    write_fixture(
+        &home.join(".claude/rules/rust.md"),
+        "---\npaths:\n  - \"**/*.rs\"\n---\n\n# Rust\n\nWrite idiomatic Rust.\n",
+    );
+    write_fixture(
+        &home.join(".claude/skills/my-skill/SKILL.md"),
+        "---\nname: my-skill\n---\n\nSkill instructions.\n",
+    );
+    write_fixture(
+        &home.join(".claude/skills/my-skill/references/guide.md"),
+        "Reference guide.\n",
+    );
+    write_fixture(
+        &home.join(".claude/commands/deploy.md"),
+        "---\ndescription: Deploy app\n---\n\nRun deploy.\n",
+    );
+    write_fixture(
+        &home.join(".claude/agents/reviewer.md"),
+        "---\ndescription: Code reviewer\n---\n\nReview changes.\n",
+    );
+    write_fixture(
+        &home.join(".claude.json"),
+        r#"{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_TOKEN": "ghp_fake000000000000"
+      }
+    }
+  }
+}"#,
+    );
+    write_fixture(
+        &home.join(".claude/settings.json"),
+        r#"{
+  "model": "sonnet",
+  "env": {
+    "OPENAI_API_KEY": "sk-fake-000000000000"
+  },
+  "permissions": {
+    "defaultMode": "auto",
+    "allow": ["Bash(git status*)"],
+    "ask": ["Bash(git push *)"],
+    "deny": ["Read(~/.claude.json)"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "node guard.js", "timeout": 30 },
+          { "type": "command", "command": "bash ~/.claude/hooks/sync.sh" }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "bash ~/.claude/hooks/push.sh" }
+        ]
+      }
+    ]
+  }
+}"#,
+    );
+
+    // agy fixtures
+    write_fixture(
+        &home.join(".gemini/config/AGENTS.md"),
+        "# Workspace Rules\n\nFollow agy guidelines.\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/rules/agy-style.md"),
+        "---\ntrigger: model_decision\ndescription: Style guide\npaths:\n  - \"**/*.ts\"\n---\n\n# Style\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/skills/agy-skill/SKILL.md"),
+        "---\nname: agy-skill\n---\n\nAgy skill.\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/mcp_config.json"),
+        r#"{
+  "mcpServers": {
+    "docs": {
+      "url": "https://mcp.example.com/sse",
+      "type": "sse"
+    }
+  }
+}"#,
+    );
+    write_fixture(
+        &home.join(".gemini/config/hooks.json"),
+        r#"{
+  "agy-lint": {
+    "PostToolUse": [
+      {
+        "matcher": "write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          { "type": "command", "command": "node post-edit.js" }
+        ]
+      }
+    ]
+  },
+  "legacy-push": {
+    "Stop": [
+      { "type": "command", "command": "bash push.sh" }
+    ]
+  }
+}"#,
+    );
+    write_fixture(
+        &home.join(".gemini/config/config.json"),
+        r#"{
+  "theme": "dark"
+}"#,
+    );
+
+    let mut child = daemon_cmd(home)
+        .arg("import")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn zaino-daemon import");
+
+    {
+        let stdin = child.stdin.as_mut().expect("open stdin");
+        stdin.write_all(b"y\ny\n").expect("write confirmations");
+    }
+
+    let output = child.wait_with_output().expect("wait for import");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "import failed: {stderr}");
+    assert!(stderr.contains("GITHUB_TOKEN"));
+    assert!(stderr.contains("OPENAI_API_KEY"));
+
+    let store_root = home.join(".zaino");
+    let store =
+        load_store(&StoreRoot::new(store_root.clone())).expect("imported Store must load cleanly");
+
+    // Root rules + legacy comment conversions
+    let claude_rule =
+        fs::read_to_string(store_root.join("rules/claude.md")).expect("read claude.md");
+    assert!(claude_rule.contains("root: true"));
+    assert!(claude_rule.contains("<!-- harness: claude -->"));
+    assert!(claude_rule.contains("<!-- role: orchestrator -->"));
+    assert!(!claude_rule.contains("<!-- claude-only -->"));
+    assert!(!claude_rule.contains("<!-- orchestrator -->"));
+
+    let agents_rule =
+        fs::read_to_string(store_root.join("rules/agents.md")).expect("read agents.md");
+    assert!(agents_rule.contains("root: true"));
+
+    // agy topic rule had `trigger` stripped
+    let agy_style =
+        fs::read_to_string(store_root.join("rules/agy-style.md")).expect("read agy-style.md");
+    let agy_doc = parse_markdown_document(&agy_style).expect("parse agy-style.md");
+    assert!(!agy_doc.frontmatter.contains_key("trigger"));
+    assert_eq!(
+        agy_doc
+            .frontmatter
+            .get_string("description")
+            .expect("desc")
+            .as_deref(),
+        Some("Style guide")
+    );
+
+    // Skill supporting files copied
+    assert!(
+        store_root
+            .join("skills/my-skill/references/guide.md")
+            .is_file()
+    );
+    assert!(store_root.join("skills/agy-skill/SKILL.md").is_file());
+
+    // Claude commands and agents tagged with harnesses: [claude]
+    let deploy_cmd = store
+        .markdown
+        .commands
+        .iter()
+        .find(|c| c.name == "deploy")
+        .expect("deploy cmd");
+    assert_eq!(
+        deploy_cmd.doc.routing.harnesses.as_deref(),
+        Some(&["claude".to_owned()][..])
+    );
+    let reviewer_agent = store
+        .markdown
+        .agents
+        .iter()
+        .find(|a| a.name == "reviewer")
+        .expect("reviewer agent");
+    assert_eq!(
+        reviewer_agent.doc.routing.harnesses.as_deref(),
+        Some(&["claude".to_owned()][..])
+    );
+
+    // Secrets replaced with ${VAR} and raw values never written
+    let github_mcp_raw =
+        fs::read_to_string(store_root.join("mcp/github.toml")).expect("read github.toml");
+    assert!(!github_mcp_raw.contains("ghp_fake000000000000"));
+    assert!(github_mcp_raw.contains("${GITHUB_TOKEN}"));
+
+    let settings_raw =
+        fs::read_to_string(store_root.join("settings.toml")).expect("read settings.toml");
+    assert!(!settings_raw.contains("sk-fake-000000000000"));
+    assert!(settings_raw.contains("${OPENAI_API_KEY}"));
+
+    // Permissions imported
+    let policy = store
+        .structured
+        .policies
+        .iter()
+        .find(|p| p.id == "imported")
+        .expect("imported policy");
+    assert_eq!(policy.mode, PolicyMode::Auto);
+    assert_eq!(policy.allow, vec!["Bash(git status*)"]);
+
+    // Legacy sync.sh / push.sh hooks skipped; real hooks imported with abstract tool mapping
+    assert_eq!(store.structured.hooks.len(), 2);
+    assert!(
+        store
+            .structured
+            .hooks
+            .iter()
+            .any(|h| h.event == HookEvent::PreToolUse
+                && h.matcher == Some(zaino_config::HookMatcher::Tool(HookTool::Shell)))
+    );
+    assert!(
+        store
+            .structured
+            .hooks
+            .iter()
+            .any(|h| h.event == HookEvent::PostToolUse
+                && h.matcher == Some(zaino_config::HookMatcher::Tool(HookTool::Edit)))
+    );
+}
+
+#[test]
+fn declined_and_non_interactive_secrets_are_never_written_to_store() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path();
+
+    write_fixture(
+        &home.join(".claude.json"),
+        r#"{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "server-github"],
+      "env": {
+        "GITHUB_TOKEN": "ghp_neverwrite000000"
+      }
+    }
+  }
+}"#,
+    );
+
+    // 1. Declined interactively ("n\n")
+    let mut child = daemon_cmd(home)
+        .arg("import")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn import");
+    {
+        let stdin = child.stdin.as_mut().expect("open stdin");
+        stdin.write_all(b"n\n").expect("decline secret");
+    }
+    let out_declined = child.wait_with_output().expect("wait");
+    assert!(out_declined.status.success());
+    let mcp_declined =
+        fs::read_to_string(home.join(".zaino/mcp/github.toml")).expect("read github.toml");
+    assert!(!mcp_declined.contains("ghp_neverwrite000000"));
+    assert!(!mcp_declined.contains("GITHUB_TOKEN"));
+
+    // 2. Non-interactive flag
+    let out_non_int = daemon_cmd(home)
+        .args(["import", "--non-interactive"])
+        .output()
+        .expect("run --non-interactive");
+    assert!(out_non_int.status.success());
+    let mcp_non_int =
+        fs::read_to_string(home.join(".zaino/mcp/github.toml")).expect("read github.toml");
+    assert!(!mcp_non_int.contains("ghp_neverwrite000000"));
+    assert!(!mcp_non_int.contains("GITHUB_TOKEN"));
+}
+
+#[test]
+fn single_file_import_cli_and_library_api_work_for_native_files() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path();
+
+    let cmd_file = home.join(".claude/commands/solo.md");
+    write_fixture(
+        &cmd_file,
+        "<!-- claude-only -->\nSolo command.\n<!-- /claude-only -->\n",
+    );
+
+    let output = daemon_cmd(home)
+        .args([
+            "import",
+            cmd_file.to_str().expect("utf8 path"),
+            "--non-interactive",
+        ])
+        .output()
+        .expect("run single-file import");
+    assert!(
+        output.status.success(),
+        "single-file import failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let imported_cmd =
+        fs::read_to_string(home.join(".zaino/commands/solo.md")).expect("read solo.md");
+    let doc = parse_markdown_document(&imported_cmd).expect("parse solo.md");
+    assert_eq!(
+        doc.routing.harnesses.as_deref(),
+        Some(&["claude".to_owned()][..])
+    );
+    assert!(doc.body.contains("<!-- harness: claude -->"));
+
+    // Reusable library API (`import_path`) with ScriptedSecretPrompter
+    let mcp_file = home.join(".gemini/config/mcp_config.json");
+    write_fixture(
+        &mcp_file,
+        r#"{
+  "mcpServers": {
+    "remote": {
+      "url": "https://api.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer secret_token_12345"
+      }
+    }
+  }
+}"#,
+    );
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.to_path_buf()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+    })
+    .expect("resolve paths");
+
+    let mut prompter =
+        ScriptedSecretPrompter::new([SecretDecision::ReplaceWithVar("CUSTOM_MCP_AUTH".to_owned())]);
+    let report = import_path(&paths, &mcp_file, &mut prompter).expect("library import_path");
+    assert_eq!(report.replaced_secrets.len(), 1);
+
+    let remote_toml =
+        fs::read_to_string(home.join(".zaino/mcp/remote.toml")).expect("read remote.toml");
+    assert!(!remote_toml.contains("secret_token_12345"));
+    assert!(remote_toml.contains("Bearer ${CUSTOM_MCP_AUTH}"));
+}
+
+#[test]
+fn single_file_import_rejects_path_traversal_and_sets_root_harness_tags() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let outside = tmp.path().join("outside");
+    let escaped_file = outside.join("x.md");
+    write_fixture(&escaped_file, "# escaped\n");
+    // Ensure `.claude/skills/foo` exists so `..` segments can traverse through it.
+    fs::create_dir_all(home.join(".claude/skills/foo")).expect("create skill dir");
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+    })
+    .expect("resolve paths");
+
+    let traversal_path = home.join(".claude/skills/foo/../../../../outside/x.md");
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    assert!(
+        import_path(&paths, &traversal_path, &mut prompter).is_err(),
+        "path traversal with .. must be rejected"
+    );
+    assert!(
+        !tmp.path().join("outside_written").exists() && !home.join(".zaino/skills/x.md").exists(),
+        "traversal must not write into store or outside"
+    );
+
+    // Relative path with `..` must also be rejected.
+    assert!(
+        import_path(&paths, Path::new("../outside/x.md"), &mut prompter).is_err(),
+        "relative path with .. must be rejected"
+    );
+
+    // Single-file import of CLAUDE.md and AGENTS.md must set harness tags.
+    let claude_root = home.join(".claude/CLAUDE.md");
+    let agy_root = home.join(".gemini/config/AGENTS.md");
+    write_fixture(&claude_root, "# Claude Root\n");
+    write_fixture(&agy_root, "# Agy Root\n");
+
+    import_path(&paths, &claude_root, &mut prompter).expect("import CLAUDE.md");
+    import_path(&paths, &agy_root, &mut prompter).expect("import AGENTS.md");
+
+    let claude_doc = parse_markdown_document(
+        &fs::read_to_string(home.join(".zaino/rules/claude.md")).expect("read claude.md"),
+    )
+    .expect("parse claude.md");
+    assert_eq!(
+        claude_doc.routing.harnesses.as_deref(),
+        Some(&["claude".to_owned()][..])
+    );
+
+    let agy_doc = parse_markdown_document(
+        &fs::read_to_string(home.join(".zaino/rules/agents.md")).expect("read agents.md"),
+    )
+    .expect("parse agents.md");
+    assert_eq!(
+        agy_doc.routing.harnesses.as_deref(),
+        Some(&["agy".to_owned()][..])
+    );
+}
+
+#[test]
+fn structured_import_preserves_other_harness_settings_handles_collisions_and_normalizes_zeros() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let store_root = home.join(".zaino");
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store_root.clone()),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+    })
+    .expect("resolve paths");
+
+    // 1. Seed settings.toml via agy config.json, then single-file import claude settings.json.
+    let agy_config = home.join(".gemini/config/config.json");
+    write_fixture(&agy_config, r#"{"theme": "dark"}"#);
+    let claude_settings = home.join(".claude/settings.json");
+    write_fixture(
+        &claude_settings,
+        r#"{
+  "model": "sonnet",
+  "permissions": {
+    "defaultMode": "default",
+    "allow": ["Bash(git *)", "", "   "]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [{ "type": "command", "command": "echo check", "timeout": 0 }]
+      }
+    ]
+  }
+}"#,
+    );
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    import_path(&paths, &agy_config, &mut prompter).expect("import agy config.json");
+    import_path(&paths, &claude_settings, &mut prompter).expect("import claude settings.json");
+
+    let settings_toml =
+        fs::read_to_string(store_root.join("settings.toml")).expect("read settings.toml");
+    assert!(
+        settings_toml.contains("[agy]") && settings_toml.contains("theme = \"dark\""),
+        "single-file import of settings.json must preserve existing [agy] section: {settings_toml}"
+    );
+    assert!(
+        settings_toml.contains("[claude]") && settings_toml.contains("model = \"sonnet\""),
+        "settings.toml must contain imported [claude] section"
+    );
+
+    // 2. Agy hooks with several events under the same hook name must not overwrite each other.
+    let agy_hooks = home.join(".gemini/config/hooks.json");
+    write_fixture(
+        &agy_hooks,
+        r#"{
+  "audit": {
+    "PreToolUse": [{ "command": "echo pre", "timeout": 0 }],
+    "PostToolUse": [{ "command": "echo post" }]
+  }
+}"#,
+    );
+    import_path(&paths, &agy_hooks, &mut prompter).expect("import agy hooks.json");
+
+    // 3. MCP servers `my.server` and `my/server` must both survive, and single-file import
+    // from the other harness with a differing same-named server must not overwrite.
+    let claude_mcp = home.join(".claude.json");
+    write_fixture(
+        &claude_mcp,
+        r#"{
+  "mcpServers": {
+    "my.server": { "command": "npx", "args": ["dot"] },
+    "my/server": { "command": "npx", "args": ["slash"] },
+    "shared": { "command": "npx", "args": ["claude-ver"] }
+  }
+}"#,
+    );
+    let agy_mcp = home.join(".gemini/config/mcp_config.json");
+    write_fixture(
+        &agy_mcp,
+        r#"{
+  "mcpServers": {
+    "shared": { "command": "npx", "args": ["agy-ver"] }
+  }
+}"#,
+    );
+    import_path(&paths, &claude_mcp, &mut prompter).expect("import claude mcp");
+    import_path(&paths, &agy_mcp, &mut prompter).expect("import agy mcp");
+
+    // Store must load cleanly (timeout: 0 and empty permissions were normalized/skipped).
+    let store =
+        load_store(&StoreRoot::new(store_root)).expect("store must load cleanly after imports");
+
+    let audit_hooks: Vec<_> = store
+        .structured
+        .hooks
+        .iter()
+        .filter(|h| h.name.starts_with("audit"))
+        .collect();
+    assert_eq!(
+        audit_hooks.len(),
+        2,
+        "both PreToolUse and PostToolUse audit hooks must be preserved: {:?}",
+        audit_hooks.iter().map(|h| &h.name).collect::<Vec<_>>()
+    );
+
+    let my_servers: Vec<_> = store
+        .structured
+        .mcp_servers
+        .iter()
+        .filter(|m| m.name.starts_with("my-server"))
+        .collect();
+    assert_eq!(
+        my_servers.len(),
+        2,
+        "my.server and my/server must be disambiguated: {:?}",
+        my_servers.iter().map(|m| &m.name).collect::<Vec<_>>()
+    );
+
+    let shared_servers: Vec<_> = store
+        .structured
+        .mcp_servers
+        .iter()
+        .filter(|m| m.name.starts_with("shared"))
+        .collect();
+    assert_eq!(
+        shared_servers.len(),
+        2,
+        "differing same-named MCP server from agy must not overwrite claude's: {:?}",
+        shared_servers.iter().map(|m| &m.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn terminal_secret_prompter_accepts_custom_var_name_without_exposing_raw_secret() {
+    let mut input = std::io::Cursor::new(b"CUSTOM_TOKEN_VAR\n");
+    let mut err_buf = Vec::new();
+    let mut prompter = TerminalSecretPrompter::new(&mut input, &mut err_buf);
+
+    let candidate = SecretCandidate {
+        source_path: std::path::PathBuf::from("/home/user/.claude.json"),
+        field_path: "mcpServers.github.env.GITHUB_TOKEN".to_owned(),
+        suggested_var: "GITHUB_TOKEN".to_owned(),
+        redacted_preview: zaino_config::redact_secret_preview("ghp_fake_never_print_raw_secret"),
+    };
+    let decision = prompter
+        .confirm_secret(&candidate)
+        .expect("confirm custom var name");
+    assert_eq!(
+        decision,
+        SecretDecision::ReplaceWithVar("CUSTOM_TOKEN_VAR".to_owned())
+    );
+
+    let stderr_text = String::from_utf8(err_buf).expect("utf8 prompt output");
+    assert!(stderr_text.contains("GITHUB_TOKEN"));
+    assert!(!stderr_text.contains("ghp_fake_never_print_raw_secret"));
+}
+
+#[test]
+fn single_file_import_rejects_non_md_unsupported_path() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let notes = home.join("notes.txt");
+    write_fixture(&notes, "not a markdown file\n");
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+    })
+    .expect("resolve paths");
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    let err = import_path(&paths, &notes, &mut prompter)
+        .expect_err("non-.md file outside native locations must fail");
+    assert!(
+        matches!(err, ImportError::UnsupportedSingleFile { .. }),
+        "unexpected error variant: {err}"
+    );
+}

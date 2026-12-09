@@ -4,6 +4,7 @@ mod cli;
 mod generate;
 mod git;
 mod identity;
+mod import;
 mod package;
 mod paths;
 
@@ -15,6 +16,11 @@ pub use generate::{GenerateError, GenerateReport, GenerateWarning, run_generate}
 pub use identity::{
     MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
     save_local_settings,
+};
+pub use import::{
+    ImportError, ImportReport, NonInteractiveSecretPrompter, ReplacedSecret,
+    ScriptedSecretPrompter, SecretCandidate, SecretDecision, SecretPrompter, SkippedSecret,
+    TerminalSecretPrompter, import_path, run_import,
 };
 pub use package::{
     PackageAddOptions, PackageAddReport, PackageError, PackageListEntry, PackageRemoveReport,

@@ -1,0 +1,406 @@
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use tempfile::TempDir;
+use zaino_config::{
+    HookEvent, HookTool, PolicyMode, StoreRoot, load_store, parse_markdown_document,
+};
+use zaino_daemon::{
+    DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, PathOverrides,
+    ScriptedSecretPrompter, SecretDecision, import_path,
+};
+
+fn daemon_cmd(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    cmd.env_remove(ENV_HOME)
+        .env_remove(ENV_STORE_DIR)
+        .env_remove(ENV_CONFIG_DIR)
+        .env_remove(ENV_DATA_DIR)
+        .env_remove(ENV_MACHINE)
+        .env(ENV_HOME, home)
+        .env(ENV_CONFIG_DIR, home.join("config"))
+        .env(ENV_DATA_DIR, home.join("data"));
+    cmd
+}
+
+fn write_fixture(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        assert!(
+            fs::create_dir_all(parent).is_ok(),
+            "create fixture parent dir: {}",
+            parent.display()
+        );
+    }
+    assert!(
+        fs::write(path, content).is_ok(),
+        "write fixture file: {}",
+        path.display()
+    );
+}
+
+#[test]
+fn cli_import_migrates_claude_and_agy_fixtures_with_conversions_and_secret_confirmation() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path();
+
+    // Claude Code fixtures
+    write_fixture(
+        &home.join(".claude/CLAUDE.md"),
+        "<!-- claude-only -->\nUse Claude.\n<!-- /claude-only -->\n\n<!-- orchestrator -->\nDelegate.\n<!-- /orchestrator -->\n",
+    );
+    write_fixture(
+        &home.join(".claude/rules/rust.md"),
+        "---\npaths:\n  - \"**/*.rs\"\n---\n\n# Rust\n\nWrite idiomatic Rust.\n",
+    );
+    write_fixture(
+        &home.join(".claude/skills/my-skill/SKILL.md"),
+        "---\nname: my-skill\n---\n\nSkill instructions.\n",
+    );
+    write_fixture(
+        &home.join(".claude/skills/my-skill/references/guide.md"),
+        "Reference guide.\n",
+    );
+    write_fixture(
+        &home.join(".claude/commands/deploy.md"),
+        "---\ndescription: Deploy app\n---\n\nRun deploy.\n",
+    );
+    write_fixture(
+        &home.join(".claude/agents/reviewer.md"),
+        "---\ndescription: Code reviewer\n---\n\nReview changes.\n",
+    );
+    write_fixture(
+        &home.join(".claude.json"),
+        r#"{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_TOKEN": "ghp_fake000000000000"
+      }
+    }
+  }
+}"#,
+    );
+    write_fixture(
+        &home.join(".claude/settings.json"),
+        r#"{
+  "model": "sonnet",
+  "env": {
+    "OPENAI_API_KEY": "sk-fake-000000000000"
+  },
+  "permissions": {
+    "defaultMode": "auto",
+    "allow": ["Bash(git status*)"],
+    "ask": ["Bash(git push *)"],
+    "deny": ["Read(~/.claude.json)"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "node guard.js", "timeout": 30 },
+          { "type": "command", "command": "bash ~/.claude/hooks/sync.sh" }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "bash ~/.claude/hooks/push.sh" }
+        ]
+      }
+    ]
+  }
+}"#,
+    );
+
+    // agy fixtures
+    write_fixture(
+        &home.join(".gemini/config/AGENTS.md"),
+        "# Workspace Rules\n\nFollow agy guidelines.\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/rules/agy-style.md"),
+        "---\ntrigger: model_decision\ndescription: Style guide\npaths:\n  - \"**/*.ts\"\n---\n\n# Style\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/skills/agy-skill/SKILL.md"),
+        "---\nname: agy-skill\n---\n\nAgy skill.\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/mcp_config.json"),
+        r#"{
+  "mcpServers": {
+    "docs": {
+      "url": "https://mcp.example.com/sse",
+      "type": "sse"
+    }
+  }
+}"#,
+    );
+    write_fixture(
+        &home.join(".gemini/config/hooks.json"),
+        r#"{
+  "agy-lint": {
+    "PostToolUse": [
+      {
+        "matcher": "write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          { "type": "command", "command": "node post-edit.js" }
+        ]
+      }
+    ]
+  },
+  "legacy-push": {
+    "Stop": [
+      { "type": "command", "command": "bash push.sh" }
+    ]
+  }
+}"#,
+    );
+    write_fixture(
+        &home.join(".gemini/config/config.json"),
+        r#"{
+  "theme": "dark"
+}"#,
+    );
+
+    let mut child = daemon_cmd(home)
+        .arg("import")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn zaino-daemon import");
+
+    {
+        let stdin = child.stdin.as_mut().expect("open stdin");
+        stdin.write_all(b"y\ny\n").expect("write confirmations");
+    }
+
+    let output = child.wait_with_output().expect("wait for import");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "import failed: {stderr}");
+    assert!(stderr.contains("GITHUB_TOKEN"));
+    assert!(stderr.contains("OPENAI_API_KEY"));
+
+    let store_root = home.join(".zaino");
+    let store =
+        load_store(&StoreRoot::new(store_root.clone())).expect("imported Store must load cleanly");
+
+    // Root rules + legacy comment conversions
+    let claude_rule =
+        fs::read_to_string(store_root.join("rules/claude.md")).expect("read claude.md");
+    assert!(claude_rule.contains("<!-- harness: claude -->"));
+    assert!(claude_rule.contains("<!-- role: orchestrator -->"));
+    assert!(!claude_rule.contains("<!-- claude-only -->"));
+    assert!(!claude_rule.contains("<!-- orchestrator -->"));
+
+    // agy topic rule had `trigger` stripped
+    let agy_style =
+        fs::read_to_string(store_root.join("rules/agy-style.md")).expect("read agy-style.md");
+    let agy_doc = parse_markdown_document(&agy_style).expect("parse agy-style.md");
+    assert!(!agy_doc.frontmatter.contains_key("trigger"));
+    assert_eq!(
+        agy_doc
+            .frontmatter
+            .get_string("description")
+            .expect("desc")
+            .as_deref(),
+        Some("Style guide")
+    );
+
+    // Skill supporting files copied
+    assert!(
+        store_root
+            .join("skills/my-skill/references/guide.md")
+            .is_file()
+    );
+    assert!(store_root.join("skills/agy-skill/SKILL.md").is_file());
+
+    // Claude commands and agents tagged with harnesses: [claude]
+    let deploy_cmd = store
+        .markdown
+        .commands
+        .iter()
+        .find(|c| c.name == "deploy")
+        .expect("deploy cmd");
+    assert_eq!(
+        deploy_cmd.doc.routing.harnesses.as_deref(),
+        Some(&["claude".to_owned()][..])
+    );
+    let reviewer_agent = store
+        .markdown
+        .agents
+        .iter()
+        .find(|a| a.name == "reviewer")
+        .expect("reviewer agent");
+    assert_eq!(
+        reviewer_agent.doc.routing.harnesses.as_deref(),
+        Some(&["claude".to_owned()][..])
+    );
+
+    // Secrets replaced with ${VAR} and raw values never written
+    let github_mcp_raw =
+        fs::read_to_string(store_root.join("mcp/github.toml")).expect("read github.toml");
+    assert!(!github_mcp_raw.contains("ghp_fake000000000000"));
+    assert!(github_mcp_raw.contains("${GITHUB_TOKEN}"));
+
+    let settings_raw =
+        fs::read_to_string(store_root.join("settings.toml")).expect("read settings.toml");
+    assert!(!settings_raw.contains("sk-fake-000000000000"));
+    assert!(settings_raw.contains("${OPENAI_API_KEY}"));
+
+    // Permissions imported
+    let policy = store
+        .structured
+        .policies
+        .iter()
+        .find(|p| p.id == "imported")
+        .expect("imported policy");
+    assert_eq!(policy.mode, PolicyMode::Auto);
+    assert_eq!(policy.allow, vec!["Bash(git status*)"]);
+
+    // Legacy sync.sh / push.sh hooks skipped; real hooks imported with abstract tool mapping
+    assert_eq!(store.structured.hooks.len(), 2);
+    assert!(
+        store
+            .structured
+            .hooks
+            .iter()
+            .any(|h| h.event == HookEvent::PreToolUse
+                && h.matcher == Some(zaino_config::HookMatcher::Tool(HookTool::Shell)))
+    );
+    assert!(
+        store
+            .structured
+            .hooks
+            .iter()
+            .any(|h| h.event == HookEvent::PostToolUse
+                && h.matcher == Some(zaino_config::HookMatcher::Tool(HookTool::Edit)))
+    );
+}
+
+#[test]
+fn declined_and_non_interactive_secrets_are_never_written_to_store() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path();
+
+    write_fixture(
+        &home.join(".claude.json"),
+        r#"{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "server-github"],
+      "env": {
+        "GITHUB_TOKEN": "ghp_neverwrite000000"
+      }
+    }
+  }
+}"#,
+    );
+
+    // 1. Declined interactively ("n\n")
+    let mut child = daemon_cmd(home)
+        .arg("import")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn import");
+    {
+        let stdin = child.stdin.as_mut().expect("open stdin");
+        stdin.write_all(b"n\n").expect("decline secret");
+    }
+    let out_declined = child.wait_with_output().expect("wait");
+    assert!(out_declined.status.success());
+    let mcp_declined =
+        fs::read_to_string(home.join(".zaino/mcp/github.toml")).expect("read github.toml");
+    assert!(!mcp_declined.contains("ghp_neverwrite000000"));
+    assert!(!mcp_declined.contains("GITHUB_TOKEN"));
+
+    // 2. Non-interactive flag
+    let out_non_int = daemon_cmd(home)
+        .args(["import", "--non-interactive"])
+        .output()
+        .expect("run --non-interactive");
+    assert!(out_non_int.status.success());
+    let mcp_non_int =
+        fs::read_to_string(home.join(".zaino/mcp/github.toml")).expect("read github.toml");
+    assert!(!mcp_non_int.contains("ghp_neverwrite000000"));
+    assert!(!mcp_non_int.contains("GITHUB_TOKEN"));
+}
+
+#[test]
+fn single_file_import_cli_and_library_api_work_for_native_files() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path();
+
+    let cmd_file = home.join(".claude/commands/solo.md");
+    write_fixture(
+        &cmd_file,
+        "<!-- claude-only -->\nSolo command.\n<!-- /claude-only -->\n",
+    );
+
+    let output = daemon_cmd(home)
+        .args([
+            "import",
+            cmd_file.to_str().expect("utf8 path"),
+            "--non-interactive",
+        ])
+        .output()
+        .expect("run single-file import");
+    assert!(
+        output.status.success(),
+        "single-file import failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let imported_cmd =
+        fs::read_to_string(home.join(".zaino/commands/solo.md")).expect("read solo.md");
+    let doc = parse_markdown_document(&imported_cmd).expect("parse solo.md");
+    assert_eq!(
+        doc.routing.harnesses.as_deref(),
+        Some(&["claude".to_owned()][..])
+    );
+    assert!(doc.body.contains("<!-- harness: claude -->"));
+
+    // Reusable library API (`import_path`) with ScriptedSecretPrompter
+    let mcp_file = home.join(".gemini/config/mcp_config.json");
+    write_fixture(
+        &mcp_file,
+        r#"{
+  "mcpServers": {
+    "remote": {
+      "url": "https://api.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer secret_token_12345"
+      }
+    }
+  }
+}"#,
+    );
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.to_path_buf()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+    })
+    .expect("resolve paths");
+
+    let mut prompter =
+        ScriptedSecretPrompter::new([SecretDecision::ReplaceWithVar("CUSTOM_MCP_AUTH".to_owned())]);
+    let report = import_path(&paths, &mcp_file, &mut prompter).expect("library import_path");
+    assert_eq!(report.replaced_secrets.len(), 1);
+
+    let remote_toml =
+        fs::read_to_string(home.join(".zaino/mcp/remote.toml")).expect("read remote.toml");
+    assert!(!remote_toml.contains("secret_token_12345"));
+    assert!(remote_toml.contains("Bearer ${CUSTOM_MCP_AUTH}"));
+}

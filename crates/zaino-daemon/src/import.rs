@@ -1,0 +1,517 @@
+//! Native Claude Code and `agy` configuration import into the plain-text Store.
+
+mod markdown;
+mod structured;
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+use zaino_config::{FrontmatterError, StoreError, init_store, is_valid_var_name};
+use zaino_harness::{
+    FilePermissions, Harness, MarkdownImportOptions, NativeTargetKind, classify_native_path,
+    convert_markdown_for_store,
+};
+
+use crate::generate::atomic_write::write_bytes_atomic;
+use crate::paths::DaemonPaths;
+
+use markdown::{import_all_markdown, import_single_skill_file, read_utf8};
+use structured::{
+    import_agy_hooks_file, import_agy_mcp_file, import_agy_settings_file, import_all_structured,
+    import_claude_mcp_file, import_claude_settings_file,
+};
+
+/// Candidate secret value detected in a native structured config file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretCandidate {
+    /// Native source file path where the secret candidate was found.
+    pub source_path: PathBuf,
+    /// Structured field path (for example `mcpServers.github.env.GITHUB_TOKEN`).
+    pub field_path: String,
+    /// Suggested POSIX environment variable name.
+    pub suggested_var: String,
+    /// Redacted preview for terminal display without revealing the full credential.
+    pub redacted_preview: String,
+}
+
+/// User or automated decision for a detected secret candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretDecision {
+    /// Replace the raw credential with `${VAR_NAME}` in the Store.
+    ReplaceWithVar(String),
+    /// Omit the secret field/entry so the raw credential is never written to the Store.
+    Skip,
+}
+
+/// Confirmation boundary for handling secret-like values during `import`.
+pub trait SecretPrompter {
+    /// Decides whether to replace a detected secret candidate with `${VAR}` or omit it.
+    fn confirm_secret(
+        &mut self,
+        candidate: &SecretCandidate,
+    ) -> Result<SecretDecision, ImportError>;
+}
+
+/// Non-interactive prompter that never reads stdin and safely omits every secret candidate.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NonInteractiveSecretPrompter;
+
+impl SecretPrompter for NonInteractiveSecretPrompter {
+    fn confirm_secret(
+        &mut self,
+        _candidate: &SecretCandidate,
+    ) -> Result<SecretDecision, ImportError> {
+        Ok(SecretDecision::Skip)
+    }
+}
+
+/// Interactive terminal prompter backed by explicit `BufRead` and `Write` streams.
+pub struct TerminalSecretPrompter<'a, R: ?Sized, W: ?Sized> {
+    reader: &'a mut R,
+    writer: &'a mut W,
+}
+
+impl<'a, R, W> TerminalSecretPrompter<'a, R, W>
+where
+    R: BufRead + ?Sized,
+    W: Write + ?Sized,
+{
+    /// Creates a prompter reading answers from `reader` and writing prompts to `writer`.
+    pub fn new(reader: &'a mut R, writer: &'a mut W) -> Self {
+        Self { reader, writer }
+    }
+}
+
+impl<R, W> SecretPrompter for TerminalSecretPrompter<'_, R, W>
+where
+    R: BufRead + ?Sized,
+    W: Write + ?Sized,
+{
+    fn confirm_secret(
+        &mut self,
+        candidate: &SecretCandidate,
+    ) -> Result<SecretDecision, ImportError> {
+        writeln!(
+            self.writer,
+            "Secret-like value detected in {} ({}): {}",
+            candidate.source_path.display(),
+            candidate.field_path,
+            candidate.redacted_preview
+        )
+        .map_err(ImportError::PromptIo)?;
+        write!(
+            self.writer,
+            "Replace with ${{{}}}? [y/N/VAR_NAME]: ",
+            candidate.suggested_var
+        )
+        .map_err(ImportError::PromptIo)?;
+        self.writer.flush().map_err(ImportError::PromptIo)?;
+
+        let mut line = String::new();
+        self.reader
+            .read_line(&mut line)
+            .map_err(ImportError::PromptIo)?;
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+            Ok(SecretDecision::ReplaceWithVar(
+                candidate.suggested_var.clone(),
+            ))
+        } else if !trimmed.eq_ignore_ascii_case("n")
+            && !trimmed.eq_ignore_ascii_case("no")
+            && !trimmed.is_empty()
+            && is_valid_var_name(trimmed)
+        {
+            Ok(SecretDecision::ReplaceWithVar(trimmed.to_owned()))
+        } else {
+            Ok(SecretDecision::Skip)
+        }
+    }
+}
+
+/// Deterministic scripted prompter for automated tests of the `import` library API.
+#[derive(Debug, Default, Clone)]
+pub struct ScriptedSecretPrompter {
+    decisions: VecDeque<SecretDecision>,
+}
+
+impl ScriptedSecretPrompter {
+    /// Creates a prompter that returns `decisions` in order, falling back to `Skip`.
+    pub fn new<I>(decisions: I) -> Self
+    where
+        I: IntoIterator<Item = SecretDecision>,
+    {
+        Self {
+            decisions: decisions.into_iter().collect(),
+        }
+    }
+}
+
+impl SecretPrompter for ScriptedSecretPrompter {
+    fn confirm_secret(
+        &mut self,
+        _candidate: &SecretCandidate,
+    ) -> Result<SecretDecision, ImportError> {
+        Ok(self.decisions.pop_front().unwrap_or(SecretDecision::Skip))
+    }
+}
+
+/// Record of a secret replaced with `${VAR}` during `import`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedSecret {
+    /// Structured field path where replacement occurred.
+    pub field_path: String,
+    /// Environment variable name referenced as `${VAR}`.
+    pub var_name: String,
+}
+
+/// Record of a secret omitted during `import` so raw credentials never enter the Store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedSecret {
+    /// Native source file path.
+    pub source_path: PathBuf,
+    /// Structured field path that was omitted.
+    pub field_path: String,
+}
+
+/// Summary report returned by [`run_import`] and [`import_path`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    /// Store files written or updated during this import run.
+    pub imported_files: Vec<PathBuf>,
+    /// Legacy git-sync hook commands (`sync.sh`, `push.sh`) skipped during import.
+    pub skipped_legacy_hooks: Vec<String>,
+    /// Secrets confirmed and replaced with `${VAR}` references.
+    pub replaced_secrets: Vec<ReplacedSecret>,
+    /// Secrets declined or skipped in non-interactive mode (never written to the Store).
+    pub skipped_secrets: Vec<SkippedSecret>,
+    /// Non-fatal warnings encountered while importing native files.
+    pub warnings: Vec<String>,
+}
+
+/// Errors returned by `zaino-daemon import` and [`import_path`].
+#[derive(Debug, Error)]
+pub enum ImportError {
+    /// Initializing the Store directories failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Normalizing or rendering Markdown frontmatter failed.
+    #[error(transparent)]
+    Frontmatter(#[from] FrontmatterError),
+    /// Reading a native directory failed.
+    #[error("failed to read directory `{path}`: {source}")]
+    ReadDir {
+        /// Directory path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Reading a native source file failed.
+    #[error("failed to read file `{path}`: {source}")]
+    ReadFile {
+        /// File path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Writing a Store target file failed.
+    #[error("failed to write Store file `{path}`: {source}")]
+    WriteFile {
+        /// Target Store path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Creating a Store parent directory failed.
+    #[error("failed to create directory `{path}`: {source}")]
+    CreateDir {
+        /// Directory path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Parsing a native JSON config file failed.
+    #[error("failed to parse JSON in `{path}`: {source}")]
+    ParseJson {
+        /// JSON file path.
+        path: PathBuf,
+        /// Underlying `serde_json` error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// Serializing a Store TOML file failed.
+    #[error("failed to serialize TOML for `{path}`: {source}")]
+    SerializeToml {
+        /// Target TOML file path.
+        path: PathBuf,
+        /// Underlying toml error.
+        #[source]
+        source: toml::ser::Error,
+    },
+    /// Interactive prompt I/O failed.
+    #[error("failed to read or write secret confirmation prompt: {0}")]
+    PromptIo(#[source] std::io::Error),
+    /// A prompter supplied an invalid POSIX variable name for `${VAR}` replacement.
+    #[error("invalid environment variable name `{name}` for ${{VAR}} replacement")]
+    InvalidVarName {
+        /// Invalid variable name.
+        name: String,
+    },
+    /// Single-file import path does not exist or is not a file.
+    #[error("import path `{path}` does not exist or is not a file")]
+    MissingSourceFile {
+        /// Requested path.
+        path: PathBuf,
+    },
+    /// Single-file import path is outside known native locations and is not a Markdown rule.
+    #[error("unsupported single-file import path `{path}`")]
+    UnsupportedSingleFile {
+        /// Requested path.
+        path: PathBuf,
+    },
+}
+
+/// Imports all existing native Claude Code and `agy` Agent config into the Store.
+pub fn run_import(
+    paths: &DaemonPaths,
+    prompter: &mut dyn SecretPrompter,
+) -> Result<ImportReport, ImportError> {
+    init_store(paths.store_root())?;
+    let store_root = paths.store_root().as_path();
+    let home_dir = paths.home_dir();
+    let mut report = ImportReport::default();
+
+    import_all_markdown(home_dir, store_root, &mut report)?;
+    import_all_structured(home_dir, store_root, prompter, &mut report)?;
+
+    Ok(report)
+}
+
+/// Imports a single native file into the Store (`zaino-daemon import <path>` and Drift Adopt).
+pub fn import_path(
+    paths: &DaemonPaths,
+    file_path: &Path,
+    prompter: &mut dyn SecretPrompter,
+) -> Result<ImportReport, ImportError> {
+    init_store(paths.store_root())?;
+    let abs_path = resolve_input_path(file_path)?;
+    if !abs_path.is_file() {
+        return Err(ImportError::MissingSourceFile { path: abs_path });
+    }
+
+    let store_root = paths.store_root().as_path();
+    let mut report = ImportReport::default();
+
+    match classify_native_path(paths.home_dir(), &abs_path) {
+        Some(NativeTargetKind::ClaudeRootRule) => {
+            import_single_markdown(
+                &abs_path,
+                &store_root.join("rules").join("claude.md"),
+                MarkdownImportOptions {
+                    harness: Harness::Claude,
+                    is_root: true,
+                    tag_claude_only: false,
+                    force_harness_tag: None,
+                },
+                &mut report,
+            )?;
+        }
+        Some(NativeTargetKind::AgyRootRule) => {
+            import_single_markdown(
+                &abs_path,
+                &store_root.join("rules").join("agents.md"),
+                MarkdownImportOptions {
+                    harness: Harness::Agy,
+                    is_root: true,
+                    tag_claude_only: false,
+                    force_harness_tag: None,
+                },
+                &mut report,
+            )?;
+        }
+        Some(NativeTargetKind::ClaudeTopicRule { file_name }) => {
+            import_single_markdown(
+                &abs_path,
+                &store_root.join("rules").join(file_name),
+                MarkdownImportOptions {
+                    harness: Harness::Claude,
+                    is_root: false,
+                    tag_claude_only: false,
+                    force_harness_tag: None,
+                },
+                &mut report,
+            )?;
+        }
+        Some(NativeTargetKind::AgyTopicRule { file_name }) => {
+            import_single_markdown(
+                &abs_path,
+                &store_root.join("rules").join(file_name),
+                MarkdownImportOptions {
+                    harness: Harness::Agy,
+                    is_root: false,
+                    tag_claude_only: false,
+                    force_harness_tag: None,
+                },
+                &mut report,
+            )?;
+        }
+        Some(NativeTargetKind::ClaudeSkill {
+            skill_name,
+            rel_path,
+        }) => {
+            import_single_skill_file(
+                &abs_path,
+                &skill_name,
+                &rel_path,
+                Harness::Claude,
+                store_root,
+                &mut report,
+            )?;
+        }
+        Some(NativeTargetKind::AgySkill {
+            skill_name,
+            rel_path,
+        }) => {
+            import_single_skill_file(
+                &abs_path,
+                &skill_name,
+                &rel_path,
+                Harness::Agy,
+                store_root,
+                &mut report,
+            )?;
+        }
+        Some(NativeTargetKind::ClaudeCommand { file_name }) => {
+            import_single_markdown(
+                &abs_path,
+                &store_root.join("commands").join(file_name),
+                MarkdownImportOptions {
+                    harness: Harness::Claude,
+                    is_root: false,
+                    tag_claude_only: true,
+                    force_harness_tag: None,
+                },
+                &mut report,
+            )?;
+        }
+        Some(NativeTargetKind::ClaudeAgent { file_name }) => {
+            import_single_markdown(
+                &abs_path,
+                &store_root.join("agents").join(file_name),
+                MarkdownImportOptions {
+                    harness: Harness::Claude,
+                    is_root: false,
+                    tag_claude_only: true,
+                    force_harness_tag: None,
+                },
+                &mut report,
+            )?;
+        }
+        Some(NativeTargetKind::ClaudeMcpConfig) => {
+            import_claude_mcp_file(&abs_path, store_root, prompter, &mut report)?;
+        }
+        Some(NativeTargetKind::AgyMcpConfig) => {
+            import_agy_mcp_file(&abs_path, store_root, prompter, &mut report)?;
+        }
+        Some(NativeTargetKind::ClaudeSettings) => {
+            import_claude_settings_file(&abs_path, store_root, prompter, &mut report)?;
+        }
+        Some(NativeTargetKind::AgyHooks) => {
+            import_agy_hooks_file(&abs_path, store_root, prompter, &mut report)?;
+        }
+        Some(NativeTargetKind::AgySettings) => {
+            import_agy_settings_file(&abs_path, store_root, prompter, &mut report)?;
+        }
+        None => {
+            import_unclassified_markdown(&abs_path, store_root, &mut report)?;
+        }
+    }
+
+    Ok(report)
+}
+
+fn import_single_markdown(
+    src_path: &Path,
+    dest_path: &Path,
+    opts: MarkdownImportOptions,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    let raw = read_utf8(src_path)?;
+    let converted = convert_markdown_for_store(&raw, opts)?;
+    write_store_file(dest_path, converted.as_bytes(), report)
+}
+
+fn import_unclassified_markdown(
+    src_path: &Path,
+    store_root: &Path,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    let Some(file_name) = src_path.file_name().and_then(|s| s.to_str()) else {
+        return Err(ImportError::UnsupportedSingleFile {
+            path: src_path.to_path_buf(),
+        });
+    };
+    if !Path::new(file_name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return Err(ImportError::UnsupportedSingleFile {
+            path: src_path.to_path_buf(),
+        });
+    }
+    let (target_name, is_root) = match file_name {
+        "CLAUDE.md" => ("claude.md".to_owned(), true),
+        "AGENTS.md" => ("agents.md".to_owned(), true),
+        other => (other.to_owned(), false),
+    };
+    import_single_markdown(
+        src_path,
+        &store_root.join("rules").join(target_name),
+        MarkdownImportOptions {
+            harness: Harness::Claude,
+            is_root,
+            tag_claude_only: false,
+            force_harness_tag: None,
+        },
+        report,
+    )
+}
+
+fn resolve_input_path(path: &Path) -> Result<PathBuf, ImportError> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir().map_err(|source| ImportError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(cwd.join(path))
+    }
+}
+
+pub(super) fn write_store_file(
+    path: &Path,
+    contents: &[u8],
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| ImportError::CreateDir {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    write_bytes_atomic(path, contents, FilePermissions::Default).map_err(|source| {
+        ImportError::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    report.imported_files.push(path.to_path_buf());
+    Ok(())
+}

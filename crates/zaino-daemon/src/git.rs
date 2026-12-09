@@ -130,6 +130,7 @@ where
     let mut cmd = Command::new("git");
     cmd.args(&arg_list)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // English stderr: cache.rs matches git error text to detect a clean not-found.
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

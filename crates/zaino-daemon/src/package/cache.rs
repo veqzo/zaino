@@ -127,9 +127,7 @@ fn rev_parse_commit(cache_dir: &Path, rev: &str) -> Result<Option<String>, Packa
         ],
         quiet_miss,
     )?;
-    Ok(found
-        .map(|out| out.stdout_lossy().trim().to_owned())
-        .filter(|sha| !sha.is_empty()))
+    Ok(found.map(|out| out.stdout_lossy().trim().to_owned()))
 }
 
 /// Resolves `git_ref` (or the repository's default branch) to `(resolved_ref, commit_sha)`.

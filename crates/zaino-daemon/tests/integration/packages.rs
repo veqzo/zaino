@@ -582,6 +582,46 @@ fn package_add_rejects_an_oversized_upstream_blob() {
 }
 
 #[test]
+fn package_add_rolls_back_earlier_skills_when_a_later_read_fails() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("partial-pack");
+    fixture.write_file(
+        "skills/first/SKILL.md",
+        "---\nname: first\ndescription: First\n---\n\nbody\n",
+    );
+    fixture.write_file(
+        "skills/second/SKILL.md",
+        "---\nname: second\ndescription: Second\n---\n\nbody\n",
+    );
+    fs::create_dir_all(fixture.work_dir.join("skills/second")).expect("create second dir");
+    fs::write(
+        fixture.work_dir.join("skills/second/too-big.bin"),
+        vec![b'x'; 5 * 1024 * 1024 + 1],
+    )
+    .expect("write oversized file");
+    fixture.commit_and_push("v1");
+
+    let out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(!out.status.success());
+    assert!(
+        !home.path().join(".zaino/skills/first").exists(),
+        "first skill must be rolled back"
+    );
+    assert!(
+        !home
+            .path()
+            .join(".zaino/packages/partial-pack.toml")
+            .exists(),
+        "manifest must not be written"
+    );
+}
+
+#[test]
 fn package_remove_after_update_refuses_local_edits_without_force() {
     let home = TempDir::new().expect("create home dir");
     init_daemon(&home);

@@ -4,8 +4,8 @@ mod cache;
 mod merge;
 mod patches;
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use zaino_config::{
@@ -16,9 +16,9 @@ use zaino_config::{
 use zaino_harness::FilePermissions;
 
 use self::cache::{
-    checkout_cache_commit, content_hash, discover_skills, ensure_not_symlink, read_dir_files,
-    reject_option_like, resolve_skill_license, resolve_target_commit, select_skills,
-    store_skills_root, sync_cache_repo, write_tree_files,
+    DiscoveredSkill, checkout_cache_commit, content_hash, discover_skills, ensure_not_symlink,
+    read_dir_files, reject_option_like, resolve_skill_license, resolve_target_commit,
+    select_skills, store_skills_root, sync_cache_repo, write_tree_files,
 };
 use self::merge::{StagedSkillMerge, apply_staged_skill_trees, stage_package_merge};
 use self::patches::{read_existing_patch_summaries, sync_package_patches};
@@ -423,36 +423,19 @@ pub fn add_package(
     let mut skipped_symlinks = Vec::new();
 
     for skill in &selected {
-        let src_dir = if skill.upstream_path == "." {
-            cache_root.clone()
-        } else {
-            cache_root.join(&skill.upstream_path)
-        };
-        let src_dir = std::fs::canonicalize(&src_dir).map_err(|source| PackageError::Io {
-            path: src_dir.clone(),
-            source,
-        })?;
-        let read = read_dir_files(&src_dir, std::slice::from_ref(&cache_root))?;
-        let mut files = read.files;
+        let (package_skill, files, skipped) =
+            match prepare_skill(&cache_root, skill, &mut detected_licenses) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    rollback_written(&written_dirs);
+                    return Err(err);
+                }
+            };
         skipped_symlinks.extend(
-            read.skipped_symlinks
+            skipped
                 .into_iter()
                 .map(|path| format!("{}/{path}", skill.local_name)),
         );
-        let license_info = resolve_skill_license(&src_dir, &cache_root)?;
-
-        let (license_file, license_from_root) = match license_info {
-            Some(resolved) => {
-                detected_licenses.insert(resolved.label);
-                files
-                    .entry(PathBuf::from(&resolved.file_name))
-                    .or_insert(resolved.bytes);
-                (Some(resolved.file_name), resolved.from_root)
-            }
-            None => (None, false),
-        };
-
-        let content_hash = Some(content_hash(&files));
 
         let dest_dir = paths
             .store_root()
@@ -460,25 +443,12 @@ pub fn add_package(
             .join("skills")
             .join(&skill.local_name);
         if let Err(err) = write_tree_files(&dest_dir, &files) {
-            for dir in written_dirs {
-                if let Err(rm_err) = std::fs::remove_dir_all(&dir) {
-                    tracing::debug!(?rm_err, path = %dir.display(), "rollback remove failed");
-                }
-            }
-            if let Err(rm_err) = std::fs::remove_dir_all(&dest_dir) {
-                tracing::debug!(?rm_err, path = %dest_dir.display(), "rollback remove failed");
-            }
+            rollback_written(&written_dirs);
+            rollback_dir(&dest_dir);
             return Err(err);
         }
         written_dirs.push(dest_dir);
-
-        manifest_skills.push(PackageSkill {
-            name: skill.local_name.clone(),
-            upstream_path: skill.upstream_path.clone(),
-            license_file,
-            license_from_root,
-            content_hash,
-        });
+        manifest_skills.push(package_skill);
     }
 
     let license = if detected_licenses.is_empty() {
@@ -513,13 +483,62 @@ pub fn add_package(
     })
 }
 
+/// Reads one selected skill from the cache checkout and prepares its manifest entry.
+fn prepare_skill(
+    cache_root: &Path,
+    skill: &DiscoveredSkill,
+    detected_licenses: &mut BTreeSet<String>,
+) -> Result<(PackageSkill, BTreeMap<PathBuf, Vec<u8>>, Vec<String>), PackageError> {
+    let src_dir = if skill.upstream_path == "." {
+        cache_root.to_path_buf()
+    } else {
+        cache_root.join(&skill.upstream_path)
+    };
+    let src_dir = std::fs::canonicalize(&src_dir).map_err(|source| PackageError::Io {
+        path: src_dir.clone(),
+        source,
+    })?;
+    let read = read_dir_files(&src_dir, &[cache_root.to_path_buf()])?;
+    let mut files = read.files;
+    let license_info = resolve_skill_license(&src_dir, cache_root)?;
+
+    let (license_file, license_from_root) = match license_info {
+        Some(resolved) => {
+            detected_licenses.insert(resolved.label);
+            files
+                .entry(PathBuf::from(&resolved.file_name))
+                .or_insert(resolved.bytes);
+            (Some(resolved.file_name), resolved.from_root)
+        }
+        None => (None, false),
+    };
+
+    let package_skill = PackageSkill {
+        name: skill.local_name.clone(),
+        upstream_path: skill.upstream_path.clone(),
+        license_file,
+        license_from_root,
+        content_hash: Some(content_hash(&files)),
+    };
+    Ok((package_skill, files, read.skipped_symlinks))
+}
+
+/// Removes skill directories written before a failed add.
+fn rollback_written(written_dirs: &[PathBuf]) {
+    for dir in written_dirs {
+        rollback_dir(dir);
+    }
+}
+
+fn rollback_dir(dir: &Path) {
+    if let Err(err) = std::fs::remove_dir_all(dir) {
+        tracing::debug!(?err, path = %dir.display(), "add rollback remove failed");
+    }
+}
+
 /// Removes everything `add_package` wrote after a failure past the first write.
 fn rollback_add(store_root: &StoreRoot, manifest: &PackageManifest, written_dirs: &[PathBuf]) {
-    for dir in written_dirs {
-        if let Err(err) = std::fs::remove_dir_all(dir) {
-            tracing::debug!(?err, path = %dir.display(), "add rollback remove failed");
-        }
-    }
+    rollback_written(written_dirs);
     let manifest_path = manifest_file_path(store_root, &manifest.name);
     if let Err(err) = std::fs::remove_file(&manifest_path) {
         tracing::debug!(?err, path = %manifest_path.display(), "add rollback manifest remove failed");

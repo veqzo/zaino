@@ -28,6 +28,7 @@ pub struct ZainoShell {
     managed_daemon: Option<ManagedDaemonProcess>,
     sidebar_focus: SidebarFocus,
     retry_focus: FocusHandle,
+    retry_focus_pending: bool,
     view_rise: Tween,
 }
 
@@ -43,6 +44,7 @@ impl ZainoShell {
             managed_daemon: None,
             sidebar_focus: SidebarFocus::new(cx),
             retry_focus: cx.focus_handle(),
+            retry_focus_pending: false,
             view_rise: Tween::settled(0.0, Duration::from_millis(180), false),
         };
         shell.start_daemon_connection(cx);
@@ -77,6 +79,7 @@ impl ZainoShell {
                     Err(reason) => {
                         tracing::warn!(%reason, "zaino-daemon unavailable; entering offline state");
                         shell.connection.mark_offline(reason);
+                        shell.retry_focus_pending = true;
                     }
                 }
                 cx.notify();
@@ -100,6 +103,7 @@ impl ZainoShell {
                             shell.connection.apply_notification(&notification);
                             if was_connected && shell.connection.is_offline() {
                                 shell.client = None;
+                                shell.retry_focus_pending = true;
                                 cx.notify();
                             }
                         });
@@ -115,6 +119,17 @@ impl ZainoShell {
             }
         })
         .detach();
+    }
+
+    fn retry_daemon(&mut self, cx: &mut Context<Self>) {
+        if !self.connection.begin_retry() {
+            return;
+        }
+        self.retry_focus_pending = false;
+        self.client = None;
+        self.managed_daemon = None;
+        self.start_daemon_connection(cx);
+        cx.notify();
     }
 
     fn activate_sidebar(
@@ -244,12 +259,7 @@ impl ZainoShell {
                             })
                             .cursor_pointer()
                             .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.connection.begin_retry() {
-                                    this.start_daemon_connection(cx);
-                                    cx.notify();
-                                }
-                            }))
+                            .on_click(cx.listener(|this, _, _, cx| this.retry_daemon(cx)))
                             .child("Retry"),
                     )
             }
@@ -347,6 +357,14 @@ impl Drop for ZainoShell {
 
 impl Render for ZainoShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.connection.is_offline() && self.retry_focus_pending {
+            self.retry_focus_pending = false;
+            cx.on_next_frame(window, |this, window, cx| {
+                window.focus(&this.retry_focus, cx);
+                cx.notify();
+            });
+        }
+
         if !self.state.reduce_motion && self.view_rise.active() {
             window.request_animation_frame();
         }

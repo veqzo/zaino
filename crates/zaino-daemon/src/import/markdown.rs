@@ -10,27 +10,29 @@ use zaino_config::{
 use zaino_harness::{Harness, MarkdownImportOptions, convert_markdown_for_store};
 
 use super::{
-    ImportError, ImportReport, ReplacedSecret, SecretCandidate, SecretDecision, SecretPrompter,
-    SkippedSecret, write_store_file,
+    ImportError, ImportReport, OverwriteMode, ReplacedSecret, SecretCandidate, SecretDecision,
+    SecretPrompter, SkippedSecret, write_store_file,
 };
 
 pub(super) fn import_all_markdown(
     home_dir: &Path,
     store_root: &Path,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    import_root_rules(home_dir, store_root, prompter, report)?;
-    import_topic_rules(home_dir, store_root, prompter, report)?;
-    import_skills(home_dir, store_root, prompter, report)?;
-    import_claude_commands(home_dir, store_root, prompter, report)?;
-    import_claude_agents(home_dir, store_root, prompter, report)?;
+    import_root_rules(home_dir, store_root, overwrite, prompter, report)?;
+    import_topic_rules(home_dir, store_root, overwrite, prompter, report)?;
+    import_skills(home_dir, store_root, overwrite, prompter, report)?;
+    import_claude_commands(home_dir, store_root, overwrite, prompter, report)?;
+    import_claude_agents(home_dir, store_root, overwrite, prompter, report)?;
     Ok(())
 }
 
 fn import_root_rules(
     home_dir: &Path,
     store_root: &Path,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -57,7 +59,7 @@ fn import_root_rules(
                 },
             )?;
             let target = store_root.join("rules").join("claude.md");
-            write_store_file(&target, converted.as_bytes(), report)?;
+            write_store_file(&target, converted.as_bytes(), overwrite, report)?;
         }
         (None, Some(raw)) => {
             let converted = convert_markdown_for_store(
@@ -70,7 +72,7 @@ fn import_root_rules(
                 },
             )?;
             let target = store_root.join("rules").join("agents.md");
-            write_store_file(&target, converted.as_bytes(), report)?;
+            write_store_file(&target, converted.as_bytes(), overwrite, report)?;
         }
         (Some(c_raw), Some(a_raw)) => {
             let c_shared = convert_markdown_for_store(
@@ -93,7 +95,7 @@ fn import_root_rules(
             )?;
             if c_shared == a_shared {
                 let target = store_root.join("rules").join("root.md");
-                write_store_file(&target, c_shared.as_bytes(), report)?;
+                write_store_file(&target, c_shared.as_bytes(), overwrite, report)?;
             } else {
                 let c_tagged = convert_markdown_for_store(
                     &c_raw,
@@ -116,11 +118,13 @@ fn import_root_rules(
                 write_store_file(
                     &store_root.join("rules").join("claude.md"),
                     c_tagged.as_bytes(),
+                    overwrite,
                     report,
                 )?;
                 write_store_file(
                     &store_root.join("rules").join("agents.md"),
                     a_tagged.as_bytes(),
+                    overwrite,
                     report,
                 )?;
             }
@@ -132,6 +136,7 @@ fn import_root_rules(
 fn import_topic_rules(
     home_dir: &Path,
     store_root: &Path,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -173,6 +178,7 @@ fn import_topic_rules(
                 write_store_file(
                     &store_root.join("rules").join(&name),
                     claude_converted.as_bytes(),
+                    overwrite,
                     report,
                 )?;
             } else {
@@ -198,11 +204,13 @@ fn import_topic_rules(
                 write_store_file(
                     &store_root.join("rules").join(&name),
                     c_tagged.as_bytes(),
+                    overwrite,
                     report,
                 )?;
                 write_store_file(
                     &store_root.join("rules").join(&agy_name),
                     a_tagged.as_bytes(),
+                    overwrite,
                     report,
                 )?;
             }
@@ -210,6 +218,7 @@ fn import_topic_rules(
             write_store_file(
                 &store_root.join("rules").join(&name),
                 agy_converted.as_bytes(),
+                overwrite,
                 report,
             )?;
         }
@@ -219,6 +228,7 @@ fn import_topic_rules(
         write_store_file(
             &store_root.join("rules").join(&name),
             converted.as_bytes(),
+            overwrite,
             report,
         )?;
     }
@@ -229,6 +239,7 @@ fn import_topic_rules(
 fn import_skills(
     home_dir: &Path,
     store_root: &Path,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -245,6 +256,7 @@ fn import_skills(
                     &c_files,
                     &store_root.join("skills").join(name),
                     None,
+                    overwrite,
                     prompter,
                     report,
                 )?;
@@ -254,6 +266,7 @@ fn import_skills(
                     &c_files,
                     &store_root.join("skills").join(name),
                     Some(Harness::Claude),
+                    overwrite,
                     prompter,
                     report,
                 )?;
@@ -262,6 +275,7 @@ fn import_skills(
                     &a_files,
                     &store_root.join("skills").join(format!("{name}-agy")),
                     Some(Harness::Agy),
+                    overwrite,
                     prompter,
                     report,
                 )?;
@@ -272,6 +286,7 @@ fn import_skills(
                 &c_files,
                 &store_root.join("skills").join(name),
                 None,
+                overwrite,
                 prompter,
                 report,
             )?;
@@ -286,6 +301,7 @@ fn import_skills(
                 &a_files,
                 &store_root.join("skills").join(name),
                 None,
+                overwrite,
                 prompter,
                 report,
             )?;
@@ -352,13 +368,18 @@ pub(super) fn import_single_skill_file(
                 force_harness_tag: None,
             },
         )?;
-        write_store_file(&target, converted.as_bytes(), report)
+        write_store_file(
+            &target,
+            converted.as_bytes(),
+            OverwriteMode::Overwrite,
+            report,
+        )
     } else {
         let bytes = fs::read(skill_src_file).map_err(|source| ImportError::ReadFile {
             path: skill_src_file.to_path_buf(),
             source,
         })?;
-        write_store_file(&target, &bytes, report)
+        write_store_file(&target, &bytes, OverwriteMode::Overwrite, report)
     }
 }
 
@@ -367,6 +388,7 @@ fn write_skill_dir(
     rel_files: &[PathBuf],
     dest_dir: &Path,
     force_harness: Option<Harness>,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -396,13 +418,13 @@ fn write_skill_dir(
                     force_harness_tag: force_harness,
                 },
             )?;
-            write_store_file(&dest_file, converted.as_bytes(), report)?;
+            write_store_file(&dest_file, converted.as_bytes(), overwrite, report)?;
         } else {
             let bytes = fs::read(&src_file).map_err(|source| ImportError::ReadFile {
                 path: src_file,
                 source,
             })?;
-            write_store_file(&dest_file, &bytes, report)?;
+            write_store_file(&dest_file, &bytes, overwrite, report)?;
         }
     }
     Ok(())
@@ -462,6 +484,7 @@ fn skills_equal(
 fn import_claude_commands(
     home_dir: &Path,
     store_root: &Path,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -480,6 +503,7 @@ fn import_claude_commands(
         write_store_file(
             &store_root.join("commands").join(&name),
             converted.as_bytes(),
+            overwrite,
             report,
         )?;
     }
@@ -489,6 +513,7 @@ fn import_claude_commands(
 fn import_claude_agents(
     home_dir: &Path,
     store_root: &Path,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -507,6 +532,7 @@ fn import_claude_agents(
         write_store_file(
             &store_root.join("agents").join(&name),
             converted.as_bytes(),
+            overwrite,
             report,
         )?;
     }

@@ -288,3 +288,104 @@ fn markdown_import_scans_secrets_in_rules_commands_agents_and_skills() {
     assert!(!rule_content.contains("sk_live_fake00000000"));
     assert!(rule_content.contains("${"));
 }
+
+#[test]
+fn full_import_skips_conflicts_merges_settings_and_rejects_unclassified_root_rules() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+
+    write_fixture(&home.join(".claude/rules/rust.md"), "# New Rust Rule\n");
+    write_fixture(
+        &home.join(".claude/settings.json"),
+        r#"{
+  "model": "sonnet",
+  "permissions": {
+    "defaultMode": "default",
+    "allow": ["Read"]
+  }
+}"#,
+    );
+
+    let paths = test_paths(&home);
+    let store_root = paths.store_root().as_path();
+    write_fixture(&store_root.join("rules/rust.md"), "# Existing Store Rule\n");
+    write_fixture(
+        &store_root.join("policies/imported.toml"),
+        "name = \"Custom\"\ndescription = \"Keep me\"\nmode = \"strict\"\n",
+    );
+    write_fixture(
+        &store_root.join("settings.toml"),
+        "default_policy = \"custom\"\n\n[claude]\ncustom_key = \"keep\"\n",
+    );
+
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter).expect("run import");
+
+    // Existing differing files must not be overwritten and must appear in conflicts.
+    assert_eq!(
+        fs::read_to_string(store_root.join("rules/rust.md")).unwrap(),
+        "# Existing Store Rule\n"
+    );
+    assert!(
+        fs::read_to_string(store_root.join("policies/imported.toml"))
+            .unwrap()
+            .contains("Keep me")
+    );
+    assert!(
+        report.conflicts.contains(&store_root.join("rules/rust.md")),
+        "conflicts: {:?}",
+        report.conflicts
+    );
+    assert!(
+        report
+            .conflicts
+            .contains(&store_root.join("policies/imported.toml")),
+        "conflicts: {:?}",
+        report.conflicts
+    );
+
+    // settings.toml must merge existing keys with imported ones.
+    let settings_text = fs::read_to_string(store_root.join("settings.toml")).unwrap();
+    assert!(settings_text.contains("default_policy = \"custom\""));
+    assert!(settings_text.contains("custom_key = \"keep\""));
+    assert!(settings_text.contains("model = \"sonnet\""));
+
+    // Single-file import <path> keeps overwriting.
+    import_path(&paths, &home.join(".claude/rules/rust.md"), &mut prompter)
+        .expect("single-file overwrite");
+    assert_eq!(
+        fs::read_to_string(store_root.join("rules/rust.md")).unwrap(),
+        "# New Rust Rule\n"
+    );
+
+    // Unclassified CLAUDE.md / AGENTS.md must be rejected.
+    let project_claude = tmp.path().join("project/CLAUDE.md");
+    let project_agents = tmp.path().join("project/AGENTS.md");
+    write_fixture(&project_claude, "# Project Claude\n");
+    write_fixture(&project_agents, "# Project Agents\n");
+    assert!(import_path(&paths, &project_claude, &mut prompter).is_err());
+    assert!(import_path(&paths, &project_agents, &mut prompter).is_err());
+    assert!(!store_root.join("rules/claude.md").exists());
+    assert!(!store_root.join("rules/agents.md").exists());
+
+    // CLI `--force` overwrites conflicts.
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+        .env("HOME", &home)
+        .env("ZAINO_HOME", &home)
+        .env("ZAINO_STORE_DIR", store_root)
+        .env("ZAINO_CONFIG_DIR", home.join("config"))
+        .env("ZAINO_DATA_DIR", home.join("data"))
+        .args(["import", "--non-interactive", "--force"])
+        .output()
+        .expect("run zaino-daemon import --force");
+    assert!(
+        status.status.success(),
+        "force import failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(
+        fs::read_to_string(store_root.join("policies/imported.toml"))
+            .unwrap()
+            .contains("Imported Policy")
+    );
+}

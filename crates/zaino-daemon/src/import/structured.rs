@@ -12,21 +12,22 @@ use zaino_harness::Harness;
 use self::hooks::import_agy_hooks_str;
 use self::mcp::{import_all_mcp, import_mcp_file};
 use self::settings::{
-    SettingsTomlFile, import_agy_settings_str, import_claude_settings_value,
-    load_existing_settings, write_settings_if_nonempty,
+    import_agy_settings_str, import_claude_settings_value, load_existing_settings,
+    write_settings_if_nonempty,
 };
 use super::markdown::read_optional_utf8;
-use super::{ImportError, ImportReport, SecretPrompter};
+use super::{ImportError, ImportReport, OverwriteMode, SecretPrompter};
 
 pub(super) fn import_all_structured(
     home_dir: &Path,
     store_root: &Path,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    import_all_mcp(home_dir, store_root, prompter, report)?;
+    import_all_mcp(home_dir, store_root, overwrite, prompter, report)?;
 
-    let mut settings_file = SettingsTomlFile::default();
+    let mut settings_file = load_existing_settings(store_root)?;
     let claude_settings_path = home_dir.join(".claude").join("settings.json");
     if let Some(raw) = read_optional_utf8(&claude_settings_path)? {
         import_claude_settings_value(
@@ -34,6 +35,7 @@ pub(super) fn import_all_structured(
             &raw,
             store_root,
             &mut settings_file,
+            overwrite,
             prompter,
             report,
         )?;
@@ -41,12 +43,19 @@ pub(super) fn import_all_structured(
 
     let agy_hooks_path = home_dir.join(".gemini").join("config").join("hooks.json");
     if let Some(raw) = read_optional_utf8(&agy_hooks_path)? {
-        import_agy_hooks_str(&agy_hooks_path, &raw, store_root, prompter, report)?;
+        import_agy_hooks_str(&agy_hooks_path, &raw, store_root, overwrite, prompter, report)?;
     }
 
     let agy_config_path = home_dir.join(".gemini").join("config").join("config.json");
     if let Some(raw) = read_optional_utf8(&agy_config_path)? {
-        import_agy_settings_str(&agy_config_path, &raw, &mut settings_file, prompter, report)?;
+        import_agy_settings_str(
+            &agy_config_path,
+            &raw,
+            &mut settings_file,
+            overwrite,
+            prompter,
+            report,
+        )?;
     }
 
     write_settings_if_nonempty(store_root, &settings_file, report)?;
@@ -87,6 +96,7 @@ pub(super) fn import_claude_settings_file(
         &raw,
         store_root,
         &mut settings_file,
+        OverwriteMode::Overwrite,
         prompter,
         report,
     )?;
@@ -103,7 +113,14 @@ pub(super) fn import_agy_hooks_file(
     let Some(raw) = read_optional_utf8(source_path)? else {
         return Ok(());
     };
-    import_agy_hooks_str(source_path, &raw, store_root, prompter, report)
+    import_agy_hooks_str(
+        source_path,
+        &raw,
+        store_root,
+        OverwriteMode::Overwrite,
+        prompter,
+        report,
+    )
 }
 
 pub(super) fn import_agy_settings_file(
@@ -117,7 +134,14 @@ pub(super) fn import_agy_settings_file(
     };
     let mut settings_file = load_existing_settings(store_root)?;
     settings_file.agy.clear();
-    import_agy_settings_str(source_path, &raw, &mut settings_file, prompter, report)?;
+    import_agy_settings_str(
+        source_path,
+        &raw,
+        &mut settings_file,
+        OverwriteMode::Overwrite,
+        prompter,
+        report,
+    )?;
     write_settings_if_nonempty(store_root, &settings_file, report)?;
     Ok(())
 }

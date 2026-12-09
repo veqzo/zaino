@@ -20,6 +20,7 @@ pub use identity::{
 pub use import::{
     ImportError, ImportReport, NonInteractiveSecretPrompter, ReplacedSecret, SecretCandidate,
     SecretDecision, SecretPrompter, SkippedSecret, TerminalSecretPrompter, import_path, run_import,
+    run_import_with_options,
 };
 pub use package::{
     PackageAddOptions, PackageAddReport, PackageError, PackageListEntry, PackageRemoveReport,

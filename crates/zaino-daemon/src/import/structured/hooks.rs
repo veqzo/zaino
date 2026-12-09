@@ -10,7 +10,7 @@ use zaino_config::{
 };
 use zaino_harness::{Harness, is_legacy_sync_command_text, reverse_map_hook_tool};
 
-use super::super::{ImportError, ImportReport, SecretPrompter, write_store_file};
+use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
 use super::sanitize_filename_stem;
 use super::secrets::prompt_and_replace_secret;
 
@@ -33,6 +33,7 @@ pub(super) fn import_claude_hooks(
     source_path: &Path,
     hooks_obj: &Map<String, Value>,
     store_root: &Path,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -105,7 +106,7 @@ pub(super) fn import_claude_hooks(
                         path: target.clone(),
                         source,
                     })?;
-                write_store_file(&target, rendered.as_bytes(), report)?;
+                write_store_file(&target, rendered.as_bytes(), overwrite, report)?;
             }
         }
     }
@@ -116,6 +117,7 @@ pub(super) fn import_agy_hooks_str(
     source_path: &Path,
     raw: &str,
     store_root: &Path,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -167,6 +169,7 @@ pub(super) fn import_agy_hooks_str(
                             event,
                             raw_matcher,
                             h_val,
+                            overwrite,
                             prompter,
                             report,
                         )?;
@@ -188,6 +191,7 @@ pub(super) fn import_agy_hooks_str(
                         event,
                         None,
                         item,
+                        overwrite,
                         prompter,
                         report,
                     )?;
@@ -210,6 +214,7 @@ fn write_agy_hook_handler(
     event: HookEvent,
     raw_matcher: Option<&str>,
     handler_val: &Value,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -253,7 +258,7 @@ fn write_agy_hook_handler(
         path: target.clone(),
         source,
     })?;
-    write_store_file(&target, rendered.as_bytes(), report)
+    write_store_file(&target, rendered.as_bytes(), overwrite, report)
 }
 
 fn parse_claude_hook_event(raw: &str) -> Option<HookEvent> {

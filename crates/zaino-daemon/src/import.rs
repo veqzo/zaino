@@ -159,8 +159,16 @@ pub struct ImportReport {
     pub replaced_secrets: Vec<ReplacedSecret>,
     /// Secrets declined or skipped in non-interactive mode (never written to the Store).
     pub skipped_secrets: Vec<SkippedSecret>,
+    /// Existing Store files with differing content that were skipped during non-forced import.
+    pub conflicts: Vec<PathBuf>,
     /// Non-fatal warnings encountered while importing native files.
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OverwriteMode {
+    SkipConflicts,
+    Overwrite,
 }
 
 /// Errors returned by `zaino-daemon import` and [`import_path`].
@@ -256,6 +264,14 @@ pub enum ImportError {
         /// Requested path.
         path: PathBuf,
     },
+    /// Unclassified `CLAUDE.md` or `AGENTS.md` cannot overwrite the global root rule.
+    #[error(
+        "refusing to import unclassified `{path}` over the global root rule; pass a Harness root file instead"
+    )]
+    UnclassifiedRootRule {
+        /// Requested path.
+        path: PathBuf,
+    },
 }
 
 /// Imports all existing native Claude Code and `agy` Agent config into the Store.
@@ -263,13 +279,27 @@ pub fn run_import(
     paths: &DaemonPaths,
     prompter: &mut dyn SecretPrompter,
 ) -> Result<ImportReport, ImportError> {
+    run_import_with_options(paths, false, prompter)
+}
+
+/// Imports all existing native Claude Code and `agy` Agent config into the Store, optionally overwriting conflicts.
+pub fn run_import_with_options(
+    paths: &DaemonPaths,
+    force: bool,
+    prompter: &mut dyn SecretPrompter,
+) -> Result<ImportReport, ImportError> {
     init_store(paths.store_root())?;
     let store_root = paths.store_root().as_path();
     let home_dir = paths.home_dir();
     let mut report = ImportReport::default();
+    let overwrite = if force {
+        OverwriteMode::Overwrite
+    } else {
+        OverwriteMode::SkipConflicts
+    };
 
-    import_all_markdown(home_dir, store_root, prompter, &mut report)?;
-    import_all_structured(home_dir, store_root, prompter, &mut report)?;
+    import_all_markdown(home_dir, store_root, overwrite, prompter, &mut report)?;
+    import_all_structured(home_dir, store_root, overwrite, prompter, &mut report)?;
 
     Ok(report)
 }
@@ -436,7 +466,12 @@ fn import_single_markdown(
 ) -> Result<(), ImportError> {
     let raw = sanitize_markdown_secrets(src_path, &read_utf8(src_path)?, prompter, report)?;
     let converted = convert_markdown_for_store(&raw, opts)?;
-    write_store_file(dest_path, converted.as_bytes(), report)
+    write_store_file(
+        dest_path,
+        converted.as_bytes(),
+        OverwriteMode::Overwrite,
+        report,
+    )
 }
 
 fn import_unclassified_markdown(
@@ -458,17 +493,17 @@ fn import_unclassified_markdown(
             path: src_path.to_path_buf(),
         });
     }
-    let (target_name, is_root) = match file_name {
-        "CLAUDE.md" => ("claude.md".to_owned(), true),
-        "AGENTS.md" => ("agents.md".to_owned(), true),
-        other => (other.to_owned(), false),
-    };
+    if file_name.eq_ignore_ascii_case("CLAUDE.md") || file_name.eq_ignore_ascii_case("AGENTS.md") {
+        return Err(ImportError::UnclassifiedRootRule {
+            path: src_path.to_path_buf(),
+        });
+    }
     import_single_markdown(
         src_path,
-        &store_root.join("rules").join(target_name),
+        &store_root.join("rules").join(file_name),
         MarkdownImportOptions {
             harness: Harness::Claude,
-            is_root,
+            is_root: false,
             tag_claude_only: false,
             force_harness_tag: None,
         },
@@ -520,8 +555,24 @@ fn resolve_input_path(path: &Path) -> Result<PathBuf, ImportError> {
 pub(super) fn write_store_file(
     path: &Path,
     contents: &[u8],
+    overwrite: OverwriteMode,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+    {
+        let existing = fs::read(path).map_err(|source| ImportError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if existing == contents {
+            return Ok(());
+        }
+        if overwrite == OverwriteMode::SkipConflicts {
+            report.conflicts.push(path.to_path_buf());
+            return Ok(());
+        }
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| ImportError::CreateDir {
             path: parent.to_path_buf(),

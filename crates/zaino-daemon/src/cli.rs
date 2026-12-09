@@ -17,7 +17,8 @@ use crate::identity::{
     save_local_settings,
 };
 use crate::import::{
-    ImportError, NonInteractiveSecretPrompter, TerminalSecretPrompter, import_path, run_import,
+    ImportError, NonInteractiveSecretPrompter, TerminalSecretPrompter, import_path,
+    run_import_with_options,
 };
 use crate::package::{
     PackageAddOptions, PackageError, PackageUpdateOptions, UpstreamStatus, add_package,
@@ -52,6 +53,9 @@ enum Command {
         /// Skip interactive secret confirmation prompts (omits detected secrets safely).
         #[arg(long)]
         non_interactive: bool,
+        /// Overwrite existing Store files that differ from imported native configs.
+        #[arg(long)]
+        force: bool,
     },
     /// Manage vendored Skill packages in the Store.
     Package {
@@ -170,7 +174,8 @@ where
         Command::Import {
             path,
             non_interactive,
-        } => run_import_command(path.as_deref(), non_interactive, out, err),
+            force,
+        } => run_import_command(path.as_deref(), non_interactive, force, out, err),
         Command::Package { command } => run_package_command(command, out),
         Command::Sync => run_identity_stub("sync"),
     }
@@ -248,6 +253,7 @@ fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
 fn run_import_command(
     path: Option<&Path>,
     non_interactive: bool,
+    force: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), DaemonError> {
@@ -256,7 +262,7 @@ fn run_import_command(
         let mut prompter = NonInteractiveSecretPrompter;
         match path {
             Some(target) => import_path(&paths, target, &mut prompter)?,
-            None => run_import(&paths, &mut prompter)?,
+            None => run_import_with_options(&paths, force, &mut prompter)?,
         }
     } else {
         let stdin = std::io::stdin();
@@ -264,12 +270,19 @@ fn run_import_command(
         let mut prompter = TerminalSecretPrompter::new(&mut stdin_lock, err);
         match path {
             Some(target) => import_path(&paths, target, &mut prompter)?,
-            None => run_import(&paths, &mut prompter)?,
+            None => run_import_with_options(&paths, force, &mut prompter)?,
         }
     };
 
     for warning in &report.warnings {
         writeln!(err, "warning: {warning}")?;
+    }
+    for conflict in &report.conflicts {
+        writeln!(
+            err,
+            "conflict: skipped existing Store file {} (pass --force to overwrite)",
+            conflict.display()
+        )?;
     }
     for skipped in &report.skipped_secrets {
         writeln!(
@@ -302,6 +315,9 @@ fn run_import_command(
             "omitted {} secret(s)",
             report.skipped_secrets.len()
         ));
+    }
+    if !report.conflicts.is_empty() {
+        summary.push(format!("skipped {} conflict(s)", report.conflicts.len()));
     }
     writeln!(out, "{}", summary.join(", "))?;
     Ok(())

@@ -9,7 +9,7 @@ use zaino_config::PolicyMode;
 use zaino_harness::parse_claude_policy_mode;
 
 use super::super::markdown::read_optional_utf8;
-use super::super::{ImportError, ImportReport, SecretPrompter, write_store_file};
+use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
 use super::hooks::import_claude_hooks;
 use super::secrets::{resolve_secret_string_map, resolve_string_list, sanitize_json_to_toml};
 
@@ -41,6 +41,7 @@ pub(super) fn import_claude_settings_value(
     raw: &str,
     store_root: &Path,
     settings_file: &mut SettingsTomlFile,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -58,13 +59,21 @@ pub(super) fn import_claude_settings_value(
             perm_obj,
             store_root,
             settings_file,
+            overwrite,
             prompter,
             report,
         )?;
     }
 
     if let Some(hooks_obj) = root_obj.get("hooks").and_then(Value::as_object) {
-        import_claude_hooks(source_path, hooks_obj, store_root, prompter, report)?;
+        import_claude_hooks(
+            source_path,
+            hooks_obj,
+            store_root,
+            overwrite,
+            prompter,
+            report,
+        )?;
     }
 
     for (key, val) in root_obj {
@@ -82,9 +91,18 @@ pub(super) fn import_claude_settings_value(
                     report,
                 )?;
                 if !resolved_env.is_empty() {
-                    let mut tbl = toml::map::Map::new();
+                    let mut tbl = match (overwrite, settings_file.claude.get("env")) {
+                        (OverwriteMode::SkipConflicts, Some(toml::Value::Table(existing))) => {
+                            existing.clone()
+                        }
+                        _ => toml::map::Map::new(),
+                    };
                     for (ek, ev) in resolved_env {
-                        tbl.insert(ek, toml::Value::String(ev));
+                        if overwrite == OverwriteMode::Overwrite {
+                            tbl.insert(ek, toml::Value::String(ev));
+                        } else {
+                            tbl.entry(ek).or_insert(toml::Value::String(ev));
+                        }
                     }
                     settings_file
                         .claude
@@ -103,7 +121,11 @@ pub(super) fn import_claude_settings_value(
             prompter,
             report,
         )? {
-            settings_file.claude.insert(key.clone(), toml_val);
+            if overwrite == OverwriteMode::Overwrite {
+                settings_file.claude.insert(key.clone(), toml_val);
+            } else {
+                settings_file.claude.entry(key.clone()).or_insert(toml_val);
+            }
         }
     }
 
@@ -115,6 +137,7 @@ fn import_claude_permissions(
     perm_obj: &Map<String, Value>,
     store_root: &Path,
     settings_file: &mut SettingsTomlFile,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -159,7 +182,7 @@ fn import_claude_permissions(
             path: target.clone(),
             source,
         })?;
-    write_store_file(&target, rendered.as_bytes(), report)?;
+    write_store_file(&target, rendered.as_bytes(), overwrite, report)?;
     if settings_file.default_policy.is_none() {
         settings_file.default_policy = Some("imported".to_owned());
     }
@@ -170,6 +193,7 @@ pub(super) fn import_agy_settings_str(
     source_path: &Path,
     raw: &str,
     settings_file: &mut SettingsTomlFile,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -190,7 +214,11 @@ pub(super) fn import_agy_settings_str(
             prompter,
             report,
         )? {
-            settings_file.agy.insert(key.clone(), toml_val);
+            if overwrite == OverwriteMode::Overwrite {
+                settings_file.agy.insert(key.clone(), toml_val);
+            } else {
+                settings_file.agy.entry(key.clone()).or_insert(toml_val);
+            }
         }
     }
     Ok(())
@@ -224,5 +252,5 @@ pub(super) fn write_settings_if_nonempty(
             path: target.clone(),
             source,
         })?;
-    write_store_file(&target, rendered.as_bytes(), report)
+    write_store_file(&target, rendered.as_bytes(), OverwriteMode::Overwrite, report)
 }

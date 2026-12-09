@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use zaino_harness::Harness;
 
 use super::super::markdown::read_optional_utf8;
-use super::super::{ImportError, ImportReport, SecretPrompter, write_store_file};
+use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
 use super::sanitize_filename_stem;
 use super::secrets::{resolve_secret_string, resolve_secret_string_map};
 
@@ -65,6 +65,7 @@ fn default_true() -> bool {
 pub(super) fn import_all_mcp(
     home_dir: &Path,
     store_root: &Path,
+    overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -89,7 +90,14 @@ pub(super) fn import_all_mcp(
         if let Some(mut c_mcp) = claude_servers.remove(&name) {
             if mcp_configs_equal(&c_mcp, &a_mcp) {
                 c_mcp.harnesses = None;
-                write_mcp_toml(store_root, &name, c_mcp, &mut used_stems, report)?;
+                write_mcp_toml(
+                    store_root,
+                    &name,
+                    c_mcp,
+                    &mut used_stems,
+                    overwrite,
+                    report,
+                )?;
             } else {
                 c_mcp.harnesses = Some(vec![Harness::Claude.as_str().to_owned()]);
                 a_mcp.harnesses = Some(vec![Harness::Agy.as_str().to_owned()]);
@@ -98,6 +106,7 @@ pub(super) fn import_all_mcp(
                     &format!("{name}-claude"),
                     c_mcp,
                     &mut used_stems,
+                    overwrite,
                     report,
                 )?;
                 write_mcp_toml(
@@ -105,18 +114,33 @@ pub(super) fn import_all_mcp(
                     &format!("{name}-agy"),
                     a_mcp,
                     &mut used_stems,
+                    overwrite,
                     report,
                 )?;
             }
         } else {
             a_mcp.harnesses = Some(vec![Harness::Agy.as_str().to_owned()]);
-            write_mcp_toml(store_root, &name, a_mcp, &mut used_stems, report)?;
+            write_mcp_toml(
+                store_root,
+                &name,
+                a_mcp,
+                &mut used_stems,
+                overwrite,
+                report,
+            )?;
         }
     }
 
     for (name, mut c_mcp) in claude_servers {
         c_mcp.harnesses = Some(vec![Harness::Claude.as_str().to_owned()]);
-        write_mcp_toml(store_root, &name, c_mcp, &mut used_stems, report)?;
+        write_mcp_toml(
+            store_root,
+            &name,
+            c_mcp,
+            &mut used_stems,
+            overwrite,
+            report,
+        )?;
     }
 
     Ok(())
@@ -332,10 +356,11 @@ fn write_mcp_toml(
     name: &str,
     mcp: ImportedMcp,
     used_stems: &mut HashSet<String>,
+    overwrite: OverwriteMode,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let stem = allocate_unique_stem(&sanitize_filename_stem(name), used_stems);
-    write_mcp_doc_to_stem(store_root, &stem, &mcp.into_toml_doc(), report)
+    write_mcp_doc_to_stem(store_root, &stem, &mcp.into_toml_doc(), overwrite, report)
 }
 
 fn write_single_mcp_toml(
@@ -349,7 +374,13 @@ fn write_single_mcp_toml(
     let base_stem = sanitize_filename_stem(name);
     if used_stems.contains(&base_stem) {
         let stem = allocate_unique_stem(&base_stem, used_stems);
-        return write_mcp_doc_to_stem(store_root, &stem, &mcp.into_toml_doc(), report);
+        return write_mcp_doc_to_stem(
+            store_root,
+            &stem,
+            &mcp.into_toml_doc(),
+            OverwriteMode::Overwrite,
+            report,
+        );
     }
 
     let existing_path = store_root.join("mcp").join(format!("{base_stem}.toml"));
@@ -365,13 +396,25 @@ fn write_single_mcp_toml(
 
         if same_harness {
             used_stems.insert(base_stem.clone());
-            return write_mcp_doc_to_stem(store_root, &base_stem, &new_doc, report);
+            return write_mcp_doc_to_stem(
+                store_root,
+                &base_stem,
+                &new_doc,
+                OverwriteMode::Overwrite,
+                report,
+            );
         }
 
         if mcp_toml_configs_equal(&existing, &new_doc) {
             existing.harnesses = None;
             used_stems.insert(base_stem.clone());
-            return write_mcp_doc_to_stem(store_root, &base_stem, &existing, report);
+            return write_mcp_doc_to_stem(
+                store_root,
+                &base_stem,
+                &existing,
+                OverwriteMode::Overwrite,
+                report,
+            );
         }
 
         if let Some(other_tag) = existing
@@ -380,18 +423,36 @@ fn write_single_mcp_toml(
             .and_then(|h| (h.len() == 1).then(|| h[0].clone()))
         {
             let other_stem = allocate_unique_stem(&format!("{base_stem}-{other_tag}"), used_stems);
-            write_mcp_doc_to_stem(store_root, &other_stem, &existing, report)?;
+            write_mcp_doc_to_stem(
+                store_root,
+                &other_stem,
+                &existing,
+                OverwriteMode::Overwrite,
+                report,
+            )?;
             fs::remove_file(&existing_path).map_err(|source| ImportError::WriteFile {
                 path: existing_path.clone(),
                 source,
             })?;
         }
         let new_stem = allocate_unique_stem(&format!("{base_stem}-{harness_tag}"), used_stems);
-        return write_mcp_doc_to_stem(store_root, &new_stem, &new_doc, report);
+        return write_mcp_doc_to_stem(
+            store_root,
+            &new_stem,
+            &new_doc,
+            OverwriteMode::Overwrite,
+            report,
+        );
     }
 
     used_stems.insert(base_stem.clone());
-    write_mcp_doc_to_stem(store_root, &base_stem, &mcp.into_toml_doc(), report)
+    write_mcp_doc_to_stem(
+        store_root,
+        &base_stem,
+        &mcp.into_toml_doc(),
+        OverwriteMode::Overwrite,
+        report,
+    )
 }
 
 fn allocate_unique_stem(base: &str, used_stems: &mut HashSet<String>) -> String {
@@ -412,6 +473,7 @@ fn write_mcp_doc_to_stem(
     store_root: &Path,
     stem: &str,
     doc: &McpTomlFile,
+    overwrite: OverwriteMode,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let target = store_root.join("mcp").join(format!("{stem}.toml"));
@@ -419,7 +481,7 @@ fn write_mcp_doc_to_stem(
         path: target.clone(),
         source,
     })?;
-    write_store_file(&target, rendered.as_bytes(), report)
+    write_store_file(&target, rendered.as_bytes(), overwrite, report)
 }
 
 fn is_secret_cli_flag(flag: &str) -> bool {

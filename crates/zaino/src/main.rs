@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Bounds, Size, WindowBounds, WindowOptions, px};
-use zaino::assets::{ZainoAssets, register_bundled_fonts};
+use zaino::assets::{BundledFonts, ZainoAssets, register_bundled_fonts};
 use zaino::theme::layout;
 use zaino::ui::ZainoShell;
 
@@ -24,10 +24,13 @@ fn main() -> anyhow::Result<()> {
             .build()?,
     );
 
+    // Read optional OFL font files before GPUI starts so no filesystem I/O runs on the UI thread.
+    let bundled_fonts = BundledFonts::load();
+
     gpui_platform::application()
         .with_assets(ZainoAssets)
         .run(move |cx: &mut App| {
-            let ui_font = register_bundled_fonts(cx.text_system());
+            let fonts = register_bundled_fonts(cx.text_system(), bundled_fonts);
             let rt = Arc::clone(&tokio_rt);
             let bounds = Bounds::centered(
                 None,
@@ -49,7 +52,7 @@ fn main() -> anyhow::Result<()> {
             cx.spawn(async move |cx| {
                 let open_result = cx
                     .open_window(options, move |_, cx| {
-                        cx.new(|cx| ZainoShell::new(Arc::clone(&rt), ui_font.clone(), cx))
+                        cx.new(|cx| ZainoShell::new(Arc::clone(&rt), fonts.clone(), cx))
                     })
                     .await;
                 if let Err(err) = open_result {

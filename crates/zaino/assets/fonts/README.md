@@ -13,4 +13,4 @@ Drop the following `.ttf` files into this directory (`crates/zaino/assets/fonts/
 - `GeistMono-Regular.ttf`
 - `GeistMono-Medium.ttf`
 
-When any of these files are absent at runtime, `zaino` logs a debug notice and falls back to the OS system UI and monospace fonts.
+When any of these files are absent at runtime, `zaino` logs a debug notice and falls back to the OS system font (`.SystemUIFont`) without panicking. The files are read before the GPUI UI thread starts; nothing is downloaded at runtime.

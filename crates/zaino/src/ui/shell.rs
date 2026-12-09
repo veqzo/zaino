@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use gpui::{
     Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
+use crate::assets::FontFamilies;
 use crate::daemon_client::DaemonClient;
 use crate::daemon_launcher::{DaemonLaunchConfig, ManagedDaemonProcess, connect_or_launch};
 use crate::model::{AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem};
@@ -20,7 +21,7 @@ use crate::ui::sidebar::{SidebarFocus, render_sidebar};
 /// Root Phase 1 GPUI view owning shell state, daemon connection, and keyboard focus.
 pub struct ZainoShell {
     tokio_rt: Arc<Runtime>,
-    ui_font: SharedString,
+    fonts: FontFamilies,
     state: ShellState,
     connection: ConnectionState,
     client: Option<Arc<dyn DaemonClient>>,
@@ -32,10 +33,10 @@ pub struct ZainoShell {
 
 impl ZainoShell {
     /// Creates the Phase 1 shell and starts connecting / auto-launching `zaino-daemon` in the background.
-    pub fn new(tokio_rt: Arc<Runtime>, ui_font: SharedString, cx: &mut Context<Self>) -> Self {
+    pub fn new(tokio_rt: Arc<Runtime>, fonts: FontFamilies, cx: &mut Context<Self>) -> Self {
         let mut shell = Self {
             tokio_rt,
-            ui_font,
+            fonts,
             state: ShellState::default(),
             connection: ConnectionState::Connecting,
             client: None,
@@ -62,9 +63,9 @@ impl ZainoShell {
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok(outcome) = rx.await else {
-                return;
-            };
+            let outcome = rx
+                .await
+                .unwrap_or_else(|_| Err("daemon connection task stopped unexpectedly".to_owned()));
             drop(this.update(cx, |shell, cx| {
                 match outcome {
                     Ok(launched) => {
@@ -131,15 +132,14 @@ impl ZainoShell {
                 cx.notify();
             }
             "enter" => {
-                if self.connection.is_offline() && self.retry_focus.is_focused(window) {
-                    if self.connection.begin_retry() {
-                        self.start_daemon_connection(cx);
-                        cx.notify();
-                    }
+                // Focused buttons and rows activate natively on Enter. Only seed focus when
+                // nothing is focused yet, so one Enter does not activate a row twice.
+                if self.retry_focus.is_focused(window) {
                     return;
                 }
-                if let Some(item) = self.sidebar_focus.focused_item(window) {
-                    self.activate_sidebar(item, window, cx);
+                if self.sidebar_focus.focused_item(window).is_none() {
+                    window.focus(self.sidebar_focus.handle(SidebarItem::AgentConfig), cx);
+                    cx.notify();
                 }
             }
             "escape" => {
@@ -225,20 +225,26 @@ impl ZainoShell {
                 machine,
                 ..
             } => {
-                let (title, subtitle) = match self.state.route {
-                    NavRoute::AgentConfig(AgentConfigMode::Files) => (
-                        "Agent config",
-                        self.state.selected_store_file.clone().unwrap_or_else(|| {
-                            format!("Connected to zaino-daemon {daemon_version}")
-                        }),
-                    ),
+                let (title, subtitle, subtitle_mono) = match self.state.route {
+                    NavRoute::AgentConfig(AgentConfigMode::Files) => {
+                        match &self.state.selected_store_file {
+                            Some(path) => ("Agent config", path.clone(), true),
+                            None => (
+                                "Agent config",
+                                format!("Connected to zaino-daemon {daemon_version}"),
+                                false,
+                            ),
+                        }
+                    }
                     NavRoute::AgentConfig(AgentConfigMode::Effective) => (
                         "Agent config · Effective",
                         format!("Machine: {}", machine.as_deref().unwrap_or("unconfigured")),
+                        false,
                     ),
                     NavRoute::SkillPackages => (
                         "Skill packages",
                         "Manage vendored Skill packages from git repositories".to_owned(),
+                        false,
                     ),
                     NavRoute::Settings => (
                         "Settings",
@@ -246,6 +252,7 @@ impl ZainoShell {
                             "Daemon {daemon_version} · Machine {}",
                             machine.as_deref().unwrap_or("unconfigured")
                         ),
+                        false,
                     ),
                 };
 
@@ -265,6 +272,11 @@ impl ZainoShell {
                     )
                     .child(
                         div()
+                            .font_family(if subtitle_mono {
+                                self.fonts.mono.clone()
+                            } else {
+                                self.fonts.ui.clone()
+                            })
                             .text_size(px(13.0))
                             .text_color(colors::TEXT_3.to_hsla())
                             .child(subtitle),
@@ -310,7 +322,7 @@ impl Render for ZainoShell {
         div()
             .id("zaino-shell-root")
             .size_full()
-            .font_family(self.ui_font.clone())
+            .font_family(self.fonts.ui.clone())
             .bg(colors::BG_WINDOW.to_hsla())
             .text_color(colors::TEXT.to_hsla())
             .flex()

@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::assets::IconName;
-use crate::model::{AgentConfigMode, NavRoute, ShellState, SidebarItem, SyncBadge};
+use crate::model::{NavRoute, ShellState, SidebarItem, SyncBadge};
 use crate::theme::{colors, layout};
 
 /// Focus handles for keyboard navigation (`↑` / `↓` / `Enter` / `Esc`) across sidebar rows.
@@ -145,11 +145,6 @@ pub fn render_sidebar<V: 'static>(
         }))
         .child("Settings")
         .child(div().size(px(6.0)).rounded_full().bg(daemon_dot_color));
-
-    let _mode_label = match state.route {
-        NavRoute::AgentConfig(AgentConfigMode::Effective) => "Effective",
-        _ => "Files",
-    };
 
     div()
         .w(px(layout::SIDEBAR_WIDTH))

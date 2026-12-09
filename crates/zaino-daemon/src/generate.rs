@@ -182,6 +182,15 @@ pub enum GenerateError {
     },
 }
 
+/// Drift handling policy applied to native targets during generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriftPolicy {
+    /// Overwrite drifted native targets with freshly generated content.
+    Overwrite,
+    /// Preserve drifted native targets and report them in [`GenerateReport::skipped_drifted`].
+    Skip,
+}
+
 struct PreparedJsonPatch {
     patch: PlannedJsonPatch,
     previous_entry: Option<ManifestEntry>,
@@ -225,7 +234,7 @@ pub fn run_generate(
     paths: &DaemonPaths,
     machine: &MachineName,
 ) -> Result<GenerateReport, GenerateError> {
-    run_generate_with_drift_policy(paths, machine, false)
+    run_generate_with_drift_policy(paths, machine, DriftPolicy::Overwrite)
 }
 
 /// Runs `generate` for `sync`, skipping and reporting any drifted native files instead of overwriting them.
@@ -233,13 +242,13 @@ pub(crate) fn run_generate_for_sync(
     paths: &DaemonPaths,
     machine: &MachineName,
 ) -> Result<GenerateReport, GenerateError> {
-    run_generate_with_drift_policy(paths, machine, true)
+    run_generate_with_drift_policy(paths, machine, DriftPolicy::Skip)
 }
 
 fn run_generate_with_drift_policy(
     paths: &DaemonPaths,
     machine: &MachineName,
-    skip_drifted_targets: bool,
+    drift_policy: DriftPolicy,
 ) -> Result<GenerateReport, GenerateError> {
     let manifest_path = paths.state_manifest_path();
     let previous = load_manifest(&manifest_path)?;
@@ -257,7 +266,7 @@ fn run_generate_with_drift_policy(
         &boundaries,
         &mut committed_manifest,
         &mut any_disk_change,
-        skip_drifted_targets,
+        drift_policy,
     ) {
         Ok(report) => Ok(report),
         Err(err) => {

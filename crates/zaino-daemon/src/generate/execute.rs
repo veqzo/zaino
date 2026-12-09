@@ -14,8 +14,8 @@ use crate::paths::{DaemonPaths, is_strictly_within, paths_lexically_equal};
 
 use super::atomic_write::write_native_atomic;
 use super::{
-    GenerateError, GenerateReport, PreparedRun, PreparedStaleAction, canonicalize_if_exists,
-    read_optional_bytes, save_manifest,
+    DriftPolicy, GenerateError, GenerateReport, PreparedRun, PreparedStaleAction,
+    canonicalize_if_exists, read_optional_bytes, save_manifest,
 };
 
 pub(super) fn execute_prepared_run(
@@ -25,7 +25,7 @@ pub(super) fn execute_prepared_run(
     boundaries: &[PathBuf],
     committed_manifest: &mut StateManifest,
     any_disk_change: &mut bool,
-    skip_drifted_targets: bool,
+    drift_policy: DriftPolicy,
 ) -> Result<GenerateReport, GenerateError> {
     let mut written_files = Vec::new();
     let mut written_canonical_paths = BTreeSet::new();
@@ -33,7 +33,7 @@ pub(super) fn execute_prepared_run(
     let mut skipped_drifted = Vec::new();
 
     for file in prepared.files {
-        if skip_drifted_targets
+        if matches!(drift_policy, DriftPolicy::Skip)
             && let Some(prev_entry) = committed_manifest.entries.get(&file.target_path)
             && let Some(disk_bytes) = read_optional_bytes(&file.target_path)?
             && sha256_hex(&disk_bytes) != prev_entry.content_hash
@@ -65,7 +65,7 @@ pub(super) fn execute_prepared_run(
     }
 
     for prep in prepared.patches {
-        if skip_drifted_targets
+        if matches!(drift_policy, DriftPolicy::Skip)
             && let Some(prev_entry) = committed_manifest.entries.get(&prep.patch.target_path)
             && let Some(disk_bytes) = read_optional_bytes(&prep.patch.target_path)?
             && owned_sections_drifted(&prep.patch.target_path, &disk_bytes, prev_entry)?

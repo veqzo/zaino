@@ -220,12 +220,17 @@ fn resolve_daemon_binary(explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = explicit {
         return path.to_path_buf();
     }
-    if let Ok(current) = std::env::current_exe()
-        && let Some(dir) = current.parent()
-    {
-        let sibling = dir.join(daemon_exe_name());
-        if sibling.is_file() {
-            return sibling;
+    match std::env::current_exe() {
+        Ok(current) => {
+            if let Some(dir) = current.parent() {
+                let sibling = dir.join(daemon_exe_name());
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "could not resolve current executable; using PATH");
         }
     }
     PathBuf::from(daemon_exe_name())

@@ -76,30 +76,31 @@ pub enum GitError {
 }
 
 struct ChildGuard {
-    child: Option<Child>,
+    child: Child,
+    armed: bool,
 }
 
 impl ChildGuard {
     fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+        Self { child, armed: true }
     }
 
-    fn as_mut(&mut self) -> Option<&mut Child> {
-        self.child.as_mut()
+    fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
     }
 
     fn disarm(&mut self) {
-        self.child = None;
+        self.armed = false;
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            if let Err(err) = child.kill() {
+        if self.armed {
+            if let Err(err) = self.child.kill() {
                 tracing::debug!(?err, "failed to kill git child process on drop");
             }
-            if let Err(err) = child.wait() {
+            if let Err(err) = self.child.wait() {
                 tracing::debug!(?err, "failed to reap git child process on drop");
             }
         }
@@ -164,13 +165,7 @@ where
 
         let deadline = Instant::now() + timeout;
         let status = loop {
-            let Some(child_ref) = guard.as_mut() else {
-                return Err(GitError::Wait {
-                    args: args_display,
-                    source: std::io::Error::other("child process missing"),
-                });
-            };
-            match child_ref.try_wait() {
+            match guard.child_mut().try_wait() {
                 Ok(Some(status)) => {
                     guard.disarm();
                     break status;

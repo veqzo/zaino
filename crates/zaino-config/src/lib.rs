@@ -40,8 +40,9 @@ pub use packages::{
 };
 pub use secrets::{
     DetectedSecret, ExpandedText, ExpansionMode, SecretError, SecretMap, SecretSource,
-    detect_secret_value, expand_json_value, expand_str, is_valid_var_name, push_unique_var_names,
-    redact_secret_preview, replace_secret_with_var, scan_var_names, suggest_var_name,
+    detect_secret_value, expand_json_value, expand_str, is_secret_key_name,
+    is_secret_value_pattern, is_valid_var_name, push_unique_var_names, redact_secret_preview,
+    replace_secret_with_var, scan_var_names, suggest_var_name,
 };
 pub use store::{STORE_SUBDIRS, StoreError, StoreInitReport, StoreRoot, init_store};
 pub use structured_store::{

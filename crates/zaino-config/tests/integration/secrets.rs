@@ -299,3 +299,63 @@ fn avoids_false_positives_on_pat_and_auth_substrings() {
     );
     assert!(zaino_config::detect_secret_value("meta", Some("author"), "alice").is_none());
 }
+
+#[test]
+fn detects_url_query_params_and_extended_prefixes() {
+    // (a) URL query parameters
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://mcp.example.com/sse?api_key=opaque_secret_123"
+        )
+        .is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://mcp.example.com/sse?foo=sk_live_fake00000000"
+        )
+        .is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://mcp.example.com/sse?api_key=${MY_API_KEY}"
+        )
+        .is_none()
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://mcp.example.com/sse?page=2&sort=asc"
+        )
+        .is_none()
+    );
+
+    // (c) Extended prefix list
+    for sample in [
+        "sk_live_fake00000000",
+        "sk_test_fake00000000",
+        "tvly-fake00000000",
+        "fc-fake00000000",
+        "pplx-fake00000000",
+        "gsk_fake00000000",
+        "lin_api_fake00000000",
+        "ntn_fake00000000",
+        "sbp_fake00000000",
+        "ya29.fake00000000",
+        "SG.fake00000000",
+        "xapp-fake00000000",
+        "ATATTfake00000000",
+        "glpat-fake00000000",
+    ] {
+        assert!(
+            zaino_config::detect_secret_value("mcp", None, sample).is_some(),
+            "expected prefix sample `{sample}` to be detected"
+        );
+    }
+}

@@ -210,13 +210,48 @@ fn parse_single_mcp(
 
         let mut args = Vec::new();
         if let Some(raw_args) = obj.get("args").and_then(Value::as_array) {
+            let mut prev_secret_flag: Option<&str> = None;
             for (idx, item) in raw_args.iter().enumerate() {
                 if let Some(arg_str) = item.as_str() {
+                    let field_path = format!("mcpServers.{name}.args[{idx}]");
+                    if let Some((flag, value)) = arg_str.split_once('=')
+                        && is_secret_cli_flag(flag)
+                    {
+                        prev_secret_flag = None;
+                        let key_hint = flag_secret_key_hint(flag);
+                        let Some(resolved_val) = resolve_secret_string(
+                            source_path,
+                            &field_path,
+                            name,
+                            Some(key_hint),
+                            value,
+                            prompter,
+                            report,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        args.push(format!("{flag}={resolved_val}"));
+                        continue;
+                    }
+
+                    let key_hint = if let Some(prev_flag) = prev_secret_flag.take()
+                        && !arg_str.starts_with('-')
+                    {
+                        flag_secret_key_hint(prev_flag).to_owned()
+                    } else {
+                        format!("ARG_{idx}")
+                    };
+
+                    if !arg_str.contains('=') && is_secret_cli_flag(arg_str) {
+                        prev_secret_flag = Some(arg_str);
+                    }
+
                     let Some(resolved) = resolve_secret_string(
                         source_path,
-                        &format!("mcpServers.{name}.args[{idx}]"),
+                        &field_path,
                         name,
-                        Some(&format!("ARG_{idx}")),
+                        Some(&key_hint),
                         arg_str,
                         prompter,
                         report,
@@ -385,4 +420,29 @@ fn write_mcp_doc_to_stem(
         source,
     })?;
     write_store_file(&target, rendered.as_bytes(), report)
+}
+
+fn is_secret_cli_flag(flag: &str) -> bool {
+    if flag == "-p" {
+        return true;
+    }
+    if !flag.starts_with('-') {
+        return false;
+    }
+    let lower = flag.to_ascii_lowercase();
+    ["key", "token", "secret", "password", "pass", "auth"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn flag_secret_key_hint(flag: &str) -> &str {
+    if flag == "-p" {
+        return "PASSWORD";
+    }
+    let trimmed = flag.trim_start_matches('-');
+    if zaino_config::is_secret_key_name(trimmed) {
+        trimmed
+    } else {
+        "SECRET"
+    }
 }

@@ -2,9 +2,22 @@ use std::fs;
 use std::path::Path;
 
 use tempfile::TempDir;
+use zaino_config::StoreRoot;
 use zaino_daemon::{
-    DaemonPaths, NonInteractiveSecretPrompter, PathOverrides, import_path, run_import,
+    DaemonPaths, NonInteractiveSecretPrompter, PathOverrides, SecretCandidate, SecretDecision,
+    SecretPrompter, import_path, run_import,
 };
+
+struct AcceptAllPrompter;
+
+impl SecretPrompter for AcceptAllPrompter {
+    fn confirm_secret(
+        &mut self,
+        candidate: &SecretCandidate,
+    ) -> Result<SecretDecision, zaino_daemon::ImportError> {
+        Ok(SecretDecision::ReplaceWithVar(candidate.suggested_var.clone()))
+    }
+}
 
 fn write_fixture(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
@@ -100,5 +113,53 @@ fn skill_import_skips_denylisted_files_and_symlinks_without_hanging() {
         single_report.warnings.iter().any(|w| w.contains(".env")),
         "single-file import must warn when skipping denylisted skill file: {:?}",
         single_report.warnings
+    );
+}
+
+#[test]
+fn mcp_args_secret_flags_and_equals_forms_are_detected_and_sanitized() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude.json"),
+        r#"{
+  "mcpServers": {
+    "cli-tool": {
+      "command": "npx",
+      "args": [
+        "--api-key", "opaque-arg-secret-1",
+        "-p", "opaque-arg-secret-2",
+        "--token=opaque-arg-secret-3",
+        "--secret=${ALREADY_VAR}",
+        "--port", "8080"
+      ]
+    }
+  }
+}"#,
+    );
+
+    let paths = test_paths(&home);
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter).expect("run import");
+    assert_eq!(report.replaced_secrets.len(), 3);
+
+    let store = zaino_config::load_store(&StoreRoot::new(paths.store_root().as_path().to_path_buf()))
+        .expect("load store");
+    let mcp = store
+        .structured
+        .mcp_servers
+        .iter()
+        .find(|m| m.name == "cli-tool")
+        .expect("cli-tool mcp");
+    let zaino_config::McpServerConfig::Stdio { args, .. } = &mcp.config else {
+        panic!("expected stdio mcp config");
+    };
+    assert!(!args.iter().any(|a| a.contains("opaque-arg-secret")));
+    assert!(args.contains(&"--secret=${ALREADY_VAR}".to_owned()));
+    assert!(args.contains(&"8080".to_owned()));
+    assert!(
+        args.iter().any(|a| a.starts_with("--token=${") && a.ends_with('}')),
+        "expected --token=${{VAR}}, got: {:?}",
+        args
     );
 }

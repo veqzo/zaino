@@ -505,7 +505,8 @@ fn is_entirely_var_reference(text: &str) -> bool {
     false
 }
 
-fn is_secret_key_name(key: &str) -> bool {
+/// Returns `true` if `key` looks like a secret-bearing field, header, or env var name.
+pub fn is_secret_key_name(key: &str) -> bool {
     const SINGLE_TOKENS: [&str; 15] = [
         "TOKEN",
         "TOKENS",
@@ -570,34 +571,63 @@ fn split_key_tokens(key: &str) -> Vec<String> {
     tokens
 }
 
-fn is_secret_value_pattern(val: &str) -> bool {
-    const PREFIXES: [&str; 20] = [
-        "sk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "AKIA",
-        "ASIA",
-        "AIza",
-        "glpat-",
-        "npm_",
-        "pypi-",
-        "hf_",
-        "rk_live_",
-        "eyJ",
-    ];
+const SECRET_VALUE_PREFIXES: [&str; 33] = [
+    "sk-",
+    "sk_live_",
+    "sk_test_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xapp-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+    "ya29.",
+    "glpat-",
+    "npm_",
+    "pypi-",
+    "hf_",
+    "rk_live_",
+    "tvly-",
+    "fc-",
+    "pplx-",
+    "gsk_",
+    "lin_api_",
+    "ntn_",
+    "sbp_",
+    "SG.",
+    "ATATT",
+    "eyJ",
+];
 
+fn has_known_secret_prefix(slice: &str) -> bool {
+    for prefix in SECRET_VALUE_PREFIXES {
+        if slice.starts_with(prefix) {
+            let token = extract_value_token(slice);
+            if token.len() >= 12
+                && !is_only_var_refs(&token[prefix.len()..])
+                && (prefix != "eyJ" || is_jwt_shape(token))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `val` contains a known secret value prefix, PEM header, auth scheme, or URL credential.
+pub fn is_secret_value_pattern(val: &str) -> bool {
     if val.contains("-----BEGIN ") {
         return true;
     }
-    if has_url_userinfo(val) {
+    if has_url_userinfo(val) || has_secret_url_query_param(val) {
         return true;
     }
 
@@ -606,16 +636,8 @@ fn is_secret_value_pattern(val: &str) -> bool {
             continue;
         }
         let slice = &val[idx..];
-        for prefix in PREFIXES {
-            if slice.starts_with(prefix) {
-                let token = extract_value_token(slice);
-                if token.len() >= 12
-                    && !is_only_var_refs(&token[prefix.len()..])
-                    && (prefix != "eyJ" || is_jwt_shape(token))
-                {
-                    return true;
-                }
-            }
+        if has_known_secret_prefix(slice) {
+            return true;
         }
         if let Some(rest) = strip_auth_scheme_prefix(slice, "Bearer ")
             .or_else(|| strip_auth_scheme_prefix(slice, "Basic "))
@@ -684,6 +706,31 @@ fn has_url_userinfo(val: &str) -> bool {
                 .trim();
             if !secret_part.is_empty() && !is_only_var_refs(secret_part) {
                 return true;
+            }
+        }
+        cursor += rel + 3;
+    }
+    false
+}
+
+fn has_secret_url_query_param(val: &str) -> bool {
+    let mut cursor = 0usize;
+    while let Some(rel) = val[cursor..].find("://") {
+        let after_scheme = &val[cursor + rel + 3..];
+        let url_rest = extract_value_token(after_scheme);
+        let before_fragment = url_rest.split('#').next().unwrap_or(url_rest);
+        if let Some((_, query)) = before_fragment.split_once('?') {
+            for pair in query.split('&') {
+                let Some((param_name, param_val)) = pair.split_once('=') else {
+                    continue;
+                };
+                let trimmed_val = param_val.trim();
+                if trimmed_val.is_empty() || is_only_var_refs(trimmed_val) {
+                    continue;
+                }
+                if is_secret_key_name(param_name) || has_known_secret_prefix(trimmed_val) {
+                    return true;
+                }
             }
         }
         cursor += rel + 3;

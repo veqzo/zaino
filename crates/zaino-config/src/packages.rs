@@ -198,9 +198,27 @@ impl PackageManifest {
                     reason: "cannot be empty",
                 });
             }
+            if let Some(license_file) = &skill.license_file
+                && !is_relative_normal_path(license_file)
+            {
+                return Err(PackageManifestError::InvalidField {
+                    field: "skills.license_file",
+                    reason: "must be a relative path without `..`, root, or prefix components",
+                });
+            }
         }
         Ok(())
     }
+}
+
+/// Accepts only paths made of normal components, checked for `/` and `\` separators on every OS.
+fn is_relative_normal_path(path: &str) -> bool {
+    let unified = path.replace('\\', "/");
+    !unified.is_empty()
+        && !unified.contains(['\0', ':'])
+        && Path::new(&unified)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 fn is_safe_single_segment(name: &str) -> bool {
@@ -411,4 +429,50 @@ pub fn detect_license_name(text: &str, file_name: &str) -> String {
         return "ISC".to_owned();
     }
     file_name.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest_with_license(license_file: &str) -> PackageManifest {
+        PackageManifest {
+            name: PackageName::new("demo").expect("valid package name"),
+            repo: "https://example.test/demo.git".to_owned(),
+            git_ref: None,
+            commit: "abc123".to_owned(),
+            license: None,
+            skills: vec![PackageSkill {
+                name: "demo".to_owned(),
+                upstream_path: ".".to_owned(),
+                license_file: Some(license_file.to_owned()),
+                license_from_root: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn validate_rejects_license_file_that_escapes_the_skill_directory() {
+        for bad in ["../../.env", "/etc/passwd", "..\\..\\.env", "C:\\secret"] {
+            assert!(
+                matches!(
+                    manifest_with_license(bad).validate(),
+                    Err(PackageManifestError::InvalidField {
+                        field: "skills.license_file",
+                        ..
+                    })
+                ),
+                "`{bad}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_accepts_relative_license_file() {
+        for good in ["LICENSE", "LICENSE.md", "legal/COPYING"] {
+            manifest_with_license(good)
+                .validate()
+                .unwrap_or_else(|err| panic!("`{good}` must be accepted: {err}"));
+        }
+    }
 }

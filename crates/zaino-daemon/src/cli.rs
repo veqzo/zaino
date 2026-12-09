@@ -1,7 +1,7 @@
 //! CLI argument parsing and command dispatch for `zaino-daemon`.
 
 use std::ffi::OsString;
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
@@ -258,8 +258,7 @@ fn run_import_command(
     err: &mut dyn Write,
 ) -> Result<(), DaemonError> {
     let paths = DaemonPaths::resolve_from_env()?;
-    let use_non_interactive = non_interactive || !std::io::stdin().is_terminal();
-    let report = if use_non_interactive {
+    let report = if non_interactive {
         let mut prompter = NonInteractiveSecretPrompter;
         match path {
             Some(target) => import_path(&paths, target, &mut prompter)?,

@@ -1,3 +1,4 @@
+use std::error::Error;
 use std::fs;
 use std::path::Path;
 
@@ -15,64 +16,71 @@ impl SecretPrompter for AcceptAllPrompter {
         &mut self,
         candidate: &SecretCandidate,
     ) -> Result<SecretDecision, zaino_daemon::ImportError> {
-        Ok(SecretDecision::ReplaceWithVar(candidate.suggested_var.clone()))
+        Ok(SecretDecision::ReplaceWithVar(
+            candidate.suggested_var.clone(),
+        ))
     }
 }
 
-fn write_fixture(path: &Path, content: &str) {
+fn write_fixture(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create fixture parent dir");
+        fs::create_dir_all(parent)?;
     }
-    fs::write(path, content).expect("write fixture file");
+    fs::write(path, content)?;
+    Ok(())
 }
 
-fn test_paths(home: &Path) -> DaemonPaths {
-    DaemonPaths::resolve(&PathOverrides {
+fn test_paths(home: &Path) -> Result<DaemonPaths, Box<dyn Error>> {
+    Ok(DaemonPaths::resolve(&PathOverrides {
         home_dir: Some(home.to_path_buf()),
         store_dir: Some(home.join(".zaino")),
         config_dir: Some(home.join("config")),
         data_dir: Some(home.join("data")),
-    })
-    .expect("resolve paths")
+    })?)
 }
 
 #[test]
-fn skill_import_skips_denylisted_files_and_symlinks_without_hanging() {
-    let tmp = TempDir::new().expect("create temp dir");
+fn skill_import_skips_denylisted_files_and_symlinks_without_hanging() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     let skill_dir = home.join(".claude/skills/my-skill");
 
     write_fixture(
         &skill_dir.join("SKILL.md"),
         "---\nname: my-skill\n---\n\nSafe skill.\n",
-    );
-    write_fixture(&skill_dir.join("references/guide.md"), "Safe guide.\n");
-    write_fixture(&skill_dir.join(".env"), "API_KEY=super_secret_env_value\n");
+    )?;
+    write_fixture(&skill_dir.join("references/guide.md"), "Safe guide.\n")?;
+    write_fixture(&skill_dir.join(".env"), "API_KEY=super_secret_env_value\n")?;
     write_fixture(
         &skill_dir.join(".env.local"),
         "OTHER_KEY=super_secret_local_value\n",
-    );
-    write_fixture(&skill_dir.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n");
-    write_fixture(&skill_dir.join("cert.pem"), "PRIVATE_PEM_CONTENT\n");
-    write_fixture(&skill_dir.join("priv.key"), "PRIVATE_KEY_CONTENT\n");
-    write_fixture(&skill_dir.join("id_ed25519"), "PRIVATE_SSH_KEY_CONTENT\n");
-    write_fixture(&skill_dir.join("node_modules/pkg/index.js"), "console.log(1);\n");
-    write_fixture(&skill_dir.join(".DS_Store"), "ds_store_bytes\n");
+    )?;
+    write_fixture(
+        &skill_dir.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n",
+    )?;
+    write_fixture(&skill_dir.join("cert.pem"), "PRIVATE_PEM_CONTENT\n")?;
+    write_fixture(&skill_dir.join("priv.key"), "PRIVATE_KEY_CONTENT\n")?;
+    write_fixture(&skill_dir.join("id_ed25519"), "PRIVATE_SSH_KEY_CONTENT\n")?;
+    write_fixture(
+        &skill_dir.join("node_modules/pkg/index.js"),
+        "console.log(1);\n",
+    )?;
+    write_fixture(&skill_dir.join(".DS_Store"), "ds_store_bytes\n")?;
 
     let outside_secret = tmp.path().join("outside-secret.txt");
-    write_fixture(&outside_secret, "OUTSIDE_SECRET_CONTENT\n");
+    write_fixture(&outside_secret, "OUTSIDE_SECRET_CONTENT\n")?;
 
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(&outside_secret, skill_dir.join("linked-secret.txt"))
-            .expect("create file symlink");
-        std::os::unix::fs::symlink(&skill_dir, skill_dir.join("cycle-dir"))
-            .expect("create cyclic dir symlink");
+        std::os::unix::fs::symlink(&outside_secret, skill_dir.join("linked-secret.txt"))?;
+        std::os::unix::fs::symlink(&skill_dir, skill_dir.join("cycle-dir"))?;
     }
 
-    let paths = test_paths(&home);
+    let paths = test_paths(&home)?;
     let mut prompter = NonInteractiveSecretPrompter;
-    let report = run_import(&paths, &mut prompter).expect("run import");
+    let report = run_import(&paths, &mut prompter)?;
 
     let store_skill = paths.store_root().as_path().join("skills/my-skill");
     assert!(store_skill.join("SKILL.md").is_file());
@@ -97,28 +105,34 @@ fn skill_import_skips_denylisted_files_and_symlinks_without_hanging() {
     }
 
     let joined_warnings = report.warnings.join("\n");
-    assert!(joined_warnings.contains(".env"), "warnings: {joined_warnings}");
-    assert!(joined_warnings.contains(".git"), "warnings: {joined_warnings}");
+    assert!(
+        joined_warnings.contains(".env"),
+        "warnings: {joined_warnings}"
+    );
+    assert!(
+        joined_warnings.contains(".git"),
+        "warnings: {joined_warnings}"
+    );
     assert!(
         !joined_warnings.contains("super_secret_env_value")
             && !joined_warnings.contains("OUTSIDE_SECRET_CONTENT"),
         "warnings must never print file contents: {joined_warnings}"
     );
 
-    // Single-file skill path must apply the same denylist.
-    let single_report =
-        import_path(&paths, &skill_dir.join(".env"), &mut prompter).expect("single file skip");
+    let single_report = import_path(&paths, &skill_dir.join(".env"), &mut prompter)?;
     assert!(!store_skill.join(".env").exists());
     assert!(
         single_report.warnings.iter().any(|w| w.contains(".env")),
         "single-file import must warn when skipping denylisted skill file: {:?}",
         single_report.warnings
     );
+    Ok(())
 }
 
 #[test]
-fn mcp_args_secret_flags_and_equals_forms_are_detected_and_sanitized() {
-    let tmp = TempDir::new().expect("create temp dir");
+fn mcp_args_secret_flags_and_equals_forms_are_detected_and_sanitized() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     write_fixture(
         &home.join(".claude.json"),
@@ -136,37 +150,38 @@ fn mcp_args_secret_flags_and_equals_forms_are_detected_and_sanitized() {
     }
   }
 }"#,
-    );
+    )?;
 
-    let paths = test_paths(&home);
+    let paths = test_paths(&home)?;
     let mut prompter = AcceptAllPrompter;
-    let report = run_import(&paths, &mut prompter).expect("run import");
+    let report = run_import(&paths, &mut prompter)?;
     assert_eq!(report.replaced_secrets.len(), 3);
 
-    let store = zaino_config::load_store(&StoreRoot::new(paths.store_root().as_path().to_path_buf()))
-        .expect("load store");
+    let store =
+        zaino_config::load_store(&StoreRoot::new(paths.store_root().as_path().to_path_buf()))?;
     let mcp = store
         .structured
         .mcp_servers
         .iter()
         .find(|m| m.name == "cli-tool")
-        .expect("cli-tool mcp");
+        .ok_or("missing cli-tool mcp")?;
     let zaino_config::McpServerConfig::Stdio { args, .. } = &mcp.config else {
-        panic!("expected stdio mcp config");
+        return Err("expected stdio mcp config".into());
     };
     assert!(!args.iter().any(|a| a.contains("opaque-arg-secret")));
     assert!(args.contains(&"--secret=${ALREADY_VAR}".to_owned()));
     assert!(args.contains(&"8080".to_owned()));
     assert!(
-        args.iter().any(|a| a.starts_with("--token=${") && a.ends_with('}')),
-        "expected --token=${{VAR}}, got: {:?}",
-        args
+        args.iter()
+            .any(|a| a.starts_with("--token=${") && a.ends_with('}')),
+        "expected --token=${{VAR}}, got: {args:?}"
     );
+    Ok(())
 }
 
 #[test]
-fn hook_commands_and_json_numbers_with_secret_hints_are_prompted() {
-    let tmp = TempDir::new().expect("create temp dir");
+fn hook_commands_and_json_numbers_with_secret_hints_are_prompted() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     write_fixture(
         &home.join(".claude/settings.json"),
@@ -188,11 +203,11 @@ fn hook_commands_and_json_numbers_with_secret_hints_are_prompted() {
     ]
   }
 }"#,
-    );
+    )?;
 
-    let paths = test_paths(&home);
+    let paths = test_paths(&home)?;
     let mut prompter = AcceptAllPrompter;
-    let report = run_import(&paths, &mut prompter).expect("run import");
+    let report = run_import(&paths, &mut prompter)?;
     assert_eq!(
         report.replaced_secrets.len(),
         5,
@@ -200,48 +215,44 @@ fn hook_commands_and_json_numbers_with_secret_hints_are_prompted() {
         report.replaced_secrets
     );
 
-    let store = zaino_config::load_store(&StoreRoot::new(paths.store_root().as_path().to_path_buf()))
-        .expect("load store");
+    let store =
+        zaino_config::load_store(&StoreRoot::new(paths.store_root().as_path().to_path_buf()))?;
     assert_eq!(store.structured.hooks.len(), 5);
-    assert!(
-        store
-            .structured
-            .hooks
-            .iter()
-            .any(|h| matches!(&h.command, zaino_config::HookCommand::Inline(c) if c.contains("${SAFE_VAR}")))
-    );
-    let raw_settings = fs::read_to_string(paths.store_root().as_path().join("settings.toml"))
-        .expect("read settings.toml");
+    assert!(store.structured.hooks.iter().any(
+        |h| matches!(&h.command, zaino_config::HookCommand::Inline(c) if c.contains("${SAFE_VAR}"))
+    ));
+    let raw_settings = fs::read_to_string(paths.store_root().as_path().join("settings.toml"))?;
     assert!(!raw_settings.contains("123456789"));
     assert!(raw_settings.contains("timeout = 30"));
+    Ok(())
 }
 
 #[test]
-fn markdown_import_scans_secrets_in_rules_commands_agents_and_skills() {
-    let tmp = TempDir::new().expect("create temp dir");
+fn markdown_import_scans_secrets_in_rules_commands_agents_and_skills() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
 
     write_fixture(
         &home.join(".claude/rules/sec.md"),
         "# Rule\n\nSafe line.\nUse sk_live_fake00000000 here.\n",
-    );
+    )?;
     write_fixture(
         &home.join(".claude/commands/sec-cmd.md"),
         "---\ndescription: Cmd\n---\n\nRun with ghp_fake000000000000\nKeep me.\n",
-    );
+    )?;
     write_fixture(
         &home.join(".claude/agents/sec-agent.md"),
         "---\ndescription: Agent\n---\n\nToken: tvly-fake00000000\n",
-    );
+    )?;
     write_fixture(
         &home.join(".claude/skills/sec-skill/SKILL.md"),
         "---\nname: sec-skill\nnote: fc-fake00000000\n---\n\nBody pplx-fake00000000\nSafe body.\n",
-    );
+    )?;
 
-    // 1. Non-interactive (Skip): drops secret lines and warns without raw secret.
-    let paths_skip = test_paths(&home);
+    let paths_skip = test_paths(&home)?;
     let mut skip_prompter = NonInteractiveSecretPrompter;
-    let skip_report = run_import(&paths_skip, &mut skip_prompter).expect("run import skip");
+    let skip_report = run_import(&paths_skip, &mut skip_prompter)?;
 
     let store_root = paths_skip.store_root().as_path();
     for rel in [
@@ -250,19 +261,30 @@ fn markdown_import_scans_secrets_in_rules_commands_agents_and_skills() {
         "agents/sec-agent.md",
         "skills/sec-skill/SKILL.md",
     ] {
-        let content = fs::read_to_string(store_root.join(rel)).expect("read store md");
-        assert!(!content.contains("sk_live_fake00000000"), "{rel}: {content}");
-        assert!(!content.contains("ghp_fake000000000000"), "{rel}: {content}");
+        let content = fs::read_to_string(store_root.join(rel))?;
+        assert!(
+            !content.contains("sk_live_fake00000000"),
+            "{rel}: {content}"
+        );
+        assert!(
+            !content.contains("ghp_fake000000000000"),
+            "{rel}: {content}"
+        );
         assert!(!content.contains("tvly-fake00000000"), "{rel}: {content}");
         assert!(!content.contains("fc-fake00000000"), "{rel}: {content}");
         assert!(!content.contains("pplx-fake00000000"), "{rel}: {content}");
     }
-    assert!(fs::read_to_string(store_root.join("rules/sec.md")).unwrap().contains("Safe line."));
-    assert!(fs::read_to_string(store_root.join("commands/sec-cmd.md")).unwrap().contains("Keep me."));
-    assert!(fs::read_to_string(store_root.join("skills/sec-skill/SKILL.md")).unwrap().contains("Safe body."));
+    assert!(fs::read_to_string(store_root.join("rules/sec.md"))?.contains("Safe line."));
+    assert!(fs::read_to_string(store_root.join("commands/sec-cmd.md"))?.contains("Keep me."));
+    assert!(
+        fs::read_to_string(store_root.join("skills/sec-skill/SKILL.md"))?.contains("Safe body.")
+    );
 
     let joined_warnings = skip_report.warnings.join("\n");
-    assert!(!joined_warnings.is_empty(), "expected warnings for dropped lines");
+    assert!(
+        !joined_warnings.is_empty(),
+        "expected warnings for dropped lines"
+    );
     for raw in [
         "sk_live_fake00000000",
         "ghp_fake000000000000",
@@ -270,31 +292,35 @@ fn markdown_import_scans_secrets_in_rules_commands_agents_and_skills() {
         "fc-fake00000000",
         "pplx-fake00000000",
     ] {
-        assert!(!joined_warnings.contains(raw), "warning leaked raw secret: {joined_warnings}");
+        assert!(
+            !joined_warnings.contains(raw),
+            "warning leaked raw secret: {joined_warnings}"
+        );
     }
 
-    // 2. AcceptAllPrompter: replaces secret tokens with ${VAR}.
-    let tmp2 = TempDir::new().expect("create temp dir 2");
+    let tmp2 = TempDir::new()?;
     let home2 = tmp2.path().join("home");
     write_fixture(
         &home2.join(".claude/rules/sec.md"),
         "Use sk_live_fake00000000 here.\n",
-    );
-    let paths_acc = test_paths(&home2);
+    )?;
+    let paths_acc = test_paths(&home2)?;
     let mut acc_prompter = AcceptAllPrompter;
-    let acc_report = run_import(&paths_acc, &mut acc_prompter).expect("run import accept");
+    let acc_report = run_import(&paths_acc, &mut acc_prompter)?;
     assert_eq!(acc_report.replaced_secrets.len(), 1);
-    let rule_content = fs::read_to_string(paths_acc.store_root().as_path().join("rules/sec.md")).unwrap();
+    let rule_content = fs::read_to_string(paths_acc.store_root().as_path().join("rules/sec.md"))?;
     assert!(!rule_content.contains("sk_live_fake00000000"));
     assert!(rule_content.contains("${"));
+    Ok(())
 }
 
 #[test]
-fn full_import_skips_conflicts_merges_settings_and_rejects_unclassified_root_rules() {
-    let tmp = TempDir::new().expect("create temp dir");
+fn full_import_skips_conflicts_merges_settings_and_rejects_unclassified_root_rules()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
 
-    write_fixture(&home.join(".claude/rules/rust.md"), "# New Rust Rule\n");
+    write_fixture(&home.join(".claude/rules/rust.md"), "# New Rust Rule\n")?;
     write_fixture(
         &home.join(".claude/settings.json"),
         r#"{
@@ -304,33 +330,28 @@ fn full_import_skips_conflicts_merges_settings_and_rejects_unclassified_root_rul
     "allow": ["Read"]
   }
 }"#,
-    );
+    )?;
 
-    let paths = test_paths(&home);
+    let paths = test_paths(&home)?;
     let store_root = paths.store_root().as_path();
-    write_fixture(&store_root.join("rules/rust.md"), "# Existing Store Rule\n");
+    write_fixture(&store_root.join("rules/rust.md"), "# Existing Store Rule\n")?;
     write_fixture(
         &store_root.join("policies/imported.toml"),
         "name = \"Custom\"\ndescription = \"Keep me\"\nmode = \"strict\"\n",
-    );
+    )?;
     write_fixture(
         &store_root.join("settings.toml"),
         "default_policy = \"custom\"\n\n[claude]\ncustom_key = \"keep\"\n",
-    );
+    )?;
 
     let mut prompter = NonInteractiveSecretPrompter;
-    let report = run_import(&paths, &mut prompter).expect("run import");
+    let report = run_import(&paths, &mut prompter)?;
 
-    // Existing differing files must not be overwritten and must appear in conflicts.
     assert_eq!(
-        fs::read_to_string(store_root.join("rules/rust.md")).unwrap(),
+        fs::read_to_string(store_root.join("rules/rust.md"))?,
         "# Existing Store Rule\n"
     );
-    assert!(
-        fs::read_to_string(store_root.join("policies/imported.toml"))
-            .unwrap()
-            .contains("Keep me")
-    );
+    assert!(fs::read_to_string(store_root.join("policies/imported.toml"))?.contains("Keep me"));
     assert!(
         report.conflicts.contains(&store_root.join("rules/rust.md")),
         "conflicts: {:?}",
@@ -344,31 +365,26 @@ fn full_import_skips_conflicts_merges_settings_and_rejects_unclassified_root_rul
         report.conflicts
     );
 
-    // settings.toml must merge existing keys with imported ones.
-    let settings_text = fs::read_to_string(store_root.join("settings.toml")).unwrap();
+    let settings_text = fs::read_to_string(store_root.join("settings.toml"))?;
     assert!(settings_text.contains("default_policy = \"custom\""));
     assert!(settings_text.contains("custom_key = \"keep\""));
     assert!(settings_text.contains("model = \"sonnet\""));
 
-    // Single-file import <path> keeps overwriting.
-    import_path(&paths, &home.join(".claude/rules/rust.md"), &mut prompter)
-        .expect("single-file overwrite");
+    import_path(&paths, &home.join(".claude/rules/rust.md"), &mut prompter)?;
     assert_eq!(
-        fs::read_to_string(store_root.join("rules/rust.md")).unwrap(),
+        fs::read_to_string(store_root.join("rules/rust.md"))?,
         "# New Rust Rule\n"
     );
 
-    // Unclassified CLAUDE.md / AGENTS.md must be rejected.
     let project_claude = tmp.path().join("project/CLAUDE.md");
     let project_agents = tmp.path().join("project/AGENTS.md");
-    write_fixture(&project_claude, "# Project Claude\n");
-    write_fixture(&project_agents, "# Project Agents\n");
+    write_fixture(&project_claude, "# Project Claude\n")?;
+    write_fixture(&project_agents, "# Project Agents\n")?;
     assert!(import_path(&paths, &project_claude, &mut prompter).is_err());
     assert!(import_path(&paths, &project_agents, &mut prompter).is_err());
     assert!(!store_root.join("rules/claude.md").exists());
     assert!(!store_root.join("rules/agents.md").exists());
 
-    // CLI `--force` overwrites conflicts.
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
         .env("HOME", &home)
         .env("ZAINO_HOME", &home)
@@ -376,29 +392,28 @@ fn full_import_skips_conflicts_merges_settings_and_rejects_unclassified_root_rul
         .env("ZAINO_CONFIG_DIR", home.join("config"))
         .env("ZAINO_DATA_DIR", home.join("data"))
         .args(["import", "--non-interactive", "--force"])
-        .output()
-        .expect("run zaino-daemon import --force");
+        .output()?;
     assert!(
         status.status.success(),
         "force import failed: {}",
         String::from_utf8_lossy(&status.stderr)
     );
     assert!(
-        fs::read_to_string(store_root.join("policies/imported.toml"))
-            .unwrap()
-            .contains("Imported Policy")
+        fs::read_to_string(store_root.join("policies/imported.toml"))?.contains("Imported Policy")
     );
+    Ok(())
 }
 
 #[test]
-fn store_permissions_symlink_refusal_legacy_hook_names_and_symlinked_roots() {
-    let tmp = TempDir::new().expect("create temp dir");
+fn store_permissions_symlink_refusal_legacy_hook_names_and_symlinked_roots()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
 
     #[cfg(unix)]
     {
         let real_claude = tmp.path().join("real-claude");
-        write_fixture(&real_claude.join("rules/topic.md"), "# Topic\n");
+        write_fixture(&real_claude.join("rules/topic.md"), "# Topic\n")?;
         write_fixture(
             &real_claude.join("settings.json"),
             r#"{
@@ -415,14 +430,13 @@ fn store_permissions_symlink_refusal_legacy_hook_names_and_symlinked_roots() {
     ]
   }
 }"#,
-        );
-        fs::create_dir_all(&home).expect("create home");
-        std::os::unix::fs::symlink(&real_claude, home.join(".claude"))
-            .expect("symlink .claude");
+        )?;
+        fs::create_dir_all(&home)?;
+        std::os::unix::fs::symlink(&real_claude, home.join(".claude"))?;
     }
     #[cfg(not(unix))]
     {
-        write_fixture(&home.join(".claude/rules/topic.md"), "# Topic\n");
+        write_fixture(&home.join(".claude/rules/topic.md"), "# Topic\n")?;
         write_fixture(
             &home.join(".claude/settings.json"),
             r#"{
@@ -439,7 +453,7 @@ fn store_permissions_symlink_refusal_legacy_hook_names_and_symlinked_roots() {
     ]
   }
 }"#,
-        );
+        )?;
     }
 
     write_fixture(
@@ -449,18 +463,21 @@ fn store_permissions_symlink_refusal_legacy_hook_names_and_symlinked_roots() {
     "srv": { "command": "npx", "args": ["-y", "pkg"] }
   }
 }"#,
-    );
+    )?;
 
-    let paths = test_paths(&home);
+    let paths = test_paths(&home)?;
     let mut prompter = NonInteractiveSecretPrompter;
 
-    // Item 10: single-file import with symlinked ~/.claude root classifies as ClaudeTopicRule.
-    import_path(&paths, &home.join(".claude/rules/topic.md"), &mut prompter)
-        .expect("import symlinked root rule");
-    assert!(paths.store_root().as_path().join("rules/topic.md").is_file());
+    import_path(&paths, &home.join(".claude/rules/topic.md"), &mut prompter)?;
+    assert!(
+        paths
+            .store_root()
+            .as_path()
+            .join("rules/topic.md")
+            .is_file()
+    );
 
-    // Item 7 & 9: full import writes 0600 for mcp/hooks/settings and keeps only script name in skipped_legacy_hooks.
-    let report = run_import(&paths, &mut prompter).expect("run import");
+    let report = run_import(&paths, &mut prompter)?;
     assert_eq!(report.skipped_legacy_hooks, vec!["sync.sh".to_owned()]);
 
     #[cfg(unix)]
@@ -472,32 +489,28 @@ fn store_permissions_symlink_refusal_legacy_hook_names_and_symlinked_roots() {
             "mcp/srv.toml",
             "hooks/claude-pretooluse-1.toml",
         ] {
-            let mode = fs::metadata(store_root.join(rel))
-                .expect("metadata")
-                .permissions()
-                .mode()
-                & 0o777;
+            let mode = fs::metadata(store_root.join(rel))?.permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{rel} mode was {mode:o}");
         }
 
-        // Item 8: Store write refuses symlink target and symlink parent.
         let outside = tmp.path().join("outside.md");
-        write_fixture(&outside, "outside");
-        std::os::unix::fs::symlink(&outside, store_root.join("rules/evil.md"))
-            .expect("symlink target in store");
-        write_fixture(&home.join(".claude/rules/evil.md"), "# Evil\n");
+        write_fixture(&outside, "outside")?;
+        std::os::unix::fs::symlink(&outside, store_root.join("rules/evil.md"))?;
+        write_fixture(&home.join(".claude/rules/evil.md"), "# Evil\n")?;
         let err = import_path(&paths, &home.join(".claude/rules/evil.md"), &mut prompter)
-            .expect_err("must refuse symlink target in store");
+            .err()
+            .ok_or("must refuse symlink target in store")?;
         assert!(err.to_string().contains("symlink"), "err: {err}");
 
         let evil_dir = tmp.path().join("evil-dir");
-        fs::create_dir_all(&evil_dir).expect("create evil dir");
-        fs::remove_dir_all(store_root.join("commands")).expect("remove commands dir");
-        std::os::unix::fs::symlink(&evil_dir, store_root.join("commands"))
-            .expect("symlink parent in store");
-        write_fixture(&home.join(".claude/commands/cmd.md"), "# Cmd\n");
+        fs::create_dir_all(&evil_dir)?;
+        fs::remove_dir_all(store_root.join("commands"))?;
+        std::os::unix::fs::symlink(&evil_dir, store_root.join("commands"))?;
+        write_fixture(&home.join(".claude/commands/cmd.md"), "# Cmd\n")?;
         let err2 = import_path(&paths, &home.join(".claude/commands/cmd.md"), &mut prompter)
-            .expect_err("must refuse symlink parent in store");
+            .err()
+            .ok_or("must refuse symlink parent in store")?;
         assert!(err2.to_string().contains("symlink"), "err2: {err2}");
     }
+    Ok(())
 }

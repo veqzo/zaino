@@ -46,8 +46,9 @@ pub use secrets::{
 };
 pub use store::{STORE_SUBDIRS, StoreError, StoreInitReport, StoreRoot, init_store};
 pub use structured_store::{
-    HookCommand, HookEntry, HookEvent, HookMatcher, HookTool, MachineSettingsOverride,
-    McpServerConfig, McpServerEntry, McpTransport, PolicyEntry, PolicyMode, ResolvedPolicy,
-    ResolvedSettings, ScriptHookCommand, StoreSettings, StoreSnapshot, StructuredStore,
-    StructuredStoreError, builtin_policies, load_store, load_structured_store,
+    HookCommand, HookEntry, HookEvent, HookMatcher, HookTool, LineupEntry, LineupRoleAssignment,
+    MachineSettingsOverride, McpServerConfig, McpServerEntry, McpTransport, PolicyEntry,
+    PolicyMode, ResolvedPolicy, ResolvedSettings, RoleEntry, ScriptHookCommand, SkillsMode,
+    StoreSettings, StoreSnapshot, StructuredStore, StructuredStoreError, builtin_policies,
+    load_store, load_structured_store,
 };

@@ -7,6 +7,7 @@ mod import_security;
 mod junctions;
 mod packages;
 mod paths;
+mod status;
 mod structured_generate;
 mod tidy;
 

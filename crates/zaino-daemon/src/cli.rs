@@ -4,12 +4,13 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 use zaino_config::{
     LocalSettings, MachineName, MachineNameError, RemoteUrlError, StoreError, init_store,
     validate_remote_url,
 };
+use zaino_harness::Harness;
 
 use crate::generate::{GenerateError, run_generate};
 use crate::identity::{
@@ -25,6 +26,10 @@ use crate::package::{
     list_packages, remove_package, update_packages,
 };
 use crate::paths::{DaemonPathError, DaemonPaths};
+use crate::status::{
+    EffectiveConfigRequest, LiveMcpProber, StatusError, evaluate_effective_config,
+    format_effective_config,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "zaino-daemon", version, about = "Zaino Daemon CLI")]
@@ -63,8 +68,37 @@ enum Command {
         #[command(subcommand)]
         command: PackageCommand,
     },
+    /// Inspect Effective config for a directory and Harness.
+    Status {
+        /// Target directory to inspect.
+        dir: PathBuf,
+        /// Target Harness (`claude` or `agy`).
+        #[arg(long, value_enum)]
+        harness: HarnessArg,
+        /// Optional Role identifier for Role preview.
+        #[arg(long)]
+        role: Option<String>,
+        /// Probe MCP servers from untrusted Project/ancestor `.mcp.json` files.
+        #[arg(long)]
+        probe_project_mcp: bool,
+    },
     /// Commit, pull --rebase, push, and generate native Harness Agent config.
     Sync,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum HarnessArg {
+    Claude,
+    Agy,
+}
+
+impl From<HarnessArg> for Harness {
+    fn from(value: HarnessArg) -> Self {
+        match value {
+            HarnessArg::Claude => Self::Claude,
+            HarnessArg::Agy => Self::Agy,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -133,6 +167,9 @@ pub enum DaemonError {
     /// Skill package operation failed.
     #[error(transparent)]
     Package(#[from] PackageError),
+    /// Evaluating Effective config failed.
+    #[error(transparent)]
+    Status(#[from] StatusError),
     /// One or more structured entries failed due to missing `${VAR}` environment variables.
     #[error("generation failed for {count} entry/entries due to missing environment variables")]
     GenerateEntryFailures {
@@ -177,6 +214,18 @@ where
             force,
         } => run_import_command(path.as_deref(), non_interactive, force, out, err),
         Command::Package { command } => run_package_command(command, out),
+        Command::Status {
+            dir,
+            harness,
+            role,
+            probe_project_mcp,
+        } => run_status_command(
+            &dir,
+            harness.into(),
+            role.as_deref(),
+            probe_project_mcp,
+            out,
+        ),
         Command::Sync => run_identity_stub("sync"),
     }
 }
@@ -447,6 +496,32 @@ fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(
             Ok(())
         }
     }
+}
+
+fn run_status_command(
+    dir: &Path,
+    harness: Harness,
+    role: Option<&str>,
+    probe_project_mcp: bool,
+    out: &mut dyn Write,
+) -> Result<(), DaemonError> {
+    let paths = DaemonPaths::resolve_from_env()?;
+    let env_machine = read_env_machine()?;
+    let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
+    let prober = LiveMcpProber;
+    let report = evaluate_effective_config(
+        &paths,
+        &resolved.name,
+        &EffectiveConfigRequest {
+            dir,
+            harness,
+            role,
+            probe_project_mcp,
+        },
+        &prober,
+    )?;
+    format_effective_config(&report, out)?;
+    Ok(())
 }
 
 fn short_commit(commit: &str) -> &str {

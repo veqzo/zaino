@@ -582,6 +582,63 @@ fn package_add_rejects_an_oversized_upstream_blob() {
 }
 
 #[test]
+fn package_add_and_update_ignore_monorepo_content_outside_the_skill_directory() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("monorepo-pack");
+    fixture.write_file(
+        "skills/tiny/SKILL.md",
+        "---\nname: tiny\ndescription: Tiny\n---\n\nv1\n",
+    );
+    fs::create_dir_all(fixture.work_dir.join("assets")).expect("create assets dir");
+    fs::write(
+        fixture.work_dir.join("assets/huge.bin"),
+        vec![b'x'; 5 * 1024 * 1024 + 1],
+    )
+    .expect("write oversized asset");
+    fs::create_dir_all(fixture.work_dir.join("docs")).expect("create docs dir");
+    for index in 0..2001 {
+        fs::write(
+            fixture.work_dir.join(format!("docs/file-{index}.txt")),
+            "outside the skill tree",
+        )
+        .expect("write monorepo file");
+    }
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+    assert!(home.path().join(".zaino/skills/tiny/SKILL.md").is_file());
+
+    fixture.write_file(
+        "skills/tiny/SKILL.md",
+        "---\nname: tiny\ndescription: Tiny\n---\n\nv2\n",
+    );
+    fixture.commit_and_push("v2");
+
+    let update_out = daemon_cmd(&home)
+        .args(["package", "update"])
+        .output()
+        .expect("run package update");
+    assert!(
+        update_out.status.success(),
+        "stderr: {}",
+        stderr_text(&update_out)
+    );
+    let stored = fs::read_to_string(home.path().join(".zaino/skills/tiny/SKILL.md"))
+        .expect("read stored skill");
+    assert!(stored.contains("v2"), "stored skill: {stored}");
+}
+
+#[test]
 fn generate_runs_completely_offline_after_upstream_repo_is_removed() {
     let home = TempDir::new().expect("create home dir");
     init_daemon(&home);

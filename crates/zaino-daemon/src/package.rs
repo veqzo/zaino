@@ -227,6 +227,12 @@ pub enum PackageError {
         /// Rejected path string.
         path: String,
     },
+    /// `git ls-tree` did not report a size for a blob.
+    #[error("git did not report a size for `{path}`; refusing to read it")]
+    MissingTreeSize {
+        /// Path reported by `git ls-tree`.
+        path: String,
+    },
     /// Encountered a symlink where a real directory or file is required.
     #[error("refusing to follow symlink at `{path}`")]
     SymlinkNotAllowed {
@@ -377,10 +383,6 @@ pub fn add_package(
         path: cache_dir.clone(),
         source,
     })?;
-    let allowed_roots = vec![
-        store_skills_root(paths.store_root().as_path())?,
-        cache_root.clone(),
-    ];
 
     let mut seen_names = BTreeSet::new();
     for skill in &selected {
@@ -424,7 +426,7 @@ pub fn add_package(
             path: src_dir.clone(),
             source,
         })?;
-        let read = read_dir_files(&src_dir, &allowed_roots)?;
+        let read = read_dir_files(&src_dir, std::slice::from_ref(&cache_root))?;
         let mut files = read.files;
         skipped_symlinks.extend(
             read.skipped_symlinks
@@ -488,14 +490,44 @@ pub fn add_package(
         skills: manifest_skills,
     };
     write_manifest(paths.store_root(), &manifest)?;
-    sync_package_patches(paths.store_root(), &cache_dir, &manifest)?;
-    let notices_path = sync_third_party_notices(paths.store_root())?;
+    let notices_path = match sync_package_patches(paths.store_root(), &cache_dir, &manifest)
+        .and_then(|_| sync_third_party_notices(paths.store_root()))
+    {
+        Ok(notices_path) => notices_path,
+        Err(err) => {
+            rollback_add(paths.store_root(), &manifest, &written_dirs);
+            return Err(err);
+        }
+    };
 
     Ok(PackageAddReport {
         manifest,
         notices_path,
         skipped_symlinks,
     })
+}
+
+/// Removes everything `add_package` wrote after a failure past the first write.
+fn rollback_add(store_root: &StoreRoot, manifest: &PackageManifest, written_dirs: &[PathBuf]) {
+    for dir in written_dirs {
+        if let Err(err) = std::fs::remove_dir_all(dir) {
+            tracing::debug!(?err, path = %dir.display(), "add rollback remove failed");
+        }
+    }
+    let manifest_path = manifest_file_path(store_root, &manifest.name);
+    if let Err(err) = std::fs::remove_file(&manifest_path) {
+        tracing::debug!(?err, path = %manifest_path.display(), "add rollback manifest remove failed");
+    }
+    let patches_dir = store_root
+        .as_path()
+        .join("packages")
+        .join(manifest.name.as_str());
+    if let Err(err) = std::fs::remove_dir_all(&patches_dir) {
+        tracing::debug!(?err, path = %patches_dir.display(), "add rollback patches remove failed");
+    }
+    if let Err(err) = sync_third_party_notices(store_root) {
+        tracing::debug!(?err, "add rollback notices refresh failed");
+    }
 }
 
 /// Lists all installed Skill packages, recomputing local patch summaries and checking upstream refs.

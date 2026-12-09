@@ -6,7 +6,9 @@ use tempfile::TempDir;
 use zaino_config::{PackageManifest, StoreRoot};
 
 use super::PackageError;
-use super::cache::{read_dir_files, read_tree_files, store_skills_root, write_tree_files};
+use super::cache::{
+    read_dir_files, read_root_license_files, read_tree_files, store_skills_root, write_tree_files,
+};
 use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw};
 
 /// Summary of computed local patches for one skill in a package.
@@ -48,7 +50,7 @@ pub(super) fn sync_package_patches(
         if skill.license_from_root
             && let Some(license_file) = &skill.license_file
         {
-            let root_files = read_tree_files(cache_dir, &manifest.commit, ".")?.files;
+            let root_files = read_root_license_files(cache_dir, &manifest.commit)?.files;
             if let Some(bytes) = root_files.get(&PathBuf::from(license_file)) {
                 pristine
                     .entry(PathBuf::from(license_file))

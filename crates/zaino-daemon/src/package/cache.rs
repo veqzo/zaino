@@ -20,6 +20,33 @@ const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
 /// Largest number of files accepted for one package read.
 const MAX_FILE_COUNT: usize = 2000;
 
+/// Read limits applied to one package tree.
+#[derive(Debug, Clone, Copy)]
+struct PackageLimits {
+    blob_bytes: u64,
+    total_bytes: u64,
+    file_count: usize,
+}
+
+impl Default for PackageLimits {
+    fn default() -> Self {
+        Self {
+            blob_bytes: MAX_BLOB_BYTES,
+            total_bytes: MAX_PACKAGE_BYTES,
+            file_count: MAX_FILE_COUNT,
+        }
+    }
+}
+
+/// Which part of a commit `read_tree` inspects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeScope {
+    /// Every blob below the given upstream path.
+    Subtree,
+    /// Only top-level files whose names are license candidates.
+    RootLicenses,
+}
+
 const LICENSE_CANDIDATES: [&str; 9] = [
     "LICENSE",
     "LICENSE.md",
@@ -328,26 +355,50 @@ pub(super) fn read_tree_files(
     commit: &str,
     upstream_path: &str,
 ) -> Result<ReadFiles, PackageError> {
-    let mut args = vec![
-        "ls-tree",
-        "-r",
-        "-l",
-        "-z",
-        "--full-tree",
-        "--end-of-options",
+    read_tree(
+        cache_dir,
         commit,
-    ];
-    if upstream_path != "." {
+        Some(upstream_path),
+        TreeScope::Subtree,
+        PackageLimits::default(),
+    )
+}
+
+/// Reads only top-level license candidates at `commit` without walking subdirectories.
+pub(super) fn read_root_license_files(
+    cache_dir: &Path,
+    commit: &str,
+) -> Result<ReadFiles, PackageError> {
+    read_tree(
+        cache_dir,
+        commit,
+        None,
+        TreeScope::RootLicenses,
+        PackageLimits::default(),
+    )
+}
+
+fn read_tree(
+    cache_dir: &Path,
+    commit: &str,
+    upstream_path: Option<&str>,
+    scope: TreeScope,
+    limits: PackageLimits,
+) -> Result<ReadFiles, PackageError> {
+    let mut args = vec!["ls-tree"];
+    if scope == TreeScope::Subtree {
+        args.push("-r");
+    }
+    args.extend(["-l", "-z", "--full-tree", "--end-of-options", commit]);
+    if let Some(path) = upstream_path.filter(|path| *path != ".") {
         args.push("--");
-        args.push(upstream_path);
+        args.push(path);
     }
 
     let output = run_git(Some(cache_dir), args)?;
-    let prefix = if upstream_path == "." {
-        String::new()
-    } else {
-        format!("{}/", upstream_path.trim_matches('/'))
-    };
+    let prefix = upstream_path
+        .filter(|path| *path != ".")
+        .map_or_default(|path| format!("{}/", path.trim_matches('/')));
 
     let mut read = ReadFiles::default();
     let mut total_bytes = 0_u64;
@@ -379,6 +430,11 @@ pub(super) fn read_tree_files(
         if rel_str.is_empty() {
             continue;
         }
+        if scope == TreeScope::RootLicenses
+            && (raw_path.contains('/') || !is_license_candidate(raw_path))
+        {
+            continue;
+        }
 
         if mode == "120000" {
             read.skipped_symlinks.push(rel_str.to_owned());
@@ -391,10 +447,14 @@ pub(super) fn read_tree_files(
         validate_tree_path(raw_path)?;
         validate_tree_path(rel_str)?;
 
-        let size = size.unwrap_or_default();
-        check_blob_size(rel_str, size)?;
-        total_bytes = check_total_size(total_bytes, size)?;
-        check_file_count(read.files.len())?;
+        let Some(size) = size else {
+            return Err(PackageError::MissingTreeSize {
+                path: rel_str.to_owned(),
+            });
+        };
+        check_blob_size(rel_str, size, limits)?;
+        total_bytes = check_total_size(total_bytes, size, limits)?;
+        check_file_count(read.files.len(), limits)?;
 
         let blob = run_git(Some(cache_dir), ["cat-file", "blob", blob_sha])?;
         read.files.insert(PathBuf::from(rel_str), blob.stdout);
@@ -403,33 +463,39 @@ pub(super) fn read_tree_files(
     Ok(read)
 }
 
-fn check_blob_size(path: &str, size: u64) -> Result<(), PackageError> {
-    if size > MAX_BLOB_BYTES {
+fn is_license_candidate(name: &str) -> bool {
+    LICENSE_CANDIDATES
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(name))
+}
+
+fn check_blob_size(path: &str, size: u64, limits: PackageLimits) -> Result<(), PackageError> {
+    if size > limits.blob_bytes {
         return Err(PackageError::BlobTooLarge {
             path: path.to_owned(),
             size,
-            limit: MAX_BLOB_BYTES,
+            limit: limits.blob_bytes,
         });
     }
     Ok(())
 }
 
-fn check_total_size(total: u64, size: u64) -> Result<u64, PackageError> {
+fn check_total_size(total: u64, size: u64, limits: PackageLimits) -> Result<u64, PackageError> {
     let total = total.saturating_add(size);
-    if total > MAX_PACKAGE_BYTES {
+    if total > limits.total_bytes {
         return Err(PackageError::PackageTooLarge {
             size: total,
-            limit: MAX_PACKAGE_BYTES,
+            limit: limits.total_bytes,
         });
     }
     Ok(total)
 }
 
-fn check_file_count(count: usize) -> Result<(), PackageError> {
-    if count >= MAX_FILE_COUNT {
+fn check_file_count(count: usize, limits: PackageLimits) -> Result<(), PackageError> {
+    if count >= limits.file_count {
         return Err(PackageError::TooManyFiles {
             count: count + 1,
-            limit: MAX_FILE_COUNT,
+            limit: limits.file_count,
         });
     }
     Ok(())
@@ -636,7 +702,7 @@ fn find_license_in_dir(dir: &Path) -> Result<Option<(String, Vec<u8>)>, PackageE
                     source,
                 })?
                 .len();
-            check_blob_size(actual_name.as_str(), size)?;
+            check_blob_size(actual_name.as_str(), size, PackageLimits::default())?;
             let bytes = std::fs::read(path).map_err(|source| PackageError::Io {
                 path: path.clone(),
                 source,
@@ -747,9 +813,9 @@ fn collect_dir_files(
                 })?
                 .len();
             let rel_str = rel.to_string_lossy();
-            check_blob_size(&rel_str, size)?;
-            *total_bytes = check_total_size(*total_bytes, size)?;
-            check_file_count(read.files.len())?;
+            check_blob_size(&rel_str, size, PackageLimits::default())?;
+            *total_bytes = check_total_size(*total_bytes, size, PackageLimits::default())?;
+            check_file_count(read.files.len(), PackageLimits::default())?;
             let bytes = std::fs::read(&path).map_err(|source| PackageError::Io {
                 path: path.clone(),
                 source,
@@ -937,5 +1003,125 @@ mod tests {
             write_tree_files(dir.path(), &files),
             Err(PackageError::UnsafeTreePath { .. })
         ));
+    }
+
+    fn commit_fixture(dir: &Path, files: &[(&str, &[u8])]) -> String {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Zaino Test")
+                .env("GIT_AUTHOR_EMAIL", "test@zaino.local")
+                .env("GIT_COMMITTER_NAME", "Zaino Test")
+                .env("GIT_COMMITTER_EMAIL", "test@zaino.local")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init", "--initial-branch=main"]);
+        for (rel, bytes) in files {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+            std::fs::write(&path, bytes).expect("write fixture file");
+        }
+        run(&["add", "-A"]);
+        run(&["commit", "-m", "fixture"]);
+        run(&["rev-parse", "HEAD"])
+    }
+
+    fn small_limits(blob_bytes: u64, total_bytes: u64, file_count: usize) -> PackageLimits {
+        PackageLimits {
+            blob_bytes,
+            total_bytes,
+            file_count,
+        }
+    }
+
+    #[test]
+    fn read_tree_files_applies_limits_to_the_skill_subtree() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path();
+        let commit = commit_fixture(
+            dir,
+            &[
+                ("skills/alpha/SKILL.md", b"body"),
+                ("skills/alpha/big.txt", b"12345"),
+                ("skills/alpha/other.txt", b"1234"),
+            ],
+        );
+
+        assert!(matches!(
+            read_tree(
+                dir,
+                &commit,
+                Some("skills/alpha"),
+                TreeScope::Subtree,
+                small_limits(4, 1000, 100),
+            ),
+            Err(PackageError::BlobTooLarge { limit: 4, .. })
+        ));
+        assert!(matches!(
+            read_tree(
+                dir,
+                &commit,
+                Some("skills/alpha"),
+                TreeScope::Subtree,
+                small_limits(100, 8, 100),
+            ),
+            Err(PackageError::PackageTooLarge { limit: 8, .. })
+        ));
+        assert!(matches!(
+            read_tree(
+                dir,
+                &commit,
+                Some("skills/alpha"),
+                TreeScope::Subtree,
+                small_limits(100, 1000, 2),
+            ),
+            Err(PackageError::TooManyFiles { count: 3, limit: 2 })
+        ));
+        let read = read_tree(
+            dir,
+            &commit,
+            Some("skills/alpha"),
+            TreeScope::Subtree,
+            PackageLimits::default(),
+        )
+        .expect("read subtree");
+        assert_eq!(read.files.len(), 3);
+    }
+
+    #[test]
+    fn read_root_license_files_ignores_nested_and_unrelated_top_level_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path();
+        let commit = commit_fixture(
+            dir,
+            &[
+                ("LICENSE", b"MIT"),
+                ("README.md", b"readme"),
+                ("skills/alpha/LICENSE", b"nested"),
+                ("skills/alpha/SKILL.md", b"body"),
+            ],
+        );
+
+        let read = read_tree(
+            dir,
+            &commit,
+            None,
+            TreeScope::RootLicenses,
+            small_limits(100, 1000, 1),
+        )
+        .expect("read root licenses");
+        assert_eq!(read.files.len(), 1);
+        assert_eq!(
+            read.files.get(Path::new("LICENSE")).map(Vec::as_slice),
+            Some(&b"MIT"[..])
+        );
     }
 }

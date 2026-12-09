@@ -8,7 +8,8 @@ use zaino_config::{PackageManifest, PackageSkill, StoreRoot, detect_license_name
 
 use super::PackageError;
 use super::cache::{
-    ensure_not_symlink, read_dir_files, read_tree_files, store_skills_root, write_tree_files,
+    ensure_not_symlink, read_dir_files, read_root_license_files, read_tree_files,
+    store_skills_root, write_tree_files,
 };
 use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw_with_ceiling};
 
@@ -42,10 +43,8 @@ pub(super) fn stage_package_merge(
     manifest: &PackageManifest,
     new_commit: &str,
 ) -> Result<Vec<StagedSkillMerge>, PackageError> {
-    let old_root_read = read_tree_files(cache_dir, &manifest.commit, ".")?;
-    let new_root_read = read_tree_files(cache_dir, new_commit, ".")?;
-    let old_root_files = old_root_read.files;
-    let new_root_files = new_root_read.files;
+    let old_root_files = read_root_license_files(cache_dir, &manifest.commit)?.files;
+    let new_root_files = read_root_license_files(cache_dir, new_commit)?.files;
 
     let old_root_license = find_license_in_tree(&old_root_files);
     let new_root_license = find_license_in_tree(&new_root_files);

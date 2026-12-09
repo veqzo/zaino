@@ -1,5 +1,13 @@
 //! Zaino native GPUI desktop Client library.
 
+pub mod assets;
+pub mod daemon_client;
+pub mod daemon_launcher;
+pub mod model;
+pub mod motion;
+pub mod theme;
+pub mod ui;
+
 use zaino_protocol::ProtocolVersion;
 
 /// Returns the wire protocol version required by the Client.

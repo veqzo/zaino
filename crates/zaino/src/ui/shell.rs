@@ -1,0 +1,322 @@
+//! Root Phase 1 GPUI window shell (`DESIGN.md` §3, §15.1).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+
+use crate::daemon_client::DaemonClient;
+use crate::daemon_launcher::{DaemonLaunchConfig, ManagedDaemonProcess, connect_or_launch};
+use crate::model::{AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem};
+use crate::motion::Tween;
+use crate::theme::{colors, layout};
+use crate::ui::sidebar::{SidebarFocus, render_sidebar};
+
+/// Root Phase 1 GPUI view owning shell state, daemon connection, and keyboard focus.
+pub struct ZainoShell {
+    tokio_rt: Arc<Runtime>,
+    ui_font: SharedString,
+    state: ShellState,
+    connection: ConnectionState,
+    client: Option<Arc<dyn DaemonClient>>,
+    managed_daemon: Option<ManagedDaemonProcess>,
+    sidebar_focus: SidebarFocus,
+    retry_focus: FocusHandle,
+    view_rise: Tween,
+}
+
+impl ZainoShell {
+    /// Creates the Phase 1 shell and starts connecting / auto-launching `zaino-daemon` in the background.
+    pub fn new(tokio_rt: Arc<Runtime>, ui_font: SharedString, cx: &mut Context<Self>) -> Self {
+        let mut shell = Self {
+            tokio_rt,
+            ui_font,
+            state: ShellState::default(),
+            connection: ConnectionState::Connecting,
+            client: None,
+            managed_daemon: None,
+            sidebar_focus: SidebarFocus::new(cx),
+            retry_focus: cx.focus_handle(),
+            view_rise: Tween::settled(0.0, Duration::from_millis(180), false),
+        };
+        shell.start_daemon_connection(cx);
+        shell
+    }
+
+    fn start_daemon_connection(&mut self, cx: &mut Context<Self>) {
+        let rt = Arc::clone(&self.tokio_rt);
+        let (tx, rx) = oneshot::channel();
+        rt.spawn(async move {
+            let outcome = match DaemonLaunchConfig::from_env() {
+                Ok(config) => connect_or_launch(&config)
+                    .await
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            drop(tx.send(outcome));
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            drop(this.update(cx, |shell, cx| {
+                match outcome {
+                    Ok(launched) => {
+                        shell.connection.mark_connected(launched.init);
+                        shell.client = Some(Arc::new(launched.client));
+                        shell.managed_daemon = launched.process;
+                    }
+                    Err(reason) => {
+                        tracing::warn!(%reason, "zaino-daemon unavailable; entering offline state");
+                        shell.connection.mark_offline(reason);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn activate_sidebar(
+        &mut self,
+        item: SidebarItem,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_route = self.state.route;
+        let should_sync = self.state.activate_sidebar_item(item);
+        if self.state.route != prev_route {
+            self.view_rise =
+                Tween::settled(8.0, Duration::from_millis(180), self.state.reduce_motion);
+            self.view_rise.retarget(0.0);
+        }
+        if should_sync && let Some(client) = self.client.clone() {
+            let rt = Arc::clone(&self.tokio_rt);
+            rt.spawn(async move {
+                if let Err(err) = client.sync_run().await {
+                    tracing::warn!(error = %err, "sync.run failed");
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "down" => {
+                let next = self
+                    .sidebar_focus
+                    .focused_item(window)
+                    .map_or(SidebarItem::AgentConfig, SidebarItem::next);
+                window.focus(self.sidebar_focus.handle(next), cx);
+                cx.notify();
+            }
+            "up" => {
+                let prev = self
+                    .sidebar_focus
+                    .focused_item(window)
+                    .map_or(SidebarItem::Settings, SidebarItem::prev);
+                window.focus(self.sidebar_focus.handle(prev), cx);
+                cx.notify();
+            }
+            "enter" => {
+                if self.connection.is_offline() && self.retry_focus.is_focused(window) {
+                    if self.connection.begin_retry() {
+                        self.start_daemon_connection(cx);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if let Some(item) = self.sidebar_focus.focused_item(window) {
+                    self.activate_sidebar(item, window, cx);
+                }
+            }
+            "escape" => {
+                window.blur(cx);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn render_main_panel(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let rise_offset = if self.state.reduce_motion {
+            0.0
+        } else {
+            self.view_rise.value()
+        };
+
+        let content = match &self.connection {
+            ConnectionState::Connecting | ConnectionState::Retrying => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(colors::TEXT_3.to_hsla())
+                        .child("Connecting to zaino-daemon..."),
+                ),
+            ConnectionState::Offline { reason } => {
+                let retry_focused = self.retry_focus.is_focused(window);
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors::TEXT.to_hsla())
+                            .child("Daemon offline"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(440.0))
+                            .text_size(px(13.0))
+                            .text_color(colors::TEXT_3.to_hsla())
+                            .child(reason.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("offline-retry-btn")
+                            .track_focus(&self.retry_focus)
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .rounded(px(layout::BUTTON_RADIUS))
+                            .bg(colors::PRIMARY_BG.to_hsla())
+                            .text_color(colors::PRIMARY_FG.to_hsla())
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .border_2()
+                            .border_color(if retry_focused {
+                                colors::ACCENT.to_hsla()
+                            } else {
+                                colors::TRANSPARENT.to_hsla()
+                            })
+                            .cursor_pointer()
+                            .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.connection.begin_retry() {
+                                    this.start_daemon_connection(cx);
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Retry"),
+                    )
+            }
+            ConnectionState::Connected {
+                daemon_version,
+                machine,
+                ..
+            } => {
+                let (title, subtitle) = match self.state.route {
+                    NavRoute::AgentConfig(AgentConfigMode::Files) => (
+                        "Agent config",
+                        self.state.selected_store_file.clone().unwrap_or_else(|| {
+                            format!("Connected to zaino-daemon {daemon_version}")
+                        }),
+                    ),
+                    NavRoute::AgentConfig(AgentConfigMode::Effective) => (
+                        "Agent config · Effective",
+                        format!("Machine: {}", machine.as_deref().unwrap_or("unconfigured")),
+                    ),
+                    NavRoute::SkillPackages => (
+                        "Skill packages",
+                        "Manage vendored Skill packages from git repositories".to_owned(),
+                    ),
+                    NavRoute::Settings => (
+                        "Settings",
+                        format!(
+                            "Daemon {daemon_version} · Machine {}",
+                            machine.as_deref().unwrap_or("unconfigured")
+                        ),
+                    ),
+                };
+
+                div()
+                    .size_full()
+                    .p(px(24.0))
+                    .pt(px(24.0 + rise_offset))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(22.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors::TEXT.to_hsla())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(colors::TEXT_3.to_hsla())
+                            .child(subtitle),
+                    )
+            }
+        };
+
+        div()
+            .flex_1()
+            .h_full()
+            .pt(px(layout::MAIN_PANEL_MARGIN))
+            .pr(px(layout::MAIN_PANEL_MARGIN))
+            .pb(px(layout::MAIN_PANEL_MARGIN))
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(layout::PANEL_RADIUS))
+                    .border_1()
+                    .border_color(colors::BORDER_FAINT.to_hsla())
+                    .bg(colors::BG_SURFACE.to_hsla())
+                    .overflow_hidden()
+                    .child(content),
+            )
+    }
+}
+
+impl Render for ZainoShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.state.reduce_motion && self.view_rise.active() {
+            window.request_animation_frame();
+        }
+
+        let sidebar = render_sidebar(
+            &self.state,
+            &self.sidebar_focus,
+            self.connection.is_connected(),
+            window,
+            cx,
+            Self::activate_sidebar,
+        );
+        let main_panel = self.render_main_panel(window, cx);
+
+        div()
+            .id("zaino-shell-root")
+            .size_full()
+            .font_family(self.ui_font.clone())
+            .bg(colors::BG_WINDOW.to_hsla())
+            .text_color(colors::TEXT.to_hsla())
+            .flex()
+            .flex_row()
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(sidebar)
+            .child(main_panel)
+    }
+}

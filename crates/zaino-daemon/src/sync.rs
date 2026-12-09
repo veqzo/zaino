@@ -97,6 +97,17 @@ pub enum SyncError {
     /// `git pull --rebase` hit a conflict; rebase was aborted and Store was restored.
     #[error("{0}")]
     RebaseConflict(RebaseConflictError),
+    /// `git pull --rebase` failed and restoring the Store to its pre-sync state also failed.
+    #[error(
+        "sync failed and rollback could not restore Store `{store_root}` ({source}); the Store needs manual repair with plain `git`"
+    )]
+    RollbackFailed {
+        /// Store root path requiring manual repair.
+        store_root: PathBuf,
+        /// Underlying git failure during rollback.
+        #[source]
+        source: GitError,
+    },
     /// A `git` subprocess failed or timed out.
     #[error(transparent)]
     Git(#[from] GitError),
@@ -336,7 +347,12 @@ fn run_sync_inner(
         ) {
             Ok(output) => output,
             Err(err) => {
-                cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit);
+                cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit).map_err(
+                    |source| SyncError::RollbackFailed {
+                        store_root: store_root.to_path_buf(),
+                        source,
+                    },
+                )?;
                 return Err(SyncError::Git(err));
             }
         };
@@ -345,16 +361,29 @@ fn run_sync_inner(
                 Ok(in_rebase) => match list_unmerged_files(store_root) {
                     Ok(unmerged) => (in_rebase, unmerged),
                     Err(err) => {
-                        cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit);
+                        cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit)
+                            .map_err(|source| SyncError::RollbackFailed {
+                            store_root: store_root.to_path_buf(),
+                            source,
+                        })?;
                         return Err(SyncError::Git(err));
                     }
                 },
                 Err(err) => {
-                    cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit);
+                    cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit)
+                        .map_err(|source| SyncError::RollbackFailed {
+                            store_root: store_root.to_path_buf(),
+                            source,
+                        })?;
                     return Err(SyncError::Git(err));
                 }
             };
-            cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit);
+            cleanup_failed_sync(store_root, pre_sync_head.as_deref(), created_commit).map_err(
+                |source| SyncError::RollbackFailed {
+                    store_root: store_root.to_path_buf(),
+                    source,
+                },
+            )?;
             if in_rebase || !unmerged.is_empty() {
                 return Err(SyncError::RebaseConflict(RebaseConflictError {
                     files: unmerged,
@@ -637,33 +666,18 @@ fn list_unmerged_files(store_root: &Path) -> Result<Vec<PathBuf>, GitError> {
     Ok(parse_nul_paths(&out.stdout))
 }
 
-fn cleanup_failed_sync(store_root: &Path, pre_sync_head: Option<&str>, created_commit: bool) {
-    match is_rebase_in_progress(store_root) {
-        Ok(true) => {
-            if let Err(err) = run_git(Some(store_root), ["rebase", "--abort"]) {
-                tracing::warn!(
-                    store = %store_root.display(),
-                    error = %err,
-                    "failed to abort in-progress rebase during sync cleanup"
-                );
-            }
-        }
-        Ok(false) => {}
-        Err(err) => {
-            tracing::warn!(
-                store = %store_root.display(),
-                error = %err,
-                "failed to inspect rebase state during sync cleanup"
-            );
-        }
+fn cleanup_failed_sync(
+    store_root: &Path,
+    pre_sync_head: Option<&str>,
+    created_commit: bool,
+) -> Result<(), GitError> {
+    if is_rebase_in_progress(store_root)? {
+        run_git(Some(store_root), ["rebase", "--abort"])?;
     }
-    if created_commit && let Err(err) = restore_pre_sync_head(store_root, pre_sync_head) {
-        tracing::warn!(
-            store = %store_root.display(),
-            error = %err,
-            "failed to restore pre-sync HEAD during sync cleanup"
-        );
+    if created_commit {
+        restore_pre_sync_head(store_root, pre_sync_head)?;
     }
+    Ok(())
 }
 
 fn restore_pre_sync_head(store_root: &Path, pre_sync_head: Option<&str>) -> Result<(), GitError> {
@@ -743,7 +757,7 @@ mod tests {
             rev_parse_head_opt(root)?.expect("second commit")
         );
 
-        cleanup_failed_sync(root, Some(&pre_sync_head), true);
+        cleanup_failed_sync(root, Some(&pre_sync_head), true)?;
 
         assert_eq!(
             rev_parse_head_opt(root)?.expect("restored HEAD"),
@@ -765,6 +779,50 @@ mod tests {
         fs::write(tmp.path().join(".git").join("HEAD.lock"), b"locked")?;
 
         let result = restore_pre_sync_head(tmp.path(), None);
+
+        assert!(matches!(result, Err(GitError::CommandFailed { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_failed_sync_returns_error_when_index_lock_blocks_reset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let root = tmp.path();
+        run_git(Some(root), ["init", "-b", "main"])?;
+        fs::write(root.join("a.txt"), b"one\n")?;
+        run_git(Some(root), ["add", "-A"])?;
+        run_git(
+            Some(root),
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-m",
+                "one",
+            ],
+        )?;
+        let pre_sync_head = rev_parse_head_opt(root)?.expect("first commit");
+
+        fs::write(root.join("b.txt"), b"two\n")?;
+        run_git(Some(root), ["add", "-A"])?;
+        run_git(
+            Some(root),
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-m",
+                "two",
+            ],
+        )?;
+
+        fs::write(root.join(".git").join("index.lock"), b"locked")?;
+        let result = cleanup_failed_sync(root, Some(&pre_sync_head), true);
 
         assert!(matches!(result, Err(GitError::CommandFailed { .. })));
         Ok(())

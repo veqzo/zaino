@@ -51,6 +51,14 @@ pub enum DaemonClientError {
         /// Token file path.
         path: String,
     },
+    /// Auth token file was accessible by group or other users.
+    #[error("Daemon auth token file `{path}` has insecure permissions {mode:o}; expected 0600")]
+    InsecureTokenPermissions {
+        /// Token file path.
+        path: String,
+        /// Observed Unix permission bits.
+        mode: u32,
+    },
     /// Failed to construct or connect the WebSocket request.
     #[error("failed to connect to Daemon WebSocket `{url}`: {detail}")]
     Connect {

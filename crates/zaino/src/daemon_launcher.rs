@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use directories::{BaseDirs, ProjectDirs};
+use directories::ProjectDirs;
 use thiserror::Error;
 use zaino_protocol::InitializeResult;
 
@@ -238,7 +238,6 @@ fn resolve_default_data_dir() -> Result<PathBuf, DaemonLaunchError> {
             home_path.join(".local/share/zaino")
         });
     }
-    let _ = BaseDirs::new();
     let project_dirs =
         ProjectDirs::from("", "", "zaino").ok_or(DaemonLaunchError::MissingDataDir)?;
     Ok(project_dirs.data_local_dir().to_path_buf())

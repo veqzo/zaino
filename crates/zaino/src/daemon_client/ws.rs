@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,11 +35,41 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const NOTIFICATION_CAPACITY: usize = 128;
 
 /// Reads the `0600` authentication token file written by `zaino-daemon serve`.
+///
+/// Rejects files that group or other users can access, so a leaked token file fails loudly
+/// instead of being used over the local connection.
 pub fn read_auth_token(path: &Path) -> Result<String, DaemonClientError> {
-    let raw = std::fs::read_to_string(path).map_err(|source| DaemonClientError::ReadToken {
+    let mut file = std::fs::File::open(path).map_err(|source| DaemonClientError::ReadToken {
         path: path.display().to_string(),
         source,
     })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let metadata = file
+            .metadata()
+            .map_err(|source| DaemonClientError::ReadToken {
+                path: path.display().to_string(),
+                source,
+            })?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(DaemonClientError::InsecureTokenPermissions {
+                path: path.display().to_string(),
+                mode,
+            });
+        }
+    }
+
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|source| DaemonClientError::ReadToken {
+            path: path.display().to_string(),
+            source,
+        })?;
+
     let trimmed = raw.trim().to_owned();
     if trimmed.is_empty() {
         return Err(DaemonClientError::EmptyToken {
@@ -63,7 +94,7 @@ pub struct WsDaemonClient {
     next_id: AtomicI64,
     tx: mpsc::Sender<OutboundCommand>,
     notifications: broadcast::Sender<DaemonNotification>,
-    io_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    io_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl fmt::Debug for WsDaemonClient {
@@ -77,9 +108,7 @@ impl fmt::Debug for WsDaemonClient {
 impl Drop for WsDaemonClient {
     fn drop(&mut self) {
         drop(self.tx.try_send(OutboundCommand::Shutdown));
-        if let Ok(mut guard) = self.io_task.try_lock()
-            && let Some(handle) = guard.take()
-        {
+        if let Some(handle) = self.io_task.take() {
             handle.abort();
         }
     }
@@ -138,7 +167,7 @@ impl WsDaemonClient {
             next_id: AtomicI64::new(1),
             tx,
             notifications: notif_tx,
-            io_task: tokio::sync::Mutex::new(Some(io_task)),
+            io_task: Some(io_task),
         };
 
         let init = client.initialize().await?;
@@ -371,3 +400,42 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
 
 /// Shared trait-object handle for UI state and tests.
 pub type SharedDaemonClient = Arc<dyn DaemonClient>;
+
+#[cfg(test)]
+mod tests {
+    use super::read_auth_token;
+    use crate::daemon_client::DaemonClientError;
+
+    #[test]
+    fn reads_trimmed_token_from_user_only_file() {
+        let dir = tempfile::TempDir::new().expect("token temp dir");
+        let path = dir.path().join("auth-token");
+        std::fs::write(&path, "  deadbeef\n").expect("write token");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod token");
+        }
+
+        assert_eq!(read_auth_token(&path).expect("read token"), "deadbeef");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_group_or_world_accessible_token_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().expect("token temp dir");
+        let path = dir.path().join("auth-token");
+        std::fs::write(&path, "deadbeef").expect("write token");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod token");
+
+        assert!(matches!(
+            read_auth_token(&path),
+            Err(DaemonClientError::InsecureTokenPermissions { mode: 0o644, .. })
+        ));
+    }
+}

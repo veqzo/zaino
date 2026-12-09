@@ -1,10 +1,12 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zaino_daemon::{ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR};
+use zaino_daemon::{
+    ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, RebaseConflictError,
+};
 
 fn daemon_cmd(tmp: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
@@ -396,6 +398,25 @@ fn sync_skips_drifted_partial_json_patches_and_reports_them() {
         after_sync["mcpServers"]["demo"]["args"],
         json!(["-y", "hand-edited"]),
         "hand-edited MCP entry must be preserved"
+    );
+}
+
+#[test]
+fn rebase_conflict_error_without_known_files_does_not_print_an_empty_list() {
+    let error = RebaseConflictError {
+        files: Vec::new(),
+        store_root: PathBuf::from("/tmp/store"),
+    };
+
+    let text = error.to_string();
+
+    assert!(
+        !text.contains("Conflicting files:"),
+        "empty conflict list must not be printed: {text}"
+    );
+    assert!(
+        text.contains("did not report any conflicting files"),
+        "missing empty-conflict explanation: {text}"
     );
 }
 

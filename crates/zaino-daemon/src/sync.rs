@@ -108,9 +108,13 @@ impl fmt::Display for RebaseConflictError {
             "sync aborted due to rebase conflict; Store `{}` was restored to its pre-sync state and no native files were written.",
             self.store_root.display()
         )?;
-        write!(f, "Conflicting files:")?;
-        for path in &self.files {
-            write!(f, "\n  - {}", path.display())?;
+        if self.files.is_empty() {
+            write!(f, "Git did not report any conflicting files.")?;
+        } else {
+            write!(f, "Conflicting files:")?;
+            for path in &self.files {
+                write!(f, "\n  - {}", path.display())?;
+            }
         }
         Ok(())
     }

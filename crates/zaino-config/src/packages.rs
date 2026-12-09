@@ -213,12 +213,23 @@ impl PackageManifest {
 
 /// Accepts only paths made of normal components, checked for `/` and `\` separators on every OS.
 fn is_relative_normal_path(path: &str) -> bool {
+    use std::path::Component;
+
     let unified = path.replace('\\', "/");
-    !unified.is_empty()
-        && !unified.contains(['\0', ':'])
-        && Path::new(&unified)
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    let bytes = unified.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if unified.contains('\0') || has_drive_prefix {
+        return false;
+    }
+    let mut has_normal = false;
+    for component in Path::new(&unified).components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
 }
 
 /// Returns whether `name` is a single safe directory name (no separators, no `..`).
@@ -470,7 +481,13 @@ mod tests {
 
     #[test]
     fn validate_accepts_relative_license_file() {
-        for good in ["LICENSE", "LICENSE.md", "legal/COPYING"] {
+        for good in [
+            "LICENSE",
+            "LICENSE.md",
+            "legal/COPYING",
+            "./LICENSE",
+            "LICENSE:v2",
+        ] {
             let result = manifest_with_license(good).validate();
             assert!(result.is_ok(), "`{good}` must be accepted: {result:?}");
         }

@@ -447,6 +447,35 @@ pub fn passthrough_partial_json_targets(home_dir: &Path) -> Vec<PathBuf> {
     vec![claude::mcp_config_path(home_dir)]
 }
 
+/// Returns the individually managed native Harness config files to inspect for Drift.
+pub fn native_scan_files(home_dir: &Path) -> Vec<PathBuf> {
+    let claude_root = claude::root_dir(home_dir);
+    let agy_root = agy::root_dir(home_dir);
+    vec![
+        claude::mcp_config_path(home_dir),
+        claude_root.join("CLAUDE.md"),
+        claude::settings_path(home_dir),
+        agy_root.join("AGENTS.md"),
+        agy::mcp_config_path(home_dir),
+        agy::hooks_path(home_dir),
+        agy::config_path(home_dir),
+    ]
+}
+
+/// Returns native Harness directories whose files are individually managed.
+pub fn native_scan_dirs(home_dir: &Path) -> Vec<PathBuf> {
+    let claude_root = claude::root_dir(home_dir);
+    let agy_root = agy::root_dir(home_dir);
+    vec![
+        claude_root.join("rules"),
+        claude_root.join("commands"),
+        claude_root.join("agents"),
+        claude_root.join("skills"),
+        agy_root.join("rules"),
+        agy_root.join("skills"),
+    ]
+}
+
 pub(crate) fn serialize_json_pretty(
     target_path: &Path,
     value: &serde_json::Value,

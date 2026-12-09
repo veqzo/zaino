@@ -194,6 +194,31 @@ impl Frontmatter {
         self.without_keys(&ROUTING_KEYS)
     }
 
+    /// Returns a copy with `key` set to the given string list (replacing in place or appending).
+    #[must_use]
+    pub fn with_string_list(&self, key: &str, values: &[&str]) -> Self {
+        let seq = Value::Sequence(
+            values
+                .iter()
+                .map(|val| Value::String((*val).to_owned()))
+                .collect(),
+        );
+        let mut out = Mapping::with_capacity(self.entries.len() + 1);
+        let mut inserted = false;
+        for (k, v) in &self.entries {
+            if matches!(k, Value::String(name) if name == key) {
+                out.insert(k.clone(), seq.clone());
+                inserted = true;
+            } else {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        if !inserted {
+            out.insert(Value::String(key.to_owned()), seq);
+        }
+        Self { entries: out }
+    }
+
     /// Returns a copy with `entries` placed first in order, followed by remaining keys.
     #[must_use]
     pub fn with_prepended_strings(&self, entries: &[(&str, &str)]) -> Self {

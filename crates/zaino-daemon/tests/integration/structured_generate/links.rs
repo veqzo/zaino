@@ -98,6 +98,8 @@ fn atomic_write_preserves_symlinked_native_files() {
 
     let gen_out = daemon_cmd(&tmp)
         .arg("generate")
+        .arg("--overwrite")
+        .arg(&link_claude_md)
         .output()
         .expect("run generate");
     assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));

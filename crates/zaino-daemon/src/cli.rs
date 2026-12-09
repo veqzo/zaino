@@ -12,10 +12,14 @@ use zaino_config::{
 };
 use zaino_harness::Harness;
 
-use crate::generate::{GenerateError, run_generate};
+use crate::generate::{GenerateError, GenerateOptions, run_generate_with_options};
 use crate::identity::{
     MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
     save_local_settings,
+};
+use crate::import::{
+    ImportError, NonInteractiveSecretPrompter, TerminalSecretPrompter, import_path,
+    run_import_with_options,
 };
 use crate::package::{
     PackageAddOptions, PackageError, PackageUpdateOptions, UpstreamStatus, add_package,
@@ -47,7 +51,22 @@ enum Command {
         remote: Option<String>,
     },
     /// Generate native Harness Agent config from the Store.
-    Generate,
+    Generate {
+        /// Overwrite drifted or unmanaged native target file(s) with the Store version.
+        #[arg(long = "overwrite", value_name = "PATH")]
+        overwrite: Vec<PathBuf>,
+    },
+    /// Import existing native Claude Code and `agy` Agent config into the Store.
+    Import {
+        /// Optional path to a single native file to import into the Store.
+        path: Option<PathBuf>,
+        /// Skip interactive secret confirmation prompts (omits detected secrets safely).
+        #[arg(long)]
+        non_interactive: bool,
+        /// Overwrite existing Store files that differ from imported native configs.
+        #[arg(long)]
+        force: bool,
+    },
     /// Manage vendored Skill packages in the Store.
     Package {
         /// Skill package subcommand.
@@ -156,6 +175,9 @@ pub enum DaemonError {
     /// Generating native Agent config failed.
     #[error(transparent)]
     Generate(#[from] GenerateError),
+    /// Importing native Agent config failed.
+    #[error(transparent)]
+    Import(#[from] ImportError),
     /// Skill package operation failed.
     #[error(transparent)]
     Package(#[from] PackageError),
@@ -202,7 +224,12 @@ where
 
     match cli.command {
         Command::Init { machine, remote } => run_init(&machine, remote.as_deref(), out),
-        Command::Generate => run_generate_command(out, err),
+        Command::Generate { overwrite } => run_generate_command(overwrite, out, err),
+        Command::Import {
+            path,
+            non_interactive,
+            force,
+        } => run_import_command(path.as_deref(), non_interactive, force, out, err),
         Command::Package { command } => run_package_command(command, out),
         Command::Status {
             dir,
@@ -254,11 +281,16 @@ fn run_init(machine: &str, remote: Option<&str>, out: &mut dyn Write) -> Result<
     Ok(())
 }
 
-fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {
+fn run_generate_command(
+    overwrite: Vec<PathBuf>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DaemonError> {
     let paths = DaemonPaths::resolve_from_env()?;
     let env_machine = read_env_machine()?;
     let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
-    let report = run_generate(&paths, &resolved.name)?;
+    let options = GenerateOptions { overwrite };
+    let report = run_generate_with_options(&paths, &resolved.name, &options)?;
 
     for warning in &report.warnings {
         writeln!(err, "warning: {warning}")?;
@@ -268,7 +300,10 @@ fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
     }
 
     for path in &report.skipped_drifted {
-        writeln!(out, "Skipped drifted stale file: {}", path.display())?;
+        writeln!(out, "Skipped drifted file: {}", path.display())?;
+    }
+    for path in &report.skipped_unmanaged {
+        writeln!(out, "Skipped unmanaged file: {}", path.display())?;
     }
 
     let mut summary_parts = vec![format!("Generated {} file(s)", report.written_files.len())];
@@ -280,8 +315,14 @@ fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
     }
     if !report.skipped_drifted.is_empty() {
         summary_parts.push(format!(
-            "skipped {} drifted stale file(s)",
+            "skipped {} drifted file(s)",
             report.skipped_drifted.len()
+        ));
+    }
+    if !report.skipped_unmanaged.is_empty() {
+        summary_parts.push(format!(
+            "skipped {} unmanaged file(s)",
+            report.skipped_unmanaged.len()
         ));
     }
     writeln!(
@@ -295,6 +336,79 @@ fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
             count: report.entry_errors.len(),
         });
     }
+    Ok(())
+}
+
+fn run_import_command(
+    path: Option<&Path>,
+    non_interactive: bool,
+    force: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DaemonError> {
+    let paths = DaemonPaths::resolve_from_env()?;
+    let report = if non_interactive {
+        let mut prompter = NonInteractiveSecretPrompter;
+        match path {
+            Some(target) => import_path(&paths, target, &mut prompter)?,
+            None => run_import_with_options(&paths, force, &mut prompter)?,
+        }
+    } else {
+        let stdin = std::io::stdin();
+        let mut stdin_lock = stdin.lock();
+        let mut prompter = TerminalSecretPrompter::new(&mut stdin_lock, err);
+        match path {
+            Some(target) => import_path(&paths, target, &mut prompter)?,
+            None => run_import_with_options(&paths, force, &mut prompter)?,
+        }
+    };
+
+    for warning in &report.warnings {
+        writeln!(err, "warning: {warning}")?;
+    }
+    for conflict in &report.conflicts {
+        writeln!(
+            err,
+            "conflict: skipped existing Store file {} (pass --force to overwrite)",
+            conflict.display()
+        )?;
+    }
+    for skipped in &report.skipped_secrets {
+        writeln!(
+            err,
+            "skipped secret field `{}` from {} (never written to Store)",
+            skipped.field_path,
+            skipped.source_path.display()
+        )?;
+    }
+
+    let mut summary = vec![format!(
+        "Imported {} file(s) into {}",
+        report.imported_files.len(),
+        paths.store_root().as_path().display()
+    )];
+    if !report.skipped_legacy_hooks.is_empty() {
+        summary.push(format!(
+            "skipped {} legacy sync hook(s)",
+            report.skipped_legacy_hooks.len()
+        ));
+    }
+    if !report.replaced_secrets.is_empty() {
+        summary.push(format!(
+            "replaced {} secret(s) with ${{VAR}}",
+            report.replaced_secrets.len()
+        ));
+    }
+    if !report.skipped_secrets.is_empty() {
+        summary.push(format!(
+            "omitted {} secret(s)",
+            report.skipped_secrets.len()
+        ));
+    }
+    if !report.conflicts.is_empty() {
+        summary.push(format!("skipped {} conflict(s)", report.conflicts.len()));
+    }
+    writeln!(out, "{}", summary.join(", "))?;
     Ok(())
 }
 

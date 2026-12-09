@@ -198,7 +198,21 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_with_protocol(cwd, args, timeout, false)
+    run_git_raw_env(cwd, args, timeout, &[])
+}
+
+/// Runs `git` with explicit arguments, timeout, and additional environment overrides.
+pub(crate) fn run_git_raw_env<I, S>(
+    cwd: Option<&Path>,
+    args: I,
+    timeout: Duration,
+    envs: &[(&str, &OsStr)],
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_raw_full(cwd, args, timeout, false, envs)
 }
 
 /// Runs `git` with explicit arguments, timeout, and optional `file://` protocol allowance.
@@ -207,6 +221,20 @@ pub(crate) fn run_git_raw_with_protocol<I, S>(
     args: I,
     timeout: Duration,
     allow_file: bool,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_raw_full(cwd, args, timeout, allow_file, &[])
+}
+
+fn run_git_raw_full<I, S>(
+    cwd: Option<&Path>,
+    args: I,
+    timeout: Duration,
+    allow_file: bool,
+    envs: &[(&str, &OsStr)],
 ) -> Result<GitOutput, GitError>
 where
     I: IntoIterator<Item = S>,
@@ -237,6 +265,9 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }

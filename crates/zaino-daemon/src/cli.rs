@@ -81,6 +81,9 @@ enum PackageCommand {
     Remove {
         /// Installed package name to remove.
         name: String,
+        /// Remove modified or unverified skills anyway.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -249,6 +252,9 @@ fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(
                 report.manifest.name,
                 report.manifest.skills.len()
             )?;
+            for path in &report.skipped_symlinks {
+                writeln!(out, "Skipped symlink: {path}")?;
+            }
             Ok(())
         }
         PackageCommand::List => {
@@ -336,11 +342,14 @@ fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(
                         writeln!(out, "  conflict: {conflict}")?;
                     }
                 }
+                for path in &outcome.skipped_symlinks {
+                    writeln!(out, "Skipped symlink: {path}")?;
+                }
             }
             Ok(())
         }
-        PackageCommand::Remove { name } => {
-            let report = remove_package(&paths, &name)?;
+        PackageCommand::Remove { name, force } => {
+            let report = remove_package(&paths, &name, force)?;
             writeln!(
                 out,
                 "Removed package `{}` ({} skill(s)).",

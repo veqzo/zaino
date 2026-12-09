@@ -115,6 +115,11 @@ pub struct PackageSkill {
     /// Whether `license_file` was copied from the repository root rather than `upstream_path`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub license_from_root: bool,
+    /// SHA-256 of the vendored skill tree recorded when the package was added or updated.
+    ///
+    /// Older manifests omit this field; such skills are treated as unverified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
 }
 
 #[expect(
@@ -416,6 +421,23 @@ pub struct ThirdPartyNoticeEntry {
     pub license_texts: Vec<(String, String)>,
 }
 
+/// Returns a backtick code fence longer than any backtick run inside `text`.
+///
+/// This keeps license text that contains its own fences from closing the outer block.
+fn code_fence(text: &str) -> String {
+    let mut longest = 0;
+    let mut current = 0;
+    for byte in text.bytes() {
+        if byte == b'`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    "`".repeat(longest.max(2) + 1)
+}
+
 /// Renders `~/.zaino/THIRD_PARTY_NOTICES.md` deterministically from installed packages.
 pub fn render_third_party_notices(entries: &[ThirdPartyNoticeEntry]) -> String {
     let mut out = String::from(
@@ -461,9 +483,14 @@ pub fn render_third_party_notices(entries: &[ThirdPartyNoticeEntry]) -> String {
         for (label, text) in &entry.license_texts {
             out.push_str("\n### ");
             out.push_str(label);
-            out.push_str("\n\n```text\n");
+            out.push_str("\n\n");
+            let fence = code_fence(text);
+            out.push_str(&fence);
+            out.push_str("text\n");
             out.push_str(text.trim_end());
-            out.push_str("\n```\n");
+            out.push('\n');
+            out.push_str(&fence);
+            out.push('\n');
         }
     }
 
@@ -519,8 +546,32 @@ mod tests {
                 upstream_path: ".".to_owned(),
                 license_file: Some(license_file.to_owned()),
                 license_from_root: false,
+                content_hash: None,
             }],
         }
+    }
+
+    #[test]
+    fn notices_use_a_fence_longer_than_any_backtick_run_in_the_license_text() {
+        let mut manifest = manifest_with_license("LICENSE");
+        manifest.license = Some("MIT".to_owned());
+        let entry = ThirdPartyNoticeEntry {
+            manifest,
+            license_texts: vec![(
+                "demo".to_owned(),
+                "before\n```\nfenced\n```\nafter\n````\nstill inside\n".to_owned(),
+            )],
+        };
+        let rendered = render_third_party_notices(&[entry]);
+        assert!(
+            rendered
+                .contains("`````text\nbefore\n```\nfenced\n```\nafter\n````\nstill inside\n`````"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("\n````\nstill inside\n````\n"),
+            "shorter fence closed the block:\n{rendered}"
+        );
     }
 
     #[test]

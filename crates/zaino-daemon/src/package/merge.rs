@@ -7,8 +7,10 @@ use tempfile::TempDir;
 use zaino_config::{PackageManifest, PackageSkill, StoreRoot, detect_license_name};
 
 use super::PackageError;
-use super::cache::{ensure_not_symlink, read_dir_files, read_tree_files, write_tree_files};
-use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw};
+use super::cache::{
+    ensure_not_symlink, read_dir_files, read_tree_files, store_skills_root, write_tree_files,
+};
+use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw_env};
 
 /// Staged result of merging one skill directory during `package update`.
 pub(super) struct StagedSkillMerge {
@@ -16,6 +18,8 @@ pub(super) struct StagedSkillMerge {
     pub(super) merged_files: BTreeMap<PathBuf, Vec<u8>>,
     pub(super) conflicts: Vec<String>,
     pub(super) detected_license: Option<String>,
+    /// Symlinked paths that were skipped in the upstream or store tree.
+    pub(super) skipped_symlinks: Vec<String>,
 }
 
 const LICENSE_CANDIDATES: [&str; 9] = [
@@ -38,15 +42,19 @@ pub(super) fn stage_package_merge(
     manifest: &PackageManifest,
     new_commit: &str,
 ) -> Result<Vec<StagedSkillMerge>, PackageError> {
-    let old_root_files = read_tree_files(cache_dir, &manifest.commit, ".")?;
-    let new_root_files = read_tree_files(cache_dir, new_commit, ".")?;
+    let old_root_read = read_tree_files(cache_dir, &manifest.commit, ".")?;
+    let new_root_read = read_tree_files(cache_dir, new_commit, ".")?;
+    let old_root_files = old_root_read.files;
+    let new_root_files = new_root_read.files;
 
     let old_root_license = find_license_in_tree(&old_root_files);
     let new_root_license = find_license_in_tree(&new_root_files);
+    let skills_root = store_skills_root(store_root.as_path())?;
 
     let mut staged = Vec::with_capacity(manifest.skills.len());
     for skill in &manifest.skills {
-        let mut base_files = read_tree_files(cache_dir, &manifest.commit, &skill.upstream_path)?;
+        let mut base_files =
+            read_tree_files(cache_dir, &manifest.commit, &skill.upstream_path)?.files;
         if skill.license_from_root
             && let Some(license_file) = &skill.license_file
             && let Some(bytes) = old_root_files.get(&PathBuf::from(license_file))
@@ -62,7 +70,9 @@ pub(super) fn stage_package_merge(
                 .or_insert_with(|| bytes.clone());
         }
 
-        let mut other_files = read_tree_files(cache_dir, new_commit, &skill.upstream_path)?;
+        let other_read = read_tree_files(cache_dir, new_commit, &skill.upstream_path)?;
+        let mut other_files = other_read.files;
+        let mut skipped_symlinks = other_read.skipped_symlinks;
         let (license_file, license_from_root, detected_license) =
             if let Some((name, bytes)) = find_license_in_tree(&other_files) {
                 let label = detect_license_name(&String::from_utf8_lossy(&bytes), &name);
@@ -80,7 +90,9 @@ pub(super) fn stage_package_merge(
             };
 
         let vendored_dir = store_root.as_path().join("skills").join(&skill.name);
-        let current_files = read_dir_files(&vendored_dir)?;
+        let current_read = read_dir_files(&vendored_dir, std::slice::from_ref(&skills_root))?;
+        skipped_symlinks.extend(current_read.skipped_symlinks);
+        let current_files = current_read.files;
 
         let merge_result =
             three_way_merge_trees(&skill.name, &current_files, &base_files, &other_files)?;
@@ -91,10 +103,12 @@ pub(super) fn stage_package_merge(
                 upstream_path: skill.upstream_path.clone(),
                 license_file,
                 license_from_root,
+                content_hash: skill.content_hash.clone(),
             },
             merged_files: merge_result.merged,
             conflicts: merge_result.conflicts,
             detected_license,
+            skipped_symlinks,
         });
     }
 
@@ -241,8 +255,11 @@ fn merge_file_bytes(
         source,
     })?;
 
-    let output = run_git_raw(
-        None,
+    // Keep `merge-file` inside the temporary directory so a repository in the process cwd
+    // cannot supply config or attributes.
+    let ceiling = tmp_dir.parent().unwrap_or(tmp_dir).as_os_str().to_owned();
+    let output = run_git_raw_env(
+        Some(tmp_dir),
         [
             "merge-file",
             "-L",
@@ -256,6 +273,7 @@ fn merge_file_bytes(
             &other_path.to_string_lossy(),
         ],
         DEFAULT_GIT_TIMEOUT,
+        &[("GIT_CEILING_DIRECTORIES", ceiling.as_os_str())],
     )?;
 
     let merged_bytes = std::fs::read(&cur_path).map_err(|source| PackageError::Io {
@@ -272,5 +290,41 @@ fn merge_file_bytes(
             stderr: output.stderr_lossy().trim().to_owned(),
         }
         .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(cwd: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn merge_file_ignores_a_git_repository_above_the_temp_directory() {
+        let root = tempfile::tempdir().expect("tempdir");
+        run(root.path(), &["init", "--initial-branch=main"]);
+        run(root.path(), &["config", "merge.conflictStyle", "diff3"]);
+        let work = root.path().join("merge");
+        std::fs::create_dir_all(&work).expect("merge dir");
+
+        let (merged, conflicted) =
+            merge_file_bytes(&work, b"a\nY\nc\n", b"a\nb\nc\n", b"a\nX\nc\n").expect("merge files");
+        assert!(conflicted);
+        let text = String::from_utf8_lossy(&merged);
+        assert!(
+            !text.contains("||||||| base"),
+            "merge-file read the repository above its cwd: {text}"
+        );
     }
 }

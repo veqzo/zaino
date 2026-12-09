@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use zaino_config::{detect_license_name, has_embedded_repo_credentials};
 
 use super::PackageError;
@@ -11,6 +12,13 @@ use crate::git::{
     DEFAULT_GIT_TIMEOUT, GitError, GitOutput, format_git_args, is_local_repo, run_git,
     run_git_raw_with_protocol, run_git_with_protocol,
 };
+
+/// Largest single file accepted from an upstream package.
+const MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
+/// Largest total tree accepted for one package read.
+const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
+/// Largest number of files accepted for one package read.
+const MAX_FILE_COUNT: usize = 2000;
 
 const LICENSE_CANDIDATES: [&str; 9] = [
     "LICENSE",
@@ -31,6 +39,24 @@ pub(super) struct DiscoveredSkill {
     pub(super) local_name: String,
     /// POSIX path inside the upstream repository (`"."` for repository root).
     pub(super) upstream_path: String,
+}
+
+/// Files read from an upstream tree or a vendored skill directory.
+#[derive(Debug, Default)]
+pub(super) struct ReadFiles {
+    /// File contents keyed by relative path.
+    pub(super) files: BTreeMap<PathBuf, Vec<u8>>,
+    /// Symlinked entries that were skipped.
+    pub(super) skipped_symlinks: Vec<String>,
+}
+
+/// Returns the canonical `skills/` directory under `store_root`.
+pub(super) fn store_skills_root(store_root: &Path) -> Result<PathBuf, PackageError> {
+    let canonical = std::fs::canonicalize(store_root).map_err(|source| PackageError::Io {
+        path: store_root.to_path_buf(),
+        source,
+    })?;
+    Ok(canonical.join("skills"))
 }
 
 /// Rejects a user-supplied repo or ref that git could parse as an option.
@@ -301,10 +327,11 @@ pub(super) fn read_tree_files(
     cache_dir: &Path,
     commit: &str,
     upstream_path: &str,
-) -> Result<BTreeMap<PathBuf, Vec<u8>>, PackageError> {
+) -> Result<ReadFiles, PackageError> {
     let mut args = vec![
         "ls-tree",
         "-r",
+        "-l",
         "-z",
         "--full-tree",
         "--end-of-options",
@@ -322,7 +349,8 @@ pub(super) fn read_tree_files(
         format!("{}/", upstream_path.trim_matches('/'))
     };
 
-    let mut files = BTreeMap::new();
+    let mut read = ReadFiles::default();
+    let mut total_bytes = 0_u64;
     for record in output.stdout.split(|b| *b == 0) {
         if record.is_empty() {
             continue;
@@ -339,11 +367,7 @@ pub(super) fn read_tree_files(
         let Some(blob_sha) = parts.next() else {
             continue;
         };
-        if matches!(mode, "120000" | "160000") || obj_type != Some("blob") {
-            continue;
-        }
-
-        validate_tree_path(raw_path)?;
+        let size = parts.next().and_then(|value| value.parse::<u64>().ok());
 
         let rel_str = if prefix.is_empty() {
             raw_path
@@ -355,13 +379,60 @@ pub(super) fn read_tree_files(
         if rel_str.is_empty() {
             continue;
         }
+
+        if mode == "120000" {
+            read.skipped_symlinks.push(rel_str.to_owned());
+            continue;
+        }
+        if mode == "160000" || obj_type != Some("blob") {
+            continue;
+        }
+
+        validate_tree_path(raw_path)?;
         validate_tree_path(rel_str)?;
 
+        let size = size.unwrap_or_default();
+        check_blob_size(rel_str, size)?;
+        total_bytes = check_total_size(total_bytes, size)?;
+        check_file_count(read.files.len())?;
+
         let blob = run_git(Some(cache_dir), ["cat-file", "blob", blob_sha])?;
-        files.insert(PathBuf::from(rel_str), blob.stdout);
+        read.files.insert(PathBuf::from(rel_str), blob.stdout);
     }
 
-    Ok(files)
+    Ok(read)
+}
+
+fn check_blob_size(path: &str, size: u64) -> Result<(), PackageError> {
+    if size > MAX_BLOB_BYTES {
+        return Err(PackageError::BlobTooLarge {
+            path: path.to_owned(),
+            size,
+            limit: MAX_BLOB_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn check_total_size(total: u64, size: u64) -> Result<u64, PackageError> {
+    let total = total.saturating_add(size);
+    if total > MAX_PACKAGE_BYTES {
+        return Err(PackageError::PackageTooLarge {
+            size: total,
+            limit: MAX_PACKAGE_BYTES,
+        });
+    }
+    Ok(total)
+}
+
+fn check_file_count(count: usize) -> Result<(), PackageError> {
+    if count >= MAX_FILE_COUNT {
+        return Err(PackageError::TooManyFiles {
+            count: count + 1,
+            limit: MAX_FILE_COUNT,
+        });
+    }
+    Ok(())
 }
 
 /// Discovers all directories containing `SKILL.md` inside `repo_dir`.
@@ -559,6 +630,13 @@ fn find_license_in_dir(dir: &Path) -> Result<Option<(String, Vec<u8>)>, PackageE
 
     for candidate in LICENSE_CANDIDATES {
         if let Some((actual_name, path)) = files.get(&candidate.to_ascii_lowercase()) {
+            let size = std::fs::metadata(path)
+                .map_err(|source| PackageError::Io {
+                    path: path.clone(),
+                    source,
+                })?
+                .len();
+            check_blob_size(actual_name.as_str(), size)?;
             let bytes = std::fs::read(path).map_err(|source| PackageError::Io {
                 path: path.clone(),
                 source,
@@ -586,34 +664,42 @@ pub(super) fn ensure_not_symlink(path: &Path) -> Result<bool, PackageError> {
 }
 
 /// Reads all files under `dir` recursively (excluding `.git` and symlinks) keyed by relative path.
-pub(super) fn read_dir_files(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PackageError> {
-    let mut out = BTreeMap::new();
+///
+/// Every real path must stay under one of `allowed_roots` after canonicalization.
+pub(super) fn read_dir_files(
+    dir: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<ReadFiles, PackageError> {
+    let mut read = ReadFiles::default();
     if !ensure_not_symlink(dir)? {
-        return Ok(out);
+        return Ok(read);
     }
     let canon_dir = std::fs::canonicalize(dir).map_err(|source| PackageError::Io {
         path: dir.to_path_buf(),
         source,
     })?;
-    if let Some(parent) = dir.parent() {
-        let canon_parent = std::fs::canonicalize(parent).map_err(|source| PackageError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        if !canon_dir.starts_with(&canon_parent) {
-            return Err(PackageError::UnsafeTreePath {
-                path: dir.display().to_string(),
-            });
-        }
+    if !allowed_roots.iter().any(|root| canon_dir.starts_with(root)) {
+        return Err(PackageError::UnsafeTreePath {
+            path: dir.display().to_string(),
+        });
     }
-    collect_dir_files(&canon_dir, &canon_dir, &mut out)?;
-    Ok(out)
+    let mut total_bytes = 0_u64;
+    collect_dir_files(
+        &canon_dir,
+        &canon_dir,
+        allowed_roots,
+        &mut read,
+        &mut total_bytes,
+    )?;
+    Ok(read)
 }
 
 fn collect_dir_files(
     root: &Path,
     current: &Path,
-    out: &mut BTreeMap<PathBuf, Vec<u8>>,
+    allowed_roots: &[PathBuf],
+    read: &mut ReadFiles,
+    total_bytes: &mut u64,
 ) -> Result<(), PackageError> {
     let entries = std::fs::read_dir(current).map_err(|source| PackageError::Io {
         path: current.to_path_buf(),
@@ -633,21 +719,58 @@ fn collect_dir_files(
             path: path.clone(),
             source,
         })?;
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
         if file_type.is_symlink() {
+            read.skipped_symlinks.push(rel.display().to_string());
             continue;
         }
         if file_type.is_dir() {
-            collect_dir_files(root, &path, out)?;
+            let canon_path = std::fs::canonicalize(&path).map_err(|source| PackageError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if !allowed_roots
+                .iter()
+                .any(|allowed| canon_path.starts_with(allowed))
+            {
+                return Err(PackageError::UnsafeTreePath {
+                    path: rel.display().to_string(),
+                });
+            }
+            collect_dir_files(root, &canon_path, allowed_roots, read, total_bytes)?;
         } else if file_type.is_file() {
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            let size = entry
+                .metadata()
+                .map_err(|source| PackageError::Io {
+                    path: path.clone(),
+                    source,
+                })?
+                .len();
+            let rel_str = rel.to_string_lossy();
+            check_blob_size(&rel_str, size)?;
+            *total_bytes = check_total_size(*total_bytes, size)?;
+            check_file_count(read.files.len())?;
             let bytes = std::fs::read(&path).map_err(|source| PackageError::Io {
                 path: path.clone(),
                 source,
             })?;
-            out.insert(rel, bytes);
+            read.files.insert(rel, bytes);
         }
     }
     Ok(())
+}
+
+/// Hashes a skill tree deterministically for package ownership checks.
+pub(super) fn content_hash(files: &BTreeMap<PathBuf, Vec<u8>>) -> String {
+    let mut hasher = Sha256::new();
+    for (rel, bytes) in files {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        hasher.update((rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    format!("sha256:{:x}", hasher.finalize())
 }
 
 /// Writes `files` into `dest_dir`, creating parent directories as needed.
@@ -744,6 +867,65 @@ mod tests {
         for ok in [".gitignore", ".github", "a.b"] {
             assert!(validate_tree_path(ok).is_ok(), "`{ok}` must be accepted");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_dir_files_rejects_paths_outside_allowed_roots_through_symlinked_parent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = temp.path().join("store");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(store.join("skills")).expect("store skills");
+        std::fs::create_dir_all(outside.join("sub")).expect("outside sub");
+        std::fs::write(outside.join("sub/secret.txt"), "secret").expect("secret");
+        std::fs::remove_dir(store.join("skills")).expect("remove skills dir");
+        std::os::unix::fs::symlink(&outside, store.join("skills")).expect("symlink skills");
+
+        let allowed = store_skills_root(&store).expect("allowed root");
+        let escaped = store.join("skills/sub");
+        assert!(
+            matches!(
+                read_dir_files(&escaped, &[allowed]),
+                Err(PackageError::UnsafeTreePath { .. })
+            ),
+            "a directory behind a symlinked `skills/` must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_dir_files_skips_and_reports_symlinks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("skills");
+        std::fs::create_dir_all(&root).expect("skills dir");
+        std::fs::write(root.join("SKILL.md"), "body").expect("skill");
+        std::fs::write(temp.path().join("outside.txt"), "secret").expect("outside");
+        std::os::unix::fs::symlink(temp.path().join("outside.txt"), root.join("leak.txt"))
+            .expect("symlink");
+
+        let allowed = std::fs::canonicalize(&root).expect("canonical root");
+        let read = read_dir_files(&root, &[allowed]).expect("read files");
+        assert_eq!(read.files.len(), 1);
+        assert!(read.files.contains_key(Path::new("SKILL.md")));
+        assert_eq!(read.skipped_symlinks, vec!["leak.txt".to_owned()]);
+    }
+
+    #[test]
+    fn read_dir_files_rejects_oversized_blobs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("skill");
+        std::fs::create_dir_all(&root).expect("skill dir");
+        let oversized = usize::try_from(MAX_BLOB_BYTES + 1).expect("limit fits usize");
+        std::fs::write(root.join("big.bin"), vec![0_u8; oversized]).expect("big file");
+
+        let allowed = std::fs::canonicalize(&root).expect("canonical root");
+        assert!(matches!(
+            read_dir_files(&root, &[allowed]),
+            Err(PackageError::BlobTooLarge {
+                limit: MAX_BLOB_BYTES,
+                ..
+            })
+        ));
     }
 
     #[test]

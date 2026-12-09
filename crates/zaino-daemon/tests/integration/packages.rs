@@ -439,7 +439,7 @@ fn package_remove_cleans_manifest_patches_vendored_skills_and_notices() {
     );
 
     let rm_out = daemon_cmd(&home)
-        .args(["package", "remove", "remove-pack"])
+        .args(["package", "remove", "remove-pack", "--force"])
         .output()
         .expect("run package remove");
     assert!(rm_out.status.success(), "stderr: {}", stderr_text(&rm_out));
@@ -450,6 +450,135 @@ fn package_remove_cleans_manifest_patches_vendored_skills_and_notices() {
     assert!(!store.join("skills/cleanup").exists());
     assert!(!store.join("THIRD_PARTY_NOTICES.md").exists());
     assert!(!home.path().join("data/cache/packages/remove-pack").exists());
+}
+
+#[test]
+fn package_remove_refuses_modified_skill_without_force() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("owned-pack");
+    fixture.write_file(
+        "skills/owned/SKILL.md",
+        "---\nname: owned\ndescription: Owned\n---\n\nv1\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let store = home.path().join(".zaino");
+    let skill_md = store.join("skills/owned/SKILL.md");
+    let edited = "---\nname: owned\ndescription: Owned\n---\n\nlocal edit\n";
+    fs::write(&skill_md, edited).expect("edit skill");
+
+    let refused = daemon_cmd(&home)
+        .args(["package", "remove", "owned-pack"])
+        .output()
+        .expect("run package remove");
+    assert!(!refused.status.success());
+    let err = stderr_text(&refused);
+    assert!(err.contains("content hash mismatch"), "stderr: {err}");
+    assert!(err.contains("--force"), "stderr: {err}");
+    assert_eq!(
+        fs::read_to_string(&skill_md).expect("skill still present"),
+        edited
+    );
+    assert!(store.join("packages/owned-pack.toml").is_file());
+
+    let forced = daemon_cmd(&home)
+        .args(["package", "remove", "owned-pack", "--force"])
+        .output()
+        .expect("run package remove with --force");
+    assert!(forced.status.success(), "stderr: {}", stderr_text(&forced));
+    assert!(!store.join("skills/owned").exists());
+    assert!(!store.join("packages/owned-pack.toml").exists());
+}
+
+#[test]
+fn package_remove_treats_a_missing_content_hash_as_unverified() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("legacy-pack");
+    fixture.write_file(
+        "skills/legacy/SKILL.md",
+        "---\nname: legacy\ndescription: Legacy\n---\n\nv1\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let store = home.path().join(".zaino");
+    let manifest_path = store.join("packages/legacy-pack.toml");
+    let raw = fs::read_to_string(&manifest_path).expect("read manifest");
+    let kept: Vec<&str> = raw
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("content_hash"))
+        .collect();
+    let stripped = format!("{}\n", kept.join("\n"));
+    assert_ne!(raw, stripped, "expected content_hash in:\n{raw}");
+    fs::write(&manifest_path, stripped).expect("write legacy manifest");
+
+    let refused = daemon_cmd(&home)
+        .args(["package", "remove", "legacy-pack"])
+        .output()
+        .expect("run package remove");
+    assert!(!refused.status.success());
+    let err = stderr_text(&refused);
+    assert!(err.contains("no recorded content hash"), "stderr: {err}");
+    assert!(err.contains("--force"), "stderr: {err}");
+
+    let forced = daemon_cmd(&home)
+        .args(["package", "remove", "legacy-pack", "--force"])
+        .output()
+        .expect("run package remove with --force");
+    assert!(forced.status.success(), "stderr: {}", stderr_text(&forced));
+}
+
+#[test]
+fn package_add_rejects_an_oversized_upstream_blob() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("huge-pack");
+    fixture.write_file(
+        "skills/huge/SKILL.md",
+        "---\nname: huge\ndescription: Huge\n---\n\nBody\n",
+    );
+    fs::write(
+        fixture.work_dir.join("skills/huge/big.bin"),
+        vec![b'x'; 5 * 1024 * 1024 + 1],
+    )
+    .expect("write oversized blob");
+    fixture.commit_and_push("v1");
+
+    let out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(!out.status.success());
+    let err = stderr_text(&out);
+    assert!(
+        err.contains("exceeds the 5242880-byte limit"),
+        "stderr: {err}"
+    );
+    assert!(!home.path().join(".zaino/skills/huge").exists());
 }
 
 #[test]
@@ -1144,6 +1273,11 @@ fn package_add_and_update_skip_upstream_symlinks() {
         stderr_text(&add_out)
     );
     assert!(!home.path().join(".zaino/skills/alpha/leak.txt").exists());
+    assert!(
+        stdout_text(&add_out).contains("Skipped symlink: alpha/leak.txt"),
+        "stdout: {}",
+        stdout_text(&add_out)
+    );
 
     fixture.write_file(
         "skills/alpha/SKILL.md",
@@ -1161,6 +1295,11 @@ fn package_add_and_update_skip_upstream_symlinks() {
         stderr_text(&update_out)
     );
     assert!(!home.path().join(".zaino/skills/alpha/leak.txt").exists());
+    assert!(
+        stdout_text(&update_out).contains("Skipped symlink: leak.txt"),
+        "stdout: {}",
+        stdout_text(&update_out)
+    );
 }
 
 #[cfg(unix)]

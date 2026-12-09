@@ -16,8 +16,9 @@ use zaino_config::{
 use zaino_harness::FilePermissions;
 
 use self::cache::{
-    checkout_cache_commit, discover_skills, ensure_not_symlink, read_dir_files, reject_option_like,
-    resolve_skill_license, resolve_target_commit, select_skills, sync_cache_repo, write_tree_files,
+    checkout_cache_commit, content_hash, discover_skills, ensure_not_symlink, read_dir_files,
+    reject_option_like, resolve_skill_license, resolve_target_commit, select_skills,
+    store_skills_root, sync_cache_repo, write_tree_files,
 };
 use self::merge::{StagedSkillMerge, apply_staged_skill_trees, stage_package_merge};
 use self::patches::{read_existing_patch_summaries, sync_package_patches};
@@ -45,6 +46,8 @@ pub struct PackageAddReport {
     pub manifest: PackageManifest,
     /// Path to `THIRD_PARTY_NOTICES.md`.
     pub notices_path: PathBuf,
+    /// Symlinked upstream paths that were skipped.
+    pub skipped_symlinks: Vec<String>,
 }
 
 /// Upstream status returned by `package list` via `git ls-remote`.
@@ -98,6 +101,8 @@ pub struct PackageUpdateOutcome {
     pub updated: bool,
     /// Conflicting Store-relative paths (only non-empty when `write_conflicts = true`).
     pub conflicts: Vec<String>,
+    /// Symlinked upstream paths that were skipped.
+    pub skipped_symlinks: Vec<String>,
 }
 
 /// Summary returned after `package update`.
@@ -209,6 +214,43 @@ pub enum PackageError {
     /// Upstream repository had no default branch or HEAD commit.
     #[error("could not resolve default commit from upstream repository")]
     NoDefaultCommit,
+    /// One upstream file exceeds the per-file size limit.
+    #[error("file `{path}` is {size} bytes, which exceeds the {limit}-byte limit")]
+    BlobTooLarge {
+        /// File path relative to the skill directory.
+        path: String,
+        /// Observed file size in bytes.
+        size: u64,
+        /// Allowed maximum in bytes.
+        limit: u64,
+    },
+    /// The package tree exceeds the total size limit.
+    #[error("package size {size} bytes exceeds the {limit}-byte limit")]
+    PackageTooLarge {
+        /// Accumulated package size in bytes.
+        size: u64,
+        /// Allowed maximum in bytes.
+        limit: u64,
+    },
+    /// The package tree contains too many files.
+    #[error("package has {count} files, which exceeds the {limit}-file limit")]
+    TooManyFiles {
+        /// Observed file count.
+        count: usize,
+        /// Allowed maximum.
+        limit: usize,
+    },
+    /// `package remove` found modified or unverified skills and `--force` was not passed.
+    #[error(
+        "refusing to remove package `{name}`; pass `--force` to delete modified or unverified skills:\n{}",
+        reasons.iter().map(|r| format!("  {r}")).collect::<Vec<_>>().join("\n")
+    )]
+    RemoveRefused {
+        /// Package name.
+        name: String,
+        /// Skills that could not be verified.
+        reasons: Vec<String>,
+    },
     /// `--ref` was passed to `package update` without a package name.
     #[error("`--ref` requires specifying a package name")]
     RefWithoutPackageName,
@@ -266,6 +308,15 @@ pub fn add_package(
     let discovered = discover_skills(&cache_dir, pkg_name.as_str())?;
     let selected = select_skills(&discovered, &opts.skills)?;
 
+    let cache_root = std::fs::canonicalize(&cache_dir).map_err(|source| PackageError::Io {
+        path: cache_dir.clone(),
+        source,
+    })?;
+    let allowed_roots = vec![
+        store_skills_root(paths.store_root().as_path())?,
+        cache_root.clone(),
+    ];
+
     let mut seen_names = BTreeSet::new();
     for skill in &selected {
         if !is_safe_single_segment(&skill.local_name) {
@@ -296,15 +347,26 @@ pub fn add_package(
     let mut manifest_skills = Vec::with_capacity(selected.len());
     let mut detected_licenses = BTreeSet::new();
     let mut written_dirs: Vec<PathBuf> = Vec::new();
+    let mut skipped_symlinks = Vec::new();
 
     for skill in &selected {
         let src_dir = if skill.upstream_path == "." {
-            cache_dir.clone()
+            cache_root.clone()
         } else {
-            cache_dir.join(&skill.upstream_path)
+            cache_root.join(&skill.upstream_path)
         };
-        let mut files = read_dir_files(&src_dir)?;
-        let license_info = resolve_skill_license(&src_dir, &cache_dir)?;
+        let src_dir = std::fs::canonicalize(&src_dir).map_err(|source| PackageError::Io {
+            path: src_dir.clone(),
+            source,
+        })?;
+        let read = read_dir_files(&src_dir, &allowed_roots)?;
+        let mut files = read.files;
+        skipped_symlinks.extend(
+            read.skipped_symlinks
+                .into_iter()
+                .map(|path| format!("{}/{path}", skill.local_name)),
+        );
+        let license_info = resolve_skill_license(&src_dir, &cache_root)?;
 
         let (license_file, license_from_root) = match license_info {
             Some(resolved) => {
@@ -316,6 +378,8 @@ pub fn add_package(
             }
             None => (None, false),
         };
+
+        let content_hash = Some(content_hash(&files));
 
         let dest_dir = paths
             .store_root()
@@ -340,6 +404,7 @@ pub fn add_package(
             upstream_path: skill.upstream_path.clone(),
             license_file,
             license_from_root,
+            content_hash,
         });
     }
 
@@ -364,6 +429,7 @@ pub fn add_package(
     Ok(PackageAddReport {
         manifest,
         notices_path,
+        skipped_symlinks,
     })
 }
 
@@ -494,12 +560,25 @@ pub fn update_packages(
                 new_commit,
                 updated: false,
                 conflicts: Vec::new(),
+                skipped_symlinks: Vec::new(),
             });
             continue;
         };
         let conflicts: Vec<String> = staged
             .iter()
             .flat_map(|item| item.conflicts.iter().cloned())
+            .collect();
+        let skipped_symlinks: Vec<String> = staged
+            .iter()
+            .flat_map(|item| item.skipped_symlinks.iter().cloned())
+            .collect();
+        let updated_skills: Vec<PackageSkill> = staged
+            .iter()
+            .map(|item| {
+                let mut skill = item.skill.clone();
+                skill.content_hash = Some(content_hash(&item.merged_files));
+                skill
+            })
             .collect();
 
         apply_staged_skill_trees(paths.store_root(), &staged)?;
@@ -520,7 +599,7 @@ pub fn update_packages(
             git_ref: resolved_ref.or_else(|| manifest.git_ref.clone()),
             commit: new_commit.clone(),
             license,
-            skills: staged.into_iter().map(|item| item.skill).collect(),
+            skills: updated_skills,
         };
 
         write_manifest(paths.store_root(), &updated_manifest)?;
@@ -532,6 +611,7 @@ pub fn update_packages(
             new_commit,
             updated: true,
             conflicts,
+            skipped_symlinks,
         });
     }
 
@@ -540,9 +620,12 @@ pub fn update_packages(
 }
 
 /// Removes an installed Skill package, its patches, vendored skills, cache, and notice entry.
+///
+/// Modified or unverified skill directories are kept unless `force` is set.
 pub fn remove_package(
     paths: &DaemonPaths,
     raw_name: &str,
+    force: bool,
 ) -> Result<PackageRemoveReport, PackageError> {
     ensure_store_initialized(paths.store_root())?;
     let pkg_name = PackageName::new(raw_name)?;
@@ -554,19 +637,76 @@ pub fn remove_package(
     }
 
     let manifest = load_package_manifest_file(&manifest_path)?;
-    let mut removed_skills = Vec::with_capacity(manifest.skills.len());
+    if !force {
+        let allowed_roots = vec![store_skills_root(paths.store_root().as_path())?];
+        let mut reasons = Vec::new();
+        for skill in &manifest.skills {
+            let skill_dir = paths
+                .store_root()
+                .as_path()
+                .join("skills")
+                .join(&skill.name);
+            if !skill_dir.exists() {
+                continue;
+            }
+            let matches = match (
+                &skill.content_hash,
+                read_dir_files(&skill_dir, &allowed_roots),
+            ) {
+                (Some(expected), Ok(read)) => content_hash(&read.files) == *expected,
+                _ => false,
+            };
+            if matches {
+                continue;
+            }
+            let reason = if skill.content_hash.is_some() {
+                format!(
+                    "skill `{}` was modified (content hash mismatch)",
+                    skill.name
+                )
+            } else {
+                format!(
+                    "skill `{}` has no recorded content hash (unverified)",
+                    skill.name
+                )
+            };
+            reasons.push(reason);
+        }
+        if !reasons.is_empty() {
+            return Err(PackageError::RemoveRefused {
+                name: pkg_name.as_str().to_owned(),
+                reasons,
+            });
+        }
+    }
 
+    let mut removed_skills = Vec::with_capacity(manifest.skills.len());
     for skill in &manifest.skills {
         let skill_dir = paths
             .store_root()
             .as_path()
             .join("skills")
             .join(&skill.name);
-        if skill_dir.exists() {
-            std::fs::remove_dir_all(&skill_dir).map_err(|source| PackageError::Io {
-                path: skill_dir,
-                source,
-            })?;
+        match std::fs::symlink_metadata(&skill_dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                std::fs::remove_file(&skill_dir).map_err(|source| PackageError::Io {
+                    path: skill_dir,
+                    source,
+                })?;
+            }
+            Ok(_) => {
+                std::fs::remove_dir_all(&skill_dir).map_err(|source| PackageError::Io {
+                    path: skill_dir,
+                    source,
+                })?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(PackageError::Io {
+                    path: skill_dir,
+                    source,
+                });
+            }
         }
         removed_skills.push(skill.name.clone());
     }

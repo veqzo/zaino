@@ -107,6 +107,84 @@ impl Drop for ChildGuard {
     }
 }
 
+const GIT_ENV_OVERRIDES_TO_REMOVE: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_NAMESPACE",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+];
+
+fn is_windows_drive_prefix(s: &str) -> bool {
+    s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+}
+
+/// Returns whether `repo` is a local filesystem path or `file://` URL.
+pub(crate) fn is_local_repo(repo: &str) -> bool {
+    let trimmed = repo.trim();
+    if trimmed.starts_with("file://") {
+        return true;
+    }
+    if trimmed.contains("://") || trimmed.starts_with("ext::") {
+        return false;
+    }
+    let is_scp_remote = !is_windows_drive_prefix(trimmed)
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with("./")
+        && !trimmed.starts_with("../")
+        && trimmed
+            .split('/')
+            .next()
+            .is_some_and(|head| head.contains(':'));
+    !is_scp_remote
+}
+
+/// Redacts embedded userinfo (`user@` / `user:pass@`) from a single git argument.
+pub(crate) fn redact_git_arg(arg: &str) -> String {
+    if let Some((scheme, rest)) = arg.split_once("://") {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, suffix) = rest.split_at(authority_end);
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            return format!("{scheme}://***@{host}{suffix}");
+        }
+        return arg.to_owned();
+    }
+    if !is_windows_drive_prefix(arg)
+        && !arg.starts_with('/')
+        && !arg.starts_with("./")
+        && !arg.starts_with("../")
+    {
+        let head_end = arg.find('/').unwrap_or(arg.len());
+        let (head, suffix) = arg.split_at(head_end);
+        if let Some((_, host)) = head.rsplit_once('@')
+            && host.contains(':')
+        {
+            return format!("***@{host}{suffix}");
+        }
+    }
+    arg.to_owned()
+}
+
+/// Formats git arguments for error messages with URL userinfo redacted.
+pub(crate) fn format_git_args<S: AsRef<OsStr>>(args: &[S]) -> String {
+    args.iter()
+        .map(|arg| redact_git_arg(&arg.as_ref().to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Runs `git` with explicit arguments and timeout, returning raw status and output.
 pub(crate) fn run_git_raw<I, S>(
     cwd: Option<&Path>,
@@ -117,21 +195,42 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_git_raw_with_protocol(cwd, args, timeout, false)
+}
+
+/// Runs `git` with explicit arguments, timeout, and optional `file://` protocol allowance.
+pub(crate) fn run_git_raw_with_protocol<I, S>(
+    cwd: Option<&Path>,
+    args: I,
+    timeout: Duration,
+    allow_file: bool,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let arg_list: Vec<std::ffi::OsString> = args
         .into_iter()
         .map(|arg| arg.as_ref().to_os_string())
         .collect();
-    let args_display = arg_list
-        .iter()
-        .map(|arg| arg.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let args_display = format_git_args(&arg_list);
+    let allow_protocol = if allow_file {
+        "https:ssh:git:file"
+    } else {
+        "https:ssh:git"
+    };
 
     let mut cmd = Command::new("git");
+    for var in GIT_ENV_OVERRIDES_TO_REMOVE {
+        cmd.env_remove(var);
+    }
     cmd.args(&arg_list)
         .env("GIT_TERMINAL_PROMPT", "0")
         // English stderr: cache.rs matches git error text to detect a clean not-found.
         .env("LC_ALL", "C")
+        .env("GIT_ALLOW_PROTOCOL", allow_protocol)
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -227,17 +326,26 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_git_with_protocol(cwd, args, false)
+}
+
+/// Runs a network-capable `git` command, allowing `file://` only for local repositories.
+pub(crate) fn run_git_with_protocol<I, S>(
+    cwd: Option<&Path>,
+    args: I,
+    allow_file: bool,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let arg_list: Vec<std::ffi::OsString> = args
         .into_iter()
         .map(|arg| arg.as_ref().to_os_string())
         .collect();
-    let args_display = arg_list
-        .iter()
-        .map(|arg| arg.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let args_display = format_git_args(&arg_list);
 
-    let output = run_git_raw(cwd, &arg_list, DEFAULT_GIT_TIMEOUT)?;
+    let output = run_git_raw_with_protocol(cwd, &arg_list, DEFAULT_GIT_TIMEOUT, allow_file)?;
     if !output.status.success() {
         let code = output
             .status
@@ -251,4 +359,37 @@ where
         });
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_git_arg_masks_userinfo_in_urls_and_scp_targets() {
+        assert_eq!(
+            redact_git_arg("https://user:secret@example.test/org/repo.git"),
+            "https://***@example.test/org/repo.git"
+        );
+        assert_eq!(
+            redact_git_arg("ssh://git@example.test:2222/org/repo.git"),
+            "ssh://***@example.test:2222/org/repo.git"
+        );
+        assert_eq!(
+            redact_git_arg("user:secret@example.test:org/repo.git"),
+            "***@example.test:org/repo.git"
+        );
+        assert_eq!(redact_git_arg("/tmp/local/repo.git"), "/tmp/local/repo.git");
+    }
+
+    #[test]
+    fn is_local_repo_distinguishes_local_paths_and_file_urls_from_remotes() {
+        assert!(is_local_repo("/tmp/repo.git"));
+        assert!(is_local_repo("file:///tmp/repo.git"));
+        assert!(is_local_repo("./repo.git"));
+        assert!(!is_local_repo("https://example.test/repo.git"));
+        assert!(!is_local_repo("ssh://git@example.test/repo.git"));
+        assert!(!is_local_repo("git@example.test:org/repo.git"));
+        assert!(!is_local_repo("ext::sh -c evil"));
+    }
 }

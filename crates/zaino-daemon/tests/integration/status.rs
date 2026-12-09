@@ -159,6 +159,7 @@ exclude_mcp = ["blocked-mcp"]
             dir: &work_dir,
             harness: Harness::Claude,
             role: None,
+            probe_project_mcp: false,
         },
         &prober,
     )
@@ -199,6 +200,7 @@ exclude_mcp = ["blocked-mcp"]
             dir: &work_dir,
             harness: Harness::Claude,
             role: Some("reviewer"),
+            probe_project_mcp: false,
         },
         &prober,
     )
@@ -287,6 +289,7 @@ fn mcp_probing_caches_outside_store_and_handles_unreachable_servers() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: None,
+            probe_project_mcp: false,
         },
         &prober,
     )
@@ -321,6 +324,7 @@ fn mcp_probing_caches_outside_store_and_handles_unreachable_servers() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: None,
+            probe_project_mcp: false,
         },
         &prober,
     )
@@ -392,6 +396,7 @@ fn claude_project_discovery_resolves_at_imports_and_flags_home_leak() {
             dir: &sub_dir,
             harness: Harness::Claude,
             role: None,
+            probe_project_mcp: false,
         },
         &prober,
     )
@@ -481,6 +486,7 @@ fn claude_home_leak_excludes_manifest_managed_files() {
             dir: paths.home_dir(),
             harness: Harness::Claude,
             role: None,
+            probe_project_mcp: false,
         },
         &prober,
     )
@@ -549,6 +555,7 @@ fn unknown_policy_reports_error_naming_policy() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: Some("broken"),
+            probe_project_mcp: false,
         },
         &prober,
     )
@@ -607,6 +614,7 @@ fn agy_project_discovery_stops_at_git_root_and_ignores_mcp_json() {
             dir: &sub,
             harness: Harness::Agy,
             role: None,
+            probe_project_mcp: false,
         },
         &prober,
     )
@@ -707,6 +715,7 @@ fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
             dir: &proj_dir,
             harness: Harness::Claude,
             role: None,
+            probe_project_mcp: true,
         },
         &prober,
     )
@@ -763,6 +772,7 @@ fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
             dir: &missing_dir,
             harness: Harness::Agy,
             role: None,
+            probe_project_mcp: false,
         },
         &prober,
     )
@@ -853,4 +863,52 @@ fn cli_status_boundary_covers_default_role_project_leak_overrides_and_unreachabl
     assert!(role_stdout.contains("Preview."));
     assert!(role_stdout.contains("policy:readonly-audit"));
     assert!(role_stdout.contains("role:explorer instructions"));
+}
+
+#[test]
+fn project_mcp_servers_are_not_spawned_without_probe_flag() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success());
+
+    let proj = tmp.path().join("workspace");
+    fs::create_dir_all(&proj).expect("create workspace");
+    let marker = tmp.path().join("project-mcp-ran");
+    let script = format!("echo ran > '{}'; exec cat > /dev/null", marker.display());
+    let mcp = serde_json::json!({
+        "mcpServers": { "untrusted-mcp": { "command": "sh", "args": ["-c", script] } }
+    });
+    fs::write(proj.join(".mcp.json"), mcp.to_string()).expect("write project .mcp.json");
+
+    let without_flag = daemon_cmd(&tmp)
+        .args(["status"])
+        .arg(&proj)
+        .args(["--harness", "claude"])
+        .output()
+        .expect("run status without flag");
+    assert!(without_flag.status.success());
+    assert!(
+        !marker.exists(),
+        "Project MCP command ran without --probe-project-mcp"
+    );
+    let without_stdout = stdout_text(&without_flag);
+    assert!(
+        without_stdout.contains("Project MCP server not probed (untrusted)"),
+        "missing untrusted hint in:\n{without_stdout}"
+    );
+
+    let with_flag = daemon_cmd(&tmp)
+        .args(["status"])
+        .arg(&proj)
+        .args(["--harness", "claude", "--probe-project-mcp"])
+        .output()
+        .expect("run status with flag");
+    assert!(with_flag.status.success());
+    assert!(
+        marker.exists(),
+        "Project MCP command did not run with --probe-project-mcp"
+    );
 }

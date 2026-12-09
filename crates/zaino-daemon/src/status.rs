@@ -31,6 +31,8 @@ pub struct EffectiveConfigRequest<'a> {
     pub harness: Harness,
     /// Optional Role identifier for Role preview (`None` = `Default`).
     pub role: Option<&'a str>,
+    /// Whether to probe MCP servers discovered in untrusted Project/ancestor config.
+    pub probe_project_mcp: bool,
 }
 
 /// Whether an item loads at session start or on demand.
@@ -240,6 +242,7 @@ pub fn evaluate_effective_config(
             &mut cache,
             prober,
             &mut cache_dirty,
+            request.probe_project_mcp,
         ))
     } else {
         None

@@ -63,6 +63,9 @@ enum Command {
         /// Optional Role identifier for Role preview.
         #[arg(long)]
         role: Option<String>,
+        /// Probe MCP servers from untrusted Project/ancestor `.mcp.json` files.
+        #[arg(long)]
+        probe_project_mcp: bool,
     },
     /// Commit, pull --rebase, push, and generate native Harness Agent config.
     Sync,
@@ -188,9 +191,18 @@ where
         Command::Init { machine, remote } => run_init(&machine, remote.as_deref(), out),
         Command::Generate => run_generate_command(out, err),
         Command::Package { command } => run_package_command(command, out),
-        Command::Status { dir, harness, role } => {
-            run_status_command(&dir, harness.into(), role.as_deref(), out)
-        }
+        Command::Status {
+            dir,
+            harness,
+            role,
+            probe_project_mcp,
+        } => run_status_command(
+            &dir,
+            harness.into(),
+            role.as_deref(),
+            probe_project_mcp,
+            out,
+        ),
         Command::Sync => run_identity_stub("sync"),
     }
 }
@@ -394,6 +406,7 @@ fn run_status_command(
     dir: &Path,
     harness: Harness,
     role: Option<&str>,
+    probe_project_mcp: bool,
     out: &mut dyn Write,
 ) -> Result<(), DaemonError> {
     let paths = DaemonPaths::resolve_from_env()?;
@@ -403,7 +416,12 @@ fn run_status_command(
     let report = evaluate_effective_config(
         &paths,
         &resolved.name,
-        &EffectiveConfigRequest { dir, harness, role },
+        &EffectiveConfigRequest {
+            dir,
+            harness,
+            role,
+            probe_project_mcp,
+        },
         &prober,
     )?;
     format_effective_config(&report, out)?;

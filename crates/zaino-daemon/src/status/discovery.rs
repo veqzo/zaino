@@ -26,6 +26,7 @@ pub(crate) fn discover_project_items(
     cache: &mut McpSchemaCache,
     prober: &dyn McpProber,
     cache_dirty: &mut bool,
+    probe_project_mcp: bool,
 ) -> ProjectDiscovery {
     let mut discovery = ProjectDiscovery {
         rows: Vec::new(),
@@ -54,6 +55,7 @@ pub(crate) fn discover_project_items(
                         prober,
                         cache_dirty,
                         &mut discovery,
+                        probe_project_mcp,
                     );
                 } else {
                     discover_claude_dir(
@@ -63,6 +65,7 @@ pub(crate) fn discover_project_items(
                         prober,
                         cache_dirty,
                         &mut discovery,
+                        probe_project_mcp,
                     );
                 }
             }
@@ -204,6 +207,7 @@ fn discover_claude_dir(
     prober: &dyn McpProber,
     cache_dirty: &mut bool,
     discovery: &mut ProjectDiscovery,
+    probe_project_mcp: bool,
 ) {
     discover_claude_root_files(dir, visited_imports, &mut discovery.rows);
 
@@ -253,6 +257,7 @@ fn discover_claude_dir(
         prober,
         cache_dirty,
         discovery,
+        probe_project_mcp,
     );
 
     for settings_name in ["settings.json", "settings.local.json"] {
@@ -392,6 +397,7 @@ fn discover_mcp_json(
     prober: &dyn McpProber,
     cache_dirty: &mut bool,
     discovery: &mut ProjectDiscovery,
+    probe_project_mcp: bool,
 ) {
     let Some(content) = read_optional_string(path) else {
         return;
@@ -405,13 +411,17 @@ fn discover_mcp_json(
     for (server_name, server_val) in servers {
         discovery.project_mcp.insert(server_name.clone());
         let tokens = match probe_target_from_json(server_val) {
-            Some(target) => {
+            Some(target) if probe_project_mcp => {
                 let cache_key = format!("project:{}:{server_name}", path.display());
                 match cache.lookup_or_probe(&cache_key, server_name, &target, prober, cache_dirty) {
                     Ok(count) => TokenEstimate::Exact(count),
                     Err(hint) => TokenEstimate::Unknown { hint },
                 }
             }
+            Some(_) => TokenEstimate::Unknown {
+                hint: "Project MCP server not probed (untrusted); run with --probe-project-mcp"
+                    .to_owned(),
+            },
             None => TokenEstimate::Unknown {
                 hint: "invalid or incomplete MCP server config".to_owned(),
             },

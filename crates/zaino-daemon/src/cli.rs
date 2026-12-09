@@ -11,7 +11,7 @@ use zaino_config::{
     validate_remote_url,
 };
 
-use crate::generate::{GenerateError, run_generate};
+use crate::generate::{GenerateError, GenerateOptions, run_generate_with_options};
 use crate::identity::{
     MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
     save_local_settings,
@@ -45,7 +45,11 @@ enum Command {
         remote: Option<String>,
     },
     /// Generate native Harness Agent config from the Store.
-    Generate,
+    Generate {
+        /// Overwrite drifted or unmanaged native target file(s) with the Store version.
+        #[arg(long = "overwrite", value_name = "PATH")]
+        overwrite: Vec<PathBuf>,
+    },
     /// Import existing native Claude Code and `agy` Agent config into the Store.
     Import {
         /// Optional path to a single native file to import into the Store.
@@ -170,7 +174,7 @@ where
 
     match cli.command {
         Command::Init { machine, remote } => run_init(&machine, remote.as_deref(), out),
-        Command::Generate => run_generate_command(out, err),
+        Command::Generate { overwrite } => run_generate_command(overwrite, out, err),
         Command::Import {
             path,
             non_interactive,
@@ -206,11 +210,16 @@ fn run_init(machine: &str, remote: Option<&str>, out: &mut dyn Write) -> Result<
     Ok(())
 }
 
-fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {
+fn run_generate_command(
+    overwrite: Vec<PathBuf>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DaemonError> {
     let paths = DaemonPaths::resolve_from_env()?;
     let env_machine = read_env_machine()?;
     let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
-    let report = run_generate(&paths, &resolved.name)?;
+    let options = GenerateOptions { overwrite };
+    let report = run_generate_with_options(&paths, &resolved.name, &options)?;
 
     for warning in &report.warnings {
         writeln!(err, "warning: {warning}")?;
@@ -220,7 +229,10 @@ fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
     }
 
     for path in &report.skipped_drifted {
-        writeln!(out, "Skipped drifted stale file: {}", path.display())?;
+        writeln!(out, "Skipped drifted file: {}", path.display())?;
+    }
+    for path in &report.skipped_unmanaged {
+        writeln!(out, "Skipped unmanaged file: {}", path.display())?;
     }
 
     let mut summary_parts = vec![format!("Generated {} file(s)", report.written_files.len())];
@@ -232,8 +244,14 @@ fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
     }
     if !report.skipped_drifted.is_empty() {
         summary_parts.push(format!(
-            "skipped {} drifted stale file(s)",
+            "skipped {} drifted file(s)",
             report.skipped_drifted.len()
+        ));
+    }
+    if !report.skipped_unmanaged.is_empty() {
+        summary_parts.push(format!(
+            "skipped {} unmanaged file(s)",
+            report.skipped_unmanaged.len()
         ));
     }
     writeln!(

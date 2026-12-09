@@ -14,6 +14,7 @@ use zaino_harness::{
     convert_markdown_for_store,
 };
 
+use crate::drift::{DriftError, record_adopted_path};
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::paths::DaemonPaths;
 
@@ -280,6 +281,9 @@ pub enum ImportError {
         /// Symlink path encountered inside the Store.
         path: PathBuf,
     },
+    /// Updating the local state manifest after Adopt failed.
+    #[error(transparent)]
+    Drift(#[from] DriftError),
 }
 
 /// Imports all existing native Claude Code and `agy` Agent config into the Store.
@@ -468,6 +472,9 @@ pub fn import_path(
         }
     }
 
+    if !report.imported_files.is_empty() {
+        record_adopted_path(paths, &abs_path, &report)?;
+    }
     Ok(report)
 }
 

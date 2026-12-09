@@ -9,6 +9,7 @@ use zaino_harness::{
     FilePermissions, apply_json_patch, clean_stale_json_sections, passthrough_partial_json_targets,
 };
 
+use crate::drift::force_clean_stale_json_sections;
 use crate::paths::{DaemonPaths, is_strictly_within, paths_lexically_equal};
 
 use super::atomic_write::write_native_atomic;
@@ -28,7 +29,8 @@ pub(super) fn execute_prepared_run(
     let mut written_files = Vec::new();
     let mut written_canonical_paths = BTreeSet::new();
     let mut removed_files = Vec::new();
-    let mut skipped_drifted = Vec::new();
+    let mut skipped_drifted = prepared.skipped_drifted;
+    let skipped_unmanaged = prepared.skipped_unmanaged;
 
     for file in prepared.files {
         ensure_parent_dir(&file.target_path)?;
@@ -107,12 +109,36 @@ pub(super) fn execute_prepared_run(
                 path,
                 old_entry,
                 errored_sections,
+                force,
             } => {
                 // Re-read right before cleaning and persisting to minimize the read-merge-write window.
                 let Some(fresh_existing) = read_optional_bytes(&path)? else {
                     committed_manifest.entries.remove(&path);
                     continue;
                 };
+                if force {
+                    let outcome = force_clean_stale_json_sections(
+                        &path,
+                        &fresh_existing,
+                        &old_entry,
+                        &errored_sections,
+                    )?;
+                    if let Some(updated_bytes) = outcome.bytes {
+                        let permissions = stale_json_clean_permissions(
+                            &path,
+                            outcome.remaining_entry.as_ref(),
+                            paths.home_dir(),
+                        );
+                        write_native_atomic(&path, &updated_bytes, permissions)?;
+                        *any_disk_change = true;
+                    }
+                    if let Some(remaining_entry) = outcome.remaining_entry {
+                        committed_manifest.entries.insert(path, remaining_entry);
+                    } else {
+                        committed_manifest.entries.remove(&path);
+                    }
+                    continue;
+                }
                 let cleaned = clean_stale_json_sections(
                     &path,
                     &fresh_existing,
@@ -169,6 +195,7 @@ pub(super) fn execute_prepared_run(
         written_files,
         removed_files,
         skipped_drifted,
+        skipped_unmanaged,
         warnings: prepared.warnings,
         entry_errors: prepared.entry_errors,
     })

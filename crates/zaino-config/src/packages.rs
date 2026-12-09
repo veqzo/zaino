@@ -251,12 +251,19 @@ fn normalize_relative_path(path: &str) -> Option<String> {
 }
 
 /// Returns whether `repo` embeds a password or token in URL userinfo (`user:pass@`).
+///
+/// HTTP(S) URLs must carry no userinfo at all, because a bare token would
+/// otherwise be stored in the manifest. Other schemes allow `user@` but reject
+/// passwords.
 pub fn has_embedded_repo_credentials(repo: &str) -> bool {
     let trimmed = repo.trim();
-    if let Some((_, rest)) = trimmed.split_once("://") {
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if let Some((userinfo, _)) = authority.rsplit_once('@') {
-            return userinfo.contains(':');
+            if userinfo.contains(':') {
+                return true;
+            }
+            return scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
         }
         return false;
     }
@@ -620,10 +627,36 @@ license_from_root = true
         }
 
         for ok in [
-            "https://git@example.test/demo.git",
             "ssh://git@example.test:2222/demo.git",
             "git@example.test:org/demo.git",
             "/tmp/local/demo.git",
+        ] {
+            manifest.repo = ok.to_owned();
+            assert!(manifest.validate().is_ok(), "`{ok}` must be accepted");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_http_userinfo_even_without_a_password() {
+        let mut manifest = manifest_with_license("LICENSE");
+        for bad in [
+            "https://ghp_xxx@github.com/org/repo.git",
+            "HTTPS://ghp_xxx@github.com/org/repo.git",
+            "ssh://user:pw@example.test/demo.git",
+        ] {
+            manifest.repo = bad.to_owned();
+            assert!(
+                matches!(
+                    manifest.validate(),
+                    Err(PackageManifestError::InvalidField { field: "repo", .. })
+                ),
+                "`{bad}` must be rejected"
+            );
+        }
+
+        for ok in [
+            "ssh://git@example.test/demo.git",
+            "git@example.test:org/repo.git",
         ] {
             manifest.repo = ok.to_owned();
             assert!(manifest.validate().is_ok(), "`{ok}` must be accepted");

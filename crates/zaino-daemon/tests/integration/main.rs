@@ -6,6 +6,7 @@ mod junctions;
 mod packages;
 mod paths;
 mod structured_generate;
+mod sync;
 mod tidy;
 
 use zaino_harness::Harness;

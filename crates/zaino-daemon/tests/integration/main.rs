@@ -1,6 +1,8 @@
 mod cli;
 mod generate;
 mod identity;
+mod import;
+mod import_security;
 #[cfg(windows)]
 mod junctions;
 mod packages;

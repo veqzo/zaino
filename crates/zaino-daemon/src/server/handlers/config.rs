@@ -188,6 +188,7 @@ pub(super) async fn handle_config_adopt(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: ConfigAdoptParams = parse_required_params(params)?;
+    let _guard = state.mutation_lock.lock().await;
     let bytes_written = import_file_into_store(
         &state.paths,
         &parsed.source_path,
@@ -212,6 +213,7 @@ pub(super) async fn handle_config_import_file(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: ConfigImportFileParams = parse_required_params(params)?;
+    let _guard = state.mutation_lock.lock().await;
     let bytes_written = import_file_into_store(
         &state.paths,
         &parsed.source_path,
@@ -371,6 +373,7 @@ pub(super) async fn handle_config_regenerate(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let _: ConfigRegenerateParams = parse_params(params)?;
+    let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
     let result = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;

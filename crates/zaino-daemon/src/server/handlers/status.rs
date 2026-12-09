@@ -312,6 +312,7 @@ pub(super) async fn handle_sync_run(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     reject_unexpected_params(params)?;
+    let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
     let (result, status) = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
@@ -355,6 +356,7 @@ pub(super) async fn handle_settings_update(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SettingsUpdateParams = parse_params(params)?;
+    let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
     let result = run_blocking(move || {
         let existing_local = load_local_settings(&paths)

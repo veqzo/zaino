@@ -4,9 +4,11 @@ mod config;
 mod packages;
 mod status;
 
+use std::sync::Arc;
+
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 use zaino_config::MachineName;
 use zaino_protocol::{
@@ -42,6 +44,7 @@ pub(crate) struct ServerState {
     pub(crate) paths: DaemonPaths,
     pub(crate) notifications: broadcast::Sender<JsonRpcNotification>,
     pub(crate) shutdown: CancellationToken,
+    pub(crate) mutation_lock: Arc<Mutex<()>>,
 }
 
 pub(crate) async fn dispatch_request(

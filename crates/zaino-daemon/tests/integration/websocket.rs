@@ -858,3 +858,59 @@ async fn stalled_handshake_does_not_block_shutdown_and_bind_failure_preserves_to
         .await
         .expect("shutdown must not hang on stalled upgrade");
 }
+
+#[tokio::test]
+async fn settings_update_rejects_embedded_credentials_and_serializes_mutations() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws1 = harness.connect().await.expect("connect ws1");
+    let mut ws2 = harness.connect().await.expect("connect ws2");
+    assert!(
+        initialize_client(&mut ws1, 1)
+            .await
+            .expect("init1")
+            .get("result")
+            .is_some()
+    );
+    assert!(
+        initialize_client(&mut ws2, 1)
+            .await
+            .expect("init2")
+            .get("result")
+            .is_some()
+    );
+
+    let bad_remote = send_rpc(
+        &mut ws1,
+        2,
+        METHOD_SETTINGS_UPDATE,
+        Some(json!({ "remote": "https://user:secret@example.com/store.git" })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(bad_remote["error"]["code"], INVALID_PARAMS);
+
+    // Concurrent settings.update across two connections must serialize and leave valid preferences.json.
+    let (r1, r2) = tokio::join!(
+        send_rpc(
+            &mut ws1,
+            3,
+            METHOD_SETTINGS_UPDATE,
+            Some(json!({ "search_roots": ["/tmp/a"] })),
+        ),
+        send_rpc(
+            &mut ws2,
+            3,
+            METHOD_SETTINGS_UPDATE,
+            Some(json!({ "search_roots": ["/tmp/b"] })),
+        ),
+    );
+    assert!(r1.expect("r1").get("result").is_some());
+    assert!(r2.expect("r2").get("result").is_some());
+
+    let prefs_raw =
+        std::fs::read_to_string(harness.paths.preferences_path()).expect("read preferences.json");
+    let prefs_val: Value = serde_json::from_str(&prefs_raw).expect("valid preferences.json");
+    assert!(prefs_val["search_roots"].is_array());
+
+    harness.handle.shutdown().await;
+}

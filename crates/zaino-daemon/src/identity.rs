@@ -8,7 +8,9 @@ use zaino_config::{
     LocalSettings, LocalSettingsError, MachineName, MachineNameError, MachineSource,
     ResolvedMachine,
 };
+use zaino_harness::FilePermissions;
 
+use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 use crate::paths::{DaemonPaths, ENV_MACHINE, create_private_dir_all};
 
 /// Errors produced when loading, saving, or resolving Machine identity.
@@ -86,7 +88,7 @@ pub fn save_local_settings(
 
     let path = paths.local_settings_path();
     let serialized = settings.to_toml_string()?;
-    std::fs::write(&path, serialized)
+    write_bytes_atomic_nofollow(&path, serialized.as_bytes(), FilePermissions::UserOnly)
         .map_err(|err| MachineIdentityError::WriteSettings { path, source: err })
 }
 
@@ -164,6 +166,6 @@ pub fn save_preferences(
             path: path.clone(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
         })?;
-    std::fs::write(&path, serialized)
+    write_bytes_atomic_nofollow(&path, serialized.as_bytes(), FilePermissions::UserOnly)
         .map_err(|err| MachineIdentityError::WriteSettings { path, source: err })
 }

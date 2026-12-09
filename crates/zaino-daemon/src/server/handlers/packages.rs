@@ -97,6 +97,7 @@ pub(super) async fn handle_packages_add(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: PackagesAddParams = parse_required_params(params)?;
+    let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
     let result = run_blocking(move || {
         let report = add_package(
@@ -149,6 +150,7 @@ pub(super) async fn handle_packages_update(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: PackagesUpdateParams = parse_params(params)?;
+    let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
     let result = run_blocking(move || {
         let report = update_packages(
@@ -184,6 +186,7 @@ pub(super) async fn handle_packages_remove(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: PackagesRemoveParams = parse_required_params(params)?;
+    let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
     let result = run_blocking(move || {
         let report = remove_package(&paths, &parsed.name)

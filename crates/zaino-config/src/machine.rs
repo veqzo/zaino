@@ -101,6 +101,11 @@ pub enum RemoteUrlError {
         /// The rejected remote string after trimming.
         value: String,
     },
+    /// The remote URL embedded credentials (`user:pass@` or HTTP(S) userinfo).
+    #[error(
+        "remote URL must not contain embedded credentials; configure a git credential helper instead"
+    )]
+    EmbeddedCredentials,
 }
 
 /// Validates and trims a Store git remote URL or path.
@@ -116,6 +121,9 @@ pub fn validate_remote_url(raw: &str) -> Result<String, RemoteUrlError> {
         return Err(RemoteUrlError::Invalid {
             value: trimmed.to_owned(),
         });
+    }
+    if crate::packages::has_embedded_repo_credentials(trimmed) {
+        return Err(RemoteUrlError::EmbeddedCredentials);
     }
     Ok(trimmed.to_owned())
 }

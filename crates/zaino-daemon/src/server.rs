@@ -181,6 +181,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
         paths: config.paths.clone(),
         notifications: notif_tx.clone(),
         shutdown: config.shutdown.clone(),
+        mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone());

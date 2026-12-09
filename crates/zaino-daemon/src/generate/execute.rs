@@ -117,18 +117,26 @@ pub(super) fn execute_prepared_run(
                     continue;
                 };
                 if force {
-                    if let Some(updated_bytes) = force_clean_stale_json_sections(
+                    let outcome = force_clean_stale_json_sections(
                         &path,
                         &fresh_existing,
                         &old_entry,
                         &errored_sections,
-                    )? {
-                        let permissions =
-                            stale_json_clean_permissions(&path, None, paths.home_dir());
+                    )?;
+                    if let Some(updated_bytes) = outcome.bytes {
+                        let permissions = stale_json_clean_permissions(
+                            &path,
+                            outcome.remaining_entry.as_ref(),
+                            paths.home_dir(),
+                        );
                         write_native_atomic(&path, &updated_bytes, permissions)?;
                         *any_disk_change = true;
                     }
-                    committed_manifest.entries.remove(&path);
+                    if let Some(remaining_entry) = outcome.remaining_entry {
+                        committed_manifest.entries.insert(path, remaining_entry);
+                    } else {
+                        committed_manifest.entries.remove(&path);
+                    }
                     continue;
                 }
                 let cleaned = clean_stale_json_sections(

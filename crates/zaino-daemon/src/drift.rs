@@ -8,16 +8,21 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use thiserror::Error;
 use zaino_config::{
-    ManifestEntry, ManifestError, STATE_MANIFEST_VERSION, StateManifest, canonical_json_hash,
-    sha256_hex,
+    ManifestEntry, ManifestError, ManifestSubEntry, StateManifest, canonical_json_hash, sha256_hex,
 };
 use zaino_harness::{
-    FilePermissions, NativeTargetKind, allowed_partial_json_targets, classify_native_path,
+    NativeTargetKind, allowed_partial_json_targets, classify_native_path, native_scan_dirs,
+    native_scan_files,
 };
 
-use crate::generate::atomic_write::write_bytes_atomic;
+use crate::generate::{
+    GenerateError, canonicalize_if_exists, load_manifest, read_optional_bytes, save_manifest,
+};
+use crate::identity::{MachineIdentityError, read_env_machine, resolve_machine_identity};
 use crate::import::ImportReport;
-use crate::paths::{DaemonPaths, create_private_dir_all, paths_lexically_equal};
+use crate::paths::{DaemonPaths, paths_lexically_equal};
+
+type OwnedSubEntries = BTreeMap<String, BTreeMap<String, ManifestSubEntry>>;
 
 /// Ownership and Drift status of a native Harness Agent config file on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +152,12 @@ pub enum DriftError {
         #[source]
         source: std::io::Error,
     },
+    /// Resolving the Machine identity needed to create a new state manifest failed.
+    #[error(transparent)]
+    MachineIdentity(#[from] MachineIdentityError),
+    /// A `generate` helper failed with an error this module does not map directly.
+    #[error(transparent)]
+    Generate(Box<GenerateError>),
 }
 
 pub(crate) enum PlannedFileDecision {
@@ -158,12 +169,13 @@ pub(crate) enum PlannedFileDecision {
 pub(crate) enum PlannedPatchDecision {
     Apply,
     SkipDrifted,
+    SkipUnmanaged,
 }
 
 /// Inspects all tracked and unmanaged native Harness Agent config files and classifies each as
 /// `InSync`, `Drifted`, or `Unmanaged`.
 pub fn detect_drift(paths: &DaemonPaths) -> Result<DriftReport, DriftError> {
-    let manifest = load_optional_manifest(&paths.state_manifest_path())?;
+    let manifest = load_manifest(&paths.state_manifest_path())?;
     let mut report = DriftReport::default();
     let mut tracked_canonical = BTreeSet::new();
 
@@ -238,6 +250,7 @@ pub(crate) fn check_planned_file(
 
 pub(crate) fn check_planned_patch(
     target_path: &Path,
+    planned_sections: &BTreeMap<String, Value>,
     previous_entry: Option<&ManifestEntry>,
     overwrite_targets: &[PathBuf],
 ) -> Result<PlannedPatchDecision, DriftError> {
@@ -245,7 +258,7 @@ pub(crate) fn check_planned_patch(
         return Ok(PlannedPatchDecision::Apply);
     }
     let Some(entry) = previous_entry else {
-        return Ok(PlannedPatchDecision::Apply);
+        return classify_unmanaged_patch(target_path, planned_sections);
     };
     let Some(owned_sections) = &entry.owned_sections else {
         return Ok(PlannedPatchDecision::Apply);
@@ -259,6 +272,33 @@ pub(crate) fn check_planned_patch(
     } else {
         Ok(PlannedPatchDecision::SkipDrifted)
     }
+}
+
+fn classify_unmanaged_patch(
+    target_path: &Path,
+    planned_sections: &BTreeMap<String, Value>,
+) -> Result<PlannedPatchDecision, DriftError> {
+    let Some(disk_bytes) = read_optional_bytes(target_path)? else {
+        return Ok(PlannedPatchDecision::Apply);
+    };
+    let disk_obj = parse_json_object(target_path, &disk_bytes)?;
+    for (key, planned) in planned_sections {
+        let Some(existing) = disk_obj.get(key) else {
+            continue;
+        };
+        let existing_hash = canonical_json_hash(existing).map_err(|source| DriftError::Hash {
+            path: target_path.to_path_buf(),
+            source,
+        })?;
+        let planned_hash = canonical_json_hash(planned).map_err(|source| DriftError::Hash {
+            path: target_path.to_path_buf(),
+            source,
+        })?;
+        if existing_hash != planned_hash {
+            return Ok(PlannedPatchDecision::SkipUnmanaged);
+        }
+    }
+    Ok(PlannedPatchDecision::Apply)
 }
 
 pub(crate) fn matches_overwrite_target(
@@ -284,17 +324,24 @@ pub(crate) fn matches_overwrite_target(
     Ok(false)
 }
 
+pub(crate) struct ForceCleanOutcome {
+    pub bytes: Option<Vec<u8>>,
+    pub remaining_entry: Option<ManifestEntry>,
+}
+
 pub(crate) fn force_clean_stale_json_sections(
     path: &Path,
     existing_raw: &[u8],
     old_entry: &ManifestEntry,
     errored_sections: &BTreeSet<String>,
-) -> Result<Option<Vec<u8>>, DriftError> {
+) -> Result<ForceCleanOutcome, DriftError> {
     let mut root_obj = parse_json_object(path, existing_raw)?;
     let mut changed = false;
+    let mut remaining_sections = BTreeMap::new();
     if let Some(prev_sections) = &old_entry.owned_sections {
-        for old_key in prev_sections.keys() {
+        for (old_key, old_hash) in prev_sections {
             if errored_sections.contains(old_key) {
+                remaining_sections.insert(old_key.clone(), old_hash.clone());
                 continue;
             }
             if root_obj.shift_remove(old_key).is_some() {
@@ -302,17 +349,39 @@ pub(crate) fn force_clean_stale_json_sections(
             }
         }
     }
-    if !changed {
-        return Ok(None);
-    }
-    let mut out = serde_json::to_vec_pretty(&Value::Object(root_obj)).map_err(|source| {
-        DriftError::SerializeJson {
-            path: path.to_path_buf(),
-            source,
+    let remaining_entry = (!remaining_sections.is_empty()).then(|| {
+        let owned_sub_entries = old_entry.owned_sub_entries.as_ref().and_then(|map| {
+            let kept: OwnedSubEntries = map
+                .iter()
+                .filter(|(section_key, _)| remaining_sections.contains_key(*section_key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            (!kept.is_empty()).then_some(kept)
+        });
+        ManifestEntry {
+            harness: old_entry.harness.clone(),
+            sources: old_entry.sources.clone(),
+            content_hash: old_entry.content_hash.clone(),
+            owned_sections: Some(remaining_sections),
+            owned_sub_entries,
         }
-    })?;
-    out.push(b'\n');
-    Ok(Some(out))
+    });
+    let bytes = if changed {
+        let mut out = serde_json::to_vec_pretty(&Value::Object(root_obj)).map_err(|source| {
+            DriftError::SerializeJson {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+        out.push(b'\n');
+        Some(out)
+    } else {
+        None
+    };
+    Ok(ForceCleanOutcome {
+        bytes,
+        remaining_entry,
+    })
 }
 
 /// Updates the local state manifest after `import_path` adopts a native file into the Store so
@@ -323,11 +392,21 @@ pub(crate) fn record_adopted_path(
     report: &ImportReport,
 ) -> Result<(), DriftError> {
     let manifest_path = paths.state_manifest_path();
-    let Some(mut manifest) = load_optional_manifest(&manifest_path)? else {
-        return Ok(());
+    let mut manifest = if let Some(manifest) = load_manifest(&manifest_path)? {
+        manifest
+    } else {
+        let env_machine = read_env_machine()?;
+        match resolve_machine_identity(paths, env_machine.as_deref()) {
+            Ok(resolved) => StateManifest::new(resolved.name),
+            Err(MachineIdentityError::NotConfigured) => return Ok(()),
+            Err(source) => return Err(source.into()),
+        }
     };
 
     let matched_key = find_manifest_key(&manifest, abs_path)?;
+    let canonical_home =
+        canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
+    let kind = classify_native_path(&canonical_home, abs_path);
     let partial_targets = allowed_partial_json_targets(paths.home_dir());
     let is_partial = partial_targets.iter().any(|target| {
         paths_lexically_equal(target, abs_path)
@@ -337,22 +416,29 @@ pub(crate) fn record_adopted_path(
     });
 
     if is_partial {
-        let Some(key) = matched_key else {
-            return Ok(());
-        };
+        let key = matched_key.unwrap_or_else(|| abs_path.to_path_buf());
         let Some(disk_bytes) = read_optional_bytes(abs_path)? else {
             manifest.entries.remove(&key);
-            return save_manifest(paths, &manifest);
+            return Ok(save_manifest(paths, &manifest)?);
         };
         let disk_obj = parse_json_object(abs_path, &disk_bytes)?;
-        let Some(entry) = manifest.entries.get_mut(&key) else {
-            return Ok(());
-        };
-        update_partial_json_entry(abs_path, entry, &disk_obj)?;
+        let entry = manifest
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| ManifestEntry {
+                harness: kind
+                    .as_ref()
+                    .map_or_else(String::new, |kind| harness_for_kind(kind).to_owned()),
+                sources: store_sources(paths, report),
+                content_hash: String::new(),
+                owned_sections: None,
+                owned_sub_entries: None,
+            });
+        update_partial_json_entry(abs_path, entry, &disk_obj, kind.as_ref())?;
         if entry.owned_sections.as_ref().is_none_or(BTreeMap::is_empty) {
             manifest.entries.remove(&key);
         }
-        return save_manifest(paths, &manifest);
+        return Ok(save_manifest(paths, &manifest)?);
     }
 
     let Some(disk_bytes) = read_optional_bytes(abs_path)? else {
@@ -364,61 +450,191 @@ pub(crate) fn record_adopted_path(
         if let Some(entry) = manifest.entries.get_mut(&key) {
             entry.content_hash = disk_hash;
         }
-    } else {
-        let canonical_home = canonicalize_if_exists(paths.home_dir())?
-            .unwrap_or_else(|| paths.home_dir().to_path_buf());
-        if let Some(kind) = classify_native_path(&canonical_home, abs_path) {
-            let sources = report
-                .imported_files
-                .iter()
-                .filter_map(|p| {
-                    p.strip_prefix(paths.store_root().as_path())
-                        .ok()
-                        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                })
-                .collect();
-            manifest.entries.insert(
-                abs_path.to_path_buf(),
-                ManifestEntry {
-                    harness: harness_for_kind(&kind).to_owned(),
-                    sources,
-                    content_hash: disk_hash,
-                    owned_sections: None,
-                    owned_sub_entries: None,
-                },
-            );
-        }
+    } else if let Some(kind) = kind {
+        manifest.entries.insert(
+            abs_path.to_path_buf(),
+            ManifestEntry {
+                harness: harness_for_kind(&kind).to_owned(),
+                sources: store_sources(paths, report),
+                content_hash: disk_hash,
+                owned_sections: None,
+                owned_sub_entries: None,
+            },
+        );
     }
 
-    save_manifest(paths, &manifest)
+    Ok(save_manifest(paths, &manifest)?)
+}
+
+fn store_sources(paths: &DaemonPaths, report: &ImportReport) -> Vec<String> {
+    report
+        .imported_files
+        .iter()
+        .filter_map(|path| {
+            path.strip_prefix(paths.store_root().as_path())
+                .ok()
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        })
+        .collect()
 }
 
 fn update_partial_json_entry(
     path: &Path,
     entry: &mut ManifestEntry,
     disk_obj: &Map<String, Value>,
+    kind: Option<&NativeTargetKind>,
 ) -> Result<(), DriftError> {
-    let mut updated_sections = BTreeMap::new();
-    let mut projection = Map::new();
-    if let Some(existing_sections) = &entry.owned_sections {
-        for key in existing_sections.keys() {
-            if let Some(val) = disk_obj.get(key) {
-                let hash = canonical_json_hash(val).map_err(|source| DriftError::Hash {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-                updated_sections.insert(key.clone(), hash);
-                projection.insert(key.clone(), val.clone());
+    let mut section_keys: BTreeSet<String> = entry
+        .owned_sections
+        .as_ref()
+        .map_or_default(|sections| sections.keys().cloned().collect());
+    match managed_partial_sections(kind) {
+        Some(managed) => {
+            for key in managed {
+                if disk_obj.contains_key(&key) {
+                    section_keys.insert(key.clone());
+                }
             }
         }
+        None => section_keys.extend(disk_obj.keys().cloned()),
+    }
+
+    let mut updated_sections = BTreeMap::new();
+    let mut projection = Map::new();
+    for key in section_keys {
+        let Some(val) = disk_obj.get(&key) else {
+            continue;
+        };
+        let hash = canonical_json_hash(val).map_err(|source| DriftError::Hash {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        updated_sections.insert(key.clone(), hash);
+        projection.insert(key, val.clone());
     }
     entry.content_hash =
         canonical_json_hash(&Value::Object(projection)).map_err(|source| DriftError::Hash {
             path: path.to_path_buf(),
             source,
         })?;
+    entry.owned_sub_entries = refresh_owned_sub_entries(
+        path,
+        entry.owned_sub_entries.as_ref(),
+        disk_obj,
+        &updated_sections,
+    )?;
     entry.owned_sections = (!updated_sections.is_empty()).then_some(updated_sections);
     Ok(())
+}
+
+fn managed_partial_sections(kind: Option<&NativeTargetKind>) -> Option<BTreeSet<String>> {
+    match kind {
+        Some(NativeTargetKind::ClaudeMcpConfig) => Some(BTreeSet::from(["mcpServers".to_owned()])),
+        _ => None,
+    }
+}
+
+fn refresh_owned_sub_entries(
+    path: &Path,
+    previous: Option<&OwnedSubEntries>,
+    disk_obj: &Map<String, Value>,
+    updated_sections: &BTreeMap<String, String>,
+) -> Result<Option<OwnedSubEntries>, DriftError> {
+    let Some(previous) = previous else {
+        return Ok(None);
+    };
+    let mut refreshed_sections = BTreeMap::new();
+    for (section, sub_entries) in previous {
+        if !updated_sections.contains_key(section) {
+            continue;
+        }
+        let mut refreshed = sub_entries.clone();
+        if section == "hooks" {
+            refresh_hook_sub_entries(path, &mut refreshed, disk_obj.get(section))?;
+        }
+        if !refreshed.is_empty() {
+            refreshed_sections.insert(section.clone(), refreshed);
+        }
+    }
+    Ok((!refreshed_sections.is_empty()).then_some(refreshed_sections))
+}
+
+fn refresh_hook_sub_entries(
+    path: &Path,
+    sub_entries: &mut BTreeMap<String, ManifestSubEntry>,
+    disk_section: Option<&Value>,
+) -> Result<(), DriftError> {
+    let Some(hooks_obj) = disk_section.and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let mut by_locator: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+    for (hook_name, sub_entry) in sub_entries.iter() {
+        by_locator
+            .entry(sub_entry.locator.clone())
+            .or_default()
+            .push(hook_name.clone());
+    }
+    for (locator, hook_names) in by_locator {
+        let mut available = hook_handler_hashes(path, hooks_obj, &locator)?;
+        let mut unresolved = Vec::new();
+        for hook_name in &hook_names {
+            let old_hash = &sub_entries[hook_name].content_hash;
+            if let Some(index) = available.iter().position(|hash| hash == old_hash) {
+                available.remove(index);
+            } else {
+                unresolved.push(hook_name.clone());
+            }
+        }
+        for hook_name in unresolved {
+            let Some(sub_entry) = sub_entries.get_mut(&hook_name) else {
+                break;
+            };
+            let Some(content_hash) = available.first().cloned() else {
+                break;
+            };
+            available.remove(0);
+            sub_entry.content_hash = content_hash;
+        }
+    }
+    Ok(())
+}
+
+fn hook_handler_hashes(
+    path: &Path,
+    hooks_obj: &Map<String, Value>,
+    locator: &[String],
+) -> Result<Vec<String>, DriftError> {
+    let Some(event) = locator.first() else {
+        return Ok(Vec::new());
+    };
+    let expected_matcher_hash = locator.get(1).map(String::as_str);
+    let Some(groups) = hooks_obj.get(event).and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for group in groups {
+        let Some(group_obj) = group.as_object() else {
+            continue;
+        };
+        let matcher_hash = group_obj
+            .get("matcher")
+            .and_then(Value::as_str)
+            .map(|matcher| sha256_hex(matcher.as_bytes()));
+        if matcher_hash.as_deref() != expected_matcher_hash {
+            continue;
+        }
+        let Some(handlers) = group_obj.get("hooks").and_then(Value::as_array) else {
+            continue;
+        };
+        for handler in handlers {
+            let hash = canonical_json_hash(handler).map_err(|source| DriftError::Hash {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            out.push(hash);
+        }
+    }
+    Ok(out)
 }
 
 fn classify_tracked_entry(
@@ -593,105 +809,33 @@ fn unmanaged_file_exists_on_disk(path: &Path) -> Result<bool, DriftError> {
     }
 }
 
-fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, DriftError> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(DriftError::ReadFile {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
-fn canonicalize_if_exists(path: &Path) -> Result<Option<PathBuf>, DriftError> {
-    match fs::canonicalize(path) {
-        Ok(canonical) => Ok(Some(canonical)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(DriftError::CanonicalizePath {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
-fn load_optional_manifest(path: &Path) -> Result<Option<StateManifest>, DriftError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(DriftError::ReadManifest {
-                path: path.to_path_buf(),
-                source,
-            });
+impl From<GenerateError> for DriftError {
+    fn from(error: GenerateError) -> Self {
+        match error {
+            GenerateError::Drift(error) => error,
+            GenerateError::ReadManifest { path, source } => Self::ReadManifest { path, source },
+            GenerateError::ParseManifest { path, source } => Self::ParseManifest { path, source },
+            GenerateError::SerializeManifest(source) => Self::SerializeManifest(source),
+            GenerateError::WriteManifest { path, source } => Self::WriteManifest { path, source },
+            GenerateError::ReadPartialJson { path, source } => Self::ReadFile { path, source },
+            GenerateError::CanonicalizePath { path, source } => {
+                Self::CanonicalizePath { path, source }
+            }
+            other => Self::Generate(Box::new(other)),
         }
-    };
-    match StateManifest::from_json_str(&raw) {
-        Ok(manifest) => Ok(Some(manifest)),
-        Err(ManifestError::UnsupportedVersion { version }) if version < STATE_MANIFEST_VERSION => {
-            Ok(None)
-        }
-        Err(source) => Err(DriftError::ParseManifest {
-            path: path.to_path_buf(),
-            source,
-        }),
     }
-}
-
-fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), DriftError> {
-    let data_dir = paths.data_dir();
-    create_private_dir_all(data_dir).map_err(|source| DriftError::WriteManifest {
-        path: data_dir.to_path_buf(),
-        source,
-    })?;
-    let manifest_path = paths.state_manifest_path();
-    let serialized = manifest
-        .to_json_string()
-        .map_err(DriftError::SerializeManifest)?;
-    write_bytes_atomic(
-        &manifest_path,
-        serialized.as_bytes(),
-        FilePermissions::UserOnly,
-    )
-    .map_err(|source| DriftError::WriteManifest {
-        path: manifest_path,
-        source,
-    })
 }
 
 fn collect_existing_native_files(home_dir: &Path) -> Result<Vec<PathBuf>, DriftError> {
     let mut out = Vec::new();
-    let claude_json = home_dir.join(".claude.json");
-    if path_exists_on_disk(&claude_json)? {
-        out.push(claude_json);
-    }
-
-    let claude_dir = home_dir.join(".claude");
-    for candidate in [
-        claude_dir.join("CLAUDE.md"),
-        claude_dir.join("settings.json"),
-    ] {
+    for candidate in native_scan_files(home_dir) {
         if path_exists_on_disk(&candidate)? {
             out.push(candidate);
         }
     }
-    for subdir in ["rules", "commands", "agents", "skills"] {
-        collect_files_recursive(&claude_dir.join(subdir), &mut out)?;
+    for dir in native_scan_dirs(home_dir) {
+        collect_files_recursive(&dir, &mut out)?;
     }
-
-    let gemini_dir = home_dir.join(".gemini");
-    for candidate in [
-        gemini_dir.join("GEMINI.md"),
-        gemini_dir.join("antigravity").join("mcp_config.json"),
-        gemini_dir.join("antigravity").join("hooks.json"),
-        gemini_dir.join("config").join("config.json"),
-    ] {
-        if path_exists_on_disk(&candidate)? {
-            out.push(candidate);
-        }
-    }
-    collect_files_recursive(&gemini_dir.join("antigravity").join("skills"), &mut out)?;
-
     out.sort();
     Ok(out)
 }

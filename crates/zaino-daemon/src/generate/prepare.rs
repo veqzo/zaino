@@ -96,12 +96,21 @@ pub(super) fn prepare_run(
     let mut patches = Vec::with_capacity(plan.json_patches.len());
     for patch in plan.json_patches {
         let prev_entry = previous.and_then(|prev| prev.entries.get(&patch.target_path));
-        if matches!(
-            check_planned_patch(&patch.target_path, prev_entry, &options.overwrite)?,
-            PlannedPatchDecision::SkipDrifted
-        ) {
-            skipped_drifted.push(patch.target_path);
-            continue;
+        match check_planned_patch(
+            &patch.target_path,
+            &patch.sections,
+            prev_entry,
+            &options.overwrite,
+        )? {
+            PlannedPatchDecision::Apply => {}
+            PlannedPatchDecision::SkipDrifted => {
+                skipped_drifted.push(patch.target_path);
+                continue;
+            }
+            PlannedPatchDecision::SkipUnmanaged => {
+                skipped_unmanaged.push(patch.target_path);
+                continue;
+            }
         }
         let errored_sections = plan
             .errored_json_sections

@@ -283,7 +283,7 @@ pub fn run_generate_with_options(
     }
 }
 
-fn canonicalize_if_exists(path: &Path) -> Result<Option<PathBuf>, GenerateError> {
+pub(crate) fn canonicalize_if_exists(path: &Path) -> Result<Option<PathBuf>, GenerateError> {
     match std::fs::canonicalize(path) {
         Ok(canonical) => Ok(Some(canonical)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -294,7 +294,10 @@ fn canonicalize_if_exists(path: &Path) -> Result<Option<PathBuf>, GenerateError>
     }
 }
 
-fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), GenerateError> {
+pub(crate) fn save_manifest(
+    paths: &DaemonPaths,
+    manifest: &StateManifest,
+) -> Result<(), GenerateError> {
     let data_dir = paths.data_dir();
     create_private_dir_all(data_dir).map_err(|source| GenerateError::WriteManifest {
         path: data_dir.to_path_buf(),
@@ -315,7 +318,7 @@ fn save_manifest(paths: &DaemonPaths, manifest: &StateManifest) -> Result<(), Ge
     })
 }
 
-fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, GenerateError> {
+pub(crate) fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, GenerateError> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -326,7 +329,7 @@ fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, GenerateError> {
     }
 }
 
-fn load_manifest(path: &Path) -> Result<Option<StateManifest>, GenerateError> {
+pub(crate) fn load_manifest(path: &Path) -> Result<Option<StateManifest>, GenerateError> {
     let raw = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),

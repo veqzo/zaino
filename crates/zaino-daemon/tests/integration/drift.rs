@@ -4,6 +4,7 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use zaino_config::{StateManifest, canonical_json_hash};
 use zaino_daemon::{
     DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR,
     NativeDriftState, PathOverrides, detect_drift,
@@ -551,4 +552,266 @@ fn first_generate_skips_unmanaged_native_file_and_reports_it_until_overwritten()
             .any(|s| s.path == claude_md && s.state == NativeDriftState::InSync)
     );
     assert_eq!(report_after.unmanaged, Vec::new());
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn read_state_manifest(tmp: &TempDir) -> StateManifest {
+    let path = tmp.path().join("data").join("state-manifest.json");
+    StateManifest::from_json_str(&fs::read_to_string(&path).expect("read state manifest"))
+        .expect("parse state manifest")
+}
+
+#[test]
+fn detect_drift_reports_unmanaged_agy_config_files() {
+    let tmp = TempDir::new().expect("temp dir");
+    let agy_root = tmp.path().join(".gemini").join("config");
+    let agents_md = agy_root.join("AGENTS.md");
+    let custom_rule = agy_root.join("rules").join("custom.md");
+    write_native_file(&agents_md, "# Hand-written agy root\n");
+    write_native_file(&custom_rule, "# Hand-written agy rule\n");
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect unmanaged agy files");
+    for path in [&agents_md, &custom_rule] {
+        assert!(
+            report
+                .unmanaged
+                .iter()
+                .any(|s| &s.path == path && s.state == NativeDriftState::Unmanaged),
+            "expected {} to be Unmanaged: {:?}",
+            path.display(),
+            report.unmanaged
+        );
+    }
+}
+
+#[test]
+fn first_generate_skips_unmanaged_partial_json_owned_keys_without_overwrite() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "mcp/demo.toml",
+        b"transport = \"stdio\"\ncommand = \"npx\"\n",
+    );
+
+    let claude_json = tmp.path().join(".claude.json");
+    write_native_file(
+        &claude_json,
+        "{\n  \"mcpServers\": {\"local\": {\"command\": \"local-cmd\"}},\n  \"numStartups\": 5\n}\n",
+    );
+
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+    let out = stdout_text(&first);
+    assert!(out.contains("Skipped unmanaged file:"), "{out}");
+    assert!(out.contains(&claude_json.display().to_string()), "{out}");
+
+    let untouched: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert_eq!(
+        untouched["mcpServers"]["local"]["command"],
+        json!("local-cmd")
+    );
+    assert!(untouched["mcpServers"].get("demo").is_none());
+
+    let overwrite = daemon_cmd(&tmp)
+        .arg("generate")
+        .arg("--overwrite")
+        .arg(&claude_json)
+        .output()
+        .expect("generate --overwrite");
+    assert!(overwrite.status.success(), "{}", stderr_text(&overwrite));
+
+    let replaced: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert_eq!(replaced["mcpServers"]["demo"]["command"], json!("npx"));
+    assert!(replaced["mcpServers"].get("local").is_none());
+    assert_eq!(replaced["numStartups"], json!(5));
+}
+
+#[test]
+fn overwrite_stale_partial_json_keeps_manifest_entry_for_errored_sections() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "settings.toml",
+        b"[agy]\nalpha = \"one\"\nbeta = \"two\"\n",
+    );
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let agy_config = tmp
+        .path()
+        .join(".gemini")
+        .join("config")
+        .join("config.json");
+    let mut edited: Value =
+        serde_json::from_str(&fs::read_to_string(&agy_config).expect("read config.json"))
+            .expect("parse config.json");
+    edited["alpha"] = json!("changed");
+    fs::write(
+        &agy_config,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&edited).expect("pretty")
+        ),
+    )
+    .expect("write drifted config.json");
+
+    write_store_file(
+        &store,
+        "settings.toml",
+        b"[agy]\nbeta = \"${MISSING_SETTINGS_VAR}\"\n",
+    );
+    let overwrite = daemon_cmd(&tmp)
+        .arg("generate")
+        .arg("--overwrite")
+        .arg(&agy_config)
+        .output()
+        .expect("generate --overwrite with errored section");
+    assert!(
+        !overwrite.status.success(),
+        "entry errors must fail the run: {}",
+        stdout_text(&overwrite)
+    );
+
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(&agy_config).expect("read config.json"))
+            .expect("parse config.json");
+    assert!(after.get("alpha").is_none(), "{after}");
+    assert_eq!(after["beta"], json!("two"));
+
+    let manifest = read_state_manifest(&tmp);
+    let entry = manifest
+        .entries
+        .get(&agy_config)
+        .expect("errored section must stay owned");
+    let sections = entry.owned_sections.as_ref().expect("owned sections");
+    assert_eq!(sections.keys().cloned().collect::<Vec<_>>(), vec!["beta"]);
+}
+
+#[test]
+fn import_path_adopts_hooks_sub_entries_and_new_top_level_sections() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(&store, "settings.toml", b"[claude]\nmodel = \"sonnet\"\n");
+    write_store_file(
+        &store,
+        "hooks/h.toml",
+        b"event = \"SessionStart\"\ncommand = \"echo original\"\n",
+    );
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let settings_json = tmp.path().join(".claude").join("settings.json");
+    let mut edited: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_json).expect("read settings.json"))
+            .expect("parse settings.json");
+    edited["hooks"]["SessionStart"][0]["hooks"][0]["command"] = json!("echo adopted");
+    edited["statusLine"] = json!({"type": "command", "command": "status"});
+    fs::write(
+        &settings_json,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&edited).expect("pretty")
+        ),
+    )
+    .expect("write adopted settings.json");
+
+    let import = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&settings_json)
+        .arg("--non-interactive")
+        .output()
+        .expect("import settings.json");
+    assert!(import.status.success(), "{}", stderr_text(&import));
+
+    let adopted_handler = &edited["hooks"]["SessionStart"][0]["hooks"][0];
+    let expected_hash = canonical_json_hash(adopted_handler).expect("hash adopted hook");
+    let manifest = read_state_manifest(&tmp);
+    let entry = manifest
+        .entries
+        .get(&settings_json)
+        .expect("settings entry");
+    assert!(
+        entry
+            .owned_sections
+            .as_ref()
+            .is_some_and(|sections| sections.contains_key("statusLine")),
+        "newly present section must be owned: {:?}",
+        entry.owned_sections
+    );
+    assert_eq!(
+        entry
+            .owned_sub_entries
+            .as_ref()
+            .and_then(|sections| sections.get("hooks"))
+            .and_then(|hooks| hooks.get("h"))
+            .map(|sub| sub.content_hash.clone()),
+        Some(expected_hash)
+    );
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after adopt");
+    assert!(
+        report
+            .in_sync
+            .iter()
+            .any(|s| s.path == settings_json && s.state == NativeDriftState::InSync),
+        "settings.json should be InSync: {report:?}"
+    );
+}
+
+#[test]
+fn import_path_creates_manifest_entry_when_manifest_is_absent() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
+    write_native_file(&claude_md, "# Imported before first generate\n");
+
+    let import = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&claude_md)
+        .arg("--non-interactive")
+        .output()
+        .expect("import CLAUDE.md");
+    assert!(import.status.success(), "{}", stderr_text(&import));
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after import");
+    assert!(
+        report
+            .in_sync
+            .iter()
+            .any(|s| s.path == claude_md && s.state == NativeDriftState::InSync),
+        "imported file must be InSync: {report:?}"
+    );
+    assert!(
+        !report.unmanaged.iter().any(|s| s.path == claude_md),
+        "imported file must not stay Unmanaged: {report:?}"
+    );
 }

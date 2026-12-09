@@ -472,7 +472,9 @@ pub fn import_path(
         }
     }
 
-    record_adopted_path(paths, &abs_path, &report)?;
+    if !report.imported_files.is_empty() {
+        record_adopted_path(paths, &abs_path, &report)?;
+    }
     Ok(report)
 }
 

@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
     JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
+    RequestId,
 };
 
 use crate::paths::{DEFAULT_DAEMON_PORT, DaemonPaths, ENV_BIND};
@@ -414,12 +415,40 @@ async fn process_text_frame(
         ));
     }
 
-    let req: JsonRpcRequest = match serde_json::from_str(raw) {
-        Ok(req) => req,
+    let value: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(val) => val,
         Err(err) => {
             return Some(JsonRpcResponse::err(
                 None,
                 JsonRpcError::parse_error(format!("invalid JSON: {err}")),
+            ));
+        }
+    };
+
+    let Some(obj) = value.as_object() else {
+        return Some(JsonRpcResponse::err(
+            None,
+            JsonRpcError::invalid_request("JSON-RPC request must be a JSON object"),
+        ));
+    };
+
+    if matches!(obj.get("id"), Some(serde_json::Value::Null)) {
+        return Some(JsonRpcResponse::err(
+            None,
+            JsonRpcError::invalid_request("request `id` must not be null"),
+        ));
+    }
+
+    let fallback_id = obj
+        .get("id")
+        .and_then(|v| serde_json::from_value::<RequestId>(v.clone()).ok());
+
+    let req: JsonRpcRequest = match serde_json::from_value(value) {
+        Ok(req) => req,
+        Err(err) => {
+            return Some(JsonRpcResponse::err(
+                fallback_id,
+                JsonRpcError::invalid_request(format!("invalid JSON-RPC 2.0 request: {err}")),
             ));
         }
     };

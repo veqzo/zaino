@@ -332,6 +332,37 @@ async fn jsonrpc_validation_and_initialize_handshake() {
     let val: Value = serde_json::from_str(&msg.into_text().expect("text")).expect("json");
     assert_eq!(val["error"]["code"], PARSE_ERROR);
 
+    // Valid JSON that is not a request ({}, []) -> -32600
+    for non_request in ["{}", "[]"] {
+        ws.send(Message::Text(non_request.into()))
+            .await
+            .expect("send non-request json");
+        let msg = ws.next().await.expect("stream").expect("msg");
+        let val: Value = serde_json::from_str(&msg.into_text().expect("text")).expect("json");
+        assert_eq!(
+            val["error"]["code"], INVALID_REQUEST,
+            "expected -32600 for {non_request}"
+        );
+        assert!(val["id"].is_null());
+    }
+
+    // Request with explicit "id": null -> -32600 with id: null (not silently dropped as notification)
+    ws.send(Message::Text(
+        json!({"jsonrpc": "2.0", "id": null, "method": "daemon.status"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send null id request");
+    let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("must respond to id: null")
+        .expect("stream")
+        .expect("msg");
+    let val: Value = serde_json::from_str(&msg.into_text().expect("text")).expect("json");
+    assert_eq!(val["error"]["code"], INVALID_REQUEST);
+    assert!(val["id"].is_null());
+
     // Invalid JSON-RPC version -> -32600
     ws.send(Message::Text(
         json!({"jsonrpc": "1.0", "id": 2, "method": "daemon.status"})

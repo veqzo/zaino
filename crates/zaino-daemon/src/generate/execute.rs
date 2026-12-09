@@ -24,6 +24,7 @@ pub(super) fn execute_prepared_run(
     boundaries: &[PathBuf],
     committed_manifest: &mut StateManifest,
     any_disk_change: &mut bool,
+    skip_drifted_targets: bool,
 ) -> Result<GenerateReport, GenerateError> {
     let mut written_files = Vec::new();
     let mut written_canonical_paths = BTreeSet::new();
@@ -31,6 +32,14 @@ pub(super) fn execute_prepared_run(
     let mut skipped_drifted = Vec::new();
 
     for file in prepared.files {
+        if skip_drifted_targets
+            && let Some(prev_entry) = committed_manifest.entries.get(&file.target_path)
+            && let Some(disk_bytes) = read_optional_bytes(&file.target_path)?
+            && sha256_hex(&disk_bytes) != prev_entry.content_hash
+        {
+            skipped_drifted.push(file.target_path);
+            continue;
+        }
         ensure_parent_dir(&file.target_path)?;
         write_native_atomic(&file.target_path, &file.contents, file.permissions)?;
         *any_disk_change = true;

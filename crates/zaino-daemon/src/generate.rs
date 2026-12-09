@@ -225,6 +225,22 @@ pub fn run_generate(
     paths: &DaemonPaths,
     machine: &MachineName,
 ) -> Result<GenerateReport, GenerateError> {
+    run_generate_with_drift_policy(paths, machine, false)
+}
+
+/// Runs `generate` for `sync`, skipping and reporting any drifted native files instead of overwriting them.
+pub(crate) fn run_generate_for_sync(
+    paths: &DaemonPaths,
+    machine: &MachineName,
+) -> Result<GenerateReport, GenerateError> {
+    run_generate_with_drift_policy(paths, machine, true)
+}
+
+fn run_generate_with_drift_policy(
+    paths: &DaemonPaths,
+    machine: &MachineName,
+    skip_drifted_targets: bool,
+) -> Result<GenerateReport, GenerateError> {
     let manifest_path = paths.state_manifest_path();
     let previous = load_manifest(&manifest_path)?;
     let boundaries = native_cleanup_boundaries(paths.home_dir());
@@ -241,6 +257,7 @@ pub fn run_generate(
         &boundaries,
         &mut committed_manifest,
         &mut any_disk_change,
+        skip_drifted_targets,
     ) {
         Ok(report) => Ok(report),
         Err(err) => {

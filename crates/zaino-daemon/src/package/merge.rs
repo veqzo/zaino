@@ -177,15 +177,20 @@ fn three_way_merge_trees(
             }
             (Some(cur), Some(bas), None) => {
                 if cur != bas {
-                    // Modify/delete conflict: preserve local file if `--write-conflicts` proceeds.
-                    conflicts.push(store_rel);
+                    // Invariant: a modify/delete file has no conflict markers, so the report note
+                    // is the only record of which side `--write-conflicts` kept (local here).
+                    conflicts.push(format!(
+                        "{store_rel} (modify/delete: kept local file, upstream deleted it)"
+                    ));
                     merged.insert(rel, cur.clone());
                 }
             }
             (None, Some(bas), Some(oth)) => {
                 if bas != oth {
-                    // Delete/modify conflict: bring upstream version with conflict marker flag if forced.
-                    conflicts.push(store_rel);
+                    // Same invariant: upstream version is kept, and the note records that.
+                    conflicts.push(format!(
+                        "{store_rel} (delete/modify: kept upstream file, you deleted it locally)"
+                    ));
                     merged.insert(rel, oth.clone());
                 }
             }

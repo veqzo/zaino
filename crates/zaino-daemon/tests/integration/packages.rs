@@ -681,3 +681,75 @@ fn package_add_reports_unknown_ref_as_invalid_ref() {
         stderr_text(&out)
     );
 }
+
+#[test]
+fn package_update_modify_delete_conflicts_abort_by_default_and_report_kept_side_with_flag() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("moddel-pack");
+    fixture.write_file(
+        "skills/core/SKILL.md",
+        "---\nname: core\ndescription: Core\n---\n\nbody\n",
+    );
+    fixture.write_file("skills/core/local-edited.md", "original\n");
+    fixture.write_file("skills/core/local-deleted.md", "original\n");
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let skill_dir = home.path().join(".zaino/skills/core");
+    fs::write(skill_dir.join("local-edited.md"), "local edit\n").expect("edit locally");
+    fs::remove_file(skill_dir.join("local-deleted.md")).expect("delete locally");
+
+    fs::remove_file(fixture.work_dir.join("skills/core/local-edited.md")).expect("delete upstream");
+    fixture.write_file("skills/core/local-deleted.md", "upstream edit\n");
+    fixture.commit_and_push("v2");
+
+    let abort_out = daemon_cmd(&home)
+        .args(["package", "update", "moddel-pack"])
+        .output()
+        .expect("run package update");
+    assert!(!abort_out.status.success());
+    assert!(stderr_text(&abort_out).contains("local-edited.md"));
+    assert!(!skill_dir.join("local-deleted.md").exists());
+
+    let write_out = daemon_cmd(&home)
+        .args(["package", "update", "moddel-pack", "--write-conflicts"])
+        .output()
+        .expect("run package update with --write-conflicts");
+    assert!(
+        write_out.status.success(),
+        "stderr: {}",
+        stderr_text(&write_out)
+    );
+    let stdout = stdout_text(&write_out);
+    assert!(
+        stdout.contains(
+            "conflict: skills/core/local-edited.md (modify/delete: kept local file, upstream deleted it)"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "conflict: skills/core/local-deleted.md (delete/modify: kept upstream file, you deleted it locally)"
+        ),
+        "stdout: {stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("local-edited.md")).expect("kept local file"),
+        "local edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("local-deleted.md")).expect("kept upstream file"),
+        "upstream edit\n"
+    );
+}

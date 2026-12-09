@@ -203,7 +203,7 @@ impl ZainoShell {
                             .text_color(colors::PRIMARY_FG.to_hsla())
                             .text_size(px(13.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .border_2()
+                            .border(px(layout::FOCUS_RING_WIDTH))
                             .border_color(if retry_focused {
                                 colors::ACCENT.to_hsla()
                             } else {

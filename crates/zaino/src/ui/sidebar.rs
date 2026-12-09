@@ -133,7 +133,7 @@ pub fn render_sidebar<V: 'static>(
         } else {
             colors::TRANSPARENT.to_hsla()
         })
-        .border_2()
+        .border(px(layout::FOCUS_RING_WIDTH))
         .border_color(if focus.handle(SidebarItem::Settings).is_focused(window) {
             colors::ACCENT.to_hsla()
         } else {
@@ -194,7 +194,7 @@ fn render_nav_row(
         } else {
             colors::TRANSPARENT.to_hsla()
         })
-        .border_2()
+        .border(px(layout::FOCUS_RING_WIDTH))
         .border_color(if focused {
             colors::ACCENT.to_hsla()
         } else {
@@ -270,7 +270,7 @@ fn render_sync_row(
         .items_center()
         .gap(px(8.0))
         .cursor_pointer()
-        .border_2()
+        .border(px(layout::FOCUS_RING_WIDTH))
         .border_color(if focused {
             colors::ACCENT.to_hsla()
         } else {

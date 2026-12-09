@@ -12,13 +12,15 @@ use directories::ProjectDirs;
 use thiserror::Error;
 use zaino_protocol::InitializeResult;
 
-use crate::daemon_client::{DaemonClientError, WsDaemonClient};
+use crate::daemon_client::{DaemonClient, DaemonClientError, WsDaemonClient};
 
 /// Environment variable overriding the `zaino-daemon` executable path.
 pub const ENV_DAEMON_BIN: &str = "ZAINO_DAEMON_BIN";
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STDERR_TAIL_LINES: usize = 40;
+const GRACEFUL_RESTART_TIMEOUT: Duration = Duration::from_secs(1);
+const GRACEFUL_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
@@ -117,7 +119,8 @@ pub enum DaemonLaunchError {
 
 /// Guard for an auto-started `zaino-daemon` child process.
 ///
-/// Kills and reaps the child on [`Drop`] so no orphan Daemon processes remain.
+/// Kills and reaps the child on [`Drop`] so no orphan Daemon processes remain. The blocking
+/// wait runs on a detached thread so the GPUI UI thread never waits for the child.
 #[derive(Debug)]
 pub struct ManagedDaemonProcess {
     child: Option<Child>,
@@ -130,21 +133,97 @@ impl ManagedDaemonProcess {
     }
 
     /// Terminates and reaps the managed child process if still running.
+    ///
+    /// This blocks; call it from tests or a background thread, never from the UI thread.
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            if let Err(err) = child.kill() {
-                tracing::debug!(error = %err, "failed to kill zaino-daemon child");
-            }
-            if let Err(err) = child.wait() {
-                tracing::debug!(error = %err, "failed to reap zaino-daemon child");
-            }
+            stop_child(&mut child);
         }
+    }
+
+    /// Stops the managed child off the UI thread.
+    ///
+    /// If a connected client is available, the Daemon is asked to restart gracefully first and
+    /// gets a grace period to finish work such as a git sync before it is killed.
+    pub fn stop_in_background(
+        mut self,
+        client: Option<Arc<dyn DaemonClient>>,
+        runtime: Arc<tokio::runtime::Runtime>,
+    ) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+
+        std::thread::spawn(move || {
+            let grace = match client {
+                Some(client) => try_graceful_restart(&client),
+                None => Duration::ZERO,
+            };
+            wait_or_kill(child, grace);
+            // Keep the application runtime alive until the graceful attempt has finished.
+            drop(runtime);
+        });
     }
 }
 
 impl Drop for ManagedDaemonProcess {
     fn drop(&mut self) {
-        self.stop();
+        if let Some(mut child) = self.child.take() {
+            std::thread::spawn(move || stop_child(&mut child));
+        }
+    }
+}
+
+fn try_graceful_restart(client: &Arc<dyn DaemonClient>) -> Duration {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        tracing::debug!("failed to build a runtime for graceful Daemon shutdown");
+        return Duration::ZERO;
+    };
+
+    let request = runtime.block_on(async {
+        tokio::time::timeout(GRACEFUL_RESTART_TIMEOUT, client.daemon_restart()).await
+    });
+    match request {
+        Ok(Ok(_)) => GRACEFUL_SHUTDOWN_GRACE,
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "graceful Daemon restart request failed");
+            Duration::ZERO
+        }
+        Err(_) => {
+            tracing::debug!("graceful Daemon restart request timed out");
+            Duration::ZERO
+        }
+    }
+}
+
+fn wait_or_kill(mut child: Child, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to poll zaino-daemon child");
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    stop_child(&mut child);
+}
+
+fn stop_child(child: &mut Child) {
+    if let Err(err) = child.kill() {
+        tracing::debug!(error = %err, "failed to kill zaino-daemon child");
+    }
+    if let Err(err) = child.wait() {
+        tracing::debug!(error = %err, "failed to reap zaino-daemon child");
     }
 }
 

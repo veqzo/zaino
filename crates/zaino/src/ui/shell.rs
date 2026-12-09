@@ -336,6 +336,15 @@ impl ZainoShell {
     }
 }
 
+impl Drop for ZainoShell {
+    fn drop(&mut self) {
+        let Some(process) = self.managed_daemon.take() else {
+            return;
+        };
+        process.stop_in_background(self.client.take(), Arc::clone(&self.tokio_rt));
+    }
+}
+
 impl Render for ZainoShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.state.reduce_motion && self.view_rise.active() {

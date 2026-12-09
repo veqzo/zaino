@@ -137,7 +137,7 @@ fn generate_and_sync_fail_clearly_without_configured_machine() {
 }
 
 #[test]
-fn generate_runs_for_saved_machine_while_sync_remains_stubbed() {
+fn generate_runs_for_saved_machine_while_sync_requires_remote() {
     let tmp = TempDir::new().expect("create temp dir");
     let init_out = daemon_cmd(&tmp)
         .args(["init", "--machine", "workstation"])
@@ -159,7 +159,7 @@ fn generate_runs_for_saved_machine_while_sync_remains_stubbed() {
     let sync_out = daemon_cmd(&tmp)
         .arg("sync")
         .output()
-        .expect("run stub sync");
+        .expect("run sync without remote");
     assert!(!sync_out.status.success());
     let err = stderr_text(&sync_out);
     assert!(
@@ -167,8 +167,8 @@ fn generate_runs_for_saved_machine_while_sync_remains_stubbed() {
         "stderr missing machine name: {err}"
     );
     assert!(
-        err.contains("not implemented in this phase"),
-        "stderr missing phase stub error: {err}"
+        err.contains("no git remote configured"),
+        "stderr missing remote configuration error: {err}"
     );
 }
 
@@ -198,8 +198,8 @@ fn zaino_machine_env_overrides_saved_machine_and_works_without_init() {
     assert!(!uninit_sync.status.success());
     let sync_err = stderr_text(&uninit_sync);
     assert!(
-        sync_err.contains("ephemeral-vps"),
-        "stderr missing override name: {sync_err}"
+        sync_err.contains("does not exist"),
+        "expected missing store error before init, got: {sync_err}"
     );
 
     let init_out = daemon_cmd(&tmp)

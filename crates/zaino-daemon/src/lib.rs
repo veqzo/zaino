@@ -6,6 +6,7 @@ mod git;
 mod identity;
 mod package;
 mod paths;
+mod sync;
 
 use zaino_harness::Harness;
 use zaino_protocol::ProtocolVersion;
@@ -25,6 +26,7 @@ pub use paths::{
     DaemonPathError, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
     ENV_STORE_DIR, PathOverrides,
 };
+pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync};
 
 /// Returns the wire protocol version spoken by the Daemon.
 pub const fn protocol_version() -> ProtocolVersion {

@@ -2,6 +2,8 @@
 
 use zaino_protocol::{DaemonCapabilities, InitializeResult};
 
+use crate::daemon_client::DaemonNotification;
+
 /// Lifecycle state of the Client's connection to the local `zaino-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ConnectionState {
@@ -56,6 +58,14 @@ impl ConnectionState {
         }
     }
 
+    /// Applies a transport notification, moving a live connection to [`Self::Offline`] when
+    /// the WebSocket closes.
+    pub fn apply_notification(&mut self, notification: &DaemonNotification) {
+        if let DaemonNotification::ConnectionClosed { reason } = notification {
+            self.mark_offline(reason.clone());
+        }
+    }
+
     /// Returns `true` when the Client has an active initialized Daemon connection.
     pub const fn is_connected(&self) -> bool {
         matches!(self, Self::Connected { .. })
@@ -72,6 +82,7 @@ mod tests {
     use zaino_protocol::{DaemonCapabilities, InitializeResult, ProtocolVersion};
 
     use super::ConnectionState;
+    use crate::daemon_client::DaemonNotification;
 
     #[test]
     fn connection_state_transitions_between_connecting_connected_offline_and_retrying() {
@@ -101,5 +112,10 @@ mod tests {
         });
         assert!(state.is_connected());
         assert!(!state.is_offline());
+
+        state.apply_notification(&DaemonNotification::ConnectionClosed {
+            reason: "Daemon closed the WebSocket".to_owned(),
+        });
+        assert!(state.is_offline());
     }
 }

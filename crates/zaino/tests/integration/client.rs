@@ -7,6 +7,7 @@ use anyhow::Context as _;
 use tempfile::TempDir;
 use zaino::daemon_client::{DaemonClient, DaemonNotification, MockDaemonClient};
 use zaino::daemon_launcher::{DaemonLaunchConfig, DaemonLaunchError, connect_or_launch};
+use zaino::model::ConnectionState;
 use zaino_protocol::{ConfigListParams, PROTOCOL_VERSION};
 
 #[test]
@@ -146,10 +147,26 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     .await??;
     assert_ne!(notif.paths.len(), 0);
 
-    // Kill and reap the child process cleanly.
-    if let Some(mut proc_guard) = launched.process.take() {
+    // Kill the child and verify the closed transport reaches the offline state.
+    if let Some(proc_guard) = launched.process.as_mut() {
         proc_guard.stop();
     }
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok(notification @ DaemonNotification::ConnectionClosed { .. }) => {
+                    return Ok(notification);
+                }
+                Ok(_) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    })
+    .await??;
+    let mut connection = ConnectionState::default();
+    connection.mark_connected(launched.init.clone());
+    connection.apply_notification(&closed);
+    assert!(connection.is_offline());
     Ok(())
 }
 

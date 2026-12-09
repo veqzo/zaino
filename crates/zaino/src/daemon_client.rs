@@ -22,7 +22,7 @@ pub use ws::{WsDaemonClient, read_auth_token};
 pub type ClientFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, DaemonClientError>> + Send + 'a>>;
 
-/// Server-push notifications forwarded by a [`DaemonClient`].
+/// Notifications forwarded by a [`DaemonClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonNotification {
     /// Store or native config files changed (`config.changed`).
@@ -31,6 +31,11 @@ pub enum DaemonNotification {
     SyncStatusChanged(SyncStatusChangedNotification),
     /// Installed Skill packages changed (`packages.changed`).
     PackagesChanged(PackagesChangedNotification),
+    /// The WebSocket transport closed; the Client must enter the offline state.
+    ConnectionClosed {
+        /// Reason for the close (never contains auth tokens).
+        reason: String,
+    },
 }
 
 /// Errors returned by [`DaemonClient`] implementations.

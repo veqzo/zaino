@@ -285,6 +285,8 @@ async fn run_ws_loop(
     let (mut sink, mut stream) = ws_stream.split();
     let mut pending: HashMap<i64, oneshot::Sender<Result<Value, DaemonClientError>>> =
         HashMap::new();
+    let mut close_reason = None;
+    let mut requested_shutdown = false;
 
     loop {
         tokio::select! {
@@ -298,10 +300,12 @@ async fn run_ws_loop(
                                     detail: err.to_string(),
                                 })));
                             }
+                            close_reason = Some(err.to_string());
                             break;
                         }
                     }
                     Some(OutboundCommand::Shutdown) | None => {
+                        requested_shutdown = true;
                         drop(sink.close().await);
                         break;
                     }
@@ -315,15 +319,25 @@ async fn run_ws_loop(
                     Some(Ok(Message::Ping(payload))) => {
                         if let Err(err) = sink.send(Message::Pong(payload)).await {
                             tracing::debug!(error = %err, "failed to send WebSocket pong");
+                            close_reason = Some(err.to_string());
                             break;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => {
+                    Some(Ok(Message::Close(frame))) => {
+                        close_reason = Some(match frame {
+                            Some(frame) => format!("{} ({})", frame.reason, frame.code),
+                            None => "Daemon closed the WebSocket".to_owned(),
+                        });
+                        break;
+                    }
+                    None => {
+                        close_reason = Some("Daemon closed the WebSocket".to_owned());
                         break;
                     }
                     Some(Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_))) => {}
                     Some(Err(err)) => {
                         tracing::debug!(error = %err, "WebSocket read error");
+                        close_reason = Some(err.to_string());
                         break;
                     }
                 }
@@ -335,6 +349,10 @@ async fn run_ws_loop(
         drop(waiter.send(Err(DaemonClientError::Transport {
             detail: "WebSocket connection closed".to_owned(),
         })));
+    }
+
+    if !requested_shutdown && let Some(reason) = close_reason {
+        drop(notif_tx.send(DaemonNotification::ConnectionClosed { reason }));
     }
 }
 

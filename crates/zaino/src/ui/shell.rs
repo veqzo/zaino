@@ -72,6 +72,7 @@ impl ZainoShell {
                         shell.connection.mark_connected(launched.init);
                         shell.client = Some(Arc::new(launched.client));
                         shell.managed_daemon = launched.process;
+                        shell.listen_for_daemon_notifications(cx);
                     }
                     Err(reason) => {
                         tracing::warn!(%reason, "zaino-daemon unavailable; entering offline state");
@@ -80,6 +81,38 @@ impl ZainoShell {
                 }
                 cx.notify();
             }));
+        })
+        .detach();
+    }
+
+    fn listen_for_daemon_notifications(&self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let mut notifications = client.subscribe_notifications();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match notifications.recv().await {
+                    Ok(notification) => {
+                        let updated = this.update(cx, |shell, cx| {
+                            let was_connected = shell.connection.is_connected();
+                            shell.connection.apply_notification(&notification);
+                            if was_connected && shell.connection.is_offline() {
+                                shell.client = None;
+                                cx.notify();
+                            }
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "daemon notification receiver lagged");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
         })
         .detach();
     }

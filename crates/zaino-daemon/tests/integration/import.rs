@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
@@ -8,9 +9,35 @@ use zaino_config::{
     HookEvent, HookTool, PolicyMode, StoreRoot, load_store, parse_markdown_document,
 };
 use zaino_daemon::{
-    DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, PathOverrides,
-    ScriptedSecretPrompter, SecretDecision, import_path,
+    DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, ImportError,
+    PathOverrides, SecretCandidate, SecretDecision, SecretPrompter, TerminalSecretPrompter,
+    import_path,
 };
+
+#[derive(Debug, Default, Clone)]
+struct ScriptedSecretPrompter {
+    decisions: VecDeque<SecretDecision>,
+}
+
+impl ScriptedSecretPrompter {
+    fn new<I>(decisions: I) -> Self
+    where
+        I: IntoIterator<Item = SecretDecision>,
+    {
+        Self {
+            decisions: decisions.into_iter().collect(),
+        }
+    }
+}
+
+impl SecretPrompter for ScriptedSecretPrompter {
+    fn confirm_secret(
+        &mut self,
+        _candidate: &SecretCandidate,
+    ) -> Result<SecretDecision, ImportError> {
+        Ok(self.decisions.pop_front().unwrap_or(SecretDecision::Skip))
+    }
+}
 
 fn daemon_cmd(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
@@ -195,10 +222,15 @@ fn cli_import_migrates_claude_and_agy_fixtures_with_conversions_and_secret_confi
     // Root rules + legacy comment conversions
     let claude_rule =
         fs::read_to_string(store_root.join("rules/claude.md")).expect("read claude.md");
+    assert!(claude_rule.contains("root: true"));
     assert!(claude_rule.contains("<!-- harness: claude -->"));
     assert!(claude_rule.contains("<!-- role: orchestrator -->"));
     assert!(!claude_rule.contains("<!-- claude-only -->"));
     assert!(!claude_rule.contains("<!-- orchestrator -->"));
+
+    let agents_rule =
+        fs::read_to_string(store_root.join("rules/agents.md")).expect("read agents.md");
+    assert!(agents_rule.contains("root: true"));
 
     // agy topic rule had `trigger` stripped
     let agy_style =
@@ -430,8 +462,7 @@ fn single_file_import_rejects_path_traversal_and_sets_root_harness_tags() {
         "path traversal with .. must be rejected"
     );
     assert!(
-        !tmp.path().join("outside_written").exists()
-            && !home.join(".zaino/skills/x.md").exists(),
+        !tmp.path().join("outside_written").exists() && !home.join(".zaino/skills/x.md").exists(),
         "traversal must not write into store or outside"
     );
 
@@ -598,5 +629,54 @@ fn structured_import_preserves_other_harness_settings_handles_collisions_and_nor
         2,
         "differing same-named MCP server from agy must not overwrite claude's: {:?}",
         shared_servers.iter().map(|m| &m.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn terminal_secret_prompter_accepts_custom_var_name_without_exposing_raw_secret() {
+    let mut input = std::io::Cursor::new(b"CUSTOM_TOKEN_VAR\n");
+    let mut err_buf = Vec::new();
+    let mut prompter = TerminalSecretPrompter::new(&mut input, &mut err_buf);
+
+    let candidate = SecretCandidate {
+        source_path: std::path::PathBuf::from("/home/user/.claude.json"),
+        field_path: "mcpServers.github.env.GITHUB_TOKEN".to_owned(),
+        suggested_var: "GITHUB_TOKEN".to_owned(),
+        redacted_preview: zaino_config::redact_secret_preview("ghp_fake_never_print_raw_secret"),
+    };
+    let decision = prompter
+        .confirm_secret(&candidate)
+        .expect("confirm custom var name");
+    assert_eq!(
+        decision,
+        SecretDecision::ReplaceWithVar("CUSTOM_TOKEN_VAR".to_owned())
+    );
+
+    let stderr_text = String::from_utf8(err_buf).expect("utf8 prompt output");
+    assert!(stderr_text.contains("GITHUB_TOKEN"));
+    assert!(!stderr_text.contains("ghp_fake_never_print_raw_secret"));
+}
+
+#[test]
+fn single_file_import_rejects_non_md_unsupported_path() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let notes = home.join("notes.txt");
+    write_fixture(&notes, "not a markdown file\n");
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+    })
+    .expect("resolve paths");
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    let err = import_path(&paths, &notes, &mut prompter)
+        .expect_err("non-.md file outside native locations must fail");
+    assert!(
+        matches!(err, ImportError::UnsupportedSingleFile { .. }),
+        "unexpected error variant: {err}"
     );
 }

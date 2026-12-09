@@ -3,7 +3,6 @@
 mod markdown;
 mod structured;
 
-use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -128,33 +127,6 @@ where
         } else {
             Ok(SecretDecision::Skip)
         }
-    }
-}
-
-/// Deterministic scripted prompter for automated tests of the `import` library API.
-#[derive(Debug, Default, Clone)]
-pub struct ScriptedSecretPrompter {
-    decisions: VecDeque<SecretDecision>,
-}
-
-impl ScriptedSecretPrompter {
-    /// Creates a prompter that returns `decisions` in order, falling back to `Skip`.
-    pub fn new<I>(decisions: I) -> Self
-    where
-        I: IntoIterator<Item = SecretDecision>,
-    {
-        Self {
-            decisions: decisions.into_iter().collect(),
-        }
-    }
-}
-
-impl SecretPrompter for ScriptedSecretPrompter {
-    fn confirm_secret(
-        &mut self,
-        _candidate: &SecretCandidate,
-    ) -> Result<SecretDecision, ImportError> {
-        Ok(self.decisions.pop_front().unwrap_or(SecretDecision::Skip))
     }
 }
 
@@ -315,8 +287,8 @@ pub fn import_path(
     }
 
     let store_root = paths.store_root().as_path();
-    let canonical_home = fs::canonicalize(paths.home_dir())
-        .unwrap_or_else(|_| paths.home_dir().to_path_buf());
+    let canonical_home =
+        fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
     let mut report = ImportReport::default();
 
     match classify_native_path(&canonical_home, &abs_path) {

@@ -215,7 +215,7 @@ impl ZainoShell {
                     div()
                         .text_size(px(13.0))
                         .text_color(colors::TEXT_3.to_hsla())
-                        .child("Connecting to zaino-daemon..."),
+                        .child("Connecting to zaino-daemon…"),
                 ),
             ConnectionState::Offline { reason } => {
                 let retry_focused = self.retry_focus.is_focused(window);

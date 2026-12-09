@@ -148,8 +148,15 @@ pub struct PackageManifest {
 impl PackageManifest {
     /// Parses and validates a [`PackageManifest`] from TOML text.
     pub fn from_toml_str(raw: &str) -> Result<Self, PackageManifestError> {
-        let manifest: Self = toml::from_str(raw)?;
+        let mut manifest: Self = toml::from_str(raw)?;
         manifest.validate()?;
+        for skill in &mut manifest.skills {
+            if let Some(license_file) = &mut skill.license_file
+                && let Some(normalized) = normalize_relative_path(license_file)
+            {
+                *license_file = normalized;
+            }
+        }
         Ok(manifest)
     }
 
@@ -213,23 +220,28 @@ impl PackageManifest {
 
 /// Accepts only paths made of normal components, checked for `/` and `\` separators on every OS.
 fn is_relative_normal_path(path: &str) -> bool {
+    normalize_relative_path(path).is_some()
+}
+
+/// Normalizes a safe relative path by stripping `.` components and unifying separators to `/`.
+fn normalize_relative_path(path: &str) -> Option<String> {
     use std::path::Component;
 
     let unified = path.replace('\\', "/");
     let bytes = unified.as_bytes();
     let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if unified.contains('\0') || has_drive_prefix {
-        return false;
+        return None;
     }
-    let mut has_normal = false;
+    let mut parts = Vec::new();
     for component in Path::new(&unified).components() {
         match component {
-            Component::Normal(_) => has_normal = true,
+            Component::Normal(part) => parts.push(part.to_str()?),
             Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    has_normal
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Returns whether `name` is a single safe directory name (no separators, no `..`).
@@ -490,6 +502,31 @@ mod tests {
         ] {
             let result = manifest_with_license(good).validate();
             assert!(result.is_ok(), "`{good}` must be accepted: {result:?}");
+        }
+    }
+
+    #[test]
+    fn from_toml_str_normalizes_license_file_dot_segments() {
+        for (raw_license, expected) in [
+            ("./LICENSE", "LICENSE"),
+            (".\\LICENSE", "LICENSE"),
+            ("./legal/./COPYING", "legal/COPYING"),
+        ] {
+            let toml = format!(
+                r#"
+name = "demo"
+repo = "https://example.test/demo.git"
+commit = "abc123"
+
+[[skills]]
+name = "demo"
+upstream_path = "."
+license_file = '{raw_license}'
+license_from_root = true
+"#
+            );
+            let manifest = PackageManifest::from_toml_str(&toml).expect("parse manifest");
+            assert_eq!(manifest.skills[0].license_file.as_deref(), Some(expected));
         }
     }
 }

@@ -1,0 +1,414 @@
+//! Skill package manifest (`packages/<name>.toml`) and license notice rendering.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::StoreRoot;
+
+/// Validated Skill package identifier (ASCII letters, digits, `-`, `_`, `.`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PackageName(String);
+
+impl PackageName {
+    /// Validates and constructs a trimmed [`PackageName`].
+    pub fn new(raw: &str) -> Result<Self, PackageNameError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(PackageNameError::Empty);
+        }
+        if trimmed == "." || trimmed == ".." {
+            return Err(PackageNameError::Invalid {
+                value: trimmed.to_owned(),
+            });
+        }
+        if !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(PackageNameError::Invalid {
+                value: trimmed.to_owned(),
+            });
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// Derives a validated [`PackageName`] from a git repository URL or path.
+    pub fn from_repo(repo: &str) -> Result<Self, PackageNameError> {
+        let trimmed = repo.trim().trim_end_matches(['/', '\\']);
+        let tail = trimmed.rsplit(['/', '\\', ':']).next().unwrap_or(trimmed);
+        let without_git = tail.strip_suffix(".git").unwrap_or(tail);
+        Self::new(without_git)
+    }
+
+    /// Returns the validated package name slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for PackageName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for PackageName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl TryFrom<&str> for PackageName {
+    type Error = PackageNameError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<String> for PackageName {
+    type Error = PackageNameError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<PackageName> for String {
+    fn from(value: PackageName) -> Self {
+        value.0
+    }
+}
+
+/// Errors produced when validating or deriving a [`PackageName`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PackageNameError {
+    /// The input was empty or derived an empty name.
+    #[error("package name cannot be empty")]
+    Empty,
+    /// The input contained disallowed characters or path segments.
+    #[error(
+        "invalid package name `{value}`: use ASCII letters, digits, `-`, `_`, or `.` (not `.` or `..`)"
+    )]
+    Invalid {
+        /// The rejected package name after trimming.
+        value: String,
+    },
+}
+
+/// One vendored skill recorded in `packages/<name>.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSkill {
+    /// Local skill directory name under `~/.zaino/skills/<name>/`.
+    pub name: String,
+    /// POSIX path inside the upstream repository (`"."` for repository root).
+    pub upstream_path: String,
+    /// License file name copied into the vendored skill directory, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_file: Option<String>,
+    /// Whether `license_file` was copied from the repository root rather than `upstream_path`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub license_from_root: bool,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes &bool"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Manifest persisted at `~/.zaino/packages/<name>.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageManifest {
+    /// Package identifier matching the manifest file stem.
+    pub name: PackageName,
+    /// Upstream git repository URL or path.
+    pub repo: String,
+    /// Tracked ref (branch or tag), if known or explicitly requested.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    /// Pinned upstream commit SHA.
+    pub commit: String,
+    /// Detected license label or file name, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Vendored skills belonging to this package.
+    #[serde(default)]
+    pub skills: Vec<PackageSkill>,
+}
+
+impl PackageManifest {
+    /// Parses and validates a [`PackageManifest`] from TOML text.
+    pub fn from_toml_str(raw: &str) -> Result<Self, PackageManifestError> {
+        let manifest: Self = toml::from_str(raw)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Serializes this manifest to pretty TOML text.
+    pub fn to_toml_string(&self) -> Result<String, PackageManifestError> {
+        self.validate()?;
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Validates manifest invariants.
+    pub fn validate(&self) -> Result<(), PackageManifestError> {
+        if self.repo.trim().is_empty() {
+            return Err(PackageManifestError::InvalidField {
+                field: "repo",
+                reason: "cannot be empty",
+            });
+        }
+        if self.commit.trim().is_empty() {
+            return Err(PackageManifestError::InvalidField {
+                field: "commit",
+                reason: "cannot be empty",
+            });
+        }
+        if self.skills.is_empty() {
+            return Err(PackageManifestError::InvalidField {
+                field: "skills",
+                reason: "must contain at least one skill",
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for skill in &self.skills {
+            if !is_safe_single_segment(&skill.name) {
+                return Err(PackageManifestError::InvalidField {
+                    field: "skills.name",
+                    reason: "must be a safe directory name",
+                });
+            }
+            if !seen.insert(skill.name.as_str()) {
+                return Err(PackageManifestError::DuplicateSkill {
+                    name: skill.name.clone(),
+                });
+            }
+            if skill.upstream_path.trim().is_empty() {
+                return Err(PackageManifestError::InvalidField {
+                    field: "skills.upstream_path",
+                    reason: "cannot be empty",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_safe_single_segment(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Errors produced when loading, parsing, or serializing package manifests.
+#[derive(Debug, Error)]
+pub enum PackageManifestError {
+    /// Invalid TOML syntax or schema.
+    #[error("invalid package manifest TOML: {0}")]
+    TomlDecode(#[from] toml::de::Error),
+    /// Serializing TOML failed.
+    #[error("failed to serialize package manifest TOML: {0}")]
+    TomlEncode(#[from] toml::ser::Error),
+    /// A manifest field failed validation.
+    #[error("invalid package manifest field `{field}`: {reason}")]
+    InvalidField {
+        /// Manifest field name.
+        field: &'static str,
+        /// Validation failure reason.
+        reason: &'static str,
+    },
+    /// Manifest listed the same local skill name twice.
+    #[error("duplicate skill `{name}` in package manifest")]
+    DuplicateSkill {
+        /// Duplicated skill name.
+        name: String,
+    },
+    /// Reading `packages/` or a manifest file failed.
+    #[error("failed to read package manifest `{path}`: {source}")]
+    Read {
+        /// Manifest or directory path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Manifest file name did not match `manifest.name`.
+    #[error("package manifest `{path}` declares name `{declared}`, expected `{expected}`")]
+    NameMismatch {
+        /// Manifest path.
+        path: PathBuf,
+        /// Name declared inside TOML.
+        declared: String,
+        /// Expected stem from filename.
+        expected: String,
+    },
+}
+
+/// Loads all `packages/*.toml` manifests from the Store in sorted package-name order.
+pub fn load_package_manifests(
+    store_root: &StoreRoot,
+) -> Result<Vec<PackageManifest>, PackageManifestError> {
+    let packages_dir = store_root.as_path().join("packages");
+    let entries = match std::fs::read_dir(&packages_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(PackageManifestError::Read {
+                path: packages_dir,
+                source,
+            });
+        }
+    };
+
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| PackageManifestError::Read {
+            path: packages_dir.clone(),
+            source,
+        })?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|source| PackageManifestError::Read {
+                path: path.clone(),
+                source,
+            })?;
+        if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("toml") {
+            files.push(path);
+        }
+    }
+    files.sort();
+
+    let mut manifests = Vec::with_capacity(files.len());
+    for path in files {
+        manifests.push(load_package_manifest_file(&path)?);
+    }
+    manifests.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(manifests)
+}
+
+/// Loads a single `packages/<name>.toml` manifest file.
+pub fn load_package_manifest_file(path: &Path) -> Result<PackageManifest, PackageManifestError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| PackageManifestError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let manifest = PackageManifest::from_toml_str(&raw)?;
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && stem != manifest.name.as_str()
+    {
+        return Err(PackageManifestError::NameMismatch {
+            path: path.to_path_buf(),
+            declared: manifest.name.as_str().to_owned(),
+            expected: stem.to_owned(),
+        });
+    }
+    Ok(manifest)
+}
+
+/// Input data for rendering one package section in `THIRD_PARTY_NOTICES.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThirdPartyNoticeEntry {
+    /// Package manifest.
+    pub manifest: PackageManifest,
+    /// Deduplicated `(label, license_text)` blocks collected from the package's skills.
+    pub license_texts: Vec<(String, String)>,
+}
+
+/// Renders `~/.zaino/THIRD_PARTY_NOTICES.md` deterministically from installed packages.
+pub fn render_third_party_notices(entries: &[ThirdPartyNoticeEntry]) -> String {
+    let mut out = String::from(
+        "# Third-Party Notices\n\nThis file is generated by `zaino-daemon package` from installed Skill packages.\n",
+    );
+
+    for entry in entries {
+        let m = &entry.manifest;
+        out.push_str("\n## ");
+        out.push_str(m.name.as_str());
+        out.push('\n');
+        out.push_str("- Repository: `");
+        out.push_str(&m.repo);
+        out.push_str("`\n");
+        if let Some(git_ref) = &m.git_ref {
+            out.push_str("- Ref: `");
+            out.push_str(git_ref);
+            out.push_str("`\n");
+        }
+        out.push_str("- Commit: `");
+        out.push_str(&m.commit);
+        out.push_str("`\n");
+        if let Some(license) = &m.license {
+            out.push_str("- License: `");
+            out.push_str(license);
+            out.push_str("`\n");
+        } else {
+            out.push_str("- License: none found\n");
+        }
+        out.push_str("- Skills: ");
+        for (idx, skill) in m.skills.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push('`');
+            out.push_str(&skill.name);
+            out.push_str("` (`");
+            out.push_str(&skill.upstream_path);
+            out.push_str("`)");
+        }
+        out.push('\n');
+
+        for (label, text) in &entry.license_texts {
+            out.push_str("\n### ");
+            out.push_str(label);
+            out.push_str("\n\n```text\n");
+            out.push_str(text.trim_end());
+            out.push_str("\n```\n");
+        }
+    }
+
+    out
+}
+
+/// Infers a short license identifier from license text, falling back to `file_name`.
+pub fn detect_license_name(text: &str, file_name: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("apache license") && lower.contains("version 2.0") {
+        return "Apache-2.0".to_owned();
+    }
+    if lower.contains("permission is hereby granted, free of charge")
+        && lower.contains("without restriction")
+    {
+        return "MIT".to_owned();
+    }
+    if lower.contains("redistribution and use in source and binary forms") {
+        if lower.contains("neither the name of") {
+            return "BSD-3-Clause".to_owned();
+        }
+        return "BSD-2-Clause".to_owned();
+    }
+    if lower.contains("mozilla public license") && lower.contains("2.0") {
+        return "MPL-2.0".to_owned();
+    }
+    if lower.contains("gnu general public license") && lower.contains("version 3") {
+        return "GPL-3.0".to_owned();
+    }
+    if lower.contains("isc license")
+        || lower.contains("permission to use, copy, modify, and/or distribute")
+    {
+        return "ISC".to_owned();
+    }
+    file_name.to_owned()
+}

@@ -6,6 +6,7 @@ mod frontmatter;
 mod machine;
 mod manifest;
 mod markdown_store;
+mod packages;
 mod secrets;
 mod store;
 mod structured_store;
@@ -27,6 +28,11 @@ pub use manifest::{
 pub use markdown_store::{
     AgentEntry, CommandEntry, MarkdownStore, RuleEntry, SkillEntry, StoreLoadError, SupportingFile,
     load_markdown_store,
+};
+pub use packages::{
+    PackageManifest, PackageManifestError, PackageName, PackageNameError, PackageSkill,
+    ThirdPartyNoticeEntry, detect_license_name, load_package_manifest_file, load_package_manifests,
+    render_third_party_notices,
 };
 pub use secrets::{
     ExpandedText, ExpansionMode, SecretError, SecretMap, SecretSource, expand_json_value,

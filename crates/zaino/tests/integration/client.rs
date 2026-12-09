@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use tempfile::TempDir;
 use zaino::daemon_client::{DaemonClient, DaemonNotification, MockDaemonClient};
-use zaino::daemon_launcher::{DaemonLaunchConfig, connect_or_launch};
+use zaino::daemon_launcher::{DaemonLaunchConfig, DaemonLaunchError, connect_or_launch};
 use zaino_protocol::{ConfigListParams, PROTOCOL_VERSION};
 
 #[test]
@@ -35,6 +35,22 @@ async fn mock_daemon_client_supports_offline_and_notifications() -> anyhow::Resu
     ));
     let notif = rx.recv().await?;
     assert!(matches!(notif, DaemonNotification::ConfigChanged(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_reports_spawn_error_when_daemon_binary_is_missing() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let config = DaemonLaunchConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        data_dir: tmp.path().to_path_buf(),
+        daemon_bin: Some(tmp.path().join("missing-zaino-daemon")),
+        startup_timeout: Duration::from_millis(50),
+        env_overrides: Vec::new(),
+    };
+
+    let result = connect_or_launch(&config).await;
+    assert!(matches!(result, Err(DaemonLaunchError::Spawn { .. })));
     Ok(())
 }
 

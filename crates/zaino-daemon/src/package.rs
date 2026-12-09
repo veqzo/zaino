@@ -695,9 +695,14 @@ fn check_upstream_ref(manifest: &PackageManifest) -> UpstreamStatus {
     match matched_sha {
         Some(sha) if sha == manifest.commit => UpstreamStatus::UpToDate,
         Some(commit) => UpstreamStatus::UpdateAvailable { commit },
-        None if is_commit_sha(target) => UpstreamStatus::PinnedToCommit,
+        None if is_fixed_revision(target) => UpstreamStatus::PinnedToCommit,
         None => UpstreamStatus::CheckFailed(format!("ref `{target}` not found on remote")),
     }
+}
+
+/// Returns whether `value` is a commit SHA or relative revision rather than a branch/tag ref.
+fn is_fixed_revision(value: &str) -> bool {
+    is_commit_sha(value) || value.contains(['~', '^']) || value.contains("@{")
 }
 
 /// Returns whether `value` looks like a full or short commit SHA.

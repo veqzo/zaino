@@ -900,3 +900,101 @@ fn package_list_matches_full_ref_name_pins_for_annotated_tags() {
         "stdout: {stdout}"
     );
 }
+
+#[test]
+fn package_list_reports_relative_revision_pin_instead_of_a_failed_upstream_check() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("relrev-list-pack");
+    fixture.write_file(
+        "skills/one/SKILL.md",
+        "---\nname: one\ndescription: One\n---\n\nv1\n",
+    );
+    fixture.commit_and_push("v1");
+    fixture.write_file(
+        "skills/one/SKILL.md",
+        "---\nname: one\ndescription: One\n---\n\nv2\n",
+    );
+    fixture.commit_and_push("v2");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg(), "--ref", "main~1"])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let list_out = daemon_cmd(&home)
+        .args(["package", "list"])
+        .output()
+        .expect("run package list");
+    assert!(
+        list_out.status.success(),
+        "stderr: {}",
+        stderr_text(&list_out)
+    );
+    let stdout = stdout_text(&list_out);
+    assert!(
+        stdout.contains("pinned to commit, no upstream ref to compare"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("upstream check failed"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn package_list_does_not_report_false_edit_for_dot_slash_license_file() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("dot-license-pack");
+    fixture.write_file("LICENSE", "MIT License\n");
+    fixture.write_file(
+        "skills/one/SKILL.md",
+        "---\nname: one\ndescription: One\n---\n\nBody\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let manifest_path = home.path().join(".zaino/packages/dot-license-pack.toml");
+    let raw = fs::read_to_string(&manifest_path).expect("read manifest");
+    let updated = raw.replace("license_file = \"LICENSE\"", "license_file = \"./LICENSE\"");
+    assert_ne!(
+        raw, updated,
+        "expected license_file = \"LICENSE\" in:\n{raw}"
+    );
+    fs::write(&manifest_path, updated).expect("write manifest");
+
+    let list_out = daemon_cmd(&home)
+        .args(["package", "list"])
+        .output()
+        .expect("run package list");
+    assert!(
+        list_out.status.success(),
+        "stderr: {}",
+        stderr_text(&list_out)
+    );
+    let stdout = stdout_text(&list_out);
+    assert!(!stdout.contains(".patch"), "stdout: {stdout}");
+    assert!(
+        !home
+            .path()
+            .join(".zaino/packages/dot-license-pack/patches/one.patch")
+            .exists()
+    );
+}

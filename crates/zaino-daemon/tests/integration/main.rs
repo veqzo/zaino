@@ -11,6 +11,7 @@ mod paths;
 mod status;
 mod structured_generate;
 mod tidy;
+mod websocket;
 
 use zaino_harness::Harness;
 use zaino_protocol::PROTOCOL_VERSION;

@@ -26,6 +26,7 @@ use crate::package::{
     list_packages, remove_package, update_packages,
 };
 use crate::paths::{DaemonPathError, DaemonPaths};
+use crate::server::{ServerError, resolve_bind_addr, run_serve};
 use crate::status::{
     EffectiveConfigRequest, LiveMcpProber, StatusError, evaluate_effective_config,
     format_effective_config,
@@ -85,6 +86,15 @@ enum Command {
         /// Probe MCP servers from untrusted Project/ancestor `.mcp.json` files.
         #[arg(long)]
         probe_project_mcp: bool,
+    },
+    /// Start the long-running WebSocket JSON-RPC 2.0 server.
+    Serve {
+        /// Optional bind address (`<ip>` or `<ip>:<port>`, defaults to `ZAINO_BIND` or `127.0.0.1:7432`).
+        #[arg(long)]
+        bind: Option<String>,
+        /// Allow binding plaintext `ws://` to a non-loopback IP (requires an SSH tunnel or TLS proxy).
+        #[arg(long)]
+        allow_remote_bind: bool,
     },
     /// Commit, pull --rebase, push, and generate native Harness Agent config.
     Sync,
@@ -174,6 +184,9 @@ pub enum DaemonError {
     /// Evaluating Effective config failed.
     #[error(transparent)]
     Status(#[from] StatusError),
+    /// WebSocket server failed to start or run.
+    #[error(transparent)]
+    Serve(#[from] ServerError),
     /// One or more structured entries failed due to missing `${VAR}` environment variables.
     #[error("generation failed for {count} entry/entries due to missing environment variables")]
     GenerateEntryFailures {
@@ -230,6 +243,15 @@ where
             probe_project_mcp,
             out,
         ),
+        Command::Serve {
+            bind,
+            allow_remote_bind,
+        } => {
+            let paths = DaemonPaths::resolve_from_env()?;
+            let bind_addr = resolve_bind_addr(bind.as_deref(), allow_remote_bind)?;
+            run_serve(paths, bind_addr)?;
+            Ok(())
+        }
         Command::Sync => run_identity_stub("sync"),
     }
 }

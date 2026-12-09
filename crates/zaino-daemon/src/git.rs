@@ -188,6 +188,106 @@ pub(crate) fn format_git_args<S: AsRef<OsStr>>(args: &[S]) -> String {
         .join(" ")
 }
 
+/// Redacts userinfo from URL- and SCP-like tokens inside free-form git stderr text.
+pub(crate) fn redact_git_text(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(redact_git_arg)
+        .collect()
+}
+
+fn join_reader(
+    handle: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+    stream: &str,
+    args_display: &str,
+) -> Result<Vec<u8>, GitError> {
+    handle
+        .join()
+        .map_err(|_| GitError::Wait {
+            args: args_display.to_owned(),
+            source: std::io::Error::other(format!("git {stream} reader thread panicked")),
+        })?
+        .map_err(|source| GitError::Wait {
+            args: args_display.to_owned(),
+            source,
+        })
+}
+
+/// Spawns a command with piped stdio, enforces `timeout`, and returns captured output.
+///
+/// Reader threads are not scoped: on timeout the child is killed and reaped, then the
+/// function returns without joining the readers. This prevents git helper processes
+/// (for example `git-remote-https` or `ssh`) that keep the pipes open from blocking a
+/// timed-out call forever.
+fn spawn_and_capture(
+    mut cmd: Command,
+    args_display: String,
+    timeout: Duration,
+) -> Result<GitOutput, GitError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(|source| GitError::Spawn {
+        args: args_display.clone(),
+        source,
+    })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            pipe.read_to_end(&mut buf)?;
+        }
+        Ok(buf)
+    });
+    let stderr_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            pipe.read_to_end(&mut buf)?;
+        }
+        Ok(buf)
+    });
+
+    let mut guard = ChildGuard::new(child);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match guard.child_mut().try_wait() {
+            Ok(Some(status)) => {
+                guard.disarm();
+                break status;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(guard);
+                    return Err(GitError::Timeout {
+                        args: args_display,
+                        timeout_secs: timeout.as_secs(),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(source) => {
+                drop(guard);
+                return Err(GitError::Wait {
+                    args: args_display,
+                    source,
+                });
+            }
+        }
+    };
+
+    let stdout = join_reader(stdout_handle, "stdout", &args_display)?;
+    let stderr = join_reader(stderr_handle, "stderr", &args_display)?;
+    Ok(GitOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Runs `git` with explicit arguments and timeout, returning raw status and output.
 pub(crate) fn run_git_raw<I, S>(
     cwd: Option<&Path>,
@@ -218,9 +318,9 @@ where
         .collect();
     let args_display = format_git_args(&arg_list);
     let allow_protocol = if allow_file {
-        "https:ssh:git:file"
+        "https:ssh:file"
     } else {
-        "https:ssh:git"
+        "https:ssh"
     };
 
     let mut cmd = Command::new("git");
@@ -233,7 +333,12 @@ where
         .env("LC_ALL", "C")
         .env("GIT_ALLOW_PROTOCOL", allow_protocol)
         .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "30")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2",
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -241,86 +346,7 @@ where
         cmd.current_dir(dir);
     }
 
-    let mut child = cmd.spawn().map_err(|source| GitError::Spawn {
-        args: args_display.clone(),
-        source,
-    })?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let mut guard = ChildGuard::new(child);
-
-    std::thread::scope(|scope| {
-        let stdout_handle = scope.spawn(move || -> std::io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stdout_pipe {
-                pipe.read_to_end(&mut buf)?;
-            }
-            Ok(buf)
-        });
-        let stderr_handle = scope.spawn(move || -> std::io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stderr_pipe {
-                pipe.read_to_end(&mut buf)?;
-            }
-            Ok(buf)
-        });
-
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            match guard.child_mut().try_wait() {
-                Ok(Some(status)) => {
-                    guard.disarm();
-                    break status;
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        drop(guard);
-                        return Err(GitError::Timeout {
-                            args: args_display,
-                            timeout_secs: timeout.as_secs(),
-                        });
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(source) => {
-                    drop(guard);
-                    return Err(GitError::Wait {
-                        args: args_display,
-                        source,
-                    });
-                }
-            }
-        };
-
-        let stdout = stdout_handle
-            .join()
-            .map_err(|_| GitError::Wait {
-                args: args_display.clone(),
-                source: std::io::Error::other("git stdout reader thread panicked"),
-            })?
-            .map_err(|source| GitError::Wait {
-                args: args_display.clone(),
-                source,
-            })?;
-
-        let stderr = stderr_handle
-            .join()
-            .map_err(|_| GitError::Wait {
-                args: args_display.clone(),
-                source: std::io::Error::other("git stderr reader thread panicked"),
-            })?
-            .map_err(|source| GitError::Wait {
-                args: args_display,
-                source,
-            })?;
-
-        Ok(GitOutput {
-            status,
-            stdout,
-            stderr,
-        })
-    })
+    spawn_and_capture(cmd, args_display, timeout)
 }
 
 /// Runs `git` with [`DEFAULT_GIT_TIMEOUT`] and requires a zero exit status.
@@ -354,7 +380,7 @@ where
             .status
             .code()
             .map_or_else(|| "signal".to_owned(), |c| c.to_string());
-        let stderr = output.stderr_lossy().trim().to_owned();
+        let stderr = redact_git_text(output.stderr_lossy().trim());
         return Err(GitError::CommandFailed {
             args: args_display,
             code,
@@ -383,6 +409,47 @@ mod tests {
             "***@example.test:org/repo.git"
         );
         assert_eq!(redact_git_arg("/tmp/local/repo.git"), "/tmp/local/repo.git");
+    }
+
+    #[test]
+    fn redact_git_text_masks_userinfo_in_free_form_stderr() {
+        let text = "fatal: unable to access 'https://user:secret@example.test/repo.git/': host\n\
+                    remote: user:secret@example.test:org/repo.git\n";
+
+        let redacted = redact_git_text(text);
+
+        assert!(!redacted.contains("secret"), "secret leaked: {redacted}");
+        assert!(
+            redacted.contains("https://***@example.test/repo.git/"),
+            "URL userinfo was not redacted: {redacted}"
+        );
+        assert!(
+            redacted.contains("***@example.test:org/repo.git"),
+            "SCP userinfo was not redacted: {redacted}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_and_capture_times_out_when_grandchild_holds_pipes() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let result = spawn_and_capture(cmd, "test".to_owned(), Duration::from_millis(200));
+
+        assert!(
+            matches!(result, Err(GitError::Timeout { .. })),
+            "expected timeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -165,7 +165,8 @@ pub struct LocalSettings {
 impl LocalSettings {
     /// Parses and validates [`LocalSettings`] from TOML text.
     pub fn from_toml_str(input: &str) -> Result<Self, LocalSettingsError> {
-        let mut settings: Self = toml::from_str(input)?;
+        let mut settings: Self =
+            toml::from_str(input).map_err(|err| LocalSettingsError::Deserialize(Box::new(err)))?;
         if let Some(remote) = &settings.remote {
             settings.remote = Some(validate_remote_url(remote)?);
         }
@@ -183,7 +184,7 @@ impl LocalSettings {
 pub enum LocalSettingsError {
     /// TOML parsing or field validation failed.
     #[error("failed to parse local settings TOML: {0}")]
-    Deserialize(#[from] toml::de::Error),
+    Deserialize(#[source] Box<toml::de::Error>),
     /// TOML serialization failed.
     #[error("failed to serialize local settings TOML: {0}")]
     Serialize(#[from] toml::ser::Error),

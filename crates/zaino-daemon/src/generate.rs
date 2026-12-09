@@ -84,7 +84,7 @@ pub struct GenerateReport {
 pub enum GenerateError {
     /// Loading Markdown or structured TOML entries from `~/.zaino` failed.
     #[error(transparent)]
-    LoadStore(#[from] StoreLoadError),
+    LoadStore(Box<StoreLoadError>),
     /// Reading the Machine-local `.env` file failed.
     #[error("failed to read local .env file `{path}`: {source}")]
     ReadDotenv {
@@ -193,6 +193,12 @@ pub enum GenerateError {
     /// Detecting or resolving Drift failed.
     #[error(transparent)]
     Drift(#[from] DriftError),
+}
+
+impl From<StoreLoadError> for GenerateError {
+    fn from(source: StoreLoadError) -> Self {
+        Self::LoadStore(Box::new(source))
+    }
 }
 
 struct PreparedJsonPatch {

@@ -1,4 +1,5 @@
 mod cli;
+mod drift;
 mod generate;
 mod identity;
 mod import;

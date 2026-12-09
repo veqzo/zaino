@@ -19,6 +19,7 @@ use zaino_harness::{
     JsonMergeError, PlannedFile, PlannedJsonPatch, native_cleanup_boundaries,
 };
 
+use crate::drift::DriftError;
 use crate::paths::{DaemonPaths, create_private_dir_all};
 
 use atomic_write::write_bytes_atomic;
@@ -52,7 +53,14 @@ impl fmt::Display for GenerateWarning {
     }
 }
 
-/// Summary returned by [`run_generate`].
+/// Options controlling `zaino-daemon generate`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GenerateOptions {
+    /// Native target paths explicitly marked for overwrite even when drifted or unmanaged.
+    pub overwrite: Vec<PathBuf>,
+}
+
+/// Summary returned by [`run_generate`] and [`run_generate_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerateReport {
     /// Active Machine identity used for generation.
@@ -61,8 +69,10 @@ pub struct GenerateReport {
     pub written_files: Vec<PathBuf>,
     /// Standalone stale native target file paths deleted during this run.
     pub removed_files: Vec<PathBuf>,
-    /// Stale native target file paths (or partial JSON files with drifted stale keys) preserved on disk.
+    /// Native target file paths (active or stale) skipped because local edits drifted.
     pub skipped_drifted: Vec<PathBuf>,
+    /// Existing native target file paths skipped because they are unmanaged by Zaino.
+    pub skipped_unmanaged: Vec<PathBuf>,
     /// Non-fatal generation warnings (for example `.env` permissions, `agy` budget, or skipped `sse` MCP).
     pub warnings: Vec<GenerateWarning>,
     /// Per-entry `${VAR}` errors that prevented generating those specific entries.
@@ -180,6 +190,9 @@ pub enum GenerateError {
         #[source]
         source: std::io::Error,
     },
+    /// Detecting or resolving Drift failed.
+    #[error(transparent)]
+    Drift(#[from] DriftError),
 }
 
 struct PreparedJsonPatch {
@@ -204,6 +217,7 @@ enum PreparedStaleAction {
         path: PathBuf,
         old_entry: ManifestEntry,
         errored_sections: BTreeSet<String>,
+        force: bool,
     },
     DeleteStandalone {
         path: PathBuf,
@@ -215,6 +229,8 @@ struct PreparedRun {
     patches: Vec<PreparedJsonPatch>,
     stale_actions: Vec<PreparedStaleAction>,
     aliased_old_paths: BTreeMap<PathBuf, Vec<PathBuf>>,
+    skipped_drifted: Vec<PathBuf>,
+    skipped_unmanaged: Vec<PathBuf>,
     warnings: Vec<GenerateWarning>,
     entry_errors: Vec<EntryGenerationError>,
 }
@@ -225,10 +241,20 @@ pub fn run_generate(
     paths: &DaemonPaths,
     machine: &MachineName,
 ) -> Result<GenerateReport, GenerateError> {
+    run_generate_with_options(paths, machine, &GenerateOptions::default())
+}
+
+/// Loads `~/.zaino` and secrets, applies Drift/Unmanaged guards and `--overwrite` overrides,
+/// writes outputs, and persists the state manifest.
+pub fn run_generate_with_options(
+    paths: &DaemonPaths,
+    machine: &MachineName,
+    options: &GenerateOptions,
+) -> Result<GenerateReport, GenerateError> {
     let manifest_path = paths.state_manifest_path();
     let previous = load_manifest(&manifest_path)?;
     let boundaries = native_cleanup_boundaries(paths.home_dir());
-    let prepared = prepare_run(paths, machine, previous.as_ref(), &boundaries)?;
+    let prepared = prepare_run(paths, machine, previous.as_ref(), &boundaries, options)?;
 
     let mut committed_manifest = previous.unwrap_or_else(|| StateManifest::new(machine.clone()));
     committed_manifest.machine = machine.clone();

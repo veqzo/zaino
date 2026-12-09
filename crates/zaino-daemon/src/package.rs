@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use thiserror::Error;
 use zaino_config::{
     PackageManifest, PackageManifestError, PackageName, PackageNameError, PackageSkill, StoreRoot,
-    ThirdPartyNoticeEntry, load_package_manifest_file, load_package_manifests,
-    render_third_party_notices,
+    ThirdPartyNoticeEntry, is_safe_single_segment, load_package_manifest_file,
+    load_package_manifests, render_third_party_notices,
 };
 use zaino_harness::FilePermissions;
 
@@ -244,6 +244,13 @@ pub fn add_package(
 
     let mut seen_names = BTreeSet::new();
     for skill in &selected {
+        if !is_safe_single_segment(&skill.local_name) {
+            return Err(PackageManifestError::InvalidField {
+                field: "skills.name",
+                reason: "must be a safe directory name",
+            }
+            .into());
+        }
         if !seen_names.insert(skill.local_name.as_str()) {
             return Err(PackageError::DuplicateSkillName {
                 skill: skill.local_name.clone(),

@@ -753,3 +753,38 @@ fn package_update_modify_delete_conflicts_abort_by_default_and_report_kept_side_
         "upstream edit\n"
     );
 }
+
+#[test]
+fn package_add_rejects_unsafe_skill_name_before_writing_any_skill() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("badname-pack");
+    fixture.write_file(
+        "skills/aaa-good/SKILL.md",
+        "---\nname: good\ndescription: Good\n---\n\nBody\n",
+    );
+    fixture.write_file(
+        "skills/bad name/SKILL.md",
+        "---\nname: bad\ndescription: Bad\n---\n\nBody\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(!out.status.success());
+    assert!(
+        stderr_text(&out).contains("safe directory name"),
+        "stderr: {}",
+        stderr_text(&out)
+    );
+
+    let store = home.path().join(".zaino");
+    assert!(
+        !store.join("skills/aaa-good").exists(),
+        "no orphan skill dir"
+    );
+    assert!(!store.join("packages/badname-pack.toml").exists());
+}

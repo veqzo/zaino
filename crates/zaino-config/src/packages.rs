@@ -221,7 +221,8 @@ fn is_relative_normal_path(path: &str) -> bool {
             .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
-fn is_safe_single_segment(name: &str) -> bool {
+/// Returns whether `name` is a single safe directory name (no separators, no `..`).
+pub fn is_safe_single_segment(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."

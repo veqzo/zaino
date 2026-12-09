@@ -83,9 +83,17 @@ fn symlink_inside_store_fails_without_copying_target() {
     );
 }
 
+fn is_case_insensitive(dir: &Path) -> bool {
+    fs::write(dir.join("CaseProbe"), b"").is_ok() && dir.join("caseprobe").exists()
+}
+
 #[test]
 fn case_only_rename_preserves_new_file_on_host_filesystem() {
     let tmp = TempDir::new().expect("create temp dir");
+    if !is_case_insensitive(tmp.path()) {
+        // Case-sensitive hosts (Linux) treat Style.md and style.md as different files.
+        return;
+    }
     let init_out = daemon_cmd(&tmp)
         .args(["init", "--machine", "workstation"])
         .output()

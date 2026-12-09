@@ -402,12 +402,29 @@ fn restore_pre_sync_head(store_root: &Path, pre_sync_head: Option<&str>) -> Resu
     if let Some(sha) = pre_sync_head {
         run_git(Some(store_root), ["reset", "--mixed", sha])?;
     } else {
-        let _ = run_git_raw(
-            Some(store_root),
-            ["update-ref", "-d", "HEAD"],
-            DEFAULT_GIT_TIMEOUT,
-        )?;
+        run_git(Some(store_root), ["update-ref", "-d", "HEAD"])?;
         run_git(Some(store_root), ["read-tree", "--empty"])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn restore_pre_sync_head_reports_failed_unborn_head_deletion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        run_git(Some(tmp.path()), ["init"])?;
+        // An existing lock file makes `git update-ref -d HEAD` exit non-zero.
+        fs::write(tmp.path().join(".git").join("HEAD.lock"), b"locked")?;
+
+        let result = restore_pre_sync_head(tmp.path(), None);
+
+        assert!(matches!(result, Err(GitError::CommandFailed { .. })));
+        Ok(())
+    }
 }

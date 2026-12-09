@@ -2,24 +2,35 @@
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 use zaino_config::{
     LocalSettings, MachineName, MachineNameError, RemoteUrlError, StoreError, init_store,
     validate_remote_url,
 };
+use zaino_harness::Harness;
 
-use crate::generate::{GenerateError, GenerateReport, run_generate};
+use crate::generate::{GenerateError, GenerateOptions, GenerateReport, run_generate_with_options};
 use crate::identity::{
     MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
     save_local_settings,
+};
+use crate::import::{
+    ImportError, NonInteractiveSecretPrompter, TerminalSecretPrompter, import_path,
+    run_import_with_options,
 };
 use crate::package::{
     PackageAddOptions, PackageError, PackageUpdateOptions, UpstreamStatus, add_package,
     list_packages, remove_package, update_packages,
 };
 use crate::paths::{DaemonPathError, DaemonPaths};
+use crate::server::{ServerError, resolve_bind_addr, run_serve};
+use crate::status::{
+    EffectiveConfigRequest, LiveMcpProber, StatusError, evaluate_effective_config,
+    format_effective_config,
+};
 use crate::sync::{SyncError, run_sync};
 
 #[derive(Debug, Parser)]
@@ -41,15 +52,68 @@ enum Command {
         remote: Option<String>,
     },
     /// Generate native Harness Agent config from the Store.
-    Generate,
+    Generate {
+        /// Overwrite drifted or unmanaged native target file(s) with the Store version.
+        #[arg(long = "overwrite", value_name = "PATH")]
+        overwrite: Vec<PathBuf>,
+    },
+    /// Import existing native Claude Code and `agy` Agent config into the Store.
+    Import {
+        /// Optional path to a single native file to import into the Store.
+        path: Option<PathBuf>,
+        /// Skip interactive secret confirmation prompts (omits detected secrets safely).
+        #[arg(long)]
+        non_interactive: bool,
+        /// Overwrite existing Store files that differ from imported native configs.
+        #[arg(long)]
+        force: bool,
+    },
     /// Manage vendored Skill packages in the Store.
     Package {
         /// Skill package subcommand.
         #[command(subcommand)]
         command: PackageCommand,
     },
+    /// Inspect Effective config for a directory and Harness.
+    Status {
+        /// Target directory to inspect.
+        dir: PathBuf,
+        /// Target Harness (`claude` or `agy`).
+        #[arg(long, value_enum)]
+        harness: HarnessArg,
+        /// Optional Role identifier for Role preview.
+        #[arg(long)]
+        role: Option<String>,
+        /// Probe MCP servers from untrusted Project/ancestor `.mcp.json` files.
+        #[arg(long)]
+        probe_project_mcp: bool,
+    },
+    /// Start the long-running WebSocket JSON-RPC 2.0 server.
+    Serve {
+        /// Optional bind address (`<ip>` or `<ip>:<port>`, defaults to `ZAINO_BIND` or `127.0.0.1:7432`).
+        #[arg(long)]
+        bind: Option<String>,
+        /// Allow binding plaintext `ws://` to a non-loopback IP (requires an SSH tunnel or TLS proxy).
+        #[arg(long)]
+        allow_remote_bind: bool,
+    },
     /// Commit, pull --rebase, push, and generate native Harness Agent config.
     Sync,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum HarnessArg {
+    Claude,
+    Agy,
+}
+
+impl From<HarnessArg> for Harness {
+    fn from(value: HarnessArg) -> Self {
+        match value {
+            HarnessArg::Claude => Self::Claude,
+            HarnessArg::Agy => Self::Agy,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -112,9 +176,18 @@ pub enum DaemonError {
     /// Generating native Agent config failed.
     #[error(transparent)]
     Generate(#[from] GenerateError),
+    /// Importing native Agent config failed.
+    #[error(transparent)]
+    Import(#[from] ImportError),
     /// Skill package operation failed.
     #[error(transparent)]
     Package(#[from] PackageError),
+    /// Evaluating Effective config failed.
+    #[error(transparent)]
+    Status(#[from] StatusError),
+    /// WebSocket server failed to start or run.
+    #[error(transparent)]
+    Serve(#[from] ServerError),
     /// Synchronizing the Store across Machines failed.
     #[error(transparent)]
     Sync(#[from] SyncError),
@@ -147,8 +220,34 @@ where
 
     match cli.command {
         Command::Init { machine, remote } => run_init(&machine, remote.as_deref(), out),
-        Command::Generate => run_generate_command(out, err),
+        Command::Generate { overwrite } => run_generate_command(overwrite, out, err),
+        Command::Import {
+            path,
+            non_interactive,
+            force,
+        } => run_import_command(path.as_deref(), non_interactive, force, out, err),
         Command::Package { command } => run_package_command(command, out),
+        Command::Status {
+            dir,
+            harness,
+            role,
+            probe_project_mcp,
+        } => run_status_command(
+            &dir,
+            harness.into(),
+            role.as_deref(),
+            probe_project_mcp,
+            out,
+        ),
+        Command::Serve {
+            bind,
+            allow_remote_bind,
+        } => {
+            let paths = DaemonPaths::resolve_from_env()?;
+            let bind_addr = resolve_bind_addr(bind.as_deref(), allow_remote_bind)?;
+            run_serve(paths, bind_addr)?;
+            Ok(())
+        }
         Command::Sync => run_sync_command(out, err),
     }
 }
@@ -178,11 +277,16 @@ fn run_init(machine: &str, remote: Option<&str>, out: &mut dyn Write) -> Result<
     Ok(())
 }
 
-fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {
+fn run_generate_command(
+    overwrite: Vec<PathBuf>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DaemonError> {
     let paths = DaemonPaths::resolve_from_env()?;
     let env_machine = read_env_machine()?;
     let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
-    let report = run_generate(&paths, &resolved.name)?;
+    let options = GenerateOptions { overwrite };
+    let report = run_generate_with_options(&paths, &resolved.name, &options)?;
     write_generate_report(&report, out, err)
 }
 
@@ -233,6 +337,9 @@ fn write_generate_report(
     for path in &report.skipped_drifted {
         writeln!(out, "Skipped drifted file: {}", path.display())?;
     }
+    for path in &report.skipped_unmanaged {
+        writeln!(out, "Skipped unmanaged file: {}", path.display())?;
+    }
 
     let mut summary_parts = vec![format!("Generated {} file(s)", report.written_files.len())];
     if !report.removed_files.is_empty() {
@@ -247,6 +354,12 @@ fn write_generate_report(
             report.skipped_drifted.len()
         ));
     }
+    if !report.skipped_unmanaged.is_empty() {
+        summary_parts.push(format!(
+            "skipped {} unmanaged file(s)",
+            report.skipped_unmanaged.len()
+        ));
+    }
     writeln!(
         out,
         "{} for machine `{}`.",
@@ -258,6 +371,79 @@ fn write_generate_report(
             count: report.entry_errors.len(),
         });
     }
+    Ok(())
+}
+
+fn run_import_command(
+    path: Option<&Path>,
+    non_interactive: bool,
+    force: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DaemonError> {
+    let paths = DaemonPaths::resolve_from_env()?;
+    let report = if non_interactive {
+        let mut prompter = NonInteractiveSecretPrompter;
+        match path {
+            Some(target) => import_path(&paths, target, &mut prompter)?,
+            None => run_import_with_options(&paths, force, &mut prompter)?,
+        }
+    } else {
+        let stdin = std::io::stdin();
+        let mut stdin_lock = stdin.lock();
+        let mut prompter = TerminalSecretPrompter::new(&mut stdin_lock, err);
+        match path {
+            Some(target) => import_path(&paths, target, &mut prompter)?,
+            None => run_import_with_options(&paths, force, &mut prompter)?,
+        }
+    };
+
+    for warning in &report.warnings {
+        writeln!(err, "warning: {warning}")?;
+    }
+    for conflict in &report.conflicts {
+        writeln!(
+            err,
+            "conflict: skipped existing Store file {} (pass --force to overwrite)",
+            conflict.display()
+        )?;
+    }
+    for skipped in &report.skipped_secrets {
+        writeln!(
+            err,
+            "skipped secret field `{}` from {} (never written to Store)",
+            skipped.field_path,
+            skipped.source_path.display()
+        )?;
+    }
+
+    let mut summary = vec![format!(
+        "Imported {} file(s) into {}",
+        report.imported_files.len(),
+        paths.store_root().as_path().display()
+    )];
+    if !report.skipped_legacy_hooks.is_empty() {
+        summary.push(format!(
+            "skipped {} legacy sync hook(s)",
+            report.skipped_legacy_hooks.len()
+        ));
+    }
+    if !report.replaced_secrets.is_empty() {
+        summary.push(format!(
+            "replaced {} secret(s) with ${{VAR}}",
+            report.replaced_secrets.len()
+        ));
+    }
+    if !report.skipped_secrets.is_empty() {
+        summary.push(format!(
+            "omitted {} secret(s)",
+            report.skipped_secrets.len()
+        ));
+    }
+    if !report.conflicts.is_empty() {
+        summary.push(format!("skipped {} conflict(s)", report.conflicts.len()));
+    }
+    writeln!(out, "{}", summary.join(", "))?;
     Ok(())
 }
 
@@ -385,6 +571,32 @@ fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(
             Ok(())
         }
     }
+}
+
+fn run_status_command(
+    dir: &Path,
+    harness: Harness,
+    role: Option<&str>,
+    probe_project_mcp: bool,
+    out: &mut dyn Write,
+) -> Result<(), DaemonError> {
+    let paths = DaemonPaths::resolve_from_env()?;
+    let env_machine = read_env_machine()?;
+    let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
+    let prober = LiveMcpProber;
+    let report = evaluate_effective_config(
+        &paths,
+        &resolved.name,
+        &EffectiveConfigRequest {
+            dir,
+            harness,
+            role,
+            probe_project_mcp,
+        },
+        &prober,
+    )?;
+    format_effective_config(&report, out)?;
+    Ok(())
 }
 
 fn short_commit(commit: &str) -> &str {

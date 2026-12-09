@@ -104,20 +104,11 @@ pub enum RemoteUrlError {
     /// The remote used the unauthenticated `git://` protocol.
     #[error("insecure remote URL: `git://` is not allowed; use `https://` or `ssh://`")]
     GitProtocol,
-    /// The remote embedded a password in its userinfo.
-    #[error("remote URL embeds a password; use a git credential helper or ssh instead")]
-    EmbeddedPassword,
-}
-
-fn userinfo_has_password(raw: &str) -> bool {
-    if let Some((_, rest)) = raw.split_once("://") {
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        return rest[..authority_end]
-            .rsplit_once('@')
-            .is_some_and(|(userinfo, _)| userinfo.contains(':'));
-    }
-    raw.rsplit_once('@')
-        .is_some_and(|(userinfo, host)| host.contains(':') && userinfo.contains(':'))
+    /// The remote URL embedded credentials (`user:pass@` or HTTP(S) userinfo).
+    #[error(
+        "remote URL must not contain embedded credentials; configure a git credential helper instead"
+    )]
+    EmbeddedCredentials,
 }
 
 /// Validates and trims a Store git remote URL or path.
@@ -137,8 +128,8 @@ pub fn validate_remote_url(raw: &str) -> Result<String, RemoteUrlError> {
     if trimmed.to_ascii_lowercase().starts_with("git://") {
         return Err(RemoteUrlError::GitProtocol);
     }
-    if userinfo_has_password(trimmed) {
-        return Err(RemoteUrlError::EmbeddedPassword);
+    if crate::packages::has_embedded_repo_credentials(trimmed) {
+        return Err(RemoteUrlError::EmbeddedCredentials);
     }
     Ok(trimmed.to_owned())
 }

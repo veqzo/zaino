@@ -10,11 +10,15 @@ use zaino_harness::{
     apply_standalone_json_carryover, clean_stale_json_sections, plan_generation,
 };
 
+use crate::drift::{
+    PlannedFileDecision, PlannedPatchDecision, check_planned_file, check_planned_patch,
+    matches_overwrite_target,
+};
 use crate::paths::{DaemonPaths, is_strictly_within, paths_lexically_equal};
 
 use super::{
-    GenerateError, GenerateWarning, PreparedJsonPatch, PreparedRun, PreparedStaleAction,
-    canonicalize_if_exists, read_optional_bytes,
+    GenerateError, GenerateOptions, GenerateWarning, PreparedJsonPatch, PreparedRun,
+    PreparedStaleAction, canonicalize_if_exists, read_optional_bytes,
 };
 
 pub(super) fn prepare_run(
@@ -22,6 +26,7 @@ pub(super) fn prepare_run(
     machine: &zaino_config::MachineName,
     previous: Option<&StateManifest>,
     boundaries: &[PathBuf],
+    options: &GenerateOptions,
 ) -> Result<PreparedRun, GenerateError> {
     let store = load_store(paths.store_root())?;
     let (secrets, mut warnings) = load_secrets(paths)?;
@@ -77,9 +82,36 @@ pub(super) fn prepare_run(
     }
 
     let empty_errored_sections = BTreeSet::new();
+    let mut skipped_drifted = Vec::new();
+    let mut skipped_unmanaged = Vec::new();
+    let mut files = Vec::with_capacity(plan.files.len());
+    for file in plan.files {
+        match check_planned_file(&file.target_path, previous, &options.overwrite)? {
+            PlannedFileDecision::Write => files.push(file),
+            PlannedFileDecision::SkipDrifted => skipped_drifted.push(file.target_path),
+            PlannedFileDecision::SkipUnmanaged => skipped_unmanaged.push(file.target_path),
+        }
+    }
+
     let mut patches = Vec::with_capacity(plan.json_patches.len());
     for patch in plan.json_patches {
         let prev_entry = previous.and_then(|prev| prev.entries.get(&patch.target_path));
+        match check_planned_patch(
+            &patch.target_path,
+            &patch.sections,
+            prev_entry,
+            &options.overwrite,
+        )? {
+            PlannedPatchDecision::Apply => {}
+            PlannedPatchDecision::SkipDrifted => {
+                skipped_drifted.push(patch.target_path);
+                continue;
+            }
+            PlannedPatchDecision::SkipUnmanaged => {
+                skipped_unmanaged.push(patch.target_path);
+                continue;
+            }
+        }
         let errored_sections = plan
             .errored_json_sections
             .get(&patch.target_path)
@@ -121,6 +153,7 @@ pub(super) fn prepare_run(
                 });
                 continue;
             }
+            let force_overwrite = matches_overwrite_target(old_path, &options.overwrite)?;
             if old_entry.is_partial_json() {
                 let Some(existing) = read_optional_bytes(old_path)? else {
                     stale_actions.push(PreparedStaleAction::DropMissing {
@@ -138,6 +171,7 @@ pub(super) fn prepare_run(
                     path: old_path.clone(),
                     old_entry: old_entry.clone(),
                     errored_sections: errored_sections.clone(),
+                    force: force_overwrite,
                 });
                 continue;
             }
@@ -157,7 +191,7 @@ pub(super) fn prepare_run(
                     });
                 }
             };
-            if sha256_hex(&current_bytes) == old_entry.content_hash {
+            if sha256_hex(&current_bytes) == old_entry.content_hash || force_overwrite {
                 stale_actions.push(PreparedStaleAction::DeleteStandalone {
                     path: old_path.clone(),
                 });
@@ -172,10 +206,12 @@ pub(super) fn prepare_run(
     }
 
     Ok(PreparedRun {
-        files: plan.files,
+        files,
         patches,
         stale_actions,
         aliased_old_paths,
+        skipped_drifted,
+        skipped_unmanaged,
         warnings,
         entry_errors: plan.entry_errors,
     })

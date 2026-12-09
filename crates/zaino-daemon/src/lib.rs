@@ -1,32 +1,54 @@
 //! Zaino Daemon library and CLI orchestration.
 
 mod cli;
+mod drift;
 mod generate;
 mod git;
 mod identity;
+mod import;
 mod package;
 mod paths;
+mod server;
+mod status;
 mod sync;
 
 use zaino_harness::Harness;
 use zaino_protocol::ProtocolVersion;
 
 pub use cli::{DaemonError, run_cli};
-pub use generate::{GenerateError, GenerateReport, GenerateWarning, run_generate};
+pub use drift::{DriftError, DriftReport, NativeDriftState, NativeFileStatus, detect_drift};
+pub use generate::{
+    GenerateError, GenerateOptions, GenerateReport, GenerateWarning, run_generate,
+    run_generate_with_options,
+};
 pub use identity::{
-    MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
-    save_local_settings,
+    DaemonPreferences, MachineIdentityError, load_local_settings, load_preferences,
+    read_env_machine, resolve_machine_identity, save_local_settings, save_preferences,
+};
+pub use import::{
+    ImportError, ImportReport, NonInteractiveSecretPrompter, ReplacedSecret, SecretCandidate,
+    SecretDecision, SecretPrompter, SkippedSecret, TerminalSecretPrompter, import_path, run_import,
+    run_import_with_options,
 };
 pub use package::{
-    PackageAddOptions, PackageAddReport, PackageError, PackageListEntry, PackageRemoveReport,
-    PackageSkillPatch, PackageUpdateOptions, PackageUpdateOutcome, PackageUpdateReport,
-    UpstreamStatus, add_package, list_packages, remove_package, update_packages,
+    DiscoveredSkillInfo, PackageAddOptions, PackageAddReport, PackageDiscoverReport, PackageError,
+    PackageListEntry, PackageRemoveReport, PackageSkillPatch, PackageUpdateOptions,
+    PackageUpdateOutcome, PackageUpdateReport, UpstreamStatus, add_package, discover_package,
+    list_packages, remove_package, update_packages,
 };
 pub use paths::{
-    DaemonPathError, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
-    ENV_STORE_DIR, PathOverrides,
+    DEFAULT_DAEMON_PORT, DaemonPathError, DaemonPaths, ENV_BIND, ENV_CONFIG_DIR, ENV_DATA_DIR,
+    ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, PathOverrides,
 };
-pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync};
+pub use server::{
+    ServeConfig, ServeHandle, ServerError, resolve_bind_addr, run_serve, start_server,
+};
+pub use status::{
+    ConfigCategory, EffectiveConfigReport, EffectiveConfigRequest, EffectiveConfigRow, ItemSource,
+    LiveMcpProber, LoadTiming, McpProbeTarget, McpProber, StatusError, TokenEstimate,
+    evaluate_effective_config, format_effective_config,
+};
+pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync, run_sync_rpc, sync_status};
 
 /// Returns the wire protocol version spoken by the Daemon.
 pub const fn protocol_version() -> ProtocolVersion {

@@ -11,7 +11,10 @@ mod secrets;
 mod store;
 mod structured_store;
 
-pub use conditionals::{ConditionContext, ConditionKind, ConditionalError, evaluate_conditionals};
+pub use conditionals::{
+    ConditionContext, ConditionKind, ConditionalError, convert_legacy_conditionals,
+    evaluate_conditionals,
+};
 pub use dotenv::{DotenvError, parse_dotenv};
 pub use frontmatter::{
     Frontmatter, FrontmatterError, MarkdownDocument, ROUTING_KEYS, RoutingFilter, estimate_tokens,
@@ -36,13 +39,16 @@ pub use packages::{
     render_third_party_notices,
 };
 pub use secrets::{
-    ExpandedText, ExpansionMode, SecretError, SecretMap, SecretSource, expand_json_value,
-    expand_str, is_valid_var_name, push_unique_var_names, scan_var_names,
+    DetectedSecret, ExpandedText, ExpansionMode, SecretError, SecretMap, SecretSource,
+    detect_secret_value, expand_json_value, expand_str, is_only_var_refs, is_secret_key_name,
+    is_secret_value_pattern, is_valid_var_name, push_unique_var_names, redact_secret_preview,
+    replace_secret_with_var, scan_var_names, suggest_var_name,
 };
 pub use store::{STORE_SUBDIRS, StoreError, StoreInitReport, StoreRoot, init_store};
 pub use structured_store::{
-    HookCommand, HookEntry, HookEvent, HookMatcher, HookTool, MachineSettingsOverride,
-    McpServerConfig, McpServerEntry, McpTransport, PolicyEntry, PolicyMode, ResolvedPolicy,
-    ResolvedSettings, ScriptHookCommand, StoreSettings, StoreSnapshot, StructuredStore,
-    StructuredStoreError, builtin_policies, load_store, load_structured_store,
+    HookCommand, HookEntry, HookEvent, HookMatcher, HookTool, LineupEntry, LineupRoleAssignment,
+    MachineSettingsOverride, McpServerConfig, McpServerEntry, McpTransport, PolicyEntry,
+    PolicyMode, ResolvedPolicy, ResolvedSettings, RoleEntry, ScriptHookCommand, SkillsMode,
+    StoreSettings, StoreSnapshot, StructuredStore, StructuredStoreError, builtin_policies,
+    load_store, load_structured_store,
 };

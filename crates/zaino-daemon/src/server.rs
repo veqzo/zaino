@@ -1,0 +1,457 @@
+//! WebSocket JSON-RPC 2.0 server (`zaino-daemon serve`).
+
+mod auth;
+mod handlers;
+mod handshake;
+mod watcher;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use thiserror::Error;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, broadcast};
+use tokio_tungstenite::accept_hdr_async_with_config;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_util::sync::CancellationToken;
+use zaino_protocol::{
+    JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
+    RequestId,
+};
+
+use crate::paths::{DEFAULT_DAEMON_PORT, DaemonPaths, ENV_BIND};
+
+use auth::AuthToken;
+use handlers::{ServerState, dispatch_request};
+use handshake::validate_upgrade_request;
+use watcher::spawn_watcher;
+
+const NOTIFICATION_CHANNEL_CAPACITY: usize = 128;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+
+/// Errors produced when starting or running the Daemon WebSocket server.
+#[derive(Debug, Error)]
+pub enum ServerError {
+    /// Failed to parse `ZAINO_BIND` or `--bind` address.
+    #[error("invalid bind address `{raw}`: expected `<ip>` or `<ip>:<port>`")]
+    InvalidBindAddress {
+        /// Raw bind string.
+        raw: String,
+    },
+    /// Failed to obtain OS cryptographic randomness for the auth token.
+    #[error("failed to generate WebSocket auth token: {detail}")]
+    TokenEntropy {
+        /// Underlying RNG error description.
+        detail: String,
+    },
+    /// Failed to write the Daemon auth token file.
+    #[error("failed to write auth token file `{path}`: {source}")]
+    WriteToken {
+        /// Token file path.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Failed to bind the TCP listener.
+    #[error("failed to bind WebSocket listener on `{addr}`: {source}")]
+    Bind {
+        /// Target socket address.
+        addr: SocketAddr,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Refused to bind plaintext `ws://` on a non-loopback address without opt-in.
+    #[error(
+        "refusing to bind plaintext ws:// on non-loopback address `{addr}` without `--allow-remote-bind`"
+    )]
+    RemoteBindDisallowed {
+        /// Rejected non-loopback socket address.
+        addr: SocketAddr,
+    },
+    /// Failed to initialize the Tokio runtime.
+    #[error("failed to start async runtime: {0}")]
+    Runtime(#[source] std::io::Error),
+}
+
+/// Configuration for [`start_server`].
+#[derive(Debug, Clone)]
+pub struct ServeConfig {
+    /// Resolved Daemon Store and OS directories.
+    pub paths: DaemonPaths,
+    /// Socket address to bind (`127.0.0.1:7432` by default, or `:0` in tests).
+    pub bind_addr: SocketAddr,
+    /// Cancellation token used to trigger graceful shutdown.
+    pub shutdown: CancellationToken,
+}
+
+/// Running WebSocket server handle.
+pub struct ServeHandle {
+    /// Actual bound socket address (useful when binding to port `0`).
+    pub local_addr: SocketAddr,
+    /// Path to the `0600` authentication token file.
+    pub token_path: PathBuf,
+    /// Cancellation token that stops the server when cancelled.
+    pub shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ServeHandle {
+    /// Signals shutdown and waits for the server task to exit.
+    pub async fn shutdown(self) {
+        self.shutdown.cancel();
+        if let Err(err) = self.task.await {
+            tracing::debug!(?err, "server task ended with join error");
+        }
+    }
+}
+
+/// Resolves the WebSocket bind address from `--bind`, `ZAINO_BIND`, or `127.0.0.1:7432`.
+///
+/// Non-loopback addresses are rejected unless `allow_remote_bind` (`--allow-remote-bind`) is set,
+/// because `ws://` is plaintext and requires an SSH tunnel or TLS-terminating proxy.
+pub fn resolve_bind_addr(
+    cli_bind: Option<&str>,
+    allow_remote_bind: bool,
+) -> Result<SocketAddr, ServerError> {
+    let env_bind = match cli_bind {
+        Some(_) => None,
+        None => std::env::var(ENV_BIND).ok(),
+    };
+    let raw_opt = cli_bind.or(env_bind.as_deref());
+
+    let addr = match raw_opt {
+        None => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_DAEMON_PORT),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidBindAddress {
+                    raw: raw.to_owned(),
+                });
+            }
+            if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+                sock
+            } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                SocketAddr::new(ip, DEFAULT_DAEMON_PORT)
+            } else {
+                return Err(ServerError::InvalidBindAddress {
+                    raw: raw.to_owned(),
+                });
+            }
+        }
+    };
+
+    if !addr.ip().is_loopback() {
+        if !allow_remote_bind {
+            return Err(ServerError::RemoteBindDisallowed { addr });
+        }
+        tracing::warn!(
+            %addr,
+            "binding plaintext ws:// on non-loopback address; an SSH tunnel or TLS-terminating proxy is required"
+        );
+    }
+
+    Ok(addr)
+}
+
+/// Starts the WebSocket JSON-RPC server in the current Tokio runtime.
+pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerError> {
+    let listener = TcpListener::bind(config.bind_addr)
+        .await
+        .map_err(|source| ServerError::Bind {
+            addr: config.bind_addr,
+            source,
+        })?;
+    let local_addr = listener.local_addr().map_err(|source| ServerError::Bind {
+        addr: config.bind_addr,
+        source,
+    })?;
+
+    let token = AuthToken::generate_and_persist(&config.paths)?;
+    let token_path = config.paths.auth_token_path();
+
+    let (notif_tx, _) = broadcast::channel::<JsonRpcNotification>(NOTIFICATION_CHANNEL_CAPACITY);
+    let state = ServerState {
+        paths: config.paths.clone(),
+        notifications: notif_tx.clone(),
+        shutdown: config.shutdown.clone(),
+        mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+    };
+
+    let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone());
+    let shutdown = config.shutdown.clone();
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+
+    let task = tokio::spawn(async move {
+        let mut conn_tasks = tokio::task::JoinSet::new();
+        loop {
+            while let Some(res) = conn_tasks.try_join_next() {
+                if let Err(err) = res {
+                    tracing::debug!(?err, "connection task ended with join error");
+                }
+            }
+
+            let permit = tokio::select! {
+                () = shutdown.cancelled() => break,
+                permit = conn_semaphore.clone().acquire_owned() => match permit {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            };
+
+            tokio::select! {
+                () = shutdown.cancelled() => {
+                    drop(permit);
+                    break;
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _peer)) => {
+                            let conn_state = state.clone();
+                            let conn_token = token.clone();
+                            let conn_shutdown = shutdown.child_token();
+                            conn_tasks.spawn(async move {
+                                let _permit = permit;
+                                handle_connection(
+                                    stream,
+                                    local_addr,
+                                    conn_token,
+                                    conn_state,
+                                    conn_shutdown,
+                                )
+                                .await;
+                            });
+                        }
+                        Err(err) => {
+                            drop(permit);
+                            tracing::warn!(?err, "WebSocket TCP accept failed");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Wait for connection tasks and watcher to finish cleanly.
+        while conn_tasks.join_next().await.is_some() {}
+        if let Err(err) = watcher_task.await {
+            tracing::debug!(?err, "watcher task ended with join error");
+        }
+    });
+
+    Ok(ServeHandle {
+        local_addr,
+        token_path,
+        shutdown: config.shutdown,
+        task,
+    })
+}
+
+/// Runs `zaino-daemon serve` synchronously until `Ctrl+C` or `daemon.restart`.
+pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), ServerError> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(ServerError::Runtime)?;
+
+    runtime.block_on(async move {
+        let shutdown = CancellationToken::new();
+        let handle = start_server(ServeConfig {
+            paths,
+            bind_addr,
+            shutdown: shutdown.clone(),
+        })
+        .await?;
+
+        tracing::info!(addr = %handle.local_addr, "zaino-daemon WebSocket server listening");
+
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            ctrl_c = tokio::signal::ctrl_c() => {
+                if let Err(err) = ctrl_c {
+                    tracing::warn!(?err, "failed to listen for ctrl_c");
+                }
+                shutdown.cancel();
+            }
+        }
+
+        handle.shutdown().await;
+        Ok(())
+    })
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    local_addr: SocketAddr,
+    token: AuthToken,
+    state: ServerState,
+    shutdown: CancellationToken,
+) {
+    let mut ws_config = WebSocketConfig::default();
+    ws_config.max_message_size = Some(MAX_FRAME_SIZE_BYTES);
+    ws_config.max_frame_size = Some(MAX_FRAME_SIZE_BYTES);
+
+    let expected_port = local_addr.port();
+    let bind_ip = local_addr.ip();
+
+    let handshake_fut = accept_hdr_async_with_config(
+        stream,
+        |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
+            validate_upgrade_request(req, expected_port, bind_ip, &token)?;
+            Ok(res)
+        },
+        Some(ws_config),
+    );
+
+    let ws_stream = tokio::select! {
+        () = shutdown.cancelled() => return,
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_fut) => match res {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(err)) => {
+                tracing::debug!(?err, "rejected WebSocket upgrade");
+                return;
+            }
+            Err(_elapsed) => {
+                tracing::debug!("WebSocket upgrade timed out");
+                return;
+            }
+        }
+    };
+
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    let mut notif_rx = state.notifications.subscribe();
+    let mut initialized = false;
+
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => {
+                drop(ws_tx.send(Message::Close(None)).await);
+                break;
+            }
+            maybe_msg = ws_rx.next() => {
+                let Some(msg_res) = maybe_msg else { break };
+                let msg = match msg_res {
+                    Ok(m) => m,
+                    Err(err) => {
+                        tracing::debug!(?err, "WebSocket read error");
+                        break;
+                    }
+                };
+
+                match msg {
+                    Message::Text(text) => {
+                        let resp_opt = tokio::select! {
+                            () = shutdown.cancelled() => {
+                                drop(ws_tx.send(Message::Close(None)).await);
+                                break;
+                            }
+                            resp = process_text_frame(&state, &mut initialized, text.as_ref()) => resp,
+                        };
+                        if let Some(resp) = resp_opt
+                            && let Ok(encoded) = serde_json::to_string(&resp)
+                            && ws_tx.send(Message::Text(encoded.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Message::Binary(_) => {
+                        let resp = JsonRpcResponse::err(
+                            None,
+                            JsonRpcError::invalid_request("binary WebSocket frames are not supported"),
+                        );
+                        if let Ok(encoded) = serde_json::to_string(&resp)
+                            && ws_tx.send(Message::Text(encoded.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Pong(_) | Message::Frame(_) => {}
+                    Message::Close(_) => {
+                        drop(ws_tx.send(Message::Close(None)).await);
+                        break;
+                    }
+                }
+            }
+            notif_res = notif_rx.recv() => {
+                match notif_res {
+                    Ok(notif) if initialized => {
+                        if let Ok(encoded) = serde_json::to_string(&notif)
+                            && ws_tx.send(Message::Text(encoded.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "notification receiver lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn process_text_frame(
+    state: &ServerState,
+    initialized: &mut bool,
+    raw: &str,
+) -> Option<JsonRpcResponse> {
+    if raw.len() > MAX_FRAME_SIZE_BYTES {
+        return Some(JsonRpcResponse::err(
+            None,
+            JsonRpcError::invalid_request("request exceeds maximum frame size"),
+        ));
+    }
+
+    let value: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(val) => val,
+        Err(err) => {
+            return Some(JsonRpcResponse::err(
+                None,
+                JsonRpcError::parse_error(format!("invalid JSON: {err}")),
+            ));
+        }
+    };
+
+    let Some(obj) = value.as_object() else {
+        return Some(JsonRpcResponse::err(
+            None,
+            JsonRpcError::invalid_request("JSON-RPC request must be a JSON object"),
+        ));
+    };
+
+    if matches!(obj.get("id"), Some(serde_json::Value::Null)) {
+        return Some(JsonRpcResponse::err(
+            None,
+            JsonRpcError::invalid_request("request `id` must not be null"),
+        ));
+    }
+
+    let fallback_id = obj
+        .get("id")
+        .and_then(|v| serde_json::from_value::<RequestId>(v.clone()).ok());
+
+    let req: JsonRpcRequest = match serde_json::from_value(value) {
+        Ok(req) => req,
+        Err(err) => {
+            return Some(JsonRpcResponse::err(
+                fallback_id,
+                JsonRpcError::invalid_request(format!("invalid JSON-RPC 2.0 request: {err}")),
+            ));
+        }
+    };
+
+    dispatch_request(state, initialized, req).await
+}

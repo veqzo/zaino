@@ -6,16 +6,16 @@ use std::path::{Path, PathBuf};
 
 use zaino_config::{MachineName, ManifestEntry, StateManifest, sha256_hex};
 use zaino_harness::{
-    FilePermissions, apply_json_patch, clean_stale_json_sections, owned_sections_drifted,
-    passthrough_partial_json_targets,
+    FilePermissions, apply_json_patch, clean_stale_json_sections, passthrough_partial_json_targets,
 };
 
+use crate::drift::force_clean_stale_json_sections;
 use crate::paths::{DaemonPaths, is_strictly_within, paths_lexically_equal};
 
 use super::atomic_write::write_native_atomic;
 use super::{
-    DriftPolicy, GenerateError, GenerateReport, PreparedRun, PreparedStaleAction,
-    canonicalize_if_exists, read_optional_bytes, save_manifest,
+    GenerateError, GenerateReport, PreparedRun, PreparedStaleAction, canonicalize_if_exists,
+    read_optional_bytes, save_manifest,
 };
 
 pub(super) fn execute_prepared_run(
@@ -25,22 +25,14 @@ pub(super) fn execute_prepared_run(
     boundaries: &[PathBuf],
     committed_manifest: &mut StateManifest,
     any_disk_change: &mut bool,
-    drift_policy: DriftPolicy,
 ) -> Result<GenerateReport, GenerateError> {
     let mut written_files = Vec::new();
     let mut written_canonical_paths = BTreeSet::new();
     let mut removed_files = Vec::new();
-    let mut skipped_drifted = Vec::new();
+    let mut skipped_drifted = prepared.skipped_drifted;
+    let skipped_unmanaged = prepared.skipped_unmanaged;
 
     for file in prepared.files {
-        if matches!(drift_policy, DriftPolicy::Skip)
-            && let Some(prev_entry) = committed_manifest.entries.get(&file.target_path)
-            && let Some(disk_bytes) = read_optional_bytes(&file.target_path)?
-            && sha256_hex(&disk_bytes) != prev_entry.content_hash
-        {
-            skipped_drifted.push(file.target_path);
-            continue;
-        }
         ensure_parent_dir(&file.target_path)?;
         write_native_atomic(&file.target_path, &file.contents, file.permissions)?;
         *any_disk_change = true;
@@ -65,14 +57,6 @@ pub(super) fn execute_prepared_run(
     }
 
     for prep in prepared.patches {
-        if matches!(drift_policy, DriftPolicy::Skip)
-            && let Some(prev_entry) = committed_manifest.entries.get(&prep.patch.target_path)
-            && let Some(disk_bytes) = read_optional_bytes(&prep.patch.target_path)?
-            && owned_sections_drifted(&prep.patch.target_path, &disk_bytes, prev_entry)?
-        {
-            skipped_drifted.push(prep.patch.target_path);
-            continue;
-        }
         // Re-read right before merging and persisting to minimize the read-merge-write window.
         let fresh_existing = read_optional_bytes(&prep.patch.target_path)?;
         let merged = apply_json_patch(
@@ -125,12 +109,36 @@ pub(super) fn execute_prepared_run(
                 path,
                 old_entry,
                 errored_sections,
+                force,
             } => {
                 // Re-read right before cleaning and persisting to minimize the read-merge-write window.
                 let Some(fresh_existing) = read_optional_bytes(&path)? else {
                     committed_manifest.entries.remove(&path);
                     continue;
                 };
+                if force {
+                    let outcome = force_clean_stale_json_sections(
+                        &path,
+                        &fresh_existing,
+                        &old_entry,
+                        &errored_sections,
+                    )?;
+                    if let Some(updated_bytes) = outcome.bytes {
+                        let permissions = stale_json_clean_permissions(
+                            &path,
+                            outcome.remaining_entry.as_ref(),
+                            paths.home_dir(),
+                        );
+                        write_native_atomic(&path, &updated_bytes, permissions)?;
+                        *any_disk_change = true;
+                    }
+                    if let Some(remaining_entry) = outcome.remaining_entry {
+                        committed_manifest.entries.insert(path, remaining_entry);
+                    } else {
+                        committed_manifest.entries.remove(&path);
+                    }
+                    continue;
+                }
                 let cleaned = clean_stale_json_sections(
                     &path,
                     &fresh_existing,
@@ -187,6 +195,7 @@ pub(super) fn execute_prepared_run(
         written_files,
         removed_files,
         skipped_drifted,
+        skipped_unmanaged,
         warnings: prepared.warnings,
         entry_errors: prepared.entry_errors,
     })

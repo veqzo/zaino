@@ -19,17 +19,11 @@ pub(crate) fn is_legacy_sync_hook(hook: &HookEntry) -> bool {
             .rsplit('/')
             .next()
             .is_some_and(is_legacy_sync_script_name),
-        HookCommand::Inline(cmd) => cmd.split_whitespace().any(|token| {
-            token
-                .trim_matches(['"', '\''])
-                .rsplit(['/', '\\'])
-                .next()
-                .is_some_and(is_legacy_sync_script_name)
-        }),
+        HookCommand::Inline(cmd) => crate::import::is_legacy_sync_command_text(cmd),
     }
 }
 
-fn is_legacy_sync_script_name(name: &str) -> bool {
+pub(crate) fn is_legacy_sync_script_name(name: &str) -> bool {
     name == "sync.sh" || name == "push.sh"
 }
 

@@ -389,3 +389,79 @@ fn parse_directive(inner: &str, line: usize) -> Result<Option<Segment<'static>>,
 
     Ok(Some(Segment::Open { kind, values }))
 }
+
+/// Converts legacy `<!-- claude-only -->` and `<!-- orchestrator -->` comment blocks
+/// to `<!-- harness: claude -->` and `<!-- role: orchestrator -->` (plus their closing tags).
+///
+/// Content inside fenced code blocks or inline code spans is left untouched.
+pub fn convert_legacy_conditionals(markdown: &str) -> String {
+    let normalized = markdown.replace("\r\n", "\n");
+    let mut fence = FenceTracker::default();
+    let mut out = String::with_capacity(normalized.len());
+
+    for line_with_nl in normalized.split_inclusive('\n') {
+        let (line, has_nl) = match line_with_nl.strip_suffix('\n') {
+            Some(stripped) => (stripped, true),
+            None => (line_with_nl, false),
+        };
+        if fence.step(line) {
+            out.push_str(line);
+        } else {
+            out.push_str(&convert_legacy_line(line));
+        }
+        if has_nl {
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
+fn convert_legacy_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+
+    while cursor < line.len() {
+        let rem = &line[cursor..];
+        if rem.starts_with('`') {
+            let tick_len = rem.bytes().take_while(|&b| b == b'`').count();
+            if let Some(close_pos) = find_closing_backticks(line, cursor + tick_len, tick_len) {
+                out.push_str(&line[cursor..close_pos]);
+                cursor = close_pos;
+                continue;
+            }
+            out.push_str(&rem[..tick_len]);
+            cursor += tick_len;
+            continue;
+        }
+
+        if rem.starts_with("<!--")
+            && let Some(close_rel) = rem[4..].find("-->")
+        {
+            let comment_end = cursor + 4 + close_rel + 3;
+            let inner = rem[4..4 + close_rel].trim();
+            let replacement = match inner {
+                "claude-only" => Some("<!-- harness: claude -->"),
+                "/claude-only" => Some("<!-- /harness -->"),
+                "orchestrator" => Some("<!-- role: orchestrator -->"),
+                "/orchestrator" => Some("<!-- /role -->"),
+                _ => None,
+            };
+            if let Some(rep) = replacement {
+                out.push_str(rep);
+            } else {
+                out.push_str(&line[cursor..comment_end]);
+            }
+            cursor = comment_end;
+            continue;
+        }
+
+        let Some(ch) = rem.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        cursor += ch.len_utf8();
+    }
+
+    out
+}

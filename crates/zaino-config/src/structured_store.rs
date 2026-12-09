@@ -1,8 +1,10 @@
-//! Structured TOML Store entries (`mcp/`, `policies/`, `hooks/`, `settings.toml`).
+//! Structured TOML Store entries (`mcp/`, `roles/`, `lineups/`, `policies/`, `hooks/`, `settings.toml`).
 
 mod hooks;
+mod lineups;
 mod mcp;
 mod policies;
+mod roles;
 mod settings;
 
 use std::collections::BTreeSet;
@@ -20,8 +22,10 @@ use crate::markdown_store::{
 use crate::{MachineNameError, StoreRoot};
 
 pub use hooks::{HookCommand, HookEntry, HookEvent, HookMatcher, HookTool, ScriptHookCommand};
+pub use lineups::{LineupEntry, LineupRoleAssignment};
 pub use mcp::{McpServerConfig, McpServerEntry, McpTransport};
 pub use policies::{PolicyEntry, PolicyMode, ResolvedPolicy, builtin_policies};
+pub use roles::{RoleEntry, SkillsMode};
 pub use settings::{MachineSettingsOverride, ResolvedSettings, StoreSettings};
 
 /// Complete sorted snapshot of structured TOML Store entries and hook scripts.
@@ -29,6 +33,10 @@ pub use settings::{MachineSettingsOverride, ResolvedSettings, StoreSettings};
 pub struct StructuredStore {
     /// MCP server entries from `mcp/*.toml` in sorted filename order.
     pub mcp_servers: Vec<McpServerEntry>,
+    /// Role definitions from `roles/*.toml` in sorted filename order.
+    pub roles: Vec<RoleEntry>,
+    /// Lineup definitions from `lineups/*.toml` in sorted filename order.
+    pub lineups: Vec<LineupEntry>,
     /// Custom permission policies from `policies/*.toml` in sorted filename order.
     pub policies: Vec<PolicyEntry>,
     /// Hook definitions from `hooks/*.toml` in sorted filename order.
@@ -40,6 +48,16 @@ pub struct StructuredStore {
 }
 
 impl StructuredStore {
+    /// Resolves `id` from `roles/<id>.toml`.
+    pub fn resolve_role(&self, id: &str) -> Option<&RoleEntry> {
+        self.roles.iter().find(|role| role.id == id)
+    }
+
+    /// Resolves `id` from `lineups/<id>.toml`.
+    pub fn resolve_lineup(&self, id: &str) -> Option<&LineupEntry> {
+        self.lineups.iter().find(|lineup| lineup.id == id)
+    }
+
     /// Resolves `id` from `policies/<id>.toml` first, falling back to built-in policies.
     pub fn resolve_policy(&self, id: &str) -> Option<ResolvedPolicy> {
         if let Some(entry) = self.policies.iter().find(|policy| policy.id == id) {
@@ -143,6 +161,15 @@ pub enum StructuredStoreError {
         #[source]
         source: MachineNameError,
     },
+    /// A Role definition set `policy` to an empty string.
+    #[error("`policy` in role definition cannot be empty")]
+    EmptyRolePolicy,
+    /// A Lineup definition contained an empty required field.
+    #[error("field `{field}` in lineup definition cannot be empty")]
+    EmptyLineupField {
+        /// TOML field path.
+        field: &'static str,
+    },
 }
 
 /// Loads both Markdown and structured TOML entries from `root`.
@@ -161,6 +188,8 @@ pub fn load_structured_store(root: &StoreRoot) -> Result<StructuredStore, StoreL
     ensure_store_root_exists(root_path)?;
 
     let mcp_servers = load_toml_dir(root_path, "mcp", mcp::parse_mcp_entry)?;
+    let roles = load_toml_dir(root_path, "roles", roles::parse_role_entry)?;
+    let lineups = load_toml_dir(root_path, "lineups", lineups::parse_lineup_entry)?;
     let policies = load_toml_dir(root_path, "policies", policies::parse_policy_entry)?;
     let hooks = load_toml_dir(root_path, "hooks", hooks::parse_hook_entry)?;
     let hook_scripts = load_hook_scripts(&root_path.join("hooks").join("scripts"))?;
@@ -168,6 +197,8 @@ pub fn load_structured_store(root: &StoreRoot) -> Result<StructuredStore, StoreL
 
     Ok(StructuredStore {
         mcp_servers,
+        roles,
+        lineups,
         policies,
         hooks,
         hook_scripts,

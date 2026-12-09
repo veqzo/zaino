@@ -1,0 +1,245 @@
+//! On-demand local `zaino-daemon` launcher and lifecycle guard.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use directories::{BaseDirs, ProjectDirs};
+use thiserror::Error;
+use zaino_protocol::InitializeResult;
+
+use crate::daemon_client::{DaemonClientError, WsDaemonClient};
+
+/// Default localhost port used by `zaino-daemon serve`.
+pub const DEFAULT_DAEMON_PORT: u16 = 7432;
+/// Environment variable overriding the `zaino-daemon` executable path.
+pub const ENV_DAEMON_BIN: &str = "ZAINO_DAEMON_BIN";
+const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Configuration for connecting to or auto-starting the local `zaino-daemon`.
+#[derive(Debug, Clone)]
+pub struct DaemonLaunchConfig {
+    /// Localhost socket address (`127.0.0.1:7432` by default).
+    pub bind_addr: SocketAddr,
+    /// Daemon OS data directory containing the `0600` `auth-token` file.
+    pub data_dir: PathBuf,
+    /// Optional explicit path to the `zaino-daemon` binary.
+    pub daemon_bin: Option<PathBuf>,
+    /// Maximum time to wait for a newly spawned Daemon to accept connections.
+    pub startup_timeout: Duration,
+    /// Extra environment variables passed only when spawning a new child process.
+    pub env_overrides: Vec<(String, String)>,
+}
+
+impl DaemonLaunchConfig {
+    /// Resolves the default launch configuration from environment overrides or OS directories.
+    pub fn from_env() -> Result<Self, DaemonLaunchError> {
+        let data_dir = resolve_default_data_dir()?;
+        let daemon_bin = std::env::var_os(ENV_DAEMON_BIN)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Ok(Self {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_DAEMON_PORT),
+            data_dir,
+            daemon_bin,
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            env_overrides: Vec::new(),
+        })
+    }
+
+    /// Returns the expected `auth-token` path inside `data_dir`.
+    pub fn token_path(&self) -> PathBuf {
+        self.data_dir.join("auth-token")
+    }
+}
+
+/// Errors produced when locating, starting, or connecting to `zaino-daemon`.
+#[derive(Debug, Error)]
+pub enum DaemonLaunchError {
+    /// Could not determine the OS data directory for `auth-token`.
+    #[error("could not determine Zaino data directory for auth-token")]
+    MissingDataDir,
+    /// Spawning `zaino-daemon serve` failed.
+    #[error("failed to spawn `{bin}`: {source}")]
+    Spawn {
+        /// Executable path or name.
+        bin: String,
+        /// Underlying OS spawn error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Spawned `zaino-daemon` exited before becoming ready.
+    #[error("zaino-daemon exited before becoming ready (status: {status})")]
+    ExitedEarly {
+        /// Child process exit status description.
+        status: String,
+    },
+    /// Spawned `zaino-daemon` did not become reachable before `startup_timeout`.
+    #[error("timed out waiting for zaino-daemon on {addr} ({last_error})")]
+    StartupTimeout {
+        /// Target bind address.
+        addr: SocketAddr,
+        /// Last connection error observed while polling.
+        last_error: String,
+    },
+    /// Failed to connect to an already-running Daemon.
+    #[error(transparent)]
+    Client(#[from] DaemonClientError),
+}
+
+/// Guard for an auto-started `zaino-daemon` child process.
+///
+/// Kills and reaps the child on [`Drop`] so no orphan Daemon processes remain.
+#[derive(Debug)]
+pub struct ManagedDaemonProcess {
+    child: Option<Child>,
+}
+
+impl ManagedDaemonProcess {
+    /// Wraps a spawned `zaino-daemon` child process.
+    pub const fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    /// Terminates and reaps the managed child process if still running.
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.kill());
+            drop(child.wait());
+        }
+    }
+}
+
+impl Drop for ManagedDaemonProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Result of [`connect_or_launch`].
+#[derive(Debug)]
+pub struct LaunchedDaemon {
+    /// Connected and initialized WebSocket client.
+    pub client: WsDaemonClient,
+    /// `initialize` handshake result from the Daemon.
+    pub init: InitializeResult,
+    /// Managed child handle (`Some` if auto-started by this call, `None` if reused).
+    pub process: Option<ManagedDaemonProcess>,
+}
+
+/// Connects to an already-running local `zaino-daemon`, or spawns one on demand.
+pub async fn connect_or_launch(
+    config: &DaemonLaunchConfig,
+) -> Result<LaunchedDaemon, DaemonLaunchError> {
+    let token_path = config.token_path();
+    if token_path.exists()
+        && let Ok((client, init)) =
+            WsDaemonClient::connect_with_token_file(config.bind_addr, &token_path).await
+    {
+        tracing::info!(addr = %config.bind_addr, "connected to running zaino-daemon");
+        return Ok(LaunchedDaemon {
+            client,
+            init,
+            process: None,
+        });
+    }
+
+    let bin = resolve_daemon_binary(config.daemon_bin.as_deref());
+    tracing::info!(bin = %bin.display(), addr = %config.bind_addr, "auto-starting zaino-daemon");
+
+    let mut cmd = Command::new(&bin);
+    cmd.args(["serve", "--bind", &config.bind_addr.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in &config.env_overrides {
+        cmd.env(k, v);
+    }
+
+    let child = cmd.spawn().map_err(|source| DaemonLaunchError::Spawn {
+        bin: bin.display().to_string(),
+        source,
+    })?;
+    let mut managed = ManagedDaemonProcess::new(child);
+
+    let deadline = Instant::now() + config.startup_timeout;
+    let mut last_error = String::from("auth-token not created yet");
+
+    while Instant::now() < deadline {
+        if let Some(child) = managed.child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            let _ = managed.child.take();
+            return Err(DaemonLaunchError::ExitedEarly {
+                status: status.to_string(),
+            });
+        }
+
+        if token_path.exists() {
+            match WsDaemonClient::connect_with_token_file(config.bind_addr, &token_path).await {
+                Ok((client, init)) => {
+                    return Ok(LaunchedDaemon {
+                        client,
+                        init,
+                        process: Some(managed),
+                    });
+                }
+                Err(err) => {
+                    last_error = err.to_string();
+                }
+            }
+        }
+
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+
+    Err(DaemonLaunchError::StartupTimeout {
+        addr: config.bind_addr,
+        last_error,
+    })
+}
+
+fn resolve_daemon_binary(explicit: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+    if let Ok(current) = std::env::current_exe()
+        && let Some(dir) = current.parent()
+    {
+        let sibling = dir.join(daemon_exe_name());
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(daemon_exe_name())
+}
+
+const fn daemon_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "zaino-daemon.exe"
+    } else {
+        "zaino-daemon"
+    }
+}
+
+fn resolve_default_data_dir() -> Result<PathBuf, DaemonLaunchError> {
+    if let Some(data_dir) = std::env::var_os("ZAINO_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(data_dir));
+    }
+    if let Some(home) = std::env::var_os("ZAINO_HOME").filter(|v| !v.is_empty()) {
+        let home_path = PathBuf::from(home);
+        return Ok(if cfg!(target_os = "macos") {
+            home_path.join("Library/Application Support/zaino")
+        } else if cfg!(windows) {
+            home_path.join("AppData/Local/zaino/data")
+        } else {
+            home_path.join(".local/share/zaino")
+        });
+    }
+    let _ = BaseDirs::new();
+    let project_dirs =
+        ProjectDirs::from("", "", "zaino").ok_or(DaemonLaunchError::MissingDataDir)?;
+    Ok(project_dirs.data_local_dir().to_path_buf())
+}

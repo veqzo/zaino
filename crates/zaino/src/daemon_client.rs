@@ -1,0 +1,124 @@
+//! `DaemonClient` trait boundary, notification types, and WebSocket transport.
+
+pub mod mock;
+pub mod ws;
+
+use std::future::Future;
+use std::pin::Pin;
+
+use thiserror::Error;
+use tokio::sync::broadcast;
+use zaino_protocol::{
+    ConfigChangedNotification, ConfigListParams, ConfigListResult, ConfigReadParams,
+    ConfigReadResult, DaemonRestartResult, DaemonStatusResult, InitializeResult,
+    PackagesChangedNotification, SettingsGetResult, SettingsUpdateParams, SyncRunResult,
+    SyncStatusChangedNotification, SyncStatusResult,
+};
+
+pub use mock::MockDaemonClient;
+pub use ws::{WsDaemonClient, read_auth_token};
+
+/// Boxed future alias for [`DaemonClient`] async trait methods.
+pub type ClientFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, DaemonClientError>> + Send + 'a>>;
+
+/// Server-push notifications forwarded by a [`DaemonClient`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonNotification {
+    /// Store or native config files changed (`config.changed`).
+    ConfigChanged(ConfigChangedNotification),
+    /// Store git sync status changed (`sync.status_changed`).
+    SyncStatusChanged(SyncStatusChangedNotification),
+    /// Installed Skill packages changed (`packages.changed`).
+    PackagesChanged(PackagesChangedNotification),
+}
+
+/// Errors returned by [`DaemonClient`] implementations.
+#[derive(Debug, Error)]
+pub enum DaemonClientError {
+    /// Failed to read the Daemon auth token file.
+    #[error("failed to read Daemon auth token `{path}`: {source}")]
+    ReadToken {
+        /// Token file path.
+        path: String,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Auth token file was empty or whitespace-only.
+    #[error("Daemon auth token file `{path}` is empty")]
+    EmptyToken {
+        /// Token file path.
+        path: String,
+    },
+    /// Failed to construct or connect the WebSocket request.
+    #[error("failed to connect to Daemon WebSocket `{url}`: {detail}")]
+    Connect {
+        /// Target WebSocket URL.
+        url: String,
+        /// Connection failure description.
+        detail: String,
+    },
+    /// WebSocket connection or RPC call timed out.
+    #[error("Daemon RPC `{operation}` timed out")]
+    Timeout {
+        /// Operation name.
+        operation: String,
+    },
+    /// Underlying WebSocket transport closed or failed.
+    #[error("Daemon WebSocket transport error: {detail}")]
+    Transport {
+        /// Transport error description.
+        detail: String,
+    },
+    /// Failed to serialize or deserialize a JSON-RPC payload.
+    #[error("Daemon protocol serialization error: {0}")]
+    Codec(#[from] serde_json::Error),
+    /// Daemon returned a JSON-RPC error object.
+    #[error("Daemon RPC error ({code}): {message}")]
+    Rpc {
+        /// JSON-RPC error code.
+        code: i32,
+        /// JSON-RPC error message.
+        message: String,
+    },
+    /// Daemon returned an unexpected response envelope (missing `result`).
+    #[error("Daemon RPC `{method}` returned neither result nor error")]
+    MissingResult {
+        /// Method name.
+        method: String,
+    },
+}
+
+/// Async transport boundary between Zaino Client view models and `zaino-daemon`.
+pub trait DaemonClient: Send + Sync {
+    /// Performs the `initialize` handshake and capability negotiation.
+    fn initialize(&self) -> ClientFuture<'_, InitializeResult>;
+
+    /// Fetches `daemon.status`.
+    fn daemon_status(&self) -> ClientFuture<'_, DaemonStatusResult>;
+
+    /// Requests a graceful `daemon.restart`.
+    fn daemon_restart(&self) -> ClientFuture<'_, DaemonRestartResult>;
+
+    /// Lists Store entries via `config.list`.
+    fn config_list(&self, params: ConfigListParams) -> ClientFuture<'_, ConfigListResult>;
+
+    /// Reads a Store file via `config.read`.
+    fn config_read(&self, params: ConfigReadParams) -> ClientFuture<'_, ConfigReadResult>;
+
+    /// Inspects Store git sync status via `sync.status`.
+    fn sync_status(&self) -> ClientFuture<'_, SyncStatusResult>;
+
+    /// Runs Store git sync via `sync.run`.
+    fn sync_run(&self) -> ClientFuture<'_, SyncRunResult>;
+
+    /// Reads Machine-local Daemon settings via `settings.get`.
+    fn settings_get(&self) -> ClientFuture<'_, SettingsGetResult>;
+
+    /// Updates Machine-local Daemon settings via `settings.update`.
+    fn settings_update(&self, params: SettingsUpdateParams) -> ClientFuture<'_, SettingsGetResult>;
+
+    /// Subscribes to live server-push notifications (`config.changed`, etc.).
+    fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification>;
+}

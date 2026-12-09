@@ -5,7 +5,7 @@ use std::fmt;
 use subtle::ConstantTimeEq;
 use zaino_harness::FilePermissions;
 
-use crate::generate::atomic_write::write_bytes_atomic;
+use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 use crate::paths::{DaemonPaths, create_private_dir_all};
 
 use super::ServerError;
@@ -36,12 +36,11 @@ impl AuthToken {
         })?;
         let encoded = hex_encode(&bytes);
         let token_path = paths.auth_token_path();
-        write_bytes_atomic(&token_path, encoded.as_bytes(), FilePermissions::UserOnly).map_err(
-            |source| ServerError::WriteToken {
+        write_bytes_atomic_nofollow(&token_path, encoded.as_bytes(), FilePermissions::UserOnly)
+            .map_err(|source| ServerError::WriteToken {
                 path: token_path,
                 source,
-            },
-        )?;
+            })?;
 
         Ok(Self(encoded))
     }

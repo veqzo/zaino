@@ -1,5 +1,6 @@
 //! Store config listing, reading, adopting, importing, and regenerating RPC handlers.
 
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -8,12 +9,15 @@ use zaino_harness::FilePermissions;
 use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind, ConfigImportFileParams,
     ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
-    ConfigRegenerateParams, ConfigRegenerateResult, JsonRpcError, StoreEntrySummary,
+    ConfigRegenerateParams, ConfigRegenerateResult, JsonRpcError, MAX_FRAME_SIZE_BYTES,
+    StoreEntrySummary,
 };
 
-use crate::generate::atomic_write::write_bytes_atomic;
+use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 use crate::generate::run_generate;
 use crate::paths::{DaemonPaths, create_private_dir_all};
+
+const MAX_STORE_FILE_BYTES: u64 = MAX_FRAME_SIZE_BYTES as u64;
 
 use super::{
     ServerState, emit_config_changed, parse_params, parse_required_params,
@@ -151,14 +155,19 @@ pub(super) async fn handle_config_read(
     let rel = validate_store_rel_path(&parsed.path)?;
     let paths = state.paths.clone();
     let result = run_blocking(move || {
-        let store_root = paths.store_root().as_path();
-        let target = store_root.join(&rel);
+        let target = resolve_store_path_no_symlinks(paths.store_root().as_path(), &rel)?;
         let meta = std::fs::symlink_metadata(&target).map_err(|err| {
             JsonRpcError::domain_error(format!("failed to read `{}`: {err}", parsed.path))
         })?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(JsonRpcError::domain_error(format!(
                 "`{}` is not a regular Store file",
+                parsed.path
+            )));
+        }
+        if meta.len() > MAX_STORE_FILE_BYTES {
+            return Err(JsonRpcError::domain_error(format!(
+                "`{}` exceeds maximum file size of {MAX_STORE_FILE_BYTES} bytes",
                 parsed.path
             )));
         }
@@ -246,23 +255,83 @@ async fn import_file_into_store(
                 "source_path must point to a regular file",
             ));
         }
+        if src_meta.len() > MAX_STORE_FILE_BYTES {
+            return Err(JsonRpcError::domain_error(format!(
+                "source file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"
+            )));
+        }
         let content = std::fs::read(&src)
             .map_err(|err| JsonRpcError::domain_error(format!("failed to read source: {err}")))?;
-        let dest = paths_clone.store_root().as_path().join(&rel);
-        if dest.exists() && !overwrite {
-            return Err(JsonRpcError::domain_error(format!(
-                "Store file `{store_path_owned}` already exists"
-            )));
+        let dest = resolve_store_path_no_symlinks(paths_clone.store_root().as_path(), &rel)?;
+        match std::fs::symlink_metadata(&dest) {
+            Ok(_) if !overwrite => {
+                return Err(JsonRpcError::domain_error(format!(
+                    "Store file `{store_path_owned}` already exists"
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(JsonRpcError::domain_error(format!(
+                    "failed to inspect Store destination `{store_path_owned}`: {err}"
+                )));
+            }
         }
         if let Some(parent) = dest.parent() {
             create_private_dir_all(parent)
                 .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         }
-        write_bytes_atomic(&dest, &content, FilePermissions::Default)
+        write_bytes_atomic_nofollow(&dest, &content, FilePermissions::Default)
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         Ok(content.len())
     })
     .await
+}
+
+fn resolve_store_path_no_symlinks(store_root: &Path, rel: &Path) -> Result<PathBuf, JsonRpcError> {
+    let mut cur = store_root.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(comp) = components.next() {
+        cur.push(comp);
+        let is_last = components.peek().is_none();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(JsonRpcError::domain_error(format!(
+                        "Store path `{}` traverses a symlink",
+                        rel.display()
+                    )));
+                }
+                if !is_last && !meta.is_dir() {
+                    return Err(JsonRpcError::domain_error(format!(
+                        "Store parent `{}` is not a directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(JsonRpcError::domain_error(format!(
+                    "failed to inspect Store path `{}`: {err}",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn is_disallowed_store_component(seg: &str) -> bool {
+    if seg.contains(':') {
+        return true;
+    }
+    let trimmed = seg.trim_end_matches(['.', ' ']);
+    if trimmed.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    trimmed.len() > 4
+        && trimmed[..4].eq_ignore_ascii_case("git~")
+        && trimmed[4..].bytes().all(|b| b.is_ascii_digit())
 }
 
 fn validate_store_rel_path(raw: &str) -> Result<PathBuf, JsonRpcError> {
@@ -277,9 +346,9 @@ fn validate_store_rel_path(raw: &str) -> Result<PathBuf, JsonRpcError> {
         match comp {
             Component::Normal(seg) => {
                 let s = seg.to_string_lossy();
-                if s == ".git" && out.as_os_str().is_empty() {
+                if is_disallowed_store_component(&s) {
                     return Err(JsonRpcError::invalid_params(
-                        "store path cannot target `.git`",
+                        "store path contains a disallowed component",
                     ));
                 }
                 out.push(seg);

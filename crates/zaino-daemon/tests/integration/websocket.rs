@@ -659,3 +659,173 @@ async fn phase1_rpc_parity_and_live_notifications() {
 
     harness.handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn store_path_guards_symlink_confinement_and_size_caps() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    // 1. Disallowed .git / git~N / colon components at any depth -> INVALID_PARAMS
+    let source_ok = harness.tmp.path().join("ok.md");
+    std::fs::write(&source_ok, "# ok\n").expect("write source");
+    for bad_path in [
+        ".git/config",
+        "sub/.GIT/HEAD",
+        "sub/.git. /config",
+        "sub/GIT~1/config",
+        "rules/foo:bar.md",
+    ] {
+        let resp = send_rpc(
+            &mut ws,
+            10,
+            METHOD_CONFIG_IMPORT_FILE,
+            Some(json!({
+                "source_path": source_ok.display().to_string(),
+                "store_path": bad_path,
+                "overwrite": true
+            })),
+        )
+        .await
+        .expect("rpc");
+        assert_eq!(
+            resp["error"]["code"], INVALID_PARAMS,
+            "expected INVALID_PARAMS for {bad_path}"
+        );
+
+        let read_resp = send_rpc(
+            &mut ws,
+            11,
+            METHOD_CONFIG_READ,
+            Some(json!({ "path": bad_path })),
+        )
+        .await
+        .expect("rpc");
+        assert_eq!(
+            read_resp["error"]["code"], INVALID_PARAMS,
+            "expected INVALID_PARAMS for config.read {bad_path}"
+        );
+    }
+
+    // 2. Symlink at intermediate or leaf component below Store root is rejected on read and write
+    #[cfg(unix)]
+    {
+        let outside_dir = harness.tmp.path().join("outside_dir");
+        std::fs::create_dir_all(&outside_dir).expect("create outside_dir");
+        let outside_file = outside_dir.join("secret.md");
+        std::fs::write(&outside_file, "secret").expect("write outside");
+
+        let rules_dir = harness.paths.store_root().as_path().join("rules");
+        std::os::unix::fs::symlink(&outside_dir, rules_dir.join("linked_dir"))
+            .expect("symlink dir");
+        std::os::unix::fs::symlink(&outside_file, rules_dir.join("linked_file.md"))
+            .expect("symlink file");
+
+        let read_dir_link = send_rpc(
+            &mut ws,
+            20,
+            METHOD_CONFIG_READ,
+            Some(json!({ "path": "rules/linked_dir/secret.md" })),
+        )
+        .await
+        .expect("rpc");
+        assert!(read_dir_link.get("error").is_some());
+
+        let write_dir_link = send_rpc(
+            &mut ws,
+            21,
+            METHOD_CONFIG_IMPORT_FILE,
+            Some(json!({
+                "source_path": source_ok.display().to_string(),
+                "store_path": "rules/linked_dir/escaped.md",
+                "overwrite": true
+            })),
+        )
+        .await
+        .expect("rpc");
+        assert!(write_dir_link.get("error").is_some());
+        assert!(!outside_dir.join("escaped.md").exists());
+
+        let write_file_link = send_rpc(
+            &mut ws,
+            22,
+            METHOD_CONFIG_IMPORT_FILE,
+            Some(json!({
+                "source_path": source_ok.display().to_string(),
+                "store_path": "rules/linked_file.md",
+                "overwrite": true
+            })),
+        )
+        .await
+        .expect("rpc");
+        assert!(write_file_link.get("error").is_some());
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).expect("read outside"),
+            "secret"
+        );
+    }
+
+    // 3. Files larger than 1 MiB are rejected by config.read and config.import_file
+    let big_src = harness.tmp.path().join("big.md");
+    std::fs::write(&big_src, vec![b'a'; 1024 * 1024 + 1]).expect("write big src");
+    let big_import = send_rpc(
+        &mut ws,
+        30,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": big_src.display().to_string(),
+            "store_path": "rules/big.md",
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert!(big_import.get("error").is_some());
+
+    let big_store = harness
+        .paths
+        .store_root()
+        .as_path()
+        .join("rules/big_store.md");
+    std::fs::write(&big_store, vec![b'b'; 1024 * 1024 + 1]).expect("write big store");
+    let big_read = send_rpc(
+        &mut ws,
+        31,
+        METHOD_CONFIG_READ,
+        Some(json!({ "path": "rules/big_store.md" })),
+    )
+    .await
+    .expect("rpc");
+    assert!(big_read.get("error").is_some());
+
+    harness.handle.shutdown().await;
+
+    // 4. Auth token writer refuses to overwrite a symlink at token_path
+    #[cfg(unix)]
+    {
+        let tmp2 = TempDir::new().expect("temp dir");
+        let overrides = PathOverrides {
+            home_dir: Some(tmp2.path().to_path_buf()),
+            store_dir: Some(tmp2.path().join(".zaino")),
+            config_dir: Some(tmp2.path().join("config")),
+            data_dir: Some(tmp2.path().join("data")),
+        };
+        let paths2 = DaemonPaths::resolve(&overrides).expect("resolve paths");
+        std::fs::create_dir_all(paths2.data_dir()).expect("create data dir");
+        let decoy = tmp2.path().join("decoy");
+        std::fs::write(&decoy, "keep").expect("write decoy");
+        std::os::unix::fs::symlink(&decoy, paths2.auth_token_path()).expect("symlink token");
+
+        let err = start_server(ServeConfig {
+            paths: paths2,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            shutdown: CancellationToken::new(),
+        })
+        .await
+        .err()
+        .expect("server start must fail when token_path is a symlink");
+        assert!(matches!(err, ServerError::WriteToken { .. }));
+        assert_eq!(std::fs::read_to_string(&decoy).expect("read decoy"), "keep");
+    }
+}

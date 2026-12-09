@@ -48,7 +48,7 @@ pub use status::{
     LiveMcpProber, LoadTiming, McpProbeTarget, McpProber, StatusError, TokenEstimate,
     evaluate_effective_config, format_effective_config,
 };
-pub use sync::{SyncError, run_sync, sync_status};
+pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync, run_sync_rpc, sync_status};
 
 /// Returns the wire protocol version spoken by the Daemon.
 pub const fn protocol_version() -> ProtocolVersion {

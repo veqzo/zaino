@@ -1,0 +1,790 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use zaino_daemon::{
+    ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, RebaseConflictError,
+};
+
+fn daemon_cmd(tmp: &TempDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    cmd.env_remove(ENV_HOME)
+        .env_remove(ENV_STORE_DIR)
+        .env_remove(ENV_CONFIG_DIR)
+        .env_remove(ENV_DATA_DIR)
+        .env_remove(ENV_MACHINE)
+        .env(ENV_HOME, tmp.path())
+        .env(ENV_CONFIG_DIR, tmp.path().join("config"))
+        .env(ENV_DATA_DIR, tmp.path().join("data"))
+        .env("GIT_AUTHOR_NAME", "Zaino Test")
+        .env("GIT_AUTHOR_EMAIL", "zaino-test@example.com")
+        .env("GIT_COMMITTER_NAME", "Zaino Test")
+        .env("GIT_COMMITTER_EMAIL", "zaino-test@example.com");
+    cmd
+}
+
+#[expect(clippy::expect_used, reason = "integration test helper")]
+fn git_cmd(cwd: &Path, args: &[&str]) -> Output {
+    let output = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "Zaino Test")
+        .env("GIT_AUTHOR_EMAIL", "zaino-test@example.com")
+        .env("GIT_COMMITTER_NAME", "Zaino Test")
+        .env("GIT_COMMITTER_EMAIL", "zaino-test@example.com")
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[expect(clippy::expect_used, reason = "integration test helper")]
+fn init_bare_remote(dir: &Path) {
+    let output = Command::new("git")
+        .args(["init", "--bare", "-b", "main"])
+        .arg(dir)
+        .output()
+        .expect("init bare git repo");
+    assert!(
+        output.status.success(),
+        "git init --bare failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[expect(clippy::expect_used, reason = "integration test helper")]
+fn write_store_file(store_root: &Path, rel: &str, bytes: &[u8]) {
+    let path = store_root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create store parent");
+    }
+    fs::write(path, bytes).expect("write store file");
+}
+
+fn stdout_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn sync_round_trip_between_two_machines_commits_pulls_pushes_and_generates() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine_a = TempDir::new().expect("create machine A");
+    let machine_b = TempDir::new().expect("create machine B");
+
+    let init_a = daemon_cmd(&machine_a)
+        .args(["init", "--machine", "alpha", "--remote", remote_str])
+        .output()
+        .expect("init alpha");
+    assert!(init_a.status.success(), "{}", stderr_text(&init_a));
+
+    let init_b = daemon_cmd(&machine_b)
+        .args(["init", "--machine", "beta", "--remote", remote_str])
+        .output()
+        .expect("init beta");
+    assert!(init_b.status.success(), "{}", stderr_text(&init_b));
+
+    write_store_file(
+        &machine_a.path().join(".zaino"),
+        "rules/shared.md",
+        b"# Shared Rule\n\nFrom alpha.\n",
+    );
+
+    let alpha_first_sync = daemon_cmd(&machine_a)
+        .arg("sync")
+        .output()
+        .expect("sync alpha 1");
+    assert!(
+        alpha_first_sync.status.success(),
+        "{}",
+        stderr_text(&alpha_first_sync)
+    );
+
+    let out_a = stdout_text(&alpha_first_sync);
+    assert!(
+        out_a.contains("Committed") && out_a.contains("rules/shared.md"),
+        "sync output must list committed paths: {out_a}"
+    );
+
+    let log_a =
+        String::from_utf8_lossy(&git_cmd(&remote, &["log", "-1", "--pretty=%B", "main"]).stdout)
+            .into_owned();
+    assert!(log_a.contains("alpha"), "commit log missing alpha: {log_a}");
+    assert!(
+        log_a.contains("rules/shared.md"),
+        "commit log missing changed path: {log_a}"
+    );
+    assert!(
+        machine_a
+            .path()
+            .join(".claude")
+            .join("rules")
+            .join("shared.md")
+            .exists()
+    );
+
+    let beta_first_sync = daemon_cmd(&machine_b)
+        .arg("sync")
+        .output()
+        .expect("sync beta 1");
+    assert!(
+        beta_first_sync.status.success(),
+        "{}",
+        stderr_text(&beta_first_sync)
+    );
+    assert_eq!(
+        fs::read_to_string(
+            machine_b
+                .path()
+                .join(".claude")
+                .join("rules")
+                .join("shared.md")
+        )
+        .expect("read shared.md on beta"),
+        "# Shared Rule\n\nFrom alpha.\n"
+    );
+
+    write_store_file(
+        &machine_b.path().join(".zaino"),
+        "rules/from-beta.md",
+        b"# Beta Rule\n",
+    );
+    let beta_second_sync = daemon_cmd(&machine_b)
+        .arg("sync")
+        .output()
+        .expect("sync beta 2");
+    assert!(
+        beta_second_sync.status.success(),
+        "{}",
+        stderr_text(&beta_second_sync)
+    );
+
+    let log_b =
+        String::from_utf8_lossy(&git_cmd(&remote, &["log", "-1", "--pretty=%B", "main"]).stdout)
+            .into_owned();
+    assert!(log_b.contains("beta"), "commit log missing beta: {log_b}");
+    assert!(
+        log_b.contains("rules/from-beta.md"),
+        "commit log missing beta path: {log_b}"
+    );
+
+    let alpha_second_sync = daemon_cmd(&machine_a)
+        .arg("sync")
+        .output()
+        .expect("sync alpha 2");
+    assert!(
+        alpha_second_sync.status.success(),
+        "{}",
+        stderr_text(&alpha_second_sync)
+    );
+    assert_eq!(
+        fs::read_to_string(
+            machine_a
+                .path()
+                .join(".claude")
+                .join("rules")
+                .join("from-beta.md")
+        )
+        .expect("read from-beta.md on alpha"),
+        "# Beta Rule\n"
+    );
+}
+
+#[test]
+fn sync_skips_and_reports_drifted_native_files_without_overwriting() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine_a = TempDir::new().expect("create machine A");
+    let machine_b = TempDir::new().expect("create machine B");
+
+    assert!(
+        daemon_cmd(&machine_a)
+            .args(["init", "--machine", "alpha", "--remote", remote_str])
+            .output()
+            .expect("init alpha")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .args(["init", "--machine", "beta", "--remote", remote_str])
+            .output()
+            .expect("init beta")
+            .status
+            .success()
+    );
+
+    write_store_file(
+        &machine_a.path().join(".zaino"),
+        "rules/drift.md",
+        b"# Original\n",
+    );
+    assert!(
+        daemon_cmd(&machine_a)
+            .arg("sync")
+            .output()
+            .expect("sync alpha 1")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .arg("sync")
+            .output()
+            .expect("sync beta 1")
+            .status
+            .success()
+    );
+
+    let claude_drift = machine_b
+        .path()
+        .join(".claude")
+        .join("rules")
+        .join("drift.md");
+    let agy_drift = machine_b
+        .path()
+        .join(".gemini")
+        .join("config")
+        .join("rules")
+        .join("drift.md");
+    fs::write(&claude_drift, "# Local hand edit\n").expect("hand-edit claude native file");
+
+    write_store_file(
+        &machine_a.path().join(".zaino"),
+        "rules/drift.md",
+        b"# Updated from alpha\n",
+    );
+    assert!(
+        daemon_cmd(&machine_a)
+            .arg("sync")
+            .output()
+            .expect("sync alpha 2")
+            .status
+            .success()
+    );
+
+    let sync_b2 = daemon_cmd(&machine_b)
+        .arg("sync")
+        .output()
+        .expect("sync beta 2");
+    assert!(sync_b2.status.success(), "{}", stderr_text(&sync_b2));
+    let out_b2 = stdout_text(&sync_b2);
+    let drift_str = claude_drift.display().to_string();
+    assert!(
+        out_b2.contains("drifted"),
+        "stdout missing drifted: {out_b2}"
+    );
+    assert!(
+        out_b2.contains(&drift_str),
+        "stdout missing drifted path `{drift_str}`: {out_b2}"
+    );
+    assert_eq!(
+        fs::read_to_string(&claude_drift).expect("read preserved drifted file"),
+        "# Local hand edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&agy_drift).expect("read updated non-drifted agy file"),
+        "---\ntrigger: always_on\n---\n\n# Updated from alpha\n"
+    );
+}
+
+#[test]
+fn sync_skips_drifted_partial_json_patches_and_reports_them() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine_a = TempDir::new().expect("create machine A");
+    let machine_b = TempDir::new().expect("create machine B");
+
+    assert!(
+        daemon_cmd(&machine_a)
+            .args(["init", "--machine", "alpha", "--remote", remote_str])
+            .output()
+            .expect("init alpha")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .args(["init", "--machine", "beta", "--remote", remote_str])
+            .output()
+            .expect("init beta")
+            .status
+            .success()
+    );
+
+    write_store_file(
+        &machine_a.path().join(".zaino"),
+        "mcp/demo.toml",
+        b"\ncommand = \"npx\"\nargs = [\"-y\", \"demo-mcp\"]\n",
+    );
+    assert!(
+        daemon_cmd(&machine_a)
+            .arg("sync")
+            .output()
+            .expect("sync alpha 1")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .arg("sync")
+            .output()
+            .expect("sync beta 1")
+            .status
+            .success()
+    );
+
+    let claude_json_b = machine_b.path().join(".claude.json");
+    let mut hand_edited: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json_b).expect("read beta .claude.json"))
+            .expect("parse beta .claude.json");
+    hand_edited["mcpServers"]["demo"]["args"] = json!(["-y", "hand-edited"]);
+    fs::write(
+        &claude_json_b,
+        serde_json::to_string_pretty(&hand_edited).expect("serialize hand edit"),
+    )
+    .expect("hand-edit beta .claude.json");
+
+    write_store_file(
+        &machine_a.path().join(".zaino"),
+        "mcp/demo.toml",
+        b"\ncommand = \"npx\"\nargs = [\"-y\", \"demo-mcp-v2\"]\n",
+    );
+    assert!(
+        daemon_cmd(&machine_a)
+            .arg("sync")
+            .output()
+            .expect("sync alpha 2")
+            .status
+            .success()
+    );
+
+    let sync_b2 = daemon_cmd(&machine_b)
+        .arg("sync")
+        .output()
+        .expect("sync beta 2");
+    assert!(sync_b2.status.success(), "{}", stderr_text(&sync_b2));
+    let out_b2 = stdout_text(&sync_b2);
+    let drift_str = claude_json_b.display().to_string();
+    assert!(
+        out_b2.contains("drifted"),
+        "stdout missing drifted: {out_b2}"
+    );
+    assert!(
+        out_b2.contains(&drift_str),
+        "stdout missing drifted path `{drift_str}`: {out_b2}"
+    );
+
+    let after_sync: Value = serde_json::from_str(
+        &fs::read_to_string(&claude_json_b).expect("read .claude.json after sync"),
+    )
+    .expect("parse .claude.json after sync");
+    assert_eq!(
+        after_sync["mcpServers"]["demo"]["args"],
+        json!(["-y", "hand-edited"]),
+        "hand-edited MCP entry must be preserved"
+    );
+}
+
+#[test]
+fn rebase_conflict_error_without_known_files_does_not_print_an_empty_list() {
+    let error = RebaseConflictError {
+        files: Vec::new(),
+        store_root: PathBuf::from("/tmp/store"),
+    };
+
+    let text = error.to_string();
+
+    assert!(
+        !text.contains("Conflicting files:"),
+        "empty conflict list must not be printed: {text}"
+    );
+    assert!(
+        text.contains("did not report any conflicting files"),
+        "missing empty-conflict explanation: {text}"
+    );
+}
+
+#[test]
+fn sync_refuses_to_start_while_a_rebase_is_in_progress() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine_a = TempDir::new().expect("create machine A");
+    let machine_b = TempDir::new().expect("create machine B");
+
+    assert!(
+        daemon_cmd(&machine_a)
+            .args(["init", "--machine", "alpha", "--remote", remote_str])
+            .output()
+            .expect("init alpha")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .args(["init", "--machine", "beta", "--remote", remote_str])
+            .output()
+            .expect("init beta")
+            .status
+            .success()
+    );
+
+    let store_b = machine_b.path().join(".zaino");
+    write_store_file(&store_b, "rules/base.md", b"base\n");
+    assert!(
+        daemon_cmd(&machine_b)
+            .arg("sync")
+            .output()
+            .expect("sync beta 1")
+            .status
+            .success()
+    );
+
+    // Leave a real rebase conflicted in progress before the next sync.
+    git_cmd(&store_b, &["checkout", "-b", "topic"]);
+    write_store_file(&store_b, "rules/base.md", b"topic edit\n");
+    git_cmd(&store_b, &["add", "-A"]);
+    git_cmd(&store_b, &["commit", "-m", "topic edit"]);
+    git_cmd(&store_b, &["checkout", "main"]);
+    write_store_file(&store_b, "rules/base.md", b"main edit\n");
+    git_cmd(&store_b, &["add", "-A"]);
+    git_cmd(&store_b, &["commit", "-m", "main edit"]);
+    git_cmd(&store_b, &["checkout", "topic"]);
+    let conflicted_rebase = Command::new("git")
+        .current_dir(&store_b)
+        .args(["rebase", "main"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "Zaino Test")
+        .env("GIT_AUTHOR_EMAIL", "zaino-test@example.com")
+        .env("GIT_COMMITTER_NAME", "Zaino Test")
+        .env("GIT_COMMITTER_EMAIL", "zaino-test@example.com")
+        .output()
+        .expect("start conflicting rebase");
+    assert!(
+        !conflicted_rebase.status.success(),
+        "expected rebase conflict"
+    );
+    let pre_sync_head = String::from_utf8_lossy(&git_cmd(&store_b, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_owned();
+
+    let sync = daemon_cmd(&machine_b)
+        .arg("sync")
+        .output()
+        .expect("sync beta with rebase in progress");
+    assert!(!sync.status.success(), "sync must refuse to run");
+    let err = stderr_text(&sync);
+    assert!(
+        err.contains("rebase in progress"),
+        "stderr missing rebase-in-progress error: {err}"
+    );
+
+    // The user's rebase must still be in progress and HEAD must be unchanged.
+    assert!(
+        store_b.join(".git").join("rebase-merge").exists()
+            || store_b.join(".git").join("rebase-apply").exists(),
+        "user rebase was aborted"
+    );
+    let post_sync_head = String::from_utf8_lossy(&git_cmd(&store_b, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_owned();
+    assert_eq!(post_sync_head, pre_sync_head);
+}
+
+#[test]
+fn sync_rebase_conflict_aborts_restores_pre_sync_store_and_writes_no_native_files() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine_a = TempDir::new().expect("create machine A");
+    let machine_b = TempDir::new().expect("create machine B");
+
+    assert!(
+        daemon_cmd(&machine_a)
+            .args(["init", "--machine", "alpha", "--remote", remote_str])
+            .output()
+            .expect("init alpha")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .args(["init", "--machine", "beta", "--remote", remote_str])
+            .output()
+            .expect("init beta")
+            .status
+            .success()
+    );
+
+    write_store_file(
+        &machine_a.path().join(".zaino"),
+        "rules/conflict.md",
+        b"line 1\n",
+    );
+    assert!(
+        daemon_cmd(&machine_a)
+            .arg("sync")
+            .output()
+            .expect("sync alpha 1")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .arg("sync")
+            .output()
+            .expect("sync beta 1")
+            .status
+            .success()
+    );
+
+    let store_b = machine_b.path().join(".zaino");
+    let pre_sync_head = String::from_utf8_lossy(&git_cmd(&store_b, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_owned();
+
+    // Machine A updates and pushes rules/conflict.md.
+    write_store_file(
+        &machine_a.path().join(".zaino"),
+        "rules/conflict.md",
+        b"alpha edit\n",
+    );
+    assert!(
+        daemon_cmd(&machine_a)
+            .arg("sync")
+            .output()
+            .expect("sync alpha 2")
+            .status
+            .success()
+    );
+
+    // Machine B makes a conflicting local change and an unrelated local addition without committing.
+    write_store_file(&store_b, "rules/conflict.md", b"beta edit\n");
+    write_store_file(&store_b, "rules/local-only.md", b"# Local Only\n");
+
+    let sync_b2 = daemon_cmd(&machine_b)
+        .arg("sync")
+        .output()
+        .expect("sync beta conflict");
+    assert!(!sync_b2.status.success(), "expected conflict failure");
+    let err = stderr_text(&sync_b2);
+    assert!(
+        err.contains("rules/conflict.md"),
+        "stderr missing conflicting file path: {err}"
+    );
+
+    // Rebase must be aborted and HEAD restored to pre-sync state.
+    assert!(!store_b.join(".git").join("rebase-merge").exists());
+    assert!(!store_b.join(".git").join("rebase-apply").exists());
+    let post_conflict_head =
+        String::from_utf8_lossy(&git_cmd(&store_b, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_owned();
+    assert_eq!(post_conflict_head, pre_sync_head);
+
+    // Store files must retain beta's pre-sync edits with zero conflict markers.
+    let store_conflict_text =
+        fs::read_to_string(store_b.join("rules").join("conflict.md")).expect("read conflict.md");
+    assert_eq!(store_conflict_text, "beta edit\n");
+    assert!(!store_conflict_text.contains("<<<<<<<"));
+    assert_eq!(
+        fs::read_to_string(store_b.join("rules").join("local-only.md"))
+            .expect("read local-only.md"),
+        "# Local Only\n"
+    );
+
+    // Zero native writes during a conflicted sync.
+    assert_eq!(
+        fs::read_to_string(
+            machine_b
+                .path()
+                .join(".claude")
+                .join("rules")
+                .join("conflict.md")
+        )
+        .expect("read native conflict.md"),
+        "line 1\n"
+    );
+    assert!(
+        !machine_b
+            .path()
+            .join(".claude")
+            .join("rules")
+            .join("local-only.md")
+            .exists()
+    );
+}
+
+#[test]
+fn sync_conflict_on_unborn_head_restores_empty_repository_state() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine_a = TempDir::new().expect("create machine A");
+    let machine_b = TempDir::new().expect("create machine B");
+
+    assert!(
+        daemon_cmd(&machine_a)
+            .args(["init", "--machine", "alpha", "--remote", remote_str])
+            .output()
+            .expect("init alpha")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .args(["init", "--machine", "beta", "--remote", remote_str])
+            .output()
+            .expect("init beta")
+            .status
+            .success()
+    );
+
+    write_store_file(
+        &machine_a.path().join(".zaino"),
+        "rules/unborn-conflict.md",
+        b"line 1\n",
+    );
+    assert!(
+        daemon_cmd(&machine_a)
+            .arg("sync")
+            .output()
+            .expect("sync alpha")
+            .status
+            .success()
+    );
+
+    // Beta has never committed, so its pre-sync HEAD is unborn.
+    let store_b = machine_b.path().join(".zaino");
+    write_store_file(&store_b, "rules/unborn-conflict.md", b"beta edit\n");
+
+    let sync_b = daemon_cmd(&machine_b)
+        .arg("sync")
+        .output()
+        .expect("sync beta conflict");
+    assert!(!sync_b.status.success(), "expected conflict failure");
+    let err = stderr_text(&sync_b);
+    assert!(
+        err.contains("rules/unborn-conflict.md"),
+        "stderr missing conflicting file path: {err}"
+    );
+
+    let head_check = Command::new("git")
+        .current_dir(&store_b)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .expect("check HEAD");
+    assert!(
+        !head_check.status.success(),
+        "pre-sync unborn HEAD must be restored"
+    );
+    assert!(!store_b.join(".git").join("rebase-merge").exists());
+    assert!(!store_b.join(".git").join("rebase-apply").exists());
+    let preserved = fs::read_to_string(store_b.join("rules").join("unborn-conflict.md"))
+        .expect("read preserved conflict file");
+    assert_eq!(preserved, "beta edit\n");
+    assert!(!preserved.contains("<<<<<<<"));
+}
+
+#[test]
+fn sync_fails_clearly_when_machine_remote_or_unreachable() {
+    let uninit = TempDir::new().expect("create uninit temp dir");
+    let no_machine = daemon_cmd(&uninit)
+        .arg("sync")
+        .output()
+        .expect("sync without machine");
+    assert!(!no_machine.status.success());
+    let no_machine_err = stderr_text(&no_machine);
+    assert!(
+        no_machine_err.contains("no Machine name configured"),
+        "unexpected error: {no_machine_err}"
+    );
+
+    let no_remote_dir = TempDir::new().expect("create no-remote temp dir");
+    assert!(
+        daemon_cmd(&no_remote_dir)
+            .args(["init", "--machine", "alpha"])
+            .output()
+            .expect("init without remote")
+            .status
+            .success()
+    );
+    let no_remote = daemon_cmd(&no_remote_dir)
+        .arg("sync")
+        .output()
+        .expect("sync without remote");
+    assert!(!no_remote.status.success());
+    let no_remote_err = stderr_text(&no_remote);
+    assert!(
+        no_remote_err.contains("no git remote configured"),
+        "unexpected error: {no_remote_err}"
+    );
+
+    let unreachable_dir = TempDir::new().expect("create unreachable temp dir");
+    let missing_remote = unreachable_dir.path().join("does-not-exist.git");
+    assert!(
+        daemon_cmd(&unreachable_dir)
+            .args([
+                "init",
+                "--machine",
+                "alpha",
+                "--remote",
+                missing_remote.to_str().expect("utf8 path"),
+            ])
+            .output()
+            .expect("init with missing remote")
+            .status
+            .success()
+    );
+    write_store_file(
+        &unreachable_dir.path().join(".zaino"),
+        "rules/pending.md",
+        b"# Pending\n",
+    );
+    let unreachable = daemon_cmd(&unreachable_dir)
+        .arg("sync")
+        .output()
+        .expect("sync with unreachable remote");
+    assert!(!unreachable.status.success());
+    let unreachable_err = stderr_text(&unreachable);
+    assert!(
+        unreachable_err.contains("unreachable"),
+        "unexpected error: {unreachable_err}"
+    );
+
+    // Unreachable remote must not leave a stray auto-commit.
+    let head_check = Command::new("git")
+        .current_dir(unreachable_dir.path().join(".zaino"))
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .expect("check HEAD");
+    assert!(!head_check.status.success());
+}

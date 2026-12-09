@@ -12,7 +12,7 @@ use zaino_config::{
 };
 use zaino_harness::Harness;
 
-use crate::generate::{GenerateError, GenerateOptions, run_generate_with_options};
+use crate::generate::{GenerateError, GenerateOptions, GenerateReport, run_generate_with_options};
 use crate::identity::{
     MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
     save_local_settings,
@@ -31,6 +31,7 @@ use crate::status::{
     EffectiveConfigRequest, LiveMcpProber, StatusError, evaluate_effective_config,
     format_effective_config,
 };
+use crate::sync::{SyncError, run_sync};
 
 #[derive(Debug, Parser)]
 #[command(name = "zaino-daemon", version, about = "Zaino Daemon CLI")]
@@ -187,19 +188,14 @@ pub enum DaemonError {
     /// WebSocket server failed to start or run.
     #[error(transparent)]
     Serve(#[from] ServerError),
+    /// Synchronizing the Store across Machines failed.
+    #[error(transparent)]
+    Sync(#[from] SyncError),
     /// One or more structured entries failed due to missing `${VAR}` environment variables.
     #[error("generation failed for {count} entry/entries due to missing environment variables")]
     GenerateEntryFailures {
         /// Number of failed entries.
         count: usize,
-    },
-    /// Command is stubbed out in this phase after resolving Machine identity.
-    #[error("command `{command}` for machine `{machine}` is not implemented in this phase")]
-    NotYetImplemented {
-        /// CLI subcommand name.
-        command: &'static str,
-        /// Resolved Machine identity.
-        machine: MachineName,
     },
 }
 
@@ -252,7 +248,7 @@ where
             run_serve(paths, bind_addr)?;
             Ok(())
         }
-        Command::Sync => run_identity_stub("sync"),
+        Command::Sync => run_sync_command(out, err),
     }
 }
 
@@ -291,7 +287,46 @@ fn run_generate_command(
     let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
     let options = GenerateOptions { overwrite };
     let report = run_generate_with_options(&paths, &resolved.name, &options)?;
+    write_generate_report(&report, out, err)
+}
 
+fn run_sync_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {
+    let paths = DaemonPaths::resolve_from_env()?;
+    let env_machine = read_env_machine()?;
+    let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
+    let report = run_sync(&paths, &resolved.name)?;
+
+    if let Some(sha) = &report.commit_sha {
+        writeln!(
+            out,
+            "Committed {} Store change(s) ({}) for machine `{}`:",
+            report.committed_paths.len(),
+            short_commit(sha),
+            report.machine
+        )?;
+        for path in &report.committed_paths {
+            writeln!(out, "  {}", path.display())?;
+        }
+    }
+    if report.pulled_rebased {
+        writeln!(
+            out,
+            "Pulled and rebased `{}` from `{}`.",
+            report.branch, report.remote
+        )?;
+    }
+    if report.pushed {
+        writeln!(out, "Pushed `{}` to `{}`.", report.branch, report.remote)?;
+    }
+
+    write_generate_report(&report.generate, out, err)
+}
+
+fn write_generate_report(
+    report: &GenerateReport,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DaemonError> {
     for warning in &report.warnings {
         writeln!(err, "warning: {warning}")?;
     }
@@ -566,14 +601,4 @@ fn run_status_command(
 
 fn short_commit(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
-}
-
-fn run_identity_stub(command: &'static str) -> Result<(), DaemonError> {
-    let paths = DaemonPaths::resolve_from_env()?;
-    let env_machine = read_env_machine()?;
-    let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
-    Err(DaemonError::NotYetImplemented {
-        command,
-        machine: resolved.name,
-    })
 }

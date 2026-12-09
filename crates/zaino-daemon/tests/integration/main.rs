@@ -10,6 +10,7 @@ mod packages;
 mod paths;
 mod status;
 mod structured_generate;
+mod sync;
 mod tidy;
 mod websocket;
 

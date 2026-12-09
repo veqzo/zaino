@@ -268,9 +268,9 @@ pub enum PackageError {
         /// Allowed maximum.
         limit: usize,
     },
-    /// `package remove` found modified or unverified skills and `--force` was not passed.
+    /// `package remove` found modified or unverified skills and force was not set.
     #[error(
-        "refusing to remove package `{name}`; pass `--force` to delete modified or unverified skills:\n{}",
+        "refusing to remove package `{name}`; modified or unverified skills require force:\n{}",
         reasons.iter().map(|r| format!("  {r}")).collect::<Vec<_>>().join("\n")
     )]
     RemoveRefused {

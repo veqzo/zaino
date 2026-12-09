@@ -486,7 +486,7 @@ fn package_remove_refuses_modified_skill_without_force() {
     assert!(!refused.status.success());
     let err = stderr_text(&refused);
     assert!(err.contains("content hash mismatch"), "stderr: {err}");
-    assert!(err.contains("--force"), "stderr: {err}");
+    assert!(err.contains("require force"), "stderr: {err}");
     assert_eq!(
         fs::read_to_string(&skill_md).expect("skill still present"),
         edited
@@ -542,7 +542,7 @@ fn package_remove_treats_a_missing_content_hash_as_unverified() {
     assert!(!refused.status.success());
     let err = stderr_text(&refused);
     assert!(err.contains("no recorded content hash"), "stderr: {err}");
-    assert!(err.contains("--force"), "stderr: {err}");
+    assert!(err.contains("require force"), "stderr: {err}");
 
     let forced = daemon_cmd(&home)
         .args(["package", "remove", "legacy-pack", "--force"])

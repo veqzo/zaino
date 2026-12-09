@@ -191,7 +191,7 @@ pub(super) async fn handle_packages_remove(
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
     let result = run_blocking(move || {
-        let report = remove_package(&paths, &parsed.name, false)
+        let report = remove_package(&paths, &parsed.name, parsed.force)
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         Ok(PackagesRemoveResult {
             name: report.name.as_str().to_owned(),

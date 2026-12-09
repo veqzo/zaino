@@ -654,11 +654,42 @@ async fn phase1_rpc_parity_and_live_notifications() {
         "packages.update with updated=false must not emit packages.changed"
     );
 
+    // packages.remove refuses local edits without force and succeeds with it
+    let skill_md = harness
+        .paths
+        .store_root()
+        .as_path()
+        .join("skills/hello-skill/SKILL.md");
+    std::fs::write(
+        &skill_md,
+        "---\nname: hello-skill\ndescription: Demo skill\n---\nEdited!\n",
+    )
+    .expect("edit skill");
+    let refused = send_rpc(
+        &mut ws,
+        170,
+        METHOD_PACKAGES_REMOVE,
+        Some(json!({"name": "demo-skills"})),
+    )
+    .await
+    .expect("rpc");
+    assert!(
+        refused.get("error").is_some(),
+        "expected removal refusal: {refused}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("require force"),
+        "error: {refused}"
+    );
+
     let pkg_remove = send_rpc(
         &mut ws,
         17,
         METHOD_PACKAGES_REMOVE,
-        Some(json!({"name": "demo-skills"})),
+        Some(json!({"name": "demo-skills", "force": true})),
     )
     .await
     .expect("rpc");

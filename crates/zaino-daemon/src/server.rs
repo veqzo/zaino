@@ -7,11 +7,13 @@ mod watcher;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -29,6 +31,8 @@ use handshake::validate_upgrade_request;
 use watcher::spawn_watcher;
 
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 128;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 
 /// Errors produced when starting or running the Daemon WebSocket server.
 #[derive(Debug, Error)]
@@ -158,9 +162,6 @@ pub fn resolve_bind_addr(
 
 /// Starts the WebSocket JSON-RPC server in the current Tokio runtime.
 pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerError> {
-    let token = AuthToken::generate_and_persist(&config.paths)?;
-    let token_path = config.paths.auth_token_path();
-
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|source| ServerError::Bind {
@@ -172,6 +173,9 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
         source,
     })?;
 
+    let token = AuthToken::generate_and_persist(&config.paths)?;
+    let token_path = config.paths.auth_token_path();
+
     let (notif_tx, _) = broadcast::channel::<JsonRpcNotification>(NOTIFICATION_CHANNEL_CAPACITY);
     let state = ServerState {
         paths: config.paths.clone(),
@@ -181,12 +185,30 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
 
     let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone());
     let shutdown = config.shutdown.clone();
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     let task = tokio::spawn(async move {
         let mut conn_tasks = tokio::task::JoinSet::new();
         loop {
-            tokio::select! {
+            while let Some(res) = conn_tasks.try_join_next() {
+                if let Err(err) = res {
+                    tracing::debug!(?err, "connection task ended with join error");
+                }
+            }
+
+            let permit = tokio::select! {
                 () = shutdown.cancelled() => break,
+                permit = conn_semaphore.clone().acquire_owned() => match permit {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            };
+
+            tokio::select! {
+                () = shutdown.cancelled() => {
+                    drop(permit);
+                    break;
+                }
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
@@ -194,6 +216,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
                             let conn_token = token.clone();
                             let conn_shutdown = shutdown.child_token();
                             conn_tasks.spawn(async move {
+                                let _permit = permit;
                                 handle_connection(
                                     stream,
                                     local_addr,
@@ -205,6 +228,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
                             });
                         }
                         Err(err) => {
+                            drop(permit);
                             tracing::warn!(?err, "WebSocket TCP accept failed");
                         }
                     }
@@ -274,20 +298,27 @@ async fn handle_connection(
     let expected_port = local_addr.port();
     let bind_ip = local_addr.ip();
 
-    let ws_stream = match accept_hdr_async_with_config(
+    let handshake_fut = accept_hdr_async_with_config(
         stream,
         |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
             validate_upgrade_request(req, expected_port, bind_ip, &token)?;
             Ok(res)
         },
         Some(ws_config),
-    )
-    .await
-    {
-        Ok(ws) => ws,
-        Err(err) => {
-            tracing::debug!(?err, "rejected WebSocket upgrade");
-            return;
+    );
+
+    let ws_stream = tokio::select! {
+        () = shutdown.cancelled() => return,
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_fut) => match res {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(err)) => {
+                tracing::debug!(?err, "rejected WebSocket upgrade");
+                return;
+            }
+            Err(_elapsed) => {
+                tracing::debug!("WebSocket upgrade timed out");
+                return;
+            }
         }
     };
 
@@ -313,7 +344,14 @@ async fn handle_connection(
 
                 match msg {
                     Message::Text(text) => {
-                        if let Some(resp) = process_text_frame(&state, &mut initialized, text.as_ref()).await
+                        let resp_opt = tokio::select! {
+                            () = shutdown.cancelled() => {
+                                drop(ws_tx.send(Message::Close(None)).await);
+                                break;
+                            }
+                            resp = process_text_frame(&state, &mut initialized, text.as_ref()) => resp,
+                        };
+                        if let Some(resp) = resp_opt
                             && let Ok(encoded) = serde_json::to_string(&resp)
                             && ws_tx.send(Message::Text(encoded.into())).await.is_err()
                         {

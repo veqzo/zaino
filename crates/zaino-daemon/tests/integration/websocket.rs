@@ -829,3 +829,32 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         assert_eq!(std::fs::read_to_string(&decoy).expect("read decoy"), "keep");
     }
 }
+
+#[tokio::test]
+async fn stalled_handshake_does_not_block_shutdown_and_bind_failure_preserves_token() {
+    let harness = TestHarness::start().await.expect("start harness");
+
+    // 1. Bind failure on already-bound port must not overwrite the running server's token file.
+    let err = start_server(ServeConfig {
+        paths: harness.paths.clone(),
+        bind_addr: harness.handle.local_addr,
+        shutdown: CancellationToken::new(),
+    })
+    .await
+    .err()
+    .expect("binding to already-bound address must fail");
+    assert!(matches!(err, ServerError::Bind { .. }));
+    assert_eq!(
+        std::fs::read_to_string(&harness.handle.token_path).expect("read token"),
+        harness.token
+    );
+
+    // 2. A stalled TCP client that never sends an HTTP upgrade must not deadlock shutdown.
+    let _stalled = TcpStream::connect(harness.handle.local_addr)
+        .await
+        .expect("connect raw tcp");
+
+    tokio::time::timeout(Duration::from_secs(2), harness.handle.shutdown())
+        .await
+        .expect("shutdown must not hang on stalled upgrade");
+}

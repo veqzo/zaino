@@ -10,7 +10,7 @@ use super::PackageError;
 use super::cache::{
     ensure_not_symlink, read_dir_files, read_tree_files, store_skills_root, write_tree_files,
 };
-use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw_env};
+use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw_with_ceiling};
 
 /// Staged result of merging one skill directory during `package update`.
 pub(super) struct StagedSkillMerge {
@@ -257,8 +257,8 @@ fn merge_file_bytes(
 
     // Keep `merge-file` inside the temporary directory so a repository in the process cwd
     // cannot supply config or attributes.
-    let ceiling = tmp_dir.parent().unwrap_or(tmp_dir).as_os_str().to_owned();
-    let output = run_git_raw_env(
+    let ceiling = tmp_dir.parent().unwrap_or(tmp_dir);
+    let output = run_git_raw_with_ceiling(
         Some(tmp_dir),
         [
             "merge-file",
@@ -273,7 +273,7 @@ fn merge_file_bytes(
             &other_path.to_string_lossy(),
         ],
         DEFAULT_GIT_TIMEOUT,
-        &[("GIT_CEILING_DIRECTORIES", ceiling.as_os_str())],
+        Some(ceiling),
     )?;
 
     let merged_bytes = std::fs::read(&cur_path).map_err(|source| PackageError::Io {

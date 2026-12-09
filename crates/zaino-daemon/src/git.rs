@@ -366,21 +366,24 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_env(cwd, args, timeout, &[])
+    run_git_raw_full(cwd, args, timeout, false, None)
 }
 
-/// Runs `git` with explicit arguments, timeout, and additional environment overrides.
-pub(crate) fn run_git_raw_env<I, S>(
+/// Runs `git` with explicit arguments, timeout, and a `GIT_CEILING_DIRECTORIES` boundary.
+///
+/// The ceiling stops git from reading configuration or attributes from a repository above
+/// `ceiling` when the caller works inside an unrelated temporary directory.
+pub(crate) fn run_git_raw_with_ceiling<I, S>(
     cwd: Option<&Path>,
     args: I,
     timeout: Duration,
-    envs: &[(&str, &OsStr)],
+    ceiling: Option<&Path>,
 ) -> Result<GitOutput, GitError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_full(cwd, args, timeout, false, envs)
+    run_git_raw_full(cwd, args, timeout, false, ceiling)
 }
 
 /// Runs `git` with explicit arguments, timeout, and optional `file://` protocol allowance.
@@ -394,7 +397,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_full(cwd, args, timeout, allow_file, &[])
+    run_git_raw_full(cwd, args, timeout, allow_file, None)
 }
 
 fn run_git_raw_full<I, S>(
@@ -402,7 +405,7 @@ fn run_git_raw_full<I, S>(
     args: I,
     timeout: Duration,
     allow_file: bool,
-    envs: &[(&str, &OsStr)],
+    ceiling: Option<&Path>,
 ) -> Result<GitOutput, GitError>
 where
     I: IntoIterator<Item = S>,
@@ -423,6 +426,9 @@ where
     for var in GIT_ENV_OVERRIDES_TO_REMOVE {
         cmd.env_remove(var);
     }
+    if let Some(ceiling) = ceiling {
+        cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+    }
     cmd.args(&arg_list)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
@@ -439,9 +445,6 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, value) in envs {
-        cmd.env(key, value);
-    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }

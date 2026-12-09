@@ -1,0 +1,343 @@
+//! Store config listing, reading, adopting, importing, and regenerating RPC handlers.
+
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::Value;
+use zaino_config::{StoreSnapshot, estimate_tokens, load_store};
+use zaino_harness::FilePermissions;
+use zaino_protocol::{
+    ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind, ConfigImportFileParams,
+    ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
+    ConfigRegenerateParams, ConfigRegenerateResult, JsonRpcError, StoreEntrySummary,
+};
+
+use crate::generate::atomic_write::write_bytes_atomic;
+use crate::generate::run_generate;
+use crate::paths::{DaemonPaths, create_private_dir_all};
+
+use super::{
+    ServerState, emit_config_changed, parse_params, parse_required_params,
+    resolve_required_machine, run_blocking, to_json,
+};
+
+pub(super) async fn handle_config_list(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: ConfigListParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let entries = run_blocking(move || {
+        let snapshot = load_store(paths.store_root())
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        Ok(collect_store_entries(&snapshot, parsed.category))
+    })
+    .await?;
+    to_json(&ConfigListResult { entries })
+}
+
+fn collect_store_entries(
+    snapshot: &StoreSnapshot,
+    filter: Option<ConfigCategoryKind>,
+) -> Vec<StoreEntrySummary> {
+    let mut entries = Vec::new();
+    let wants = |cat: ConfigCategoryKind| filter.is_none_or(|f| f == cat);
+
+    if wants(ConfigCategoryKind::Rules) {
+        for r in &snapshot.markdown.rules {
+            entries.push(StoreEntrySummary {
+                path: r.store_path.clone(),
+                category: ConfigCategoryKind::Rules,
+                name: r.name.clone(),
+                approx_tokens: Some(estimate_tokens(&r.doc.body)),
+            });
+        }
+    }
+    if wants(ConfigCategoryKind::Skills) {
+        for s in &snapshot.markdown.skills {
+            entries.push(StoreEntrySummary {
+                path: s.store_path.clone(),
+                category: ConfigCategoryKind::Skills,
+                name: s.name.clone(),
+                approx_tokens: Some(estimate_tokens(&s.doc.body)),
+            });
+        }
+    }
+    if wants(ConfigCategoryKind::Commands) {
+        for c in &snapshot.markdown.commands {
+            entries.push(StoreEntrySummary {
+                path: c.store_path.clone(),
+                category: ConfigCategoryKind::Commands,
+                name: c.name.clone(),
+                approx_tokens: Some(estimate_tokens(&c.doc.body)),
+            });
+        }
+    }
+    if wants(ConfigCategoryKind::Agents) {
+        for a in &snapshot.markdown.agents {
+            entries.push(StoreEntrySummary {
+                path: a.store_path.clone(),
+                category: ConfigCategoryKind::Agents,
+                name: a.name.clone(),
+                approx_tokens: Some(estimate_tokens(&a.doc.body)),
+            });
+        }
+    }
+    if wants(ConfigCategoryKind::Mcp) {
+        for m in &snapshot.structured.mcp_servers {
+            entries.push(StoreEntrySummary {
+                path: m.store_path.clone(),
+                category: ConfigCategoryKind::Mcp,
+                name: m.name.clone(),
+                approx_tokens: None,
+            });
+        }
+    }
+    if wants(ConfigCategoryKind::Roles) {
+        for r in &snapshot.structured.roles {
+            entries.push(StoreEntrySummary {
+                path: r.store_path.clone(),
+                category: ConfigCategoryKind::Roles,
+                name: r.id.clone(),
+                approx_tokens: None,
+            });
+        }
+    }
+    if wants(ConfigCategoryKind::Lineups) {
+        for l in &snapshot.structured.lineups {
+            entries.push(StoreEntrySummary {
+                path: l.store_path.clone(),
+                category: ConfigCategoryKind::Lineups,
+                name: l.id.clone(),
+                approx_tokens: None,
+            });
+        }
+    }
+    if wants(ConfigCategoryKind::Policy) {
+        for p in &snapshot.structured.policies {
+            entries.push(StoreEntrySummary {
+                path: p.store_path.clone(),
+                category: ConfigCategoryKind::Policy,
+                name: p.id.clone(),
+                approx_tokens: None,
+            });
+        }
+        for h in &snapshot.structured.hooks {
+            entries.push(StoreEntrySummary {
+                path: h.store_path.clone(),
+                category: ConfigCategoryKind::Policy,
+                name: h.name.clone(),
+                approx_tokens: None,
+            });
+        }
+    }
+    if wants(ConfigCategoryKind::Settings) && snapshot.structured.settings.is_some() {
+        entries.push(StoreEntrySummary {
+            path: "settings.toml".to_owned(),
+            category: ConfigCategoryKind::Settings,
+            name: "settings".to_owned(),
+            approx_tokens: None,
+        });
+    }
+
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    entries
+}
+
+pub(super) async fn handle_config_read(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: ConfigReadParams = parse_required_params(params)?;
+    let rel = validate_store_rel_path(&parsed.path)?;
+    let paths = state.paths.clone();
+    let result = run_blocking(move || {
+        let store_root = paths.store_root().as_path();
+        let target = store_root.join(&rel);
+        let meta = std::fs::symlink_metadata(&target).map_err(|err| {
+            JsonRpcError::domain_error(format!("failed to read `{}`: {err}", parsed.path))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(JsonRpcError::domain_error(format!(
+                "`{}` is not a regular Store file",
+                parsed.path
+            )));
+        }
+        let content = std::fs::read_to_string(&target).map_err(|err| {
+            JsonRpcError::domain_error(format!("failed to read `{}`: {err}", parsed.path))
+        })?;
+        Ok(ConfigReadResult {
+            path: parsed.path,
+            content,
+        })
+    })
+    .await?;
+    to_json(&result)
+}
+
+pub(super) async fn handle_config_adopt(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: ConfigAdoptParams = parse_required_params(params)?;
+    let bytes_written = import_file_into_store(
+        &state.paths,
+        &parsed.source_path,
+        &parsed.store_path,
+        parsed.overwrite,
+    )
+    .await?;
+
+    emit_config_changed(
+        &state.notifications,
+        vec![parsed.store_path.clone()],
+        "adopt",
+    );
+    to_json(&ConfigAdoptResult {
+        store_path: parsed.store_path,
+        bytes_written,
+    })
+}
+
+pub(super) async fn handle_config_import_file(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: ConfigImportFileParams = parse_required_params(params)?;
+    let bytes_written = import_file_into_store(
+        &state.paths,
+        &parsed.source_path,
+        &parsed.store_path,
+        parsed.overwrite,
+    )
+    .await?;
+
+    emit_config_changed(
+        &state.notifications,
+        vec![parsed.store_path.clone()],
+        "import_file",
+    );
+    to_json(&ConfigImportFileResult {
+        store_path: parsed.store_path,
+        bytes_written,
+    })
+}
+
+async fn import_file_into_store(
+    paths: &DaemonPaths,
+    source_path: &str,
+    store_path: &str,
+    overwrite: bool,
+) -> Result<usize, JsonRpcError> {
+    let rel = validate_store_rel_path(store_path)?;
+    let src = PathBuf::from(source_path);
+    if !src.is_absolute() {
+        return Err(JsonRpcError::invalid_params(
+            "source_path must be an absolute path",
+        ));
+    }
+    let paths_clone = paths.clone();
+    let store_path_owned = store_path.to_owned();
+    run_blocking(move || {
+        let src_meta = std::fs::symlink_metadata(&src).map_err(|err| {
+            JsonRpcError::domain_error(format!("failed to inspect source: {err}"))
+        })?;
+        if !src_meta.is_file() {
+            return Err(JsonRpcError::domain_error(
+                "source_path must point to a regular file",
+            ));
+        }
+        let content = std::fs::read(&src)
+            .map_err(|err| JsonRpcError::domain_error(format!("failed to read source: {err}")))?;
+        let dest = paths_clone.store_root().as_path().join(&rel);
+        if dest.exists() && !overwrite {
+            return Err(JsonRpcError::domain_error(format!(
+                "Store file `{store_path_owned}` already exists"
+            )));
+        }
+        if let Some(parent) = dest.parent() {
+            create_private_dir_all(parent)
+                .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        }
+        write_bytes_atomic(&dest, &content, FilePermissions::Default)
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        Ok(content.len())
+    })
+    .await
+}
+
+fn validate_store_rel_path(raw: &str) -> Result<PathBuf, JsonRpcError> {
+    if raw.is_empty() || raw.contains('\\') || raw.starts_with('/') {
+        return Err(JsonRpcError::invalid_params(
+            "store path must be a non-empty relative POSIX path",
+        ));
+    }
+    let path = Path::new(raw);
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s == ".git" && out.as_os_str().is_empty() {
+                    return Err(JsonRpcError::invalid_params(
+                        "store path cannot target `.git`",
+                    ));
+                }
+                out.push(seg);
+            }
+            _ => {
+                return Err(JsonRpcError::invalid_params(
+                    "store path cannot contain `.` or `..` or root prefixes",
+                ));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(JsonRpcError::invalid_params("store path cannot be empty"));
+    }
+    Ok(out)
+}
+
+pub(super) async fn handle_config_regenerate(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let _: ConfigRegenerateParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let result = run_blocking(move || {
+        let machine = resolve_required_machine(&paths)?;
+        let report = run_generate(&paths, &machine)
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        Ok(ConfigRegenerateResult {
+            machine: report.machine.as_str().to_owned(),
+            written_files: report
+                .written_files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            removed_files: report
+                .removed_files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            skipped_drifted: report
+                .skipped_drifted
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            warnings: report.warnings.iter().map(ToString::to_string).collect(),
+            entry_errors: report
+                .entry_errors
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        })
+    })
+    .await?;
+
+    emit_config_changed(
+        &state.notifications,
+        result.written_files.clone(),
+        "regenerate",
+    );
+    to_json(&result)
+}

@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use zaino_config::MachineName;
+use zaino_config::{MachineName, RemoteUrlError, validate_remote_url};
 use zaino_protocol::{SyncRunResult, SyncStatusResult};
 
 use crate::generate::{GenerateError, GenerateReport, run_generate};
@@ -64,6 +64,9 @@ pub enum SyncError {
         /// Active Machine identity.
         machine: MachineName,
     },
+    /// The configured or `.git/config` `origin` remote URL failed validation.
+    #[error(transparent)]
+    InvalidRemote(#[from] RemoteUrlError),
     /// A `git rebase` was already in progress when `sync` started.
     #[error(
         "store repository `{store_root}` has a rebase in progress; finish or abort it with plain `git` before running sync"
@@ -256,6 +259,9 @@ pub fn run_sync_rpc(
             });
         }
         git_origin_url(store_root)?
+            .as_deref()
+            .map(validate_remote_url)
+            .transpose()?
     };
 
     let outcome = run_sync_inner(paths, machine, remote.as_deref())?;
@@ -825,6 +831,36 @@ mod tests {
         let result = cleanup_failed_sync(root, Some(&pre_sync_head), true);
 
         assert!(matches!(result, Err(GitError::CommandFailed { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn run_sync_rpc_rejects_git_protocol_origin_fallback() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::paths::PathOverrides;
+
+        let tmp = tempfile::TempDir::new()?;
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&store)?;
+        run_git(Some(&store), ["init", "-b", "main"])?;
+        run_git(
+            Some(&store),
+            ["remote", "add", "origin", "git://example.test/store.git"],
+        )?;
+
+        let paths = DaemonPaths::resolve(&PathOverrides {
+            home_dir: Some(tmp.path().join("home")),
+            store_dir: Some(store),
+            config_dir: Some(tmp.path().join("config")),
+            data_dir: Some(tmp.path().join("data")),
+        })?;
+        let machine = MachineName::new("workstation")?;
+
+        let result = run_sync_rpc(&paths, &machine);
+        assert!(matches!(
+            result,
+            Err(SyncError::InvalidRemote(RemoteUrlError::GitProtocol))
+        ));
         Ok(())
     }
 }

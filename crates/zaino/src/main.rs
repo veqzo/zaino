@@ -24,8 +24,8 @@ fn main() -> anyhow::Result<()> {
             .build()?,
     );
 
-    // Read optional OFL font files before GPUI starts so no filesystem I/O runs on the UI thread.
-    let bundled_fonts = BundledFonts::load();
+    // Font files are embedded by build.rs; no filesystem I/O happens at startup.
+    let bundled_fonts = BundledFonts::embedded();
 
     gpui_platform::application()
         .with_assets(ZainoAssets)

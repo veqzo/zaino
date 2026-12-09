@@ -1,9 +1,10 @@
 //! Embedded SVG icons and optional bundled font loading for the Zaino Client.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
 
 use gpui::{AssetSource, Result as GpuiResult, SharedString, TextSystem};
+
+include!(concat!(env!("OUT_DIR"), "/bundled_fonts.rs"));
 
 /// Logical icon names matching `crates/zaino/assets/icons/*.svg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,16 +103,10 @@ impl AssetSource for ZainoAssets {
     }
 }
 
-/// Expected OFL font filenames under `assets/fonts/` (`DESIGN.md` §2).
-pub const EXPECTED_FONT_FILES: [&str; 5] = [
-    "Figtree-Regular.ttf",
-    "Figtree-Medium.ttf",
-    "Figtree-SemiBold.ttf",
-    "GeistMono-Regular.ttf",
-    "GeistMono-Medium.ttf",
-];
+/// GPUI's system monospace family alias used when Geist Mono is not bundled.
+pub const SYSTEM_MONO_FONT: &str = ".ZedMono";
 
-/// Bundled OFL font payloads read from disk before the GPUI app starts.
+/// Compile-time embedded OFL font payloads.
 #[derive(Debug, Default)]
 pub struct BundledFonts {
     payloads: Vec<Cow<'static, [u8]>>,
@@ -120,40 +115,24 @@ pub struct BundledFonts {
 }
 
 impl BundledFonts {
-    /// Reads the expected OFL `.ttf` files from `assets/fonts/`, skipping absent files.
-    ///
-    /// Call this before starting GPUI so filesystem reads never run on the UI thread.
-    pub fn load() -> Self {
-        let font_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join("fonts");
-        Self::load_from(&font_dir)
-    }
-
-    fn load_from(font_dir: &Path) -> Self {
+    /// Collects the font payloads embedded by `build.rs`, skipping files absent at build time.
+    pub fn embedded() -> Self {
         let mut fonts = Self::default();
 
-        for filename in EXPECTED_FONT_FILES {
-            let path = font_dir.join(filename);
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    if filename.starts_with("Figtree") {
-                        fonts.figtree_loaded = true;
-                    } else if filename.starts_with("GeistMono") {
-                        fonts.geist_mono_loaded = true;
-                    }
-                    fonts.payloads.push(Cow::Owned(bytes));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    tracing::debug!(
-                        font = filename,
-                        "bundled OFL font not present; using fallback"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(font = filename, error = %err, "failed to read bundled font");
-                }
+        for (filename, payload) in BUNDLED_FONT_FILES {
+            let Some(bytes) = payload else {
+                tracing::debug!(
+                    font = filename,
+                    "bundled OFL font not present at build time; using fallback"
+                );
+                continue;
+            };
+            if filename.starts_with("Figtree") {
+                fonts.figtree_loaded = true;
+            } else if filename.starts_with("GeistMono") {
+                fonts.geist_mono_loaded = true;
             }
+            fonts.payloads.push(Cow::Borrowed(bytes));
         }
 
         fonts
@@ -173,7 +152,7 @@ impl FontFamilies {
     fn fallback() -> Self {
         Self {
             ui: SharedString::from(".SystemUIFont"),
-            mono: SharedString::from(".SystemUIFont"),
+            mono: SharedString::from(SYSTEM_MONO_FONT),
         }
     }
 }
@@ -216,8 +195,8 @@ mod tests {
     use gpui::AssetSource;
 
     use super::{
-        BundledFonts, EXPECTED_FONT_FILES, FontFamilies, IconName, ZainoAssets,
-        resolve_font_families,
+        BUNDLED_FONT_FILES, BundledFonts, EXPECTED_FONT_FILES, FontFamilies, IconName,
+        SYSTEM_MONO_FONT, ZainoAssets, resolve_font_families,
     };
 
     #[test]
@@ -237,29 +216,32 @@ mod tests {
     }
 
     #[test]
-    fn missing_font_files_load_without_error_and_fall_back_to_system_fonts() {
-        let dir = tempfile::TempDir::new().expect("font temp dir");
-        let fonts = BundledFonts::load_from(&dir.path().join("fonts-does-not-exist"));
-        assert_eq!(fonts.payloads.len(), 0);
-        assert!(!fonts.figtree_loaded);
-        assert!(!fonts.geist_mono_loaded);
-
-        let families = resolve_font_families(false, false);
-        assert_eq!(families, FontFamilies::fallback());
-        assert_eq!(families.ui.as_ref(), ".SystemUIFont");
-        assert_eq!(families.mono.as_ref(), ".SystemUIFont");
+    fn generated_font_table_matches_the_expected_file_list() {
+        assert_eq!(BUNDLED_FONT_FILES.len(), EXPECTED_FONT_FILES.len());
+        for (filename, _) in BUNDLED_FONT_FILES {
+            assert!(EXPECTED_FONT_FILES.contains(&filename));
+        }
     }
 
     #[test]
-    fn bundled_font_files_set_ui_and_mono_families() {
-        let dir = tempfile::TempDir::new().expect("font temp dir");
-        for filename in EXPECTED_FONT_FILES {
-            std::fs::write(dir.path().join(filename), b"placeholder").expect("write font");
-        }
+    fn missing_fonts_fall_back_to_system_ui_and_mono_families() {
+        let families = resolve_font_families(false, false);
+        assert_eq!(families, FontFamilies::fallback());
+        assert_eq!(families.ui.as_ref(), ".SystemUIFont");
+        assert_eq!(families.mono.as_ref(), SYSTEM_MONO_FONT);
 
-        let fonts = BundledFonts::load_from(dir.path());
-        assert_eq!(fonts.payloads.len(), EXPECTED_FONT_FILES.len());
-        let families = resolve_font_families(fonts.figtree_loaded, fonts.geist_mono_loaded);
+        // The repository does not ship OFL binaries yet; embedding must still be safe.
+        let fonts = BundledFonts::embedded();
+        let embedded = BUNDLED_FONT_FILES
+            .iter()
+            .filter(|(_, payload)| payload.is_some())
+            .count();
+        assert_eq!(fonts.payloads.len(), embedded);
+    }
+
+    #[test]
+    fn present_fonts_resolve_the_bundled_family_names() {
+        let families = resolve_font_families(true, true);
         assert_eq!(families.ui.as_ref(), crate::theme::layout::FONT_UI);
         assert_eq!(families.mono.as_ref(), crate::theme::layout::FONT_MONO);
     }

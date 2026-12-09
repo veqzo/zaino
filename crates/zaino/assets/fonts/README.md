@@ -13,4 +13,4 @@ Drop the following `.ttf` files into this directory (`crates/zaino/assets/fonts/
 - `GeistMono-Regular.ttf`
 - `GeistMono-Medium.ttf`
 
-When any of these files are absent at runtime, `zaino` logs a debug notice and falls back to the OS system font (`.SystemUIFont`) without panicking. The files are read before the GPUI UI thread starts; nothing is downloaded at runtime.
+`crates/zaino/build.rs` checks which files exist at build time and embeds them with `include_bytes!`. Files that are absent are skipped, so builds without the binaries still work. At runtime, missing Figtree falls back to `.SystemUIFont` and missing Geist Mono falls back to GPUI's system monospace alias without panicking. There is no runtime path lookup and nothing is downloaded.

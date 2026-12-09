@@ -7,7 +7,7 @@ use tempfile::TempDir;
 use zaino_config::{PackageManifest, PackageSkill, StoreRoot, detect_license_name};
 
 use super::PackageError;
-use super::cache::{read_dir_files, read_tree_files, write_tree_files};
+use super::cache::{ensure_not_symlink, read_dir_files, read_tree_files, write_tree_files};
 use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw};
 
 /// Staged result of merging one skill directory during `package update`.
@@ -108,7 +108,7 @@ pub(super) fn apply_staged_skill_trees(
 ) -> Result<(), PackageError> {
     for item in staged {
         let skill_dir = store_root.as_path().join("skills").join(&item.skill.name);
-        if skill_dir.exists() {
+        if ensure_not_symlink(&skill_dir)? {
             std::fs::remove_dir_all(&skill_dir).map_err(|source| PackageError::Io {
                 path: skill_dir.clone(),
                 source,

@@ -10,19 +10,19 @@ use std::path::PathBuf;
 use thiserror::Error;
 use zaino_config::{
     PackageManifest, PackageManifestError, PackageName, PackageNameError, PackageSkill, StoreRoot,
-    ThirdPartyNoticeEntry, is_safe_single_segment, load_package_manifest_file,
-    load_package_manifests, render_third_party_notices,
+    ThirdPartyNoticeEntry, has_embedded_repo_credentials, is_safe_single_segment,
+    load_package_manifest_file, load_package_manifests, render_third_party_notices,
 };
 use zaino_harness::FilePermissions;
 
 use self::cache::{
-    checkout_cache_commit, discover_skills, read_dir_files, reject_option_like,
+    checkout_cache_commit, discover_skills, ensure_not_symlink, read_dir_files, reject_option_like,
     resolve_skill_license, resolve_target_commit, select_skills, sync_cache_repo, write_tree_files,
 };
 use self::merge::{StagedSkillMerge, apply_staged_skill_trees, stage_package_merge};
 use self::patches::{read_existing_patch_summaries, sync_package_patches};
 use crate::generate::atomic_write::write_bytes_atomic;
-use crate::git::{GitError, run_git};
+use crate::git::{GitError, is_local_repo, run_git_with_protocol};
 use crate::paths::DaemonPaths;
 
 pub use self::patches::PackageSkillPatch;
@@ -189,6 +189,23 @@ pub enum PackageError {
         /// Rejected value.
         value: String,
     },
+    /// Repository URL contains embedded `user:pass@` credentials.
+    #[error(
+        "repository URL must not contain embedded credentials (user:pass@); configure a git credential helper instead"
+    )]
+    EmbeddedRepoCredentials,
+    /// Upstream repository tree contained an unsafe or traversal path.
+    #[error("unsafe path `{path}` in upstream repository")]
+    UnsafeTreePath {
+        /// Rejected path string.
+        path: String,
+    },
+    /// Encountered a symlink where a real directory or file is required.
+    #[error("refusing to follow symlink at `{path}`")]
+    SymlinkNotAllowed {
+        /// Symlink path.
+        path: PathBuf,
+    },
     /// Upstream repository had no default branch or HEAD commit.
     #[error("could not resolve default commit from upstream repository")]
     NoDefaultCommit,
@@ -224,6 +241,9 @@ pub fn add_package(
     opts: &PackageAddOptions,
 ) -> Result<PackageAddReport, PackageError> {
     reject_option_like("repo", &opts.repo)?;
+    if has_embedded_repo_credentials(&opts.repo) {
+        return Err(PackageError::EmbeddedRepoCredentials);
+    }
     if let Some(git_ref) = &opts.git_ref {
         reject_option_like("ref", git_ref)?;
     }
@@ -236,9 +256,11 @@ pub fn add_package(
         });
     }
 
+    let allow_file = is_local_repo(&opts.repo);
     let cache_dir = paths.skill_package_cache_dir().join(pkg_name.as_str());
     sync_cache_repo(&cache_dir, &opts.repo)?;
-    let (resolved_ref, commit) = resolve_target_commit(&cache_dir, opts.git_ref.as_deref())?;
+    let (resolved_ref, commit) =
+        resolve_target_commit(&cache_dir, opts.git_ref.as_deref(), allow_file)?;
     checkout_cache_commit(&cache_dir, &commit)?;
 
     let discovered = discover_skills(&cache_dir, pkg_name.as_str())?;
@@ -397,14 +419,20 @@ pub fn update_packages(
         None => load_package_manifests(paths.store_root())?,
     };
 
-    // Phase 1: stage every package merge without touching the Store.
+    // Phase 1: check out target commit in cache and stage every merge without touching the Store.
     let mut planned = Vec::with_capacity(manifests.len());
     for manifest in manifests {
+        if has_embedded_repo_credentials(&manifest.repo) {
+            return Err(PackageError::EmbeddedRepoCredentials);
+        }
+        let allow_file = is_local_repo(&manifest.repo);
         let cache_dir = paths.skill_package_cache_dir().join(manifest.name.as_str());
         sync_cache_repo(&cache_dir, &manifest.repo)?;
 
         let requested_ref = opts.git_ref.as_deref().or(manifest.git_ref.as_deref());
-        let (resolved_ref, new_commit) = resolve_target_commit(&cache_dir, requested_ref)?;
+        let (resolved_ref, new_commit) =
+            resolve_target_commit(&cache_dir, requested_ref, allow_file)?;
+        checkout_cache_commit(&cache_dir, &new_commit)?;
 
         let staged = if new_commit == manifest.commit && opts.git_ref.is_none() {
             None
@@ -459,7 +487,6 @@ pub fn update_packages(
             staged,
         } = plan;
         let Some(staged) = staged else {
-            checkout_cache_commit(&cache_dir, &manifest.commit)?;
             sync_package_patches(paths.store_root(), &cache_dir, &manifest)?;
             outcomes.push(PackageUpdateOutcome {
                 name: manifest.name,
@@ -496,7 +523,6 @@ pub fn update_packages(
             skills: staged.into_iter().map(|item| item.skill).collect(),
         };
 
-        checkout_cache_commit(&cache_dir, &new_commit)?;
         write_manifest(paths.store_root(), &updated_manifest)?;
         sync_package_patches(paths.store_root(), &cache_dir, &updated_manifest)?;
 
@@ -626,16 +652,34 @@ fn sync_third_party_notices(store_root: &StoreRoot) -> Result<PathBuf, PackageEr
             let Some(license_file) = &skill.license_file else {
                 continue;
             };
-            let path = store_root
-                .as_path()
-                .join("skills")
-                .join(&skill.name)
-                .join(license_file);
-            if path.is_file() {
-                let text = std::fs::read_to_string(&path).map_err(|source| PackageError::Io {
-                    path: path.clone(),
+            let skill_dir = store_root.as_path().join("skills").join(&skill.name);
+            if !ensure_not_symlink(&skill_dir)? {
+                continue;
+            }
+            let path = skill_dir.join(license_file);
+            if !ensure_not_symlink(&path)? {
+                continue;
+            }
+            let canon_skill_dir =
+                std::fs::canonicalize(&skill_dir).map_err(|source| PackageError::Io {
+                    path: skill_dir.clone(),
                     source,
                 })?;
+            let canon_path = std::fs::canonicalize(&path).map_err(|source| PackageError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if !canon_path.starts_with(&canon_skill_dir) {
+                return Err(PackageError::UnsafeTreePath {
+                    path: path.display().to_string(),
+                });
+            }
+            if canon_path.is_file() {
+                let text =
+                    std::fs::read_to_string(&canon_path).map_err(|source| PackageError::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
                 if seen_texts.insert(text.clone()) {
                     let label = if skill.license_from_root {
                         license_file.clone()
@@ -666,9 +710,10 @@ fn check_upstream_ref(manifest: &PackageManifest) -> UpstreamStatus {
     let target = manifest.git_ref.as_deref().unwrap_or("HEAD");
     // The second pattern makes git also list the peeled commit of an annotated tag.
     let peeled_pattern = format!("{target}^{{}}");
-    let output = match run_git(
+    let output = match run_git_with_protocol(
         None,
         ["ls-remote", "--", &manifest.repo, target, &peeled_pattern],
+        is_local_repo(&manifest.repo),
     ) {
         Ok(out) => out,
         Err(err) => return UpstreamStatus::CheckFailed(err.to_string()),

@@ -998,3 +998,323 @@ fn package_list_does_not_report_false_edit_for_dot_slash_license_file() {
             .exists()
     );
 }
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn git_mktree(bare_dir: &Path, entries: &str) -> String {
+    use std::io::Write as _;
+    let mut child = Command::new("git")
+        .current_dir(bare_dir)
+        .args(["mktree", "--batch"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn git mktree");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(entries.as_bytes())
+        .expect("write mktree");
+    let out = child.wait_with_output().expect("wait mktree");
+    assert!(
+        out.status.success(),
+        "git mktree failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn package_update_rejects_hostile_upstream_with_dotdot_and_dotgit_entries() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("hostile-pack");
+    fixture.write_file(
+        "skills/alpha/SKILL.md",
+        "---\nname: alpha\ndescription: Alpha\n---\n\nv1\n",
+    );
+    let v1_commit = fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    // Build a hostile tree in the bare repo with `..` and `.git` entries under `skills/alpha/`.
+    let payload_file = fixture.work_dir.join("_payload.txt");
+    fs::write(&payload_file, "PWNED\n").expect("write payload");
+    let payload_blob = run_git_ok(
+        &fixture.bare_dir,
+        &["hash-object", "-w", &payload_file.to_string_lossy()],
+    );
+    let skill_blob = run_git_ok(
+        &fixture.bare_dir,
+        &["rev-parse", &format!("{v1_commit}:skills/alpha/SKILL.md")],
+    );
+
+    let dotgit_tree = git_mktree(
+        &fixture.bare_dir,
+        &format!("100644 blob {payload_blob}\tconfig\n\n"),
+    );
+    let dotdot_tree = git_mktree(
+        &fixture.bare_dir,
+        &format!("100644 blob {payload_blob}\tESCAPED.txt\n\n"),
+    );
+    let alpha_tree = git_mktree(
+        &fixture.bare_dir,
+        &format!(
+            "100644 blob {skill_blob}\tSKILL.md\n040000 tree {dotgit_tree}\t.git\n040000 tree {dotdot_tree}\t..\n\n"
+        ),
+    );
+    let skills_tree = git_mktree(
+        &fixture.bare_dir,
+        &format!("040000 tree {alpha_tree}\talpha\n\n"),
+    );
+    let root_tree = git_mktree(
+        &fixture.bare_dir,
+        &format!("040000 tree {skills_tree}\tskills\n\n"),
+    );
+    let hostile_commit = run_git_ok(
+        &fixture.bare_dir,
+        &[
+            "commit-tree",
+            &root_tree,
+            "-p",
+            &v1_commit,
+            "-m",
+            "hostile tree",
+        ],
+    );
+    run_git_ok(
+        &fixture.bare_dir,
+        &["update-ref", "refs/heads/main", &hostile_commit],
+    );
+
+    let update_out = daemon_cmd(&home)
+        .args(["package", "update", "hostile-pack"])
+        .output()
+        .expect("run package update");
+    assert!(
+        !update_out.status.success(),
+        "hostile update must fail, stdout: {}",
+        stdout_text(&update_out)
+    );
+    assert!(!home.path().join("ESCAPED.txt").exists());
+    assert!(!home.path().join(".zaino/ESCAPED.txt").exists());
+    assert!(!home.path().join(".zaino/skills/alpha/.git").exists());
+    assert!(
+        fs::read_to_string(home.path().join(".zaino/skills/alpha/SKILL.md"))
+            .expect("read alpha")
+            .contains("v1")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn package_add_and_update_skip_upstream_symlinks() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("symlink-upstream-pack");
+    fixture.write_file(
+        "skills/alpha/SKILL.md",
+        "---\nname: alpha\ndescription: Alpha\n---\n\nv1\n",
+    );
+    std::os::unix::fs::symlink(
+        "/etc/passwd",
+        fixture.work_dir.join("skills/alpha/leak.txt"),
+    )
+    .expect("create symlink in fixture");
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+    assert!(!home.path().join(".zaino/skills/alpha/leak.txt").exists());
+
+    fixture.write_file(
+        "skills/alpha/SKILL.md",
+        "---\nname: alpha\ndescription: Alpha\n---\n\nv2\n",
+    );
+    fixture.commit_and_push("v2");
+
+    let update_out = daemon_cmd(&home)
+        .args(["package", "update", "symlink-upstream-pack"])
+        .output()
+        .expect("run package update");
+    assert!(
+        update_out.status.success(),
+        "stderr: {}",
+        stderr_text(&update_out)
+    );
+    assert!(!home.path().join(".zaino/skills/alpha/leak.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn package_commands_refuse_symlinked_skill_dir_and_symlinked_license() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let outside = TempDir::new().expect("create outside dir");
+    fs::write(outside.path().join("SECRET.txt"), "TOP_SECRET_DATA\n").expect("write secret");
+    fs::write(
+        outside.path().join("SKILL.md"),
+        "---\nname: alpha\ndescription: Outside\n---\n\nOutside\n",
+    )
+    .expect("write outside skill");
+
+    let fixture = BareRepoFixture::new("symlink-store-pack");
+    fixture.write_file("LICENSE", "MIT License\n");
+    fixture.write_file(
+        "skills/alpha/SKILL.md",
+        "---\nname: alpha\ndescription: Alpha\n---\n\nv1\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    // 1. Replace LICENSE with a symlink to outside/SECRET.txt and trigger notice sync via remove/add?
+    // Or trigger notice sync via package update!
+    let skill_dir = home.path().join(".zaino/skills/alpha");
+    let license_path = skill_dir.join("LICENSE");
+    fs::remove_file(&license_path).expect("remove LICENSE");
+    std::os::unix::fs::symlink(outside.path().join("SECRET.txt"), &license_path)
+        .expect("symlink LICENSE");
+
+    let list_out = daemon_cmd(&home)
+        .args(["package", "list"])
+        .output()
+        .expect("run package list with symlinked LICENSE");
+    let list_stdout = stdout_text(&list_out);
+    assert!(
+        !list_stdout.contains("TOP_SECRET_DATA"),
+        "stdout leaked secret: {list_stdout}"
+    );
+    let notices_before = fs::read_to_string(home.path().join(".zaino/THIRD_PARTY_NOTICES.md"))
+        .expect("read notices");
+    assert!(!notices_before.contains("TOP_SECRET_DATA"));
+
+    let update_license_out = daemon_cmd(&home)
+        .args(["package", "update", "symlink-store-pack"])
+        .output()
+        .expect("run package update with symlinked LICENSE");
+    assert!(
+        !update_license_out.status.success(),
+        "package update must refuse symlinked LICENSE"
+    );
+    assert!(
+        stderr_text(&update_license_out).contains("symlink"),
+        "stderr: {}",
+        stderr_text(&update_license_out)
+    );
+    let notices_after_license =
+        fs::read_to_string(home.path().join(".zaino/THIRD_PARTY_NOTICES.md"))
+            .expect("read notices");
+    assert!(!notices_after_license.contains("TOP_SECRET_DATA"));
+
+    // 2. Replace skills/alpha with a symlink to outside dir: list and update must refuse it.
+    fs::remove_dir_all(&skill_dir).expect("remove skill_dir");
+    std::os::unix::fs::symlink(outside.path(), &skill_dir).expect("symlink skill_dir");
+
+    let list_dir_out = daemon_cmd(&home)
+        .args(["package", "list"])
+        .output()
+        .expect("run package list with symlinked skill dir");
+    assert!(
+        !list_dir_out.status.success(),
+        "package list must refuse symlinked skill dir"
+    );
+    assert!(
+        stderr_text(&list_dir_out).contains("symlink"),
+        "stderr: {}",
+        stderr_text(&list_dir_out)
+    );
+
+    fixture.write_file(
+        "skills/alpha/SKILL.md",
+        "---\nname: alpha\ndescription: Alpha\n---\n\nv2\n",
+    );
+    fixture.commit_and_push("v2");
+
+    let update_dir_out = daemon_cmd(&home)
+        .args(["package", "update", "symlink-store-pack"])
+        .output()
+        .expect("run package update with symlinked skill dir");
+    assert!(
+        !update_dir_out.status.success(),
+        "package update must refuse symlinked skill dir"
+    );
+    assert!(outside.path().join("SECRET.txt").exists());
+}
+
+#[test]
+fn package_add_rejects_embedded_credentials_and_disallowed_protocols_and_ignores_git_env_overrides()
+{
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let cred_out = daemon_cmd(&home)
+        .args([
+            "package",
+            "add",
+            "https://alice:hunter2@example.test/org/repo.git",
+        ])
+        .output()
+        .expect("run package add with credentials");
+    assert!(!cred_out.status.success());
+    let cred_err = stderr_text(&cred_out);
+    assert!(cred_err.contains("credential helper"), "stderr: {cred_err}");
+    assert!(
+        !cred_err.contains("hunter2"),
+        "stderr leaked secret: {cred_err}"
+    );
+
+    let proto_out = daemon_cmd(&home)
+        .args(["package", "add", "ext::sh -c echo"])
+        .output()
+        .expect("run package add with ext protocol");
+    assert!(!proto_out.status.success());
+
+    // Valid local bare repo succeeds even when GIT_DIR / GIT_CONFIG_PARAMETERS are poisoned.
+    let fixture = BareRepoFixture::new("env-hardening-pack");
+    fixture.write_file(
+        "skills/one/SKILL.md",
+        "---\nname: one\ndescription: One\n---\n\nBody\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .env("GIT_DIR", "/nonexistent/git-dir")
+        .env("GIT_WORK_TREE", "/nonexistent/work-tree")
+        .env("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=false'")
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add with poisoned git env");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+}

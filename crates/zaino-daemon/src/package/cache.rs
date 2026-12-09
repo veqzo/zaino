@@ -1,12 +1,16 @@
 //! Upstream git cache, skill discovery, and license resolution for Skill packages.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
-use zaino_config::detect_license_name;
+use zaino_config::{detect_license_name, has_embedded_repo_credentials};
 
 use super::PackageError;
-use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, GitOutput, run_git, run_git_raw};
+use crate::git::{
+    DEFAULT_GIT_TIMEOUT, GitError, GitOutput, format_git_args, is_local_repo, run_git,
+    run_git_raw_with_protocol, run_git_with_protocol,
+};
 
 const LICENSE_CANDIDATES: [&str; 9] = [
     "LICENSE",
@@ -43,9 +47,24 @@ pub(super) fn reject_option_like(field: &'static str, value: &str) -> Result<(),
 /// Ensures the upstream cache repository exists and is fetched from `repo`.
 pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), PackageError> {
     reject_option_like("repo", repo)?;
+    if has_embedded_repo_credentials(repo) {
+        return Err(PackageError::EmbeddedRepoCredentials);
+    }
+    let allow_file = is_local_repo(repo);
     if cache_dir.join(".git").is_dir() {
         run_git(Some(cache_dir), ["remote", "set-url", "origin", "--", repo])?;
-        run_git(Some(cache_dir), ["fetch", "--prune", "--tags", "origin"])?;
+        run_git_with_protocol(
+            Some(cache_dir),
+            [
+                "-c",
+                "transfer.fsckObjects=true",
+                "fetch",
+                "--prune",
+                "--tags",
+                "origin",
+            ],
+            allow_file,
+        )?;
         return Ok(());
     }
 
@@ -62,15 +81,18 @@ pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), Packag
         })?;
     }
 
-    if let Err(err) = run_git(
+    if let Err(err) = run_git_with_protocol(
         None,
         [
+            "-c",
+            "transfer.fsckObjects=true",
             "clone",
             "--no-checkout",
             "--",
             repo,
             &cache_dir.to_string_lossy(),
         ],
+        allow_file,
     ) {
         if let Err(rm_err) = std::fs::remove_dir_all(cache_dir) {
             tracing::debug!(?rm_err, path = %cache_dir.display(), "failed to clean partial cache clone");
@@ -87,9 +109,10 @@ pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), Packag
 fn lookup(
     cache_dir: &Path,
     args: &[&str],
+    allow_file: bool,
     not_found: impl Fn(Option<i32>, &str) -> bool,
 ) -> Result<Option<GitOutput>, PackageError> {
-    let output = run_git_raw(Some(cache_dir), args, DEFAULT_GIT_TIMEOUT)?;
+    let output = run_git_raw_with_protocol(Some(cache_dir), args, DEFAULT_GIT_TIMEOUT, allow_file)?;
     if output.status.success() {
         return Ok(Some(output));
     }
@@ -98,7 +121,7 @@ fn lookup(
         return Ok(None);
     }
     Err(GitError::CommandFailed {
-        args: args.join(" "),
+        args: format_git_args(args),
         code: output
             .status
             .code()
@@ -125,6 +148,7 @@ fn rev_parse_commit(cache_dir: &Path, rev: &str) -> Result<Option<String>, Packa
             "--end-of-options",
             &spec,
         ],
+        false,
         quiet_miss,
     )?;
     Ok(found.map(|out| out.stdout_lossy().trim().to_owned()))
@@ -134,6 +158,7 @@ fn rev_parse_commit(cache_dir: &Path, rev: &str) -> Result<Option<String>, Packa
 pub(super) fn resolve_target_commit(
     cache_dir: &Path,
     git_ref: Option<&str>,
+    allow_file: bool,
 ) -> Result<(Option<String>, String), PackageError> {
     if let Some(requested) = git_ref {
         let trimmed = requested.trim();
@@ -147,7 +172,15 @@ pub(super) fn resolve_target_commit(
         // Try fetching the explicit ref in case it is not in the default refspec.
         let fetched = lookup(
             cache_dir,
-            &["fetch", "--", "origin", trimmed],
+            &[
+                "-c",
+                "transfer.fsckObjects=true",
+                "fetch",
+                "--",
+                "origin",
+                trimmed,
+            ],
+            allow_file,
             |_, stderr| {
                 stderr.contains("couldn't find remote ref")
                     || stderr.contains("not our ref")
@@ -183,6 +216,7 @@ pub(super) fn resolve_target_commit(
             "--quiet",
             "refs/remotes/origin/HEAD",
         ],
+        false,
         quiet_miss,
     )?;
     if let Some(out) = symbolic {
@@ -214,8 +248,31 @@ pub(super) fn resolve_target_commit(
 
 /// Checks out `commit` detached in the upstream cache repository.
 pub(super) fn checkout_cache_commit(cache_dir: &Path, commit: &str) -> Result<(), PackageError> {
+    reject_option_like("commit", commit)?;
     run_git(Some(cache_dir), ["checkout", "--detach", "--force", commit])?;
     run_git(Some(cache_dir), ["clean", "-fd"])?;
+    Ok(())
+}
+
+fn validate_tree_path(path: &str) -> Result<(), PackageError> {
+    if path.is_empty() {
+        return Err(PackageError::UnsafeTreePath {
+            path: path.to_owned(),
+        });
+    }
+    for part in path.split('/') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.eq_ignore_ascii_case(".git")
+            || part.eq_ignore_ascii_case("git~1")
+            || part.contains(['\\', ':', '\0'])
+        {
+            return Err(PackageError::UnsafeTreePath {
+                path: path.to_owned(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -225,7 +282,14 @@ pub(super) fn read_tree_files(
     commit: &str,
     upstream_path: &str,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>, PackageError> {
-    let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", commit];
+    let mut args = vec![
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        "--end-of-options",
+        commit,
+    ];
     if upstream_path != "." {
         args.push("--");
         args.push(upstream_path);
@@ -248,14 +312,18 @@ pub(super) fn read_tree_files(
             continue;
         };
         let mut parts = meta.split_whitespace();
-        let _mode = parts.next();
+        let Some(mode) = parts.next() else {
+            continue;
+        };
         let obj_type = parts.next();
         let Some(blob_sha) = parts.next() else {
             continue;
         };
-        if obj_type != Some("blob") {
+        if matches!(mode, "120000" | "160000") || obj_type != Some("blob") {
             continue;
         }
+
+        validate_tree_path(raw_path)?;
 
         let rel_str = if prefix.is_empty() {
             raw_path
@@ -267,6 +335,7 @@ pub(super) fn read_tree_files(
         if rel_str.is_empty() {
             continue;
         }
+        validate_tree_path(rel_str)?;
 
         let blob = run_git(Some(cache_dir), ["cat-file", "blob", blob_sha])?;
         files.insert(PathBuf::from(rel_str), blob.stdout);
@@ -480,13 +549,44 @@ fn find_license_in_dir(dir: &Path) -> Result<Option<(String, Vec<u8>)>, PackageE
     Ok(None)
 }
 
-/// Reads all files under `dir` recursively (excluding `.git`) keyed by relative path.
+/// Returns `Ok(true)` if `path` exists and is not a symlink, `Ok(false)` if missing,
+/// and `Err(SymlinkNotAllowed)` if `path` is a symlink.
+pub(super) fn ensure_not_symlink(path: &Path) -> Result<bool, PackageError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(PackageError::SymlinkNotAllowed {
+            path: path.to_path_buf(),
+        }),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(PackageError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Reads all files under `dir` recursively (excluding `.git` and symlinks) keyed by relative path.
 pub(super) fn read_dir_files(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PackageError> {
     let mut out = BTreeMap::new();
-    if !dir.exists() {
+    if !ensure_not_symlink(dir)? {
         return Ok(out);
     }
-    collect_dir_files(dir, dir, &mut out)?;
+    let canon_dir = std::fs::canonicalize(dir).map_err(|source| PackageError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if let Some(parent) = dir.parent() {
+        let canon_parent = std::fs::canonicalize(parent).map_err(|source| PackageError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        if !canon_dir.starts_with(&canon_parent) {
+            return Err(PackageError::UnsafeTreePath {
+                path: dir.display().to_string(),
+            });
+        }
+    }
+    collect_dir_files(&canon_dir, &canon_dir, &mut out)?;
     Ok(out)
 }
 
@@ -513,6 +613,9 @@ fn collect_dir_files(
             path: path.clone(),
             source,
         })?;
+        if file_type.is_symlink() {
+            continue;
+        }
         if file_type.is_dir() {
             collect_dir_files(root, &path, out)?;
         } else if file_type.is_file() {
@@ -532,6 +635,36 @@ pub(super) fn write_tree_files(
     dest_dir: &Path,
     files: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<(), PackageError> {
+    for rel in files.keys() {
+        let mut has_parts = false;
+        for component in rel.components() {
+            match component {
+                Component::Normal(part) => {
+                    has_parts = true;
+                    let part_str = part.to_string_lossy();
+                    if part_str.eq_ignore_ascii_case(".git")
+                        || part_str.eq_ignore_ascii_case("git~1")
+                        || part_str.contains(['\\', ':', '\0'])
+                    {
+                        return Err(PackageError::UnsafeTreePath {
+                            path: rel.display().to_string(),
+                        });
+                    }
+                }
+                _ => {
+                    return Err(PackageError::UnsafeTreePath {
+                        path: rel.display().to_string(),
+                    });
+                }
+            }
+        }
+        if !has_parts {
+            return Err(PackageError::UnsafeTreePath {
+                path: rel.display().to_string(),
+            });
+        }
+    }
+
     std::fs::create_dir_all(dest_dir).map_err(|source| PackageError::Io {
         path: dest_dir.to_path_buf(),
         source,
@@ -572,7 +705,7 @@ mod tests {
         for git_ref in [Some("main"), None] {
             assert!(
                 matches!(
-                    resolve_target_commit(missing, git_ref),
+                    resolve_target_commit(missing, git_ref, false),
                     Err(PackageError::Git(GitError::Spawn { .. }))
                 ),
                 "ref {git_ref:?} must surface the spawn error"

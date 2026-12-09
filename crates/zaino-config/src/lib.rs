@@ -11,7 +11,10 @@ mod secrets;
 mod store;
 mod structured_store;
 
-pub use conditionals::{ConditionContext, ConditionKind, ConditionalError, evaluate_conditionals};
+pub use conditionals::{
+    ConditionContext, ConditionKind, ConditionalError, convert_legacy_conditionals,
+    evaluate_conditionals,
+};
 pub use dotenv::{DotenvError, parse_dotenv};
 pub use frontmatter::{
     Frontmatter, FrontmatterError, MarkdownDocument, ROUTING_KEYS, RoutingFilter, estimate_tokens,
@@ -36,8 +39,9 @@ pub use packages::{
     render_third_party_notices,
 };
 pub use secrets::{
-    ExpandedText, ExpansionMode, SecretError, SecretMap, SecretSource, expand_json_value,
-    expand_str, is_valid_var_name, push_unique_var_names, scan_var_names,
+    DetectedSecret, ExpandedText, ExpansionMode, SecretError, SecretMap, SecretSource,
+    detect_secret_value, expand_json_value, expand_str, is_valid_var_name, push_unique_var_names,
+    redact_secret_preview, replace_secret_with_var, scan_var_names, suggest_var_name,
 };
 pub use store::{STORE_SUBDIRS, StoreError, StoreInitReport, StoreRoot, init_store};
 pub use structured_store::{

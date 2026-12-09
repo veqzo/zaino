@@ -372,3 +372,215 @@ fn expand_json_inner(
         Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
     }
 }
+
+/// Candidate secret detected in a structured configuration field during native import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedSecret {
+    /// Suggested POSIX environment variable name (`[A-Z_][A-Z0-9_]*`).
+    pub suggested_var: String,
+    /// Redacted preview suitable for terminal display without revealing the full credential.
+    pub redacted_preview: String,
+}
+
+/// Inspects a structured config string value (and optional field/env key) for secret-like data.
+///
+/// Strings that already contain `${VAR}` or `$${VAR}` references are not flagged.
+pub fn detect_secret_value(
+    context_prefix: &str,
+    key: Option<&str>,
+    value: &str,
+) -> Option<DetectedSecret> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || contains_var_reference(trimmed) {
+        return None;
+    }
+
+    let key_is_secret = key.is_some_and(is_secret_key_name);
+    let value_is_secret = is_secret_value_pattern(trimmed);
+    if !key_is_secret && !value_is_secret {
+        return None;
+    }
+
+    Some(DetectedSecret {
+        suggested_var: suggest_var_name(context_prefix, key),
+        redacted_preview: redact_secret_preview(trimmed),
+    })
+}
+
+/// Replaces a detected secret string with a `${VAR}` reference, preserving `Bearer ` / `Basic ` prefix.
+pub fn replace_secret_with_var(value: &str, var_name: &str) -> String {
+    let trimmed = value.trim();
+    if let Some(rest) = strip_auth_scheme_prefix(trimmed, "Bearer ")
+        && !rest.is_empty()
+        && !rest.contains(char::is_whitespace)
+    {
+        return format!("Bearer ${{{var_name}}}");
+    }
+    if let Some(rest) = strip_auth_scheme_prefix(trimmed, "Basic ")
+        && !rest.is_empty()
+        && !rest.contains(char::is_whitespace)
+    {
+        return format!("Basic ${{{var_name}}}");
+    }
+    format!("${{{var_name}}}")
+}
+
+/// Returns a redacted preview of a secret value for terminal prompts.
+pub fn redact_secret_preview(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= 8 {
+        return "***".to_owned();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}...{tail}")
+}
+
+/// Builds a valid uppercase POSIX variable name from `context_prefix` and optional `key`.
+pub fn suggest_var_name(context_prefix: &str, key: Option<&str>) -> String {
+    if let Some(raw_key) = key {
+        let normalized_key = sanitize_var_segment(raw_key);
+        if is_valid_var_name(&normalized_key)
+            && (context_prefix.is_empty() || is_secret_key_name(raw_key))
+        {
+            return normalized_key;
+        }
+        let combined = match (
+            sanitize_var_segment(context_prefix).as_str(),
+            normalized_key.as_str(),
+        ) {
+            ("", k) => k.to_owned(),
+            (p, "") => p.to_owned(),
+            (p, k) => format!("{p}_{k}"),
+        };
+        if is_valid_var_name(&combined) {
+            return combined;
+        }
+    }
+
+    let prefix_only = sanitize_var_segment(context_prefix);
+    if prefix_only.is_empty() {
+        "SECRET_VALUE".to_owned()
+    } else {
+        let candidate = format!("{prefix_only}_SECRET");
+        if is_valid_var_name(&candidate) {
+            candidate
+        } else {
+            "SECRET_VALUE".to_owned()
+        }
+    }
+}
+
+fn contains_var_reference(text: &str) -> bool {
+    let mut pos = 0usize;
+    while pos < text.len() {
+        if let Some((_, len)) = next_braced_token(&text[pos..]) {
+            let _ = len;
+            return true;
+        }
+        let Some(ch) = text[pos..].chars().next() else {
+            break;
+        };
+        pos += ch.len_utf8();
+    }
+    false
+}
+
+fn is_secret_key_name(key: &str) -> bool {
+    const KEYWORDS: [&str; 13] = [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "API_KEY",
+        "APIKEY",
+        "AUTH",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "BEARER",
+        "PAT",
+        "PWD",
+    ];
+    let upper = key.to_ascii_uppercase();
+    KEYWORDS.iter().any(|kw| upper.contains(kw))
+}
+
+fn is_secret_value_pattern(val: &str) -> bool {
+    const PREFIXES: [&str; 14] = [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "AKIA",
+        "AIza",
+        "glpat-",
+    ];
+    if PREFIXES.iter().any(|prefix| val.starts_with(prefix)) && val.len() >= 12 {
+        return true;
+    }
+    if val.starts_with("npm_") || val.starts_with("pypi-") || val.starts_with("hf_") {
+        return val.len() >= 12;
+    }
+    if val.starts_with("-----BEGIN ") {
+        return true;
+    }
+    if (strip_auth_scheme_prefix(val, "Bearer ").is_some()
+        || strip_auth_scheme_prefix(val, "Basic ").is_some())
+        && val.len() >= 12
+    {
+        return true;
+    }
+    if has_url_userinfo(val) {
+        return true;
+    }
+    false
+}
+
+fn strip_auth_scheme_prefix<'a>(val: &'a str, prefix: &str) -> Option<&'a str> {
+    if val.len() < prefix.len() {
+        return None;
+    }
+    let (head, tail) = val.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn has_url_userinfo(val: &str) -> bool {
+    let Some(scheme_pos) = val.find("://") else {
+        return false;
+    };
+    let after_scheme = &val[scheme_pos + 3..];
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    authority.contains('@')
+}
+
+fn sanitize_var_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}

@@ -179,3 +179,41 @@ fn resolves_process_env_case_insensitively_only_when_configured_while_dotenv_sta
         vec!["FIRST".to_owned(), "SECOND".to_owned()]
     );
 }
+
+#[test]
+fn detects_secret_like_values_and_skips_existing_var_refs_and_normal_settings() {
+    assert!(
+        zaino_config::detect_secret_value("github", Some("GITHUB_TOKEN"), "ghp_fake000000000000")
+            .is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value("openai", Some("KEY"), "sk-fake000000000000").is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value("api", Some("Authorization"), "Bearer fake_tok_0000")
+            .is_some()
+    );
+    assert!(
+        zaino_config::detect_secret_value("db", Some("URL"), "https://user:pass@db.example.com")
+            .is_some()
+    );
+
+    assert!(
+        zaino_config::detect_secret_value("github", Some("GITHUB_TOKEN"), "${GITHUB_TOKEN}")
+            .is_none()
+    );
+    assert!(zaino_config::detect_secret_value("claude", Some("model"), "sonnet").is_none());
+    assert!(
+        zaino_config::detect_secret_value("mcp", Some("url"), "https://mcp.example.com/sse")
+            .is_none()
+    );
+
+    assert_eq!(
+        zaino_config::replace_secret_with_var("Bearer fake_tok_0000", "API_AUTH"),
+        "Bearer ${API_AUTH}"
+    );
+    assert_eq!(
+        zaino_config::replace_secret_with_var("ghp_fake000000000000", "GITHUB_TOKEN"),
+        "${GITHUB_TOKEN}"
+    );
+}

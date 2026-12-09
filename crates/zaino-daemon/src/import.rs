@@ -245,6 +245,15 @@ pub enum ImportError {
         #[source]
         source: serde_json::Error,
     },
+    /// Parsing an existing Store TOML file failed.
+    #[error("failed to parse TOML in `{path}`: {source}")]
+    ParseToml {
+        /// Existing TOML file path.
+        path: PathBuf,
+        /// Underlying `toml` error.
+        #[source]
+        source: toml::de::Error,
+    },
     /// Serializing a Store TOML file failed.
     #[error("failed to serialize TOML for `{path}`: {source}")]
     SerializeToml {

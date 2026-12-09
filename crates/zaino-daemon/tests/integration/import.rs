@@ -468,3 +468,135 @@ fn single_file_import_rejects_path_traversal_and_sets_root_harness_tags() {
         Some(&["agy".to_owned()][..])
     );
 }
+
+#[test]
+fn structured_import_preserves_other_harness_settings_handles_collisions_and_normalizes_zeros() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let store_root = home.join(".zaino");
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store_root.clone()),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+    })
+    .expect("resolve paths");
+
+    // 1. Seed settings.toml via agy config.json, then single-file import claude settings.json.
+    let agy_config = home.join(".gemini/config/config.json");
+    write_fixture(&agy_config, r#"{"theme": "dark"}"#);
+    let claude_settings = home.join(".claude/settings.json");
+    write_fixture(
+        &claude_settings,
+        r#"{
+  "model": "sonnet",
+  "permissions": {
+    "defaultMode": "default",
+    "allow": ["Bash(git *)", "", "   "]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [{ "type": "command", "command": "echo check", "timeout": 0 }]
+      }
+    ]
+  }
+}"#,
+    );
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    import_path(&paths, &agy_config, &mut prompter).expect("import agy config.json");
+    import_path(&paths, &claude_settings, &mut prompter).expect("import claude settings.json");
+
+    let settings_toml =
+        fs::read_to_string(store_root.join("settings.toml")).expect("read settings.toml");
+    assert!(
+        settings_toml.contains("[agy]") && settings_toml.contains("theme = \"dark\""),
+        "single-file import of settings.json must preserve existing [agy] section: {settings_toml}"
+    );
+    assert!(
+        settings_toml.contains("[claude]") && settings_toml.contains("model = \"sonnet\""),
+        "settings.toml must contain imported [claude] section"
+    );
+
+    // 2. Agy hooks with several events under the same hook name must not overwrite each other.
+    let agy_hooks = home.join(".gemini/config/hooks.json");
+    write_fixture(
+        &agy_hooks,
+        r#"{
+  "audit": {
+    "PreToolUse": [{ "command": "echo pre", "timeout": 0 }],
+    "PostToolUse": [{ "command": "echo post" }]
+  }
+}"#,
+    );
+    import_path(&paths, &agy_hooks, &mut prompter).expect("import agy hooks.json");
+
+    // 3. MCP servers `my.server` and `my/server` must both survive, and single-file import
+    // from the other harness with a differing same-named server must not overwrite.
+    let claude_mcp = home.join(".claude.json");
+    write_fixture(
+        &claude_mcp,
+        r#"{
+  "mcpServers": {
+    "my.server": { "command": "npx", "args": ["dot"] },
+    "my/server": { "command": "npx", "args": ["slash"] },
+    "shared": { "command": "npx", "args": ["claude-ver"] }
+  }
+}"#,
+    );
+    let agy_mcp = home.join(".gemini/config/mcp_config.json");
+    write_fixture(
+        &agy_mcp,
+        r#"{
+  "mcpServers": {
+    "shared": { "command": "npx", "args": ["agy-ver"] }
+  }
+}"#,
+    );
+    import_path(&paths, &claude_mcp, &mut prompter).expect("import claude mcp");
+    import_path(&paths, &agy_mcp, &mut prompter).expect("import agy mcp");
+
+    // Store must load cleanly (timeout: 0 and empty permissions were normalized/skipped).
+    let store =
+        load_store(&StoreRoot::new(store_root)).expect("store must load cleanly after imports");
+
+    let audit_hooks: Vec<_> = store
+        .structured
+        .hooks
+        .iter()
+        .filter(|h| h.name.starts_with("audit"))
+        .collect();
+    assert_eq!(
+        audit_hooks.len(),
+        2,
+        "both PreToolUse and PostToolUse audit hooks must be preserved: {:?}",
+        audit_hooks.iter().map(|h| &h.name).collect::<Vec<_>>()
+    );
+
+    let my_servers: Vec<_> = store
+        .structured
+        .mcp_servers
+        .iter()
+        .filter(|m| m.name.starts_with("my-server"))
+        .collect();
+    assert_eq!(
+        my_servers.len(),
+        2,
+        "my.server and my/server must be disambiguated: {:?}",
+        my_servers.iter().map(|m| &m.name).collect::<Vec<_>>()
+    );
+
+    let shared_servers: Vec<_> = store
+        .structured
+        .mcp_servers
+        .iter()
+        .filter(|m| m.name.starts_with("shared"))
+        .collect();
+    assert_eq!(
+        shared_servers.len(),
+        2,
+        "differing same-named MCP server from agy must not overwrite claude's: {:?}",
+        shared_servers.iter().map(|m| &m.name).collect::<Vec<_>>()
+    );
+}

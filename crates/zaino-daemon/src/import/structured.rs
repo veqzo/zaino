@@ -1,9 +1,10 @@
 //! Structured config import (MCP servers, permission policies, hooks, and settings) with secret prompting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zaino_config::{
     HookEvent, HookTool, PolicyMode, detect_secret_value, is_valid_var_name,
@@ -30,22 +31,27 @@ struct ImportedMcp {
     headers: BTreeMap<String, String>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct McpTomlFile {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     harnesses: Option<Vec<String>>,
+    #[serde(default = "default_true")]
     enabled: bool,
-    transport: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     command: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     args: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     url: Option<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     env: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Serialize)]
@@ -76,13 +82,13 @@ struct HookTomlFile {
     command: String,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct SettingsTomlFile {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     default_policy: Option<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     claude: BTreeMap<String, toml::Value>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     agy: BTreeMap<String, toml::Value>,
 }
 
@@ -131,8 +137,9 @@ pub(super) fn import_claude_mcp_file(
         return Ok(());
     };
     let servers = parse_mcp_servers_json(source_path, &raw, Harness::Claude, prompter, report)?;
+    let mut used_stems = HashSet::new();
     for (name, mcp) in servers {
-        write_mcp_toml(store_root, &name, mcp, report)?;
+        write_single_mcp_toml(store_root, &name, mcp, Harness::Claude, &mut used_stems, report)?;
     }
     Ok(())
 }
@@ -147,8 +154,9 @@ pub(super) fn import_agy_mcp_file(
         return Ok(());
     };
     let servers = parse_mcp_servers_json(source_path, &raw, Harness::Agy, prompter, report)?;
+    let mut used_stems = HashSet::new();
     for (name, mcp) in servers {
-        write_mcp_toml(store_root, &name, mcp, report)?;
+        write_single_mcp_toml(store_root, &name, mcp, Harness::Agy, &mut used_stems, report)?;
     }
     Ok(())
 }
@@ -162,7 +170,8 @@ pub(super) fn import_claude_settings_file(
     let Some(raw) = read_optional_utf8(source_path)? else {
         return Ok(());
     };
-    let mut settings_file = SettingsTomlFile::default();
+    let mut settings_file = load_existing_settings(store_root)?;
+    settings_file.claude.clear();
     import_claude_settings_value(
         source_path,
         &raw,
@@ -196,7 +205,8 @@ pub(super) fn import_agy_settings_file(
     let Some(raw) = read_optional_utf8(source_path)? else {
         return Ok(());
     };
-    let mut settings_file = SettingsTomlFile::default();
+    let mut settings_file = load_existing_settings(store_root)?;
+    settings_file.agy.clear();
     import_agy_settings_str(source_path, &raw, &mut settings_file, prompter, report)?;
     write_settings_if_nonempty(store_root, &settings_file, report)?;
     Ok(())
@@ -223,26 +233,40 @@ fn import_all_mcp(
         None => BTreeMap::new(),
     };
 
+    let mut used_stems = HashSet::new();
+
     for (name, mut a_mcp) in agy_servers {
         if let Some(mut c_mcp) = claude_servers.remove(&name) {
             if mcp_configs_equal(&c_mcp, &a_mcp) {
                 c_mcp.harnesses = None;
-                write_mcp_toml(store_root, &name, c_mcp, report)?;
+                write_mcp_toml(store_root, &name, c_mcp, &mut used_stems, report)?;
             } else {
                 c_mcp.harnesses = Some(vec![Harness::Claude.as_str().to_owned()]);
                 a_mcp.harnesses = Some(vec![Harness::Agy.as_str().to_owned()]);
-                write_mcp_toml(store_root, &format!("{name}-claude"), c_mcp, report)?;
-                write_mcp_toml(store_root, &format!("{name}-agy"), a_mcp, report)?;
+                write_mcp_toml(
+                    store_root,
+                    &format!("{name}-claude"),
+                    c_mcp,
+                    &mut used_stems,
+                    report,
+                )?;
+                write_mcp_toml(
+                    store_root,
+                    &format!("{name}-agy"),
+                    a_mcp,
+                    &mut used_stems,
+                    report,
+                )?;
             }
         } else {
             a_mcp.harnesses = Some(vec![Harness::Agy.as_str().to_owned()]);
-            write_mcp_toml(store_root, &name, a_mcp, report)?;
+            write_mcp_toml(store_root, &name, a_mcp, &mut used_stems, report)?;
         }
     }
 
     for (name, mut c_mcp) in claude_servers {
         c_mcp.harnesses = Some(vec![Harness::Claude.as_str().to_owned()]);
-        write_mcp_toml(store_root, &name, c_mcp, report)?;
+        write_mcp_toml(store_root, &name, c_mcp, &mut used_stems, report)?;
     }
 
     Ok(())
@@ -395,20 +419,114 @@ fn write_mcp_toml(
     store_root: &Path,
     name: &str,
     mcp: ImportedMcp,
+    used_stems: &mut HashSet<String>,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let stem = sanitize_filename_stem(name);
+    let stem = allocate_unique_stem(&sanitize_filename_stem(name), used_stems);
+    write_mcp_doc_to_stem(store_root, &stem, &mcp.into_toml_doc(), report)
+}
+
+fn write_single_mcp_toml(
+    store_root: &Path,
+    name: &str,
+    mcp: ImportedMcp,
+    harness: Harness,
+    used_stems: &mut HashSet<String>,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    let base_stem = sanitize_filename_stem(name);
+    if used_stems.contains(&base_stem) {
+        let stem = allocate_unique_stem(&base_stem, used_stems);
+        return write_mcp_doc_to_stem(store_root, &stem, &mcp.into_toml_doc(), report);
+    }
+
+    let existing_path = store_root.join("mcp").join(format!("{base_stem}.toml"));
+    if let Some(raw_existing) = read_optional_utf8(&existing_path)? {
+        let mut existing: McpTomlFile =
+            toml::from_str(&raw_existing).map_err(|source| ImportError::ParseToml {
+                path: existing_path.clone(),
+                source,
+            })?;
+        let new_doc = mcp.into_toml_doc();
+        let harness_tag = harness.as_str();
+        let same_harness = existing.harnesses.as_deref() == Some(&[harness_tag.to_owned()][..]);
+
+        if same_harness {
+            used_stems.insert(base_stem.clone());
+            return write_mcp_doc_to_stem(store_root, &base_stem, &new_doc, report);
+        }
+
+        if mcp_toml_configs_equal(&existing, &new_doc) {
+            existing.harnesses = None;
+            used_stems.insert(base_stem.clone());
+            return write_mcp_doc_to_stem(store_root, &base_stem, &existing, report);
+        }
+
+        if let Some(other_tag) = existing
+            .harnesses
+            .as_deref()
+            .and_then(|h| (h.len() == 1).then(|| h[0].clone()))
+        {
+            let other_stem = allocate_unique_stem(&format!("{base_stem}-{other_tag}"), used_stems);
+            write_mcp_doc_to_stem(store_root, &other_stem, &existing, report)?;
+            fs::remove_file(&existing_path).map_err(|source| ImportError::WriteFile {
+                path: existing_path.clone(),
+                source,
+            })?;
+        }
+        let new_stem = allocate_unique_stem(&format!("{base_stem}-{harness_tag}"), used_stems);
+        return write_mcp_doc_to_stem(store_root, &new_stem, &new_doc, report);
+    }
+
+    used_stems.insert(base_stem.clone());
+    write_mcp_doc_to_stem(store_root, &base_stem, &mcp.into_toml_doc(), report)
+}
+
+impl ImportedMcp {
+    fn into_toml_doc(self) -> McpTomlFile {
+        McpTomlFile {
+            harnesses: self.harnesses,
+            enabled: true,
+            transport: self.transport.to_owned(),
+            command: self.command,
+            args: self.args,
+            url: self.url,
+            env: self.env,
+            headers: self.headers,
+        }
+    }
+}
+
+fn mcp_toml_configs_equal(left: &McpTomlFile, right: &McpTomlFile) -> bool {
+    left.transport == right.transport
+        && left.command == right.command
+        && left.args == right.args
+        && left.env == right.env
+        && left.url == right.url
+        && left.headers == right.headers
+}
+
+fn allocate_unique_stem(base: &str, used_stems: &mut HashSet<String>) -> String {
+    if used_stems.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if used_stems.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn write_mcp_doc_to_stem(
+    store_root: &Path,
+    stem: &str,
+    doc: &McpTomlFile,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
     let target = store_root.join("mcp").join(format!("{stem}.toml"));
-    let doc = McpTomlFile {
-        harnesses: mcp.harnesses,
-        enabled: true,
-        transport: mcp.transport,
-        command: mcp.command,
-        args: mcp.args,
-        url: mcp.url,
-        env: mcp.env,
-        headers: mcp.headers,
-    };
     let rendered = toml::to_string_pretty(&doc).map_err(|source| ImportError::SerializeToml {
         path: target.clone(),
         source,
@@ -608,7 +726,10 @@ fn import_claude_hooks(
                 };
 
                 let (tool, matcher) = classify_imported_matcher(Harness::Claude, raw_matcher);
-                let timeout = handler_obj.get("timeout").and_then(Value::as_u64);
+                let timeout = handler_obj
+                    .get("timeout")
+                    .and_then(Value::as_u64)
+                    .filter(|&t| t > 0);
                 let doc = HookTomlFile {
                     harnesses: Some(vec![Harness::Claude.as_str().to_owned()]),
                     enabled: true,
@@ -661,6 +782,7 @@ fn import_agy_hooks_str(
                 let Some(item_obj) = item.as_object() else {
                     continue;
                 };
+                let event_stem = sanitize_filename_stem(&event_key.to_ascii_lowercase());
                 if let Some(nested_hooks) = item_obj.get("hooks").and_then(Value::as_array) {
                     let raw_matcher = item_obj
                         .get("matcher")
@@ -669,10 +791,10 @@ fn import_agy_hooks_str(
                         .filter(|m| !m.is_empty() && *m != "*");
                     for (h_idx, h_val) in nested_hooks.iter().enumerate() {
                         let stem = if entries.len() == 1 && nested_hooks.len() == 1 {
-                            sanitize_filename_stem(hook_name)
+                            format!("{}-{event_stem}", sanitize_filename_stem(hook_name))
                         } else {
                             format!(
-                                "{}-{}-{}",
+                                "{}-{event_stem}-{}-{}",
                                 sanitize_filename_stem(hook_name),
                                 idx + 1,
                                 h_idx + 1
@@ -691,9 +813,13 @@ fn import_agy_hooks_str(
                     }
                 } else {
                     let stem = if entries.len() == 1 {
-                        sanitize_filename_stem(hook_name)
+                        format!("{}-{event_stem}", sanitize_filename_stem(hook_name))
                     } else {
-                        format!("{}-{}", sanitize_filename_stem(hook_name), idx + 1)
+                        format!(
+                            "{}-{event_stem}-{}",
+                            sanitize_filename_stem(hook_name),
+                            idx + 1
+                        )
                     };
                     write_agy_hook_handler(
                         source_path,
@@ -750,7 +876,10 @@ fn write_agy_hook_handler(
         return Ok(());
     };
     let (tool, matcher) = classify_imported_matcher(Harness::Agy, raw_matcher);
-    let timeout = handler_obj.get("timeout").and_then(Value::as_u64);
+    let timeout = handler_obj
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .filter(|&t| t > 0);
     let doc = HookTomlFile {
         harnesses: Some(vec![Harness::Agy.as_str().to_owned()]),
         enabled: true,
@@ -796,6 +925,17 @@ fn import_agy_settings_str(
         }
     }
     Ok(())
+}
+
+fn load_existing_settings(store_root: &Path) -> Result<SettingsTomlFile, ImportError> {
+    let target = store_root.join("settings.toml");
+    let Some(raw) = read_optional_utf8(&target)? else {
+        return Ok(SettingsTomlFile::default());
+    };
+    toml::from_str(&raw).map_err(|source| ImportError::ParseToml {
+        path: target,
+        source,
+    })
 }
 
 fn write_settings_if_nonempty(
@@ -861,6 +1001,7 @@ fn resolve_string_list(
     };
     for (idx, item) in arr.iter().enumerate() {
         if let Some(text) = item.as_str()
+            && !text.trim().is_empty()
             && let Some(resolved) = resolve_secret_string(
                 source_path,
                 &format!("{field_prefix}[{idx}]"),

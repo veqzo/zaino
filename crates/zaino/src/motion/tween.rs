@@ -1,0 +1,125 @@
+//! Retargetable ease-out-quint tween with Reduce motion support (`DESIGN.md` §5.1, §6.1).
+
+use std::time::{Duration, Instant};
+
+/// Interruptible ease-out-quint tween between two `f32` values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tween {
+    from: f32,
+    to: f32,
+    start: Instant,
+    dur: Duration,
+    reduce_motion: bool,
+}
+
+impl Tween {
+    /// Creates a settled tween at `initial` with the given transition duration.
+    pub fn settled(initial: f32, dur: Duration, reduce_motion: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            from: initial,
+            to: initial,
+            start: now.checked_sub(dur).unwrap_or(now),
+            dur,
+            reduce_motion,
+        }
+    }
+
+    /// Evaluates the current tween value at `now`.
+    pub fn value_at(&self, now: Instant) -> f32 {
+        if self.reduce_motion || self.dur.is_zero() {
+            return self.to;
+        }
+        let elapsed = now.saturating_duration_since(self.start);
+        let t = (elapsed.as_secs_f32() / self.dur.as_secs_f32()).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(5);
+        self.from + (self.to - self.from) * eased
+    }
+
+    /// Evaluates the current tween value at `Instant::now()`.
+    pub fn value(&self) -> f32 {
+        self.value_at(Instant::now())
+    }
+
+    /// Returns `true` while the tween is still animating at `now`.
+    pub fn active_at(&self, now: Instant) -> bool {
+        if self.reduce_motion || self.dur.is_zero() {
+            return false;
+        }
+        now.saturating_duration_since(self.start) < self.dur
+    }
+
+    /// Returns `true` while the tween is still animating at `Instant::now()`.
+    pub fn active(&self) -> bool {
+        self.active_at(Instant::now())
+    }
+
+    /// Retargets the tween toward `to` starting from its current value at `now`.
+    pub fn retarget_at(&mut self, to: f32, now: Instant) {
+        if (to - self.to).abs() <= f32::EPSILON {
+            return;
+        }
+        let current = self.value_at(now);
+        self.from = current;
+        self.to = to;
+        self.start = now;
+    }
+
+    /// Retargets the tween toward `to` starting from its current value at `Instant::now()`.
+    pub fn retarget(&mut self, to: f32) {
+        self.retarget_at(to, Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::Tween;
+
+    #[test]
+    fn tween_follows_ease_out_quint_curve() {
+        let t0 = Instant::now();
+        let dur = Duration::from_millis(200);
+        let mut tween = Tween::settled(0.0, dur, false);
+        tween.retarget_at(100.0, t0);
+
+        assert!(tween.active_at(t0));
+        assert!((tween.value_at(t0) - 0.0).abs() < 1e-4);
+
+        // At t = 0.5: 1 - (0.5)^5 = 1 - 0.03125 = 0.96875 -> 96.875
+        let half = tween.value_at(t0 + Duration::from_millis(100));
+        assert!((half - 96.875).abs() < 1e-3);
+        assert!(tween.active_at(t0 + Duration::from_millis(100)));
+
+        // At t >= 1.0: settled at 100.0 and no longer active.
+        assert!(!tween.active_at(t0 + dur));
+        assert!((tween.value_at(t0 + dur) - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tween_retargets_from_mid_flight_value() {
+        let t0 = Instant::now();
+        let dur = Duration::from_millis(200);
+        let mut tween = Tween::settled(0.0, dur, false);
+        tween.retarget_at(100.0, t0);
+
+        let mid = t0 + Duration::from_millis(100);
+        let mid_val = tween.value_at(mid);
+        tween.retarget_at(0.0, mid);
+
+        assert!((tween.value_at(mid) - mid_val).abs() < 1e-4);
+        assert!((tween.value_at(mid + dur) - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reduce_motion_jumps_to_target_and_never_activates() {
+        let t0 = Instant::now();
+        let dur = Duration::from_millis(220);
+        let mut tween = Tween::settled(0.0, dur, true);
+        tween.retarget_at(272.0, t0);
+
+        assert!(!tween.active_at(t0));
+        assert!((tween.value_at(t0) - 272.0).abs() < 1e-4);
+    }
+}

@@ -1,0 +1,235 @@
+//! Design tokens for the Zaino Client (`docs/design/DESIGN.md` §2).
+//!
+//! All colour literals and layout measurements live here so views never embed raw hex values.
+
+use gpui::{Hsla, Rgba, rgb, rgba};
+
+/// Pure RGB colour token (24-bit `0xRRGGBB` or 32-bit `0xRRGGBBAA`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorToken {
+    /// Packed `0xRRGGBB` or `0xRRGGBBAA` hex value.
+    pub hex: u32,
+    /// Whether the token includes an explicit alpha byte (`0xRRGGBBAA`).
+    pub has_alpha: bool,
+}
+
+impl ColorToken {
+    /// Creates an opaque `0xRRGGBB` colour token.
+    pub const fn opaque(hex: u32) -> Self {
+        Self {
+            hex,
+            has_alpha: false,
+        }
+    }
+
+    /// Creates a translucent `0xRRGGBBAA` colour token.
+    pub const fn alpha(hex: u32) -> Self {
+        Self {
+            hex,
+            has_alpha: true,
+        }
+    }
+
+    /// Converts this token into a GPUI [`Rgba`].
+    pub fn to_rgba(self) -> Rgba {
+        if self.has_alpha {
+            rgba(self.hex)
+        } else {
+            rgb(self.hex)
+        }
+    }
+
+    /// Converts this token into a GPUI [`Hsla`].
+    pub fn to_hsla(self) -> Hsla {
+        self.to_rgba().into()
+    }
+}
+
+impl From<ColorToken> for Rgba {
+    fn from(token: ColorToken) -> Self {
+        token.to_rgba()
+    }
+}
+
+impl From<ColorToken> for Hsla {
+    fn from(token: ColorToken) -> Self {
+        token.to_hsla()
+    }
+}
+
+/// Core Zaino dark-mode colour tokens (`DESIGN.md` §2).
+pub mod colors {
+    use super::ColorToken;
+
+    /// Window, sidebar, and code inset background (`#0c0c0d`).
+    pub const BG_WINDOW: ColorToken = ColorToken::opaque(0x0c_0c_0d);
+    /// Main panel and drawer background (`#101011`).
+    pub const BG_SURFACE: ColorToken = ColorToken::opaque(0x10_10_11);
+    /// Card background (`#141416`).
+    pub const BG_CARD: ColorToken = ColorToken::opaque(0x14_14_16_u32);
+    /// Input, composer, and chip background (`#151517`).
+    pub const BG_INPUT: ColorToken = ColorToken::opaque(0x15_15_17);
+    /// Palette and segmented track background (`#161618`).
+    pub const BG_RAISED: ColorToken = ColorToken::opaque(0x16_16_18);
+    /// Popover and menu background (`#19191c`).
+    pub const BG_POPOVER: ColorToken = ColorToken::opaque(0x19_19_1c);
+    /// Hover and active nav background (`#1d1d20`).
+    pub const BG_HOVER: ColorToken = ColorToken::opaque(0x1d_1d_20);
+    /// Selected session row background (`#222226`).
+    pub const BG_SELECTED: ColorToken = ColorToken::opaque(0x22_22_26);
+    /// Sliding segment highlight (`#2a2a2f`).
+    pub const BG_SEGMENT: ColorToken = ColorToken::opaque(0x2a_2a_2f);
+    /// Progress track (`#232327`).
+    pub const TRACK: ColorToken = ColorToken::opaque(0x23_23_27);
+    /// Tick bar track (`#2a2a2e`).
+    pub const TRACK_TICK: ColorToken = ColorToken::opaque(0x2a_2a_2e);
+
+    /// Faint divider border (`#222224`).
+    pub const BORDER_FAINT: ColorToken = ColorToken::opaque(0x22_22_24);
+    /// Card border (`#242427`).
+    pub const BORDER_CARD: ColorToken = ColorToken::opaque(0x24_24_27);
+    /// Standard chip/pill border (`#26262a`).
+    pub const BORDER: ColorToken = ColorToken::opaque(0x26_26_2a);
+    /// Strong composer border (`#2b2b30`).
+    pub const BORDER_STRONG: ColorToken = ColorToken::opaque(0x2b_2b_30);
+    /// Popover border (`#303036`).
+    pub const BORDER_POPOVER: ColorToken = ColorToken::opaque(0x30_30_36);
+    /// Sidebar tree line (`#2c2c31`).
+    pub const TREE_LINE: ColorToken = ColorToken::opaque(0x2c_2c_31);
+
+    /// Primary text (`#f3f3f4`).
+    pub const TEXT: ColorToken = ColorToken::opaque(0xf3_f3_f4);
+    /// Message body text (`#e4e4e7`).
+    pub const TEXT_BODY: ColorToken = ColorToken::opaque(0xe4_e4_e7);
+    /// Secondary text (`#b6b6bc`).
+    pub const TEXT_2: ColorToken = ColorToken::opaque(0xb6_b6_bc);
+    /// Description text (`#98989f`).
+    pub const TEXT_3: ColorToken = ColorToken::opaque(0x98_98_9f);
+    /// Muted labels and hints (`#8b8b92`).
+    pub const TEXT_MUTED: ColorToken = ColorToken::opaque(0x8b_8b_92);
+
+    /// Primary button background (`#ececee`).
+    pub const PRIMARY_BG: ColorToken = ColorToken::opaque(0xec_ec_ee);
+    /// Primary button foreground (`#101011`).
+    pub const PRIMARY_FG: ColorToken = ColorToken::opaque(0x10_10_11);
+    /// Primary button hover background (`#ffffff`).
+    pub const PRIMARY_HOVER: ColorToken = ColorToken::opaque(0xff_ff_ff);
+
+    /// Selection, focus ring, and "needs you" accent (`#8b7cff`).
+    pub const ACCENT: ColorToken = ColorToken::opaque(0x8b_7c_ff);
+    /// Accent text (`#b3a8ff`).
+    pub const ACCENT_TEXT: ColorToken = ColorToken::opaque(0xb3_a8_ff);
+    /// Selected pill border (`#51479a`).
+    pub const ACCENT_BORDER: ColorToken = ColorToken::opaque(0x51_47_9a);
+    /// Selected pill background (`#201d33`).
+    pub const ACCENT_PILL_BG: ColorToken = ColorToken::opaque(0x20_1d_33);
+
+    /// Success / running / done / additions (`#5fe0a8`).
+    pub const SUCCESS: ColorToken = ColorToken::opaque(0x5f_e0_a8);
+    /// Warning / usage >= 80% / reconnect (`#f5e53b`).
+    pub const WARNING: ColorToken = ColorToken::opaque(0xf5_e5_3b);
+    /// Danger / errors / removals (`#ff8a8f`).
+    pub const DANGER: ColorToken = ColorToken::opaque(0xff_8a_8f);
+    /// Danger hold fill (`#d9434b`).
+    pub const DANGER_HOLD: ColorToken = ColorToken::opaque(0xd9_43_4b);
+    /// Info / waiting for reply (`#6fb0ff`).
+    pub const INFO: ColorToken = ColorToken::opaque(0x6f_b0_ff);
+    /// Idle status dot (`#6d6d74`).
+    pub const IDLE: ColorToken = ColorToken::opaque(0x6d_6d_74);
+
+    /// Danger card background (`#181213`).
+    pub const DANGER_BG: ColorToken = ColorToken::opaque(0x18_12_13);
+    /// Danger card border (`#442428`).
+    pub const DANGER_BORDER: ColorToken = ColorToken::opaque(0x44_24_28);
+
+    /// Claude Code identity colour (`#8b7cff`).
+    pub const HARNESS_CLAUDE: ColorToken = ColorToken::opaque(0x8b_7c_ff);
+    /// Codex identity colour (`#5fe0a8`).
+    pub const HARNESS_CODEX: ColorToken = ColorToken::opaque(0x5f_e0_a8);
+    /// Gemini CLI identity colour (`#6fb0ff`).
+    pub const HARNESS_GEMINI: ColorToken = ColorToken::opaque(0x6f_b0_ff);
+    /// agy identity colour (`#f5e53b`).
+    pub const HARNESS_AGY: ColorToken = ColorToken::opaque(0xf5_e5_3b);
+
+    /// Context category: skill (`#8b7cff`).
+    pub const CATEGORY_SKILL: ColorToken = ColorToken::opaque(0x8b_7c_ff);
+    /// Context category: MCP (`#5fe0a8`).
+    pub const CATEGORY_MCP: ColorToken = ColorToken::opaque(0x5f_e0_a8);
+    /// Context category: rules (`#f5e53b`).
+    pub const CATEGORY_RULES: ColorToken = ColorToken::opaque(0xf5_e5_3b);
+    /// Context category: policy (`#a6a6ad`).
+    pub const CATEGORY_POLICY: ColorToken = ColorToken::opaque(0xa6_a6_ad);
+
+    /// Transparent helper (`0x00000000`).
+    pub const TRANSPARENT: ColorToken = ColorToken::alpha(0x00_00_00_00);
+}
+
+/// Layout, typography, and spacing constants on the 2px grid (`DESIGN.md` §2–§3, §15.1).
+pub mod layout {
+    /// Fixed sidebar width in pixels (`DESIGN.md` §3).
+    pub const SIDEBAR_WIDTH: f32 = 244.0;
+    /// Default window width (`DESIGN.md` §3).
+    pub const WINDOW_DEFAULT_WIDTH: f32 = 1280.0;
+    /// Default window height (`DESIGN.md` §3).
+    pub const WINDOW_DEFAULT_HEIGHT: f32 = 800.0;
+    /// Minimum supported window width (`DESIGN.md` §8).
+    pub const WINDOW_MIN_WIDTH: f32 = 1024.0;
+    /// Minimum supported window height (`DESIGN.md` §8).
+    pub const WINDOW_MIN_HEIGHT: f32 = 700.0;
+
+    /// Main panel outer margin (top, right, bottom = 8px; left = 0px).
+    pub const MAIN_PANEL_MARGIN: f32 = 8.0;
+    /// Main panel corner radius (`DESIGN.md` §2).
+    pub const PANEL_RADIUS: f32 = 16.0;
+    /// Card corner radius (`DESIGN.md` §2).
+    pub const CARD_RADIUS: f32 = 16.0;
+    /// Sidebar nav row height (`DESIGN.md` §4.1).
+    pub const NAV_ROW_HEIGHT: f32 = 32.0;
+    /// Sidebar sync and settings row height (`DESIGN.md` §4.1, §15.3).
+    pub const FOOTER_ROW_HEIGHT: f32 = 30.0;
+    /// Sidebar row corner radius (`DESIGN.md` §2, §4.1).
+    pub const ROW_RADIUS: f32 = 9.0;
+    /// Button corner radius (`DESIGN.md` §2).
+    pub const BUTTON_RADIUS: f32 = 9.0;
+    /// Keyboard focus ring width (`DESIGN.md` §6.5).
+    pub const FOCUS_RING_WIDTH: f32 = 2.0;
+
+    /// Primary UI font family name (`DESIGN.md` §2).
+    pub const FONT_UI: &str = "Figtree";
+    /// Monospace font family name (`DESIGN.md` §2).
+    pub const FONT_MONO: &str = "Geist Mono";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ColorToken, colors, layout};
+
+    #[test]
+    fn theme_tokens_match_design_spec_hex_values() {
+        assert_eq!(colors::BG_WINDOW.hex, 0x0c_0c_0d);
+        assert_eq!(colors::BG_SURFACE.hex, 0x10_10_11);
+        assert_eq!(colors::BG_CARD.hex, 0x14_14_16_u32);
+        assert_eq!(colors::BG_HOVER.hex, 0x1d_1d_20);
+        assert_eq!(colors::BORDER_FAINT.hex, 0x22_22_24);
+        assert_eq!(colors::TEXT.hex, 0xf3_f3_f4);
+        assert_eq!(colors::TEXT_MUTED.hex, 0x8b_8b_92);
+        assert_eq!(colors::PRIMARY_BG.hex, 0xec_ec_ee);
+        assert_eq!(colors::PRIMARY_FG.hex, 0x10_10_11);
+        assert_eq!(colors::ACCENT.hex, 0x8b_7c_ff);
+        assert_eq!(colors::SUCCESS.hex, 0x5f_e0_a8);
+        assert_eq!(colors::WARNING.hex, 0xf5_e5_3b);
+        assert_eq!(colors::DANGER.hex, 0xff_8a_8f);
+        assert_eq!(colors::INFO.hex, 0x6f_b0_ff);
+    }
+
+    #[test]
+    fn layout_constants_follow_two_pixel_grid_and_shell_spec() {
+        assert!((layout::SIDEBAR_WIDTH - 244.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_DEFAULT_WIDTH - 1280.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_DEFAULT_HEIGHT - 800.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_MIN_WIDTH - 1024.0).abs() < f32::EPSILON);
+        assert!((layout::WINDOW_MIN_HEIGHT - 700.0).abs() < f32::EPSILON);
+        assert!((layout::FOCUS_RING_WIDTH - 2.0).abs() < f32::EPSILON);
+        assert!(!ColorToken::opaque(0x12_34_56).has_alpha);
+    }
+}

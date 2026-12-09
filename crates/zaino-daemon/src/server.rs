@@ -5,7 +5,7 @@ mod handlers;
 mod handshake;
 mod watcher;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,11 +20,11 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
-    JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
-    RequestId,
+    BindAddrError, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    MAX_FRAME_SIZE_BYTES, RequestId, resolve_bind_addr as resolve_shared_bind_addr,
 };
 
-use crate::paths::{DEFAULT_DAEMON_PORT, DaemonPaths, ENV_BIND};
+use crate::paths::DaemonPaths;
 
 use auth::AuthToken;
 use handlers::{ServerState, dispatch_request};
@@ -121,37 +121,12 @@ pub fn resolve_bind_addr(
     cli_bind: Option<&str>,
     allow_remote_bind: bool,
 ) -> Result<SocketAddr, ServerError> {
-    let env_bind = match cli_bind {
-        Some(_) => None,
-        None => std::env::var(ENV_BIND).ok(),
-    };
-    let raw_opt = cli_bind.or(env_bind.as_deref());
-
-    let addr = match raw_opt {
-        None => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_DAEMON_PORT),
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(ServerError::InvalidBindAddress {
-                    raw: raw.to_owned(),
-                });
-            }
-            if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-                sock
-            } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
-                SocketAddr::new(ip, DEFAULT_DAEMON_PORT)
-            } else {
-                return Err(ServerError::InvalidBindAddress {
-                    raw: raw.to_owned(),
-                });
-            }
-        }
-    };
+    let addr = resolve_shared_bind_addr(cli_bind, allow_remote_bind).map_err(|err| match err {
+        BindAddrError::Invalid { raw } => ServerError::InvalidBindAddress { raw },
+        BindAddrError::RemoteDisallowed { addr } => ServerError::RemoteBindDisallowed { addr },
+    })?;
 
     if !addr.ip().is_loopback() {
-        if !allow_remote_bind {
-            return Err(ServerError::RemoteBindDisallowed { addr });
-        }
         tracing::warn!(
             %addr,
             "binding plaintext ws:// on non-loopback address; an SSH tunnel or TLS-terminating proxy is required"

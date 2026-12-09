@@ -18,7 +18,7 @@ pub use import::{
 pub use json_merge::{
     JsonMergeError, JsonMergeResult, PatchCarryover, PlannedJsonPatch, SectionCarryover,
     StaleJsonCleanResult, StandaloneJsonCarryover, apply_json_patch,
-    apply_standalone_json_carryover, clean_stale_json_sections, owned_sections_drifted,
+    apply_standalone_json_carryover, clean_stale_json_sections,
 };
 pub use plan::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,

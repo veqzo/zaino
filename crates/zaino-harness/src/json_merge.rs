@@ -389,27 +389,6 @@ pub fn apply_json_patch(
     })
 }
 
-/// Returns whether the owned sections currently on disk no longer match `entry`'s manifest hash.
-///
-/// Mirrors standalone drift detection: hashes the projection of the owned top-level keys read
-/// from disk and compares it with `entry.content_hash`, which stores the same projection hash.
-pub fn owned_sections_drifted(
-    path: &Path,
-    existing_raw: &[u8],
-    entry: &ManifestEntry,
-) -> Result<bool, JsonMergeError> {
-    let Some(owned_sections) = entry.owned_sections.as_ref() else {
-        return Ok(false);
-    };
-    let root_obj = parse_json_object(path, existing_raw)?;
-    let projection: Map<String, Value> = owned_sections
-        .keys()
-        .filter_map(|key| root_obj.get(key).map(|value| (key.clone(), value.clone())))
-        .collect();
-    let current_hash = hash_value(path, &Value::Object(projection))?;
-    Ok(current_hash != entry.content_hash)
-}
-
 /// Preserves failed entries from an existing standalone JSON file (`mcp_config.json` or `hooks.json`).
 pub fn apply_standalone_json_carryover(
     planned: Option<&PlannedFile>,

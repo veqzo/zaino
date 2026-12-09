@@ -176,6 +176,12 @@ pub enum StatusError {
         /// Requested Role identifier.
         role: String,
     },
+    /// The active Role or settings referenced a policy that does not exist.
+    #[error("unknown policy `{policy}`; no `policies/{policy}.toml` and no built-in policy")]
+    UnknownPolicy {
+        /// Missing policy identifier.
+        policy: String,
+    },
     /// Evaluating a Markdown conditional block failed.
     #[error("invalid conditional block in `{store_path}`: {source}")]
     Conditional {
@@ -221,6 +227,7 @@ pub fn evaluate_effective_config(
     });
 
     let directory_issue = check_directory(request.dir);
+    let manifest = load_optional_manifest(paths);
     let mut cache = McpSchemaCache::load(paths);
     let mut cache_dirty = false;
 
@@ -229,6 +236,7 @@ pub fn evaluate_effective_config(
             request.dir,
             paths.home_dir(),
             request.harness,
+            manifest.as_ref(),
             &mut cache,
             prober,
             &mut cache_dirty,
@@ -245,7 +253,6 @@ pub fn evaluate_effective_config(
         .as_ref()
         .map_or(&empty_set, |d| &d.project_mcp);
 
-    let manifest = load_optional_manifest(paths);
     let secrets = load_optional_secrets(paths);
     let cond_ctx = ConditionContext {
         harness: Some(request.harness.as_str()),
@@ -406,35 +413,40 @@ pub fn evaluate_effective_config(
         .and_then(|r| r.policy.as_deref())
         .or(resolved_settings.default_policy.as_deref())
         .unwrap_or("standard-dev");
-    if let Some(policy) = store.structured.resolve_policy(policy_id) {
-        let summary = format!(
-            "mode={:?} allow={:?} ask={:?} deny={:?}",
-            policy.mode, policy.allow, policy.ask, policy.deny
-        );
-        let store_path = policy
-            .store_path
-            .unwrap_or_else(|| format!("builtin:{policy_id}"));
-        let native_policy_path = match request.harness {
-            Harness::Claude => paths.home_dir().join(".claude").join("settings.json"),
-            Harness::Agy => paths
-                .home_dir()
-                .join(".gemini")
-                .join("config")
-                .join("config.json"),
-        };
-        rows.push(EffectiveConfigRow {
-            name: format!("policy:{}", policy.id),
-            path: native_policy_path.display().to_string(),
-            category: ConfigCategory::Policy,
-            timing: LoadTiming::AtStart,
-            source: ItemSource::Zaino {
-                store_path,
-                drifted: false,
-                overridden_by_project: false,
-            },
-            tokens: TokenEstimate::Exact(estimate_tokens(&summary)),
-        });
-    }
+    let policy =
+        store
+            .structured
+            .resolve_policy(policy_id)
+            .ok_or_else(|| StatusError::UnknownPolicy {
+                policy: policy_id.to_owned(),
+            })?;
+    let summary = format!(
+        "mode={:?} allow={:?} ask={:?} deny={:?}",
+        policy.mode, policy.allow, policy.ask, policy.deny
+    );
+    let store_path = policy
+        .store_path
+        .unwrap_or_else(|| format!("builtin:{policy_id}"));
+    let native_policy_path = match request.harness {
+        Harness::Claude => paths.home_dir().join(".claude").join("settings.json"),
+        Harness::Agy => paths
+            .home_dir()
+            .join(".gemini")
+            .join("config")
+            .join("config.json"),
+    };
+    rows.push(EffectiveConfigRow {
+        name: format!("policy:{}", policy.id),
+        path: native_policy_path.display().to_string(),
+        category: ConfigCategory::Policy,
+        timing: LoadTiming::AtStart,
+        source: ItemSource::Zaino {
+            store_path,
+            drifted: false,
+            overridden_by_project: false,
+        },
+        tokens: TokenEstimate::Exact(estimate_tokens(&summary)),
+    });
 
     for hook in &store.structured.hooks {
         if !hook.enabled {

@@ -4,11 +4,12 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tempfile::TempDir;
-use zaino_config::{MachineName, init_store};
+use zaino_config::{MachineName, StateManifest, estimate_tokens, init_store};
 use zaino_daemon::{
     ConfigCategory, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
     ENV_STORE_DIR, EffectiveConfigRequest, ItemSource, LoadTiming, McpProbeTarget, McpProber,
-    PathOverrides, TokenEstimate, evaluate_effective_config, format_effective_config, run_generate,
+    PathOverrides, StatusError, TokenEstimate, evaluate_effective_config, format_effective_config,
+    run_generate,
 };
 use zaino_harness::Harness;
 
@@ -348,6 +349,13 @@ fn claude_project_discovery_resolves_at_imports_and_flags_home_leak() {
     fs::create_dir_all(&home_claude).expect("create ~/.claude");
     fs::write(home_claude.join("CLAUDE.md"), "Home leak rule.\n")
         .expect("write ~/.claude/CLAUDE.md");
+    let leak_skill = home_claude.join("skills").join("leaky-skill");
+    fs::create_dir_all(&leak_skill).expect("create ~/.claude/skills/leaky-skill");
+    fs::write(
+        leak_skill.join("SKILL.md"),
+        "---\nname: leaky-skill\ndescription: Leaked home skill.\n---\nLeaked skill body.\n",
+    )
+    .expect("write leak skill");
 
     // Project under $HOME/work/sub
     let repo_dir = paths.home_dir().join("work");
@@ -421,6 +429,134 @@ fn claude_project_discovery_resolves_at_imports_and_flags_home_leak() {
             .iter()
             .any(|r| r.name == "~/.claude/CLAUDE.md"
                 && matches!(r.source, ItemSource::Leak { .. }))
+    );
+    assert!(
+        report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name == "~/.claude/skills/leaky-skill"
+                && matches!(r.source, ItemSource::Leak { .. })
+                && r.tokens
+                    == TokenEstimate::Exact(estimate_tokens("leaky-skill\nLeaked home skill.")))
+    );
+    assert!(report.on_demand_rows.iter().any(|r| {
+        r.name == "~/.claude/skills/leaky-skill"
+            && matches!(r.source, ItemSource::Leak { .. })
+            && r.tokens == TokenEstimate::Exact(estimate_tokens("Leaked skill body.\n"))
+    }));
+}
+
+#[test]
+fn claude_home_leak_excludes_manifest_managed_files() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    let store_root = paths.store_root();
+    init_store(store_root).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    fs::write(
+        store_root.as_path().join("rules").join("managed.md"),
+        "Managed rule.\n",
+    )
+    .expect("write managed rule");
+    let skill_dir = store_root.as_path().join("skills").join("home-skill");
+    fs::create_dir_all(&skill_dir).expect("create store skill dir");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\ndescription: Managed home skill.\n---\nManaged skill body.\n",
+    )
+    .expect("write store skill");
+
+    run_generate(&paths, &machine).expect("generate native files");
+
+    let manifest_raw =
+        fs::read_to_string(paths.state_manifest_path()).expect("read state manifest");
+    let manifest = StateManifest::from_json_str(&manifest_raw).expect("parse state manifest");
+
+    let prober = FakeMcpProber::new(BTreeMap::new());
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: paths.home_dir(),
+            harness: Harness::Claude,
+            role: None,
+        },
+        &prober,
+    )
+    .expect("evaluate under home");
+
+    let all_rows = report
+        .at_start_rows
+        .iter()
+        .chain(report.on_demand_rows.iter());
+    for path in manifest.entries.keys() {
+        let leak_rows = all_rows
+            .clone()
+            .filter(|row| {
+                let row_path = std::fs::canonicalize(&row.path)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&row.path));
+                row_path == *path && matches!(row.source, ItemSource::Leak { .. })
+            })
+            .count();
+        assert_eq!(
+            leak_rows,
+            0,
+            "managed file {} was reported as a Leak",
+            path.display()
+        );
+    }
+
+    let managed_rule = std::fs::canonicalize(
+        paths
+            .home_dir()
+            .join(".claude")
+            .join("rules")
+            .join("managed.md"),
+    )
+    .expect("canonical managed rule");
+    let rule_rows = all_rows
+        .filter(|row| {
+            std::fs::canonicalize(&row.path).unwrap_or_else(|_| std::path::PathBuf::from(&row.path))
+                == managed_rule
+        })
+        .count();
+    assert_eq!(rule_rows, 1, "managed rule should appear exactly once");
+}
+
+#[test]
+fn unknown_policy_reports_error_naming_policy() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    let store_root = paths.store_root();
+    init_store(store_root).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    fs::write(
+        store_root.as_path().join("roles").join("broken.toml"),
+        "name = \"Broken\"\npolicy = \"missing-policy\"\n",
+    )
+    .expect("write broken role");
+
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).expect("create work dir");
+    let prober = FakeMcpProber::new(BTreeMap::new());
+
+    let err = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &work_dir,
+            harness: Harness::Claude,
+            role: Some("broken"),
+        },
+        &prober,
+    )
+    .expect_err("unknown policy must fail");
+
+    assert!(
+        matches!(err, StatusError::UnknownPolicy { ref policy } if policy == "missing-policy"),
+        "unexpected error: {err}"
     );
 }
 
@@ -632,9 +768,28 @@ fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
     )
     .expect("missing dir should still return report");
     assert!(missing_report.directory_issue.is_some());
-    if !missing_report.harness_installed {
-        assert!(missing_report.harness_notice.is_some());
-    }
+
+    // Restricted PATH in the child process makes the missing-Harness notice deterministic.
+    let empty_path = tmp.path().join("empty-path");
+    fs::create_dir_all(&empty_path).expect("create empty PATH dir");
+    let missing_out = daemon_cmd(&tmp)
+        .env("PATH", &empty_path)
+        .env(ENV_MACHINE, "workstation")
+        .args(["status"])
+        .arg(&missing_dir)
+        .args(["--harness", "agy"])
+        .output()
+        .expect("run status with restricted PATH");
+    assert!(
+        missing_out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+    let missing_text = stdout_text(&missing_out);
+    assert!(
+        missing_text.contains("is not installed on this Machine"),
+        "expected missing-Harness notice in:\n{missing_text}"
+    );
 
     let mut formatted = Vec::new();
     format_effective_config(&missing_report, &mut formatted).expect("format report");

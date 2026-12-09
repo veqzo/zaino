@@ -5,6 +5,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader, ErrorKind, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -204,35 +205,51 @@ fn probe_stdio_tools_list(
     drop(stdin);
 
     let deadline = Instant::now() + timeout;
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    loop {
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "MCP `tools/list` timed out after {}s",
-                timeout.as_secs()
-            ));
-        }
-        line.clear();
-        let bytes = reader
-            .read_line(&mut line)
-            .map_err(|err| format!("failed reading MCP stdout: {err}"))?;
-        if bytes == 0 {
-            return Err("MCP server exited before answering `tools/list`".to_owned());
-        }
-        let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if parsed.get("id").and_then(Value::as_i64) == Some(2) {
-            if let Some(err_obj) = parsed.get("error") {
-                return Err(format!("MCP `tools/list` error: {err_obj}"));
+    let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let failed = line.is_err();
+            if line_tx.send(line).is_err() || failed {
+                break;
             }
-            let result = parsed.get("result").unwrap_or(&Value::Null);
-            let encoded = serde_json::to_string(result)
-                .map_err(|err| format!("failed encoding tools schema: {err}"))?;
-            return Ok(estimate_tokens(&encoded));
+        }
+    });
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_error(timeout));
+        }
+        match line_rx.recv_timeout(remaining) {
+            Ok(Ok(line)) => {
+                let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                if parsed.get("id").and_then(Value::as_i64) == Some(2) {
+                    if let Some(err_obj) = parsed.get("error") {
+                        return Err(format!("MCP `tools/list` error: {err_obj}"));
+                    }
+                    let result = parsed.get("result").unwrap_or(&Value::Null);
+                    let encoded = serde_json::to_string(result)
+                        .map_err(|err| format!("failed encoding tools schema: {err}"))?;
+                    return Ok(estimate_tokens(&encoded));
+                }
+            }
+            Ok(Err(err)) => return Err(format!("failed reading MCP stdout: {err}")),
+            Err(RecvTimeoutError::Timeout) => return Err(timeout_error(timeout)),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("MCP server exited before answering `tools/list`".to_owned());
+            }
         }
     }
+}
+
+fn timeout_error(timeout: Duration) -> String {
+    format!(
+        "MCP `tools/list` timed out after {}s",
+        timeout.as_secs_f64()
+    )
 }
 
 /// Cached MCP `tools/list` schema token entry stored outside `~/.zaino`.
@@ -313,6 +330,54 @@ impl McpSchemaCache {
         );
         *dirty = true;
         Ok(tokens)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::probe_stdio_tools_list;
+
+    fn process_exists(pid: u32) -> bool {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {pid} 2>/dev/null"))
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    fn probe_stdio_times_out_and_kills_hanging_server() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let pid_file = tmp.path().join("child.pid");
+        let script = format!("echo $$ > '{}'; exec sleep 5", pid_file.display());
+        let args = vec!["-c".to_owned(), script];
+
+        let started = Instant::now();
+        let result =
+            probe_stdio_tools_list("sh", &args, &BTreeMap::new(), Duration::from_millis(200));
+        let elapsed = started.elapsed();
+
+        let err = result.expect_err("hanging server must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "probe returned before the injected timeout: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "probe did not respect the timeout: {elapsed:?}"
+        );
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("child pid file")
+            .trim()
+            .parse()
+            .expect("child pid");
+        assert!(!process_exists(pid), "probe child process {pid} still runs");
     }
 }
 

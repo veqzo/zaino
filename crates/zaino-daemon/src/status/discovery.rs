@@ -22,6 +22,7 @@ pub(crate) fn discover_project_items(
     dir: &Path,
     home_dir: &Path,
     harness: Harness,
+    manifest: Option<&StateManifest>,
     cache: &mut McpSchemaCache,
     prober: &dyn McpProber,
     cache_dirty: &mut bool,
@@ -41,7 +42,7 @@ pub(crate) fn discover_project_items(
             let mut visited_imports = BTreeSet::new();
             for ancestor in ancestors {
                 if ancestor == canon_home {
-                    discover_claude_home_leak(&ancestor, &mut discovery.rows);
+                    discover_claude_home_leak(&ancestor, manifest, &mut discovery.rows);
                     discover_claude_root_files(
                         &ancestor,
                         &mut visited_imports,
@@ -101,11 +102,18 @@ fn collect_ancestors_to_git_root(dir: &Path) -> Vec<PathBuf> {
     vec![dir.to_path_buf()]
 }
 
-fn discover_claude_home_leak(home_dir: &Path, rows: &mut Vec<EffectiveConfigRow>) {
+fn discover_claude_home_leak(
+    home_dir: &Path,
+    manifest: Option<&StateManifest>,
+    rows: &mut Vec<EffectiveConfigRow>,
+) {
     let dot_claude = home_dir.join(".claude");
     if !dot_claude.is_dir() {
         return;
     }
+    let is_managed = |path: &Path| -> bool {
+        manifest.is_some_and(|manifest| manifest.entries.contains_key(path))
+    };
     let leak_source = || ItemSource::Leak {
         reason: "Claude Code loads `~/.claude/` as a parent directory when running under `$HOME`."
             .to_owned(),
@@ -114,6 +122,9 @@ fn discover_claude_home_leak(home_dir: &Path, rows: &mut Vec<EffectiveConfigRow>
 
     for file_name in ["CLAUDE.md", "settings.json", "settings.local.json"] {
         let path = dot_claude.join(file_name);
+        if is_managed(&path) {
+            continue;
+        }
         if let Some(content) = read_optional_string(&path) {
             let category = if file_name == "CLAUDE.md" {
                 ConfigCategory::Rules
@@ -132,6 +143,9 @@ fn discover_claude_home_leak(home_dir: &Path, rows: &mut Vec<EffectiveConfigRow>
     }
 
     for rule_path in list_files_with_ext(&dot_claude.join("rules"), "md") {
+        if is_managed(&rule_path) {
+            continue;
+        }
         if let Some(content) = read_optional_string(&rule_path) {
             let name = file_name_string(&rule_path);
             rows.push(EffectiveConfigRow {
@@ -146,15 +160,18 @@ fn discover_claude_home_leak(home_dir: &Path, rows: &mut Vec<EffectiveConfigRow>
     }
 
     for (skill_name, skill_md) in list_skill_mds(&dot_claude.join("skills")) {
+        if is_managed(&skill_md) {
+            continue;
+        }
         if let Some(content) = read_optional_string(&skill_md) {
-            rows.push(EffectiveConfigRow {
-                name: format!("~/.claude/skills/{skill_name}"),
-                path: skill_md.display().to_string(),
-                category: ConfigCategory::Skills,
-                timing: LoadTiming::AtStart,
-                source: leak_source(),
-                tokens: TokenEstimate::Exact(estimate_tokens(&content)),
-            });
+            push_skill_rows(
+                &skill_name,
+                &skill_md,
+                &content,
+                leak_source(),
+                Some("~/.claude/skills/"),
+                rows,
+            );
         }
     }
 }
@@ -416,24 +433,47 @@ fn push_project_skill(
     content: &str,
     discovery: &mut ProjectDiscovery,
 ) {
+    let skill_name = push_skill_rows(
+        dir_name,
+        skill_md,
+        content,
+        ItemSource::Project,
+        None,
+        &mut discovery.rows,
+    );
+    discovery.project_skills.insert(skill_name);
+}
+
+fn push_skill_rows(
+    dir_name: &str,
+    skill_md: &Path,
+    content: &str,
+    source: ItemSource,
+    name_prefix: Option<&str>,
+    rows: &mut Vec<EffectiveConfigRow>,
+) -> String {
     let (skill_name, at_start_tokens, body_tokens) = parse_skill_tokens(dir_name, content);
-    discovery.project_skills.insert(skill_name.clone());
-    discovery.rows.push(EffectiveConfigRow {
-        name: skill_name.clone(),
+    let display_name = match name_prefix {
+        Some(prefix) => format!("{prefix}{skill_name}"),
+        None => skill_name.clone(),
+    };
+    rows.push(EffectiveConfigRow {
+        name: display_name.clone(),
         path: skill_md.display().to_string(),
         category: ConfigCategory::Skills,
         timing: LoadTiming::AtStart,
-        source: ItemSource::Project,
+        source: source.clone(),
         tokens: TokenEstimate::Exact(at_start_tokens),
     });
-    discovery.rows.push(EffectiveConfigRow {
-        name: skill_name,
+    rows.push(EffectiveConfigRow {
+        name: display_name,
         path: skill_md.display().to_string(),
         category: ConfigCategory::Skills,
         timing: LoadTiming::OnDemand,
-        source: ItemSource::Project,
+        source,
         tokens: TokenEstimate::Exact(body_tokens),
     });
+    skill_name
 }
 
 pub(crate) fn discover_unmanaged_items(

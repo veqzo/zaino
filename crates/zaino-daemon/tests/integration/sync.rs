@@ -636,6 +636,79 @@ fn sync_rebase_conflict_aborts_restores_pre_sync_store_and_writes_no_native_file
 }
 
 #[test]
+fn sync_conflict_on_unborn_head_restores_empty_repository_state() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine_a = TempDir::new().expect("create machine A");
+    let machine_b = TempDir::new().expect("create machine B");
+
+    assert!(
+        daemon_cmd(&machine_a)
+            .args(["init", "--machine", "alpha", "--remote", remote_str])
+            .output()
+            .expect("init alpha")
+            .status
+            .success()
+    );
+    assert!(
+        daemon_cmd(&machine_b)
+            .args(["init", "--machine", "beta", "--remote", remote_str])
+            .output()
+            .expect("init beta")
+            .status
+            .success()
+    );
+
+    write_store_file(
+        &machine_a.path().join(".zaino"),
+        "rules/unborn-conflict.md",
+        b"line 1\n",
+    );
+    assert!(
+        daemon_cmd(&machine_a)
+            .arg("sync")
+            .output()
+            .expect("sync alpha")
+            .status
+            .success()
+    );
+
+    // Beta has never committed, so its pre-sync HEAD is unborn.
+    let store_b = machine_b.path().join(".zaino");
+    write_store_file(&store_b, "rules/unborn-conflict.md", b"beta edit\n");
+
+    let sync_b = daemon_cmd(&machine_b)
+        .arg("sync")
+        .output()
+        .expect("sync beta conflict");
+    assert!(!sync_b.status.success(), "expected conflict failure");
+    let err = stderr_text(&sync_b);
+    assert!(
+        err.contains("rules/unborn-conflict.md"),
+        "stderr missing conflicting file path: {err}"
+    );
+
+    let head_check = Command::new("git")
+        .current_dir(&store_b)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .expect("check HEAD");
+    assert!(
+        !head_check.status.success(),
+        "pre-sync unborn HEAD must be restored"
+    );
+    assert!(!store_b.join(".git").join("rebase-merge").exists());
+    assert!(!store_b.join(".git").join("rebase-apply").exists());
+    let preserved = fs::read_to_string(store_b.join("rules").join("unborn-conflict.md"))
+        .expect("read preserved conflict file");
+    assert_eq!(preserved, "beta edit\n");
+    assert!(!preserved.contains("<<<<<<<"));
+}
+
+#[test]
 fn sync_fails_clearly_when_machine_remote_or_unreachable() {
     let uninit = TempDir::new().expect("create uninit temp dir");
     let no_machine = daemon_cmd(&uninit)

@@ -77,12 +77,19 @@ pub enum GitError {
 
 struct ChildGuard {
     child: Child,
+    #[cfg(windows)]
+    job: Option<win32job::Job>,
     armed: bool,
 }
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child, armed: true }
+    fn new(child: Child, #[cfg(windows)] job: Option<win32job::Job>) -> Self {
+        Self {
+            child,
+            #[cfg(windows)]
+            job,
+            armed: true,
+        }
     }
 
     fn child_mut(&mut self) -> &mut Child {
@@ -96,15 +103,51 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if self.armed {
+        if !self.armed {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let killed_pg = i32::try_from(self.child.id()).is_ok_and(|pgid| {
+                nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .is_ok()
+            });
+            if !killed_pg && let Err(err) = self.child.kill() {
+                tracing::debug!(?err, "failed to kill git child process on drop");
+            }
+        }
+        #[cfg(windows)]
+        {
+            if self.job.take().is_none()
+                && let Err(err) = self.child.kill()
+            {
+                tracing::debug!(?err, "failed to kill git child process on drop");
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
             if let Err(err) = self.child.kill() {
                 tracing::debug!(?err, "failed to kill git child process on drop");
             }
-            if let Err(err) = self.child.wait() {
-                tracing::debug!(?err, "failed to reap git child process on drop");
-            }
+        }
+        if let Err(err) = self.child.wait() {
+            tracing::debug!(?err, "failed to reap git child process on drop");
         }
     }
+}
+
+#[cfg(windows)]
+fn attach_kill_on_close_job(child: &Child) -> Option<win32job::Job> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let mut info = win32job::ExtendedLimitInfo::new();
+    info.limit_kill_on_job_close();
+    let job = win32job::Job::create_with_limit_info(&info).ok()?;
+    job.assign_process(child.as_raw_handle() as isize).ok()?;
+    Some(job)
 }
 
 const GIT_ENV_OVERRIDES_TO_REMOVE: &[&str] = &[
@@ -233,6 +276,8 @@ fn spawn_and_capture(
         args: args_display.clone(),
         source,
     })?;
+    #[cfg(windows)]
+    let job = attach_kill_on_close_job(&child);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -251,6 +296,9 @@ fn spawn_and_capture(
         Ok(buf)
     });
 
+    #[cfg(windows)]
+    let mut guard = ChildGuard::new(child, job);
+    #[cfg(not(windows))]
     let mut guard = ChildGuard::new(child);
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -432,11 +480,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn spawn_and_capture_times_out_when_grandchild_holds_pipes() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let pid_file = tmp.path().join("grandchild.pid");
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 30 & sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args([
+            "-c",
+            "sleep 30 & echo $! > \"$1\"; sleep 30",
+            "sh",
+            pid_file.to_str().expect("utf8 pid path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
         let started = Instant::now();
         let result = spawn_and_capture(cmd, "test".to_owned(), Duration::from_millis(200));
@@ -449,6 +504,25 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "timeout took too long: {:?}",
             started.elapsed()
+        );
+
+        let pid_text = std::fs::read_to_string(&pid_file).expect("read grandchild pid");
+        let grandchild_pid: i32 = pid_text.trim().parse().expect("parse grandchild pid");
+        let pid = nix::unistd::Pid::from_raw(grandchild_pid);
+        let mut gone = false;
+        for _ in 0..40 {
+            if matches!(
+                nix::sys::signal::kill(pid, None),
+                Err(nix::errno::Errno::ESRCH)
+            ) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            gone,
+            "grandchild process {grandchild_pid} survived process-group kill"
         );
     }
 

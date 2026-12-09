@@ -523,8 +523,7 @@ fn is_secret_key_name(key: &str) -> bool {
         "PAT",
         "PWD",
     ];
-    const PAIR_TOKENS: [(&str, &str); 3] =
-        [("API", "KEY"), ("PRIVATE", "KEY"), ("ACCESS", "KEY")];
+    const PAIR_TOKENS: [(&str, &str); 3] = [("API", "KEY"), ("PRIVATE", "KEY"), ("ACCESS", "KEY")];
 
     let tokens = split_key_tokens(key);
     if tokens
@@ -623,9 +622,7 @@ fn is_secret_value_pattern(val: &str) -> bool {
         {
             let rest_trimmed = rest.trim_start();
             let token = extract_value_token(rest_trimmed);
-            if !token.is_empty()
-                && !is_only_var_refs(token)
-                && token.len() + "Bearer ".len() >= 12
+            if !token.is_empty() && !is_only_var_refs(token) && token.len() + "Bearer ".len() >= 12
             {
                 return true;
             }

@@ -222,12 +222,8 @@ fn detects_secret_like_values_and_skips_existing_var_refs_and_normal_settings() 
 fn detects_partial_var_bypass_and_embedded_or_new_secret_shapes() {
     // Secret alongside a ${VAR} reference must still be detected.
     assert!(
-        zaino_config::detect_secret_value(
-            "db",
-            Some("URL"),
-            "https://admin:s3cr3t@${DB_HOST}/app"
-        )
-        .is_some()
+        zaino_config::detect_secret_value("db", Some("URL"), "https://admin:s3cr3t@${DB_HOST}/app")
+            .is_some()
     );
     assert!(zaino_config::detect_secret_value("github", None, "ghp_real_${ENV}").is_some());
     assert!(
@@ -296,8 +292,7 @@ fn detects_partial_var_bypass_and_embedded_or_new_secret_shapes() {
 #[test]
 fn avoids_false_positives_on_pat_and_auth_substrings() {
     assert!(
-        zaino_config::detect_secret_value("env", Some("PATH"), "/usr/local/bin:/usr/bin")
-            .is_none()
+        zaino_config::detect_secret_value("env", Some("PATH"), "/usr/local/bin:/usr/bin").is_none()
     );
     assert!(
         zaino_config::detect_secret_value("hook", Some("outputPattern"), "error: .*").is_none()

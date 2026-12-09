@@ -222,33 +222,54 @@ fn import_skills(
     let agy_skills = collect_skill_dirs(&home_dir.join(".gemini").join("config").join("skills"))?;
 
     for (name, c_dir) in &claude_skills {
+        let c_files = collect_dir_tree(c_dir, &mut report.warnings)?;
         if let Some(a_dir) = agy_skills.get(name) {
-            let c_files = collect_dir_tree(c_dir)?;
-            let a_files = collect_dir_tree(a_dir)?;
+            let a_files = collect_dir_tree(a_dir, &mut report.warnings)?;
             if skills_equal(c_dir, &c_files, a_dir, &a_files)? {
-                write_skill_dir(c_dir, &store_root.join("skills").join(name), None, report)?;
+                write_skill_dir(
+                    c_dir,
+                    &c_files,
+                    &store_root.join("skills").join(name),
+                    None,
+                    report,
+                )?;
             } else {
                 write_skill_dir(
                     c_dir,
+                    &c_files,
                     &store_root.join("skills").join(name),
                     Some(Harness::Claude),
                     report,
                 )?;
                 write_skill_dir(
                     a_dir,
+                    &a_files,
                     &store_root.join("skills").join(format!("{name}-agy")),
                     Some(Harness::Agy),
                     report,
                 )?;
             }
         } else {
-            write_skill_dir(c_dir, &store_root.join("skills").join(name), None, report)?;
+            write_skill_dir(
+                c_dir,
+                &c_files,
+                &store_root.join("skills").join(name),
+                None,
+                report,
+            )?;
         }
     }
 
     for (name, a_dir) in &agy_skills {
         if !claude_skills.contains_key(name) {
-            write_skill_dir(a_dir, &store_root.join("skills").join(name), None, report)?;
+            let a_files = collect_dir_tree(a_dir, &mut report.warnings)?;
+            write_skill_dir(
+                a_dir,
+                &a_files,
+                &store_root.join("skills").join(name),
+                None,
+                report,
+            )?;
         }
     }
 
@@ -276,6 +297,24 @@ pub(super) fn import_single_skill_file(
             path: skill_src_file.to_path_buf(),
         });
     }
+    if is_denylisted_skill_rel_path(rel_path) {
+        report.warnings.push(format!(
+            "skipped denylisted skill file: {}",
+            skill_src_file.display()
+        ));
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(skill_src_file).map_err(|source| ImportError::ReadFile {
+        path: skill_src_file.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        report.warnings.push(format!(
+            "skipped symlink skill file: {}",
+            skill_src_file.display()
+        ));
+        return Ok(());
+    }
     let target = store_root.join("skills").join(skill_name).join(rel_path);
     if rel_path == Path::new("SKILL.md") {
         let raw = read_utf8(skill_src_file)?;
@@ -300,14 +339,25 @@ pub(super) fn import_single_skill_file(
 
 fn write_skill_dir(
     src_dir: &Path,
+    rel_files: &[PathBuf],
     dest_dir: &Path,
     force_harness: Option<Harness>,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let rel_files = collect_dir_tree(src_dir)?;
     for rel in rel_files {
-        let src_file = src_dir.join(&rel);
-        let dest_file = dest_dir.join(&rel);
+        let src_file = src_dir.join(rel);
+        let meta = fs::symlink_metadata(&src_file).map_err(|source| ImportError::ReadFile {
+            path: src_file.clone(),
+            source,
+        })?;
+        if !meta.file_type().is_file() {
+            report.warnings.push(format!(
+                "skipped non-regular file in skill directory: {}",
+                src_file.display()
+            ));
+            continue;
+        }
+        let dest_file = dest_dir.join(rel);
         if rel == Path::new("SKILL.md") {
             let raw = read_utf8(&src_file)?;
             let converted = convert_markdown_for_store(
@@ -454,8 +504,12 @@ fn collect_md_files(dir: &Path) -> Result<BTreeMap<String, PathBuf>, ImportError
             path: dir.to_path_buf(),
             source,
         })?;
+        let file_type = entry.file_type().map_err(|source| ImportError::ReadDir {
+            path: dir.to_path_buf(),
+            source,
+        })?;
         let path = entry.path();
-        if path.is_file()
+        if file_type.is_file()
             && let Some(name) = path.file_name().and_then(|s| s.to_str())
             && Path::new(name)
                 .extension()
@@ -480,9 +534,14 @@ fn collect_skill_dirs(dir: &Path) -> Result<BTreeMap<String, PathBuf>, ImportErr
             path: dir.to_path_buf(),
             source,
         })?;
+        let file_type = entry.file_type().map_err(|source| ImportError::ReadDir {
+            path: dir.to_path_buf(),
+            source,
+        })?;
         let path = entry.path();
-        if path.is_dir()
-            && path.join("SKILL.md").is_file()
+        if file_type.is_dir()
+            && fs::symlink_metadata(path.join("SKILL.md"))
+                .is_ok_and(|meta| meta.file_type().is_file())
             && let Some(name) = path.file_name().and_then(|s| s.to_str())
         {
             dirs.insert(name.to_owned(), path);
@@ -491,9 +550,30 @@ fn collect_skill_dirs(dir: &Path) -> Result<BTreeMap<String, PathBuf>, ImportErr
     Ok(dirs)
 }
 
-fn collect_dir_tree(root: &Path) -> Result<Vec<PathBuf>, ImportError> {
+fn is_denylisted_skill_component(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name == ".git"
+        || name == "node_modules"
+        || name == ".DS_Store"
+        || name.starts_with(".env")
+        || name.starts_with("id_")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+}
+
+fn is_denylisted_skill_rel_path(rel_path: &Path) -> bool {
+    rel_path.components().any(|comp| {
+        matches!(
+            comp,
+            std::path::Component::Normal(part)
+                if part.to_str().is_some_and(is_denylisted_skill_component)
+        )
+    })
+}
+
+fn collect_dir_tree(root: &Path, warnings: &mut Vec<String>) -> Result<Vec<PathBuf>, ImportError> {
     let mut out = Vec::new();
-    collect_dir_tree_inner(root, root, &mut out)?;
+    collect_dir_tree_inner(root, root, warnings, &mut out)?;
     out.sort();
     Ok(out)
 }
@@ -501,6 +581,7 @@ fn collect_dir_tree(root: &Path) -> Result<Vec<PathBuf>, ImportError> {
 fn collect_dir_tree_inner(
     root: &Path,
     current: &Path,
+    warnings: &mut Vec<String>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), ImportError> {
     for entry in fs::read_dir(current).map_err(|source| ImportError::ReadDir {
@@ -511,10 +592,30 @@ fn collect_dir_tree_inner(
             path: current.to_path_buf(),
             source,
         })?;
+        let file_type = entry.file_type().map_err(|source| ImportError::ReadDir {
+            path: current.to_path_buf(),
+            source,
+        })?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_dir_tree_inner(root, &path, out)?;
-        } else if path.is_file()
+        if file_type.is_symlink() {
+            warnings.push(format!(
+                "skipped symlink in skill directory: {}",
+                path.display()
+            ));
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && is_denylisted_skill_component(name)
+        {
+            warnings.push(format!(
+                "skipped denylisted entry in skill directory: {}",
+                path.display()
+            ));
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_dir_tree_inner(root, &path, warnings, out)?;
+        } else if file_type.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {
             out.push(rel.to_path_buf());

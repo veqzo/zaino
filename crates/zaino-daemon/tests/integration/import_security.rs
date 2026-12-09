@@ -1,0 +1,104 @@
+use std::fs;
+use std::path::Path;
+
+use tempfile::TempDir;
+use zaino_daemon::{
+    DaemonPaths, NonInteractiveSecretPrompter, PathOverrides, import_path, run_import,
+};
+
+fn write_fixture(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create fixture parent dir");
+    }
+    fs::write(path, content).expect("write fixture file");
+}
+
+fn test_paths(home: &Path) -> DaemonPaths {
+    DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.to_path_buf()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+    })
+    .expect("resolve paths")
+}
+
+#[test]
+fn skill_import_skips_denylisted_files_and_symlinks_without_hanging() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/my-skill");
+
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: my-skill\n---\n\nSafe skill.\n",
+    );
+    write_fixture(&skill_dir.join("references/guide.md"), "Safe guide.\n");
+    write_fixture(&skill_dir.join(".env"), "API_KEY=super_secret_env_value\n");
+    write_fixture(
+        &skill_dir.join(".env.local"),
+        "OTHER_KEY=super_secret_local_value\n",
+    );
+    write_fixture(&skill_dir.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n");
+    write_fixture(&skill_dir.join("cert.pem"), "PRIVATE_PEM_CONTENT\n");
+    write_fixture(&skill_dir.join("priv.key"), "PRIVATE_KEY_CONTENT\n");
+    write_fixture(&skill_dir.join("id_ed25519"), "PRIVATE_SSH_KEY_CONTENT\n");
+    write_fixture(&skill_dir.join("node_modules/pkg/index.js"), "console.log(1);\n");
+    write_fixture(&skill_dir.join(".DS_Store"), "ds_store_bytes\n");
+
+    let outside_secret = tmp.path().join("outside-secret.txt");
+    write_fixture(&outside_secret, "OUTSIDE_SECRET_CONTENT\n");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_secret, skill_dir.join("linked-secret.txt"))
+            .expect("create file symlink");
+        std::os::unix::fs::symlink(&skill_dir, skill_dir.join("cycle-dir"))
+            .expect("create cyclic dir symlink");
+    }
+
+    let paths = test_paths(&home);
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter).expect("run import");
+
+    let store_skill = paths.store_root().as_path().join("skills/my-skill");
+    assert!(store_skill.join("SKILL.md").is_file());
+    assert!(store_skill.join("references/guide.md").is_file());
+
+    for forbidden in [
+        ".env",
+        ".env.local",
+        ".git/config",
+        "cert.pem",
+        "priv.key",
+        "id_ed25519",
+        "node_modules/pkg/index.js",
+        ".DS_Store",
+        "linked-secret.txt",
+        "cycle-dir",
+    ] {
+        assert!(
+            !store_skill.join(forbidden).exists(),
+            "forbidden entry `{forbidden}` must not be copied into Store"
+        );
+    }
+
+    let joined_warnings = report.warnings.join("\n");
+    assert!(joined_warnings.contains(".env"), "warnings: {joined_warnings}");
+    assert!(joined_warnings.contains(".git"), "warnings: {joined_warnings}");
+    assert!(
+        !joined_warnings.contains("super_secret_env_value")
+            && !joined_warnings.contains("OUTSIDE_SECRET_CONTENT"),
+        "warnings must never print file contents: {joined_warnings}"
+    );
+
+    // Single-file skill path must apply the same denylist.
+    let single_report =
+        import_path(&paths, &skill_dir.join(".env"), &mut prompter).expect("single file skip");
+    assert!(!store_skill.join(".env").exists());
+    assert!(
+        single_report.warnings.iter().any(|w| w.contains(".env")),
+        "single-file import must warn when skipping denylisted skill file: {:?}",
+        single_report.warnings
+    );
+}

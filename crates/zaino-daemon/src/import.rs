@@ -306,9 +306,11 @@ pub fn import_path(
     }
 
     let store_root = paths.store_root().as_path();
+    let canonical_home = fs::canonicalize(paths.home_dir())
+        .unwrap_or_else(|_| paths.home_dir().to_path_buf());
     let mut report = ImportReport::default();
 
-    match classify_native_path(paths.home_dir(), &abs_path) {
+    match classify_native_path(&canonical_home, &abs_path) {
         Some(NativeTargetKind::ClaudeRootRule) => {
             import_single_markdown(
                 &abs_path,
@@ -317,7 +319,7 @@ pub fn import_path(
                     harness: Harness::Claude,
                     is_root: true,
                     tag_claude_only: false,
-                    force_harness_tag: None,
+                    force_harness_tag: Some(Harness::Claude),
                 },
                 &mut report,
             )?;
@@ -330,7 +332,7 @@ pub fn import_path(
                     harness: Harness::Agy,
                     is_root: true,
                     tag_claude_only: false,
-                    force_harness_tag: None,
+                    force_harness_tag: Some(Harness::Agy),
                 },
                 &mut report,
             )?;
@@ -484,15 +486,43 @@ fn import_unclassified_markdown(
 }
 
 fn resolve_input_path(path: &Path) -> Result<PathBuf, ImportError> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
+    if path
+        .components()
+        .any(|comp| matches!(comp, std::path::Component::ParentDir))
+    {
+        return Err(ImportError::UnsupportedSingleFile {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
     } else {
+        if path
+            .components()
+            .any(|comp| !matches!(comp, std::path::Component::Normal(_)))
+        {
+            return Err(ImportError::UnsupportedSingleFile {
+                path: path.to_path_buf(),
+            });
+        }
         let cwd = std::env::current_dir().map_err(|source| ImportError::ReadFile {
             path: path.to_path_buf(),
             source,
         })?;
-        Ok(cwd.join(path))
-    }
+        cwd.join(path)
+    };
+
+    fs::canonicalize(&joined).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            ImportError::MissingSourceFile { path: joined }
+        } else {
+            ImportError::ReadFile {
+                path: joined,
+                source,
+            }
+        }
+    })
 }
 
 pub(super) fn write_store_file(

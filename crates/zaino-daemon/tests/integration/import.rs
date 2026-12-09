@@ -404,3 +404,67 @@ fn single_file_import_cli_and_library_api_work_for_native_files() {
     assert!(!remote_toml.contains("secret_token_12345"));
     assert!(remote_toml.contains("Bearer ${CUSTOM_MCP_AUTH}"));
 }
+
+#[test]
+fn single_file_import_rejects_path_traversal_and_sets_root_harness_tags() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let outside = tmp.path().join("outside");
+    let escaped_file = outside.join("x.md");
+    write_fixture(&escaped_file, "# escaped\n");
+    // Ensure `.claude/skills/foo` exists so `..` segments can traverse through it.
+    fs::create_dir_all(home.join(".claude/skills/foo")).expect("create skill dir");
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+    })
+    .expect("resolve paths");
+
+    let traversal_path = home.join(".claude/skills/foo/../../../../outside/x.md");
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    assert!(
+        import_path(&paths, &traversal_path, &mut prompter).is_err(),
+        "path traversal with .. must be rejected"
+    );
+    assert!(
+        !tmp.path().join("outside_written").exists()
+            && !home.join(".zaino/skills/x.md").exists(),
+        "traversal must not write into store or outside"
+    );
+
+    // Relative path with `..` must also be rejected.
+    assert!(
+        import_path(&paths, Path::new("../outside/x.md"), &mut prompter).is_err(),
+        "relative path with .. must be rejected"
+    );
+
+    // Single-file import of CLAUDE.md and AGENTS.md must set harness tags.
+    let claude_root = home.join(".claude/CLAUDE.md");
+    let agy_root = home.join(".gemini/config/AGENTS.md");
+    write_fixture(&claude_root, "# Claude Root\n");
+    write_fixture(&agy_root, "# Agy Root\n");
+
+    import_path(&paths, &claude_root, &mut prompter).expect("import CLAUDE.md");
+    import_path(&paths, &agy_root, &mut prompter).expect("import AGENTS.md");
+
+    let claude_doc = parse_markdown_document(
+        &fs::read_to_string(home.join(".zaino/rules/claude.md")).expect("read claude.md"),
+    )
+    .expect("parse claude.md");
+    assert_eq!(
+        claude_doc.routing.harnesses.as_deref(),
+        Some(&["claude".to_owned()][..])
+    );
+
+    let agy_doc = parse_markdown_document(
+        &fs::read_to_string(home.join(".zaino/rules/agents.md")).expect("read agents.md"),
+    )
+    .expect("parse agents.md");
+    assert_eq!(
+        agy_doc.routing.harnesses.as_deref(),
+        Some(&["agy".to_owned()][..])
+    );
+}

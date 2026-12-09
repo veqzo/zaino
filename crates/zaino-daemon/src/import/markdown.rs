@@ -263,6 +263,19 @@ pub(super) fn import_single_skill_file(
     store_root: &Path,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
+    let valid_skill_name = !skill_name.is_empty()
+        && skill_name != "."
+        && skill_name != ".."
+        && !skill_name.contains(['/', '\\']);
+    let valid_rel = !rel_path.as_os_str().is_empty()
+        && rel_path
+            .components()
+            .all(|comp| matches!(comp, std::path::Component::Normal(_)));
+    if !valid_skill_name || !valid_rel {
+        return Err(ImportError::UnsupportedSingleFile {
+            path: skill_src_file.to_path_buf(),
+        });
+    }
     let target = store_root.join("skills").join(skill_name).join(rel_path);
     if rel_path == Path::new("SKILL.md") {
         let raw = read_utf8(skill_src_file)?;

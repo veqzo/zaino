@@ -1,6 +1,6 @@
 //! Pure native Harness path classification and format conversion helpers for `import`.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use zaino_config::{
     Frontmatter, FrontmatterError, HookTool, PolicyMode, convert_legacy_conditionals,
@@ -127,7 +127,10 @@ fn classify_agy_rel(rel: &Path) -> Option<NativeTargetKind> {
 }
 
 fn single_md_filename(mut comps: std::path::Components<'_>) -> Option<String> {
-    let name = comps.next()?.as_os_str().to_str()?.to_owned();
+    let Component::Normal(os_name) = comps.next()? else {
+        return None;
+    };
+    let name = os_name.to_str()?.to_owned();
     if comps.next().is_some()
         || !Path::new(&name)
             .extension()
@@ -139,8 +142,20 @@ fn single_md_filename(mut comps: std::path::Components<'_>) -> Option<String> {
 }
 
 fn skill_rel_parts(mut comps: std::path::Components<'_>) -> Option<(String, PathBuf)> {
-    let skill_name = comps.next()?.as_os_str().to_str()?.to_owned();
-    let rel_path: PathBuf = comps.collect();
+    let Component::Normal(os_skill) = comps.next()? else {
+        return None;
+    };
+    let skill_name = os_skill.to_str()?.to_owned();
+    if skill_name.is_empty() || skill_name == "." || skill_name == ".." {
+        return None;
+    }
+    let mut rel_path = PathBuf::new();
+    for comp in comps {
+        let Component::Normal(part) = comp else {
+            return None;
+        };
+        rel_path.push(part);
+    }
     if rel_path.as_os_str().is_empty() {
         return None;
     }
@@ -173,7 +188,7 @@ pub fn convert_markdown_for_store(
         fm = fm.without_keys(&["trigger"]);
     }
     if opts.is_root && !fm.contains_key("root") {
-        fm = prepend_root_true(&fm);
+        fm = prepend_root_true(&fm)?;
     }
     if opts.tag_claude_only {
         fm = fm.with_string_list("harnesses", &[Harness::Claude.as_str()]);
@@ -184,19 +199,14 @@ pub fn convert_markdown_for_store(
     fm.render_markdown(&converted_body)
 }
 
-fn prepend_root_true(fm: &Frontmatter) -> Frontmatter {
-    // Use YAML round-trip via `with_prepended_strings`? `root` must be boolean `true`,
-    // so we serialize `root: true` through `serde_yaml_ng`.
-    let existing = fm.render_markdown("").unwrap_or_default();
+fn prepend_root_true(fm: &Frontmatter) -> Result<Frontmatter, FrontmatterError> {
+    let existing = fm.render_markdown("")?;
     let yaml_body = existing
         .strip_prefix("---\n")
         .and_then(|s| s.strip_suffix("---\n"))
         .unwrap_or("");
     let combined = format!("---\nroot: true\n{yaml_body}---\n");
-    parse_markdown_document(&combined).map_or_else(
-        |_| Frontmatter::default().with_string_list("root", &[]),
-        |doc| doc.frontmatter,
-    )
+    Ok(parse_markdown_document(&combined)?.frontmatter)
 }
 
 /// Returns `true` when an inline hook command references legacy `sync.sh` or `push.sh`.
@@ -206,7 +216,7 @@ pub fn is_legacy_sync_command_text(cmd: &str) -> bool {
             .trim_matches(['"', '\''])
             .rsplit(['/', '\\'])
             .next()
-            .is_some_and(|name| name == "sync.sh" || name == "push.sh")
+            .is_some_and(crate::hooks::is_legacy_sync_script_name)
     })
 }
 

@@ -10,8 +10,6 @@ pub enum DitherTone {
     Accent,
     /// Trailing edge success (`#5fe0a8`).
     Success,
-    /// Hold-to-delete active red (`#d9434b`).
-    DangerHold,
 }
 
 /// Single lit square produced by Bayer dither math.
@@ -82,78 +80,9 @@ pub fn lit_cells(
     cells
 }
 
-/// Computes lit cells for the Regenerate pixel bar (`DESIGN.md` §5.4 C).
-///
-/// 80x4 grid of 4px squares on a 5px grid, `front = p * 480.0`, soft edge 80px.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "fixed 80x4 grid indices fit losslessly in f32"
-)]
-pub fn regenerate_bar_cells(progress: f32, reduce_motion: bool) -> Vec<DitherCell> {
-    let p = if reduce_motion {
-        1.0
-    } else {
-        progress.clamp(0.0, 1.0)
-    };
-    let front = p * 480.0;
-    let mut cells = Vec::new();
-    for cy in 0..4_usize {
-        let y = (cy as f32) * 5.0;
-        for cx in 0..80_usize {
-            let px = (cx as f32) * 5.0;
-            let k = (front - px) / 80.0;
-            if k > bayer_threshold(cx, cy) {
-                cells.push(DitherCell {
-                    x: px,
-                    y,
-                    size: 4.0,
-                    tone: DitherTone::Accent,
-                });
-            }
-        }
-    }
-    cells
-}
-
-/// Computes lit cells for the Hold-to-delete pixel bar (`DESIGN.md` §5.4 B).
-///
-/// 81 columns x 12 rows on a 5px grid (4px squares), skipping every 5th column as a gap.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "fixed 81x12 grid indices fit losslessly in f32"
-)]
-pub fn hold_delete_cells(progress: f32, reduce_motion: bool) -> Vec<DitherCell> {
-    let p = if reduce_motion && progress > 0.0 {
-        1.0
-    } else {
-        progress.clamp(0.0, 1.0)
-    };
-    let front = p * (406.0 + 120.0);
-    let mut cells = Vec::new();
-    for cy in 0..12_usize {
-        let y = (cy as f32) * 5.0;
-        for cx in 0..81_usize {
-            if cx % 5 == 4 {
-                continue;
-            }
-            let px = (cx as f32) * 5.0;
-            let k = (front - px) / 120.0;
-            if k > bayer_threshold(cx, cy) {
-                cells.push(DitherCell {
-                    x: px,
-                    y,
-                    size: 4.0,
-                    tone: DitherTone::DangerHold,
-                });
-            }
-        }
-    }
-    cells
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{DitherTone, hold_delete_cells, lit_cells, regenerate_bar_cells};
+    use super::{DitherTone, lit_cells};
 
     #[test]
     fn lit_cells_moves_wavefront_across_panel_and_splits_tones() {
@@ -171,21 +100,5 @@ mod tests {
     #[test]
     fn lit_cells_disables_wave_under_reduce_motion() {
         assert_eq!(lit_cells(0.5, 1020.0, 780.0, true).len(), 0);
-    }
-
-    #[test]
-    fn regenerate_and_hold_delete_cells_respect_grid_and_completion() {
-        let regen_full = regenerate_bar_cells(1.0, false);
-        assert_eq!(regen_full.len(), 80 * 4);
-
-        let regen_reduced = regenerate_bar_cells(0.2, true);
-        assert_eq!(regen_reduced.len(), 80 * 4);
-
-        let hold_empty = hold_delete_cells(0.0, false);
-        assert_eq!(hold_empty.len(), 0);
-
-        let hold_full = hold_delete_cells(1.0, false);
-        // 81 columns skipping every 5th (cx % 5 == 4 -> 16 skipped) = 65 columns * 12 rows = 780.
-        assert_eq!(hold_full.len(), 65 * 12);
     }
 }

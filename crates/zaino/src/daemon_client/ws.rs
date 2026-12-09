@@ -5,7 +5,6 @@ use std::fmt;
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
@@ -187,11 +186,6 @@ impl WsDaemonClient {
 
         let init = client.initialize().await?;
         Ok((client, init))
-    }
-
-    /// Returns the Daemon socket address this client is connected to.
-    pub const fn addr(&self) -> SocketAddr {
-        self.addr
     }
 
     async fn call<P, R>(&self, method: &str, params: Option<&P>) -> Result<R, DaemonClientError>
@@ -469,9 +463,6 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
         }
     }
 }
-
-/// Shared trait-object handle for UI state and tests.
-pub type SharedDaemonClient = Arc<dyn DaemonClient>;
 
 #[cfg(test)]
 mod tests {

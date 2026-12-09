@@ -69,16 +69,6 @@ impl Tween {
     pub fn retarget(&mut self, to: f32) {
         self.retarget_at(to, Instant::now());
     }
-
-    /// Updates the Reduce motion flag; when enabled, `value_at` snaps immediately to `to`.
-    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
-        self.reduce_motion = reduce_motion;
-    }
-
-    /// Returns the target endpoint of this tween.
-    pub const fn target(&self) -> f32 {
-        self.to
-    }
 }
 
 #[cfg(test)]
@@ -131,6 +121,5 @@ mod tests {
 
         assert!(!tween.active_at(t0));
         assert!((tween.value_at(t0) - 272.0).abs() < 1e-4);
-        assert!((tween.target() - 272.0).abs() < 1e-4);
     }
 }

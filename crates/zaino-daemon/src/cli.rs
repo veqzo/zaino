@@ -614,7 +614,15 @@ fn short_commit(commit: &str) -> &str {
 
 /// Escapes control characters in repository-controlled paths so they cannot move the cursor.
 fn escape_output_path(value: &str) -> String {
-    value.chars().flat_map(char::escape_debug).collect()
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            out.extend(character.escape_debug());
+        } else {
+            out.push(character);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

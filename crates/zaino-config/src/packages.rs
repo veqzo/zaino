@@ -458,7 +458,14 @@ fn code_fence(text: &str) -> String {
 ///
 /// Control characters are escaped, and the fence grows past any backtick run in the value.
 fn inline_code(value: &str) -> String {
-    let escaped: String = value.chars().flat_map(char::escape_debug).collect();
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_debug());
+        } else {
+            escaped.push(character);
+        }
+    }
     let fence = "`".repeat(longest_backtick_run(&escaped) + 1);
     format!("{fence}{escaped}{fence}")
 }

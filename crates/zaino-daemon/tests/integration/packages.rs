@@ -826,3 +826,34 @@ fn package_list_reports_commit_pin_instead_of_a_failed_upstream_check() {
         "stdout: {stdout}"
     );
 }
+
+#[test]
+fn package_add_resolves_relative_revision_refs() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("relrev-pack");
+    fixture.write_file(
+        "skills/one/SKILL.md",
+        "---\nname: one\ndescription: One\n---\n\nv1\n",
+    );
+    let v1 = fixture.commit_and_push("v1");
+    fixture.write_file(
+        "skills/one/SKILL.md",
+        "---\nname: one\ndescription: One\n---\n\nv2\n",
+    );
+    fixture.commit_and_push("v2");
+
+    let out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg(), "--ref", "main~1"])
+        .output()
+        .expect("run package add");
+    assert!(out.status.success(), "stderr: {}", stderr_text(&out));
+
+    let manifest = PackageManifest::from_toml_str(
+        &fs::read_to_string(home.path().join(".zaino/packages/relrev-pack.toml"))
+            .expect("read manifest"),
+    )
+    .expect("parse manifest");
+    assert_eq!(manifest.commit, v1);
+}

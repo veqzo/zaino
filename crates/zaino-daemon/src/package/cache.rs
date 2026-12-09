@@ -154,6 +154,7 @@ pub(super) fn resolve_target_commit(
                 stderr.contains("couldn't find remote ref")
                     || stderr.contains("not our ref")
                     || stderr.contains("unadvertised object")
+                    || stderr.contains("invalid refspec")
             },
         )?;
         if fetched.is_some()

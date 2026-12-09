@@ -556,6 +556,11 @@ fn collect_skill_dirs(
                 .collect::<Vec<_>>()
                 .join("/")
         };
+        if upstream_path.chars().any(|c| c.is_control() || c == '`') {
+            return Err(PackageError::UnsafeUpstreamPath {
+                path: upstream_path,
+            });
+        }
         let local_name = if upstream_path == "." {
             package_name.to_owned()
         } else {
@@ -1123,5 +1128,32 @@ mod tests {
             read.files.get(Path::new("LICENSE")).map(Vec::as_slice),
             Some(&b"MIT"[..])
         );
+    }
+
+    #[test]
+    fn discover_skills_rejects_backticks_in_upstream_paths() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let skill_dir = temp.path().join("skills").join("bad`name");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        std::fs::write(skill_dir.join("SKILL.md"), "body").expect("skill file");
+
+        assert!(matches!(
+            discover_skills(temp.path(), "pkg"),
+            Err(PackageError::UnsafeUpstreamPath { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_skills_rejects_control_characters_in_upstream_paths() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let skill_dir = temp.path().join("skills").join("bad\nname");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        std::fs::write(skill_dir.join("SKILL.md"), "body").expect("skill file");
+
+        assert!(matches!(
+            discover_skills(temp.path(), "pkg"),
+            Err(PackageError::UnsafeUpstreamPath { .. })
+        ));
     }
 }

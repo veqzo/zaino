@@ -233,6 +233,12 @@ pub enum PackageError {
         /// Path reported by `git ls-tree`.
         path: String,
     },
+    /// Discovered upstream path contains characters that are unsafe in rendered output.
+    #[error("upstream path `{path}` contains control characters or backticks")]
+    UnsafeUpstreamPath {
+        /// Rejected upstream path.
+        path: String,
+    },
     /// Encountered a symlink where a real directory or file is required.
     #[error("refusing to follow symlink at `{path}`")]
     SymlinkNotAllowed {

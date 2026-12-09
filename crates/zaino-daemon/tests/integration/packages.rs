@@ -1,0 +1,523 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+use zaino_config::PackageManifest;
+use zaino_daemon::{ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR};
+
+fn daemon_cmd(home: &TempDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    cmd.env_remove(ENV_HOME)
+        .env_remove(ENV_STORE_DIR)
+        .env_remove(ENV_CONFIG_DIR)
+        .env_remove(ENV_DATA_DIR)
+        .env_remove(ENV_MACHINE)
+        .env(ENV_HOME, home.path())
+        .env(ENV_CONFIG_DIR, home.path().join("config"))
+        .env(ENV_DATA_DIR, home.path().join("data"));
+    cmd
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn init_daemon(home: &TempDir) {
+    let out = daemon_cmd(home)
+        .args(["init", "--machine", "test-machine"])
+        .output()
+        .expect("run init");
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn run_git_ok(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+struct BareRepoFixture {
+    _root: TempDir,
+    bare_dir: PathBuf,
+    work_dir: PathBuf,
+}
+
+#[expect(clippy::expect_used, reason = "test fixture helper")]
+impl BareRepoFixture {
+    fn new(repo_name: &str) -> Self {
+        let root = TempDir::new().expect("create repo temp dir");
+        let bare_dir = root.path().join(format!("{repo_name}.git"));
+        let work_dir = root.path().join("work");
+
+        fs::create_dir_all(&bare_dir).expect("create bare dir");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+
+        run_git_ok(&bare_dir, &["init", "--bare", "--initial-branch=main"]);
+        run_git_ok(&work_dir, &["init", "--initial-branch=main"]);
+        run_git_ok(&work_dir, &["config", "user.name", "Zaino Test"]);
+        run_git_ok(&work_dir, &["config", "user.email", "test@zaino.local"]);
+        run_git_ok(
+            &work_dir,
+            &["remote", "add", "origin", &bare_dir.to_string_lossy()],
+        );
+
+        Self {
+            _root: root,
+            bare_dir,
+            work_dir,
+        }
+    }
+
+    fn write_file(&self, rel: &str, content: &str) {
+        let path = self.work_dir.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(path, content).expect("write fixture file");
+    }
+
+    fn commit_and_push(&self, message: &str) -> String {
+        run_git_ok(&self.work_dir, &["add", "-A"]);
+        run_git_ok(&self.work_dir, &["commit", "-m", message]);
+        run_git_ok(&self.work_dir, &["push", "-u", "origin", "main"]);
+        run_git_ok(&self.work_dir, &["rev-parse", "HEAD"])
+    }
+
+    fn repo_arg(&self) -> String {
+        self.bare_dir.to_string_lossy().into_owned()
+    }
+}
+
+fn stdout_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn package_add_vendors_selected_skills_copies_licenses_updates_notices_and_caches_outside_store() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("acme-skills");
+    fixture.write_file(
+        "LICENSE",
+        "MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy without restriction.\n",
+    );
+    fixture.write_file(
+        "skills/alpha/SKILL.md",
+        "---\nname: alpha\ndescription: Alpha skill\n---\n\nLine 1\nLine 2\n",
+    );
+    fixture.write_file("skills/alpha/references/guide.md", "Reference guide\n");
+    fixture.write_file(
+        "skills/beta/SKILL.md",
+        "---\nname: beta\ndescription: Beta skill\n---\n\nBeta body\n",
+    );
+    fixture.write_file("skills/beta/LICENSE.txt", "Apache License, Version 2.0\n");
+    let commit = fixture.commit_and_push("initial skills");
+
+    let out = daemon_cmd(&home)
+        .args([
+            "package",
+            "add",
+            &fixture.repo_arg(),
+            "--ref",
+            "main",
+            "--skill",
+            "skills/alpha",
+        ])
+        .output()
+        .expect("run package add");
+    assert!(out.status.success(), "stderr: {}", stderr_text(&out));
+    assert!(stdout_text(&out).contains("Added package `acme-skills`"));
+
+    let store = home.path().join(".zaino");
+    // Only alpha should be vendored; beta was not selected.
+    assert!(store.join("skills/alpha/SKILL.md").is_file());
+    assert!(store.join("skills/alpha/references/guide.md").is_file());
+    assert!(store.join("skills/alpha/LICENSE").is_file());
+    assert!(!store.join("skills/beta").exists());
+
+    // Manifest written under packages/acme-skills.toml.
+    let manifest_raw =
+        fs::read_to_string(store.join("packages/acme-skills.toml")).expect("read manifest");
+    let manifest = PackageManifest::from_toml_str(&manifest_raw).expect("parse manifest");
+    assert_eq!(manifest.commit, commit);
+    assert_eq!(manifest.git_ref.as_deref(), Some("main"));
+    assert_eq!(manifest.license.as_deref(), Some("MIT"));
+    assert_eq!(manifest.skills.len(), 1);
+    assert_eq!(manifest.skills[0].name, "alpha");
+    assert_eq!(manifest.skills[0].upstream_path, "skills/alpha");
+    assert_eq!(manifest.skills[0].license_file.as_deref(), Some("LICENSE"));
+    assert!(manifest.skills[0].license_from_root);
+
+    // THIRD_PARTY_NOTICES.md updated.
+    let notices = fs::read_to_string(store.join("THIRD_PARTY_NOTICES.md")).expect("read notices");
+    assert!(notices.contains("## acme-skills"));
+    assert!(notices.contains(&commit));
+    assert!(notices.contains("MIT"));
+
+    // Pristine upstream cache lives outside ~/.zaino.
+    let cache_dir = home.path().join("data/cache/packages/acme-skills");
+    assert!(cache_dir.join(".git").is_dir());
+    assert!(!cache_dir.starts_with(&store));
+
+    // No local patches on initial add (even though root LICENSE was copied into skill dir).
+    assert!(
+        !store
+            .join("packages/acme-skills/patches/alpha.patch")
+            .exists()
+    );
+}
+
+#[test]
+fn package_list_generates_computed_patches_and_checks_upstream_via_ls_remote() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("patch-pack");
+    fixture.write_file(
+        "LICENSE",
+        "MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy without restriction.\n",
+    );
+    fixture.write_file(
+        "skills/greet/SKILL.md",
+        "---\nname: greet\ndescription: Greet\n---\n\nHello\nWorld\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    // Edit vendored skill directly in ~/.zaino/skills/greet/SKILL.md.
+    let store = home.path().join(".zaino");
+    let skill_md = store.join("skills/greet/SKILL.md");
+    fs::write(
+        &skill_md,
+        "---\nname: greet\ndescription: Greet\n---\n\nHello\nLocal Zaino Edit\n",
+    )
+    .expect("edit vendored skill");
+
+    // Push a new upstream commit so `ls-remote` detects an available update.
+    fixture.write_file("skills/greet/EXTRA.md", "Upstream extra doc\n");
+    let new_commit = fixture.commit_and_push("v2");
+
+    let list_out = daemon_cmd(&home)
+        .args(["package", "list"])
+        .output()
+        .expect("run package list");
+    assert!(
+        list_out.status.success(),
+        "stderr: {}",
+        stderr_text(&list_out)
+    );
+    let stdout = stdout_text(&list_out);
+    assert!(stdout.contains("patch-pack"), "stdout: {stdout}");
+    assert!(
+        stdout.contains(&format!("update available ({})", &new_commit[..7])),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("patched (+1 -1, packages/patch-pack/patches/greet.patch)"),
+        "stdout: {stdout}"
+    );
+
+    let patch_file = store.join("packages/patch-pack/patches/greet.patch");
+    assert!(patch_file.is_file());
+    let patch_text = fs::read_to_string(&patch_file).expect("read patch");
+    assert!(patch_text.contains("+Local Zaino Edit"));
+    assert!(patch_text.contains("-World"));
+}
+
+#[test]
+fn package_update_merges_non_conflicting_changes_via_merge_file() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("merge-pack");
+    fixture.write_file("LICENSE", "MIT License\n");
+    fixture.write_file(
+        "skills/editor/SKILL.md",
+        "---\nname: editor\ndescription: Editor\n---\n\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\n",
+    );
+    let v1 = fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    // Local edit near the bottom of SKILL.md.
+    let store = home.path().join(".zaino");
+    let skill_md = store.join("skills/editor/SKILL.md");
+    fs::write(
+        &skill_md,
+        "---\nname: editor\ndescription: Editor\n---\n\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nlocal line 7\n",
+    )
+    .expect("edit local skill");
+
+    // Upstream edit near the top of SKILL.md (non-conflicting).
+    fixture.write_file(
+        "skills/editor/SKILL.md",
+        "---\nname: editor\ndescription: Editor\n---\n\nupstream line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\n",
+    );
+    let v2 = fixture.commit_and_push("v2");
+
+    let update_out = daemon_cmd(&home)
+        .args(["package", "update", "merge-pack"])
+        .output()
+        .expect("run package update");
+    assert!(
+        update_out.status.success(),
+        "stderr: {}",
+        stderr_text(&update_out)
+    );
+    let stdout = stdout_text(&update_out);
+    assert!(stdout.contains(&format!("{} -> {}", &v1[..7], &v2[..7])));
+
+    let merged = fs::read_to_string(&skill_md).expect("read merged SKILL.md");
+    assert!(merged.contains("upstream line 1"));
+    assert!(merged.contains("local line 7"));
+    assert!(!merged.contains("<<<<<<<"));
+
+    // Manifest updated to v2 and computed patch still reflects only the local edit.
+    let manifest = PackageManifest::from_toml_str(
+        &fs::read_to_string(store.join("packages/merge-pack.toml")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    assert_eq!(manifest.commit, v2);
+
+    let patch = fs::read_to_string(store.join("packages/merge-pack/patches/editor.patch"))
+        .expect("read recomputed patch");
+    assert!(patch.contains("+local line 7"));
+    assert!(!patch.contains("upstream line 1"));
+}
+
+#[test]
+fn package_update_conflict_aborts_cleanly_by_default_and_writes_markers_with_flag() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("conflict-pack");
+    fixture.write_file(
+        "skills/core/SKILL.md",
+        "---\nname: core\ndescription: Core\n---\n\nshared line\n",
+    );
+    let v1 = fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let store = home.path().join(".zaino");
+    let skill_md = store.join("skills/core/SKILL.md");
+    let local_content = "---\nname: core\ndescription: Core\n---\n\nlocal override\n";
+    fs::write(&skill_md, local_content).expect("write local edit");
+
+    // Conflicting upstream edit on the exact same line.
+    fixture.write_file(
+        "skills/core/SKILL.md",
+        "---\nname: core\ndescription: Core\n---\n\nupstream override\n",
+    );
+    let v2 = fixture.commit_and_push("v2");
+
+    // Default update must fail and leave the Store completely unchanged.
+    let abort_out = daemon_cmd(&home)
+        .args(["package", "update", "conflict-pack"])
+        .output()
+        .expect("run package update without write-conflicts");
+    assert!(!abort_out.status.success());
+    let err = stderr_text(&abort_out);
+    assert!(err.contains("skills/core/SKILL.md"), "stderr: {err}");
+
+    assert_eq!(
+        fs::read_to_string(&skill_md).expect("read skill after aborted update"),
+        local_content
+    );
+    let manifest_before = PackageManifest::from_toml_str(
+        &fs::read_to_string(store.join("packages/conflict-pack.toml")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    assert_eq!(manifest_before.commit, v1);
+
+    // With `--write-conflicts`, conflict markers are written to the Store.
+    let write_out = daemon_cmd(&home)
+        .args(["package", "update", "conflict-pack", "--write-conflicts"])
+        .output()
+        .expect("run package update with --write-conflicts");
+    assert!(
+        write_out.status.success(),
+        "stderr: {}",
+        stderr_text(&write_out)
+    );
+    assert!(stdout_text(&write_out).contains("conflict: skills/core/SKILL.md"));
+
+    let conflicted = fs::read_to_string(&skill_md).expect("read conflicted skill");
+    assert!(conflicted.contains("<<<<<<< local"));
+    assert!(conflicted.contains("local override"));
+    assert!(conflicted.contains("======="));
+    assert!(conflicted.contains("upstream override"));
+    assert!(conflicted.contains(">>>>>>> upstream"));
+
+    let manifest_after = PackageManifest::from_toml_str(
+        &fs::read_to_string(store.join("packages/conflict-pack.toml")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    assert_eq!(manifest_after.commit, v2);
+}
+
+#[test]
+fn package_remove_cleans_manifest_patches_vendored_skills_and_notices() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("remove-pack");
+    fixture.write_file("LICENSE", "MIT License\n");
+    fixture.write_file(
+        "skills/cleanup/SKILL.md",
+        "---\nname: cleanup\ndescription: Cleanup\n---\n\nBody\n",
+    );
+    fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let store = home.path().join(".zaino");
+    fs::write(
+        store.join("skills/cleanup/SKILL.md"),
+        "---\nname: cleanup\ndescription: Cleanup\n---\n\nEdited\n",
+    )
+    .expect("edit skill");
+    let list_out = daemon_cmd(&home)
+        .args(["package", "list"])
+        .output()
+        .expect("run package list");
+    assert!(list_out.status.success());
+    assert!(
+        store
+            .join("packages/remove-pack/patches/cleanup.patch")
+            .is_file()
+    );
+
+    let rm_out = daemon_cmd(&home)
+        .args(["package", "remove", "remove-pack"])
+        .output()
+        .expect("run package remove");
+    assert!(rm_out.status.success(), "stderr: {}", stderr_text(&rm_out));
+    assert!(stdout_text(&rm_out).contains("Removed package `remove-pack`"));
+
+    assert!(!store.join("packages/remove-pack.toml").exists());
+    assert!(!store.join("packages/remove-pack").exists());
+    assert!(!store.join("skills/cleanup").exists());
+    assert!(!store.join("THIRD_PARTY_NOTICES.md").exists());
+    assert!(!home.path().join("data/cache/packages/remove-pack").exists());
+}
+
+#[test]
+fn generate_runs_completely_offline_after_upstream_repo_is_removed() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let bare_root = TempDir::new().expect("create bare root");
+    let bare_dir = bare_root.path().join("offline-pack.git");
+    let work_dir = bare_root.path().join("work");
+    fs::create_dir_all(&bare_dir).expect("create bare");
+    fs::create_dir_all(&work_dir).expect("create work");
+
+    run_git_ok(&bare_dir, &["init", "--bare", "--initial-branch=main"]);
+    run_git_ok(&work_dir, &["init", "--initial-branch=main"]);
+    run_git_ok(&work_dir, &["config", "user.name", "Zaino Test"]);
+    run_git_ok(&work_dir, &["config", "user.email", "test@zaino.local"]);
+    run_git_ok(
+        &work_dir,
+        &["remote", "add", "origin", &bare_dir.to_string_lossy()],
+    );
+    fs::write(work_dir.join("LICENSE"), "MIT License\n").expect("write license");
+    fs::create_dir_all(work_dir.join("skills/offline-skill")).expect("create skill dir");
+    fs::write(
+        work_dir.join("skills/offline-skill/SKILL.md"),
+        "---\nname: offline-skill\ndescription: Offline skill\n---\n\nWorks offline.\n",
+    )
+    .expect("write SKILL.md");
+    run_git_ok(&work_dir, &["add", "-A"]);
+    run_git_ok(&work_dir, &["commit", "-m", "init"]);
+    run_git_ok(&work_dir, &["push", "-u", "origin", "main"]);
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &bare_dir.to_string_lossy()])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    // Delete the upstream bare repository completely before running `generate`.
+    drop(bare_root);
+
+    let gen_out = daemon_cmd(&home)
+        .args(["generate"])
+        .output()
+        .expect("run generate offline");
+    assert!(
+        gen_out.status.success(),
+        "stderr: {}",
+        stderr_text(&gen_out)
+    );
+
+    assert!(
+        home.path()
+            .join(".claude/skills/offline-skill/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        home.path()
+            .join(".claude/skills/offline-skill/LICENSE")
+            .is_file()
+    );
+    assert!(
+        home.path()
+            .join(".gemini/config/skills/offline-skill/SKILL.md")
+            .is_file()
+    );
+}

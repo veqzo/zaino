@@ -10,7 +10,8 @@ use zaino_config::{
 };
 
 use crate::hooks::{
-    ExpandedHookCommand, expand_hook_command, is_legacy_sync_hook, push_inline_hook_warnings,
+    ExpandedHookCommand, expand_hook_command, expand_raw_matcher, is_legacy_sync_hook,
+    push_inline_hook_warnings, record_missing_hook_vars,
 };
 use crate::json_merge::{JsonMergeError, hash_value};
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
@@ -486,14 +487,7 @@ fn plan_claude_hooks(
         let expanded_res =
             expand_hook_command(hook, Harness::Claude, ctx, &mut missing, &mut hook_sub)?;
 
-        if !missing.is_empty() {
-            failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
-            plan.entry_errors.push(EntryGenerationError {
-                harness: Harness::Claude,
-                store_path: hook.store_path.clone(),
-                entry: format!("hooks.{}", hook.name),
-                source: SecretError::MissingVars { names: missing },
-            });
+        if record_missing_hook_vars(plan, &mut failed_hooks, Harness::Claude, hook, missing) {
             continue;
         }
 
@@ -621,20 +615,7 @@ fn translate_claude_matcher(
             }
             .to_owned(),
         ),
-        Some(HookMatcher::Raw(raw)) => {
-            if raw.is_empty() {
-                None
-            } else {
-                let expanded = expand_collecting(
-                    raw,
-                    secrets,
-                    ExpansionMode::Substitute,
-                    missing,
-                    substituted,
-                );
-                (!expanded.is_empty()).then_some(expanded)
-            }
-        }
+        Some(HookMatcher::Raw(raw)) => expand_raw_matcher(raw, secrets, missing, substituted),
     }
 }
 

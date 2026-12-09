@@ -1,12 +1,16 @@
 //! Shared hook command expansion, legacy sync filtering, and shell/PowerShell formatting.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use base64::Engine as _;
-use zaino_config::{ExpansionMode, HookCommand, HookEntry, scan_var_names};
+use zaino_config::{ExpansionMode, HookCommand, HookEntry, SecretError, SecretMap, scan_var_names};
 
 use crate::mcp::expand_collecting;
-use crate::{GenerationContext, GenerationWarning, Harness, HarnessGenerationError};
+use crate::{
+    EntryGenerationError, GenerationContext, GenerationPlan, GenerationWarning, Harness,
+    HarnessGenerationError,
+};
 
 pub(crate) fn is_legacy_sync_hook(hook: &HookEntry) -> bool {
     match &hook.command {
@@ -143,6 +147,49 @@ pub(crate) fn expand_hook_command(
         command: expanded_command,
         inline_substituted_vars,
     })
+}
+
+/// Expands a raw hook matcher; `None` when the raw or expanded text is empty.
+pub(crate) fn expand_raw_matcher(
+    raw: &str,
+    secrets: &SecretMap,
+    missing: &mut Vec<String>,
+    substituted: &mut bool,
+) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = expand_collecting(
+        raw,
+        secrets,
+        ExpansionMode::Substitute,
+        missing,
+        substituted,
+    );
+    (!expanded.is_empty()).then_some(expanded)
+}
+
+/// Records a per-entry failure for `hook` when `${VAR}` expansion left names in `missing`.
+///
+/// Returns `true` when the hook failed and the caller must skip it.
+pub(crate) fn record_missing_hook_vars(
+    plan: &mut GenerationPlan,
+    failed_hooks: &mut BTreeMap<String, String>,
+    harness: Harness,
+    hook: &HookEntry,
+    missing: Vec<String>,
+) -> bool {
+    if missing.is_empty() {
+        return false;
+    }
+    failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
+    plan.entry_errors.push(EntryGenerationError {
+        harness,
+        store_path: hook.store_path.clone(),
+        entry: format!("hooks.{}", hook.name),
+        source: SecretError::MissingVars { names: missing },
+    });
+    true
 }
 
 pub(crate) fn push_inline_hook_warnings(

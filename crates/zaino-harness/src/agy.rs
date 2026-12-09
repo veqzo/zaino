@@ -6,15 +6,16 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use zaino_config::{
     ConditionContext, ExpansionMode, HookEvent, HookMatcher, HookTool, McpServerConfig,
-    McpTransport, SecretError, SecretMap, expand_json_value, extract_first_h1,
+    McpTransport, SecretMap, expand_json_value, extract_first_h1,
 };
 
 use crate::hooks::{
-    ExpandedHookCommand, expand_hook_command, is_legacy_sync_hook, push_inline_hook_warnings,
-    render_posix_shell_call, render_powershell_call, wrap_powershell_encoded_command,
+    ExpandedHookCommand, expand_hook_command, expand_raw_matcher, is_legacy_sync_hook,
+    push_inline_hook_warnings, record_missing_hook_vars, render_posix_shell_call,
+    render_powershell_call, wrap_powershell_encoded_command,
 };
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
-use crate::mcp::{McpJsonFormat, expand_collecting, expand_mcp_entry, mcp_to_json};
+use crate::mcp::{McpJsonFormat, expand_mcp_entry, mcp_to_json};
 use crate::plan::serialize_json_pretty;
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
@@ -301,14 +302,7 @@ fn plan_hooks(
         let expanded_res =
             expand_hook_command(hook, Harness::Agy, ctx, &mut missing, &mut hook_sub)?;
 
-        if !missing.is_empty() {
-            failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
-            plan.entry_errors.push(EntryGenerationError {
-                harness: Harness::Agy,
-                store_path: hook.store_path.clone(),
-                entry: format!("hooks.{}", hook.name),
-                source: SecretError::MissingVars { names: missing },
-            });
+        if record_missing_hook_vars(plan, &mut failed_hooks, Harness::Agy, hook, missing) {
             continue;
         }
 
@@ -444,24 +438,10 @@ fn translate_agy_matcher(
             }
             HookTool::Subagent => None,
         },
-        Some(HookMatcher::Raw(raw)) => {
-            if raw.is_empty() {
-                Some("*".to_owned())
-            } else {
-                let expanded = expand_collecting(
-                    raw,
-                    secrets,
-                    ExpansionMode::Substitute,
-                    missing,
-                    substituted,
-                );
-                Some(if expanded.is_empty() {
-                    "*".to_owned()
-                } else {
-                    expanded
-                })
-            }
-        }
+        Some(HookMatcher::Raw(raw)) => Some(
+            expand_raw_matcher(raw, secrets, missing, substituted)
+                .unwrap_or_else(|| "*".to_owned()),
+        ),
     }
 }
 

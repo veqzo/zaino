@@ -359,3 +359,32 @@ fn detects_url_query_params_and_extended_prefixes() {
         );
     }
 }
+
+#[test]
+fn detects_extended_secret_key_names_without_false_positives() {
+    for key in [
+        "PGPASSWORD",
+        "APITOKEN",
+        "CLIENTSECRET",
+        "STRIPE_KEY",
+        "CUSTOM_KEY",
+        "PASS",
+        "COOKIE",
+        "SESSION",
+        "PASSPHRASE",
+        "DSN",
+    ] {
+        assert!(
+            zaino_config::detect_secret_value("cfg", Some(key), "opaque-value").is_some(),
+            "expected key `{key}` to be treated as secret"
+        );
+    }
+
+    assert!(
+        zaino_config::detect_secret_value("env", Some("PATH"), "/usr/local/bin:/usr/bin").is_none()
+    );
+    assert!(
+        zaino_config::detect_secret_value("hook", Some("outputPattern"), "error: .*").is_none()
+    );
+    assert!(zaino_config::detect_secret_value("meta", Some("author"), "alice").is_none());
+}

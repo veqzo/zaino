@@ -478,7 +478,8 @@ fn is_single_var_ref(text: &str) -> bool {
     )
 }
 
-fn is_only_var_refs(text: &str) -> bool {
+/// Returns `true` if `text` is non-empty and consists solely of `${VAR}` references.
+pub fn is_only_var_refs(text: &str) -> bool {
     if text.is_empty() {
         return false;
     }
@@ -507,7 +508,7 @@ fn is_entirely_var_reference(text: &str) -> bool {
 
 /// Returns `true` if `key` looks like a secret-bearing field, header, or env var name.
 pub fn is_secret_key_name(key: &str) -> bool {
-    const SINGLE_TOKENS: [&str; 15] = [
+    const SINGLE_TOKENS: [&str; 20] = [
         "TOKEN",
         "TOKENS",
         "SECRET",
@@ -515,6 +516,7 @@ pub fn is_secret_key_name(key: &str) -> bool {
         "PASSWORD",
         "PASSWORDS",
         "PASSWD",
+        "PASS",
         "APIKEY",
         "AUTH",
         "AUTHORIZATION",
@@ -523,14 +525,21 @@ pub fn is_secret_key_name(key: &str) -> bool {
         "BEARER",
         "PAT",
         "PWD",
+        "COOKIE",
+        "SESSION",
+        "PASSPHRASE",
+        "DSN",
     ];
     const PAIR_TOKENS: [(&str, &str); 3] = [("API", "KEY"), ("PRIVATE", "KEY"), ("ACCESS", "KEY")];
 
     let tokens = split_key_tokens(key);
-    if tokens
-        .iter()
-        .any(|tok| SINGLE_TOKENS.contains(&tok.as_str()))
-    {
+    if tokens.iter().any(|tok| {
+        SINGLE_TOKENS.contains(&tok.as_str())
+            || tok.ends_with("PASSWORD")
+            || tok.ends_with("TOKEN")
+            || tok.ends_with("SECRET")
+            || tok.ends_with("KEY")
+    }) {
         return true;
     }
     tokens

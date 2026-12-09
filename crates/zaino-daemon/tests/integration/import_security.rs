@@ -163,3 +163,55 @@ fn mcp_args_secret_flags_and_equals_forms_are_detected_and_sanitized() {
         args
     );
 }
+
+#[test]
+fn hook_commands_and_json_numbers_with_secret_hints_are_prompted() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/settings.json"),
+        r#"{
+  "api_token": 123456789,
+  "timeout": 30,
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "PGPASSWORD=secret_pw psql -c 'select 1'" },
+          { "type": "command", "command": "export API_TOKEN=secret_tok && echo ok" },
+          { "type": "command", "command": "curl -H \"X-Api-Key: secret_hdr\" https://example.com" },
+          { "type": "command", "command": "curl -u admin:secret_pass https://example.com" },
+          { "type": "command", "command": "PGPASSWORD=${SAFE_VAR} psql -c 'select 1'" }
+        ]
+      }
+    ]
+  }
+}"#,
+    );
+
+    let paths = test_paths(&home);
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter).expect("run import");
+    assert_eq!(
+        report.replaced_secrets.len(),
+        5,
+        "expected 1 JSON number + 4 hook commands prompted, got: {:?}",
+        report.replaced_secrets
+    );
+
+    let store = zaino_config::load_store(&StoreRoot::new(paths.store_root().as_path().to_path_buf()))
+        .expect("load store");
+    assert_eq!(store.structured.hooks.len(), 5);
+    assert!(
+        store
+            .structured
+            .hooks
+            .iter()
+            .any(|h| matches!(&h.command, zaino_config::HookCommand::Inline(c) if c.contains("${SAFE_VAR}")))
+    );
+    let raw_settings = fs::read_to_string(paths.store_root().as_path().join("settings.toml"))
+        .expect("read settings.toml");
+    assert!(!raw_settings.contains("123456789"));
+    assert!(raw_settings.contains("timeout = 30"));
+}

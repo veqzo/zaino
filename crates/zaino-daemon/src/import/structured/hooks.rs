@@ -4,12 +4,15 @@ use std::path::Path;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
-use zaino_config::{HookEvent, HookTool};
+use zaino_config::{
+    DetectedSecret, HookEvent, HookTool, detect_secret_value, is_only_var_refs,
+    is_secret_key_name, redact_secret_preview, suggest_var_name,
+};
 use zaino_harness::{Harness, is_legacy_sync_command_text, reverse_map_hook_tool};
 
 use super::super::{ImportError, ImportReport, SecretPrompter, write_store_file};
 use super::sanitize_filename_stem;
-use super::secrets::resolve_secret_string;
+use super::secrets::prompt_and_replace_secret;
 
 #[derive(Serialize)]
 struct HookTomlFile {
@@ -70,11 +73,10 @@ pub(super) fn import_claude_hooks(
 
                 counter += 1;
                 let hook_name = format!("claude-{}-{}", event_key.to_ascii_lowercase(), counter);
-                let Some(command) = resolve_secret_string(
+                let Some(command) = resolve_hook_command(
                     source_path,
                     &format!("hooks.{event_key}[{counter}].command"),
                     &hook_name,
-                    Some("COMMAND"),
                     &full_cmd,
                     prompter,
                     report,
@@ -221,11 +223,10 @@ fn write_agy_hook_handler(
         report.skipped_legacy_hooks.push(cmd_raw.to_owned());
         return Ok(());
     }
-    let Some(command) = resolve_secret_string(
+    let Some(command) = resolve_hook_command(
         source_path,
         &format!("hooks.{stem}.command"),
         stem,
-        Some("COMMAND"),
         cmd_raw,
         prompter,
         report,
@@ -304,4 +305,96 @@ fn format_claude_hook_command(cmd: &str, args: Option<&Value>) -> String {
         }
     }
     parts.join(" ")
+}
+
+fn resolve_hook_command(
+    source_path: &Path,
+    field_path: &str,
+    context_prefix: &str,
+    raw_cmd: &str,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<Option<String>, ImportError> {
+    let detected = detect_secret_value(context_prefix, Some("COMMAND"), raw_cmd).or_else(|| {
+        detect_hook_command_secret(raw_cmd).then(|| DetectedSecret {
+            suggested_var: suggest_var_name(context_prefix, Some("COMMAND")),
+            redacted_preview: redact_secret_preview(raw_cmd.trim()),
+        })
+    });
+    let Some(detected) = detected else {
+        return Ok(Some(raw_cmd.to_owned()));
+    };
+    prompt_and_replace_secret(source_path, field_path, raw_cmd, detected, prompter, report)
+}
+
+fn detect_hook_command_secret(cmd: &str) -> bool {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let stripped = tok.trim_matches(|ch| ch == '"' || ch == '\'');
+        if let Some((name, raw_val)) = stripped.split_once('=') {
+            let val = raw_val.trim_matches(|ch| ch == '"' || ch == '\'');
+            if !name.is_empty()
+                && !val.is_empty()
+                && !is_only_var_refs(val)
+                && is_secret_key_name(name)
+            {
+                return true;
+            }
+        }
+        if (*tok == "-u" || *tok == "--user")
+            && let Some(next_tok) = tokens.get(idx + 1)
+            && has_user_pass_secret(next_tok)
+        {
+            return true;
+        }
+        if let Some(creds) = stripped.strip_prefix("--user=")
+            && has_user_pass_secret(creds)
+        {
+            return true;
+        }
+    }
+    has_secret_header_shape(cmd)
+}
+
+fn has_user_pass_secret(raw: &str) -> bool {
+    let cleaned = raw.trim_matches(|ch| ch == '"' || ch == '\'');
+    let Some((_user, pass)) = cleaned.split_once(':') else {
+        return false;
+    };
+    let pass = pass.trim_matches(|ch| ch == '"' || ch == '\'');
+    !pass.is_empty() && !is_only_var_refs(pass)
+}
+
+fn has_secret_header_shape(cmd: &str) -> bool {
+    for (colon_idx, _) in cmd.match_indices(':') {
+        let before = &cmd[..colon_idx];
+        let after = &cmd[colon_idx + 1..];
+        if after.starts_with("//") {
+            continue;
+        }
+        let header_start = before
+            .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+            .map_or(0, |pos| pos + 1);
+        let header = &before[header_start..];
+        if header.is_empty() {
+            continue;
+        }
+        let preceded_ok = header_start == 0
+            || before[..header_start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_whitespace() || ch == '"' || ch == '\'');
+        if !preceded_ok || !is_secret_key_name(header) {
+            continue;
+        }
+        let after_trimmed = after.trim_start();
+        let val_end = after_trimmed
+            .find(|ch: char| ch == '"' || ch == '\'' || ch.is_whitespace())
+            .unwrap_or(after_trimmed.len());
+        let val = after_trimmed[..val_end].trim();
+        if !val.is_empty() && !is_only_var_refs(val) {
+            return true;
+        }
+    }
+    false
 }

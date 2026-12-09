@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Map, Value};
-use zaino_config::{detect_secret_value, is_valid_var_name, replace_secret_with_var};
+use zaino_config::{
+    DetectedSecret, detect_secret_value, is_secret_key_name, is_valid_var_name,
+    replace_secret_with_var,
+};
 
 use super::super::{
     ImportError, ImportReport, ReplacedSecret, SecretCandidate, SecretDecision, SecretPrompter,
@@ -84,6 +87,19 @@ pub(super) fn sanitize_json_to_toml(
         Value::Null => Ok(None),
         Value::Bool(b) => Ok(Some(toml::Value::Boolean(*b))),
         Value::Number(num) => {
+            if key_hint.is_some_and(is_secret_key_name) {
+                let raw = num.to_string();
+                return Ok(resolve_secret_string(
+                    source_path,
+                    field_path,
+                    context_prefix,
+                    key_hint,
+                    &raw,
+                    prompter,
+                    report,
+                )?
+                .map(toml::Value::String));
+            }
             if let Some(i) = num.as_i64() {
                 Ok(Some(toml::Value::Integer(i)))
             } else if let Some(f) = num.as_f64() {
@@ -152,6 +168,24 @@ pub(super) fn resolve_secret_string(
         return Ok(Some(raw_value.to_owned()));
     };
 
+    prompt_and_replace_secret(
+        source_path,
+        field_path,
+        raw_value,
+        detected,
+        prompter,
+        report,
+    )
+}
+
+pub(super) fn prompt_and_replace_secret(
+    source_path: &Path,
+    field_path: &str,
+    raw_value: &str,
+    detected: DetectedSecret,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<Option<String>, ImportError> {
     let candidate = SecretCandidate {
         source_path: source_path.to_path_buf(),
         field_path: field_path.to_owned(),

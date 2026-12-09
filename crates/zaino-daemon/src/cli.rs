@@ -15,6 +15,10 @@ use crate::identity::{
     MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
     save_local_settings,
 };
+use crate::package::{
+    PackageAddOptions, PackageError, PackageUpdateOptions, UpstreamStatus, add_package,
+    list_packages, remove_package, update_packages,
+};
 use crate::paths::{DaemonPathError, DaemonPaths};
 
 #[derive(Debug, Parser)]
@@ -37,8 +41,47 @@ enum Command {
     },
     /// Generate native Harness Agent config from the Store.
     Generate,
+    /// Manage vendored Skill packages in the Store.
+    Package {
+        /// Skill package subcommand.
+        #[command(subcommand)]
+        command: PackageCommand,
+    },
     /// Commit, pull --rebase, push, and generate native Harness Agent config.
     Sync,
+}
+
+#[derive(Debug, Subcommand)]
+enum PackageCommand {
+    /// Install a Skill package from a git repository into the Store.
+    Add {
+        /// Git repository URL or local path.
+        repo: String,
+        /// Optional branch, tag, or commit ref to pin.
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+        /// Optional skill path(s) or name(s) to vendor (defaults to all skills).
+        #[arg(long = "skill")]
+        skills: Vec<String>,
+    },
+    /// List installed Skill packages, local patch stats, and upstream update status.
+    List,
+    /// Update one or all installed Skill packages via three-way merge.
+    Update {
+        /// Optional package name to update (defaults to all installed packages).
+        name: Option<String>,
+        /// Optional new ref to switch to (requires specifying package name).
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+        /// Write conflict markers into Store files instead of aborting on conflict.
+        #[arg(long)]
+        write_conflicts: bool,
+    },
+    /// Remove an installed Skill package, its patches, vendored skills, and notice entry.
+    Remove {
+        /// Installed package name to remove.
+        name: String,
+    },
 }
 
 /// Errors returned by `zaino-daemon` CLI commands.
@@ -68,6 +111,9 @@ pub enum DaemonError {
     /// Generating native Agent config failed.
     #[error(transparent)]
     Generate(#[from] GenerateError),
+    /// Skill package operation failed.
+    #[error(transparent)]
+    Package(#[from] PackageError),
     /// One or more structured entries failed due to missing `${VAR}` environment variables.
     #[error("generation failed for {count} entry/entries due to missing environment variables")]
     GenerateEntryFailures {
@@ -106,6 +152,7 @@ where
     match cli.command {
         Command::Init { machine, remote } => run_init(&machine, remote.as_deref(), out),
         Command::Generate => run_generate_command(out, err),
+        Command::Package { command } => run_package_command(command, out),
         Command::Sync => run_identity_stub("sync"),
     }
 }
@@ -177,6 +224,133 @@ fn run_generate_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
         });
     }
     Ok(())
+}
+
+fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(), DaemonError> {
+    let paths = DaemonPaths::resolve_from_env()?;
+    match command {
+        PackageCommand::Add {
+            repo,
+            git_ref,
+            skills,
+        } => {
+            let report = add_package(
+                &paths,
+                &PackageAddOptions {
+                    repo,
+                    git_ref,
+                    skills,
+                },
+            )?;
+            let short_sha = short_commit(&report.manifest.commit);
+            writeln!(
+                out,
+                "Added package `{}` ({short_sha}, {} skill(s)).",
+                report.manifest.name,
+                report.manifest.skills.len()
+            )?;
+            Ok(())
+        }
+        PackageCommand::List => {
+            let entries = list_packages(&paths)?;
+            if entries.is_empty() {
+                writeln!(out, "No skill packages installed.")?;
+                return Ok(());
+            }
+            for entry in entries {
+                let m = &entry.manifest;
+                let short_sha = short_commit(&m.commit);
+                let ref_label = m.git_ref.as_deref().unwrap_or("HEAD");
+                let license_label = m.license.as_deref().unwrap_or("none");
+                let upstream_label = match &entry.upstream {
+                    UpstreamStatus::UpToDate => "up to date".to_owned(),
+                    UpstreamStatus::UpdateAvailable { commit } => {
+                        format!("update available ({})", short_commit(commit))
+                    }
+                    UpstreamStatus::CheckFailed(reason) => {
+                        format!("upstream check failed: {reason}")
+                    }
+                };
+                writeln!(
+                    out,
+                    "{} ({ref_label} @ {short_sha}, license: {license_label}) - {upstream_label}",
+                    m.name
+                )?;
+                for patch in &entry.patches {
+                    if let Some(path) = &patch.patch_path {
+                        writeln!(
+                            out,
+                            "  skill `{}`: patched (+{} -{}, {})",
+                            patch.skill, patch.added, patch.removed, path
+                        )?;
+                    } else {
+                        writeln!(out, "  skill `{}`: clean", patch.skill)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        PackageCommand::Update {
+            name,
+            git_ref,
+            write_conflicts,
+        } => {
+            let report = update_packages(
+                &paths,
+                &PackageUpdateOptions {
+                    name,
+                    git_ref,
+                    write_conflicts,
+                },
+            )?;
+            if report.outcomes.is_empty() {
+                writeln!(out, "No skill packages installed.")?;
+                return Ok(());
+            }
+            for outcome in report.outcomes {
+                let old_short = short_commit(&outcome.old_commit);
+                let new_short = short_commit(&outcome.new_commit);
+                if !outcome.updated {
+                    writeln!(
+                        out,
+                        "Package `{}` is already up to date ({new_short}).",
+                        outcome.name
+                    )?;
+                } else if outcome.conflicts.is_empty() {
+                    writeln!(
+                        out,
+                        "Updated package `{}` ({old_short} -> {new_short}).",
+                        outcome.name
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "Updated package `{}` ({old_short} -> {new_short}) with {} conflict(s) written:",
+                        outcome.name,
+                        outcome.conflicts.len()
+                    )?;
+                    for conflict in outcome.conflicts {
+                        writeln!(out, "  conflict: {conflict}")?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        PackageCommand::Remove { name } => {
+            let report = remove_package(&paths, &name)?;
+            writeln!(
+                out,
+                "Removed package `{}` ({} skill(s)).",
+                report.name,
+                report.removed_skills.len()
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn short_commit(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
 }
 
 fn run_identity_stub(command: &'static str) -> Result<(), DaemonError> {

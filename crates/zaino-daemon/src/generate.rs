@@ -1,6 +1,6 @@
 //! Native Agent config filesystem writer, `.env` lookup, partial JSON merge, and state manifest persistence.
 
-mod atomic_write;
+pub(crate) mod atomic_write;
 mod execute;
 mod prepare;
 

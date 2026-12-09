@@ -788,3 +788,41 @@ fn package_add_rejects_unsafe_skill_name_before_writing_any_skill() {
     );
     assert!(!store.join("packages/badname-pack.toml").exists());
 }
+
+#[test]
+fn package_list_reports_commit_pin_instead_of_a_failed_upstream_check() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+
+    let fixture = BareRepoFixture::new("pinned-pack");
+    fixture.write_file(
+        "skills/one/SKILL.md",
+        "---\nname: one\ndescription: One\n---\n\nBody\n",
+    );
+    let sha = fixture.commit_and_push("v1");
+
+    let add_out = daemon_cmd(&home)
+        .args(["package", "add", &fixture.repo_arg(), "--ref", &sha])
+        .output()
+        .expect("run package add");
+    assert!(
+        add_out.status.success(),
+        "stderr: {}",
+        stderr_text(&add_out)
+    );
+
+    let list_out = daemon_cmd(&home)
+        .args(["package", "list"])
+        .output()
+        .expect("run package list");
+    assert!(list_out.status.success());
+    let stdout = stdout_text(&list_out);
+    assert!(
+        stdout.contains("pinned to commit, no upstream ref to compare"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("upstream check failed"),
+        "stdout: {stdout}"
+    );
+}

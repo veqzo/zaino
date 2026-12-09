@@ -57,6 +57,8 @@ pub enum UpstreamStatus {
         /// Upstream commit SHA reported by `git ls-remote`.
         commit: String,
     },
+    /// Pinned to a commit SHA, so there is no upstream ref to compare.
+    PinnedToCommit,
     /// Checking the upstream ref failed (for example, offline or unreachable).
     CheckFailed(String),
 }
@@ -667,31 +669,33 @@ fn check_upstream_ref(manifest: &PackageManifest) -> UpstreamStatus {
         Err(err) => return UpstreamStatus::CheckFailed(err.to_string()),
     };
 
+    // `ls-remote` patterns match by suffix, so take only the exact ref names.
     let stdout = output.stdout_lossy();
-    let mut matched_sha = None;
-    let peeled_suffix = format!("refs/tags/{target}^{{}}");
-    for line in stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(sha) = parts.next() else {
-            continue;
-        };
-        let Some(ref_name) = parts.next() else {
-            continue;
-        };
-        if ref_name == peeled_suffix {
-            matched_sha = Some(sha.to_owned());
-            break;
-        }
-        if matched_sha.is_none() {
-            matched_sha = Some(sha.to_owned());
-        }
-    }
+    let find = |wanted: &str| {
+        stdout.lines().find_map(|line| {
+            let (sha, ref_name) = line.split_once(char::is_whitespace)?;
+            (ref_name.trim() == wanted).then(|| sha.to_owned())
+        })
+    };
+    let matched_sha = if target == "HEAD" {
+        find("HEAD")
+    } else {
+        find(&format!("refs/heads/{target}"))
+            .or_else(|| find(&format!("refs/tags/{target}^{{}}")))
+            .or_else(|| find(&format!("refs/tags/{target}")))
+    };
 
     match matched_sha {
         Some(sha) if sha == manifest.commit => UpstreamStatus::UpToDate,
         Some(commit) => UpstreamStatus::UpdateAvailable { commit },
+        None if is_commit_sha(target) => UpstreamStatus::PinnedToCommit,
         None => UpstreamStatus::CheckFailed(format!("ref `{target}` not found on remote")),
     }
+}
+
+/// Returns whether `value` looks like a full or short commit SHA.
+fn is_commit_sha(value: &str) -> bool {
+    (7..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// One package merge staged by `package update` before anything is written.

@@ -267,6 +267,9 @@ fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(
                     UpstreamStatus::UpdateAvailable { commit } => {
                         format!("update available ({})", short_commit(commit))
                     }
+                    UpstreamStatus::PinnedToCommit => {
+                        "pinned to commit, no upstream ref to compare".to_owned()
+                    }
                     UpstreamStatus::CheckFailed(reason) => {
                         format!("upstream check failed: {reason}")
                     }

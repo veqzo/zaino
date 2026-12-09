@@ -2,7 +2,9 @@
 
 mod cli;
 mod generate;
+mod git;
 mod identity;
+mod package;
 mod paths;
 
 use zaino_harness::Harness;
@@ -13,6 +15,11 @@ pub use generate::{GenerateError, GenerateReport, GenerateWarning, run_generate}
 pub use identity::{
     MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
     save_local_settings,
+};
+pub use package::{
+    PackageAddOptions, PackageAddReport, PackageError, PackageListEntry, PackageRemoveReport,
+    PackageSkillPatch, PackageUpdateOptions, PackageUpdateOutcome, PackageUpdateReport,
+    UpstreamStatus, add_package, list_packages, remove_package, update_packages,
 };
 pub use paths::{
     DaemonPathError, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,

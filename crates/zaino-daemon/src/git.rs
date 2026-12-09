@@ -1,0 +1,401 @@
+//! System `git` subprocess runner with argument lists, explicit timeouts, and kill+reap on drop.
+
+use std::ffi::OsStr;
+use std::io::Read as _;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+
+/// Default timeout for a single `git` subprocess invocation.
+pub(crate) const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Captured output from a `git` subprocess.
+#[derive(Debug, Clone)]
+pub(crate) struct GitOutput {
+    /// Exit status of the `git` process.
+    pub(crate) status: ExitStatus,
+    /// Captured standard output bytes.
+    pub(crate) stdout: Vec<u8>,
+    /// Captured standard error bytes.
+    pub(crate) stderr: Vec<u8>,
+}
+
+impl GitOutput {
+    /// Returns `stdout` decoded as lossy UTF-8.
+    pub(crate) fn stdout_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    /// Returns `stderr` decoded as lossy UTF-8.
+    pub(crate) fn stderr_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+/// Errors produced while running a `git` subprocess.
+#[derive(Debug, Error)]
+pub enum GitError {
+    /// Spawning `git` failed (for example, `git` not on `PATH`).
+    #[error("failed to spawn `git {args}`: {source}")]
+    Spawn {
+        /// Space-joined command arguments for diagnostics.
+        args: String,
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Waiting for or reading from `git` failed.
+    #[error("failed while waiting for `git {args}`: {source}")]
+    Wait {
+        /// Space-joined command arguments for diagnostics.
+        args: String,
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// `git` exceeded its configured timeout and was killed.
+    #[error("`git {args}` timed out after {timeout_secs}s")]
+    Timeout {
+        /// Space-joined command arguments for diagnostics.
+        args: String,
+        /// Configured timeout in seconds.
+        timeout_secs: u64,
+    },
+    /// `git` exited with a non-zero status code.
+    #[error("`git {args}` failed ({code}): {stderr}")]
+    CommandFailed {
+        /// Space-joined command arguments for diagnostics.
+        args: String,
+        /// Exit code or `"signal"` when terminated by a signal.
+        code: String,
+        /// Trimmed standard error output.
+        stderr: String,
+    },
+}
+
+struct ChildGuard {
+    child: Child,
+    armed: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child, armed: true }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(err) = self.child.kill() {
+                tracing::debug!(?err, "failed to kill git child process on drop");
+            }
+            if let Err(err) = self.child.wait() {
+                tracing::debug!(?err, "failed to reap git child process on drop");
+            }
+        }
+    }
+}
+
+const GIT_ENV_OVERRIDES_TO_REMOVE: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_NAMESPACE",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+];
+
+fn is_windows_drive_prefix(s: &str) -> bool {
+    s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+}
+
+/// Returns whether `repo` is a local filesystem path or `file://` URL.
+pub(crate) fn is_local_repo(repo: &str) -> bool {
+    let trimmed = repo.trim();
+    if trimmed.starts_with("file://") {
+        return true;
+    }
+    if trimmed.starts_with("//") || trimmed.starts_with("\\\\") {
+        return false;
+    }
+    if trimmed.contains("://") || trimmed.starts_with("ext::") {
+        return false;
+    }
+    let is_scp_remote = !is_windows_drive_prefix(trimmed)
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with("./")
+        && !trimmed.starts_with("../")
+        && trimmed
+            .split('/')
+            .next()
+            .is_some_and(|head| head.contains(':'));
+    !is_scp_remote
+}
+
+/// Redacts embedded userinfo (`user@` / `user:pass@`) from a single git argument.
+pub(crate) fn redact_git_arg(arg: &str) -> String {
+    if let Some((scheme, rest)) = arg.split_once("://") {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, suffix) = rest.split_at(authority_end);
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            return format!("{scheme}://***@{host}{suffix}");
+        }
+        return arg.to_owned();
+    }
+    if !is_windows_drive_prefix(arg)
+        && !arg.starts_with('/')
+        && !arg.starts_with("./")
+        && !arg.starts_with("../")
+    {
+        let head_end = arg.find('/').unwrap_or(arg.len());
+        let (head, suffix) = arg.split_at(head_end);
+        if let Some((_, host)) = head.rsplit_once('@')
+            && host.contains(':')
+        {
+            return format!("***@{host}{suffix}");
+        }
+    }
+    arg.to_owned()
+}
+
+/// Formats git arguments for error messages with URL userinfo redacted.
+pub(crate) fn format_git_args<S: AsRef<OsStr>>(args: &[S]) -> String {
+    args.iter()
+        .map(|arg| redact_git_arg(&arg.as_ref().to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Runs `git` with explicit arguments and timeout, returning raw status and output.
+pub(crate) fn run_git_raw<I, S>(
+    cwd: Option<&Path>,
+    args: I,
+    timeout: Duration,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_raw_with_protocol(cwd, args, timeout, false)
+}
+
+/// Runs `git` with explicit arguments, timeout, and optional `file://` protocol allowance.
+pub(crate) fn run_git_raw_with_protocol<I, S>(
+    cwd: Option<&Path>,
+    args: I,
+    timeout: Duration,
+    allow_file: bool,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let arg_list: Vec<std::ffi::OsString> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_os_string())
+        .collect();
+    let args_display = format_git_args(&arg_list);
+    let allow_protocol = if allow_file {
+        "https:ssh:git:file"
+    } else {
+        "https:ssh:git"
+    };
+
+    let mut cmd = Command::new("git");
+    for var in GIT_ENV_OVERRIDES_TO_REMOVE {
+        cmd.env_remove(var);
+    }
+    cmd.args(&arg_list)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // English stderr: cache.rs matches git error text to detect a clean not-found.
+        .env("LC_ALL", "C")
+        .env("GIT_ALLOW_PROTOCOL", allow_protocol)
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+
+    let mut child = cmd.spawn().map_err(|source| GitError::Spawn {
+        args: args_display.clone(),
+        source,
+    })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let mut guard = ChildGuard::new(child);
+
+    std::thread::scope(|scope| {
+        let stdout_handle = scope.spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                pipe.read_to_end(&mut buf)?;
+            }
+            Ok(buf)
+        });
+        let stderr_handle = scope.spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                pipe.read_to_end(&mut buf)?;
+            }
+            Ok(buf)
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match guard.child_mut().try_wait() {
+                Ok(Some(status)) => {
+                    guard.disarm();
+                    break status;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        drop(guard);
+                        return Err(GitError::Timeout {
+                            args: args_display,
+                            timeout_secs: timeout.as_secs(),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(source) => {
+                    drop(guard);
+                    return Err(GitError::Wait {
+                        args: args_display,
+                        source,
+                    });
+                }
+            }
+        };
+
+        let stdout = stdout_handle
+            .join()
+            .map_err(|_| GitError::Wait {
+                args: args_display.clone(),
+                source: std::io::Error::other("git stdout reader thread panicked"),
+            })?
+            .map_err(|source| GitError::Wait {
+                args: args_display.clone(),
+                source,
+            })?;
+
+        let stderr = stderr_handle
+            .join()
+            .map_err(|_| GitError::Wait {
+                args: args_display.clone(),
+                source: std::io::Error::other("git stderr reader thread panicked"),
+            })?
+            .map_err(|source| GitError::Wait {
+                args: args_display,
+                source,
+            })?;
+
+        Ok(GitOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+}
+
+/// Runs `git` with [`DEFAULT_GIT_TIMEOUT`] and requires a zero exit status.
+pub(crate) fn run_git<I, S>(cwd: Option<&Path>, args: I) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_with_protocol(cwd, args, false)
+}
+
+/// Runs a network-capable `git` command, allowing `file://` only for local repositories.
+pub(crate) fn run_git_with_protocol<I, S>(
+    cwd: Option<&Path>,
+    args: I,
+    allow_file: bool,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let arg_list: Vec<std::ffi::OsString> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_os_string())
+        .collect();
+    let args_display = format_git_args(&arg_list);
+
+    let output = run_git_raw_with_protocol(cwd, &arg_list, DEFAULT_GIT_TIMEOUT, allow_file)?;
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+        let stderr = output.stderr_lossy().trim().to_owned();
+        return Err(GitError::CommandFailed {
+            args: args_display,
+            code,
+            stderr,
+        });
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_git_arg_masks_userinfo_in_urls_and_scp_targets() {
+        assert_eq!(
+            redact_git_arg("https://user:secret@example.test/org/repo.git"),
+            "https://***@example.test/org/repo.git"
+        );
+        assert_eq!(
+            redact_git_arg("ssh://git@example.test:2222/org/repo.git"),
+            "ssh://***@example.test:2222/org/repo.git"
+        );
+        assert_eq!(
+            redact_git_arg("user:secret@example.test:org/repo.git"),
+            "***@example.test:org/repo.git"
+        );
+        assert_eq!(redact_git_arg("/tmp/local/repo.git"), "/tmp/local/repo.git");
+    }
+
+    #[test]
+    fn is_local_repo_distinguishes_local_paths_and_file_urls_from_remotes() {
+        assert!(is_local_repo("/tmp/repo.git"));
+        assert!(is_local_repo("file:///tmp/repo.git"));
+        assert!(is_local_repo("./repo.git"));
+        assert!(!is_local_repo("https://example.test/repo.git"));
+        assert!(!is_local_repo("ssh://git@example.test/repo.git"));
+        assert!(!is_local_repo("git@example.test:org/repo.git"));
+        assert!(!is_local_repo("ext::sh -c evil"));
+        assert!(!is_local_repo("\\\\host\\share\\repo"));
+        assert!(!is_local_repo("//host/share/repo"));
+        assert!(is_local_repo("/tmp/absolute/repo.git"));
+    }
+}

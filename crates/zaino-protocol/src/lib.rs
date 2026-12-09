@@ -1,6 +1,36 @@
 //! Shared JSON-RPC 2.0 protocol types and handshake primitives for Zaino.
 
+mod jsonrpc;
+mod methods;
+
 use serde::{Deserialize, Serialize};
+
+pub use jsonrpc::{
+    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
+    JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, NOT_INITIALIZED, PARSE_ERROR, RequestId,
+};
+pub use methods::{
+    ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind,
+    ConfigChangedNotification, ConfigImportFileParams, ConfigImportFileResult, ConfigListParams,
+    ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
+    ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult, DaemonStatusResult,
+    DirectoriesSuggestParams, DirectoriesSuggestResult, DirectoryOrigin, DiscoveredSkillDto,
+    EffectiveComputeParams, EffectiveComputeResult, EffectiveConfigRowDto, HarnessKind,
+    InitializeParams, InitializeResult, ItemSourceDto, LoadTimingKind, METHOD_CONFIG_ADOPT,
+    METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
+    METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
+    METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
+    METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
+    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
+    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
+    NOTIFY_SYNC_STATUS_CHANGED, PackageListItemDto, PackageSkillPatchDto, PackageUpdateCheckDto,
+    PackageUpdateOutcomeDto, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
+    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
+    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
+    SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SuggestedDirectory, SyncRunResult,
+    SyncStatusChangedNotification, SyncStatusResult, TokenEstimateDto, UpstreamStatusDto,
+};
 
 /// Current integer wire protocol version negotiated during `initialize`.
 pub const PROTOCOL_VERSION: u32 = 1;

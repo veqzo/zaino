@@ -1,0 +1,701 @@
+//! Phase 1 RPC method names, parameter schemas, result schemas, and live notifications.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ProtocolVersion;
+
+/// Method name for connection handshake and capability negotiation.
+pub const METHOD_INITIALIZE: &str = "initialize";
+/// Method name for Daemon health and environment status.
+pub const METHOD_DAEMON_STATUS: &str = "daemon.status";
+/// Method name for requesting a graceful Daemon restart.
+pub const METHOD_DAEMON_RESTART: &str = "daemon.restart";
+/// Method name for listing Store entries.
+pub const METHOD_CONFIG_LIST: &str = "config.list";
+/// Method name for reading a single Store file.
+pub const METHOD_CONFIG_READ: &str = "config.read";
+/// Method name for adopting an external/native file into the Store.
+pub const METHOD_CONFIG_ADOPT: &str = "config.adopt";
+/// Method name for regenerating native Harness Agent config from the Store.
+pub const METHOD_CONFIG_REGENERATE: &str = "config.regenerate";
+/// Method name for importing a file into the Store.
+pub const METHOD_CONFIG_IMPORT_FILE: &str = "config.import_file";
+/// Method name for evaluating Effective config for a directory and Harness.
+pub const METHOD_EFFECTIVE_COMPUTE: &str = "effective.compute";
+/// Method name for suggesting workspace directories (recent + discovered git repos).
+pub const METHOD_DIRECTORIES_SUGGEST: &str = "directories.suggest";
+/// Method name for listing installed Skill packages.
+pub const METHOD_PACKAGES_LIST: &str = "packages.list";
+/// Method name for discovering skills inside a git repository before installing.
+pub const METHOD_PACKAGES_DISCOVER: &str = "packages.discover";
+/// Method name for installing a Skill package.
+pub const METHOD_PACKAGES_ADD: &str = "packages.add";
+/// Method name for checking upstream updates on installed Skill packages.
+pub const METHOD_PACKAGES_CHECK_UPDATES: &str = "packages.check_updates";
+/// Method name for updating installed Skill packages.
+pub const METHOD_PACKAGES_UPDATE: &str = "packages.update";
+/// Method name for removing an installed Skill package.
+pub const METHOD_PACKAGES_REMOVE: &str = "packages.remove";
+/// Method name for inspecting Store git sync status.
+pub const METHOD_SYNC_STATUS: &str = "sync.status";
+/// Method name for running Store git sync and regenerating native files.
+pub const METHOD_SYNC_RUN: &str = "sync.run";
+/// Method name for reading Machine-local Daemon settings.
+pub const METHOD_SETTINGS_GET: &str = "settings.get";
+/// Method name for updating Machine-local Daemon settings.
+pub const METHOD_SETTINGS_UPDATE: &str = "settings.update";
+
+/// Notification emitted when Store or native config files change.
+pub const NOTIFY_CONFIG_CHANGED: &str = "config.changed";
+/// Notification emitted when Store git sync status changes.
+pub const NOTIFY_SYNC_STATUS_CHANGED: &str = "sync.status_changed";
+/// Notification emitted when installed Skill packages change.
+pub const NOTIFY_PACKAGES_CHANGED: &str = "packages.changed";
+
+/// Wire identifier for a supported Phase 1 Harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    /// Anthropic Claude Code.
+    Claude,
+    /// Antigravity (`agy`).
+    Agy,
+}
+
+/// Wire identifier for an Agent config category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigCategoryKind {
+    /// Rules (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `rules/*.md`, Role instructions).
+    Rules,
+    /// Skills (`skills/*/SKILL.md`).
+    Skills,
+    /// MCP server configurations (`mcp/*.toml`).
+    Mcp,
+    /// Permission policies and hooks (`policies/*.toml`, `hooks/*.toml`).
+    Policy,
+    /// Slash commands (`commands/*.md`).
+    Commands,
+    /// Custom agent definitions (`agents/*.md`).
+    Agents,
+    /// Role definitions (`roles/*.toml`).
+    Roles,
+    /// Lineup definitions (`lineups/*.toml`).
+    Lineups,
+    /// Store settings (`settings.toml`).
+    Settings,
+}
+
+/// Client capability flags sent during `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCapabilities {
+    /// Client supports receiving live `config.changed` / `sync.status_changed` / `packages.changed` pushes.
+    #[serde(default)]
+    pub live_notifications: bool,
+}
+
+/// Daemon capability flags returned from `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON-RPC initialize capability flags map directly to boolean wire fields"
+)]
+pub struct DaemonCapabilities {
+    /// Daemon emits live file-watch and command-completion notifications.
+    pub live_notifications: bool,
+    /// Daemon supports Phase 1 Agent config management RPCs.
+    pub agent_config: bool,
+    /// Daemon supports Skill package management RPCs.
+    pub skill_packages: bool,
+    /// Daemon supports Store git sync RPCs.
+    pub store_sync: bool,
+    /// Harnesses supported by this Daemon build.
+    pub supported_harnesses: Vec<HarnessKind>,
+}
+
+/// Parameters for `initialize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitializeParams {
+    /// Integer protocol version spoken by the Client.
+    pub protocol_version: ProtocolVersion,
+    /// Human-readable Client name (e.g. `"zaino"`).
+    pub client_name: String,
+    /// Client semantic version.
+    pub client_version: String,
+    /// Optional capability flags advertised by the Client.
+    #[serde(default)]
+    pub capabilities: ClientCapabilities,
+}
+
+/// Result returned by `initialize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitializeResult {
+    /// Negotiated integer protocol version.
+    pub protocol_version: ProtocolVersion,
+    /// Daemon crate version.
+    pub daemon_version: String,
+    /// Configured Machine name, if any.
+    pub machine: Option<String>,
+    /// Capabilities enabled on this Daemon.
+    pub capabilities: DaemonCapabilities,
+}
+
+/// Result returned by `daemon.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatusResult {
+    /// Daemon crate version.
+    pub version: String,
+    /// Wire protocol version.
+    pub protocol_version: ProtocolVersion,
+    /// Configured Machine name, if any.
+    pub machine: Option<String>,
+    /// Store root path (`~/.zaino`).
+    pub store_root: String,
+    /// Daemon OS config directory.
+    pub config_dir: String,
+    /// Daemon OS data directory.
+    pub data_dir: String,
+    /// Configured git remote URL, if any.
+    pub remote: Option<String>,
+    /// Harnesses supported by this Daemon.
+    pub supported_harnesses: Vec<HarnessKind>,
+}
+
+/// Result returned by `daemon.restart`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonRestartResult {
+    /// Whether the restart signal was accepted.
+    pub accepted: bool,
+    /// Human-readable status message.
+    pub message: String,
+}
+
+/// Parameters for `config.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigListParams {
+    /// Optional category filter.
+    #[serde(default)]
+    pub category: Option<ConfigCategoryKind>,
+}
+
+/// Summary of a single Store entry returned by `config.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreEntrySummary {
+    /// Store-relative POSIX path (e.g. `"rules/style.md"`).
+    pub path: String,
+    /// Entry category.
+    pub category: ConfigCategoryKind,
+    /// Display name or stem.
+    pub name: String,
+    /// Approximate token estimate when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approx_tokens: Option<usize>,
+}
+
+/// Result returned by `config.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigListResult {
+    /// Sorted Store entries.
+    pub entries: Vec<StoreEntrySummary>,
+}
+
+/// Parameters for `config.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigReadParams {
+    /// Store-relative POSIX path (e.g. `"rules/style.md"`).
+    pub path: String,
+}
+
+/// Result returned by `config.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigReadResult {
+    /// Store-relative POSIX path.
+    pub path: String,
+    /// UTF-8 file contents.
+    pub content: String,
+}
+
+/// Parameters for `config.adopt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigAdoptParams {
+    /// Absolute path to an existing native or project file to adopt into the Store.
+    pub source_path: String,
+    /// Store-relative destination path (e.g. `"rules/adopted.md"`).
+    pub store_path: String,
+    /// Whether to overwrite an existing Store file.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Result returned by `config.adopt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigAdoptResult {
+    /// Store-relative destination path written.
+    pub store_path: String,
+    /// Number of bytes written.
+    pub bytes_written: usize,
+}
+
+/// Parameters for `config.import_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigImportFileParams {
+    /// Absolute path to a local file to import into the Store.
+    pub source_path: String,
+    /// Store-relative destination path (e.g. `"rules/imported.md"`).
+    pub store_path: String,
+    /// Whether to overwrite an existing Store file.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Result returned by `config.import_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigImportFileResult {
+    /// Store-relative destination path written.
+    pub store_path: String,
+    /// Number of bytes written.
+    pub bytes_written: usize,
+}
+
+/// Parameters for `config.regenerate`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigRegenerateParams {}
+
+/// Result returned by `config.regenerate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigRegenerateResult {
+    /// Active Machine identity used for generation.
+    pub machine: String,
+    /// Native target file paths written or updated.
+    pub written_files: Vec<String>,
+    /// Stale native target file paths removed.
+    pub removed_files: Vec<String>,
+    /// Drifted stale native target file paths skipped.
+    pub skipped_drifted: Vec<String>,
+    /// Non-fatal generation warnings.
+    pub warnings: Vec<String>,
+    /// Per-entry generation errors.
+    pub entry_errors: Vec<String>,
+}
+
+/// Parameters for `effective.compute`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveComputeParams {
+    /// Target directory to inspect.
+    pub dir: String,
+    /// Target Harness (`"claude"` or `"agy"`).
+    pub harness: HarnessKind,
+    /// Optional Role identifier for Role preview.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Whether to probe MCP servers discovered in untrusted Project/ancestor config.
+    #[serde(default)]
+    pub probe_project_mcp: bool,
+}
+
+/// Whether an Effective config item loads at session start or on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadTimingKind {
+    /// Loaded into the initial session context (`At start`).
+    AtStart,
+    /// Loaded lazily when triggered or invoked (`On demand`).
+    OnDemand,
+}
+
+/// Provenance classification for an Effective config row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ItemSourceDto {
+    /// Generated from the Zaino Store.
+    Zaino {
+        /// Store-relative source path.
+        store_path: String,
+        /// Whether the native target on disk has drifted from the last generated hash.
+        drifted: bool,
+        /// Whether a same-name Project item overrides this Store item.
+        overridden_by_project: bool,
+    },
+    /// Discovered in the target directory or an allowed parent directory.
+    Project,
+    /// Native Harness file/entry not managed by Zaino.
+    Unmanaged,
+    /// `~/.claude/` discovered as a parent directory under `$HOME` for Claude Code.
+    Leak {
+        /// Why this item loads.
+        reason: String,
+        /// How to avoid the leak.
+        hint: String,
+    },
+}
+
+/// Estimated `≈` token count for an Effective config row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TokenEstimateDto {
+    /// Known `chars / 4` estimate.
+    Exact {
+        /// Approximate token count.
+        tokens: usize,
+    },
+    /// Unreachable or unexpanded item.
+    Unknown {
+        /// Explanation shown next to the row.
+        hint: String,
+    },
+}
+
+/// Single row in `effective.compute` output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveConfigRowDto {
+    /// Display name.
+    pub name: String,
+    /// Native, Project, or Store path.
+    pub path: String,
+    /// Category (`rules`, `skills`, `mcp`, `policy`).
+    pub category: ConfigCategoryKind,
+    /// Whether this row loads `At start` or `On demand`.
+    pub timing: LoadTimingKind,
+    /// Provenance classification.
+    pub source: ItemSourceDto,
+    /// Estimated `≈` tokens.
+    pub tokens: TokenEstimateDto,
+}
+
+/// Result returned by `effective.compute`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveComputeResult {
+    /// Evaluated directory path.
+    pub dir: String,
+    /// Evaluated Harness.
+    pub harness: HarnessKind,
+    /// Active Machine identity.
+    pub machine: String,
+    /// Previewed Role identifier, if any.
+    pub role_id: Option<String>,
+    /// Previewed Role display name, if any.
+    pub role_name: Option<String>,
+    /// Whether the Harness executable is installed on `PATH`.
+    pub harness_installed: bool,
+    /// Effective config rows.
+    pub rows: Vec<EffectiveConfigRowDto>,
+    /// Total `At start` approximate tokens.
+    pub total_at_start_tokens: usize,
+    /// Non-fatal evaluation warnings.
+    pub warnings: Vec<String>,
+}
+
+/// Parameters for `directories.suggest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoriesSuggestParams {
+    /// Optional search roots override (defaults to configured `search_roots`).
+    #[serde(default)]
+    pub search_roots: Option<Vec<String>>,
+    /// Maximum number of suggested directories to return.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Reason a directory was suggested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectoryOrigin {
+    /// Listed in `recent_directories`.
+    Recent,
+    /// Discovered git repository under a configured search root.
+    GitRepo,
+}
+
+/// Suggested directory entry returned by `directories.suggest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestedDirectory {
+    /// Directory path.
+    pub path: String,
+    /// Directory basename.
+    pub name: String,
+    /// How this directory was discovered.
+    pub origin: DirectoryOrigin,
+}
+
+/// Result returned by `directories.suggest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoriesSuggestResult {
+    /// Suggested directories ordered by recency then name.
+    pub directories: Vec<SuggestedDirectory>,
+}
+
+/// Upstream status of an installed Skill package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UpstreamStatusDto {
+    /// Remote ref matches the pinned commit.
+    UpToDate,
+    /// Remote ref points to a newer/different commit.
+    UpdateAvailable {
+        /// Upstream commit SHA.
+        commit: String,
+    },
+    /// Pinned to a commit SHA, so there is no upstream ref to compare.
+    PinnedToCommit,
+    /// Checking the upstream ref failed.
+    CheckFailed {
+        /// Error reason.
+        reason: String,
+    },
+}
+
+/// Local patch summary for a skill in a Skill package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSkillPatchDto {
+    /// Skill name.
+    pub skill: String,
+    /// Lines added locally.
+    pub added: usize,
+    /// Lines removed locally.
+    pub removed: usize,
+    /// Relative path to patch file if patched.
+    pub patch_path: Option<String>,
+}
+
+/// Installed Skill package entry returned by `packages.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageListItemDto {
+    /// Package name.
+    pub name: String,
+    /// Git repository URL or path.
+    pub repo: String,
+    /// Pinned git ref, if any.
+    pub git_ref: Option<String>,
+    /// Installed commit SHA.
+    pub commit: String,
+    /// Detected SPDX/license name, if any.
+    pub license: Option<String>,
+    /// Installed skill names.
+    pub skills: Vec<String>,
+    /// Local patch summaries.
+    pub patches: Vec<PackageSkillPatchDto>,
+    /// Upstream update check result.
+    pub upstream: UpstreamStatusDto,
+}
+
+/// Result returned by `packages.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesListResult {
+    /// Installed packages.
+    pub packages: Vec<PackageListItemDto>,
+}
+
+/// Parameters for `packages.discover`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesDiscoverParams {
+    /// Git repository URL or local path.
+    pub repo: String,
+    /// Optional branch, tag, or commit ref to inspect.
+    #[serde(default)]
+    pub git_ref: Option<String>,
+}
+
+/// Discovered skill metadata inside a remote/local git repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredSkillDto {
+    /// Skill name.
+    pub name: String,
+    /// Repository-relative path to the skill directory.
+    pub rel_path: String,
+    /// Detected license name, if any.
+    pub license: Option<String>,
+}
+
+/// Result returned by `packages.discover`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesDiscoverResult {
+    /// Repository URL or path.
+    pub repo: String,
+    /// Resolved commit SHA.
+    pub commit: String,
+    /// Discovered skills.
+    pub skills: Vec<DiscoveredSkillDto>,
+}
+
+/// Parameters for `packages.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesAddParams {
+    /// Git repository URL or local path.
+    pub repo: String,
+    /// Optional branch, tag, or commit ref to pin.
+    #[serde(default)]
+    pub git_ref: Option<String>,
+    /// Optional skill paths/names to vendor (empty installs all discovered skills).
+    #[serde(default)]
+    pub skills: Vec<String>,
+}
+
+/// Result returned by `packages.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesAddResult {
+    /// Installed package name.
+    pub name: String,
+    /// Installed commit SHA.
+    pub commit: String,
+    /// Installed skill names.
+    pub skills: Vec<String>,
+    /// Path to `THIRD_PARTY_NOTICES.md`.
+    pub notices_path: String,
+}
+
+/// Update status entry returned by `packages.check_updates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageUpdateCheckDto {
+    /// Package name.
+    pub name: String,
+    /// Currently installed commit SHA.
+    pub current_commit: String,
+    /// Upstream status.
+    pub upstream: UpstreamStatusDto,
+}
+
+/// Result returned by `packages.check_updates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesCheckUpdatesResult {
+    /// Per-package upstream status.
+    pub packages: Vec<PackageUpdateCheckDto>,
+}
+
+/// Parameters for `packages.update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesUpdateParams {
+    /// Optional package name (updates all when `None`).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional new ref to switch to (requires `name`).
+    #[serde(default)]
+    pub git_ref: Option<String>,
+    /// Write git conflict markers into Store files instead of aborting.
+    #[serde(default)]
+    pub write_conflicts: bool,
+}
+
+/// Per-package outcome returned by `packages.update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageUpdateOutcomeDto {
+    /// Package name.
+    pub name: String,
+    /// Commit SHA before update.
+    pub old_commit: String,
+    /// Commit SHA after update.
+    pub new_commit: String,
+    /// Whether the commit or ref changed.
+    pub updated: bool,
+    /// Conflicting Store-relative paths.
+    pub conflicts: Vec<String>,
+}
+
+/// Result returned by `packages.update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesUpdateResult {
+    /// Per-package update outcomes.
+    pub outcomes: Vec<PackageUpdateOutcomeDto>,
+}
+
+/// Parameters for `packages.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesRemoveParams {
+    /// Installed package name to remove.
+    pub name: String,
+}
+
+/// Result returned by `packages.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesRemoveResult {
+    /// Removed package name.
+    pub name: String,
+    /// Local skill names removed from the Store.
+    pub removed_skills: Vec<String>,
+}
+
+/// Result returned by `sync.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatusResult {
+    /// Whether the Store is a git repository.
+    pub initialized: bool,
+    /// Configured remote URL, if any.
+    pub remote: Option<String>,
+    /// Current branch name, if any.
+    pub branch: Option<String>,
+    /// Whether the Store working tree has uncommitted changes.
+    pub dirty: bool,
+    /// Commits ahead of upstream, if known.
+    pub ahead: u32,
+    /// Commits behind upstream, if known.
+    pub behind: u32,
+    /// High-level sync state label (`"idle"`, `"dirty"`, `"ahead"`, `"behind"`, `"diverged"`, `"no_remote"`, `"uninitialized"`).
+    pub state: String,
+}
+
+/// Result returned by `sync.run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRunResult {
+    /// Whether local Store changes were committed.
+    pub committed: bool,
+    /// Whether `git pull --rebase` ran against the remote.
+    pub rebased: bool,
+    /// Whether `git push` ran against the remote.
+    pub pushed: bool,
+    /// Number of native files written by post-sync `generate`.
+    pub generated_files: usize,
+    /// Human-readable summary message.
+    pub message: String,
+}
+
+/// Result returned by `settings.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsGetResult {
+    /// Configured Machine name, if any.
+    pub machine: Option<String>,
+    /// Configured Store git remote URL, if any.
+    pub remote: Option<String>,
+    /// Configured workspace search roots for `directories.suggest`.
+    pub search_roots: Vec<String>,
+    /// Recorded recent workspace directories for `directories.suggest`.
+    pub recent_directories: Vec<String>,
+}
+
+/// Parameters for `settings.update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsUpdateParams {
+    /// Optional new Machine name.
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// Optional new remote URL (`Some(Some(url))` sets, `Some(None)` clears, `None` leaves unchanged).
+    #[serde(default)]
+    pub remote: Option<Option<String>>,
+    /// Optional replacement list of search roots.
+    #[serde(default)]
+    pub search_roots: Option<Vec<String>>,
+    /// Optional replacement list of recent directories.
+    #[serde(default)]
+    pub recent_directories: Option<Vec<String>>,
+}
+
+/// Payload for `config.changed` notifications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigChangedNotification {
+    /// Affected relative or native paths.
+    pub paths: Vec<String>,
+    /// Reason for the notification (`"filesystem"`, `"adopt"`, `"import_file"`, `"regenerate"`).
+    pub reason: String,
+}
+
+/// Payload for `sync.status_changed` notifications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatusChangedNotification {
+    /// Updated Store sync status.
+    pub status: SyncStatusResult,
+}
+
+/// Payload for `packages.changed` notifications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesChangedNotification {
+    /// Reason for the notification (`"filesystem"`, `"add"`, `"update"`, `"remove"`).
+    pub reason: String,
+}

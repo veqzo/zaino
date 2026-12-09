@@ -43,7 +43,14 @@ pub(super) fn import_all_structured(
 
     let agy_hooks_path = home_dir.join(".gemini").join("config").join("hooks.json");
     if let Some(raw) = read_optional_utf8(&agy_hooks_path)? {
-        import_agy_hooks_str(&agy_hooks_path, &raw, store_root, overwrite, prompter, report)?;
+        import_agy_hooks_str(
+            &agy_hooks_path,
+            &raw,
+            store_root,
+            overwrite,
+            prompter,
+            report,
+        )?;
     }
 
     let agy_config_path = home_dir.join(".gemini").join("config").join("config.json");

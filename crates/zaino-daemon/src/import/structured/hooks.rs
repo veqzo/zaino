@@ -5,8 +5,8 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use zaino_config::{
-    DetectedSecret, HookEvent, HookTool, detect_secret_value, is_only_var_refs,
-    is_secret_key_name, redact_secret_preview, suggest_var_name,
+    DetectedSecret, HookEvent, HookTool, detect_secret_value, is_only_var_refs, is_secret_key_name,
+    redact_secret_preview, suggest_var_name,
 };
 use zaino_harness::{FilePermissions, Harness, legacy_sync_script_name, reverse_map_hook_tool};
 

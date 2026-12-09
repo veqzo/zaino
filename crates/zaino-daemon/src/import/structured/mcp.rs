@@ -90,14 +90,7 @@ pub(super) fn import_all_mcp(
         if let Some(mut c_mcp) = claude_servers.remove(&name) {
             if mcp_configs_equal(&c_mcp, &a_mcp) {
                 c_mcp.harnesses = None;
-                write_mcp_toml(
-                    store_root,
-                    &name,
-                    c_mcp,
-                    &mut used_stems,
-                    overwrite,
-                    report,
-                )?;
+                write_mcp_toml(store_root, &name, c_mcp, &mut used_stems, overwrite, report)?;
             } else {
                 c_mcp.harnesses = Some(vec![Harness::Claude.as_str().to_owned()]);
                 a_mcp.harnesses = Some(vec![Harness::Agy.as_str().to_owned()]);
@@ -120,27 +113,13 @@ pub(super) fn import_all_mcp(
             }
         } else {
             a_mcp.harnesses = Some(vec![Harness::Agy.as_str().to_owned()]);
-            write_mcp_toml(
-                store_root,
-                &name,
-                a_mcp,
-                &mut used_stems,
-                overwrite,
-                report,
-            )?;
+            write_mcp_toml(store_root, &name, a_mcp, &mut used_stems, overwrite, report)?;
         }
     }
 
     for (name, mut c_mcp) in claude_servers {
         c_mcp.harnesses = Some(vec![Harness::Claude.as_str().to_owned()]);
-        write_mcp_toml(
-            store_root,
-            &name,
-            c_mcp,
-            &mut used_stems,
-            overwrite,
-            report,
-        )?;
+        write_mcp_toml(store_root, &name, c_mcp, &mut used_stems, overwrite, report)?;
     }
 
     Ok(())

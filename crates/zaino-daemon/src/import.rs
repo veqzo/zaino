@@ -17,7 +17,9 @@ use zaino_harness::{
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::paths::DaemonPaths;
 
-use markdown::{import_all_markdown, import_single_skill_file, read_utf8, sanitize_markdown_secrets};
+use markdown::{
+    import_all_markdown, import_single_skill_file, read_utf8, sanitize_markdown_secrets,
+};
 use structured::{
     import_agy_hooks_file, import_agy_mcp_file, import_agy_settings_file, import_all_structured,
     import_claude_mcp_file, import_claude_settings_file,

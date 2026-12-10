@@ -894,14 +894,27 @@ fn auth_scheme_credential_tokens(line: &str, spans: &[(usize, usize)]) -> Vec<bo
 }
 
 fn is_placeholder_or_var(raw: &str) -> bool {
+    let single_quoted = raw.starts_with('\'');
     let candidate = trim_token_suffix(raw);
+    is_placeholder_or_var_inner(candidate, single_quoted)
+}
+
+fn is_placeholder_or_var_inner(candidate: &str, single_quoted: bool) -> bool {
     if let Some(inner) = candidate
         .strip_prefix('<')
         .and_then(|rest| rest.strip_suffix('>'))
     {
         return !inner.is_empty() && !inner.contains(['<', '>']);
     }
-    candidate.starts_with('$') || is_only_var_refs(candidate)
+    if single_quoted {
+        return false;
+    }
+    if let Some(name) = candidate.strip_prefix('$')
+        && is_valid_var_name(name)
+    {
+        return true;
+    }
+    is_only_var_refs(candidate)
 }
 
 #[derive(Clone, Copy)]
@@ -931,6 +944,7 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Assignm
                 && is_secret_assignment(
                     &line[name_start..name_end],
                     &line[trimmed_start..trimmed_end],
+                    line[value_start..value_end].starts_with('\''),
                 )
             {
                 values.push(AssignmentValue {
@@ -948,7 +962,11 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Assignm
             if let Some(&(value_start, value_end)) = spans.get(index + 1)
                 && let Some((trimmed_start, trimmed_end)) =
                     trimmed_assignment_value(line, value_start, value_end)
-                && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
+                && is_secret_assignment(
+                    name,
+                    &line[trimmed_start..trimmed_end],
+                    line[value_start..value_end].starts_with('\''),
+                )
             {
                 values.push(AssignmentValue {
                     token_index: index + 1,
@@ -1027,7 +1045,11 @@ fn scan_inline_assignments(
         );
         if let Some((trimmed_start, trimmed_end)) =
             trimmed_assignment_value(line, start + val_rel_start, start + raw_end)
-            && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
+            && is_secret_assignment(
+                name,
+                &line[trimmed_start..trimmed_end],
+                line[start + val_rel_start..start + raw_end].starts_with('\''),
+            )
         {
             values.push(AssignmentValue {
                 token_index,
@@ -1101,7 +1123,7 @@ fn trimmed_assignment_value(line: &str, start: usize, end: usize) -> Option<(usi
     Some((start + offset, start + offset + trimmed.len()))
 }
 
-fn is_secret_assignment(name: &str, value: &str) -> bool {
+fn is_secret_assignment(name: &str, value: &str, single_quoted: bool) -> bool {
     let name = name
         .trim_start_matches(['{', '[', '(', ',', ';', '"', '\'', '-'])
         .trim_end_matches(['"', '\'']);
@@ -1112,7 +1134,7 @@ fn is_secret_assignment(name: &str, value: &str) -> bool {
         return false;
     }
     (is_secret_key_name(name) || name.eq_ignore_ascii_case("pin"))
-        && assignment_value_is_secret(value)
+        && assignment_value_is_secret(value, single_quoted)
 }
 
 fn is_lookalike_assignment_name(name: &str) -> bool {
@@ -1142,10 +1164,10 @@ fn is_plain_identifier(value: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-fn assignment_value_is_secret(value: &str) -> bool {
+fn assignment_value_is_secret(value: &str, single_quoted: bool) -> bool {
     !value.contains(['(', '[', '{'])
         && !is_qualified_identifier(value)
-        && !is_placeholder_or_var(value)
+        && !is_placeholder_or_var_inner(value, single_quoted)
         && !value.eq_ignore_ascii_case("Bearer")
         && !value.eq_ignore_ascii_case("Basic")
         && !is_placeholder_word(value)
@@ -1192,11 +1214,7 @@ fn trim_token_suffix(raw: &str) -> &str {
 }
 
 fn is_trailing_token_punctuation(ch: char) -> bool {
-    !ch.is_ascii_alphanumeric()
-        && !matches!(
-            ch,
-            '-' | '_' | '+' | '/' | '=' | '<' | '>' | '$' | '{' | '}'
-        )
+    matches!(ch, '.' | ',' | ';' | ':' | ')' | ']' | '`' | '"' | '\'')
 }
 
 fn trim_auth_token(token: &str) -> &str {

@@ -2226,3 +2226,58 @@ fn skill_support_yaml_pem_marker_followed_by_version_is_imported() -> Result<(),
     );
     Ok(())
 }
+
+#[test]
+fn dollar_prefixed_literals_are_replaced_while_real_var_refs_are_kept()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/dollar-vars");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: dollar-vars\n---\n\nSafe.\n",
+    )?;
+    let script = concat!(
+        "export KEEP_BRACED=${DB_PASSWORD}\n",
+        "export KEEP_BARE=$DB_PASSWORD\n",
+        "export KEEP_MULTI=\"${A}${B}\"\n",
+        "export KEEP_QUOTED=\"$HOME\"\n",
+        "export SECRET_SQ_LIT='$Summer2024!'\n", // secret-scan:allow
+        "export SECRET_DQ_LIT=\"$Summer2024!\"\n", // secret-scan:allow
+        "export SECRET_UNQ_LIT=$Summer2024!\n", // secret-scan:allow
+        "export SECRET_SQ_VAR='$DB_PASSWORD'\n", // secret-scan:allow
+        "Authorization: Bearer '$DB_PASSWORD_123456'\n",
+    );
+    write_fixture(&skill_dir.join("scripts/env.sh"), script)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/dollar-vars/scripts/env.sh"),
+    )?;
+
+    for kept in [
+        "export KEEP_BRACED=${DB_PASSWORD}",
+        "export KEEP_BARE=$DB_PASSWORD",
+        "export KEEP_MULTI=\"${A}${B}\"",
+        "export KEEP_QUOTED=\"$HOME\"",
+    ] {
+        assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
+    }
+    for leaked in [
+        "$Summer2024!",
+        "'$DB_PASSWORD'",
+        "'$DB_PASSWORD_123456'",
+    ] {
+        assert!(
+            !stored.contains(leaked),
+            "must replace `{leaked}` in:\n{stored}"
+        );
+    }
+    assert_eq!(report.replaced_secrets.len(), 5, "stored:\n{stored}");
+    Ok(())
+}

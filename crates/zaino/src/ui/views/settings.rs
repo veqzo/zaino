@@ -112,8 +112,8 @@ impl SettingsPage {
         self.model.reduce_motion()
     }
 
-    /// Returns the configured local editor command template.
-    pub(crate) fn editor_template(&self) -> String {
+    /// Returns the active external editor command template.
+    pub fn editor_template(&self) -> String {
         self.model.client_settings().local_template().to_owned()
     }
 

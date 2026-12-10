@@ -9,9 +9,10 @@ use std::pin::Pin;
 use thiserror::Error;
 use tokio::sync::broadcast;
 use zaino_protocol::{
-    ConfigChangedNotification, ConfigListParams, ConfigListResult, ConfigReadParams,
-    ConfigReadResult, DaemonRestartResult, DaemonStatusResult, InitializeResult, PackagesAddParams,
-    PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
+    ConfigAdoptParams, ConfigAdoptResult, ConfigChangedNotification, ConfigListParams,
+    ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
+    ConfigRegenerateResult, DaemonRestartResult, DaemonStatusResult, InitializeResult,
+    PackagesAddParams, PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
     PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams,
     PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, SettingsGetResult,
     SettingsUpdateParams, SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
@@ -132,6 +133,15 @@ pub trait DaemonClient: Send + Sync {
 
     /// Reads a Store file via `config.read`.
     fn config_read(&self, params: ConfigReadParams) -> ClientFuture<'_, ConfigReadResult>;
+
+    /// Adopts a native or Project file into the Store via `config.adopt`.
+    fn config_adopt(&self, params: ConfigAdoptParams) -> ClientFuture<'_, ConfigAdoptResult>;
+
+    /// Regenerates native Harness Agent config via `config.regenerate`.
+    fn config_regenerate(
+        &self,
+        params: ConfigRegenerateParams,
+    ) -> ClientFuture<'_, ConfigRegenerateResult>;
 
     /// Inspects Store git sync status via `sync.status`.
     fn sync_status(&self) -> ClientFuture<'_, SyncStatusResult>;

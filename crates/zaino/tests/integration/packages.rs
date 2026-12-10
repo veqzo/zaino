@@ -21,6 +21,9 @@ fn skill_entry(name: &str, tokens: usize) -> StoreEntrySummary {
         category: ConfigCategoryKind::Skills,
         name: name.to_owned(),
         approx_tokens: Some(tokens),
+        drifted: false,
+        native_path: None,
+        one_to_one: false,
     }
 }
 
@@ -83,7 +86,7 @@ async fn load_builds_cards_with_repo_commit_license_skill_tokens_and_patches() -
     mock.set_packages(PackagesListResult {
         packages: vec![package(PACKAGE_NAME, update_available())],
     });
-    mock.set_config_entries(vec![skill_entry("alpha", 120), skill_entry("beta", 240)]);
+    mock.set_skill_entries(vec![skill_entry("alpha", 120), skill_entry("beta", 240)]);
 
     let mut view_model = SkillPackagesViewModel::new();
     view_model.load(&mock).await;

@@ -1,5 +1,6 @@
 //! Store config listing, reading, adopting, importing, and regenerating RPC handlers.
 
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -13,9 +14,11 @@ use zaino_protocol::{
     StoreEntrySummary,
 };
 
+use crate::drift::{DriftedStoreTarget, drifted_store_targets, one_to_one_store_path};
 use crate::generate::atomic_write::write_bytes_atomic_nofollow;
-use crate::generate::run_generate;
-use crate::paths::{DaemonPaths, create_private_dir_all};
+use crate::generate::{GenerateOptions, load_manifest, run_generate_with_options};
+use crate::import::{NonInteractiveSecretPrompter, import_path};
+use crate::paths::{DaemonPaths, create_private_dir_all, paths_lexically_equal};
 
 const MAX_STORE_FILE_BYTES: u64 = MAX_FRAME_SIZE_BYTES as u64;
 
@@ -33,114 +36,151 @@ pub(super) async fn handle_config_list(
     let entries = run_blocking(move || {
         let snapshot = load_store(paths.store_root())
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-        Ok(collect_store_entries(&snapshot, parsed.category))
+        let drift_targets = drifted_store_targets(&paths)
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        Ok(collect_store_entries(
+            &snapshot,
+            parsed.category,
+            &drift_targets,
+        ))
     })
     .await?;
     to_json(&ConfigListResult { entries })
 }
 
+fn store_entry(
+    path: String,
+    category: ConfigCategoryKind,
+    name: String,
+    approx_tokens: Option<usize>,
+    drift_targets: &BTreeMap<String, DriftedStoreTarget>,
+) -> StoreEntrySummary {
+    let target = drift_targets.get(&path);
+    let native_path = target.map(|target| target.native_path.display().to_string());
+    StoreEntrySummary {
+        drifted: native_path.is_some(),
+        native_path,
+        one_to_one: target.is_some_and(|target| target.one_to_one),
+        path,
+        category,
+        name,
+        approx_tokens,
+    }
+}
+
 fn collect_store_entries(
     snapshot: &StoreSnapshot,
     filter: Option<ConfigCategoryKind>,
+    drift_targets: &BTreeMap<String, DriftedStoreTarget>,
 ) -> Vec<StoreEntrySummary> {
     let mut entries = Vec::new();
     let wants = |cat: ConfigCategoryKind| filter.is_none_or(|f| f == cat);
 
     if wants(ConfigCategoryKind::Rules) {
         for r in &snapshot.markdown.rules {
-            entries.push(StoreEntrySummary {
-                path: r.store_path.clone(),
-                category: ConfigCategoryKind::Rules,
-                name: r.name.clone(),
-                approx_tokens: Some(estimate_tokens(&r.doc.body)),
-            });
+            entries.push(store_entry(
+                r.store_path.clone(),
+                ConfigCategoryKind::Rules,
+                r.name.clone(),
+                Some(estimate_tokens(&r.doc.body)),
+                drift_targets,
+            ));
         }
     }
     if wants(ConfigCategoryKind::Skills) {
         for s in &snapshot.markdown.skills {
-            entries.push(StoreEntrySummary {
-                path: s.store_path.clone(),
-                category: ConfigCategoryKind::Skills,
-                name: s.name.clone(),
-                approx_tokens: Some(estimate_tokens(&s.doc.body)),
-            });
+            entries.push(store_entry(
+                s.store_path.clone(),
+                ConfigCategoryKind::Skills,
+                s.name.clone(),
+                Some(estimate_tokens(&s.doc.body)),
+                drift_targets,
+            ));
         }
     }
     if wants(ConfigCategoryKind::Commands) {
         for c in &snapshot.markdown.commands {
-            entries.push(StoreEntrySummary {
-                path: c.store_path.clone(),
-                category: ConfigCategoryKind::Commands,
-                name: c.name.clone(),
-                approx_tokens: Some(estimate_tokens(&c.doc.body)),
-            });
+            entries.push(store_entry(
+                c.store_path.clone(),
+                ConfigCategoryKind::Commands,
+                c.name.clone(),
+                Some(estimate_tokens(&c.doc.body)),
+                drift_targets,
+            ));
         }
     }
     if wants(ConfigCategoryKind::Agents) {
         for a in &snapshot.markdown.agents {
-            entries.push(StoreEntrySummary {
-                path: a.store_path.clone(),
-                category: ConfigCategoryKind::Agents,
-                name: a.name.clone(),
-                approx_tokens: Some(estimate_tokens(&a.doc.body)),
-            });
+            entries.push(store_entry(
+                a.store_path.clone(),
+                ConfigCategoryKind::Agents,
+                a.name.clone(),
+                Some(estimate_tokens(&a.doc.body)),
+                drift_targets,
+            ));
         }
     }
     if wants(ConfigCategoryKind::Mcp) {
         for m in &snapshot.structured.mcp_servers {
-            entries.push(StoreEntrySummary {
-                path: m.store_path.clone(),
-                category: ConfigCategoryKind::Mcp,
-                name: m.name.clone(),
-                approx_tokens: None,
-            });
+            entries.push(store_entry(
+                m.store_path.clone(),
+                ConfigCategoryKind::Mcp,
+                m.name.clone(),
+                None,
+                drift_targets,
+            ));
         }
     }
     if wants(ConfigCategoryKind::Roles) {
         for r in &snapshot.structured.roles {
-            entries.push(StoreEntrySummary {
-                path: r.store_path.clone(),
-                category: ConfigCategoryKind::Roles,
-                name: r.id.clone(),
-                approx_tokens: None,
-            });
+            entries.push(store_entry(
+                r.store_path.clone(),
+                ConfigCategoryKind::Roles,
+                r.id.clone(),
+                None,
+                drift_targets,
+            ));
         }
     }
     if wants(ConfigCategoryKind::Lineups) {
         for l in &snapshot.structured.lineups {
-            entries.push(StoreEntrySummary {
-                path: l.store_path.clone(),
-                category: ConfigCategoryKind::Lineups,
-                name: l.id.clone(),
-                approx_tokens: None,
-            });
+            entries.push(store_entry(
+                l.store_path.clone(),
+                ConfigCategoryKind::Lineups,
+                l.id.clone(),
+                None,
+                drift_targets,
+            ));
         }
     }
     if wants(ConfigCategoryKind::Policy) {
         for p in &snapshot.structured.policies {
-            entries.push(StoreEntrySummary {
-                path: p.store_path.clone(),
-                category: ConfigCategoryKind::Policy,
-                name: p.id.clone(),
-                approx_tokens: None,
-            });
+            entries.push(store_entry(
+                p.store_path.clone(),
+                ConfigCategoryKind::Policy,
+                p.id.clone(),
+                None,
+                drift_targets,
+            ));
         }
         for h in &snapshot.structured.hooks {
-            entries.push(StoreEntrySummary {
-                path: h.store_path.clone(),
-                category: ConfigCategoryKind::Policy,
-                name: h.name.clone(),
-                approx_tokens: None,
-            });
+            entries.push(store_entry(
+                h.store_path.clone(),
+                ConfigCategoryKind::Policy,
+                h.name.clone(),
+                None,
+                drift_targets,
+            ));
         }
     }
     if wants(ConfigCategoryKind::Settings) && snapshot.structured.settings.is_some() {
-        entries.push(StoreEntrySummary {
-            path: "settings.toml".to_owned(),
-            category: ConfigCategoryKind::Settings,
-            name: "settings".to_owned(),
-            approx_tokens: None,
-        });
+        entries.push(store_entry(
+            "settings.toml".to_owned(),
+            ConfigCategoryKind::Settings,
+            "settings".to_owned(),
+            None,
+            drift_targets,
+        ));
     }
 
     entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -189,12 +229,32 @@ pub(super) async fn handle_config_adopt(
 ) -> Result<Value, JsonRpcError> {
     let parsed: ConfigAdoptParams = parse_required_params(params)?;
     let _guard = state.mutation_lock.lock().await;
-    let bytes_written = import_file_into_store(
-        &state.paths,
-        &parsed.source_path,
-        &parsed.store_path,
-        parsed.overwrite,
-    )
+    let paths = state.paths.clone();
+    let source_path = parsed.source_path.clone();
+    let store_path = parsed.store_path.clone();
+    let bytes_written = run_blocking(move || {
+        let rel = validate_adopt_target(&paths, &source_path, &store_path)?;
+        let source = PathBuf::from(&source_path);
+        let mut prompter = NonInteractiveSecretPrompter;
+        let report = import_path(&paths, &source, &mut prompter)
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        let destination = paths.store_root().as_path().join(&rel);
+        if !report
+            .imported_files
+            .iter()
+            .any(|imported| paths_lexically_equal(imported, &destination))
+        {
+            return Err(JsonRpcError::domain_error(
+                "config.adopt did not write the requested Store file",
+            ));
+        }
+        let len = std::fs::metadata(&destination)
+            .map_err(|err| {
+                JsonRpcError::domain_error(format!("failed to inspect adopted file: {err}"))
+            })?
+            .len();
+        Ok(usize::try_from(len).unwrap_or(usize::MAX))
+    })
     .await?;
 
     emit_config_changed(
@@ -206,6 +266,61 @@ pub(super) async fn handle_config_adopt(
         store_path: parsed.store_path,
         bytes_written,
     })
+}
+
+fn validate_adopt_target(
+    paths: &DaemonPaths,
+    source_path: &str,
+    store_path: &str,
+) -> Result<PathBuf, JsonRpcError> {
+    let source = PathBuf::from(source_path);
+    if !source.is_absolute() {
+        return Err(JsonRpcError::invalid_params(
+            "source_path must be an absolute path",
+        ));
+    }
+    let rel = validate_store_rel_path(store_path)?;
+    let store_rel = rel.to_string_lossy().replace('\\', "/");
+    let manifest = load_manifest(&paths.state_manifest_path())
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    let Some(manifest) = manifest else {
+        return Err(JsonRpcError::invalid_params(
+            "config.adopt requires a native target generated by Zaino",
+        ));
+    };
+    let Some((_, entry)) = manifest
+        .entries
+        .iter()
+        .find(|(tracked, _)| paths_lexically_equal(tracked, &source))
+    else {
+        return Err(JsonRpcError::invalid_params(
+            "config.adopt requires a native target generated by Zaino",
+        ));
+    };
+    let expected = one_to_one_store_path(paths, &source, entry)
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    let Some(expected) = expected else {
+        return Err(JsonRpcError::invalid_params(
+            "config.adopt is only available for lossless 1:1 Store files",
+        ));
+    };
+    if expected != store_rel {
+        return Err(JsonRpcError::invalid_params(
+            "store_path does not match the native target",
+        ));
+    }
+    let drift = crate::drift::detect_drift(paths)
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    if !drift
+        .drifted
+        .iter()
+        .any(|status| paths_lexically_equal(&status.path, &source))
+    {
+        return Err(JsonRpcError::invalid_params(
+            "config.adopt requires a native target with Drift",
+        ));
+    }
+    Ok(rel)
 }
 
 pub(super) async fn handle_config_import_file(
@@ -290,6 +405,22 @@ async fn import_file_into_store(
     .await
 }
 
+fn overwrite_paths(entries: &[String]) -> Result<Vec<PathBuf>, JsonRpcError> {
+    entries
+        .iter()
+        .map(|entry| {
+            let path = PathBuf::from(entry);
+            if path.is_absolute() {
+                Ok(path)
+            } else {
+                Err(JsonRpcError::invalid_params(format!(
+                    "overwrite path `{entry}` must be absolute"
+                )))
+            }
+        })
+        .collect()
+}
+
 fn resolve_store_path_no_symlinks(store_root: &Path, rel: &Path) -> Result<PathBuf, JsonRpcError> {
     let mut cur = store_root.to_path_buf();
     let mut components = rel.components().peekable();
@@ -372,12 +503,15 @@ pub(super) async fn handle_config_regenerate(
     state: &ServerState,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
-    let _: ConfigRegenerateParams = parse_params(params)?;
+    let parsed: ConfigRegenerateParams = parse_params(params)?;
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
+    let options = GenerateOptions {
+        overwrite: overwrite_paths(&parsed.overwrite)?,
+    };
     let result = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
-        let report = run_generate(&paths, &machine)
+        let report = run_generate_with_options(&paths, &machine, &options)
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         Ok(ConfigRegenerateResult {
             machine: report.machine.as_str().to_owned(),

@@ -190,6 +190,15 @@ pub struct StoreEntrySummary {
     /// Approximate token estimate when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approx_tokens: Option<usize>,
+    /// Whether a native target generated from this entry has Drift.
+    #[serde(default)]
+    pub drifted: bool,
+    /// Absolute native target path while this entry has Drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_path: Option<String>,
+    /// Whether the native target maps 1:1 to this Store file and can be adopted.
+    #[serde(default)]
+    pub one_to_one: bool,
 }
 
 /// Result returned by `config.list`.
@@ -222,9 +231,6 @@ pub struct ConfigAdoptParams {
     pub source_path: String,
     /// Store-relative destination path (e.g. `"rules/adopted.md"`).
     pub store_path: String,
-    /// Whether to overwrite an existing Store file.
-    #[serde(default)]
-    pub overwrite: bool,
 }
 
 /// Result returned by `config.adopt`.
@@ -259,7 +265,11 @@ pub struct ConfigImportFileResult {
 
 /// Parameters for `config.regenerate`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigRegenerateParams {}
+pub struct ConfigRegenerateParams {
+    /// Absolute native target paths to overwrite even when they have Drift.
+    #[serde(default)]
+    pub overwrite: Vec<String>,
+}
 
 /// Result returned by `config.regenerate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

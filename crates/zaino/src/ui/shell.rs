@@ -23,6 +23,7 @@ use crate::model::{
 };
 use crate::motion::Tween;
 use crate::theme::{colors, layout};
+use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::sidebar::{SidebarFocus, render_sidebar};
 use crate::ui::sync_row::SyncPulseRing;
 use crate::ui::views::SettingsPage;
@@ -37,6 +38,7 @@ pub struct ZainoShell {
     connection: ConnectionState,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
+    files_view: gpui::Entity<AgentConfigFiles>,
     sidebar_focus: SidebarFocus,
     packages_focus: SkillPackagesFocus,
     skill_packages: SkillPackagesViewModel,
@@ -59,6 +61,9 @@ impl ZainoShell {
         let reduce_motion = settings_page.read(cx).reduce_motion();
         cx.set_reduce_motion(reduce_motion);
         let sync_pulse = cx.new(|_| SyncPulseRing::new());
+        let files_view = cx.new(|cx| {
+            AgentConfigFiles::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
+        });
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -69,6 +74,7 @@ impl ZainoShell {
             connection: ConnectionState::Connecting,
             client: None,
             managed_daemon: None,
+            files_view,
             sidebar_focus: SidebarFocus::new(cx),
             packages_focus: SkillPackagesFocus::new(cx),
             skill_packages: SkillPackagesViewModel::new(),
@@ -125,8 +131,12 @@ impl ZainoShell {
                 match outcome {
                     Ok(launched) => {
                         shell.connection.mark_connected(launched.init);
-                        shell.client = Some(Arc::new(launched.client));
+                        let client: Arc<dyn DaemonClient> = Arc::new(launched.client);
+                        shell.client = Some(Arc::clone(&client));
                         shell.managed_daemon = launched.process;
+                        shell
+                            .files_view
+                            .update(cx, |view, cx| view.attach_client(&client, cx));
                         if let Some(client) = shell.client.clone() {
                             shell.settings_page.update(cx, |page, cx| {
                                 page.connect(client, cx);
@@ -502,6 +512,12 @@ impl ZainoShell {
                 machine,
                 ..
             } => {
+                if matches!(
+                    self.state.route,
+                    NavRoute::AgentConfig(AgentConfigMode::Files)
+                ) {
+                    return div().size_full().child(self.files_view.clone());
+                }
                 if self.state.route == NavRoute::Settings {
                     return div()
                         .flex_1()
@@ -719,6 +735,13 @@ impl Render for ZainoShell {
         if !self.state.reduce_motion && self.view_rise.active() {
             window.request_animation_frame();
         }
+
+        self.state.drift_count = self.files_view.read(cx).drift_count();
+        let editor_template = self.settings_page.read(cx).editor_template();
+        self.files_view.update(cx, |view, _| {
+            view.set_reduce_motion(self.state.reduce_motion);
+            view.set_editor_template(editor_template);
+        });
 
         let sidebar = render_sidebar(
             &self.state,

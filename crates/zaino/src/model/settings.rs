@@ -642,6 +642,10 @@ impl SettingsViewModel {
         self.field_mut(field).pop();
     }
 
+    pub(crate) fn clear_text(&mut self, field: SettingsField) {
+        self.field_mut(field).clear();
+    }
+
     fn field_mut(&mut self, field: SettingsField) -> &mut String {
         match field {
             SettingsField::Machine => &mut self.machine,

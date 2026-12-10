@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::model::AddDialogPhase;
 use crate::model::packages::SkillPackagesViewModel;
-use crate::ui::text_input::text_from_key_down;
+use crate::ui::text_input::{select_all, take_selection, text_from_key_down};
 use crate::ui::views::skill_packages::DialogField;
 
 use super::ZainoShell;
@@ -125,9 +125,20 @@ impl ZainoShell {
         if self.skill_packages.add_dialog.is_none() {
             return;
         }
+        if select_all(
+            &event.keystroke,
+            self.package_field_focus(field),
+            window,
+            cx,
+        ) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
 
         match event.keystroke.key.as_str() {
             "tab" => {
+                take_selection(self.package_field_focus(field), cx);
                 let target = match field {
                     DialogField::Repo => self.packages_focus.dialog_ref.clone(),
                     DialogField::GitRef => self.packages_focus.dialog_repo.clone(),
@@ -137,9 +148,11 @@ impl ZainoShell {
                 return;
             }
             "backspace" => {
-                match field {
-                    DialogField::Repo => self.skill_packages.backspace_dialog_repo(),
-                    DialogField::GitRef => self.skill_packages.backspace_dialog_ref(),
+                if !self.clear_selected_package_field(field, cx) {
+                    match field {
+                        DialogField::Repo => self.skill_packages.backspace_dialog_repo(),
+                        DialogField::GitRef => self.skill_packages.backspace_dialog_ref(),
+                    }
                 }
                 cx.notify();
                 return;
@@ -172,11 +185,30 @@ impl ZainoShell {
         if text.is_empty() {
             return;
         }
+        self.clear_selected_package_field(field, cx);
         match field {
             DialogField::Repo => self.skill_packages.append_dialog_repo(&text),
             DialogField::GitRef => self.skill_packages.append_dialog_ref(&text),
         }
         cx.notify();
+    }
+
+    fn package_field_focus(&self, field: DialogField) -> &gpui::FocusHandle {
+        match field {
+            DialogField::Repo => &self.packages_focus.dialog_repo,
+            DialogField::GitRef => &self.packages_focus.dialog_ref,
+        }
+    }
+
+    fn clear_selected_package_field(&mut self, field: DialogField, cx: &mut Context<Self>) -> bool {
+        if !take_selection(self.package_field_focus(field), cx) {
+            return false;
+        }
+        self.skill_packages.clear_dialog_field(match field {
+            DialogField::Repo => |dialog| &mut dialog.repo,
+            DialogField::GitRef => |dialog| &mut dialog.git_ref,
+        });
+        true
     }
 
     pub(crate) fn packages_discover(&mut self, cx: &mut Context<Self>) {

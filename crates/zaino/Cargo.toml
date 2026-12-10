@@ -24,6 +24,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 zaino-protocol.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# GPUI needs font-kit to render text on macOS.
+gpui-platform = { workspace = true, features = ["font-kit"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 

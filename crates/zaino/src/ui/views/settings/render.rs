@@ -462,8 +462,8 @@ fn text_field(
         .bg(colors::BG_INPUT.to_hsla())
         .text_size(px(12.0))
         .cursor_text()
-        .on_click(cx.listener(move |_this, _, window, cx| {
-            window.focus(&handle, cx);
+        .on_click(cx.listener(move |_this, event, window, cx| {
+            crate::ui::text_input::focus_field(event, &handle, window, cx);
             cx.notify();
         }))
         .child(content)

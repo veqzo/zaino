@@ -2019,8 +2019,8 @@ fn markdown_fenced_assignments_are_replaced_and_prose_kept() -> Result<(), Box<d
 }
 
 #[test]
-fn pgp_private_key_blocks_are_skipped_in_support_and_dropped_in_markdown() -> Result<(), Box<dyn Error>>
-{
+fn pgp_private_key_blocks_are_skipped_in_support_and_dropped_in_markdown()
+-> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     let pgp_begin = pem_marker("BEGIN", "PGP PRIVATE KEY BLOCK");
@@ -2063,16 +2063,16 @@ fn pgp_private_key_blocks_are_skipped_in_support_and_dropped_in_markdown() -> Re
     );
 
     let stored_term = fs::read_to_string(paths.store_root().as_path().join("rules/pgp-term.md"))?;
-    assert!(stored_term.contains("Before."), "stored_term: {stored_term}");
+    assert!(
+        stored_term.contains("Before."),
+        "stored_term: {stored_term}"
+    );
     assert!(stored_term.contains("After."), "stored_term: {stored_term}");
     assert!(
         !stored_term.contains("lQOYBGPgpBodyLineOneBase64Data123456"),
         "stored_term: {stored_term}"
     );
-    assert!(
-        !stored_term.contains("=wxyz"),
-        "stored_term: {stored_term}"
-    );
+    assert!(!stored_term.contains("=wxyz"), "stored_term: {stored_term}");
 
     let stored_unterm =
         fs::read_to_string(paths.store_root().as_path().join("rules/pgp-unterm.md"))?;
@@ -2106,6 +2106,58 @@ fn pgp_private_key_blocks_are_skipped_in_support_and_dropped_in_markdown() -> Re
             .any(|w| w.contains("skipped PEM private key skill support file")),
         "warnings: {:?}",
         report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn repeated_begin_markers_and_inline_assignments_are_scanned_in_linear_time()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/linear-scan");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: linear-scan\n---\n\nSafe.\n",
+    )?;
+
+    let begin_prefix = format!("{} ", "-----BEGIN");
+    let mut repeated_begins = String::with_capacity(MAX_FRAME_SIZE_BYTES);
+    while repeated_begins.len() + begin_prefix.len() <= MAX_FRAME_SIZE_BYTES {
+        repeated_begins.push_str(&begin_prefix);
+    }
+    write_fixture(&skill_dir.join("scripts/begins.txt"), &repeated_begins)?;
+
+    let mut repeated_assigns = String::with_capacity(MAX_FRAME_SIZE_BYTES);
+    let mut idx = 0usize;
+    while repeated_assigns.len() + 16 <= MAX_FRAME_SIZE_BYTES {
+        use std::fmt::Write as _;
+        write!(repeated_assigns, "k{idx}=\"v{idx},")?;
+        idx += 1;
+    }
+    write_fixture(&skill_dir.join("scripts/assigns.txt"), &repeated_assigns)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let started = Instant::now();
+    let report = run_import(&paths, &mut prompter)?;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "1 MiB repeated marker/assignment scan took {elapsed:?}"
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert!(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/linear-scan/scripts/begins.txt")
+            .exists()
     );
     Ok(())
 }

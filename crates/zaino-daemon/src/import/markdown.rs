@@ -902,6 +902,7 @@ fn scan_inline_assignments(
     let mut seg_start = 0usize;
     let mut pos = 0usize;
     let mut in_quote: Option<u8> = None;
+    let mut exhausted_quotes = 0u8;
 
     while pos < bytes.len() {
         let byte = bytes[pos];
@@ -946,7 +947,11 @@ fn scan_inline_assignments(
             break;
         }
 
-        let (raw_end, next_pos) = inline_value_bounds(&token[val_rel_start..], val_rel_start);
+        let (raw_end, next_pos) = inline_value_bounds(
+            &token[val_rel_start..],
+            val_rel_start,
+            &mut exhausted_quotes,
+        );
         if let Some((trimmed_start, trimmed_end)) =
             trimmed_assignment_value(line, start + val_rel_start, start + raw_end)
             && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
@@ -962,13 +967,17 @@ fn scan_inline_assignments(
     }
 }
 
-fn inline_value_bounds(rest: &str, offset: usize) -> (usize, usize) {
+fn inline_value_bounds(rest: &str, offset: usize, exhausted_quotes: &mut u8) -> (usize, usize) {
     let bytes = rest.as_bytes();
-    if let Some(&quote) = bytes.first().filter(|&&b| b == b'"' || b == b'\'')
-        && let Some(close_idx) = find_unescaped_quote(&rest[1..], quote)
-    {
-        let end = offset + 1 + close_idx + 1;
-        return (end, end);
+    if let Some(&quote) = bytes.first().filter(|&&b| b == b'"' || b == b'\'') {
+        let quote_bit = if quote == b'"' { 1 } else { 2 };
+        if (*exhausted_quotes & quote_bit) == 0 {
+            if let Some(close_idx) = find_unescaped_quote(&rest[1..], quote) {
+                let end = offset + 1 + close_idx + 1;
+                return (end, end);
+            }
+            *exhausted_quotes |= quote_bit;
+        }
     }
     let rel_end = rest.find([',', ';']).unwrap_or(rest.len());
     let next = if rel_end < rest.len() {

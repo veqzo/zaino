@@ -228,16 +228,18 @@ fn sanitize_skill_support_bytes(
 }
 
 fn contains_pem_private_key_block(raw: &str) -> bool {
-    raw.match_indices(PEM_BEGIN_PREFIX).any(|(begin, _)| {
-        let after_begin = &raw[begin..];
-        let line = after_begin.split('\n').next().unwrap_or(after_begin);
-        let Some(marker_end) = find_private_key_marker_end(line) else {
-            return false;
+    let lines: Vec<&str> = raw.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(begin) = line.find(PEM_BEGIN_PREFIX) else {
+            continue;
         };
-        let after_marker = &line[marker_end..];
+        let Some(marker_end) = find_private_key_marker_end(&line[begin..]) else {
+            continue;
+        };
+        let after_marker = &line[begin + marker_end..];
         if let Some(escaped) = after_marker
             .find("\\n")
-            .map(|index| &after_marker[index + 2..])
+            .map(|offset| &after_marker[offset + 2..])
             && escaped
                 .split("\\n")
                 .map(trim_pem_candidate)
@@ -246,15 +248,18 @@ fn contains_pem_private_key_block(raw: &str) -> bool {
         {
             return true;
         }
-        after_begin
-            .split_once('\n')
-            .map(|(_, rest)| rest)
-            .into_iter()
-            .flat_map(str::lines)
-            .map(trim_pem_candidate)
-            .find(|line| !line.is_empty())
-            .is_some_and(|line| is_pem_header_line(line) || is_pem_body_line(line))
-    })
+        let Some(next) = lines[index + 1..]
+            .iter()
+            .map(|candidate| trim_pem_candidate(candidate))
+            .find(|candidate| !candidate.is_empty())
+        else {
+            return false;
+        };
+        if is_pem_header_line(next) || is_pem_body_line(next) {
+            return true;
+        }
+    }
+    false
 }
 
 fn find_private_key_marker_end(line: &str) -> Option<usize> {

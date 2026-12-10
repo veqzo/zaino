@@ -1,8 +1,12 @@
 //! Pure Agent config Files mode view model (`DESIGN.md` §4.8, §12, §7).
 
-pub mod cache;
-pub mod frontmatter;
-pub mod markdown;
+pub(crate) mod cache;
+pub(crate) mod frontmatter;
+pub(crate) mod markdown;
+
+pub use cache::ParsedFile;
+pub use frontmatter::{FrontmatterError, FrontmatterRow, FrontmatterView};
+pub use markdown::{InlineSpan, ListMarker, MarkdownBlock, MarkdownDoc};
 
 use std::sync::Arc;
 
@@ -11,7 +15,7 @@ use zaino_protocol::{
     StoreEntrySummary,
 };
 
-use cache::{ParseCache, ParsedFile};
+use cache::ParseCache;
 
 /// One row in the Files mode file list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +30,10 @@ pub struct FileRow {
     pub approx_tokens: Option<usize>,
     /// Whether the generated native target has Drift.
     pub drifted: bool,
-    /// Absolute native target path when one exists.
+    /// Absolute native target path while the entry has Drift.
     pub native_path: Option<String>,
+    /// Whether the native target maps 1:1 to this Store file and can be adopted.
+    pub one_to_one: bool,
 }
 
 impl FileRow {
@@ -66,6 +72,8 @@ pub enum FilesAction {
     Regenerate,
     /// Adopt the native file into the Store.
     Adopt,
+    /// Open the selected Store file in the external editor.
+    OpenEditor,
 }
 
 /// Result message shown after a drift action.
@@ -150,10 +158,13 @@ impl FilesModel {
         if !self.entries.iter().any(|entry| entry.path == path) {
             return false;
         }
+        let changed = self.selected.as_deref() != Some(path);
         self.selected = Some(path.to_owned());
-        self.detail = None;
-        self.detail_status = LoadStatus::Loading;
-        self.action = ActionState::default();
+        if changed {
+            self.detail = None;
+            self.detail_status = LoadStatus::Loading;
+            self.action = ActionState::default();
+        }
         true
     }
 
@@ -163,6 +174,12 @@ impl FilesModel {
         self.detail = Some(Arc::clone(&parsed));
         self.detail_status = LoadStatus::Idle;
         parsed
+    }
+
+    /// Returns a parsed file already stored under `hash`, so callers can skip parsing.
+    #[must_use]
+    pub fn cached(&self, hash: &str) -> Option<Arc<ParsedFile>> {
+        self.cache.get(hash)
     }
 
     /// Stores an off-thread parse under `hash` and shows it in the detail pane.
@@ -278,7 +295,7 @@ impl FilesModel {
     pub fn adopt_params(&self) -> Option<ConfigAdoptParams> {
         let row = self.selected_row()?;
         let source_path = row.native_path.clone()?;
-        if !row.drifted {
+        if !row.drifted || !row.one_to_one {
             return None;
         }
         Some(ConfigAdoptParams {
@@ -286,6 +303,13 @@ impl FilesModel {
             store_path: row.path.clone(),
             overwrite: true,
         })
+    }
+
+    /// Short reason shown when Adopt is disabled for a drifted row.
+    #[must_use]
+    pub fn adopt_blocked_reason(&self) -> Option<&'static str> {
+        let row = self.selected_row()?;
+        (row.drifted && !row.one_to_one).then_some("Adopt is only available for 1:1 Store files.")
     }
 
     /// Returns the selected path that must reload after a `config.changed` notification.
@@ -313,12 +337,15 @@ impl From<StoreEntrySummary> for FileRow {
             approx_tokens: entry.approx_tokens,
             drifted: entry.drifted,
             native_path: entry.native_path,
+            one_to_one: entry.one_to_one,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use zaino_protocol::{
         ConfigAdoptParams, ConfigCategoryKind, ConfigListResult, ConfigRegenerateParams,
         StoreEntrySummary,
@@ -339,6 +366,7 @@ mod tests {
             approx_tokens: tokens,
             drifted,
             native_path: drifted.then(|| format!("/home/user/.claude/{path}")),
+            one_to_one: drifted,
         }
     }
 
@@ -420,6 +448,67 @@ mod tests {
                 overwrite: true,
             })
         );
+    }
+
+    #[test]
+    fn adopt_is_disabled_for_non_one_to_one_drift() {
+        let mut model = FilesModel::new();
+        let mut partial = entry("mcp/github.toml", ConfigCategoryKind::Mcp, None, true);
+        partial.native_path = Some("/home/user/.claude.json".to_owned());
+        partial.one_to_one = false;
+        model.set_entries_and_pick(list(vec![partial]));
+
+        assert_eq!(
+            model.regenerate_params(),
+            Some(ConfigRegenerateParams {
+                overwrite: vec!["/home/user/.claude.json".to_owned()],
+            })
+        );
+        assert!(model.adopt_params().is_none());
+        assert_eq!(
+            model.adopt_blocked_reason(),
+            Some("Adopt is only available for 1:1 Store files.")
+        );
+    }
+
+    #[test]
+    fn reselecting_the_same_path_keeps_the_busy_and_message_lifecycle() {
+        let mut model = FilesModel::new();
+        model.set_entries_and_pick(list(vec![
+            entry("rules/a.md", ConfigCategoryKind::Rules, None, true),
+            entry("rules/b.md", ConfigCategoryKind::Rules, None, true),
+        ]));
+        model.begin_action(FilesAction::Regenerate);
+        assert!(model.select("rules/a.md"));
+        assert_eq!(model.action().running, Some(FilesAction::Regenerate));
+
+        model.finish_action("Regenerated 1 file");
+        assert!(model.select("rules/a.md"));
+        assert_eq!(
+            model.action().message.as_deref(),
+            Some("Regenerated 1 file")
+        );
+
+        assert!(model.select("rules/b.md"));
+        assert!(model.action().running.is_none());
+        assert!(model.action().message.is_none());
+    }
+
+    #[test]
+    fn cached_parse_is_reused_without_parsing_again() {
+        let mut model = FilesModel::new();
+        model.set_entries_and_pick(list(vec![entry(
+            "rules/style.md",
+            ConfigCategoryKind::Rules,
+            None,
+            false,
+        )]));
+        let content = "---\nname: style\n---\n# Style\n";
+        let first = model.apply_content(content);
+        let hash = super::cache::content_hash(content);
+        let second = model.cached(&hash).expect("cached parse");
+
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]

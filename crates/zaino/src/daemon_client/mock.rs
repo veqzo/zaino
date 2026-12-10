@@ -77,31 +77,32 @@ impl MockDaemonClient {
     }
 
     /// Configures `initialize` to fail with `reason` (useful for testing Offline / Retry).
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_offline(&self, reason: Option<String>) {
-        if let Ok(mut guard) = self.fail_initialize.lock() {
-            *guard = reason;
-        }
+        *self.fail_initialize.lock().expect("mock lock") = reason;
     }
 
     /// Replaces the entries returned by `config.list`.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_config_entries(&self, entries: ConfigListResult) {
-        if let Ok(mut guard) = self.config_entries.lock() {
-            *guard = entries;
-        }
+        *self.config_entries.lock().expect("mock lock") = entries;
     }
 
     /// Sets the content returned by `config.read` for `path`.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_file_content(&self, path: impl Into<String>, content: impl Into<String>) {
-        if let Ok(mut guard) = self.config_contents.lock() {
-            let _ = guard.insert(path.into(), content.into());
-        }
+        drop(
+            self.config_contents
+                .lock()
+                .expect("mock lock")
+                .insert(path.into(), content.into()),
+        );
     }
 
     /// Replaces the result returned by `config.regenerate`.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_regenerate_result(&self, result: ConfigRegenerateResult) {
-        if let Ok(mut guard) = self.regenerate_result.lock() {
-            *guard = result;
-        }
+        *self.regenerate_result.lock().expect("mock lock") = result;
     }
 
     /// Returns every `config.adopt` call received so far.

@@ -109,6 +109,7 @@ pub fn parse_markdown(markdown: &str) -> MarkdownDoc {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
+                    flush_open(&mut doc, &mut open);
                     open = Some(OpenBlock::Heading {
                         level: heading_level(level),
                         spans: Vec::new(),
@@ -116,11 +117,13 @@ pub fn parse_markdown(markdown: &str) -> MarkdownDoc {
                 }
                 Tag::Paragraph => {
                     if !matches!(open, Some(OpenBlock::ListItem { .. })) {
+                        flush_open(&mut doc, &mut open);
                         open = Some(OpenBlock::Paragraph(Vec::new()));
                     }
                 }
                 Tag::List(start) => lists.push(ListState { next: start }),
                 Tag::Item => {
+                    flush_open(&mut doc, &mut open);
                     let marker = match lists.last_mut() {
                         Some(ListState { next: Some(number) }) => {
                             let marker = ListMarker::Ordered(*number);
@@ -135,6 +138,7 @@ pub fn parse_markdown(markdown: &str) -> MarkdownDoc {
                     });
                 }
                 Tag::CodeBlock(kind) => {
+                    flush_open(&mut doc, &mut open);
                     let language = match kind {
                         CodeBlockKind::Fenced(info) => {
                             let info = info.trim();
@@ -144,16 +148,38 @@ pub fn parse_markdown(markdown: &str) -> MarkdownDoc {
                     };
                     code = Some((language, String::new()));
                 }
+                Tag::HtmlBlock
+                | Tag::BlockQuote(_)
+                | Tag::Table(_)
+                | Tag::TableHead
+                | Tag::TableRow
+                | Tag::TableCell
+                | Tag::FootnoteDefinition(_)
+                | Tag::DefinitionList
+                | Tag::DefinitionListTitle
+                | Tag::DefinitionListDefinition => {
+                    flush_open(&mut doc, &mut open);
+                }
                 Tag::Emphasis => emphasis = emphasis.saturating_add(1),
                 Tag::Strong => strong = strong.saturating_add(1),
                 Tag::Link { dest_url, .. } => link = Some(dest_url.to_string()),
                 _ => {}
             },
             Event::End(tag) => match tag {
-                TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::Item => {
-                    if let Some(block) = open.take() {
-                        push_block(&mut doc, block);
-                    }
+                TagEnd::Heading(_)
+                | TagEnd::Paragraph
+                | TagEnd::Item
+                | TagEnd::HtmlBlock
+                | TagEnd::BlockQuote(_)
+                | TagEnd::Table
+                | TagEnd::TableHead
+                | TagEnd::TableRow
+                | TagEnd::TableCell
+                | TagEnd::FootnoteDefinition
+                | TagEnd::DefinitionList
+                | TagEnd::DefinitionListTitle
+                | TagEnd::DefinitionListDefinition => {
+                    flush_open(&mut doc, &mut open);
                 }
                 TagEnd::List(_) => {
                     lists.truncate(lists.len().saturating_sub(1));
@@ -287,6 +313,12 @@ fn append_span(open: &mut Option<OpenBlock>, span: InlineSpan) {
     spans.push(span);
 }
 
+fn flush_open(doc: &mut MarkdownDoc, open: &mut Option<OpenBlock>) {
+    if let Some(block) = open.take() {
+        push_block(doc, block);
+    }
+}
+
 fn push_block(doc: &mut MarkdownDoc, block: OpenBlock) {
     match block {
         OpenBlock::Heading { level, spans } if !spans.is_empty() => {
@@ -402,6 +434,32 @@ mod tests {
         assert!(matches!(doc.blocks[0], MarkdownBlock::Paragraph(_)));
         if let MarkdownBlock::Paragraph(spans) = &doc.blocks[0] {
             assert_eq!(text(spans).trim_end(), "<script>alert(1)</script>");
+        }
+    }
+
+    #[test]
+    fn nested_lists_keep_outer_text_and_inner_items() {
+        let doc = parse_markdown("- outer\n  - inner\n");
+        let items: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                MarkdownBlock::ListItem { spans, .. } => Some(text(spans)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items, ["outer", "inner"]);
+    }
+
+    #[test]
+    fn html_block_flushes_before_the_following_paragraph() {
+        let doc = parse_markdown("<div>\nraw\n</div>\n\nAfter\n");
+        assert_eq!(doc.blocks.len(), 2);
+        if let MarkdownBlock::Paragraph(spans) = &doc.blocks[0] {
+            assert!(text(spans).contains("<div>"));
+        }
+        if let MarkdownBlock::Paragraph(spans) = &doc.blocks[1] {
+            assert_eq!(text(spans).trim_end(), "After");
         }
     }
 

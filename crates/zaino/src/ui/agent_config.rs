@@ -193,13 +193,12 @@ impl AgentConfigFiles {
                     let content = result.content;
                     match tokio::task::spawn_blocking(move || {
                         let hash = content_hash(&content);
-                        let parsed = Arc::new(parse_file(&content));
-                        (hash, parsed)
+                        (content, hash)
                     })
                     .await
                     {
-                        Ok(parsed) => Ok(parsed),
-                        Err(err) => Err(format!("Failed to parse Store file: {err}")),
+                        Ok(pair) => Ok(pair),
+                        Err(err) => Err(format!("Failed to read Store file: {err}")),
                     }
                 }
                 Err(err) => Err(err.to_string()),
@@ -208,17 +207,53 @@ impl AgentConfigFiles {
 
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
+            drop(this.update(cx, |view, cx| match outcome {
+                Ok(Ok((content, hash))) => {
+                    if view.load_seq != seq {
+                        return;
+                    }
+                    if let Some(parsed) = view.model.cached(&hash) {
+                        drop(view.model.apply_parsed(hash, parsed));
+                        cx.notify();
+                        return;
+                    }
+                    view.parse_offthread(content, hash, seq, cx);
+                }
+                Ok(Err(reason)) => {
+                    if view.load_seq == seq {
+                        view.model.set_detail_status(LoadStatus::Error(reason));
+                        cx.notify();
+                    }
+                }
+                Err(err) => {
+                    if view.load_seq == seq {
+                        view.model.set_detail_status(LoadStatus::Error(format!(
+                            "Failed to read Store file: {err}"
+                        )));
+                        cx.notify();
+                    }
+                }
+            }));
+        })
+        .detach();
+    }
+
+    fn parse_offthread(&self, content: String, hash: String, seq: u64, cx: &mut Context<Self>) {
+        let task = self
+            .runtime
+            .spawn_blocking(move || (hash, Arc::new(parse_file(&content))));
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
             drop(this.update(cx, |view, cx| {
                 if view.load_seq != seq {
                     return;
                 }
                 match outcome {
-                    Ok(Ok((hash, parsed))) => {
+                    Ok((hash, parsed)) => {
                         drop(view.model.apply_parsed(hash, parsed));
                     }
-                    Ok(Err(reason)) => view.model.set_detail_status(LoadStatus::Error(reason)),
                     Err(err) => view.model.set_detail_status(LoadStatus::Error(format!(
-                        "Failed to read Store file: {err}"
+                        "Failed to parse Store file: {err}"
                     ))),
                 }
                 cx.notify();
@@ -236,6 +271,7 @@ impl AgentConfigFiles {
             cx.notify();
             return;
         };
+        let target = params.overwrite.first().cloned();
         self.model.begin_action(FilesAction::Regenerate);
         self.pixel_bar
             .update(cx, |bar, cx| bar.start(self.reduce_motion, cx));
@@ -248,22 +284,33 @@ impl AgentConfigFiles {
             drop(this.update(cx, |view, cx| {
                 match result {
                     Ok(Ok(report)) if report.entry_errors.is_empty() => {
-                        view.model.finish_action(format!(
-                            "Regenerated {} native file(s)",
-                            report.written_files.len()
-                        ));
-                        view.refresh_list(cx);
-                        if let Some(path) = view.model.selected_path().map(str::to_owned) {
-                            view.load_file(&path, cx);
+                        let wrote_target = target.as_ref().is_none_or(|target| {
+                            report.written_files.iter().any(|written| written == target)
+                        });
+                        if wrote_target {
+                            view.model.finish_action(format!(
+                                "Regenerated {} native file(s)",
+                                report.written_files.len()
+                            ));
+                        } else {
+                            view.pixel_bar.update(cx, PixelBar::reset);
+                            view.model
+                                .fail_action("Regenerate did not write the selected target");
                         }
                     }
                     Ok(Ok(report)) => {
+                        view.pixel_bar.update(cx, PixelBar::reset);
                         view.model.fail_action(report.entry_errors.join("; "));
                     }
-                    Ok(Err(err)) => view.model.fail_action(err.to_string()),
-                    Err(err) => view
-                        .model
-                        .fail_action(format!("Regenerate task failed: {err}")),
+                    Ok(Err(err)) => {
+                        view.pixel_bar.update(cx, PixelBar::reset);
+                        view.model.fail_action(err.to_string());
+                    }
+                    Err(err) => {
+                        view.pixel_bar.update(cx, PixelBar::reset);
+                        view.model
+                            .fail_action(format!("Regenerate task failed: {err}"));
+                    }
                 }
                 cx.notify();
             }));
@@ -294,10 +341,6 @@ impl AgentConfigFiles {
                             "Adopted into {} ({} bytes)",
                             report.store_path, report.bytes_written
                         ));
-                        view.refresh_list(cx);
-                        if let Some(path) = view.model.selected_path().map(str::to_owned) {
-                            view.load_file(&path, cx);
-                        }
                     }
                     Ok(Err(err)) => view.model.fail_action(err.to_string()),
                     Err(err) => view.model.fail_action(format!("Adopt task failed: {err}")),
@@ -318,14 +361,22 @@ impl AgentConfigFiles {
             cx.notify();
             return;
         };
+        self.model.begin_action(FilesAction::OpenEditor);
         let path = store_root.join(&row.path);
-        match open_in_editor(&path, None) {
-            Ok(()) => self
-                .model
-                .finish_action(format!("Opened {}", path.display())),
-            Err(err) => self.model.fail_action(err),
-        }
-        cx.notify();
+        let runtime = Arc::clone(&self.runtime);
+        let task = runtime.spawn_blocking(move || open_in_editor(&path, None));
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            drop(this.update(cx, |view, cx| {
+                match outcome {
+                    Ok(Ok(())) => view.model.finish_action("Opened in external editor"),
+                    Ok(Err(err)) => view.model.fail_action(err),
+                    Err(err) => view.model.fail_action(format!("Editor task failed: {err}")),
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
     }
 
     fn render_file_list(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -392,7 +443,25 @@ impl AgentConfigFiles {
         let tokens = row.token_label().unwrap_or_else(|| "≈?".to_owned());
         let subtitle = format!("{} · {tokens}", category_label(row.category));
 
-        let header = div()
+        let open_button = (row.category != ConfigCategoryKind::Mcp).then(|| {
+            div()
+                .id("open-in-editor")
+                .h(px(28.0))
+                .px(px(12.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(colors::BORDER.to_hsla())
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .text_color(colors::TEXT_2.to_hsla())
+                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .on_click(cx.listener(|view, _, _, cx| view.open_selected_in_editor(cx)))
+                .child("Open in editor")
+        });
+
+        let mut header = div()
             .flex()
             .items_start()
             .justify_between()
@@ -416,24 +485,10 @@ impl AgentConfigFiles {
                             .text_color(colors::TEXT_3.to_hsla())
                             .child(subtitle),
                     ),
-            )
-            .child(
-                div()
-                    .id("open-in-editor")
-                    .h(px(28.0))
-                    .px(px(12.0))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(colors::BORDER.to_hsla())
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(12.0))
-                    .text_color(colors::TEXT_2.to_hsla())
-                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                    .on_click(cx.listener(|view, _, _, cx| view.open_selected_in_editor(cx)))
-                    .child("Open in editor"),
             );
+        if let Some(open_button) = open_button {
+            header = header.child(open_button);
+        }
 
         let mut column = div()
             .max_w(px(720.0))
@@ -442,6 +497,22 @@ impl AgentConfigFiles {
             .flex_col()
             .gap(px(14.0))
             .child(header);
+
+        if let Some(error) = self.model.action().error.as_deref() {
+            column = column.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(colors::DANGER.to_hsla())
+                    .child(error.to_owned()),
+            );
+        } else if let Some(message) = self.model.action().message.as_deref() {
+            column = column.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(colors::SUCCESS.to_hsla())
+                    .child(message.to_owned()),
+            );
+        }
 
         if row.drifted {
             column = column.child(self.render_drift_card(row, cx));
@@ -492,22 +563,6 @@ impl AgentConfigFiles {
                     )),
             );
 
-        if let Some(message) = self.model.action().error.as_deref() {
-            card = card.child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(colors::DANGER.to_hsla())
-                    .child(message.to_owned()),
-            );
-        } else if let Some(message) = self.model.action().message.as_deref() {
-            card = card.child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(colors::SUCCESS.to_hsla())
-                    .child(message.to_owned()),
-            );
-        }
-
         let regenerate = action_button(
             "drift-regenerate",
             "Regenerate",
@@ -517,11 +572,11 @@ impl AgentConfigFiles {
         let adopt = action_button(
             "drift-adopt",
             "Adopt",
-            !running && row.native_path.is_some(),
+            !running && row.one_to_one,
             cx.listener(|view, _, _, cx| view.adopt(cx)),
         );
 
-        card.child(
+        card = card.child(
             div()
                 .flex()
                 .items_center()
@@ -529,7 +584,16 @@ impl AgentConfigFiles {
                 .child(regenerate)
                 .child(adopt)
                 .child(self.pixel_bar.clone()),
-        )
+        );
+        if let Some(reason) = self.model.adopt_blocked_reason() {
+            card = card.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .child(reason),
+            );
+        }
+        card
     }
 }
 
@@ -966,14 +1030,40 @@ fn is_allowed_url(url: &str) -> bool {
 
 /// Thin seam for "Open in editor". #70 owns `crate::editor` and swaps this body at merge.
 pub(crate) fn open_in_editor(path: &std::path::Path, _line: Option<u32>) -> Result<(), String> {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
+    const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .map_err(|_| "no external editor configured; set VISUAL or EDITOR".to_owned())?;
-    std::process::Command::new(editor.trim())
+    let mut child = Command::new(editor.trim())
         .arg(path)
         .spawn()
-        .map(drop)
-        .map_err(|err| format!("failed to open `{}`: {err}", path.display()))
+        .map_err(|err| format!("failed to open `{}`: {err}", path.display()))?;
+
+    let deadline = Instant::now() + LAUNCH_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "`{}` exited with {status} while opening `{}`",
+                    editor.trim(),
+                    path.display()
+                ));
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
+            Ok(None) => {
+                // The editor is running. Reap it in the background so no zombie remains.
+                std::thread::spawn(move || drop(child.wait()));
+                return Ok(());
+            }
+            Err(err) => return Err(format!("failed to wait for `{}`: {err}", editor.trim())),
+        }
+    }
 }
 
 fn section_label(label: &'static str) -> gpui::Div {

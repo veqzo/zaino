@@ -193,9 +193,12 @@ pub struct StoreEntrySummary {
     /// Whether a native target generated from this entry has Drift.
     #[serde(default)]
     pub drifted: bool,
-    /// Absolute native target path when this entry generated one.
+    /// Absolute native target path while this entry has Drift.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_path: Option<String>,
+    /// Whether the native target maps 1:1 to this Store file and can be adopted.
+    #[serde(default)]
+    pub one_to_one: bool,
 }
 
 /// Result returned by `config.list`.

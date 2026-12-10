@@ -501,7 +501,7 @@ async fn phase1_rpc_parity_and_live_notifications() {
     let adopted = send_rpc(
         &mut ws,
         7,
-        METHOD_CONFIG_ADOPT,
+        METHOD_CONFIG_IMPORT_FILE,
         Some(json!({
             "source_path": adopt_src.display().to_string(),
             "store_path": "rules/02-adopted.md",
@@ -619,6 +619,202 @@ async fn phase1_rpc_parity_and_live_notifications() {
         .find(|entry| entry["path"] == "rules/01-imported.md")
         .expect("imported rule entry");
     assert_eq!(clean_entry["drifted"], false);
+
+    // A drifted 1:1 topic rule can be adopted back into its Store file.
+    std::fs::write(
+        harness
+            .paths
+            .store_root()
+            .as_path()
+            .join("rules/04-topic.md"),
+        "---\nname: topic\ndescription: Topic rule\n---\n# Topic\nBody.\n",
+    )
+    .expect("write topic rule");
+    let regen_topic = send_rpc(&mut ws, 103, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("rpc");
+    assert!(regen_topic["result"]["machine"].is_string());
+    recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+        .await
+        .expect("notif");
+    let native_topic = harness.tmp.path().join(".claude/rules/04-topic.md");
+    assert!(native_topic.is_file(), "topic target exists");
+    std::fs::write(&native_topic, "# Drifted Topic\nEdited.\n").expect("drift topic rule");
+    let topic_list = send_rpc(
+        &mut ws,
+        104,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "rules"})),
+    )
+    .await
+    .expect("rpc");
+    let topic_entry = topic_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "rules/04-topic.md")
+        .expect("topic entry");
+    assert_eq!(topic_entry["drifted"], true);
+    assert_eq!(topic_entry["one_to_one"], true);
+
+    let adopted_topic = send_rpc(
+        &mut ws,
+        105,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_topic.display().to_string(),
+            "store_path": "rules/04-topic.md",
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(adopted_topic["result"]["store_path"], "rules/04-topic.md");
+    recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+        .await
+        .expect("notif");
+    let after_adopt = send_rpc(
+        &mut ws,
+        106,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "rules"})),
+    )
+    .await
+    .expect("rpc");
+    let after_entry = after_adopt["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "rules/04-topic.md")
+        .expect("topic entry");
+    assert_eq!(after_entry["drifted"], false);
+    let adopted_body = send_rpc(
+        &mut ws,
+        107,
+        METHOD_CONFIG_READ,
+        Some(json!({"path": "rules/04-topic.md"})),
+    )
+    .await
+    .expect("rpc");
+    assert!(
+        adopted_body["result"]["content"]
+            .as_str()
+            .expect("content")
+            .contains("# Drifted Topic")
+    );
+
+    // MCP and settings targets are partial JSON, so Adopt rejects them and writes nothing.
+    std::fs::create_dir_all(harness.paths.store_root().as_path().join("mcp"))
+        .expect("create mcp dir");
+    std::fs::write(
+        harness.paths.store_root().as_path().join("mcp/demo.toml"),
+        "command = \"npx\"\n",
+    )
+    .expect("write mcp");
+    send_rpc(&mut ws, 108, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("rpc");
+    recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+        .await
+        .expect("notif");
+    let native_mcp = harness.tmp.path().join(".claude.json");
+    let mut mcp_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&native_mcp).expect("read claude json"))
+            .expect("parse claude json");
+    mcp_json["mcpServers"]["demo"]["command"] = json!("other");
+    std::fs::write(&native_mcp, mcp_json.to_string()).expect("drift mcp");
+    let mcp_list = send_rpc(
+        &mut ws,
+        109,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "mcp"})),
+    )
+    .await
+    .expect("rpc");
+    let mcp_entry = mcp_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "mcp/demo.toml")
+        .expect("mcp entry");
+    assert_eq!(mcp_entry["drifted"], true);
+    assert_eq!(mcp_entry["one_to_one"], false);
+    let rejected_mcp = send_rpc(
+        &mut ws,
+        110,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_mcp.display().to_string(),
+            "store_path": "mcp/demo.toml",
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(rejected_mcp["error"]["code"], INVALID_PARAMS);
+    assert_eq!(
+        std::fs::read_to_string(harness.paths.store_root().as_path().join("mcp/demo.toml"))
+            .expect("read mcp store file"),
+        "command = \"npx\"\n"
+    );
+
+    std::fs::write(
+        harness.paths.store_root().as_path().join("settings.toml"),
+        "default_policy = \"standard-dev\"\n",
+    )
+    .expect("write settings");
+    send_rpc(&mut ws, 111, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("rpc");
+    recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+        .await
+        .expect("notif");
+    let native_settings = harness.tmp.path().join(".claude/settings.json");
+    std::fs::write(&native_settings, "{\"permissions\":{\"allow\":[]}}\n").expect("drift settings");
+    let settings_list = send_rpc(
+        &mut ws,
+        112,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "settings"})),
+    )
+    .await
+    .expect("rpc");
+    let settings_entry = settings_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "settings.toml")
+        .expect("settings entry");
+    assert_eq!(settings_entry["drifted"], true);
+    assert_eq!(settings_entry["one_to_one"], false);
+    let rejected_settings = send_rpc(
+        &mut ws,
+        113,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_settings.display().to_string(),
+            "store_path": "settings.toml",
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(rejected_settings["error"]["code"], INVALID_PARAMS);
+    assert_eq!(
+        std::fs::read_to_string(harness.paths.store_root().as_path().join("settings.toml"))
+            .expect("read settings store file"),
+        "default_policy = \"standard-dev\"\n"
+    );
+
+    let relative_overwrite = send_rpc(
+        &mut ws,
+        114,
+        METHOD_CONFIG_REGENERATE,
+        Some(json!({"overwrite": ["relative-native.md"]})),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(relative_overwrite["error"]["code"], INVALID_PARAMS);
 
     // effective.compute
     let eff = send_rpc(

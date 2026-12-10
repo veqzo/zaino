@@ -56,6 +56,7 @@ async fn files_view_model_uses_mock_daemon_client_for_list_read_and_drift_action
                 approx_tokens: Some(42),
                 drifted: true,
                 native_path: Some("/home/user/.claude/rules/style.md".to_owned()),
+                one_to_one: true,
             },
             StoreEntrySummary {
                 path: "settings.toml".to_owned(),
@@ -64,6 +65,7 @@ async fn files_view_model_uses_mock_daemon_client_for_list_read_and_drift_action
                 approx_tokens: None,
                 drifted: false,
                 native_path: None,
+                one_to_one: false,
             },
         ],
     });

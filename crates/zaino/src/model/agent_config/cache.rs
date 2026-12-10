@@ -53,12 +53,6 @@ pub struct ParseCache {
 }
 
 impl ParseCache {
-    /// Creates an empty cache.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Returns the parsed file for `content`, parsing and caching it on the first request.
     pub fn get_or_parse(&mut self, content: &str) -> Arc<ParsedFile> {
         let key = content_hash(content);
@@ -86,15 +80,10 @@ impl ParseCache {
     }
 
     /// Returns the number of cached parsed files.
+    #[cfg(test)]
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    /// Returns `true` when nothing has been parsed yet.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 }
 
@@ -106,7 +95,7 @@ mod tests {
 
     #[test]
     fn cache_reuses_the_parse_for_identical_content() {
-        let mut cache = ParseCache::new();
+        let mut cache = ParseCache::default();
         let first = cache.get_or_parse("---\nname: x\n---\n# Body\n");
         let second = cache.get_or_parse("---\nname: x\n---\n# Body\n");
 
@@ -117,7 +106,7 @@ mod tests {
 
     #[test]
     fn cache_parses_changed_content_again() {
-        let mut cache = ParseCache::new();
+        let mut cache = ParseCache::default();
         let first = cache.get_or_parse("one");
         let second = cache.get_or_parse("two");
 

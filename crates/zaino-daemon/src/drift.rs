@@ -176,10 +176,17 @@ pub(crate) enum PlannedPatchDecision {
 /// `InSync`, `Drifted`, or `Unmanaged`.
 pub fn detect_drift(paths: &DaemonPaths) -> Result<DriftReport, DriftError> {
     let manifest = load_manifest(&paths.state_manifest_path())?;
+    detect_drift_with_manifest(paths, manifest.as_ref())
+}
+
+fn detect_drift_with_manifest(
+    paths: &DaemonPaths,
+    manifest: Option<&StateManifest>,
+) -> Result<DriftReport, DriftError> {
     let mut report = DriftReport::default();
     let mut tracked_canonical = BTreeSet::new();
 
-    if let Some(manifest) = &manifest {
+    if let Some(manifest) = manifest {
         for (path, entry) in &manifest.entries {
             if let Some(canon) = canonicalize_if_exists(path)? {
                 tracked_canonical.insert(canon);
@@ -195,7 +202,7 @@ pub fn detect_drift(paths: &DaemonPaths) -> Result<DriftReport, DriftError> {
 
     let native_files = collect_existing_native_files(paths.home_dir())?;
     for native_path in native_files {
-        let is_tracked_lexical = manifest.as_ref().is_some_and(|m| {
+        let is_tracked_lexical = manifest.is_some_and(|m| {
             m.entries
                 .keys()
                 .any(|tracked| paths_lexically_equal(tracked, &native_path))
@@ -223,17 +230,28 @@ pub fn detect_drift(paths: &DaemonPaths) -> Result<DriftReport, DriftError> {
     Ok(report)
 }
 
-/// Maps each Store-relative path with Drift to the native target path that drifted.
+/// One Store-relative file with Drift and whether its native target can be adopted 1:1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriftedStoreTarget {
+    /// Native file that drifted.
+    pub native_path: PathBuf,
+    /// `true` when one Store file maps to this native file without concatenation or partial JSON.
+    pub one_to_one: bool,
+}
+
+/// Maps each Store-relative path with Drift to its native target and Adopt capability.
 ///
 /// Root rule concatenation and partial JSON files can map several Store entries to one native
 /// file, so each Store path keeps the first native target found. Returns an empty map when no
 /// tracked native file has Drift.
-pub fn drifted_store_targets(paths: &DaemonPaths) -> Result<BTreeMap<String, PathBuf>, DriftError> {
-    let report = detect_drift(paths)?;
+pub fn drifted_store_targets(
+    paths: &DaemonPaths,
+) -> Result<BTreeMap<String, DriftedStoreTarget>, DriftError> {
+    let manifest = load_manifest(&paths.state_manifest_path())?;
+    let report = detect_drift_with_manifest(paths, manifest.as_ref())?;
     if report.drifted.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let manifest = load_manifest(&paths.state_manifest_path())?;
     let Some(manifest) = manifest else {
         return Ok(BTreeMap::new());
     };
@@ -247,22 +265,53 @@ pub fn drifted_store_targets(paths: &DaemonPaths) -> Result<BTreeMap<String, Pat
         else {
             continue;
         };
+        let one_to_one = is_one_to_one_target(paths, &status.path, entry)?;
         for source in &entry.sources {
             targets
                 .entry(source.clone())
-                .or_insert_with(|| status.path.clone());
+                .or_insert_with(|| DriftedStoreTarget {
+                    native_path: status.path.clone(),
+                    one_to_one,
+                });
         }
         if let Some(sub_entries) = &entry.owned_sub_entries {
             for entries in sub_entries.values() {
                 for sub_entry in entries.values() {
                     targets
                         .entry(sub_entry.store_path.clone())
-                        .or_insert_with(|| status.path.clone());
+                        .or_insert_with(|| DriftedStoreTarget {
+                            native_path: status.path.clone(),
+                            one_to_one,
+                        });
                 }
             }
         }
     }
     Ok(targets)
+}
+
+pub(crate) fn is_one_to_one_target(
+    paths: &DaemonPaths,
+    native_path: &Path,
+    entry: &ManifestEntry,
+) -> Result<bool, DriftError> {
+    if entry.is_partial_json() || entry.sources.len() != 1 {
+        return Ok(false);
+    }
+    let canonical_home =
+        canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
+    let Some(kind) = classify_native_path(&canonical_home, native_path) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        kind,
+        NativeTargetKind::ClaudeTopicRule { .. }
+            | NativeTargetKind::ClaudeSkill { .. }
+            | NativeTargetKind::ClaudeCommand { .. }
+            | NativeTargetKind::ClaudeAgent { .. }
+            | NativeTargetKind::AgyTopicRule { .. }
+            | NativeTargetKind::AgySkill { .. }
+    ))
 }
 
 pub(crate) fn check_planned_file(

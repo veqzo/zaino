@@ -15,7 +15,8 @@ use tokio::sync::oneshot;
 use crate::daemon_client::DaemonClient;
 use crate::editor;
 use crate::model::{
-    ClientSettings, EditorPreset, SettingsField, SettingsViewModel, client_settings_path,
+    ClientSaveQueue, ClientSettings, EditorPreset, SaveFinish, SaveStart, SettingsField,
+    SettingsViewModel, client_settings_path,
 };
 use crate::theme::{colors, layout};
 
@@ -85,9 +86,7 @@ pub(crate) struct SettingsPage {
     settings_path: Option<PathBuf>,
     client_settings_writable: bool,
     busy: bool,
-    save_sequence: u64,
-    save_in_flight: bool,
-    pending_settings: Option<ClientSettings>,
+    save_queue: ClientSaveQueue,
 }
 
 impl SettingsPage {
@@ -102,9 +101,7 @@ impl SettingsPage {
             settings_path,
             client_settings_writable: false,
             busy: false,
-            save_sequence: 0,
-            save_in_flight: false,
-            pending_settings: None,
+            save_queue: ClientSaveQueue::default(),
         };
         page.load_client_settings(cx);
         page
@@ -176,24 +173,16 @@ impl SettingsPage {
             cx.notify();
             return;
         };
-        let settings = self.model.client_settings().clone();
-        self.save_sequence = self.save_sequence.wrapping_add(1);
-        let generation = self.save_sequence;
-        if self.save_in_flight {
-            self.pending_settings = Some(settings);
-            return;
+        match self.save_queue.request(path) {
+            SaveStart::Queued => {}
+            SaveStart::Start { generation, path } => {
+                self.start_client_save(generation, path, cx);
+            }
         }
-        self.start_client_save(generation, settings, path, cx);
     }
 
-    fn start_client_save(
-        &mut self,
-        generation: u64,
-        settings: ClientSettings,
-        path: PathBuf,
-        cx: &mut Context<Self>,
-    ) {
-        self.save_in_flight = true;
+    fn start_client_save(&mut self, generation: u64, path: PathBuf, cx: &mut Context<Self>) {
+        let settings = self.model.client_settings().clone();
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
             let result = tokio::task::spawn_blocking(move || settings.save_to_path(&path))
@@ -208,25 +197,27 @@ impl SettingsPage {
                 Err(_) => Err("Client settings task stopped unexpectedly".to_owned()),
             };
             drop(this.update(cx, |page, cx| {
-                page.save_in_flight = false;
-                if generation == page.save_sequence {
-                    if let Err(error) = result {
+                let (superseded, next) = match page.save_queue.finish(generation) {
+                    SaveFinish::Idle { superseded } => (superseded, None),
+                    SaveFinish::StartNext {
+                        generation,
+                        path,
+                        superseded,
+                    } => (superseded, Some((generation, path))),
+                };
+                if let Err(error) = result {
+                    if superseded {
+                        tracing::warn!(error, "superseded Client settings save failed");
+                    } else {
                         tracing::warn!(error, "failed to save Client settings");
                         page.model.set_error(error.clone());
                         Self::emit_toast(format!("Client settings: {error}"), true, cx);
                     }
-                    cx.notify();
                 }
-                if let Some(next) = page.pending_settings.take() {
-                    page.save_sequence = page.save_sequence.wrapping_add(1);
-                    let next_generation = page.save_sequence;
-                    let Some(path) = page.settings_path.clone() else {
-                        page.model
-                            .set_error("could not resolve the Client settings directory");
-                        cx.notify();
-                        return;
-                    };
-                    page.start_client_save(next_generation, next, path, cx);
+                if let Some((generation, path)) = next {
+                    page.start_client_save(generation, path, cx);
+                } else {
+                    cx.notify();
                 }
             }));
         })
@@ -234,14 +225,13 @@ impl SettingsPage {
     }
 
     fn schedule_client_save(&mut self, cx: &mut Context<Self>) {
-        self.save_sequence = self.save_sequence.wrapping_add(1);
-        let generation = self.save_sequence;
+        let generation = self.save_queue.next_debounce();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(400))
                 .await;
             drop(this.update(cx, |page, cx| {
-                if page.save_sequence == generation {
+                if page.save_queue.is_current_debounce(generation) {
                     page.persist_client_settings(cx);
                 }
             }));
@@ -490,11 +480,7 @@ impl SettingsPage {
                 .key_char
                 .as_deref()
                 .and_then(|text| text.chars().next())
-                .filter(|_| {
-                    !event.keystroke.modifiers.control
-                        && !event.keystroke.modifiers.platform
-                        && !event.keystroke.modifiers.alt
-                })
+                .filter(|_| crate::ui::text_input::is_text_keystroke(&event.keystroke))
                 .map(|ch| {
                     self.model.push_char(field, ch);
                 })

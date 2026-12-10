@@ -124,18 +124,32 @@ impl ClientSettings {
         }
         let raw = serde_json::to_string_pretty(self).map_err(ClientSettingsError::Serialize)?;
         let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, raw).map_err(|source| ClientSettingsError::Write {
-            path: temporary.clone(),
-            source,
-        })?;
-        if let Err(source) = std::fs::rename(&temporary, path) {
+        if let Err(source) = std::fs::write(&temporary, raw) {
             drop(std::fs::remove_file(&temporary));
             return Err(ClientSettingsError::Write {
-                path: path.to_path_buf(),
+                path: temporary,
                 source,
             });
         }
-        Ok(())
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(&temporary, path) {
+                Ok(()) => return Ok(()),
+                Err(source)
+                    if source.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(source) => {
+                    drop(std::fs::remove_file(&temporary));
+                    return Err(ClientSettingsError::Write {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -208,6 +222,92 @@ struct DaemonDraft {
     search_roots: Vec<String>,
 }
 
+/// Result of requesting a per-device Client settings save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SaveStart {
+    /// Start writing immediately.
+    Start {
+        /// Generation of this save.
+        generation: u64,
+        /// Resolved settings path.
+        path: PathBuf,
+    },
+    /// Another save is in flight; the latest request replaces any older queued request.
+    Queued,
+}
+
+/// Result of finishing a per-device Client settings save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SaveFinish {
+    /// Start the queued save next.
+    StartNext {
+        /// Generation of the queued save.
+        generation: u64,
+        /// Resolved settings path.
+        path: PathBuf,
+        /// Whether the finished save was superseded by a newer request.
+        superseded: bool,
+    },
+    /// No save is queued.
+    Idle {
+        /// Whether the finished save was superseded by a newer request.
+        superseded: bool,
+    },
+}
+
+/// Pure save queue and debounce state for per-device Client settings.
+#[derive(Debug, Default)]
+pub(crate) struct ClientSaveQueue {
+    debounce: u64,
+    sequence: u64,
+    in_flight: bool,
+    queued_path: Option<PathBuf>,
+}
+
+impl ClientSaveQueue {
+    /// Advances the debounce counter and returns the new generation.
+    pub fn next_debounce(&mut self) -> u64 {
+        self.debounce = self.debounce.wrapping_add(1);
+        self.debounce
+    }
+
+    /// Returns whether `generation` is still the newest debounce generation.
+    pub const fn is_current_debounce(&self, generation: u64) -> bool {
+        self.debounce == generation
+    }
+
+    /// Requests a save, queueing it when another save is in flight.
+    pub fn request(&mut self, path: PathBuf) -> SaveStart {
+        self.sequence = self.sequence.wrapping_add(1);
+        if self.in_flight {
+            self.queued_path = Some(path);
+            return SaveStart::Queued;
+        }
+        self.in_flight = true;
+        SaveStart::Start {
+            generation: self.sequence,
+            path,
+        }
+    }
+
+    /// Marks a save finished and reports whether the queued save should start.
+    pub fn finish(&mut self, generation: u64) -> SaveFinish {
+        self.in_flight = false;
+        let superseded = generation != self.sequence;
+        if let Some(path) = self.queued_path.take() {
+            self.sequence = self.sequence.wrapping_add(1);
+            self.in_flight = true;
+            SaveFinish::StartNext {
+                generation: self.sequence,
+                path,
+                superseded,
+            }
+        } else {
+            SaveFinish::Idle { superseded }
+        }
+    }
+}
+
 /// Live draft captured when a `settings.update` request starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SettingsDraft {
@@ -263,14 +363,31 @@ impl SettingsViewModel {
         self.daemon = Some(status);
     }
     /// Applies a `settings.get` or `settings.update` payload and resets the dirty baseline.
+    /// Applies a `settings.get` payload by replacing all drafts.
+    #[cfg(test)]
     pub fn apply_settings(&mut self, settings: &SettingsGetResult) {
-        self.machine = settings.machine.clone().unwrap_or_default();
-        self.remote = settings.remote.clone().unwrap_or_default();
-        self.search_roots.clone_from(&settings.search_roots);
+        self.apply_server_settings(settings, false);
+    }
+
+    fn apply_server_settings(&mut self, settings: &SettingsGetResult, keep_changes: bool) {
+        let server_machine = settings.machine.clone().unwrap_or_default();
+        let server_remote = settings.remote.clone().unwrap_or_default();
+        let machine_changed = keep_changes && self.machine.trim() != self.saved.machine;
+        let remote_changed = keep_changes && self.remote.trim() != self.saved.remote;
+        let roots_changed = keep_changes && self.search_roots != self.saved.search_roots;
+        if !machine_changed {
+            self.machine.clone_from(&server_machine);
+        }
+        if !remote_changed {
+            self.remote.clone_from(&server_remote);
+        }
+        if !roots_changed {
+            self.search_roots.clone_from(&settings.search_roots);
+        }
         self.saved = DaemonDraft {
-            machine: self.machine.clone(),
-            remote: self.remote.clone(),
-            search_roots: self.search_roots.clone(),
+            machine: server_machine,
+            remote: server_remote,
+            search_roots: settings.search_roots.clone(),
         };
     }
 
@@ -291,7 +408,7 @@ impl SettingsViewModel {
     /// Applies one result from [`Self::fetch`].
     pub fn apply_snapshot(&mut self, snapshot: SettingsSnapshot) {
         self.apply_daemon_status(snapshot.daemon);
-        self.apply_settings(&snapshot.settings);
+        self.apply_server_settings(&snapshot.settings, true);
         self.apply_sync_status(snapshot.sync);
         self.error = None;
     }
@@ -834,5 +951,61 @@ mod tests {
         assert!(model.reduce_motion());
         assert_eq!(model.editor_preset(), EditorPreset::Zed);
         assert_eq!(model.machine(), "laptop");
+    }
+
+    #[test]
+    fn load_snapshot_keeps_user_changed_fields_and_updates_their_saved_value() {
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.apply_settings(&settings_get());
+        model.set_machine("desktop");
+
+        model.apply_snapshot(super::SettingsSnapshot {
+            daemon: daemon_status(),
+            settings: settings_get(),
+            sync: SyncStatusResult {
+                initialized: true,
+                remote: Some("git@example.com:zaino.git".to_owned()),
+                branch: Some("main".to_owned()),
+                dirty: false,
+                ahead: 0,
+                behind: 0,
+                state: "idle".to_owned(),
+            },
+        });
+
+        assert_eq!(model.machine(), "desktop");
+        assert!(model.daemon_fields_dirty());
+    }
+
+    #[test]
+    fn client_save_queue_serializes_in_flight_queued_and_debounced_saves() {
+        let mut queue = super::ClientSaveQueue::default();
+        let first_debounce = queue.next_debounce();
+        let second_debounce = queue.next_debounce();
+        assert!(!queue.is_current_debounce(first_debounce));
+        assert!(queue.is_current_debounce(second_debounce));
+
+        let path = std::path::PathBuf::from("/tmp/client-settings.json");
+        assert_eq!(
+            queue.request(path.clone()),
+            super::SaveStart::Start {
+                generation: 1,
+                path: path.clone()
+            }
+        );
+        assert_eq!(queue.request(path.clone()), super::SaveStart::Queued);
+
+        assert_eq!(
+            queue.finish(1),
+            super::SaveFinish::StartNext {
+                generation: 3,
+                path: path.clone(),
+                superseded: true
+            }
+        );
+        assert_eq!(
+            queue.finish(3),
+            super::SaveFinish::Idle { superseded: false }
+        );
     }
 }

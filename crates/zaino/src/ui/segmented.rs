@@ -8,6 +8,11 @@ use gpui::{Div, Styled as _, div, px};
 use crate::motion::Tween;
 use crate::theme::colors;
 
+/// Height of one segmented cell and its highlight.
+pub(crate) const SEGMENT_HEIGHT: f32 = 28.0;
+/// Corner radius of a segmented cell and its highlight.
+pub(crate) const SEGMENT_RADIUS: f32 = 7.0;
+
 const HIGHLIGHT_DURATION: Duration = Duration::from_millis(200);
 const STACKED_BAR_DURATION: Duration = Duration::from_millis(260);
 
@@ -20,16 +25,9 @@ pub(crate) struct SegmentSpan {
     pub width: f32,
 }
 
-/// Returns the span of `index` in `widths`, clamped to the last segment.
+/// Returns the span of `index` in `widths`.
 #[must_use]
-pub(crate) fn segment_span(widths: &[f32], index: usize) -> SegmentSpan {
-    if widths.is_empty() {
-        return SegmentSpan {
-            left: 0.0,
-            width: 0.0,
-        };
-    }
-    let index = index.min(widths.len() - 1);
+pub(crate) fn segment_span<const N: usize>(widths: &[f32; N], index: usize) -> SegmentSpan {
     let left = widths[..index].iter().sum();
     SegmentSpan {
         left,
@@ -37,16 +35,33 @@ pub(crate) fn segment_span(widths: &[f32], index: usize) -> SegmentSpan {
     }
 }
 
+/// Turns token counts into the width fractions of a stacked bar.
+///
+/// All fractions are zero when the total is zero.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "token counts are small enough for the bar animation"
+)]
+pub(crate) fn segment_fractions<const N: usize>(tokens: [usize; N]) -> [f32; N] {
+    let total: usize = tokens.iter().sum();
+    if total == 0 {
+        return [0.0; N];
+    }
+    let total = total as f32;
+    tokens.map(|count| count as f32 / total)
+}
+
 /// Renders the sliding highlight behind the cells of a segmented track.
 #[must_use]
-pub(crate) fn highlight_overlay(span: SegmentSpan, height: f32) -> Div {
+pub(crate) fn highlight_overlay(span: SegmentSpan) -> Div {
     div()
         .absolute()
         .left(px(span.left))
         .top(px(0.0))
         .w(px(span.width))
-        .h(px(height))
-        .rounded(px(7.0))
+        .h(px(SEGMENT_HEIGHT))
+        .rounded(px(SEGMENT_RADIUS))
         .bg(colors::BG_SEGMENT.to_hsla())
 }
 
@@ -60,7 +75,11 @@ pub(crate) struct SlidingHighlight {
 impl SlidingHighlight {
     /// Creates a settled highlight on `index`.
     #[must_use]
-    pub(crate) fn new(widths: &[f32], index: usize, reduce_motion: bool) -> Self {
+    pub(crate) fn new<const N: usize>(
+        widths: &[f32; N],
+        index: usize,
+        reduce_motion: bool,
+    ) -> Self {
         let span = segment_span(widths, index);
         Self {
             left: Tween::settled(span.left, HIGHLIGHT_DURATION, reduce_motion),
@@ -74,13 +93,13 @@ impl SlidingHighlight {
         self.width.set_reduce_motion(reduce_motion);
     }
 
-    /// Moves the highlight toward `index` at `Instant::now()`.
-    pub(crate) fn retarget(&mut self, widths: &[f32], index: usize) {
-        self.retarget_at(widths, index, Instant::now());
-    }
-
     /// Moves the highlight toward `index` from its current value at `now`.
-    pub(crate) fn retarget_at(&mut self, widths: &[f32], index: usize, now: Instant) {
+    pub(crate) fn retarget_at<const N: usize>(
+        &mut self,
+        widths: &[f32; N],
+        index: usize,
+        now: Instant,
+    ) {
         let span = segment_span(widths, index);
         self.left.retarget_at(span.left, now);
         self.width.retarget_at(span.width, now);
@@ -92,12 +111,6 @@ impl SlidingHighlight {
         self.left.active_at(now) || self.width.active_at(now)
     }
 
-    /// Returns `true` while either axis is still animating.
-    #[must_use]
-    pub(crate) fn active(&self) -> bool {
-        self.active_at(Instant::now())
-    }
-
     /// Current highlight span at `now`.
     #[must_use]
     pub(crate) fn span_at(&self, now: Instant) -> SegmentSpan {
@@ -105,12 +118,6 @@ impl SlidingHighlight {
             left: self.left.value_at(now),
             width: self.width.value_at(now),
         }
-    }
-
-    /// Current highlight span.
-    #[must_use]
-    pub(crate) fn span(&self) -> SegmentSpan {
-        self.span_at(Instant::now())
     }
 }
 
@@ -136,11 +143,6 @@ impl<const N: usize> StackedBar<N> {
         }
     }
 
-    /// Moves every segment toward `targets` at `Instant::now()`.
-    pub(crate) fn retarget(&mut self, targets: [f32; N]) {
-        self.retarget_at(targets, Instant::now());
-    }
-
     /// Moves every segment toward `targets` from its current value at `now`.
     pub(crate) fn retarget_at(&mut self, targets: [f32; N], now: Instant) {
         for (segment, target) in self.segments.iter_mut().zip(targets) {
@@ -154,22 +156,10 @@ impl<const N: usize> StackedBar<N> {
         self.segments.iter().any(|segment| segment.active_at(now))
     }
 
-    /// Returns `true` while any segment is still animating.
-    #[must_use]
-    pub(crate) fn active(&self) -> bool {
-        self.active_at(Instant::now())
-    }
-
     /// Current segment values at `now`.
     #[must_use]
     pub(crate) fn values_at(&self, now: Instant) -> [f32; N] {
         self.segments.map(|segment| segment.value_at(now))
-    }
-
-    /// Current segment values.
-    #[must_use]
-    pub(crate) fn values(&self) -> [f32; N] {
-        self.values_at(Instant::now())
     }
 }
 
@@ -177,7 +167,7 @@ impl<const N: usize> StackedBar<N> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{SegmentSpan, SlidingHighlight, StackedBar, segment_span};
+    use super::{SegmentSpan, SlidingHighlight, StackedBar, segment_fractions, segment_span};
 
     const HIGHLIGHT: Duration = Duration::from_millis(200);
     const STACKED_BAR: Duration = Duration::from_millis(260);
@@ -195,12 +185,25 @@ mod tests {
     }
 
     #[test]
-    fn segment_span_accumulates_widths_and_clamps_the_index() {
+    fn segment_span_accumulates_widths() {
         let widths = [80.0, 120.0];
         assert_span(segment_span(&widths, 0), 0.0, 80.0);
         assert_span(segment_span(&widths, 1), 80.0, 120.0);
-        assert_span(segment_span(&widths, 9), 80.0, 120.0);
-        assert_span(segment_span(&[], 0), 0.0, 0.0);
+    }
+
+    #[test]
+    fn segment_fractions_use_the_total_and_zero_for_an_empty_bar() {
+        let fractions = segment_fractions([300, 100, 0, 0]);
+        assert_close(fractions[0], 0.75);
+        assert_close(fractions[1], 0.25);
+        assert_close(fractions[2], 0.0);
+        assert_close(fractions[3], 0.0);
+
+        let empty = segment_fractions([0, 0, 0, 0]);
+        assert_close(empty[0], 0.0);
+        assert_close(empty[1], 0.0);
+        assert_close(empty[2], 0.0);
+        assert_close(empty[3], 0.0);
     }
 
     #[test]
@@ -232,42 +235,73 @@ mod tests {
     }
 
     #[test]
+    fn sliding_highlight_reduce_motion_mid_flight_jumps_to_the_target() {
+        let t0 = Instant::now();
+        let widths = [80.0, 120.0];
+        let mut highlight = SlidingHighlight::new(&widths, 0, false);
+        highlight.retarget_at(&widths, 1, t0);
+        assert!(highlight.active_at(t0));
+
+        highlight.set_reduce_motion(true);
+
+        assert!(!highlight.active_at(t0));
+        assert_span(highlight.span_at(t0), 80.0, 120.0);
+    }
+
+    #[test]
     fn stacked_bar_tweens_each_segment_and_shrinks_to_zero() {
         let t0 = Instant::now();
         let mut bar = StackedBar::<4>::new(false);
-        bar.retarget_at([100.0, 0.0, 50.0, 0.0], t0);
+        bar.retarget_at([0.5, 0.0, 0.5, 0.0], t0);
 
         let start = bar.values_at(t0);
         assert_close(start[0], 0.0);
         assert_close(start[2], 0.0);
 
         let mid = bar.values_at(t0 + STACKED_BAR / 2);
-        assert_close(mid[0], 96.875);
+        assert_close(mid[0], 0.484_375);
         assert_close(mid[1], 0.0);
-        assert_close(mid[2], 48.4375);
+        assert_close(mid[2], 0.484_375);
 
         assert!(!bar.active_at(t0 + STACKED_BAR));
         let end = bar.values_at(t0 + STACKED_BAR);
-        assert_close(end[0], 100.0);
-        assert_close(end[2], 50.0);
+        assert_close(end[0], 0.5);
+        assert_close(end[2], 0.5);
 
         bar.retarget_at([0.0; 4], t0 + STACKED_BAR);
         let shrink = bar.values_at(t0 + STACKED_BAR + STACKED_BAR / 2);
-        assert_close(shrink[0], 3.125);
-        assert_close(shrink[2], 1.5625);
+        assert_close(shrink[0], 0.015_625);
+        assert_close(shrink[2], 0.015_625);
     }
 
     #[test]
     fn stacked_bar_reduce_motion_jumps_to_the_target() {
         let t0 = Instant::now();
         let mut bar = StackedBar::<4>::new(true);
-        bar.retarget_at([10.0, 20.0, 30.0, 40.0], t0);
+        bar.retarget_at([0.1, 0.2, 0.3, 0.4], t0);
 
         assert!(!bar.active_at(t0));
         let values = bar.values_at(t0);
-        assert_close(values[0], 10.0);
-        assert_close(values[1], 20.0);
-        assert_close(values[2], 30.0);
-        assert_close(values[3], 40.0);
+        assert_close(values[0], 0.1);
+        assert_close(values[1], 0.2);
+        assert_close(values[2], 0.3);
+        assert_close(values[3], 0.4);
+    }
+
+    #[test]
+    fn stacked_bar_reduce_motion_mid_flight_jumps_to_the_target() {
+        let t0 = Instant::now();
+        let mut bar = StackedBar::<4>::new(false);
+        bar.retarget_at([0.1, 0.2, 0.3, 0.4], t0);
+        assert!(bar.active_at(t0));
+
+        bar.set_reduce_motion(true);
+
+        assert!(!bar.active_at(t0));
+        let values = bar.values_at(t0);
+        assert_close(values[0], 0.1);
+        assert_close(values[1], 0.2);
+        assert_close(values[2], 0.3);
+        assert_close(values[3], 0.4);
     }
 }

@@ -16,6 +16,9 @@ use super::agent_config::LoadStatus;
 /// Maximum number of directory suggestions shown in the autocomplete popover.
 pub const SUGGESTION_LIMIT: usize = 7;
 
+/// Number of category buckets in the Effective stacked bar.
+pub const BAR_SEGMENTS: usize = 4;
+
 /// One selectable Role in the Role dropdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleChoice {
@@ -404,7 +407,7 @@ impl EffectiveModel {
 
     /// `At start` token sums for the stacked bar and legend.
     #[must_use]
-    pub fn category_totals(&self) -> Vec<CategoryTotal> {
+    pub fn category_totals(&self) -> [CategoryTotal; BAR_SEGMENTS] {
         let mut totals = [
             CategoryTotal {
                 category: BarCategory::Skills,
@@ -432,7 +435,7 @@ impl EffectiveModel {
             };
             total.tokens = total.tokens.saturating_add(row_tokens(row));
         }
-        totals.to_vec()
+        totals
     }
 
     /// Replaces the directory suggestions from `directories.suggest`.

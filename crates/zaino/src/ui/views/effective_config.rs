@@ -1,12 +1,12 @@
 //! Agent config Effective mode view (`DESIGN.md` §14).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, relative, svg,
 };
 use tokio::runtime::Runtime;
 use zaino_protocol::{
@@ -20,18 +20,19 @@ use crate::editor;
 use crate::model::RoleChoice;
 use crate::model::agent_config::LoadStatus;
 use crate::model::effective::{
-    BarCategory, EffectiveModel, EffectiveState, RowAction, SourceKind, bar_category,
+    BAR_SEGMENTS, BarCategory, EffectiveModel, EffectiveState, RowAction, SourceKind, bar_category,
     category_color, harness_label, row_action, source_kind, suggestion_origin_label, token_hint,
     token_label,
 };
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, layout};
-use crate::ui::segmented::{SlidingHighlight, StackedBar, highlight_overlay};
+use crate::ui::segmented::{
+    SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, StackedBar, highlight_overlay,
+    segment_fractions,
+};
 use crate::ui::text_input::is_text_keystroke;
 
 const HARNESS_WIDTHS: [f32; 2] = [104.0, 68.0];
-const HARNESS_HEIGHT: f32 = 28.0;
-const BAR_SEGMENTS: usize = 4;
 
 /// Events sent from the Effective mode view to the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,14 +493,19 @@ impl EffectiveConfigView {
         }
     }
 
-    fn render_control_row(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_control_row(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        now: Instant,
+    ) -> AnyElement {
         let mut row = div()
             .relative()
             .flex()
             .items_start()
             .gap(px(8.0))
             .child(self.render_directory_field(window, cx))
-            .child(self.render_harness_control(cx))
+            .child(self.render_harness_control(cx, now))
             .child(self.render_role_control(cx));
         if self.model.suggestions_open() {
             row = row.child(self.render_suggestions(cx));
@@ -622,12 +628,12 @@ impl EffectiveConfigView {
         popover.into_any_element()
     }
 
-    fn render_harness_control(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_harness_control(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
         let selected = self.model.harness();
         let selected_index = usize::from(selected == HarnessKind::Agy);
         self.harness_highlight
-            .retarget(&HARNESS_WIDTHS, selected_index);
-        let highlight = self.harness_highlight.span();
+            .retarget_at(&HARNESS_WIDTHS, selected_index, now);
+        let highlight = self.harness_highlight.span_at(now);
 
         let mut cells = Vec::with_capacity(HARNESS_WIDTHS.len());
         for (index, harness) in [HarnessKind::Claude, HarnessKind::Agy]
@@ -642,13 +648,14 @@ impl EffectiveConfigView {
                     "effective-harness-agy"
                 })
                 .w(px(HARNESS_WIDTHS[index]))
-                .h(px(HARNESS_HEIGHT))
+                .h(px(SEGMENT_HEIGHT))
                 .flex_shrink_0()
-                .rounded(px(7.0))
+                .rounded(px(SEGMENT_RADIUS))
                 .flex()
                 .items_center()
                 .justify_center()
                 .gap(px(6.0))
+                .whitespace_nowrap()
                 .text_size(px(11.0))
                 .text_color(if active {
                     colors::TEXT.to_hsla()
@@ -685,10 +692,10 @@ impl EffectiveConfigView {
             .child(
                 div()
                     .relative()
-                    .h(px(HARNESS_HEIGHT))
+                    .h(px(SEGMENT_HEIGHT))
                     .flex()
                     .items_center()
-                    .child(highlight_overlay(highlight, HARNESS_HEIGHT))
+                    .child(highlight_overlay(highlight))
                     .children(cells),
             )
             .into_any_element()
@@ -774,7 +781,7 @@ impl EffectiveConfigView {
         control.into_any_element()
     }
 
-    fn render_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_body(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
         match self.model.state() {
             EffectiveState::Empty => self.render_empty(cx),
             EffectiveState::Idle => centered_message(
@@ -815,7 +822,7 @@ impl EffectiveConfigView {
                     ))
                     .into_any_element()
             }
-            EffectiveState::Ready => self.render_ready(cx),
+            EffectiveState::Ready => self.render_ready(cx, now),
         }
     }
 
@@ -910,7 +917,7 @@ impl EffectiveConfigView {
         column.into_any_element()
     }
 
-    fn render_ready(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_ready(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
         let mut column = div()
             .w_full()
             .max_w(px(760.0))
@@ -930,7 +937,7 @@ impl EffectiveConfigView {
         } else if let Some(message) = self.model.action().message.as_deref() {
             column = column.child(feedback_line(message, colors::SUCCESS));
         }
-        column = column.child(self.render_summary());
+        column = column.child(self.render_summary(now));
 
         let at_start: Vec<_> = self.model.at_start_rows().cloned().collect();
         if at_start.is_empty() {
@@ -1028,20 +1035,16 @@ impl EffectiveConfigView {
             .into_any_element()
     }
 
-    fn render_summary(&mut self) -> AnyElement {
+    fn render_summary(&mut self, now: Instant) -> AnyElement {
         let count = if self.reduce_motion {
             self.model.at_start_tokens()
         } else {
             tokens_from_f32(self.count_tween.value())
         };
         let totals = self.model.category_totals();
-        let targets = std::array::from_fn(|index| {
-            totals
-                .get(index)
-                .map_or(0.0, |total| tokens_to_f32(total.tokens))
-        });
-        self.category_bar.retarget(targets);
-        let values = self.category_bar.values();
+        let targets = segment_fractions(totals.map(|total| total.tokens));
+        self.category_bar.retarget_at(targets, now);
+        let values = self.category_bar.values_at(now);
         let bar = Self::render_category_bar(&totals, &values);
         let legend = totals
             .iter()
@@ -1089,8 +1092,8 @@ impl EffectiveConfigView {
     }
 
     fn render_category_bar(
-        totals: &[crate::model::effective::CategoryTotal],
-        values: &[f32],
+        totals: &[crate::model::effective::CategoryTotal; BAR_SEGMENTS],
+        values: &[f32; BAR_SEGMENTS],
     ) -> AnyElement {
         let mut bar = div()
             .h(px(7.0))
@@ -1103,7 +1106,8 @@ impl EffectiveConfigView {
             bar = bar.child(
                 div()
                     .h_full()
-                    .flex_grow(*value)
+                    .w(relative(*value))
+                    .flex_shrink_0()
                     .bg(category_color(total.category).to_hsla()),
             );
         }
@@ -1294,11 +1298,13 @@ impl EffectiveConfigView {
 
 impl Render for EffectiveConfigView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = self.render_body(cx);
+        let now = Instant::now();
+        let control_row = self.render_control_row(window, cx, now);
+        let body = self.render_body(cx, now);
         let ready = matches!(self.model.state(), EffectiveState::Ready);
         if !self.reduce_motion
-            && (self.harness_highlight.active()
-                || (ready && (self.count_tween.active() || self.category_bar.active())))
+            && (self.harness_highlight.active_at(now)
+                || (ready && (self.count_tween.active_at(now) || self.category_bar.active_at(now))))
         {
             window.request_animation_frame();
         }
@@ -1329,7 +1335,7 @@ impl Render for EffectiveConfigView {
                 .flex_shrink_0()
                 .p(px(20.0))
                 .pb(px(0.0))
-                .child(self.render_control_row(window, cx)),
+                .child(control_row),
         )
         .child(body)
     }

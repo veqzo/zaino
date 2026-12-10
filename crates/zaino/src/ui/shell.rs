@@ -3,7 +3,7 @@
 mod packages;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -24,7 +24,7 @@ use crate::model::{
 use crate::motion::Tween;
 use crate::theme::{colors, layout};
 use crate::ui::agent_config::AgentConfigFiles;
-use crate::ui::segmented::{SlidingHighlight, highlight_overlay};
+use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
 use crate::ui::sidebar::{SidebarFocus, render_sidebar};
 use crate::ui::sync_row::SyncPulseRing;
 use crate::ui::views::EffectiveConfigView;
@@ -34,7 +34,6 @@ use crate::ui::views::settings::SettingsEvent;
 use crate::ui::views::skill_packages::{self, SkillPackagesFocus};
 
 const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
-const MODE_SWITCH_HEIGHT: f32 = 28.0;
 
 /// Root Phase 1 GPUI view owning shell state, daemon connection, and keyboard focus.
 pub struct ZainoShell {
@@ -422,7 +421,7 @@ impl ZainoShell {
         cx.notify();
     }
 
-    fn render_agent_config_page(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_agent_config_page(&mut self, cx: &mut Context<Self>, now: Instant) -> gpui::Div {
         let mode = match self.state.route {
             NavRoute::AgentConfig(mode) => mode,
             _ => AgentConfigMode::Files,
@@ -447,12 +446,12 @@ impl ZainoShell {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .child(self.render_mode_switch(cx))
+                    .child(self.render_mode_switch(cx, now))
                     .child(div().flex_1().min_h(px(0.0)).child(content)),
             )
     }
 
-    fn render_mode_switch(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_mode_switch(&mut self, cx: &mut Context<Self>, now: Instant) -> gpui::Div {
         let mode = match self.state.route {
             NavRoute::AgentConfig(mode) => mode,
             _ => AgentConfigMode::Files,
@@ -461,8 +460,9 @@ impl ZainoShell {
             AgentConfigMode::Files => 0,
             AgentConfigMode::Effective => 1,
         };
-        self.mode_highlight.retarget(&MODE_SWITCH_WIDTHS, selected);
-        let highlight = self.mode_highlight.span();
+        self.mode_highlight
+            .retarget_at(&MODE_SWITCH_WIDTHS, selected, now);
+        let highlight = self.mode_highlight.span_at(now);
         div()
             .h(px(46.0))
             .flex_shrink_0()
@@ -479,10 +479,10 @@ impl ZainoShell {
                     .child(
                         div()
                             .relative()
-                            .h(px(MODE_SWITCH_HEIGHT))
+                            .h(px(SEGMENT_HEIGHT))
                             .flex()
                             .items_center()
-                            .child(highlight_overlay(highlight, MODE_SWITCH_HEIGHT))
+                            .child(highlight_overlay(highlight))
                             .child(mode_switch_cell(
                                 "agent-config-files",
                                 "Files",
@@ -563,7 +563,12 @@ impl ZainoShell {
         }
     }
 
-    fn render_main_panel(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_main_panel(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        now: Instant,
+    ) -> gpui::Div {
         let rise_offset = if self.state.reduce_motion {
             0.0
         } else {
@@ -643,7 +648,7 @@ impl ZainoShell {
                 ..
             } => {
                 if matches!(self.state.route, NavRoute::AgentConfig(_)) {
-                    return self.render_agent_config_page(cx);
+                    return self.render_agent_config_page(cx, now);
                 }
                 if self.state.route == NavRoute::Settings {
                     return div()
@@ -875,6 +880,7 @@ impl Render for ZainoShell {
             view.set_editor_template(editor_template.clone());
         });
 
+        let now = Instant::now();
         let sidebar = render_sidebar(
             &self.state,
             &self.sidebar_focus,
@@ -884,10 +890,10 @@ impl Render for ZainoShell {
             cx,
             Self::activate_sidebar,
         );
-        let main_panel = self.render_main_panel(window, cx);
+        let main_panel = self.render_main_panel(window, cx, now);
         if !self.state.reduce_motion
             && matches!(self.state.route, NavRoute::AgentConfig(_))
-            && self.mode_highlight.active()
+            && self.mode_highlight.active_at(now)
         {
             window.request_animation_frame();
         }
@@ -963,12 +969,13 @@ fn mode_switch_cell(
     let mut cell = div()
         .id(id)
         .w(px(width))
-        .h(px(MODE_SWITCH_HEIGHT))
+        .h(px(SEGMENT_HEIGHT))
         .flex_shrink_0()
-        .rounded(px(7.0))
+        .rounded(px(SEGMENT_RADIUS))
         .flex()
         .items_center()
         .justify_center()
+        .whitespace_nowrap()
         .text_size(px(11.5))
         .text_color(if active {
             colors::TEXT.to_hsla()

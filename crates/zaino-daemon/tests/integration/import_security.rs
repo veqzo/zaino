@@ -1838,3 +1838,98 @@ fn markdown_unterminated_pem_skips_body_after_two_blank_lines() -> Result<(), Bo
     );
     Ok(())
 }
+
+#[test]
+fn skill_support_spaced_and_json_assignments_are_replaced() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/spaced-assignments");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: spaced-assignments\n---\n\nSafe.\n",
+    )?;
+    let script = concat!(
+        "API_KEY = \"opaque_api_val_one\"\n",
+        "DISCORD_TOKEN = \"opaque_discord_val_two\"\n",
+        "\"api_key\" : \"opaque_spaced_colon_three\"\n",
+        "'api_key':'opaque_single_quote_four'\n",
+        "{\"token\":\"opaque_minified_json_five\"}\n",
+        "{\"a\":1,\"token\":\"opaque_multi_json_six\"}\n",
+    );
+    write_fixture(&skill_dir.join("scripts/bot.py"), script)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/spaced-assignments/scripts/bot.py"),
+    )?;
+
+    for secret in [
+        "opaque_api_val_one",
+        "opaque_discord_val_two",
+        "opaque_spaced_colon_three",
+        "opaque_single_quote_four",
+        "opaque_minified_json_five",
+        "opaque_multi_json_six",
+    ] {
+        assert!(!stored.contains(secret), "stored: {stored}");
+    }
+    assert!(stored.contains("{\"token\":\"${"), "stored: {stored}");
+    assert!(
+        stored.contains("{\"a\":1,\"token\":\"${"),
+        "stored: {stored}"
+    );
+    assert!(stored.contains("'api_key':'${"), "stored: {stored}");
+    assert!(
+        report.replaced_secrets.len() >= 6,
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_spaced_and_json_lookalikes_are_kept() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/spaced-lookalikes");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: spaced-lookalikes\n---\n\nSafe.\n",
+    )?;
+    let script = concat!(
+        "max_tokens = 4096\n",
+        "sort_key : name\n",
+        "session = requests.Session()\n",
+        "{\"max_tokens\":4096}\n",
+        "'max_tokens':4096\n",
+    );
+    write_fixture(&skill_dir.join("scripts/config.py"), script)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/spaced-lookalikes/scripts/config.py"),
+    )?;
+
+    assert_eq!(stored, script, "spaced/JSON lookalikes must not change");
+    assert!(
+        report.replaced_secrets.is_empty(),
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    assert!(
+        report.skipped_secrets.is_empty(),
+        "skipped: {:?}",
+        report.skipped_secrets
+    );
+    Ok(())
+}

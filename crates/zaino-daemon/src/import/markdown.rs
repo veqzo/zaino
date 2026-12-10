@@ -935,7 +935,7 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Assignm
             continue;
         }
         let token = &line[start..end];
-        if matches!(token, "=" | ":") {
+        if matches!(token, "=" | ":" | ":=") {
             if let Some(prev_index) = index.checked_sub(1)
                 && let Some(&(name_start, name_end)) = spans.get(prev_index)
                 && let Some(&(value_start, value_end)) = spans.get(index + 1)
@@ -955,9 +955,12 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Assignm
             }
             continue;
         }
-        if let Some(name) = token.strip_suffix(':')
+        if let Some(name) = token
+            .strip_suffix(":=")
+            .or_else(|| token.strip_suffix(':'))
+            .or_else(|| token.strip_suffix('='))
             && !name.is_empty()
-            && !name.contains(':')
+            && !name.contains([':', '='])
         {
             if let Some(&(value_start, value_end)) = spans.get(index + 1)
                 && let Some((trimmed_start, trimmed_end)) =
@@ -1033,7 +1036,11 @@ fn scan_inline_assignments(
         }
 
         let name = &token[seg_start..pos];
-        let val_rel_start = pos + 1;
+        let val_rel_start = if byte == b':' && bytes.get(pos + 1) == Some(&b'=') {
+            pos + 2
+        } else {
+            pos + 1
+        };
         if val_rel_start >= bytes.len() {
             break;
         }

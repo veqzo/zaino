@@ -2281,3 +2281,58 @@ fn dollar_prefixed_literals_are_replaced_while_real_var_refs_are_kept()
     assert_eq!(report.replaced_secrets.len(), 5, "stored:\n{stored}");
     Ok(())
 }
+
+#[test]
+fn go_walrus_assignments_are_replaced_and_lookalikes_kept() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/go-walrus");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: go-walrus\n---\n\nSafe.\n",
+    )?;
+    let go_src = concat!(
+        "package main\n",
+        "func init() {\n",
+        "\tapiKey := \"opaque_go_secret_one\"\n",
+        "\tapi_key := 'opaque_go_secret_two'\n",
+        "\tsecretToken:=\"opaque_go_secret_three\"\n",
+        "\tauth_token:= \"opaque_go_secret_four\"\n",
+        "\tcount := 4096\n",
+        "\tmax_count:=4096\n",
+        "\tsort_key := name\n",
+        "}\n",
+    );
+    write_fixture(&skill_dir.join("scripts/main.go"), go_src)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/go-walrus/scripts/main.go"),
+    )?;
+
+    for secret in [
+        "opaque_go_secret_one",
+        "opaque_go_secret_two",
+        "opaque_go_secret_three",
+        "opaque_go_secret_four",
+    ] {
+        assert!(
+            !stored.contains(secret),
+            "must replace `{secret}` in:\n{stored}"
+        );
+    }
+    assert!(
+        stored.contains("secretToken:=\"${"),
+        "inline := must keep := intact in:\n{stored}"
+    );
+    for kept in ["count := 4096", "max_count:=4096", "sort_key := name"] {
+        assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
+    }
+    assert_eq!(report.replaced_secrets.len(), 4, "stored:\n{stored}");
+    Ok(())
+}

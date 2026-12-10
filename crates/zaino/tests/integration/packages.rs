@@ -55,6 +55,16 @@ fn update_available() -> UpstreamStatusDto {
     }
 }
 
+fn package_with_commit(
+    name: &str,
+    upstream: UpstreamStatusDto,
+    commit: &str,
+) -> PackageListItemDto {
+    let mut item = package(name, upstream);
+    commit.clone_into(&mut item.commit);
+    item
+}
+
 fn updated_outcome(conflicts: Vec<String>) -> PackageUpdateOutcomeDto {
     PackageUpdateOutcomeDto {
         name: PACKAGE_NAME.to_owned(),
@@ -241,6 +251,17 @@ async fn structured_conflict_data_shows_files_and_resolves_cleanly() -> anyhow::
     );
     assert!(!conflict.markers_written);
 
+    // An unresolved conflict stays visible through a reload.
+    let generation = view_model.begin_load();
+    let loaded = SkillPackagesViewModel::fetch_packages(&mock).await;
+    view_model.apply_load_result(generation, loaded);
+    let conflict = view_model
+        .package(PACKAGE_NAME)
+        .and_then(|card| card.conflict.as_ref())
+        .expect("unresolved conflict survives reload");
+    assert!(!conflict.markers_written);
+    assert_eq!(conflict.files.len(), 2);
+
     mock.set_update_result(PackagesUpdateResult {
         outcomes: vec![updated_outcome(vec!["skills/alpha/SKILL.md".to_owned()])],
     });
@@ -258,17 +279,26 @@ async fn structured_conflict_data_shows_files_and_resolves_cleanly() -> anyhow::
             .is_some_and(|conflict| conflict.markers_written)
     );
 
-    // A reload must not carry a conflict whose markers were already written.
+    // A written conflict also stays visible through a reload.
     let generation = view_model.begin_load();
     let loaded = SkillPackagesViewModel::fetch_packages(&mock).await;
     view_model.apply_load_result(generation, loaded);
     assert!(
         view_model
             .package(PACKAGE_NAME)
+            .and_then(|card| card.conflict.as_ref())
+            .is_some_and(|conflict| conflict.markers_written)
+    );
+
+    // Only an explicit Dismiss clears it.
+    view_model.dismiss_conflict(PACKAGE_NAME);
+    assert!(
+        view_model
+            .package(PACKAGE_NAME)
             .is_some_and(|card| card.conflict.is_none())
     );
 
-    // An update with no remaining conflicts clears the card even after markers were written.
+    // An update with no remaining conflicts also clears the card.
     mock.set_update_result(PackagesUpdateResult {
         outcomes: vec![updated_outcome(Vec::new())],
     });
@@ -497,6 +527,13 @@ async fn load_preserves_dialog_text_and_busy_cards() -> anyhow::Result<()> {
     view_model.append_dialog_repo("typed but not submitted");
     assert!(view_model.begin_update(PACKAGE_NAME));
 
+    mock.set_packages(PackagesListResult {
+        packages: vec![package_with_commit(
+            PACKAGE_NAME,
+            update_available(),
+            NEXT_COMMIT,
+        )],
+    });
     let generation = view_model.begin_load();
     let result = SkillPackagesViewModel::fetch_packages(&mock).await;
     view_model.apply_load_result(generation, result);
@@ -508,10 +545,9 @@ async fn load_preserves_dialog_text_and_busy_cards() -> anyhow::Result<()> {
             .map(|dialog| dialog.repo.as_str()),
         Some("typed but not submitted")
     );
-    assert_eq!(
-        view_model.package(PACKAGE_NAME).map(|card| card.busy),
-        Some(PackageBusy::Updating)
-    );
+    let card = view_model.package(PACKAGE_NAME).expect("card");
+    assert_eq!(card.commit, NEXT_COMMIT);
+    assert_eq!(card.busy, PackageBusy::Updating);
     Ok(())
 }
 
@@ -540,6 +576,49 @@ async fn typing_during_discovery_cancels_the_stale_result() -> anyhow::Result<()
     let dialog = view_model.add_dialog.as_ref().expect("dialog open");
     assert!(matches!(dialog.phase, AddDialogPhase::Editing));
     assert_eq!(dialog.repo, "https://github.com/acme/plugins.gitx");
+    Ok(())
+}
+
+#[tokio::test]
+async fn editing_discovered_fields_returns_to_editing_and_drops_skills() -> anyhow::Result<()> {
+    let mock = MockDaemonClient::new();
+    mock.set_discover_result(Ok(PackagesDiscoverResult {
+        repo: "https://github.com/acme/plugins.git".to_owned(),
+        commit: COMMIT.to_owned(),
+        skills: vec![DiscoveredSkillDto {
+            name: "alpha".to_owned(),
+            rel_path: "skills/alpha".to_owned(),
+            license: None,
+        }],
+    }));
+
+    let mut view_model = SkillPackagesViewModel::new();
+    view_model.open_add_dialog();
+    view_model.append_dialog_repo("https://github.com/acme/plugins.git");
+    let request = view_model.begin_discover().expect("discover request");
+    let result = SkillPackagesViewModel::fetch_discover(&mock, &request).await;
+    view_model.apply_discover_result(request.generation, result);
+    view_model.toggle_discovered_skill("alpha");
+    assert!(view_model.can_install());
+
+    view_model.append_dialog_repo("x");
+    let dialog = view_model.add_dialog.as_ref().expect("dialog open");
+    assert!(matches!(dialog.phase, AddDialogPhase::Editing));
+    assert!(!view_model.can_install());
+    assert!(view_model.begin_install().is_none());
+
+    // Ref edits reset the same way.
+    let request = view_model
+        .begin_discover()
+        .expect("second discover request");
+    let result = SkillPackagesViewModel::fetch_discover(&mock, &request).await;
+    view_model.apply_discover_result(request.generation, result);
+    view_model.toggle_discovered_skill("alpha");
+    assert!(view_model.can_install());
+    view_model.append_dialog_ref("main");
+    let dialog = view_model.add_dialog.as_ref().expect("dialog open");
+    assert!(matches!(dialog.phase, AddDialogPhase::Editing));
+    assert!(!view_model.can_install());
     Ok(())
 }
 
@@ -586,4 +665,73 @@ async fn editor_results_show_and_clear_toasts() {
 
     view_model.clear_toast();
     assert!(view_model.toast().is_none());
+}
+
+#[tokio::test]
+async fn background_transport_failure_clears_busy_states() -> anyhow::Result<()> {
+    let mock = MockDaemonClient::new();
+    mock.set_packages(PackagesListResult {
+        packages: vec![package(PACKAGE_NAME, UpstreamStatusDto::UpToDate)],
+    });
+
+    let mut view_model = SkillPackagesViewModel::new();
+    view_model.load(&mock).await;
+
+    assert!(view_model.begin_check_updates());
+    view_model.apply_transport_error();
+    assert!(!view_model.checking);
+    assert!(!view_model.is_busy());
+    assert!(view_model.action_error.is_some());
+
+    assert!(view_model.begin_update(PACKAGE_NAME));
+    view_model.apply_transport_error();
+    assert_eq!(
+        view_model.package(PACKAGE_NAME).map(|card| card.busy),
+        Some(PackageBusy::Idle)
+    );
+
+    view_model.open_add_dialog();
+    view_model.append_dialog_repo("https://github.com/acme/plugins.git");
+    assert!(view_model.begin_discover().is_some());
+    view_model.apply_transport_error();
+    let dialog = view_model.add_dialog.as_ref().expect("dialog open");
+    assert!(matches!(dialog.phase, AddDialogPhase::Editing));
+    assert!(dialog.error.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn busy_discovery_reports_wait_error() -> anyhow::Result<()> {
+    let mock = MockDaemonClient::new();
+    mock.set_packages(PackagesListResult {
+        packages: vec![package(PACKAGE_NAME, UpstreamStatusDto::UpToDate)],
+    });
+
+    let mut view_model = SkillPackagesViewModel::new();
+    view_model.load(&mock).await;
+    assert!(view_model.begin_update(PACKAGE_NAME));
+    view_model.open_add_dialog();
+    view_model.append_dialog_repo("https://github.com/acme/plugins.git");
+
+    assert!(view_model.begin_discover().is_none());
+    assert_eq!(
+        view_model
+            .add_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.error.as_deref()),
+        Some("Wait for the current operation")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn editor_launch_is_single_flight() {
+    let mut view_model = SkillPackagesViewModel::new();
+    assert!(view_model.begin_editor_launch());
+    assert!(!view_model.begin_editor_launch());
+    assert!(view_model.editor_launching);
+
+    view_model.apply_editor_result("skills/alpha/SKILL.md", Ok(()));
+    assert!(!view_model.editor_launching);
+    assert!(view_model.toast().is_some());
 }

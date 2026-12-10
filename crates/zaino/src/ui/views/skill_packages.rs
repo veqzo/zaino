@@ -387,6 +387,7 @@ fn render_conflict_card(
     let noun = if file_count == 1 { "file" } else { "files" };
     let first_file = conflict.files.first().cloned();
     let name = card.name.clone();
+    let dismiss_name = card.name.clone();
 
     let mut files = div().flex().flex_col().gap(px(2.0));
     for file in &conflict.files {
@@ -424,6 +425,16 @@ fn render_conflict_card(
             }),
         ));
     }
+
+    actions = actions.child(render_button(
+        ("packages-conflict-dismiss", index),
+        "Dismiss",
+        false,
+        false,
+        cx.listener(move |this, _, _, cx| {
+            this.packages_dismiss_conflict(&dismiss_name, cx);
+        }),
+    ));
 
     let mut card_body = div()
         .bg(colors::DANGER_BG.to_hsla())

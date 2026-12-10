@@ -2,6 +2,7 @@
 
 pub mod shell;
 pub mod sidebar;
+pub(crate) mod text_input;
 pub mod views;
 
 pub use shell::ZainoShell;

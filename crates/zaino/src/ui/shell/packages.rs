@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::model::AddDialogPhase;
 use crate::model::packages::SkillPackagesViewModel;
+use crate::ui::text_input::is_text_keystroke;
 use crate::ui::views::skill_packages::DialogField;
 
 use super::ZainoShell;
@@ -43,17 +44,21 @@ impl ZainoShell {
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(result) = rx.await {
-                drop(this.update(cx, |shell, cx| {
-                    apply(&mut shell.skill_packages, result);
-                    shell.sync_update_hint();
-                    if shell.skill_packages.toast().is_some() {
-                        let toast_id = shell.skill_packages.toast_id();
-                        Self::schedule_packages_toast_clear(toast_id, cx);
-                    }
-                    cx.notify();
-                }));
-            }
+            let outcome = rx.await;
+            drop(this.update(cx, |shell, cx| {
+                let toast_id = shell.skill_packages.toast_id();
+                match outcome {
+                    Ok(result) => apply(&mut shell.skill_packages, result),
+                    Err(_) => shell.skill_packages.apply_transport_error(),
+                }
+                shell.sync_update_hint();
+                if shell.skill_packages.toast_id() != toast_id
+                    && shell.skill_packages.toast().is_some()
+                {
+                    Self::schedule_packages_toast_clear(shell.skill_packages.toast_id(), cx);
+                }
+                cx.notify();
+            }));
         })
         .detach();
     }
@@ -135,10 +140,11 @@ impl ZainoShell {
             _ => {}
         }
 
-        if event.keystroke.modifiers.control || event.keystroke.modifiers.platform {
-            if event.keystroke.key == "v"
-                && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-            {
+        if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+            && !event.keystroke.modifiers.alt
+            && event.keystroke.key == "v"
+        {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
                 if !cleaned.is_empty() {
                     match field {
@@ -150,9 +156,8 @@ impl ZainoShell {
             }
             return;
         }
-        if let Some(text) = event.keystroke.key_char.as_deref()
-            && !text.is_empty()
-            && !text.chars().any(char::is_control)
+        if is_text_keystroke(&event.keystroke)
+            && let Some(text) = event.keystroke.key_char.as_deref()
         {
             match field {
                 DialogField::Repo => self.skill_packages.append_dialog_repo(text),
@@ -256,6 +261,11 @@ impl ZainoShell {
         });
     }
 
+    pub(crate) fn packages_dismiss_conflict(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.skill_packages.dismiss_conflict(name);
+        cx.notify();
+    }
+
     pub(crate) fn packages_open_skill(&mut self, store_path: &str, cx: &mut Context<Self>) {
         self.state.open_store_file(store_path);
         cx.notify();
@@ -272,6 +282,9 @@ impl ZainoShell {
         let Some(client) = self.client.clone() else {
             return;
         };
+        if !self.skill_packages.begin_editor_launch() {
+            return;
+        }
         let fetch_file = file.clone();
         let future = async move {
             match client.daemon_status().await {
@@ -289,7 +302,7 @@ impl ZainoShell {
             }
         };
         self.spawn_packages_op(cx, future, move |view_model, result| {
-            view_model.show_editor_result(&file, result);
+            view_model.apply_editor_result(&file, result);
         });
         cx.notify();
     }

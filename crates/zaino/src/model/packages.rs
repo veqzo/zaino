@@ -268,6 +268,8 @@ pub struct SkillPackagesViewModel {
     pub checking: bool,
     /// Whether a `packages.add` call is in flight.
     pub installing: bool,
+    /// Whether an external-editor launch is in flight.
+    pub editor_launching: bool,
     /// Current page toast.
     pub toast: Option<PackageToast>,
     load_generation: u64,
@@ -425,15 +427,8 @@ impl SkillPackagesViewModel {
                     .into_iter()
                     .map(|mut card| {
                         if let Some(existing) = previous.remove(&card.name) {
-                            if existing.busy != PackageBusy::Idle {
-                                return existing;
-                            }
-                            if let Some(conflict) = existing
-                                .conflict
-                                .filter(|conflict| !conflict.markers_written)
-                            {
-                                card.conflict = Some(conflict);
-                            }
+                            card.busy = existing.busy;
+                            card.conflict = existing.conflict;
                         }
                         card
                     })
@@ -617,12 +612,12 @@ impl SkillPackagesViewModel {
         self.add_dialog = None;
     }
 
-    fn cancel_discovery_on_edit(&mut self) {
-        let cancelling = self
+    fn reset_discovery_on_edit(&mut self) {
+        let resetting = self
             .add_dialog
             .as_ref()
-            .is_some_and(|dialog| matches!(dialog.phase, AddDialogPhase::Discovering));
-        if cancelling {
+            .is_some_and(|dialog| !matches!(dialog.phase, AddDialogPhase::Editing));
+        if resetting {
             self.discover_generation = self.discover_generation.wrapping_add(1);
             if let Some(dialog) = self.add_dialog.as_mut() {
                 dialog.phase = AddDialogPhase::Editing;
@@ -632,7 +627,7 @@ impl SkillPackagesViewModel {
 
     /// Appends typed text to the dialog's repository field.
     pub fn append_dialog_repo(&mut self, text: &str) {
-        self.cancel_discovery_on_edit();
+        self.reset_discovery_on_edit();
         if let Some(dialog) = self.add_dialog.as_mut() {
             dialog.repo.push_str(text);
             dialog.error = None;
@@ -641,7 +636,7 @@ impl SkillPackagesViewModel {
 
     /// Removes the last character from the dialog's repository field.
     pub fn backspace_dialog_repo(&mut self) {
-        self.cancel_discovery_on_edit();
+        self.reset_discovery_on_edit();
         if let Some(dialog) = self.add_dialog.as_mut() {
             dialog.repo.pop();
         }
@@ -649,7 +644,7 @@ impl SkillPackagesViewModel {
 
     /// Appends typed text to the dialog's ref field.
     pub fn append_dialog_ref(&mut self, text: &str) {
-        self.cancel_discovery_on_edit();
+        self.reset_discovery_on_edit();
         if let Some(dialog) = self.add_dialog.as_mut() {
             dialog.git_ref.push_str(text);
             dialog.error = None;
@@ -658,7 +653,7 @@ impl SkillPackagesViewModel {
 
     /// Removes the last character from the dialog's ref field.
     pub fn backspace_dialog_ref(&mut self) {
-        self.cancel_discovery_on_edit();
+        self.reset_discovery_on_edit();
         if let Some(dialog) = self.add_dialog.as_mut() {
             dialog.git_ref.pop();
         }
@@ -667,6 +662,9 @@ impl SkillPackagesViewModel {
     /// Starts `packages.discover` and returns the request to fetch.
     pub fn begin_discover(&mut self) -> Option<DiscoverRequest> {
         if self.is_busy() {
+            if let Some(dialog) = self.add_dialog.as_mut() {
+                dialog.error = Some("Wait for the current operation".to_owned());
+            }
             return None;
         }
         let next_generation = self.discover_generation.wrapping_add(1);
@@ -818,8 +816,39 @@ impl SkillPackagesViewModel {
     }
 
     /// Returns `true` when `notification` requires reloading `packages.list`.
-    pub fn apply_notification(&mut self, notification: &DaemonNotification) -> bool {
+    pub fn apply_notification(&self, notification: &DaemonNotification) -> bool {
         matches!(notification, DaemonNotification::PackagesChanged(_))
+    }
+
+    /// Removes the inline conflict card for `name`.
+    pub fn dismiss_conflict(&mut self, name: &str) {
+        if let Some(card) = self.card_mut(name) {
+            card.conflict = None;
+        }
+    }
+
+    /// Clears busy states after a background operation lost its response channel.
+    pub fn apply_transport_error(&mut self) {
+        let reason = "Daemon operation was cancelled".to_owned();
+        self.checking = false;
+        self.installing = false;
+        self.editor_launching = false;
+        for card in &mut self.packages {
+            card.busy = PackageBusy::Idle;
+            if card.update == UpdateState::Checking {
+                card.update = UpdateState::CheckFailed {
+                    reason: reason.clone(),
+                };
+            }
+        }
+        if let Some(dialog) = self.add_dialog.as_mut()
+            && matches!(dialog.phase, AddDialogPhase::Discovering)
+        {
+            dialog.phase = AddDialogPhase::Editing;
+            dialog.error = Some(reason.clone());
+        }
+        self.action_error = Some(reason);
+        self.recompute_update_count();
     }
 
     /// Mirrors the update count into the sidebar hint slot.
@@ -864,6 +893,21 @@ impl SkillPackagesViewModel {
             Ok(()) => drop(self.show_toast(format!("Opened {file} in editor"), false)),
             Err(err) => drop(self.show_toast(format!("Could not open {file}: {err}"), true)),
         }
+    }
+
+    /// Claims the single in-flight editor launch slot.
+    pub fn begin_editor_launch(&mut self) -> bool {
+        if self.editor_launching {
+            return false;
+        }
+        self.editor_launching = true;
+        true
+    }
+
+    /// Releases the editor launch slot and shows the result toast.
+    pub fn apply_editor_result(&mut self, file: &str, result: Result<(), String>) {
+        self.editor_launching = false;
+        self.show_editor_result(file, result);
     }
 
     fn apply_update_outcome(

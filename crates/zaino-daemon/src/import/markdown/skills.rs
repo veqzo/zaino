@@ -12,7 +12,7 @@ use super::super::{
 };
 use super::{
     is_pem_body_line, is_pem_header_line, read_utf8, sanitize_markdown_secrets,
-    sanitize_support_file_secrets,
+    sanitize_support_file_secrets, trim_pem_candidate,
 };
 
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
@@ -239,7 +239,7 @@ fn contains_pem_private_key_block(raw: &str) -> bool {
             .map(|index| &after_marker[index + 2..])
             && escaped
                 .split("\\n")
-                .map(str::trim)
+                .map(trim_pem_candidate)
                 .find(|segment| !segment.is_empty())
                 .is_some_and(|segment| is_pem_header_line(segment) || is_pem_body_line(segment))
         {
@@ -250,7 +250,7 @@ fn contains_pem_private_key_block(raw: &str) -> bool {
             .map(|(_, rest)| rest)
             .into_iter()
             .flat_map(str::lines)
-            .map(str::trim)
+            .map(trim_pem_candidate)
             .find(|line| !line.is_empty())
             .is_some_and(|line| is_pem_header_line(line) || is_pem_body_line(line))
     })

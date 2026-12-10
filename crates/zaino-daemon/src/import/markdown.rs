@@ -434,7 +434,12 @@ fn sanitize_text_secrets(
             let inline_block = line.contains(PEM_END_PREFIX)
                 || line
                     .find(PEM_BEGIN_PREFIX)
-                    .is_some_and(|begin| line[begin..].contains("\\n"));
+                    .and_then(|begin| line[begin..].split_once("\\n"))
+                    .is_some_and(|(_, after_newline)| {
+                        after_newline
+                            .split("\\n")
+                            .any(|segment| !trim_pem_candidate(segment).is_empty())
+                    });
             let marker_at_start = pem_content(line).starts_with(PEM_BEGIN_PREFIX);
             if !check_assignments || marker_at_start || inline_block {
                 let begin_line = index + 1;
@@ -473,7 +478,7 @@ fn sanitize_text_secrets(
                             body_start += 1;
                         }
                     }
-                    if body_start < lines.len() && pem_content(lines[body_start]).is_empty() {
+                    while body_start < lines.len() && pem_content(lines[body_start]).is_empty() {
                         body_start += 1;
                     }
                     let mut body_end = body_start;
@@ -628,21 +633,41 @@ fn pem_content(line: &str) -> &str {
     content
 }
 
-fn is_pem_header_line(line: &str) -> bool {
-    let content = pem_content(line);
-    let Some((name, value)) = content.split_once(':') else {
-        return false;
-    };
-    !name.is_empty() && !name.contains(char::is_whitespace) && !value.trim().is_empty()
+pub(super) fn trim_pem_candidate(line: &str) -> &str {
+    let mut candidate = pem_content(line);
+    loop {
+        let trimmed = candidate.trim_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '+' | ',' | ';')
+        });
+        let next = trimmed
+            .strip_suffix("\\n")
+            .or_else(|| trimmed.strip_suffix("\\r"))
+            .unwrap_or(trimmed);
+        if next.len() == candidate.len() {
+            return next;
+        }
+        candidate = next;
+    }
 }
 
-fn is_pem_body_line(line: &str) -> bool {
-    let trimmed = pem_content(line);
+pub(super) fn is_pem_header_line(line: &str) -> bool {
+    let content = trim_pem_candidate(line);
+    ["Proc-Type:", "DEK-Info:", "Comment:"]
+        .iter()
+        .any(|prefix| {
+            content
+                .strip_prefix(prefix)
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+}
+
+pub(super) fn is_pem_body_line(line: &str) -> bool {
+    let trimmed = trim_pem_candidate(line);
     trimmed.len() >= 16 && is_base64_text(trimmed)
 }
 
 fn is_pem_tail_line(line: &str) -> bool {
-    let trimmed = pem_content(line);
+    let trimmed = trim_pem_candidate(line);
     (1..16).contains(&trimmed.len()) && is_base64_text(trimmed)
 }
 
@@ -717,8 +742,7 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Option<
             let value_start = start + separator + 1;
             if let Some((trimmed_start, trimmed_end)) =
                 trimmed_assignment_value(line, value_start, end)
-                && assignment_name_is_secret(name)
-                && assignment_value_is_secret(&line[trimmed_start..trimmed_end])
+                && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
             {
                 values[index] = Some(AssignmentValue {
                     value_start: trimmed_start,
@@ -729,8 +753,7 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Option<
             && let Some(&(value_start, value_end)) = spans.get(index + 1)
             && let Some((trimmed_start, trimmed_end)) =
                 trimmed_assignment_value(line, value_start, value_end)
-            && assignment_name_is_secret(name)
-            && assignment_value_is_secret(&line[trimmed_start..trimmed_end])
+            && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
         {
             values[index + 1] = Some(AssignmentValue {
                 value_start: trimmed_start,
@@ -751,13 +774,17 @@ fn trimmed_assignment_value(line: &str, start: usize, end: usize) -> Option<(usi
     Some((start + offset, start + offset + trimmed.len()))
 }
 
-fn assignment_name_is_secret(name: &str) -> bool {
+fn is_secret_assignment(name: &str, value: &str) -> bool {
     let name = name.trim_matches(|ch| ch == '"' || ch == '\'');
     let name = name.trim_start_matches('-');
     if name.is_empty() || is_lookalike_assignment_name(name) {
         return false;
     }
-    is_secret_key_name(name) || name.eq_ignore_ascii_case("pin")
+    if is_key_name_lookalike(name) && is_plain_identifier(value) {
+        return false;
+    }
+    (is_secret_key_name(name) || name.eq_ignore_ascii_case("pin"))
+        && assignment_value_is_secret(value)
 }
 
 fn is_lookalike_assignment_name(name: &str) -> bool {
@@ -767,10 +794,24 @@ fn is_lookalike_assignment_name(name: &str) -> bool {
         || lower.ends_with("_count")
         || lower.ends_with("_limit")
         || lower.ends_with("_size")
-        || matches!(
-            lower.as_str(),
-            "sort_key" | "cache_key" | "primary_key" | "foreign_key" | "partition_key"
-        )
+}
+
+fn is_key_name_lookalike(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sort_key" | "cache_key" | "primary_key" | "foreign_key" | "partition_key"
+    )
+}
+
+fn is_plain_identifier(value: &str) -> bool {
+    let value = value.trim_matches(|ch| ch == '"' || ch == '\'');
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    value.len() <= 64
+        && (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn assignment_value_is_secret(value: &str) -> bool {

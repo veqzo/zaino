@@ -1641,3 +1641,200 @@ fn skill_support_short_and_dotted_assignments_are_replaced() -> Result<(), Box<d
     );
     Ok(())
 }
+
+#[test]
+fn skill_support_concatenated_js_private_key_is_not_stored() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/js-key");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: js-key\n---\n\nSafe.\n",
+    )?;
+    let key_begin = pem_marker("BEGIN", "PRIVATE KEY");
+    let key_end = pem_marker("END", "PRIVATE KEY");
+    let body = format!("MIIEvQIB{}", "A".repeat(56));
+    write_fixture(
+        &skill_dir.join("scripts/key.js"),
+        &format!("const k = \"{key_begin}\\n\" +\n  \"{body}\\n\" +\n  \"{key_end}\";\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let target = paths
+        .store_root()
+        .as_path()
+        .join("skills/js-key/scripts/key.js");
+    assert!(!target.exists(), "concatenated JS key reached the Store");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_json_array_private_key_is_not_stored() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/json-array-key");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: json-array-key\n---\n\nSafe.\n",
+    )?;
+    let key_begin = pem_marker("BEGIN", "PRIVATE KEY");
+    let key_end = pem_marker("END", "PRIVATE KEY");
+    let body = format!("MIIEvQIB{}", "A".repeat(56));
+    write_fixture(
+        &skill_dir.join("scripts/key.json"),
+        &format!("[\n  \"{key_begin}\",\n  \"{body}\",\n  \"{key_end}\"\n]\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let target = paths
+        .store_root()
+        .as_path()
+        .join("skills/json-array-key/scripts/key.json");
+    assert!(!target.exists(), "JSON array key reached the Store");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_concatenated_js_private_key_drops_body() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let key_begin = pem_marker("BEGIN", "PRIVATE KEY");
+    let key_end = pem_marker("END", "PRIVATE KEY");
+    let body = format!("MIIEvQIB{}", "A".repeat(56));
+    write_fixture(
+        &home.join(".claude/rules/js-key.md"),
+        &format!(
+            "# Example\n\n```js\nconst k = \"{key_begin}\\n\" +\n  \"{body}\\n\" +\n  \"{key_end}\";\n```\nAfter.\n"
+        ),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let _report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/js-key.md"))?;
+
+    assert!(!stored.contains(&body), "stored: {stored}");
+    assert!(!stored.contains(&key_begin), "stored: {stored}");
+    assert!(stored.contains("After."), "stored: {stored}");
+    Ok(())
+}
+
+#[test]
+fn skill_support_primary_key_secret_is_replaced() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/azure-key");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: azure-key\n---\n\nSafe.\n",
+    )?;
+    let secret = format!("q9Xc{}==", "B".repeat(38));
+    assert_eq!(secret.len(), 44);
+    write_fixture(
+        &skill_dir.join("scripts/config.env"),
+        &format!("primary_key=\"{secret}\"\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/azure-key/scripts/config.env"),
+    )?;
+
+    assert!(!stored.contains(&secret), "stored: {stored}");
+    assert!(stored.contains("${"), "stored: {stored}");
+    assert!(
+        !report.replaced_secrets.is_empty(),
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_yaml_scanner_rule_with_pem_marker_is_imported() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/scanner-rule");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: scanner-rule\n---\n\nSafe.\n",
+    )?;
+    let rsa_begin = pem_marker("BEGIN", "RSA PRIVATE KEY");
+    let rule = format!("pattern: \"{rsa_begin}\"\nseverity: high\n");
+    write_fixture(&skill_dir.join("rules/scanner.yaml"), &rule)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/scanner-rule/rules/scanner.yaml"),
+    )?;
+
+    assert_eq!(stored, rule, "YAML scanner rule must be imported unchanged");
+    assert!(
+        report.warnings.is_empty(),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_unterminated_pem_skips_body_after_two_blank_lines() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let begin = pem_marker("BEGIN", "PRIVATE KEY");
+    write_fixture(
+        &home.join(".claude/rules/two-blanks.md"),
+        &format!("# Partial\n\nBefore.\n{begin}\n\n\nMIIEblankbodyline\nAfter.\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/two-blanks.md"))?;
+
+    assert!(!stored.contains("MIIEblankbodyline"), "stored: {stored}");
+    assert!(stored.contains("Before."), "stored: {stored}");
+    assert!(stored.contains("After."), "stored: {stored}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unterminated PEM private key")
+                && warning.contains("skipped 1 base64 lines")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}

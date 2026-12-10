@@ -436,7 +436,10 @@ pub(super) fn sanitize_markdown_secrets(
                 while body_end < lines.len() && is_pem_body_line(lines[body_end]) {
                     body_end += 1;
                 }
-                if body_end < lines.len() && is_pem_tail_line(lines[body_end]) {
+                if body_end > body_start
+                    && body_end < lines.len()
+                    && is_pem_tail_line(lines[body_end])
+                {
                     body_end += 1;
                 }
                 let skipped_body = body_end - body_start;
@@ -594,16 +597,18 @@ fn is_placeholder_or_var(raw: &str) -> bool {
 
 fn trim_token_suffix(raw: &str) -> &str {
     let mut token = raw.trim_matches(|ch| ch == '"' || ch == '\'');
-    token = token.trim_end_matches(is_trailing_token_punctuation);
-    // Drop a trailing HTML tag such as `</code>` before judging the token.
-    if token.ends_with('>')
-        && let Some(start) = token.rfind('<')
-        && start > 0
-    {
-        token = &token[..start];
+    loop {
         token = token.trim_end_matches(is_trailing_token_punctuation);
+        // Drop each trailing HTML tag such as `</code>` before judging the token.
+        let Some(start) = token
+            .strip_suffix('>')
+            .and_then(|prefix| prefix.rfind('<'))
+            .filter(|start| *start > 0)
+        else {
+            return token;
+        };
+        token = &token[..start];
     }
-    token
 }
 
 fn is_trailing_token_punctuation(ch: char) -> bool {

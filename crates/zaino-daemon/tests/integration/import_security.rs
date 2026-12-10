@@ -901,6 +901,36 @@ fn markdown_unterminated_pem_skips_the_following_base64_body() -> Result<(), Box
 }
 
 #[test]
+fn markdown_unterminated_pem_keeps_a_short_word_after_the_marker() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/rules/short.md"),
+        &format!(
+            "# Partial\n\nBefore.\n{}\nExample\nAfter.\n",
+            pem_marker("BEGIN", "PRIVATE KEY")
+        ),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/short.md"))?;
+
+    assert!(stored.contains("Example"), "stored: {stored}");
+    assert!(!stored.contains("BEGIN PRIVATE KEY"), "stored: {stored}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unterminated PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
 fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_placeholders()
 -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
@@ -918,12 +948,17 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
          Html basic: <code>Authorization: Basic dXNlcjpwYXNz</code>\n\
          Basic dot: Authorization: Basic dXNlcjpwYXNz.\n\
          Short html bearer: <code>Authorization: Bearer abc123def456</code>\n\
+         Nested html bearer: Authorization: Bearer abc123def456</code></p>\n\
          Placeholder angle: Authorization: Bearer <YOUR_ACCESS_TOKEN>\n\
+         Placeholder dot: Authorization: Bearer <YOUR_ACCESS_TOKEN>.\n\
          Placeholder dollar: Authorization: Bearer $API_KEY\n\
          Placeholder braces: Authorization: Bearer ${VAR}\n\
+         Placeholder paren: Authorization: Bearer ${VAR})\n\
          Identifier: Basic AuthenticationMiddleware\n\
          Underscored: Authorization: Bearer your_access_token_here\n\
-         Hyphenated: Authorization: Bearer your-api-token-goes-here\n",
+         Hyphenated: Authorization: Bearer your-api-token-goes-here\n\
+         Jwt dot: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c.\n\
+         Basic padded dot: Authorization: Basic dXNlcjpwYXNzMQ==.\n",
     )?;
 
     let paths = test_paths(&home)?;
@@ -963,7 +998,27 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
         "short Bearer must survive the HTML tag trim: {stored}"
     );
     assert!(
-        report.skipped_secrets.len() >= 10,
+        stored.contains("Authorization: Bearer abc123def456</code></p>"),
+        "short Bearer must survive nested HTML tags: {stored}"
+    );
+    assert!(
+        stored.contains("Authorization: Bearer <YOUR_ACCESS_TOKEN>."),
+        "placeholder with trailing dot must stay: {stored}"
+    );
+    assert!(
+        stored.contains("Authorization: Bearer ${VAR})"),
+        "placeholder with trailing paren must stay: {stored}"
+    );
+    assert!(
+        !stored.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+        "JWT with trailing dot must be dropped: {stored}"
+    );
+    assert!(
+        !stored.contains("dXNlcjpwYXNzMQ=="),
+        "padded Basic with trailing dot must be dropped: {stored}"
+    );
+    assert!(
+        report.skipped_secrets.len() >= 12,
         "skipped secrets: {:?}",
         report.skipped_secrets
     );
@@ -973,7 +1028,7 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
             .iter()
             .filter(|warning| warning.contains("dropped line"))
             .count()
-            >= 10,
+            >= 12,
         "warnings: {:?}",
         report.warnings
     );

@@ -472,9 +472,9 @@ fn sanitize_text_secrets(
                         while body_start < lines.len() && is_pem_header_line(lines[body_start]) {
                             body_start += 1;
                         }
-                        if body_start < lines.len() && pem_content(lines[body_start]).is_empty() {
-                            body_start += 1;
-                        }
+                    }
+                    if body_start < lines.len() && pem_content(lines[body_start]).is_empty() {
+                        body_start += 1;
                     }
                     let mut body_end = body_start;
                     while body_end < lines.len() && is_pem_body_line(lines[body_end]) {
@@ -754,13 +754,27 @@ fn trimmed_assignment_value(line: &str, start: usize, end: usize) -> Option<(usi
 fn assignment_name_is_secret(name: &str) -> bool {
     let name = name.trim_matches(|ch| ch == '"' || ch == '\'');
     let name = name.trim_start_matches('-');
-    !name.is_empty() && is_secret_key_name(name)
+    if name.is_empty() || is_lookalike_assignment_name(name) {
+        return false;
+    }
+    is_secret_key_name(name) || name.eq_ignore_ascii_case("pin")
+}
+
+fn is_lookalike_assignment_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("max_")
+        || lower.starts_with("min_")
+        || lower.ends_with("_count")
+        || lower.ends_with("_limit")
+        || lower.ends_with("_size")
+        || matches!(
+            lower.as_str(),
+            "sort_key" | "cache_key" | "primary_key" | "foreign_key" | "partition_key"
+        )
 }
 
 fn assignment_value_is_secret(value: &str) -> bool {
-    value.len() >= 8
-        && !value.chars().all(|ch| ch.is_ascii_digit())
-        && !value.contains(['(', '[', '{'])
+    !value.contains(['(', '[', '{'])
         && !is_qualified_identifier(value)
         && !is_placeholder_or_var(value)
         && !value.eq_ignore_ascii_case("Bearer")
@@ -775,7 +789,10 @@ fn is_qualified_identifier(value: &str) -> bool {
     };
     parts.next().is_none()
         && !left.is_empty()
-        && !right.is_empty()
+        && right
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
         && left
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')

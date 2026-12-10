@@ -1466,3 +1466,178 @@ fn long_jwt_header_is_detected() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn skill_support_pem_in_backtick_template_is_skipped() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/backtick-key");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: backtick-key\n---\n\nSafe.\n",
+    )?;
+    let key_begin = pem_marker("BEGIN", "PRIVATE KEY");
+    let key_end = pem_marker("END", "PRIVATE KEY");
+    write_fixture(
+        &skill_dir.join("scripts/key.js"),
+        &format!("const key = `{key_begin}\nMIIEbacktickkeymaterial\n{key_end}`;\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let target = paths
+        .store_root()
+        .as_path()
+        .join("skills/backtick-key/scripts/key.js");
+    assert!(!target.exists(), "backtick private key reached the Store");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_pem_in_plist_key_is_skipped() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/plist-key");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: plist-key\n---\n\nSafe.\n",
+    )?;
+    let key_begin = pem_marker("BEGIN", "PRIVATE KEY");
+    let key_end = pem_marker("END", "PRIVATE KEY");
+    write_fixture(
+        &skill_dir.join("references/config.plist"),
+        &format!("<key>{key_begin}\nMIIEplistkeymaterial\n{key_end}</key>\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let target = paths
+        .store_root()
+        .as_path()
+        .join("skills/plist-key/references/config.plist");
+    assert!(!target.exists(), "plist private key reached the Store");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_pem_with_a_blank_line_after_the_marker_is_skipped() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/blank-key");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: blank-key\n---\n\nSafe.\n",
+    )?;
+    let key_begin = pem_marker("BEGIN", "PRIVATE KEY");
+    let key_end = pem_marker("END", "PRIVATE KEY");
+    write_fixture(
+        &skill_dir.join("scripts/key.txt"),
+        &format!("foo {key_begin}\n\nMIIEblankbodyline\n{key_end}\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let target = paths
+        .store_root()
+        .as_path()
+        .join("skills/blank-key/scripts/key.txt");
+    assert!(!target.exists(), "blank-line private key reached the Store");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_unterminated_pem_skips_a_body_after_a_blank_line() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let begin = pem_marker("BEGIN", "PRIVATE KEY");
+    write_fixture(
+        &home.join(".claude/rules/blank-body.md"),
+        &format!("# Partial\n\nBefore.\n{begin}\n\nMIIEblankbodyline\nAfter.\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/blank-body.md"))?;
+
+    assert!(!stored.contains("MIIEblankbodyline"), "stored: {stored}");
+    assert!(stored.contains("Before."), "stored: {stored}");
+    assert!(stored.contains("After."), "stored: {stored}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unterminated PEM private key")
+                && warning.contains("skipped 1 base64 lines")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_short_and_dotted_assignments_are_replaced() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/short-assignments");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: short-assignments\n---\n\nSafe.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/deploy.sh"),
+        "password=hunter2\npin=12345678\npassword=Spring.2024\necho safe\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let script = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/short-assignments/scripts/deploy.sh"),
+    )?;
+
+    assert!(!script.contains("hunter2"), "script: {script}");
+    assert!(!script.contains("12345678"), "script: {script}");
+    assert!(!script.contains("Spring.2024"), "script: {script}");
+    assert!(script.contains("echo safe"), "script: {script}");
+    assert!(script.contains("${"), "script: {script}");
+    assert!(
+        report.replaced_secrets.len() >= 3,
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}

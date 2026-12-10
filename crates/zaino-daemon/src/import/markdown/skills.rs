@@ -10,7 +10,10 @@ use super::super::{
     ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, OverwriteMode, SecretPrompter,
     write_store_file,
 };
-use super::{read_utf8, sanitize_markdown_secrets, sanitize_support_file_secrets};
+use super::{
+    is_pem_body_line, is_pem_header_line, read_utf8, sanitize_markdown_secrets,
+    sanitize_support_file_secrets,
+};
 
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
 const PEM_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY-----";
@@ -227,31 +230,30 @@ fn contains_pem_private_key_block(raw: &str) -> bool {
     raw.match_indices(PEM_BEGIN_PREFIX).any(|(begin, _)| {
         let after_begin = &raw[begin..];
         let line = after_begin.split('\n').next().unwrap_or(after_begin);
-        line.contains(PEM_PRIVATE_KEY_SUFFIX)
-            && is_pem_marker_prefix(raw[..begin].rsplit('\n').next().unwrap_or(&raw[..begin]))
-    })
-}
-
-// A marker is a key when it starts the line value after quote, list, or assignment prefixes.
-fn is_pem_marker_prefix(prefix: &str) -> bool {
-    let mut rest = prefix.trim_start();
-    while let Some(after) = rest.strip_prefix('>') {
-        rest = after.trim_start();
-    }
-    if rest.starts_with(['-', '*', '+']) {
-        rest = rest[1..].trim_start();
-    } else {
-        let digits = rest.chars().take_while(char::is_ascii_digit).count();
-        if digits > 0 && rest[digits..].starts_with(". ") {
-            rest = rest[digits + 2..].trim_start();
+        let Some(key_pos) = line.find(PEM_PRIVATE_KEY_SUFFIX) else {
+            return false;
+        };
+        let after_marker = &line[key_pos + PEM_PRIVATE_KEY_SUFFIX.len()..];
+        if let Some(escaped) = after_marker
+            .find("\\n")
+            .map(|index| &after_marker[index + 2..])
+            && escaped
+                .split("\\n")
+                .map(str::trim)
+                .find(|segment| !segment.is_empty())
+                .is_some_and(|segment| is_pem_header_line(segment) || is_pem_body_line(segment))
+        {
+            return true;
         }
-    }
-    let rest = rest.trim_end();
-    rest.is_empty()
-        || rest.ends_with(':')
-        || rest.ends_with('=')
-        || rest.ends_with('"')
-        || rest.ends_with('\'')
+        after_begin
+            .split_once('\n')
+            .map(|(_, rest)| rest)
+            .into_iter()
+            .flat_map(str::lines)
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .is_some_and(|line| is_pem_header_line(line) || is_pem_body_line(line))
+    })
 }
 
 fn write_skill_dir(

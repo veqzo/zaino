@@ -3,7 +3,7 @@
 mod packages;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -24,6 +24,7 @@ use crate::model::{
 use crate::motion::Tween;
 use crate::theme::{colors, layout};
 use crate::ui::agent_config::AgentConfigFiles;
+use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
 use crate::ui::sidebar::{SidebarFocus, render_sidebar};
 use crate::ui::sync_row::SyncPulseRing;
 use crate::ui::views::EffectiveConfigView;
@@ -31,6 +32,8 @@ use crate::ui::views::SettingsPage;
 use crate::ui::views::effective_config::EffectiveEvent;
 use crate::ui::views::settings::SettingsEvent;
 use crate::ui::views::skill_packages::{self, SkillPackagesFocus};
+
+const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
 
 /// Root Phase 1 GPUI view owning shell state, daemon connection, and keyboard focus.
 pub struct ZainoShell {
@@ -48,6 +51,7 @@ pub struct ZainoShell {
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
     view_rise: Tween,
+    mode_highlight: SlidingHighlight,
     sync: SyncViewModel,
     sync_pulse: gpui::Entity<SyncPulseRing>,
     settings_page: gpui::Entity<SettingsPage>,
@@ -89,6 +93,7 @@ impl ZainoShell {
             retry_focus: cx.focus_handle(),
             retry_focus_pending: false,
             view_rise: Tween::settled(0.0, Duration::from_millis(180), reduce_motion),
+            mode_highlight: SlidingHighlight::new(&MODE_SWITCH_WIDTHS, 0, reduce_motion),
             sync: SyncViewModel::new(),
             sync_pulse,
             settings_page,
@@ -416,7 +421,7 @@ impl ZainoShell {
         cx.notify();
     }
 
-    fn render_agent_config_page(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_agent_config_page(&mut self, cx: &mut Context<Self>, now: Instant) -> gpui::Div {
         let mode = match self.state.route {
             NavRoute::AgentConfig(mode) => mode,
             _ => AgentConfigMode::Files,
@@ -441,16 +446,23 @@ impl ZainoShell {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .child(self.render_mode_switch(cx))
+                    .child(self.render_mode_switch(cx, now))
                     .child(div().flex_1().min_h(px(0.0)).child(content)),
             )
     }
 
-    fn render_mode_switch(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_mode_switch(&mut self, cx: &mut Context<Self>, now: Instant) -> gpui::Div {
         let mode = match self.state.route {
             NavRoute::AgentConfig(mode) => mode,
             _ => AgentConfigMode::Files,
         };
+        let selected = match mode {
+            AgentConfigMode::Files => 0,
+            AgentConfigMode::Effective => 1,
+        };
+        self.mode_highlight
+            .retarget_at(&MODE_SWITCH_WIDTHS, selected, now);
+        let highlight = self.mode_highlight.span_at(now);
         div()
             .h(px(46.0))
             .flex_shrink_0()
@@ -464,25 +476,32 @@ impl ZainoShell {
                     .p(px(2.0))
                     .rounded(px(9.0))
                     .bg(colors::BG_RAISED.to_hsla())
-                    .flex()
-                    .items_center()
-                    .gap(px(1.0))
-                    .child(mode_switch_cell(
-                        "agent-config-files",
-                        "Files",
-                        mode == AgentConfigMode::Files,
-                        cx.listener(|shell, _, _, cx| {
-                            shell.set_agent_config_mode(AgentConfigMode::Files, cx);
-                        }),
-                    ))
-                    .child(mode_switch_cell(
-                        "agent-config-effective",
-                        "Effective",
-                        mode == AgentConfigMode::Effective,
-                        cx.listener(|shell, _, _, cx| {
-                            shell.set_agent_config_mode(AgentConfigMode::Effective, cx);
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .relative()
+                            .h(px(SEGMENT_HEIGHT))
+                            .flex()
+                            .items_center()
+                            .child(highlight_overlay(highlight))
+                            .child(mode_switch_cell(
+                                "agent-config-files",
+                                "Files",
+                                MODE_SWITCH_WIDTHS[0],
+                                mode == AgentConfigMode::Files,
+                                cx.listener(|shell, _, _, cx| {
+                                    shell.set_agent_config_mode(AgentConfigMode::Files, cx);
+                                }),
+                            ))
+                            .child(mode_switch_cell(
+                                "agent-config-effective",
+                                "Effective",
+                                MODE_SWITCH_WIDTHS[1],
+                                mode == AgentConfigMode::Effective,
+                                cx.listener(|shell, _, _, cx| {
+                                    shell.set_agent_config_mode(AgentConfigMode::Effective, cx);
+                                }),
+                            )),
+                    ),
             )
     }
 
@@ -544,11 +563,16 @@ impl ZainoShell {
         }
     }
 
-    fn render_main_panel(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_main_panel(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        now: Instant,
+    ) -> gpui::Div {
         let rise_offset = if self.state.reduce_motion {
             0.0
         } else {
-            self.view_rise.value()
+            self.view_rise.value_at(now)
         };
 
         let content = match &self.connection {
@@ -624,7 +648,7 @@ impl ZainoShell {
                 ..
             } => {
                 if matches!(self.state.route, NavRoute::AgentConfig(_)) {
-                    return self.render_agent_config_page(cx);
+                    return self.render_agent_config_page(cx, now);
                 }
                 if self.state.route == NavRoute::Settings {
                     return div()
@@ -838,9 +862,11 @@ impl Render for ZainoShell {
         if self.state.reduce_motion != reduce_motion {
             self.state.reduce_motion = reduce_motion;
             self.view_rise.set_reduce_motion(reduce_motion);
+            self.mode_highlight.set_reduce_motion(reduce_motion);
         }
 
-        if !self.state.reduce_motion && self.view_rise.active() {
+        let now = Instant::now();
+        if !self.state.reduce_motion && self.view_rise.active_at(now) {
             window.request_animation_frame();
         }
 
@@ -864,7 +890,13 @@ impl Render for ZainoShell {
             cx,
             Self::activate_sidebar,
         );
-        let main_panel = self.render_main_panel(window, cx);
+        let main_panel = self.render_main_panel(window, cx, now);
+        if !self.state.reduce_motion
+            && matches!(self.state.route, NavRoute::AgentConfig(_))
+            && self.mode_highlight.active_at(now)
+        {
+            window.request_animation_frame();
+        }
         let popover = if self.sync.is_popover_open() {
             let card = self.render_conflict_popover(cx);
             Some(
@@ -930,21 +962,20 @@ impl Render for ZainoShell {
 fn mode_switch_cell(
     id: &'static str,
     label: &'static str,
+    width: f32,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    div()
+    let mut cell = div()
         .id(id)
-        .h(px(28.0))
-        .px(px(14.0))
-        .rounded(px(7.0))
+        .w(px(width))
+        .h(px(SEGMENT_HEIGHT))
+        .flex_shrink_0()
+        .rounded(px(SEGMENT_RADIUS))
         .flex()
         .items_center()
-        .bg(if active {
-            colors::BG_SEGMENT.to_hsla()
-        } else {
-            colors::TRANSPARENT.to_hsla()
-        })
+        .justify_center()
+        .whitespace_nowrap()
         .text_size(px(11.5))
         .text_color(if active {
             colors::TEXT.to_hsla()
@@ -952,7 +983,10 @@ fn mode_switch_cell(
             colors::TEXT_3.to_hsla()
         })
         .cursor_pointer()
-        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
         .on_click(on_click)
-        .child(label)
+        .child(label);
+    if !active {
+        cell = cell.hover(|style| style.bg(colors::BG_HOVER.to_hsla()));
+    }
+    cell
 }

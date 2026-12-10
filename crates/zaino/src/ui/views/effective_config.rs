@@ -1,12 +1,12 @@
 //! Agent config Effective mode view (`DESIGN.md` §14).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, relative, svg,
 };
 use tokio::runtime::Runtime;
 use zaino_protocol::{
@@ -20,13 +20,19 @@ use crate::editor;
 use crate::model::RoleChoice;
 use crate::model::agent_config::LoadStatus;
 use crate::model::effective::{
-    BarCategory, EffectiveModel, EffectiveState, RowAction, SourceKind, bar_category,
+    BAR_SEGMENTS, BarCategory, EffectiveModel, EffectiveState, RowAction, SourceKind, bar_category,
     category_color, harness_label, row_action, source_kind, suggestion_origin_label, token_hint,
     token_label,
 };
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, layout};
+use crate::ui::segmented::{
+    SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, StackedBar, highlight_overlay,
+    segment_fractions,
+};
 use crate::ui::text_input::is_text_keystroke;
+
+const HARNESS_WIDTHS: [f32; 2] = [104.0, 68.0];
 
 /// Events sent from the Effective mode view to the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +57,8 @@ pub(crate) struct EffectiveConfigView {
     role_open: bool,
     editor_template: String,
     count_tween: Tween,
+    harness_highlight: SlidingHighlight,
+    category_bar: StackedBar<BAR_SEGMENTS>,
 }
 
 impl EffectiveConfigView {
@@ -72,6 +80,8 @@ impl EffectiveConfigView {
             role_open: false,
             editor_template: String::new(),
             count_tween: Tween::settled(0.0, Duration::from_millis(260), reduce_motion),
+            harness_highlight: SlidingHighlight::new(&HARNESS_WIDTHS, 0, reduce_motion),
+            category_bar: StackedBar::new(reduce_motion),
         }
     }
 
@@ -95,6 +105,8 @@ impl EffectiveConfigView {
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         self.reduce_motion = reduce_motion;
         self.count_tween.set_reduce_motion(reduce_motion);
+        self.harness_highlight.set_reduce_motion(reduce_motion);
+        self.category_bar.set_reduce_motion(reduce_motion);
     }
 
     /// Updates the external editor command template from Settings.
@@ -481,14 +493,19 @@ impl EffectiveConfigView {
         }
     }
 
-    fn render_control_row(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_control_row(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        now: Instant,
+    ) -> AnyElement {
         let mut row = div()
             .relative()
             .flex()
             .items_start()
             .gap(px(8.0))
             .child(self.render_directory_field(window, cx))
-            .child(self.render_harness_control(cx))
+            .child(self.render_harness_control(cx, now))
             .child(self.render_role_control(cx));
         if self.model.suggestions_open() {
             row = row.child(self.render_suggestions(cx));
@@ -611,61 +628,77 @@ impl EffectiveConfigView {
         popover.into_any_element()
     }
 
-    fn render_harness_control(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let mut track = div()
+    fn render_harness_control(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
+        let selected = self.model.harness();
+        let selected_index = usize::from(selected == HarnessKind::Agy);
+        self.harness_highlight
+            .retarget_at(&HARNESS_WIDTHS, selected_index, now);
+        let highlight = self.harness_highlight.span_at(now);
+
+        let mut cells = Vec::with_capacity(HARNESS_WIDTHS.len());
+        for (index, harness) in [HarnessKind::Claude, HarnessKind::Agy]
+            .into_iter()
+            .enumerate()
+        {
+            let active = selected == harness;
+            let mut cell = div()
+                .id(if harness == HarnessKind::Claude {
+                    "effective-harness-claude"
+                } else {
+                    "effective-harness-agy"
+                })
+                .w(px(HARNESS_WIDTHS[index]))
+                .h(px(SEGMENT_HEIGHT))
+                .flex_shrink_0()
+                .rounded(px(SEGMENT_RADIUS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .whitespace_nowrap()
+                .text_size(px(11.0))
+                .text_color(if active {
+                    colors::TEXT.to_hsla()
+                } else {
+                    colors::TEXT_3.to_hsla()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.select_harness(harness, cx);
+                }))
+                .child(
+                    svg()
+                        .path(harness_icon(harness).asset_path())
+                        .size(px(14.0))
+                        .text_color(if harness == HarnessKind::Claude {
+                            colors::HARNESS_CLAUDE.to_hsla()
+                        } else {
+                            colors::HARNESS_AGY.to_hsla()
+                        }),
+                )
+                .child(harness_label(harness));
+            if !active {
+                cell = cell.hover(|style| style.bg(colors::BG_HOVER.to_hsla()));
+            }
+            cells.push(cell);
+        }
+
+        div()
             .h(px(32.0))
             .flex_shrink_0()
             .p(px(2.0))
             .rounded(px(9.0))
             .bg(colors::BG_RAISED.to_hsla())
-            .flex()
-            .items_center()
-            .gap(px(1.0));
-        for harness in [HarnessKind::Claude, HarnessKind::Agy] {
-            let active = self.model.harness() == harness;
-            track = track.child(
+            .child(
                 div()
-                    .id(if harness == HarnessKind::Claude {
-                        "effective-harness-claude"
-                    } else {
-                        "effective-harness-agy"
-                    })
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .rounded(px(7.0))
+                    .relative()
+                    .h(px(SEGMENT_HEIGHT))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .bg(if active {
-                        colors::BG_SEGMENT.to_hsla()
-                    } else {
-                        colors::TRANSPARENT.to_hsla()
-                    })
-                    .text_size(px(11.0))
-                    .text_color(if active {
-                        colors::TEXT.to_hsla()
-                    } else {
-                        colors::TEXT_3.to_hsla()
-                    })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.select_harness(harness, cx);
-                    }))
-                    .child(
-                        svg()
-                            .path(harness_icon(harness).asset_path())
-                            .size(px(14.0))
-                            .text_color(if harness == HarnessKind::Claude {
-                                colors::HARNESS_CLAUDE.to_hsla()
-                            } else {
-                                colors::HARNESS_AGY.to_hsla()
-                            }),
-                    )
-                    .child(harness_label(harness)),
-            );
-        }
-        track.into_any_element()
+                    .child(highlight_overlay(highlight))
+                    .children(cells),
+            )
+            .into_any_element()
     }
 
     fn render_role_control(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -748,7 +781,7 @@ impl EffectiveConfigView {
         control.into_any_element()
     }
 
-    fn render_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_body(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
         match self.model.state() {
             EffectiveState::Empty => self.render_empty(cx),
             EffectiveState::Idle => centered_message(
@@ -789,7 +822,7 @@ impl EffectiveConfigView {
                     ))
                     .into_any_element()
             }
-            EffectiveState::Ready => self.render_ready(cx),
+            EffectiveState::Ready => self.render_ready(cx, now),
         }
     }
 
@@ -884,7 +917,7 @@ impl EffectiveConfigView {
         column.into_any_element()
     }
 
-    fn render_ready(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_ready(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
         let mut column = div()
             .w_full()
             .max_w(px(760.0))
@@ -904,7 +937,7 @@ impl EffectiveConfigView {
         } else if let Some(message) = self.model.action().message.as_deref() {
             column = column.child(feedback_line(message, colors::SUCCESS));
         }
-        column = column.child(self.render_summary());
+        column = column.child(self.render_summary(now));
 
         let at_start: Vec<_> = self.model.at_start_rows().cloned().collect();
         if at_start.is_empty() {
@@ -1002,14 +1035,17 @@ impl EffectiveConfigView {
             .into_any_element()
     }
 
-    fn render_summary(&mut self) -> AnyElement {
+    fn render_summary(&mut self, now: Instant) -> AnyElement {
         let count = if self.reduce_motion {
             self.model.at_start_tokens()
         } else {
-            tokens_from_f32(self.count_tween.value())
+            tokens_from_f32(self.count_tween.value_at(now))
         };
         let totals = self.model.category_totals();
-        let bar = Self::render_category_bar(&totals);
+        let targets = segment_fractions(totals.map(|total| total.tokens));
+        self.category_bar.retarget_at(targets, now);
+        let values = self.category_bar.values_at(now);
+        let bar = Self::render_category_bar(&totals, &values);
         let legend = totals
             .iter()
             .map(|total| format!("{} {}", category_legend(total.category), total.tokens))
@@ -1055,7 +1091,10 @@ impl EffectiveConfigView {
             .into_any_element()
     }
 
-    fn render_category_bar(totals: &[crate::model::effective::CategoryTotal]) -> AnyElement {
+    fn render_category_bar(
+        totals: &[crate::model::effective::CategoryTotal; BAR_SEGMENTS],
+        values: &[f32; BAR_SEGMENTS],
+    ) -> AnyElement {
         let mut bar = div()
             .h(px(7.0))
             .w_full()
@@ -1063,11 +1102,12 @@ impl EffectiveConfigView {
             .overflow_hidden()
             .bg(colors::TRACK.to_hsla())
             .flex();
-        for total in totals.iter().filter(|total| total.tokens > 0) {
+        for (total, value) in totals.iter().zip(values) {
             bar = bar.child(
                 div()
                     .h_full()
-                    .flex_grow(tokens_to_f32(total.tokens))
+                    .w(relative(*value))
+                    .flex_shrink_0()
                     .bg(category_color(total.category).to_hsla()),
             );
         }
@@ -1258,10 +1298,16 @@ impl EffectiveConfigView {
 
 impl Render for EffectiveConfigView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.reduce_motion && self.count_tween.active() {
+        let now = Instant::now();
+        let control_row = self.render_control_row(window, cx, now);
+        let body = self.render_body(cx, now);
+        let ready = matches!(self.model.state(), EffectiveState::Ready);
+        if !self.reduce_motion
+            && (self.harness_highlight.active_at(now)
+                || (ready && (self.count_tween.active_at(now) || self.category_bar.active_at(now))))
+        {
             window.request_animation_frame();
         }
-        let body = self.render_body(cx);
         let mut root = div()
             .id("effective-view-root")
             .relative()
@@ -1289,7 +1335,7 @@ impl Render for EffectiveConfigView {
                 .flex_shrink_0()
                 .p(px(20.0))
                 .pb(px(0.0))
-                .child(self.render_control_row(window, cx)),
+                .child(control_row),
         )
         .child(body)
     }

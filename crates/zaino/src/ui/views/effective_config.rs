@@ -11,11 +11,11 @@ use gpui::{
 use tokio::runtime::Runtime;
 use zaino_protocol::{
     ConfigImportFileParams, ConfigListParams, DirectoriesSuggestParams, EffectiveConfigRowDto,
-    HarnessKind,
+    HarnessKind, ImportFileErrorData,
 };
 
 use crate::assets::{FontFamilies, IconName};
-use crate::daemon_client::{DaemonClient, DaemonNotification};
+use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
 use crate::editor;
 use crate::model::RoleChoice;
 use crate::model::agent_config::LoadStatus;
@@ -315,6 +315,17 @@ impl EffectiveConfigView {
     }
 
     fn import_file(&mut self, source_path: String, cx: &mut Context<Self>) {
+        self.spawn_import(
+            ConfigImportFileParams {
+                source_path,
+                store_path: None,
+                overwrite: false,
+            },
+            cx,
+        );
+    }
+
+    fn spawn_import(&mut self, params: ConfigImportFileParams, cx: &mut Context<Self>) {
         if self.model.action().busy {
             return;
         }
@@ -323,12 +334,9 @@ impl EffectiveConfigView {
             cx.notify();
             return;
         };
+        let source_path = params.source_path.clone();
         self.model.begin_action();
-        let params = ConfigImportFileParams {
-            source_path,
-            store_path: None,
-            overwrite: false,
-        };
+        cx.notify();
         let task = self
             .runtime
             .spawn(async move { client.config_import_file(params).await });
@@ -341,13 +349,26 @@ impl EffectiveConfigView {
                             .finish_action(format!("Imported into {}", result.store_path));
                         view.compute(cx);
                     }
-                    Ok(Err(err)) => view.model.fail_action(err.to_string()),
+                    Ok(Err(err)) => {
+                        if let Some(store_paths) = import_destination_exists(&err) {
+                            view.model
+                                .fail_import_destination_exists(source_path.clone(), store_paths);
+                        } else {
+                            view.model.fail_action(err.to_string());
+                        }
+                    }
                     Err(err) => view.model.fail_action(format!("Import task failed: {err}")),
                 }
                 cx.notify();
             }));
         })
         .detach();
+    }
+
+    fn confirm_overwrite_import(&mut self, cx: &mut Context<Self>) {
+        if let Some(params) = self.model.request_overwrite_import() {
+            self.spawn_import(params, cx);
+        }
     }
 
     fn handle_dir_key_down(
@@ -379,6 +400,7 @@ impl EffectiveConfigView {
                     self.model.move_suggestion(1);
                 } else {
                     self.model.open_suggestions();
+                    self.model.move_suggestion(1);
                 }
                 cx.stop_propagation();
                 cx.notify();
@@ -872,6 +894,9 @@ impl EffectiveConfigView {
         } else if let Some(message) = self.model.action().message.as_deref() {
             column = column.child(feedback_line(message, colors::SUCCESS));
         }
+        if self.model.pending_import().is_some() {
+            column = column.child(self.render_import_confirm(cx));
+        }
         column = column.child(self.render_summary());
 
         let at_start: Vec<_> = self.model.at_start_rows().cloned().collect();
@@ -899,6 +924,74 @@ impl EffectiveConfigView {
             .flex()
             .justify_center()
             .child(column)
+            .into_any_element()
+    }
+
+    fn render_import_confirm(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pending) = self.model.pending_import().cloned() else {
+            return div().into_any_element();
+        };
+        let paths = pending.store_paths.join(", ");
+        div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(11.0))
+            .border_1()
+            .border_color(colors::NOTICE_BORDER.to_hsla())
+            .bg(colors::NOTICE_BG.to_hsla())
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors::TEXT.to_hsla())
+                            .child("Store file already exists"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(colors::TEXT_3.to_hsla())
+                            .child(format!("{paths} would change. Overwrite?")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("effective-import-overwrite")
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(colors::PRIMARY_BG.to_hsla())
+                    .text_size(px(11.0))
+                    .text_color(colors::PRIMARY_FG.to_hsla())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                    .on_click(cx.listener(|view, _, _, cx| view.confirm_overwrite_import(cx)))
+                    .child("Overwrite"),
+            )
+            .child(
+                div()
+                    .id("effective-import-cancel")
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .text_size(px(11.0))
+                    .text_color(colors::TEXT_3.to_hsla())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.model.cancel_pending_import();
+                        cx.notify();
+                    }))
+                    .child("Cancel"),
+            )
             .into_any_element()
     }
 
@@ -1199,6 +1292,22 @@ fn harness_icon(harness: HarnessKind) -> IconName {
     match harness {
         HarnessKind::Claude => IconName::Claude,
         HarnessKind::Agy => IconName::Agy,
+    }
+}
+
+fn import_destination_exists(error: &DaemonClientError) -> Option<Vec<String>> {
+    let DaemonClientError::Rpc {
+        data: Some(data), ..
+    } = error
+    else {
+        return None;
+    };
+    match serde_json::from_value::<ImportFileErrorData>(data.clone()) {
+        Ok(ImportFileErrorData::DestinationExists { store_paths }) => Some(store_paths),
+        Err(err) => {
+            tracing::warn!(error = %err, "unrecognized import error data");
+            None
+        }
     }
 }
 

@@ -828,6 +828,186 @@ async fn config_import_file_classifies_converts_and_rejects_unsafe_sources() {
 }
 
 #[tokio::test]
+async fn config_import_file_handles_mcp_and_settings_destinations() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let mcp_source = harness.tmp.path().join(".claude.json");
+    std::fs::write(
+        &mcp_source,
+        r#"{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "server-github"],
+      "env": { "GITHUB_TOKEN": "ghp_neverwrite000000" }
+    }
+  }
+}"#,
+    )
+    .expect("write mcp source");
+    let mcp_import = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": mcp_source.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(mcp_import["result"]["store_path"], "mcp/github.toml");
+    let mcp = std::fs::read_to_string(harness.paths.store_root().as_path().join("mcp/github.toml"))
+        .expect("read imported mcp");
+    assert!(!mcp.contains("ghp_neverwrite000000"));
+    assert!(mcp.contains("command"));
+
+    let settings_source = harness.tmp.path().join(".claude/settings.json");
+    std::fs::create_dir_all(settings_source.parent().expect("parent")).expect("settings dir");
+    let original_settings = r#"{
+  "permissions": { "allow": ["Bash(git status*)"] },
+  "env": { "OPENAI_API_KEY": "sk-fake-000000000000" }
+}"#;
+    std::fs::write(&settings_source, original_settings).expect("write settings source");
+    let settings_import = send_rpc(
+        &mut ws,
+        11,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": settings_source.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    let store_path = settings_import["result"]["store_path"]
+        .as_str()
+        .expect("store_path");
+    assert!(
+        ["policies/imported.toml", "settings.toml"].contains(&store_path),
+        "unexpected settings destination {store_path}"
+    );
+    let store = harness.paths.store_root().as_path();
+    assert!(store.join("policies/imported.toml").is_file());
+    let settings = std::fs::read_to_string(store.join("settings.toml")).expect("read settings");
+    assert!(!settings.contains("sk-fake-000000000000"));
+
+    let noop = send_rpc(
+        &mut ws,
+        12,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": settings_source.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert!(noop.get("error").is_none(), "{noop}");
+    assert_eq!(
+        std::fs::read_to_string(store.join("settings.toml")).expect("read settings"),
+        settings
+    );
+
+    std::fs::write(
+        &settings_source,
+        r#"{
+  "permissions": { "allow": ["Bash(git status*)"] },
+  "env": { "OPENAI_API_KEY": "sk-fake-000000000000", "OTHER": "value" }
+}"#,
+    )
+    .expect("write changed settings source");
+    let rejected = send_rpc(
+        &mut ws,
+        13,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": settings_source.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(rejected["error"]["code"], INVALID_PARAMS);
+    assert_eq!(rejected["error"]["data"]["kind"], "destination_exists");
+    assert!(
+        rejected["error"]["data"]["store_paths"]
+            .as_array()
+            .expect("store_paths")
+            .iter()
+            .any(|path| path == "settings.toml")
+    );
+    assert_eq!(
+        std::fs::read_to_string(store.join("settings.toml")).expect("read settings"),
+        settings
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_reports_real_mcp_renames_and_removals() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::write(
+        store.join("mcp/github.toml"),
+        "transport = \"stdio\"\ncommand = \"old\"\nharnesses = [\"agy\"]\n",
+    )
+    .expect("write existing mcp");
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(
+        &source,
+        r#"{
+  "mcpServers": {
+    "github": { "command": "npx", "args": ["-y", "server-github"] }
+  }
+}"#,
+    )
+    .expect("write mcp source");
+
+    let imported = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("rpc");
+    let store_path = imported["result"]["store_path"]
+        .as_str()
+        .expect("store_path");
+    assert_ne!(store_path, "mcp/github.toml");
+    assert!(
+        ["mcp/github-claude.toml", "mcp/github-agy.toml"].contains(&store_path),
+        "unexpected real destination {store_path}"
+    );
+    assert!(!store.join("mcp/github.toml").exists());
+    assert!(store.join("mcp/github-claude.toml").is_file());
+    assert!(store.join("mcp/github-agy.toml").is_file());
+
+    let notification = loop {
+        let notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+            .await
+            .expect("notif");
+        if notif["params"]["reason"] == "import_file" {
+            break notif;
+        }
+    };
+    let paths = notification["params"]["paths"]
+        .as_array()
+        .expect("paths")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        paths.contains(&"mcp/github.toml"),
+        "removed path missing: {paths:?}"
+    );
+    assert!(paths.contains(&"mcp/github-claude.toml"));
+    assert!(paths.contains(&"mcp/github-agy.toml"));
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn store_path_guards_symlink_confinement_and_size_caps() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");

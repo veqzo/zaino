@@ -117,6 +117,15 @@ pub enum EffectiveState {
     Ready,
 }
 
+/// Confirmation shown when an import would overwrite an existing Store file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportConfirmation {
+    /// Native source path to import again with `overwrite: true`.
+    pub source_path: String,
+    /// Store-relative paths that would change.
+    pub store_paths: Vec<String>,
+}
+
 /// Busy and result feedback for editor and import actions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffectiveActionState {
@@ -126,6 +135,8 @@ pub struct EffectiveActionState {
     pub message: Option<String>,
     /// Failure message.
     pub error: Option<String>,
+    /// Pending overwrite confirmation for an import.
+    pub pending_import: Option<ImportConfirmation>,
 }
 
 /// Pure Effective mode view model.
@@ -262,6 +273,7 @@ impl EffectiveModel {
         if !self.action.busy {
             self.action.message = None;
             self.action.error = None;
+            self.action.pending_import = None;
         }
     }
 
@@ -536,6 +548,7 @@ impl EffectiveModel {
             busy: true,
             message: None,
             error: None,
+            pending_import: None,
         };
     }
 
@@ -545,6 +558,7 @@ impl EffectiveModel {
             busy: false,
             message: Some(message.into()),
             error: None,
+            pending_import: None,
         };
     }
 
@@ -554,7 +568,49 @@ impl EffectiveModel {
             busy: false,
             message: None,
             error: Some(error.into()),
+            pending_import: None,
         };
+    }
+
+    /// Records an import that needs overwrite confirmation.
+    pub fn fail_import_destination_exists(
+        &mut self,
+        source_path: impl Into<String>,
+        store_paths: Vec<String>,
+    ) {
+        self.action = EffectiveActionState {
+            busy: false,
+            message: None,
+            error: Some("Store destination already exists".to_owned()),
+            pending_import: Some(ImportConfirmation {
+                source_path: source_path.into(),
+                store_paths,
+            }),
+        };
+    }
+
+    /// Returns the pending overwrite confirmation.
+    #[must_use]
+    pub fn pending_import(&self) -> Option<&ImportConfirmation> {
+        self.action.pending_import.as_ref()
+    }
+
+    /// Clears a pending overwrite confirmation.
+    pub fn cancel_pending_import(&mut self) {
+        self.action.pending_import = None;
+        self.action.error = None;
+    }
+
+    /// Takes the pending import and returns overwrite parameters for a resend.
+    pub fn request_overwrite_import(&mut self) -> Option<ConfigImportFileParams> {
+        let pending = self.action.pending_import.take()?;
+        self.action.error = None;
+        self.action.message = None;
+        Some(ConfigImportFileParams {
+            source_path: pending.source_path,
+            store_path: None,
+            overwrite: true,
+        })
     }
 }
 
@@ -1118,6 +1174,41 @@ mod tests {
         model.begin_action();
         model.set_dir("/home/me/third");
         assert!(model.action().busy);
+    }
+
+    #[test]
+    fn destination_exists_import_requests_overwrite_and_can_be_cancelled() {
+        let mut model = EffectiveModel::new();
+        model.fail_import_destination_exists(
+            "/home/me/site/.claude/settings.json",
+            vec![
+                "settings.toml".to_owned(),
+                "policies/imported.toml".to_owned(),
+            ],
+        );
+
+        let pending = model.pending_import().expect("pending import");
+        assert_eq!(pending.source_path, "/home/me/site/.claude/settings.json");
+        assert_eq!(pending.store_paths.len(), 2);
+        assert!(!model.action().busy);
+
+        let params = model.request_overwrite_import().expect("overwrite params");
+        assert_eq!(params.source_path, "/home/me/site/.claude/settings.json");
+        assert_eq!(params.store_path, None);
+        assert!(params.overwrite);
+        assert!(model.pending_import().is_none());
+    }
+
+    #[test]
+    fn cancelling_an_overwrite_import_clears_the_prompt() {
+        let mut model = EffectiveModel::new();
+        model.fail_import_destination_exists(
+            "/home/me/site/.claude/settings.json",
+            vec!["settings.toml".to_owned()],
+        );
+        model.cancel_pending_import();
+        assert!(model.pending_import().is_none());
+        assert!(model.action().error.is_none());
     }
 
     #[test]

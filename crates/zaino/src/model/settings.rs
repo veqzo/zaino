@@ -3,6 +3,7 @@
 //! Daemon-persisted values go through `settings.get` / `settings.update`; editor and motion
 //! preferences stay on this device in a small JSON file outside the Store.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
@@ -124,13 +125,31 @@ impl ClientSettings {
         }
         let raw = serde_json::to_string_pretty(self).map_err(ClientSettingsError::Serialize)?;
         let temporary = path.with_extension("json.tmp");
-        if let Err(source) = std::fs::write(&temporary, raw) {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temporary)
+            .map_err(|source| ClientSettingsError::Write {
+                path: temporary.clone(),
+                source,
+            })?;
+        if let Err(source) = file
+            .write_all(raw.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
             drop(std::fs::remove_file(&temporary));
             return Err(ClientSettingsError::Write {
                 path: temporary,
                 source,
             });
         }
+        drop(file);
         let mut attempt = 0;
         loop {
             match std::fs::rename(&temporary, path) {
@@ -1007,5 +1026,42 @@ mod tests {
             queue.finish(3),
             super::SaveFinish::Idle { superseded: false }
         );
+    }
+
+    #[test]
+    fn saved_settings_are_private_and_refuse_a_symlink_temp_file() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        let settings = ClientSettings::default();
+        settings.save_to_path(&path).expect("save settings");
+        assert_eq!(
+            ClientSettings::load_from_path(&path).expect("load settings"),
+            settings
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = std::fs::metadata(&path)
+                .expect("settings metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "settings mode was {mode:o}");
+
+            let temporary = path.with_extension("json.tmp");
+            let victim = tmp.path().join("victim.json");
+            std::fs::write(&victim, "do not touch").expect("write victim");
+            std::os::unix::fs::symlink(&victim, &temporary).expect("symlink temp path");
+            let err = settings
+                .save_to_path(&path)
+                .expect_err("symlink temp path must be refused");
+            assert!(matches!(err, super::ClientSettingsError::Write { .. }));
+            assert_eq!(
+                std::fs::read_to_string(&victim).expect("read victim"),
+                "do not touch"
+            );
+        }
     }
 }

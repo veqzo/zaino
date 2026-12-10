@@ -1933,3 +1933,87 @@ fn skill_support_spaced_and_json_lookalikes_are_kept() -> Result<(), Box<dyn Err
     );
     Ok(())
 }
+
+#[test]
+fn markdown_fenced_assignments_are_replaced_and_prose_kept() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let rule = concat!(
+        "# Rule\n\n",
+        "Prose outside fence:\n",
+        "export BAO_TOKEN=opaque_prose_token_one\n",
+        "API_KEY = \"opaque_prose_key_two\"\n\n",
+        "```bash\n",
+        "export BAO_TOKEN=opaque_fence_token_three\n",
+        "max_tokens = 4096\n",
+        "```\n\n",
+        "   ~~~python\n",
+        "API_KEY = \"opaque_tilde_fence_four\"\n",
+        "~~~\n\n",
+        "```\n",
+        "DISCORD_TOKEN=opaque_unclosed_fence_five\n",
+    );
+    write_fixture(&home.join(".claude/rules/fenced.md"), rule)?;
+    write_fixture(
+        &home.join(".claude/skills/fenced-skill/SKILL.md"),
+        "---\nname: fenced-skill\n---\n\n```sh\nexport BAO_TOKEN=opaque_skill_fence_six\n```\n",
+    )?;
+    write_fixture(
+        &home.join(".claude/commands/fenced-cmd.md"),
+        "Run:\n\n~~~\nAPI_KEY = \"opaque_cmd_fence_seven\"\n~~~\n",
+    )?;
+    write_fixture(
+        &home.join(".claude/agents/fenced-agent.md"),
+        "Agent:\n\n```env\nSECRET_KEY=opaque_agent_fence_eight\n```\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let stored_rule = fs::read_to_string(paths.store_root().as_path().join("rules/fenced.md"))?;
+    let stored_skill = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/fenced-skill/SKILL.md"),
+    )?;
+    let stored_cmd =
+        fs::read_to_string(paths.store_root().as_path().join("commands/fenced-cmd.md"))?;
+    let stored_agent =
+        fs::read_to_string(paths.store_root().as_path().join("agents/fenced-agent.md"))?;
+
+    assert!(
+        stored_rule.contains("export BAO_TOKEN=opaque_prose_token_one"),
+        "prose line must remain unchanged: {stored_rule}"
+    );
+    assert!(
+        stored_rule.contains("API_KEY = \"opaque_prose_key_two\""),
+        "prose line must remain unchanged: {stored_rule}"
+    );
+    assert!(
+        stored_rule.contains("max_tokens = 4096"),
+        "lookalike in fence must be kept: {stored_rule}"
+    );
+    for secret in [
+        "opaque_fence_token_three",
+        "opaque_tilde_fence_four",
+        "opaque_unclosed_fence_five",
+    ] {
+        assert!(!stored_rule.contains(secret), "stored_rule: {stored_rule}");
+    }
+    assert!(
+        !stored_skill.contains("opaque_skill_fence_six"),
+        "stored_skill: {stored_skill}"
+    );
+    assert!(
+        !stored_cmd.contains("opaque_cmd_fence_seven"),
+        "stored_cmd: {stored_cmd}"
+    );
+    assert!(
+        !stored_agent.contains("opaque_agent_fence_eight"),
+        "stored_agent: {stored_agent}"
+    );
+    assert_eq!(report.replaced_secrets.len(), 6);
+    Ok(())
+}

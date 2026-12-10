@@ -393,13 +393,26 @@ pub(super) fn read_utf8(path: &Path) -> Result<String, ImportError> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssignmentScope {
+    FencedCodeBlocks,
+    AllLines,
+}
+
 pub(super) fn sanitize_markdown_secrets(
     src_path: &Path,
     raw: &str,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<String, ImportError> {
-    sanitize_text_secrets(src_path, raw, prompter, report, false)
+    sanitize_text_secrets(
+        src_path,
+        raw,
+        prompter,
+        report,
+        AssignmentScope::FencedCodeBlocks,
+        false,
+    )
 }
 
 pub(super) fn sanitize_support_file_secrets(
@@ -408,7 +421,14 @@ pub(super) fn sanitize_support_file_secrets(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<String, ImportError> {
-    sanitize_text_secrets(src_path, raw, prompter, report, true)
+    sanitize_text_secrets(
+        src_path,
+        raw,
+        prompter,
+        report,
+        AssignmentScope::AllLines,
+        true,
+    )
 }
 
 fn sanitize_text_secrets(
@@ -416,7 +436,8 @@ fn sanitize_text_secrets(
     raw: &str,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
-    check_assignments: bool,
+    assignment_scope: AssignmentScope,
+    require_pem_at_start_or_inline: bool,
 ) -> Result<String, ImportError> {
     let file_stem = src_path
         .file_stem()
@@ -427,6 +448,7 @@ fn sanitize_text_secrets(
     let mut index = 0usize;
     // A BEGIN without an END means no later BEGIN can be terminated either.
     let mut pem_end_exhausted = false;
+    let mut open_fence: Option<(u8, usize)> = None;
 
     while index < lines.len() {
         let line = lines[index];
@@ -441,7 +463,7 @@ fn sanitize_text_secrets(
                             .any(|segment| !trim_pem_candidate(segment).is_empty())
                     });
             let marker_at_start = pem_content(line).starts_with(PEM_BEGIN_PREFIX);
-            if !check_assignments || marker_at_start || inline_block {
+            if !require_pem_at_start_or_inline || marker_at_start || inline_block {
                 let begin_line = index + 1;
                 let field_path = format!("line {begin_line}");
                 report.skipped_secrets.push(SkippedSecret {
@@ -509,6 +531,25 @@ fn sanitize_text_secrets(
             }
         }
 
+        let in_fence = match assignment_scope {
+            AssignmentScope::AllLines => true,
+            AssignmentScope::FencedCodeBlocks => {
+                if let Some((fence_char, min_len)) = open_fence {
+                    if is_fence_close(line, fence_char, min_len) {
+                        open_fence = None;
+                        false
+                    } else {
+                        true
+                    }
+                } else if let Some(fence) = parse_fence_open(line) {
+                    open_fence = Some(fence);
+                    false
+                } else {
+                    false
+                }
+            }
+        };
+
         let line_num = index + 1;
         let field_path = format!("line {line_num}");
         let mut rebuilt = String::with_capacity(line.len());
@@ -516,7 +557,7 @@ fn sanitize_text_secrets(
         let mut drop_line = false;
         let spans = whitespace_token_spans(line);
         let auth_tokens = auth_scheme_credential_tokens(line, &spans);
-        let assignment_values = if check_assignments {
+        let assignment_values = if in_fence {
             assignment_secret_values(line, &spans)
         } else {
             Vec::new()
@@ -632,6 +673,39 @@ fn sanitize_text_secrets(
         out.push('\n');
     }
     Ok(out)
+}
+
+fn leading_spaces_up_to_three(line: &str) -> Option<&str> {
+    let spaces = line.bytes().take_while(|&b| b == b' ').count();
+    (spaces <= 3).then(|| &line[spaces..])
+}
+
+fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
+    let rest = leading_spaces_up_to_three(line)?;
+    let first = *rest.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &rest[len..];
+    if first == b'`' && info.as_bytes().contains(&b'`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+fn is_fence_close(line: &str, fence_char: u8, min_len: usize) -> bool {
+    let Some(rest) = leading_spaces_up_to_three(line) else {
+        return false;
+    };
+    let len = rest.bytes().take_while(|&b| b == fence_char).count();
+    if len < min_len {
+        return false;
+    }
+    rest[len..].bytes().all(|b| matches!(b, b' ' | b'\t'))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

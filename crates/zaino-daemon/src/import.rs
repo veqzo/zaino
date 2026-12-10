@@ -25,6 +25,8 @@ use structured::{
     import_claude_mcp_file, import_claude_settings_file,
 };
 
+pub(crate) const MAX_STORE_FILE_BYTES: u64 = zaino_protocol::MAX_FRAME_SIZE_BYTES as u64;
+
 /// Candidate secret value detected in a native structured config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretCandidate {

@@ -7,9 +7,16 @@ use std::path::{Path, PathBuf};
 use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
 
 use super::super::{
-    ImportError, ImportReport, ImportSource, OverwriteMode, SecretPrompter, write_store_file,
+    ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, OverwriteMode, SecretPrompter,
+    write_store_file,
 };
-use super::{read_utf8, sanitize_markdown_secrets};
+use super::{
+    is_pem_body_line, is_pem_header_line, read_utf8, sanitize_markdown_secrets,
+    sanitize_support_file_secrets, trim_pem_candidate,
+};
+
+const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
+const PEM_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY-----";
 
 pub(super) fn import_skills(
     home_dir: &Path,
@@ -127,6 +134,13 @@ pub(in super::super) fn import_single_skill_file(
         ));
         return Ok(());
     }
+    if source.bytes.len() as u64 > MAX_STORE_FILE_BYTES {
+        report.warnings.push(format!(
+            "skipped oversized skill file: {}",
+            skill_src_file.display()
+        ));
+        return Ok(());
+    }
     let target = store_root.join("skills").join(skill_name).join(rel_path);
     if rel_path == Path::new("SKILL.md") {
         let raw = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?;
@@ -180,6 +194,13 @@ fn sanitize_skill_support_bytes(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<Option<Vec<u8>>, ImportError> {
+    if bytes.len() as u64 > MAX_STORE_FILE_BYTES {
+        report.warnings.push(format!(
+            "skipped oversized skill support file: {}",
+            path.display()
+        ));
+        return Ok(None);
+    }
     let Ok(raw) = std::str::from_utf8(bytes) else {
         report.warnings.push(format!(
             "skipped non-UTF-8 skill support file: {}",
@@ -196,7 +217,7 @@ fn sanitize_skill_support_bytes(
     }
     let replaced_before = report.replaced_secrets.len();
     let skipped_before = report.skipped_secrets.len();
-    let sanitized = sanitize_markdown_secrets(path, raw, prompter, report)?;
+    let sanitized = sanitize_support_file_secrets(path, raw, prompter, report)?;
     if report.replaced_secrets.len() == replaced_before
         && report.skipped_secrets.len() == skipped_before
     {
@@ -206,18 +227,33 @@ fn sanitize_skill_support_bytes(
 }
 
 fn contains_pem_private_key_block(raw: &str) -> bool {
-    let mut in_block = false;
-    for line in raw.lines() {
-        let trimmed = line.trim_start();
-        if in_block {
-            if trimmed.starts_with("-----END ") {
-                return true;
-            }
-        } else if trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY") {
-            in_block = true;
+    raw.match_indices(PEM_BEGIN_PREFIX).any(|(begin, _)| {
+        let after_begin = &raw[begin..];
+        let line = after_begin.split('\n').next().unwrap_or(after_begin);
+        let Some(key_pos) = line.find(PEM_PRIVATE_KEY_SUFFIX) else {
+            return false;
+        };
+        let after_marker = &line[key_pos + PEM_PRIVATE_KEY_SUFFIX.len()..];
+        if let Some(escaped) = after_marker
+            .find("\\n")
+            .map(|index| &after_marker[index + 2..])
+            && escaped
+                .split("\\n")
+                .map(trim_pem_candidate)
+                .find(|segment| !segment.is_empty())
+                .is_some_and(|segment| is_pem_header_line(segment) || is_pem_body_line(segment))
+        {
+            return true;
         }
-    }
-    false
+        after_begin
+            .split_once('\n')
+            .map(|(_, rest)| rest)
+            .into_iter()
+            .flat_map(str::lines)
+            .map(trim_pem_candidate)
+            .find(|line| !line.is_empty())
+            .is_some_and(|line| is_pem_header_line(line) || is_pem_body_line(line))
+    })
 }
 
 fn write_skill_dir(
@@ -239,6 +275,13 @@ fn write_skill_dir(
         if !meta.file_type().is_file() {
             report.warnings.push(format!(
                 "skipped non-regular file in skill directory: {}",
+                src_file.display()
+            ));
+            continue;
+        }
+        if meta.len() > MAX_STORE_FILE_BYTES {
+            report.warnings.push(format!(
+                "skipped oversized file in skill directory: {}",
                 src_file.display()
             ));
             continue;

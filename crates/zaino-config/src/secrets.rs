@@ -621,16 +621,17 @@ const SECRET_VALUE_PREFIXES: [&str; 33] = [
     "eyJ",
 ];
 
-fn has_known_secret_prefix(slice: &str) -> bool {
+const MAX_SECRET_TOKEN_BYTES: usize = 8 * 1024;
+
+// `has_dot` says whether `token` contains a `.`. Callers track it so long tokens stay linear.
+fn has_known_secret_prefix(token: &str, has_dot: bool) -> bool {
     for prefix in SECRET_VALUE_PREFIXES {
-        if slice.starts_with(prefix) {
-            let token = extract_value_token(slice);
-            if token.len() >= 12
-                && !is_only_var_refs(&token[prefix.len()..])
-                && (prefix != "eyJ" || is_jwt_shape(token))
-            {
-                return true;
-            }
+        if token.starts_with(prefix)
+            && token.len() >= 12
+            && !is_only_var_refs(&token[prefix.len()..])
+            && (prefix != "eyJ" || (has_dot && is_jwt_shape(token)))
+        {
+            return true;
         }
     }
     false
@@ -645,12 +646,25 @@ pub fn is_secret_value_pattern(val: &str) -> bool {
         return true;
     }
 
+    let mut token_end = 0usize;
+    let mut next_dot = val.find('.');
     for (idx, _) in val.char_indices() {
+        if idx >= token_end {
+            token_end = idx + extract_value_token(&val[idx..]).len();
+        }
+        if next_dot.is_some_and(|dot| dot < idx) {
+            next_dot = val[idx..].find('.').map(|offset| idx + offset);
+        }
         if !is_token_boundary(val, idx) {
             continue;
         }
         let slice = &val[idx..];
-        if has_known_secret_prefix(slice) {
+        let mut capped_end = token_end.min(idx + MAX_SECRET_TOKEN_BYTES);
+        while !val.is_char_boundary(capped_end) {
+            capped_end -= 1;
+        }
+        let has_dot = next_dot.is_some_and(|dot| dot < capped_end);
+        if has_known_secret_prefix(&val[idx..capped_end], has_dot) {
             return true;
         }
         if let Some(rest) = strip_auth_scheme_prefix(slice, "Bearer ")
@@ -742,7 +756,9 @@ fn has_secret_url_query_param(val: &str) -> bool {
                 if trimmed_val.is_empty() || is_only_var_refs(trimmed_val) {
                     continue;
                 }
-                if is_secret_key_name(param_name) || has_known_secret_prefix(trimmed_val) {
+                if is_secret_key_name(param_name)
+                    || has_known_secret_prefix(trimmed_val, trimmed_val.contains('.'))
+                {
                     return true;
                 }
             }

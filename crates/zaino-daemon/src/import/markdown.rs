@@ -7,8 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use zaino_config::{
-    is_only_var_refs, is_secret_value_pattern, is_valid_var_name, redact_secret_preview,
-    suggest_var_name,
+    is_only_var_refs, is_secret_key_name, is_secret_value_pattern, is_valid_var_name,
+    redact_secret_preview, suggest_var_name,
 };
 use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
 
@@ -18,6 +18,10 @@ use super::{
 };
 pub(super) use skills::import_single_skill_file;
 use skills::import_skills;
+
+const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
+const PEM_END_PREFIX: &str = "-----END ";
+const PEM_PRIVATE_KEY_WORD: &str = "PRIVATE KEY";
 
 pub(super) fn import_all_markdown(
     home_dir: &Path,
@@ -395,6 +399,25 @@ pub(super) fn sanitize_markdown_secrets(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<String, ImportError> {
+    sanitize_text_secrets(src_path, raw, prompter, report, false)
+}
+
+pub(super) fn sanitize_support_file_secrets(
+    src_path: &Path,
+    raw: &str,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<String, ImportError> {
+    sanitize_text_secrets(src_path, raw, prompter, report, true)
+}
+
+fn sanitize_text_secrets(
+    src_path: &Path,
+    raw: &str,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+    check_assignments: bool,
+) -> Result<String, ImportError> {
     let file_stem = src_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -407,56 +430,83 @@ pub(super) fn sanitize_markdown_secrets(
 
     while index < lines.len() {
         let line = lines[index];
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY") {
-            let begin_line = index + 1;
-            let field_path = format!("line {begin_line}");
-            report.skipped_secrets.push(SkippedSecret {
-                source_path: src_path.to_path_buf(),
-                field_path: field_path.clone(),
-            });
-            let end_index = if pem_end_exhausted {
-                None
-            } else {
-                lines[index + 1..]
-                    .iter()
-                    .position(|candidate| candidate.trim_start().starts_with("-----END "))
-                    .map(|offset| index + 1 + offset)
-            };
-            if let Some(end_index) = end_index {
-                report.warnings.push(format!(
-                    "dropped PEM private key block starting at line {begin_line} in {}",
-                    src_path.display()
-                ));
-                index = end_index + 1;
-            } else {
-                pem_end_exhausted = true;
-                let body_start = index + 1;
-                let mut body_end = body_start;
-                while body_end < lines.len() && is_pem_body_line(lines[body_end]) {
-                    body_end += 1;
-                }
-                if body_end > body_start
-                    && body_end < lines.len()
-                    && is_pem_tail_line(lines[body_end])
-                {
-                    body_end += 1;
-                }
-                let skipped_body = body_end - body_start;
-                if skipped_body == 0 {
-                    report.warnings.push(format!(
-                        "dropped unterminated PEM private key marker at line {begin_line} in {}",
-                        src_path.display()
-                    ));
+        if line.contains(PEM_BEGIN_PREFIX) && line.contains(PEM_PRIVATE_KEY_WORD) {
+            let inline_block = line.contains(PEM_END_PREFIX)
+                || line
+                    .find(PEM_BEGIN_PREFIX)
+                    .and_then(|begin| line[begin..].split_once("\\n"))
+                    .is_some_and(|(_, after_newline)| {
+                        after_newline
+                            .split("\\n")
+                            .any(|segment| !trim_pem_candidate(segment).is_empty())
+                    });
+            let marker_at_start = pem_content(line).starts_with(PEM_BEGIN_PREFIX);
+            if !check_assignments || marker_at_start || inline_block {
+                let begin_line = index + 1;
+                let field_path = format!("line {begin_line}");
+                report.skipped_secrets.push(SkippedSecret {
+                    source_path: src_path.to_path_buf(),
+                    field_path: field_path.clone(),
+                });
+                let end_index = if inline_block || pem_end_exhausted {
+                    None
                 } else {
+                    lines[index + 1..]
+                        .iter()
+                        .position(|candidate| candidate.contains(PEM_END_PREFIX))
+                        .map(|offset| index + 1 + offset)
+                };
+                if inline_block {
                     report.warnings.push(format!(
-                        "dropped unterminated PEM private key marker at line {begin_line} in {} (skipped {skipped_body} base64 lines)",
+                        "dropped inline PEM private key at line {begin_line} in {}",
                         src_path.display()
                     ));
+                    index += 1;
+                } else if let Some(end_index) = end_index {
+                    report.warnings.push(format!(
+                        "dropped PEM private key block starting at line {begin_line} in {}",
+                        src_path.display()
+                    ));
+                    index = end_index + 1;
+                } else {
+                    pem_end_exhausted = true;
+                    let mut body_start = index + 1;
+                    let has_headers = body_start < lines.len()
+                        && pem_content(lines[body_start]).starts_with("Proc-Type:");
+                    if has_headers {
+                        while body_start < lines.len() && is_pem_header_line(lines[body_start]) {
+                            body_start += 1;
+                        }
+                    }
+                    while body_start < lines.len() && pem_content(lines[body_start]).is_empty() {
+                        body_start += 1;
+                    }
+                    let mut body_end = body_start;
+                    while body_end < lines.len() && is_pem_body_line(lines[body_end]) {
+                        body_end += 1;
+                    }
+                    if body_end > body_start
+                        && body_end < lines.len()
+                        && is_pem_tail_line(lines[body_end])
+                    {
+                        body_end += 1;
+                    }
+                    let skipped_body = body_end - body_start;
+                    if skipped_body == 0 {
+                        report.warnings.push(format!(
+                            "dropped unterminated PEM private key marker at line {begin_line} in {}",
+                            src_path.display()
+                        ));
+                    } else {
+                        report.warnings.push(format!(
+                            "dropped unterminated PEM private key marker at line {begin_line} in {} (skipped {skipped_body} base64 lines)",
+                            src_path.display()
+                        ));
+                    }
+                    index = body_end;
                 }
-                index = body_end;
+                continue;
             }
-            continue;
         }
 
         let line_num = index + 1;
@@ -466,10 +516,56 @@ pub(super) fn sanitize_markdown_secrets(
         let mut drop_line = false;
         let spans = whitespace_token_spans(line);
         let auth_tokens = auth_scheme_credential_tokens(line, &spans);
+        let assignment_values = if check_assignments {
+            assignment_secret_values(line, &spans)
+        } else {
+            Vec::new()
+        };
 
         for (token_index, &(start, end)) in spans.iter().enumerate() {
             rebuilt.push_str(&line[cursor..start]);
             let tok = &line[start..end];
+            if let Some(assignment) = assignment_values.get(token_index).and_then(Option::as_ref) {
+                let value = &line[assignment.value_start..assignment.value_end];
+                let candidate = SecretCandidate {
+                    source_path: src_path.to_path_buf(),
+                    field_path: field_path.clone(),
+                    suggested_var: suggest_var_name(file_stem, Some(&format!("LINE_{line_num}"))),
+                    redacted_preview: redact_secret_preview(value),
+                };
+                let value_start = assignment.value_start - start;
+                let value_end = assignment.value_end - start;
+                match prompter.confirm_secret(&candidate)? {
+                    SecretDecision::ReplaceWithVar(var_name) => {
+                        if !is_valid_var_name(&var_name) {
+                            return Err(ImportError::InvalidVarName { name: var_name });
+                        }
+                        rebuilt.push_str(&tok[..value_start]);
+                        rebuilt.push_str("${");
+                        rebuilt.push_str(&var_name);
+                        rebuilt.push('}');
+                        rebuilt.push_str(&tok[value_end..]);
+                        report.replaced_secrets.push(ReplacedSecret {
+                            field_path: field_path.clone(),
+                            var_name,
+                        });
+                    }
+                    SecretDecision::Skip => {
+                        rebuilt.push_str(&tok[..value_start]);
+                        rebuilt.push_str(&tok[value_end..]);
+                        report.skipped_secrets.push(SkippedSecret {
+                            source_path: src_path.to_path_buf(),
+                            field_path: field_path.clone(),
+                        });
+                        report.warnings.push(format!(
+                            "dropped secret-like value on line {line_num} in {}",
+                            src_path.display()
+                        ));
+                    }
+                }
+                cursor = end;
+                continue;
+            }
             if is_secret_value_pattern(tok) || auth_tokens[token_index] {
                 let candidate = SecretCandidate {
                     source_path: src_path.to_path_buf(),
@@ -529,13 +625,49 @@ enum AuthScheme {
     Basic,
 }
 
-fn is_pem_body_line(line: &str) -> bool {
-    let trimmed = line.trim();
+fn pem_content(line: &str) -> &str {
+    let mut content = line.trim();
+    while let Some(rest) = content.strip_prefix('>') {
+        content = rest.trim_start();
+    }
+    content
+}
+
+pub(super) fn trim_pem_candidate(line: &str) -> &str {
+    let mut candidate = pem_content(line);
+    loop {
+        let trimmed = candidate.trim_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '+' | ',' | ';')
+        });
+        let next = trimmed
+            .strip_suffix("\\n")
+            .or_else(|| trimmed.strip_suffix("\\r"))
+            .unwrap_or(trimmed);
+        if next.len() == candidate.len() {
+            return next;
+        }
+        candidate = next;
+    }
+}
+
+pub(super) fn is_pem_header_line(line: &str) -> bool {
+    let content = trim_pem_candidate(line);
+    ["Proc-Type:", "DEK-Info:", "Comment:"]
+        .iter()
+        .any(|prefix| {
+            content
+                .strip_prefix(prefix)
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+}
+
+pub(super) fn is_pem_body_line(line: &str) -> bool {
+    let trimmed = trim_pem_candidate(line);
     trimmed.len() >= 16 && is_base64_text(trimmed)
 }
 
 fn is_pem_tail_line(line: &str) -> bool {
-    let trimmed = line.trim();
+    let trimmed = trim_pem_candidate(line);
     (1..16).contains(&trimmed.len()) && is_base64_text(trimmed)
 }
 
@@ -595,6 +727,126 @@ fn is_placeholder_or_var(raw: &str) -> bool {
     candidate.starts_with('$') || is_only_var_refs(candidate)
 }
 
+#[derive(Clone, Copy)]
+struct AssignmentValue {
+    value_start: usize,
+    value_end: usize,
+}
+
+fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Option<AssignmentValue>> {
+    let mut values = vec![None; spans.len()];
+    for (index, &(start, end)) in spans.iter().enumerate() {
+        let token = &line[start..end];
+        if let Some(separator) = token.find('=') {
+            let name = &token[..separator];
+            let value_start = start + separator + 1;
+            if let Some((trimmed_start, trimmed_end)) =
+                trimmed_assignment_value(line, value_start, end)
+                && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
+            {
+                values[index] = Some(AssignmentValue {
+                    value_start: trimmed_start,
+                    value_end: trimmed_end,
+                });
+            }
+        } else if let Some(name) = token.strip_suffix(':')
+            && let Some(&(value_start, value_end)) = spans.get(index + 1)
+            && let Some((trimmed_start, trimmed_end)) =
+                trimmed_assignment_value(line, value_start, value_end)
+            && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
+        {
+            values[index + 1] = Some(AssignmentValue {
+                value_start: trimmed_start,
+                value_end: trimmed_end,
+            });
+        }
+    }
+    values
+}
+
+fn trimmed_assignment_value(line: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let raw = &line[start..end];
+    let trimmed = trim_token_suffix(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let offset = raw.find(trimmed)?;
+    Some((start + offset, start + offset + trimmed.len()))
+}
+
+fn is_secret_assignment(name: &str, value: &str) -> bool {
+    let name = name.trim_matches(|ch| ch == '"' || ch == '\'');
+    let name = name.trim_start_matches('-');
+    if name.is_empty() || is_lookalike_assignment_name(name) {
+        return false;
+    }
+    if is_key_name_lookalike(name) && is_plain_identifier(value) {
+        return false;
+    }
+    (is_secret_key_name(name) || name.eq_ignore_ascii_case("pin"))
+        && assignment_value_is_secret(value)
+}
+
+fn is_lookalike_assignment_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("max_")
+        || lower.starts_with("min_")
+        || lower.ends_with("_count")
+        || lower.ends_with("_limit")
+        || lower.ends_with("_size")
+}
+
+fn is_key_name_lookalike(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sort_key" | "cache_key" | "primary_key" | "foreign_key" | "partition_key"
+    )
+}
+
+fn is_plain_identifier(value: &str) -> bool {
+    let value = value.trim_matches(|ch| ch == '"' || ch == '\'');
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    value.len() <= 64
+        && (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn assignment_value_is_secret(value: &str) -> bool {
+    !value.contains(['(', '[', '{'])
+        && !is_qualified_identifier(value)
+        && !is_placeholder_or_var(value)
+        && !value.eq_ignore_ascii_case("Bearer")
+        && !value.eq_ignore_ascii_case("Basic")
+        && !is_placeholder_word(value)
+}
+
+fn is_qualified_identifier(value: &str) -> bool {
+    let mut parts = value.split('.');
+    let (Some(left), Some(right)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    parts.next().is_none()
+        && !left.is_empty()
+        && right
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && left
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && right
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn is_placeholder_word(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("your_") || lower.starts_with("your-")
+}
+
 fn trim_token_suffix(raw: &str) -> &str {
     let mut token = raw.trim_matches(|ch| ch == '"' || ch == '\'');
     loop {
@@ -644,10 +896,10 @@ fn looks_like_basic_credential(token: &str) -> bool {
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return false;
     };
-    let Some((user, _password)) = text.split_once(':') else {
+    let Some((user, password)) = text.split_once(':') else {
         return false;
     };
-    !user.is_empty() && !text.chars().any(char::is_control)
+    (!user.is_empty() || !password.is_empty()) && !text.chars().any(char::is_control)
 }
 
 fn is_jwt_shape(token: &str) -> bool {

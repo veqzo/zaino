@@ -10,8 +10,7 @@ use zaino_harness::{FilePermissions, NativeTargetKind, classify_native_path};
 use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind, ConfigImportFileParams,
     ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
-    ConfigRegenerateParams, ConfigRegenerateResult, JsonRpcError, MAX_FRAME_SIZE_BYTES,
-    StoreEntrySummary,
+    ConfigRegenerateParams, ConfigRegenerateResult, JsonRpcError, StoreEntrySummary,
 };
 
 use crate::drift::{
@@ -19,12 +18,10 @@ use crate::drift::{
 };
 use crate::generate::{GenerateOptions, load_manifest, run_generate_with_options};
 use crate::import::{
-    ImportReport, ImportSource, NonInteractiveSecretPrompter, OverwriteMode,
+    ImportReport, ImportSource, MAX_STORE_FILE_BYTES, NonInteractiveSecretPrompter, OverwriteMode,
     import_path_with_source, refuse_store_symlinks, remove_store_file, write_store_file,
 };
 use crate::paths::{DaemonPaths, paths_lexically_equal};
-
-const MAX_STORE_FILE_BYTES: u64 = MAX_FRAME_SIZE_BYTES as u64;
 
 use super::{
     ServerState, emit_config_changed, parse_params, parse_required_params,
@@ -464,6 +461,19 @@ fn preview_import(
     source: &Path,
     classified: Option<&NativeTargetKind>,
 ) -> Result<ImportPreview, JsonRpcError> {
+    let source_len = std::fs::metadata(source)
+        .map_err(|err| {
+            JsonRpcError::domain_error(format!(
+                "failed to inspect import source `{}`: {err}",
+                source.display()
+            ))
+        })?
+        .len();
+    if source_len > MAX_STORE_FILE_BYTES {
+        return Err(JsonRpcError::domain_error(format!(
+            "source file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"
+        )));
+    }
     let dir = tempfile::tempdir().map_err(|err| {
         JsonRpcError::domain_error(format!("failed to create import preview: {err}"))
     })?;
@@ -653,12 +663,6 @@ fn import_file_into_store(
         return Err(
             JsonRpcError::invalid_params("source_path must point to a regular file").into(),
         );
-    }
-    if src_meta.len() > MAX_STORE_FILE_BYTES {
-        return Err(JsonRpcError::domain_error(format!(
-            "source file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"
-        ))
-        .into());
     }
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
@@ -1108,7 +1112,10 @@ pub(super) async fn handle_config_regenerate(
 
 #[cfg(test)]
 mod tests {
-    use super::{ImportReport, changed_paths_from, preview_import, promote_import_preview};
+    use super::{
+        ImportReport, MAX_STORE_FILE_BYTES, changed_paths_from, preview_import,
+        promote_import_preview,
+    };
     use crate::{DaemonPaths, PathOverrides};
     use zaino_harness::{FilePermissions, NativeTargetKind, classify_native_path};
 
@@ -1159,6 +1166,34 @@ mod tests {
         assert!(store.join("mcp/from-preview.toml").is_file());
         assert!(!store.join("mcp/from-commit.toml").exists());
         assert_eq!(std::fs::read_to_string(&untouched)?, "command = \"keep\"\n");
+        Ok(())
+    }
+
+    #[test]
+    fn preview_rejects_source_over_max_store_file_bytes() -> anyhow::Result<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home)?;
+        let paths = DaemonPaths::resolve(&PathOverrides {
+            home_dir: Some(home.clone()),
+            store_dir: Some(tmp.path().join("store")),
+            config_dir: Some(tmp.path().join("config")),
+            data_dir: Some(tmp.path().join("data")),
+        })?;
+        let source = tmp.path().join("oversized.sh");
+        let oversized = usize::try_from(MAX_STORE_FILE_BYTES + 1)?;
+        std::fs::write(&source, vec![b'A'; oversized])?;
+        let canonical_home = std::fs::canonicalize(paths.home_dir())?;
+        let source = std::fs::canonicalize(&source)?;
+        let classified = classify_native_path(&canonical_home, &source);
+        let error = preview_import(&paths, &source, classified.as_ref())
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("oversized source must be rejected"))?;
+        assert!(
+            error.message.contains("exceeds maximum size"),
+            "error: {}",
+            error.message
+        );
         Ok(())
     }
 

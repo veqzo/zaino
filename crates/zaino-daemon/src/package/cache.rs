@@ -638,40 +638,20 @@ pub(super) fn select_skills(
     Ok(selected)
 }
 
-/// License file resolved from a skill directory or repository root.
-pub(super) struct ResolvedLicense {
-    pub(super) file_name: String,
-    pub(super) bytes: Vec<u8>,
-    pub(super) from_root: bool,
-    pub(super) label: String,
-}
-
 /// Finds a license file in `skill_dir` first, falling back to `repo_root`.
 pub(super) fn resolve_skill_license(
     skill_dir: &Path,
     repo_root: &Path,
-) -> Result<Option<ResolvedLicense>, PackageError> {
+) -> Result<Option<String>, PackageError> {
     if let Some((file_name, bytes)) = find_license_in_dir(skill_dir)? {
         let text = String::from_utf8_lossy(&bytes);
-        let label = detect_license_name(&text, &file_name);
-        return Ok(Some(ResolvedLicense {
-            file_name,
-            bytes,
-            from_root: false,
-            label,
-        }));
+        return Ok(Some(detect_license_name(&text, &file_name)));
     }
     if skill_dir != repo_root
         && let Some((file_name, bytes)) = find_license_in_dir(repo_root)?
     {
         let text = String::from_utf8_lossy(&bytes);
-        let label = detect_license_name(&text, &file_name);
-        return Ok(Some(ResolvedLicense {
-            file_name,
-            bytes,
-            from_root: true,
-            label,
-        }));
+        return Ok(Some(detect_license_name(&text, &file_name)));
     }
     Ok(None)
 }

@@ -190,6 +190,15 @@ pub struct StoreEntrySummary {
     /// Approximate token estimate when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approx_tokens: Option<usize>,
+    /// Whether a native target generated from this entry has Drift.
+    #[serde(default)]
+    pub drifted: bool,
+    /// Absolute native target path while this entry has Drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_path: Option<String>,
+    /// Whether the native target maps 1:1 to this Store file and can be adopted.
+    #[serde(default)]
+    pub one_to_one: bool,
 }
 
 /// Result returned by `config.list`.
@@ -222,9 +231,6 @@ pub struct ConfigAdoptParams {
     pub source_path: String,
     /// Store-relative destination path (e.g. `"rules/adopted.md"`).
     pub store_path: String,
-    /// Whether to overwrite an existing Store file.
-    #[serde(default)]
-    pub overwrite: bool,
 }
 
 /// Result returned by `config.adopt`.
@@ -241,11 +247,16 @@ pub struct ConfigAdoptResult {
 pub struct ConfigImportFileParams {
     /// Absolute path to a local file to import into the Store.
     pub source_path: String,
-    /// Store-relative destination path (e.g. `"rules/imported.md"`).
-    pub store_path: String,
-    /// Whether to overwrite an existing Store file.
+    /// Optional Store-relative destination. When set it must equal the Daemon's
+    /// classified destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_path: Option<String>,
+    /// Whether an existing Store destination may be replaced.
     #[serde(default)]
     pub overwrite: bool,
+    /// Store-relative paths the Client showed in its overwrite confirmation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_paths: Vec<String>,
 }
 
 /// Result returned by `config.import_file`.
@@ -259,7 +270,11 @@ pub struct ConfigImportFileResult {
 
 /// Parameters for `config.regenerate`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigRegenerateParams {}
+pub struct ConfigRegenerateParams {
+    /// Absolute native target paths to overwrite even when they have Drift.
+    #[serde(default)]
+    pub overwrite: Vec<String>,
+}
 
 /// Result returned by `config.regenerate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +392,9 @@ pub struct EffectiveComputeResult {
     pub role_name: Option<String>,
     /// Whether the Harness executable is installed on `PATH`.
     pub harness_installed: bool,
+    /// Non-fatal issue when the target directory is missing or unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_issue: Option<String>,
     /// Effective config rows.
     pub rows: Vec<EffectiveConfigRowDto>,
     /// Total `At start` approximate tokens.
@@ -597,6 +615,33 @@ pub struct PackagesUpdateResult {
     pub outcomes: Vec<PackageUpdateOutcomeDto>,
 }
 
+/// Error kind for a `packages.update` merge conflict.
+pub const PACKAGE_UPDATE_MERGE_CONFLICT_KIND: &str = "merge_conflict";
+
+/// Structured JSON-RPC error data for a `packages.update` merge conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageUpdateConflictData {
+    /// Error kind marker; equals [`PACKAGE_UPDATE_MERGE_CONFLICT_KIND`] for merge conflicts.
+    pub kind: String,
+    /// Package names that hit conflicts.
+    #[serde(default)]
+    pub packages: Vec<String>,
+    /// Conflicting Store-relative paths.
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+}
+
+impl PackageUpdateConflictData {
+    /// Builds merge-conflict error data with the canonical kind marker.
+    pub fn merge_conflict(packages: Vec<String>, conflicts: Vec<String>) -> Self {
+        Self {
+            kind: PACKAGE_UPDATE_MERGE_CONFLICT_KIND.to_owned(),
+            packages,
+            conflicts,
+        }
+    }
+}
+
 /// Parameters for `packages.remove`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackagesRemoveParams {
@@ -667,17 +712,55 @@ pub struct SettingsGetResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsUpdateParams {
     /// Optional new Machine name.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
     /// Optional new remote URL (`Some(Some(url))` sets, `Some(None)` clears, `None` leaves unchanged).
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "double_option::serialize",
+        deserialize_with = "double_option::deserialize"
+    )]
     pub remote: Option<Option<String>>,
     /// Optional replacement list of search roots.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_roots: Option<Vec<String>>,
     /// Optional replacement list of recent directories.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_directories: Option<Vec<String>>,
+}
+
+mod double_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[expect(
+        clippy::ref_option,
+        clippy::option_option,
+        reason = "serde passes the field by reference and the tri-state must stay explicit"
+    )]
+    pub(super) fn serialize<S>(
+        value: &Option<Option<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(value) => value.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    #[expect(
+        clippy::option_option,
+        reason = "the wire field must distinguish absent, clear, and set"
+    )]
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer).map(Some)
+    }
 }
 
 /// Payload for `config.changed` notifications.
@@ -701,4 +784,35 @@ pub struct SyncStatusChangedNotification {
 pub struct PackagesChangedNotification {
     /// Reason for the notification (`"filesystem"`, `"add"`, `"update"`, `"remove"`).
     pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsUpdateParams;
+
+    #[test]
+    fn settings_update_remote_distinguishes_absent_clear_and_set() {
+        let absent: SettingsUpdateParams = serde_json::from_str("{}").expect("absent");
+        assert_eq!(absent.remote, None);
+        assert_eq!(serde_json::to_string(&absent).expect("serialize"), "{}");
+
+        let clear: SettingsUpdateParams =
+            serde_json::from_str(r#"{"remote":null}"#).expect("clear");
+        assert_eq!(clear.remote, Some(None));
+        assert_eq!(
+            serde_json::to_string(&clear).expect("serialize"),
+            r#"{"remote":null}"#
+        );
+
+        let set: SettingsUpdateParams =
+            serde_json::from_str(r#"{"remote":"git@example.com:zaino.git"}"#).expect("set");
+        assert_eq!(
+            set.remote,
+            Some(Some("git@example.com:zaino.git".to_owned()))
+        );
+        assert_eq!(
+            serde_json::to_string(&set).expect("serialize"),
+            r#"{"remote":"git@example.com:zaino.git"}"#
+        );
+    }
 }

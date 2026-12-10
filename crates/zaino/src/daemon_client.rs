@@ -9,10 +9,15 @@ use std::pin::Pin;
 use thiserror::Error;
 use tokio::sync::broadcast;
 use zaino_protocol::{
-    ConfigChangedNotification, ConfigListParams, ConfigListResult, ConfigReadParams,
-    ConfigReadResult, DaemonRestartResult, DaemonStatusResult, InitializeResult,
-    PackagesChangedNotification, SettingsGetResult, SettingsUpdateParams, SyncRunResult,
-    SyncStatusChangedNotification, SyncStatusResult,
+    ConfigAdoptParams, ConfigAdoptResult, ConfigChangedNotification, ConfigImportFileParams,
+    ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
+    ConfigRegenerateParams, ConfigRegenerateResult, DaemonRestartResult, DaemonStatusResult,
+    DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
+    EffectiveComputeResult, InitializeResult, PackagesAddParams, PackagesAddResult,
+    PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
+    PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
+    PackagesUpdateParams, PackagesUpdateResult, SettingsGetResult, SettingsUpdateParams,
+    SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
 };
 
 pub use mock::MockDaemonClient;
@@ -103,6 +108,8 @@ pub enum DaemonClientError {
         code: i32,
         /// JSON-RPC error message.
         message: String,
+        /// Optional structured JSON-RPC error data.
+        data: Option<serde_json::Value>,
     },
     /// Daemon returned an unexpected response envelope (missing `result`).
     #[error("Daemon RPC `{method}` returned neither result nor error")]
@@ -129,6 +136,33 @@ pub trait DaemonClient: Send + Sync {
     /// Reads a Store file via `config.read`.
     fn config_read(&self, params: ConfigReadParams) -> ClientFuture<'_, ConfigReadResult>;
 
+    /// Adopts a native or Project file into the Store via `config.adopt`.
+    fn config_adopt(&self, params: ConfigAdoptParams) -> ClientFuture<'_, ConfigAdoptResult>;
+
+    /// Regenerates native Harness Agent config via `config.regenerate`.
+    fn config_regenerate(
+        &self,
+        params: ConfigRegenerateParams,
+    ) -> ClientFuture<'_, ConfigRegenerateResult>;
+
+    /// Imports a single native file into the Store via `config.import_file`.
+    fn config_import_file(
+        &self,
+        params: ConfigImportFileParams,
+    ) -> ClientFuture<'_, ConfigImportFileResult>;
+
+    /// Computes the Effective config for a directory, Harness, and Role via `effective.compute`.
+    fn effective_compute(
+        &self,
+        params: EffectiveComputeParams,
+    ) -> ClientFuture<'_, EffectiveComputeResult>;
+
+    /// Suggests recent and discovered workspace directories via `directories.suggest`.
+    fn directories_suggest(
+        &self,
+        params: DirectoriesSuggestParams,
+    ) -> ClientFuture<'_, DirectoriesSuggestResult>;
+
     /// Inspects Store git sync status via `sync.status`.
     fn sync_status(&self) -> ClientFuture<'_, SyncStatusResult>;
 
@@ -140,6 +174,33 @@ pub trait DaemonClient: Send + Sync {
 
     /// Updates Machine-local Daemon settings via `settings.update`.
     fn settings_update(&self, params: SettingsUpdateParams) -> ClientFuture<'_, SettingsGetResult>;
+
+    /// Lists installed Skill packages via `packages.list`.
+    fn packages_list(&self) -> ClientFuture<'_, PackagesListResult>;
+
+    /// Discovers skills inside a repository via `packages.discover`.
+    fn packages_discover(
+        &self,
+        params: PackagesDiscoverParams,
+    ) -> ClientFuture<'_, PackagesDiscoverResult>;
+
+    /// Installs a Skill package via `packages.add`.
+    fn packages_add(&self, params: PackagesAddParams) -> ClientFuture<'_, PackagesAddResult>;
+
+    /// Checks upstream updates via `packages.check_updates`.
+    fn packages_check_updates(&self) -> ClientFuture<'_, PackagesCheckUpdatesResult>;
+
+    /// Updates installed Skill packages via `packages.update`.
+    fn packages_update(
+        &self,
+        params: PackagesUpdateParams,
+    ) -> ClientFuture<'_, PackagesUpdateResult>;
+
+    /// Removes an installed Skill package via `packages.remove`.
+    fn packages_remove(
+        &self,
+        params: PackagesRemoveParams,
+    ) -> ClientFuture<'_, PackagesRemoveResult>;
 
     /// Subscribes to live server-push notifications (`config.changed`, etc.).
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification>;

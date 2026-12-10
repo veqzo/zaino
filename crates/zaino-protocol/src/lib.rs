@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 pub use bind::{BindAddrError, DEFAULT_DAEMON_PORT, ENV_BIND, resolve_bind_addr};
 pub use jsonrpc::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
-    JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, NOT_INITIALIZED, PARSE_ERROR, RequestId,
+    ImportFileErrorData, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, NOT_INITIALIZED, PARSE_ERROR,
+    RequestId, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
+    SyncRemoteUnreachableErrorData,
 };
 pub use methods::{
     ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind,
@@ -26,7 +28,8 @@ pub use methods::{
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
     METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
-    NOTIFY_SYNC_STATUS_CHANGED, PackageListItemDto, PackageSkillPatchDto, PackageUpdateCheckDto,
+    NOTIFY_SYNC_STATUS_CHANGED, PACKAGE_UPDATE_MERGE_CONFLICT_KIND, PackageListItemDto,
+    PackageSkillPatchDto, PackageUpdateCheckDto, PackageUpdateConflictData,
     PackageUpdateOutcomeDto, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
     PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
     PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,

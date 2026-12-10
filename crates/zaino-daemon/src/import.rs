@@ -3,6 +3,7 @@
 mod markdown;
 mod structured;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -18,13 +19,27 @@ use crate::drift::{DriftError, record_adopted_path};
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::paths::DaemonPaths;
 
-use markdown::{
-    import_all_markdown, import_single_skill_file, read_utf8, sanitize_markdown_secrets,
-};
+use markdown::{import_all_markdown, import_single_skill_file, sanitize_markdown_secrets};
 use structured::{
     import_agy_hooks_file, import_agy_mcp_file, import_agy_settings_file, import_all_structured,
     import_claude_mcp_file, import_claude_settings_file,
 };
+
+pub(crate) const MAX_STORE_FILE_BYTES: u64 = zaino_protocol::MAX_FRAME_SIZE_BYTES as u64;
+
+pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let file = fs::File::open(path)?;
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        Ok(None)
+    } else {
+        Ok(Some(bytes))
+    }
+}
 
 /// Candidate secret value detected in a native structured config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +171,12 @@ pub struct SkippedSecret {
 pub struct ImportReport {
     /// Store files written or updated during this import run.
     pub imported_files: Vec<PathBuf>,
+    /// Permission policy used for each file in [`Self::imported_files`].
+    pub imported_permissions: BTreeMap<PathBuf, FilePermissions>,
+    /// Store destinations this import considered, including files that were already identical.
+    pub destinations: Vec<PathBuf>,
+    /// Store files removed during this import run (for example a renamed MCP file).
+    pub removed_files: Vec<PathBuf>,
     /// Legacy git-sync hook commands (`sync.sh`, `push.sh`) skipped during import.
     pub skipped_legacy_hooks: Vec<String>,
     /// Secrets confirmed and replaced with `${VAR}` references.
@@ -200,6 +221,14 @@ pub enum ImportError {
         /// Underlying I/O error.
         #[source]
         source: std::io::Error,
+    },
+    /// Source file exceeds the maximum allowed Store file size.
+    #[error("file `{path}` exceeds maximum size of {max_bytes} bytes")]
+    FileTooLarge {
+        /// File path.
+        path: PathBuf,
+        /// Maximum allowed size in bytes.
+        max_bytes: u64,
     },
     /// Writing a Store target file failed.
     #[error("failed to write Store file `{path}`: {source}")]
@@ -316,28 +345,85 @@ pub fn run_import_with_options(
     Ok(report)
 }
 
+/// Pre-read bytes for a single native import source.
+#[derive(Clone, Copy)]
+pub(super) struct ImportSource<'a> {
+    /// Native source path used for classification and reports.
+    pub path: &'a Path,
+    /// Source bytes read once by the caller.
+    pub bytes: &'a [u8],
+}
+
+impl<'a> ImportSource<'a> {
+    pub(super) fn text(&self) -> Result<&'a str, ImportError> {
+        source_str(self.path, self.bytes)
+    }
+}
+
 /// Imports a single native file into the Store (`zaino-daemon import <path>` and Drift Adopt).
 pub fn import_path(
     paths: &DaemonPaths,
     file_path: &Path,
     prompter: &mut dyn SecretPrompter,
 ) -> Result<ImportReport, ImportError> {
-    init_store(paths.store_root())?;
     let abs_path = resolve_input_path(file_path)?;
     if !abs_path.is_file() {
         return Err(ImportError::MissingSourceFile { path: abs_path });
     }
+    let Some(source_bytes) =
+        read_bounded_bytes(&abs_path, MAX_STORE_FILE_BYTES).map_err(|source| {
+            ImportError::ReadFile {
+                path: abs_path.clone(),
+                source,
+            }
+        })?
+    else {
+        init_store(paths.store_root())?;
+        let canonical_home =
+            fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
+        if matches!(
+            classify_native_path(&canonical_home, &abs_path),
+            Some(NativeTargetKind::ClaudeSkill { .. } | NativeTargetKind::AgySkill { .. })
+        ) {
+            return Ok(ImportReport {
+                warnings: vec![format!(
+                    "skipped oversized skill file: {}",
+                    abs_path.display()
+                )],
+                ..Default::default()
+            });
+        }
+        return Err(ImportError::FileTooLarge {
+            path: abs_path,
+            max_bytes: MAX_STORE_FILE_BYTES,
+        });
+    };
+    import_path_with_source(
+        paths,
+        ImportSource {
+            path: &abs_path,
+            bytes: &source_bytes,
+        },
+        prompter,
+    )
+}
 
+pub(crate) fn import_path_with_source(
+    paths: &DaemonPaths,
+    source: ImportSource<'_>,
+    prompter: &mut dyn SecretPrompter,
+) -> Result<ImportReport, ImportError> {
+    init_store(paths.store_root())?;
     let store_root = paths.store_root().as_path();
     let canonical_home =
         fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
     let mut report = ImportReport::default();
 
-    match classify_native_path(&canonical_home, &abs_path) {
+    match classify_native_path(&canonical_home, source.path) {
         Some(NativeTargetKind::ClaudeRootRule) => {
             import_single_markdown(
                 store_root,
-                &abs_path,
+                source,
                 &store_root.join("rules").join("claude.md"),
                 MarkdownImportOptions {
                     harness: Harness::Claude,
@@ -352,7 +438,7 @@ pub fn import_path(
         Some(NativeTargetKind::AgyRootRule) => {
             import_single_markdown(
                 store_root,
-                &abs_path,
+                source,
                 &store_root.join("rules").join("agents.md"),
                 MarkdownImportOptions {
                     harness: Harness::Agy,
@@ -367,7 +453,7 @@ pub fn import_path(
         Some(NativeTargetKind::ClaudeTopicRule { file_name }) => {
             import_single_markdown(
                 store_root,
-                &abs_path,
+                source,
                 &store_root.join("rules").join(file_name),
                 MarkdownImportOptions {
                     harness: Harness::Claude,
@@ -382,7 +468,7 @@ pub fn import_path(
         Some(NativeTargetKind::AgyTopicRule { file_name }) => {
             import_single_markdown(
                 store_root,
-                &abs_path,
+                source,
                 &store_root.join("rules").join(file_name),
                 MarkdownImportOptions {
                     harness: Harness::Agy,
@@ -399,7 +485,7 @@ pub fn import_path(
             rel_path,
         }) => {
             import_single_skill_file(
-                &abs_path,
+                source,
                 &skill_name,
                 &rel_path,
                 Harness::Claude,
@@ -413,7 +499,7 @@ pub fn import_path(
             rel_path,
         }) => {
             import_single_skill_file(
-                &abs_path,
+                source,
                 &skill_name,
                 &rel_path,
                 Harness::Agy,
@@ -425,7 +511,7 @@ pub fn import_path(
         Some(NativeTargetKind::ClaudeCommand { file_name }) => {
             import_single_markdown(
                 store_root,
-                &abs_path,
+                source,
                 &store_root.join("commands").join(file_name),
                 MarkdownImportOptions {
                     harness: Harness::Claude,
@@ -440,7 +526,7 @@ pub fn import_path(
         Some(NativeTargetKind::ClaudeAgent { file_name }) => {
             import_single_markdown(
                 store_root,
-                &abs_path,
+                source,
                 &store_root.join("agents").join(file_name),
                 MarkdownImportOptions {
                     harness: Harness::Claude,
@@ -453,40 +539,40 @@ pub fn import_path(
             )?;
         }
         Some(NativeTargetKind::ClaudeMcpConfig) => {
-            import_claude_mcp_file(&abs_path, store_root, prompter, &mut report)?;
+            import_claude_mcp_file(source, store_root, prompter, &mut report)?;
         }
         Some(NativeTargetKind::AgyMcpConfig) => {
-            import_agy_mcp_file(&abs_path, store_root, prompter, &mut report)?;
+            import_agy_mcp_file(source, store_root, prompter, &mut report)?;
         }
         Some(NativeTargetKind::ClaudeSettings) => {
-            import_claude_settings_file(&abs_path, store_root, prompter, &mut report)?;
+            import_claude_settings_file(source, store_root, prompter, &mut report)?;
         }
         Some(NativeTargetKind::AgyHooks) => {
-            import_agy_hooks_file(&abs_path, store_root, prompter, &mut report)?;
+            import_agy_hooks_file(source, store_root, prompter, &mut report)?;
         }
         Some(NativeTargetKind::AgySettings) => {
-            import_agy_settings_file(&abs_path, store_root, prompter, &mut report)?;
+            import_agy_settings_file(source, store_root, prompter, &mut report)?;
         }
         None => {
-            import_unclassified_markdown(&abs_path, store_root, prompter, &mut report)?;
+            import_unclassified_markdown(source, store_root, prompter, &mut report)?;
         }
     }
 
     if !report.imported_files.is_empty() {
-        record_adopted_path(paths, &abs_path, &report)?;
+        record_adopted_path(paths, source.path, &report, source.bytes)?;
     }
     Ok(report)
 }
 
 fn import_single_markdown(
     store_root: &Path,
-    src_path: &Path,
+    source: ImportSource<'_>,
     dest_path: &Path,
     opts: MarkdownImportOptions,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let raw = sanitize_markdown_secrets(src_path, &read_utf8(src_path)?, prompter, report)?;
+    let raw = sanitize_markdown_secrets(source.path, source.text()?, prompter, report)?;
     let converted = convert_markdown_for_store(&raw, opts)?;
     write_store_file(
         store_root,
@@ -499,14 +585,14 @@ fn import_single_markdown(
 }
 
 fn import_unclassified_markdown(
-    src_path: &Path,
+    source: ImportSource<'_>,
     store_root: &Path,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let Some(file_name) = src_path.file_name().and_then(|s| s.to_str()) else {
+    let Some(file_name) = source.path.file_name().and_then(|s| s.to_str()) else {
         return Err(ImportError::UnsupportedSingleFile {
-            path: src_path.to_path_buf(),
+            path: source.path.to_path_buf(),
         });
     };
     if !Path::new(file_name)
@@ -514,17 +600,17 @@ fn import_unclassified_markdown(
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
     {
         return Err(ImportError::UnsupportedSingleFile {
-            path: src_path.to_path_buf(),
+            path: source.path.to_path_buf(),
         });
     }
     if file_name.eq_ignore_ascii_case("CLAUDE.md") || file_name.eq_ignore_ascii_case("AGENTS.md") {
         return Err(ImportError::UnclassifiedRootRule {
-            path: src_path.to_path_buf(),
+            path: source.path.to_path_buf(),
         });
     }
     import_single_markdown(
         store_root,
-        src_path,
+        source,
         &store_root.join("rules").join(file_name),
         MarkdownImportOptions {
             harness: Harness::Claude,
@@ -535,6 +621,13 @@ fn import_unclassified_markdown(
         prompter,
         report,
     )
+}
+
+pub(super) fn source_str<'a>(path: &Path, bytes: &'a [u8]) -> Result<&'a str, ImportError> {
+    std::str::from_utf8(bytes).map_err(|source| ImportError::ReadFile {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, source),
+    })
 }
 
 fn resolve_input_path(path: &Path) -> Result<PathBuf, ImportError> {
@@ -586,6 +679,7 @@ pub(super) fn write_store_file(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     refuse_store_symlinks(store_root, path)?;
+    report.destinations.push(path.to_path_buf());
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_file()
     {
@@ -612,10 +706,32 @@ pub(super) fn write_store_file(
         source,
     })?;
     report.imported_files.push(path.to_path_buf());
+    report
+        .imported_permissions
+        .insert(path.to_path_buf(), permissions);
     Ok(())
 }
 
-fn refuse_store_symlinks(store_root: &Path, target: &Path) -> Result<(), ImportError> {
+pub(super) fn remove_store_file(
+    store_root: &Path,
+    path: &Path,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    refuse_store_symlinks(store_root, path)?;
+    match fs::remove_file(path) {
+        Ok(()) => {
+            report.removed_files.push(path.to_path_buf());
+            Ok(())
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ImportError::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+pub(super) fn refuse_store_symlinks(store_root: &Path, target: &Path) -> Result<(), ImportError> {
     if fs::symlink_metadata(store_root).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(ImportError::SymlinkTarget {
             path: store_root.to_path_buf(),

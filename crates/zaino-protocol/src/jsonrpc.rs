@@ -26,6 +26,42 @@ pub const NOT_INITIALIZED: i32 = -32001;
 pub const INCOMPATIBLE_VERSION: i32 = -32002;
 /// Application error: Daemon domain operation failed.
 pub const DOMAIN_ERROR: i32 = -32003;
+/// Application error: Store sync stopped on a git rebase conflict.
+pub const SYNC_CONFLICT: i32 = -32004;
+/// Application error: the Store git remote could not be reached.
+pub const SYNC_REMOTE_UNREACHABLE: i32 = -32005;
+
+/// Structured data stored in a [`SYNC_CONFLICT`] JSON-RPC error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncConflictErrorData {
+    /// Store-relative paths that conflicted during the rebase.
+    pub files: Vec<String>,
+}
+
+/// Structured data stored in a [`SYNC_REMOTE_UNREACHABLE`] JSON-RPC error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRemoteUnreachableErrorData {
+    /// Remote URL with embedded credentials redacted.
+    pub remote: String,
+    /// Trimmed git stderr detail.
+    pub detail: String,
+}
+
+/// Structured error data returned by `config.import_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImportFileErrorData {
+    /// One or more Store destinations already exist with different content.
+    DestinationExists {
+        /// Store-relative paths that would change.
+        store_paths: Vec<String>,
+    },
+    /// The overwrite confirmation does not cover every Store path that would change.
+    UnconfirmedChanges {
+        /// Store-relative paths that would change.
+        store_paths: Vec<String>,
+    },
+}
 
 /// JSON-RPC 2.0 request identifier (string or integer).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -156,6 +192,70 @@ impl JsonRpcError {
     pub fn domain_error(message: impl Into<String>) -> Self {
         Self::new(DOMAIN_ERROR, message)
     }
+
+    /// Creates a `-32004` sync rebase-conflict error with structured file data.
+    #[expect(
+        clippy::expect_used,
+        reason = "serializing a plain tuple struct cannot fail"
+    )]
+    pub fn sync_conflict(files: &[String]) -> Self {
+        let data = serde_json::to_value(SyncConflictErrorData {
+            files: files.to_vec(),
+        })
+        .expect("sync conflict error data: plain struct serialization cannot fail");
+        Self {
+            code: SYNC_CONFLICT,
+            message: "sync aborted due to rebase conflict".to_owned(),
+            data: Some(data),
+        }
+    }
+
+    /// Creates a `-32005` sync remote-unreachable error with structured detail.
+    #[expect(
+        clippy::expect_used,
+        reason = "serializing a plain tuple struct cannot fail"
+    )]
+    pub fn sync_remote_unreachable(remote: impl Into<String>, detail: impl Into<String>) -> Self {
+        let data = serde_json::to_value(SyncRemoteUnreachableErrorData {
+            remote: remote.into(),
+            detail: detail.into(),
+        })
+        .expect("sync remote error data: plain struct serialization cannot fail");
+        Self {
+            code: SYNC_REMOTE_UNREACHABLE,
+            message: "git remote is unreachable".to_owned(),
+            data: Some(data),
+        }
+    }
+
+    /// Creates an `INVALID_PARAMS` error for an import destination that already exists.
+    #[expect(clippy::expect_used, reason = "serializing a plain enum cannot fail")]
+    pub fn import_destination_exists(store_paths: &[String]) -> Self {
+        let data = serde_json::to_value(ImportFileErrorData::DestinationExists {
+            store_paths: store_paths.to_vec(),
+        })
+        .expect("import error data: plain enum serialization cannot fail");
+        Self {
+            code: INVALID_PARAMS,
+            message: "Store destination already exists".to_owned(),
+            data: Some(data),
+        }
+    }
+
+    /// Creates an `INVALID_PARAMS` error for an overwrite request whose changed Store paths
+    /// were not part of the Client confirmation.
+    #[expect(clippy::expect_used, reason = "serializing a plain enum cannot fail")]
+    pub fn import_unconfirmed_changes(store_paths: &[String]) -> Self {
+        let data = serde_json::to_value(ImportFileErrorData::UnconfirmedChanges {
+            store_paths: store_paths.to_vec(),
+        })
+        .expect("import error data: plain enum serialization cannot fail");
+        Self {
+            code: INVALID_PARAMS,
+            message: "Import confirmation does not cover every changed Store path".to_owned(),
+            data: Some(data),
+        }
+    }
 }
 
 /// Outgoing server-push JSON-RPC 2.0 notification envelope.
@@ -178,5 +278,56 @@ impl JsonRpcNotification {
             method: method.into(),
             params: Some(params),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        INVALID_PARAMS, ImportFileErrorData, JsonRpcError, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE,
+        SyncConflictErrorData, SyncRemoteUnreachableErrorData,
+    };
+
+    #[test]
+    fn sync_error_helpers_carry_structured_data() {
+        let conflict = JsonRpcError::sync_conflict(&["rules/a.md".to_owned()]);
+        assert_eq!(conflict.code, SYNC_CONFLICT);
+        let data: SyncConflictErrorData =
+            serde_json::from_value(conflict.data.expect("data")).expect("conflict data");
+        assert_eq!(data.files, ["rules/a.md"]);
+
+        let remote = JsonRpcError::sync_remote_unreachable("git@example.com:zaino.git", "boom");
+        assert_eq!(remote.code, SYNC_REMOTE_UNREACHABLE);
+        let data: SyncRemoteUnreachableErrorData =
+            serde_json::from_value(remote.data.expect("data")).expect("remote data");
+        assert_eq!(data.detail, "boom");
+    }
+
+    #[test]
+    fn import_destination_exists_carries_structured_paths() {
+        let error = JsonRpcError::import_destination_exists(&["settings.toml".to_owned()]);
+        assert_eq!(error.code, INVALID_PARAMS);
+        let data: ImportFileErrorData =
+            serde_json::from_value(error.data.expect("data")).expect("import error data");
+        assert_eq!(
+            data,
+            ImportFileErrorData::DestinationExists {
+                store_paths: vec!["settings.toml".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn import_unconfirmed_changes_carries_structured_paths() {
+        let error = JsonRpcError::import_unconfirmed_changes(&["mcp/second.toml".to_owned()]);
+        assert_eq!(error.code, INVALID_PARAMS);
+        let data: ImportFileErrorData =
+            serde_json::from_value(error.data.expect("data")).expect("import error data");
+        assert_eq!(
+            data,
+            ImportFileErrorData::UnconfirmedChanges {
+                store_paths: vec!["mcp/second.toml".to_owned()],
+            }
+        );
     }
 }

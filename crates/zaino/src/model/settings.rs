@@ -1,0 +1,1107 @@
+//! Settings page view model and per-device Client settings (`DESIGN.md` §15.4).
+//!
+//! Daemon-persisted values go through `settings.get` / `settings.update`; editor and motion
+//! preferences stay on this device in a small JSON file outside the Store.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use zaino_protocol::{
+    DaemonStatusResult, SettingsGetResult, SettingsUpdateParams, SyncStatusResult,
+};
+
+use crate::daemon_client::{DaemonClient, DaemonClientError};
+
+/// Environment override for the Client settings directory (used by tests and portable builds).
+pub(crate) const ENV_CLIENT_CONFIG_DIR: &str = "ZAINO_CLIENT_CONFIG_DIR";
+/// File name for per-device Client settings.
+pub(crate) const CLIENT_SETTINGS_FILE: &str = "client-settings.json";
+
+/// External editor presets from `DESIGN.md` §10.6 and §15.4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum EditorPreset {
+    /// Visual Studio Code.
+    #[default]
+    VsCode,
+    /// Cursor.
+    Cursor,
+    /// Zed.
+    Zed,
+    /// User-provided command template.
+    Custom,
+}
+
+impl EditorPreset {
+    /// All presets in display order.
+    pub const ALL: [Self; 4] = [Self::VsCode, Self::Cursor, Self::Zed, Self::Custom];
+
+    /// Short label used by the settings segmented control.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VsCode => "VS Code",
+            Self::Cursor => "Cursor",
+            Self::Zed => "Zed",
+            Self::Custom => "Custom",
+        }
+    }
+
+    /// Built-in local command template, if the preset has one.
+    pub const fn local_template(self) -> Option<&'static str> {
+        match self {
+            #[cfg(windows)]
+            Self::VsCode => Some("code.cmd --goto {path}:{line}"),
+            #[cfg(not(windows))]
+            Self::VsCode => Some("code --goto {path}:{line}"),
+            #[cfg(windows)]
+            Self::Cursor => Some("cursor.cmd --goto {path}:{line}"),
+            #[cfg(not(windows))]
+            Self::Cursor => Some("cursor --goto {path}:{line}"),
+            Self::Zed => Some("zed {path}:{line}"),
+            Self::Custom => None,
+        }
+    }
+}
+
+/// Per-device Client settings that never sync to `~/.zaino`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ClientSettings {
+    /// External editor preset.
+    pub editor_preset: EditorPreset,
+    /// Local command template used when `editor_preset` is [`EditorPreset::Custom`].
+    pub custom_local_template: String,
+    /// Remote command template used when `editor_preset` is [`EditorPreset::Custom`].
+    pub custom_remote_template: String,
+    /// Reduce motion preference (`DESIGN.md` §5.1).
+    pub reduce_motion: bool,
+}
+
+impl Default for ClientSettings {
+    fn default() -> Self {
+        Self {
+            editor_preset: EditorPreset::VsCode,
+            custom_local_template: "code --goto {path}:{line}".to_owned(),
+            custom_remote_template: String::new(),
+            reduce_motion: false,
+        }
+    }
+}
+
+impl ClientSettings {
+    /// Returns the local command template for the active preset.
+    pub fn local_template(&self) -> &str {
+        match self.editor_preset {
+            EditorPreset::Custom => &self.custom_local_template,
+            preset => preset.local_template().unwrap_or_default(),
+        }
+    }
+
+    /// Loads settings from `path`, returning defaults when the file does not exist.
+    pub fn load_from_path(path: &Path) -> Result<Self, ClientSettingsError> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(ClientSettingsError::Parse),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(source) => Err(ClientSettingsError::Read {
+                path: path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+
+    /// Writes settings to `path`, creating the parent directory when needed.
+    ///
+    /// The new content is written to a temporary file in the same directory and renamed
+    /// into place so a crash cannot leave a truncated settings file.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), ClientSettingsError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| ClientSettingsError::Write {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+        let raw = serde_json::to_string_pretty(self).map_err(ClientSettingsError::Serialize)?;
+        let temporary = path.with_extension("json.tmp");
+        match std::fs::symlink_metadata(&temporary) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ClientSettingsError::Write {
+                    path: temporary,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "refusing symlink at settings temp path",
+                    ),
+                });
+            }
+            Ok(_) => {
+                std::fs::remove_file(&temporary).map_err(|source| ClientSettingsError::Write {
+                    path: temporary.clone(),
+                    source,
+                })?;
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ClientSettingsError::Write {
+                    path: temporary,
+                    source,
+                });
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temporary)
+            .map_err(|source| ClientSettingsError::Write {
+                path: temporary.clone(),
+                source,
+            })?;
+        if let Err(source) = file
+            .write_all(raw.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            drop(std::fs::remove_file(&temporary));
+            return Err(ClientSettingsError::Write {
+                path: temporary,
+                source,
+            });
+        }
+        drop(file);
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(&temporary, path) {
+                Ok(()) => return Ok(()),
+                Err(source)
+                    if source.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(source) => {
+                    drop(std::fs::remove_file(&temporary));
+                    return Err(ClientSettingsError::Write {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Resolves the per-device Client settings path.
+pub(crate) fn client_settings_path() -> Result<PathBuf, ClientSettingsError> {
+    client_settings_path_for(std::env::var_os(ENV_CLIENT_CONFIG_DIR))
+}
+
+/// Resolves the per-device Client settings path for an explicit optional override.
+pub(crate) fn client_settings_path_for(
+    config_dir: Option<std::ffi::OsString>,
+) -> Result<PathBuf, ClientSettingsError> {
+    if let Some(dir) = config_dir {
+        return Ok(PathBuf::from(dir).join(CLIENT_SETTINGS_FILE));
+    }
+    let dirs =
+        ProjectDirs::from("", "", "zaino-client").ok_or(ClientSettingsError::MissingOsDirs)?;
+    Ok(dirs.config_dir().join(CLIENT_SETTINGS_FILE))
+}
+
+/// Errors produced while reading or writing per-device Client settings.
+#[derive(Debug, Error)]
+pub enum ClientSettingsError {
+    /// The OS config directory could not be resolved.
+    #[error("could not resolve the Client config directory")]
+    MissingOsDirs,
+    /// Reading the settings file failed.
+    #[error("failed to read Client settings `{path}`: {source}")]
+    Read {
+        /// Settings file path.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Writing the settings file failed.
+    #[error("failed to write Client settings `{path}`: {source}")]
+    Write {
+        /// Settings file path.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The JSON payload was invalid.
+    #[error("failed to parse Client settings: {0}")]
+    Parse(#[source] serde_json::Error),
+    /// Serializing the settings failed.
+    #[error("failed to serialize Client settings: {0}")]
+    Serialize(#[source] serde_json::Error),
+}
+
+/// Editable text field on the Settings page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsField {
+    /// Machine name.
+    Machine,
+    /// Store git remote URL.
+    Remote,
+    /// New directory search root.
+    SearchRoot,
+    /// Custom editor command template.
+    CustomTemplate,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DaemonDraft {
+    machine: String,
+    remote: String,
+    search_roots: Vec<String>,
+}
+
+/// Result of requesting a per-device Client settings save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SaveStart {
+    /// Start writing immediately.
+    Start {
+        /// Generation of this save.
+        generation: u64,
+        /// Resolved settings path.
+        path: PathBuf,
+    },
+    /// Another save is in flight; the latest request replaces any older queued request.
+    Queued,
+}
+
+/// Result of finishing a per-device Client settings save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SaveFinish {
+    /// Start the queued save next.
+    StartNext {
+        /// Generation of the queued save.
+        generation: u64,
+        /// Resolved settings path.
+        path: PathBuf,
+        /// Whether the finished save was superseded by a newer request.
+        superseded: bool,
+    },
+    /// No save is queued.
+    Idle {
+        /// Whether the finished save was superseded by a newer request.
+        superseded: bool,
+    },
+}
+
+/// Pure save queue and debounce state for per-device Client settings.
+#[derive(Debug, Default)]
+pub(crate) struct ClientSaveQueue {
+    debounce: u64,
+    sequence: u64,
+    in_flight: bool,
+    queued_path: Option<PathBuf>,
+}
+
+impl ClientSaveQueue {
+    /// Advances the debounce counter and returns the new generation.
+    pub fn next_debounce(&mut self) -> u64 {
+        self.debounce = self.debounce.wrapping_add(1);
+        self.debounce
+    }
+
+    /// Returns whether `generation` is still the newest debounce generation.
+    pub const fn is_current_debounce(&self, generation: u64) -> bool {
+        self.debounce == generation
+    }
+
+    /// Requests a save, queueing it when another save is in flight.
+    pub fn request(&mut self, path: PathBuf) -> SaveStart {
+        self.sequence = self.sequence.wrapping_add(1);
+        if self.in_flight {
+            self.queued_path = Some(path);
+            return SaveStart::Queued;
+        }
+        self.in_flight = true;
+        SaveStart::Start {
+            generation: self.sequence,
+            path,
+        }
+    }
+
+    /// Marks a save finished and reports whether the queued save should start.
+    pub fn finish(&mut self, generation: u64) -> SaveFinish {
+        self.in_flight = false;
+        let superseded = generation != self.sequence;
+        if let Some(path) = self.queued_path.take() {
+            self.sequence = self.sequence.wrapping_add(1);
+            self.in_flight = true;
+            SaveFinish::StartNext {
+                generation: self.sequence,
+                path,
+                superseded,
+            }
+        } else {
+            SaveFinish::Idle { superseded }
+        }
+    }
+}
+
+/// Live draft captured when a `settings.update` request starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SettingsDraft {
+    machine: String,
+    remote: String,
+    search_roots: Vec<String>,
+}
+
+/// Result of one Settings load request.
+#[derive(Debug, Clone)]
+pub(crate) struct SettingsSnapshot {
+    daemon: DaemonStatusResult,
+    settings: SettingsGetResult,
+    sync: SyncStatusResult,
+}
+
+/// Pure view model for the Settings page.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SettingsViewModel {
+    client: ClientSettings,
+    daemon: Option<DaemonStatusResult>,
+    sync: Option<SyncStatusResult>,
+    machine: String,
+    remote: String,
+    search_roots: Vec<String>,
+    new_root: String,
+    saved: DaemonDraft,
+    error: Option<String>,
+    notice: Option<String>,
+}
+
+impl SettingsViewModel {
+    /// Creates a model from already loaded per-device settings.
+    pub fn new(client: ClientSettings) -> Self {
+        Self {
+            client,
+            ..Self::default()
+        }
+    }
+
+    /// Replaces the per-device Client settings.
+    pub fn set_client_settings(&mut self, client: ClientSettings) {
+        self.client = client;
+    }
+
+    /// Returns the per-device Client settings.
+    pub const fn client_settings(&self) -> &ClientSettings {
+        &self.client
+    }
+
+    /// Applies a `daemon.status` payload.
+    pub fn apply_daemon_status(&mut self, status: DaemonStatusResult) {
+        self.daemon = Some(status);
+    }
+    /// Applies a `settings.get` or `settings.update` payload and resets the dirty baseline.
+    /// Applies a `settings.get` payload by replacing all drafts.
+    #[cfg(test)]
+    pub fn apply_settings(&mut self, settings: &SettingsGetResult) {
+        self.apply_server_settings(settings, false);
+    }
+
+    fn apply_server_settings(&mut self, settings: &SettingsGetResult, keep_changes: bool) {
+        let server_machine = settings.machine.clone().unwrap_or_default();
+        let server_remote = settings.remote.clone().unwrap_or_default();
+        let machine_changed = keep_changes && self.machine.trim() != self.saved.machine;
+        let remote_changed = keep_changes && self.remote.trim() != self.saved.remote;
+        let roots_changed = keep_changes && self.search_roots != self.saved.search_roots;
+        if !machine_changed {
+            self.machine.clone_from(&server_machine);
+        }
+        if !remote_changed {
+            self.remote.clone_from(&server_remote);
+        }
+        if !roots_changed {
+            self.search_roots.clone_from(&settings.search_roots);
+        }
+        self.saved = DaemonDraft {
+            machine: server_machine,
+            remote: server_remote,
+            search_roots: settings.search_roots.clone(),
+        };
+    }
+
+    /// Applies a `sync.status` payload used for the read-only branch and Store path rows.
+    pub fn apply_sync_status(&mut self, status: SyncStatusResult) {
+        self.sync = Some(status);
+    }
+
+    /// Fetches Daemon status, local settings, and sync branch without mutating the model.
+    pub async fn fetch(client: &dyn DaemonClient) -> Result<SettingsSnapshot, DaemonClientError> {
+        Ok(SettingsSnapshot {
+            daemon: client.daemon_status().await?,
+            settings: client.settings_get().await?,
+            sync: client.sync_status().await?,
+        })
+    }
+
+    /// Applies one result from [`Self::fetch`].
+    pub fn apply_snapshot(&mut self, snapshot: SettingsSnapshot) {
+        self.apply_daemon_status(snapshot.daemon);
+        self.apply_server_settings(&snapshot.settings, true);
+        self.apply_sync_status(snapshot.sync);
+        self.error = None;
+    }
+
+    /// Loads Daemon status, local settings, and sync branch from the Daemon.
+    #[cfg(test)]
+    pub async fn load(&mut self, client: &dyn DaemonClient) -> Result<(), DaemonClientError> {
+        let snapshot = Self::fetch(client).await?;
+        self.apply_snapshot(snapshot);
+        Ok(())
+    }
+
+    /// Returns whether Daemon-persisted fields differ from the loaded values.
+    pub fn daemon_fields_dirty(&self) -> bool {
+        self.machine.trim() != self.saved.machine
+            || self.remote.trim() != self.saved.remote
+            || self.search_roots != self.saved.search_roots
+    }
+
+    /// Builds the `settings.update` parameters for the current draft.
+    pub fn daemon_update_params(&self) -> SettingsUpdateParams {
+        let machine = self.machine.trim().to_owned();
+        let remote = self.remote.trim().to_owned();
+        SettingsUpdateParams {
+            machine: (machine != self.saved.machine).then_some(machine),
+            remote: if remote == self.saved.remote {
+                None
+            } else if remote.is_empty() {
+                Some(None)
+            } else {
+                Some(Some(remote))
+            },
+            search_roots: (self.search_roots != self.saved.search_roots)
+                .then(|| self.search_roots.clone()),
+            recent_directories: None,
+        }
+    }
+
+    /// Captures the live draft before a `settings.update` request.
+    pub fn draft(&self) -> SettingsDraft {
+        SettingsDraft {
+            machine: self.machine.clone(),
+            remote: self.remote.clone(),
+            search_roots: self.search_roots.clone(),
+        }
+    }
+
+    /// Applies a `settings.update` result without discarding edits made while it was in flight.
+    pub fn apply_saved(&mut self, result: &SettingsGetResult, sent: &SettingsDraft) {
+        let server_machine = result.machine.clone().unwrap_or_default();
+        let server_remote = result.remote.clone().unwrap_or_default();
+        if self.machine == sent.machine {
+            self.machine.clone_from(&server_machine);
+        }
+        if self.remote == sent.remote {
+            self.remote.clone_from(&server_remote);
+        }
+        if self.search_roots == sent.search_roots {
+            self.search_roots.clone_from(&result.search_roots);
+        }
+        self.saved = DaemonDraft {
+            machine: server_machine,
+            remote: server_remote,
+            search_roots: result.search_roots.clone(),
+        };
+        self.notice = Some("Settings saved".to_owned());
+        self.error = None;
+    }
+
+    /// Persists the Daemon-persisted fields through `settings.update`.
+    #[cfg(test)]
+    pub async fn save_daemon(
+        &mut self,
+        client: &dyn DaemonClient,
+    ) -> Result<(), DaemonClientError> {
+        self.error = None;
+        self.notice = None;
+        let params = self.daemon_update_params();
+        if params == SettingsUpdateParams::default() {
+            self.notice = Some("No changes to save".to_owned());
+            return Ok(());
+        }
+        let sent = self.draft();
+        match client.settings_update(params).await {
+            Ok(settings) => {
+                self.apply_saved(&settings, &sent);
+                Ok(())
+            }
+            Err(err) => {
+                self.error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Applies a `daemon.restart` result.
+    pub fn apply_restart(
+        &mut self,
+        restart: &zaino_protocol::DaemonRestartResult,
+    ) -> Result<(), DaemonClientError> {
+        if restart.accepted {
+            self.notice = Some(restart.message.clone());
+            self.error = None;
+            Ok(())
+        } else {
+            self.error = Some(restart.message.clone());
+            Err(DaemonClientError::Rpc {
+                code: zaino_protocol::INTERNAL_ERROR,
+                message: restart.message.clone(),
+                data: None,
+            })
+        }
+    }
+
+    /// Requests a graceful `daemon.restart`.
+    #[cfg(test)]
+    pub async fn restart_daemon(
+        &mut self,
+        client: &dyn DaemonClient,
+    ) -> Result<String, DaemonClientError> {
+        match client.daemon_restart().await {
+            Ok(restart) => {
+                self.apply_restart(&restart)?;
+                Ok(restart.message)
+            }
+            Err(err) => {
+                self.error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Sets the Machine name draft.
+    #[cfg(test)]
+    pub fn set_machine(&mut self, machine: impl Into<String>) {
+        self.machine = machine.into();
+    }
+
+    /// Sets the git remote draft.
+    #[cfg(test)]
+    pub fn set_remote(&mut self, remote: impl Into<String>) {
+        self.remote = remote.into();
+    }
+
+    /// Sets the new directory search-root draft.
+    #[cfg(test)]
+    pub fn set_new_root(&mut self, root: impl Into<String>) {
+        self.new_root = root.into();
+    }
+
+    /// Adds the current new-root draft. Returns `true` when a root was added.
+    pub fn add_new_root(&mut self) -> bool {
+        let root = self.new_root.trim().to_owned();
+        self.new_root.clear();
+        if root.is_empty() || self.search_roots.iter().any(|existing| existing == &root) {
+            return false;
+        }
+        self.search_roots.push(root);
+        true
+    }
+
+    /// Removes a search root by index.
+    pub fn remove_search_root(&mut self, index: usize) -> bool {
+        if index >= self.search_roots.len() {
+            return false;
+        }
+        self.search_roots.remove(index);
+        true
+    }
+
+    /// Sets the editor preset.
+    pub fn set_editor_preset(&mut self, preset: EditorPreset) {
+        self.client.editor_preset = preset;
+    }
+
+    /// Sets the Reduce motion preference.
+    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        self.client.reduce_motion = reduce_motion;
+    }
+
+    /// Appends one character to a text field.
+    pub fn push_char(&mut self, field: SettingsField, ch: char) {
+        self.field_mut(field).push(ch);
+    }
+
+    /// Removes the last character from a text field.
+    pub fn backspace(&mut self, field: SettingsField) {
+        self.field_mut(field).pop();
+    }
+
+    fn field_mut(&mut self, field: SettingsField) -> &mut String {
+        match field {
+            SettingsField::Machine => &mut self.machine,
+            SettingsField::Remote => &mut self.remote,
+            SettingsField::SearchRoot => &mut self.new_root,
+            SettingsField::CustomTemplate => &mut self.client.custom_local_template,
+        }
+    }
+
+    /// Returns the Machine name draft.
+    pub fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    /// Returns the git remote draft.
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    /// Returns the new directory search-root draft.
+    pub fn new_root(&self) -> &str {
+        &self.new_root
+    }
+
+    /// Returns the directory search roots draft.
+    pub fn search_roots(&self) -> &[String] {
+        &self.search_roots
+    }
+
+    /// Returns the last `daemon.status` payload.
+    pub const fn daemon_status(&self) -> Option<&DaemonStatusResult> {
+        self.daemon.as_ref()
+    }
+
+    /// Returns the Store root reported by `daemon.status`.
+    pub fn store_path(&self) -> Option<&str> {
+        self.daemon
+            .as_ref()
+            .map(|status| status.store_root.as_str())
+    }
+
+    /// Returns the current Store branch reported by `sync.status`.
+    pub fn branch(&self) -> Option<&str> {
+        self.sync
+            .as_ref()
+            .and_then(|status| status.branch.as_deref())
+    }
+
+    /// Returns the last error message.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Records a user-facing error.
+    pub fn set_error(&mut self, message: impl Into<String>) {
+        self.error = Some(message.into());
+        self.notice = None;
+    }
+
+    /// Returns the last notice message.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// Records a user-facing notice.
+    pub fn set_notice(&mut self, message: impl Into<String>) {
+        self.notice = Some(message.into());
+        self.error = None;
+    }
+
+    /// Returns the editor preset.
+    pub const fn editor_preset(&self) -> EditorPreset {
+        self.client.editor_preset
+    }
+
+    /// Returns the custom local editor template.
+    pub fn custom_template(&self) -> &str {
+        &self.client.custom_local_template
+    }
+
+    /// Returns the Reduce motion preference.
+    pub const fn reduce_motion(&self) -> bool {
+        self.client.reduce_motion
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zaino_protocol::{
+        DaemonStatusResult, ProtocolVersion, SettingsGetResult, SettingsUpdateParams,
+        SyncStatusResult,
+    };
+
+    use super::{
+        CLIENT_SETTINGS_FILE, ClientSettings, EditorPreset, SettingsViewModel,
+        client_settings_path_for,
+    };
+    use crate::daemon_client::MockDaemonClient;
+
+    fn daemon_status() -> DaemonStatusResult {
+        DaemonStatusResult {
+            version: "1.2.3".to_owned(),
+            protocol_version: ProtocolVersion::CURRENT,
+            machine: Some("laptop".to_owned()),
+            store_root: "/home/me/.zaino".to_owned(),
+            config_dir: "/home/me/.config/zaino".to_owned(),
+            data_dir: "/home/me/.local/share/zaino".to_owned(),
+            remote: Some("git@example.com:zaino.git".to_owned()),
+            supported_harnesses: Vec::new(),
+        }
+    }
+
+    fn settings_get() -> SettingsGetResult {
+        SettingsGetResult {
+            machine: Some("laptop".to_owned()),
+            remote: Some("git@example.com:zaino.git".to_owned()),
+            search_roots: vec!["/home/me/code".to_owned()],
+            recent_directories: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_loads_daemon_status_settings_and_branch_from_mock() {
+        let mock = MockDaemonClient::new();
+        mock.set_daemon_status(daemon_status());
+        mock.set_settings(settings_get());
+        mock.set_sync_status(SyncStatusResult {
+            initialized: true,
+            remote: Some("git@example.com:zaino.git".to_owned()),
+            branch: Some("main".to_owned()),
+            dirty: false,
+            ahead: 0,
+            behind: 0,
+            state: "idle".to_owned(),
+        });
+
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.load(&mock).await.expect("load");
+
+        assert_eq!(
+            model.daemon_status().map(|s| s.version.as_str()),
+            Some("1.2.3")
+        );
+        assert_eq!(model.machine(), "laptop");
+        assert_eq!(model.remote(), "git@example.com:zaino.git");
+        assert_eq!(model.search_roots(), ["/home/me/code"]);
+        assert_eq!(model.branch(), Some("main"));
+        assert_eq!(model.store_path(), Some("/home/me/.zaino"));
+        assert!(!model.daemon_fields_dirty());
+    }
+
+    #[tokio::test]
+    async fn settings_update_persists_machine_remote_and_roots_through_mock() {
+        let mock = MockDaemonClient::new();
+        mock.set_settings(settings_get());
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.load(&mock).await.expect("load");
+
+        model.set_machine("desktop");
+        model.set_remote("git@example.com:other.git");
+        model.set_new_root("/home/me/work");
+        assert!(model.add_new_root());
+        assert!(!model.add_new_root(), "empty draft adds nothing");
+        assert!(model.daemon_fields_dirty());
+
+        model.save_daemon(&mock).await.expect("save");
+        assert_eq!(mock.settings_update_count(), 1);
+        let update = mock.last_settings_update().expect("update params");
+        assert_eq!(update.machine.as_deref(), Some("desktop"));
+        assert_eq!(
+            update.remote,
+            Some(Some("git@example.com:other.git".to_owned()))
+        );
+        assert_eq!(
+            update.search_roots,
+            Some(vec!["/home/me/code".to_owned(), "/home/me/work".to_owned()])
+        );
+        assert_eq!(model.machine(), "desktop");
+        assert!(!model.daemon_fields_dirty());
+        assert_eq!(model.notice(), Some("Settings saved"));
+    }
+
+    #[tokio::test]
+    async fn settings_update_only_sends_changed_fields() {
+        let mock = MockDaemonClient::new();
+        mock.set_settings(settings_get());
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.load(&mock).await.expect("load");
+
+        assert_eq!(
+            model.daemon_update_params(),
+            SettingsUpdateParams::default()
+        );
+
+        model.set_new_root("/tmp/code");
+        assert!(model.add_new_root());
+        let update = model.daemon_update_params();
+        assert_eq!(update.machine, None);
+        assert_eq!(update.remote, None);
+        assert_eq!(
+            update.search_roots,
+            Some(vec!["/home/me/code".to_owned(), "/tmp/code".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_daemon_calls_the_mock_restart_once() {
+        let mock = MockDaemonClient::new();
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        let message = model.restart_daemon(&mock).await.expect("restart");
+        assert_eq!(mock.restart_count(), 1);
+        assert_eq!(message, "mock restart accepted");
+        assert_eq!(model.notice(), Some("mock restart accepted"));
+    }
+
+    #[tokio::test]
+    async fn rejected_restart_is_surfaced_as_an_error() {
+        let mock = MockDaemonClient::new();
+        mock.set_restart_accepted(false);
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        let error = model.restart_daemon(&mock).await.expect_err("rejected");
+        assert!(error.to_string().contains("mock restart rejected"));
+        assert_eq!(model.error(), Some("mock restart rejected"));
+    }
+
+    #[test]
+    fn client_settings_round_trip_editor_and_reduce_motion() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("client-settings.json");
+        let mut settings = ClientSettings {
+            editor_preset: EditorPreset::Custom,
+            custom_local_template: "my-editor --line {line} {path}".to_owned(),
+            reduce_motion: true,
+            ..ClientSettings::default()
+        };
+        settings.save_to_path(&path).expect("save");
+
+        let loaded = ClientSettings::load_from_path(&path).expect("load");
+        assert_eq!(loaded, settings);
+
+        settings.reduce_motion = false;
+        settings.save_to_path(&path).expect("overwrite");
+        let loaded = ClientSettings::load_from_path(&path).expect("reload");
+        assert!(!loaded.reduce_motion);
+        assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn missing_client_settings_file_returns_defaults() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let loaded =
+            ClientSettings::load_from_path(&tmp.path().join("missing.json")).expect("defaults");
+        assert_eq!(loaded, ClientSettings::default());
+    }
+
+    #[test]
+    fn invalid_client_settings_file_is_reported_not_replaced_with_defaults() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("client-settings.json");
+        std::fs::write(&path, "{not json").expect("write invalid");
+        let error = ClientSettings::load_from_path(&path).expect_err("parse error");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to parse Client settings")
+        );
+    }
+
+    #[test]
+    fn settings_path_honors_an_explicit_override() {
+        let override_dir = std::ffi::OsString::from("/tmp/zaino-client-override");
+        let path = client_settings_path_for(Some(override_dir)).expect("path");
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/tmp/zaino-client-override").join(CLIENT_SETTINGS_FILE)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_editor_presets_use_cmd_shims() {
+        assert!(
+            EditorPreset::VsCode
+                .local_template()
+                .expect("vscode")
+                .starts_with("code.cmd ")
+        );
+        assert!(
+            EditorPreset::Cursor
+                .local_template()
+                .expect("cursor")
+                .starts_with("cursor.cmd ")
+        );
+    }
+
+    #[test]
+    fn dirty_check_ignores_surrounding_whitespace() {
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.apply_settings(&settings_get());
+        model.set_machine(" laptop ");
+        model.set_remote(" git@example.com:zaino.git ");
+        assert!(!model.daemon_fields_dirty());
+        assert_eq!(
+            model.daemon_update_params(),
+            SettingsUpdateParams::default()
+        );
+    }
+
+    #[test]
+    fn save_result_keeps_edits_made_while_the_request_was_in_flight() {
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.apply_settings(&settings_get());
+        model.set_machine("desktop");
+        let sent = model.draft();
+
+        model.set_machine("desk");
+        model.apply_saved(
+            &SettingsGetResult {
+                machine: Some("desktop".to_owned()),
+                remote: Some("git@example.com:zaino.git".to_owned()),
+                search_roots: vec!["/home/me/code".to_owned()],
+                recent_directories: Vec::new(),
+            },
+            &sent,
+        );
+
+        assert_eq!(model.machine(), "desk");
+        assert!(model.daemon_fields_dirty());
+    }
+
+    #[test]
+    fn load_snapshot_keeps_client_settings_untouched() {
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.set_reduce_motion(true);
+        model.set_editor_preset(EditorPreset::Zed);
+        model.apply_snapshot(super::SettingsSnapshot {
+            daemon: daemon_status(),
+            settings: settings_get(),
+            sync: SyncStatusResult {
+                initialized: true,
+                remote: Some("git@example.com:zaino.git".to_owned()),
+                branch: Some("main".to_owned()),
+                dirty: false,
+                ahead: 0,
+                behind: 0,
+                state: "idle".to_owned(),
+            },
+        });
+
+        assert!(model.reduce_motion());
+        assert_eq!(model.editor_preset(), EditorPreset::Zed);
+        assert_eq!(model.machine(), "laptop");
+    }
+
+    #[test]
+    fn load_snapshot_keeps_user_changed_fields_and_updates_their_saved_value() {
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.apply_settings(&settings_get());
+        model.set_machine("desktop");
+
+        model.apply_snapshot(super::SettingsSnapshot {
+            daemon: daemon_status(),
+            settings: settings_get(),
+            sync: SyncStatusResult {
+                initialized: true,
+                remote: Some("git@example.com:zaino.git".to_owned()),
+                branch: Some("main".to_owned()),
+                dirty: false,
+                ahead: 0,
+                behind: 0,
+                state: "idle".to_owned(),
+            },
+        });
+
+        assert_eq!(model.machine(), "desktop");
+        assert!(model.daemon_fields_dirty());
+    }
+
+    #[test]
+    fn client_save_queue_serializes_in_flight_queued_and_debounced_saves() {
+        let mut queue = super::ClientSaveQueue::default();
+        let first_debounce = queue.next_debounce();
+        let second_debounce = queue.next_debounce();
+        assert!(!queue.is_current_debounce(first_debounce));
+        assert!(queue.is_current_debounce(second_debounce));
+
+        let path = std::path::PathBuf::from("/tmp/client-settings.json");
+        assert_eq!(
+            queue.request(path.clone()),
+            super::SaveStart::Start {
+                generation: 1,
+                path: path.clone()
+            }
+        );
+        assert_eq!(queue.request(path.clone()), super::SaveStart::Queued);
+
+        assert_eq!(
+            queue.finish(1),
+            super::SaveFinish::StartNext {
+                generation: 3,
+                path: path.clone(),
+                superseded: true
+            }
+        );
+        assert_eq!(
+            queue.finish(3),
+            super::SaveFinish::Idle { superseded: false }
+        );
+    }
+
+    #[test]
+    fn saved_settings_are_private_and_refuse_a_symlink_temp_file() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        let settings = ClientSettings::default();
+        settings.save_to_path(&path).expect("save settings");
+        assert_eq!(
+            ClientSettings::load_from_path(&path).expect("load settings"),
+            settings
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = std::fs::metadata(&path)
+                .expect("settings metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "settings mode was {mode:o}");
+
+            let temporary = path.with_extension("json.tmp");
+            let victim = tmp.path().join("victim.json");
+            std::fs::write(&victim, "do not touch").expect("write victim");
+            std::os::unix::fs::symlink(&victim, &temporary).expect("symlink temp path");
+            let err = settings
+                .save_to_path(&path)
+                .expect_err("symlink temp path must be refused");
+            assert!(matches!(err, super::ClientSettingsError::Write { .. }));
+            assert_eq!(
+                std::fs::read_to_string(&victim).expect("read victim"),
+                "do not touch"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_settings_temp_file_does_not_block_saving() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        let temporary = path.with_extension("json.tmp");
+        std::fs::write(&temporary, "stale").expect("write stale temp");
+        let settings = ClientSettings::default();
+        settings.save_to_path(&path).expect("save settings");
+
+        assert!(!temporary.exists());
+        assert_eq!(
+            ClientSettings::load_from_path(&path).expect("load settings"),
+            settings
+        );
+    }
+}

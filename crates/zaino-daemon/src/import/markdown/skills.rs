@@ -6,8 +6,18 @@ use std::path::{Path, PathBuf};
 
 use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
 
-use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
-use super::{read_utf8, sanitize_markdown_secrets};
+use super::super::{
+    ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, OverwriteMode, SecretPrompter,
+    read_bounded_bytes, write_store_file,
+};
+use super::{
+    KeyArmorKind, is_pem_body_line, is_pem_header_line, read_utf8, sanitize_markdown_secrets,
+    sanitize_support_file_secrets, trim_pem_candidate,
+};
+
+const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
+const PEM_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY-----";
+const PEM_PGP_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY BLOCK-----";
 
 pub(super) fn import_skills(
     home_dir: &Path,
@@ -85,7 +95,7 @@ pub(super) fn import_skills(
 }
 
 pub(in super::super) fn import_single_skill_file(
-    skill_src_file: &Path,
+    source: ImportSource<'_>,
     skill_name: &str,
     rel_path: &Path,
     harness: Harness,
@@ -93,6 +103,7 @@ pub(in super::super) fn import_single_skill_file(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
+    let skill_src_file = source.path;
     let valid_skill_name = !skill_name.is_empty()
         && skill_name != "."
         && skill_name != ".."
@@ -124,14 +135,16 @@ pub(in super::super) fn import_single_skill_file(
         ));
         return Ok(());
     }
+    if source.bytes.len() as u64 > MAX_STORE_FILE_BYTES {
+        report.warnings.push(format!(
+            "skipped oversized skill file: {}",
+            skill_src_file.display()
+        ));
+        return Ok(());
+    }
     let target = store_root.join("skills").join(skill_name).join(rel_path);
     if rel_path == Path::new("SKILL.md") {
-        let raw = sanitize_markdown_secrets(
-            skill_src_file,
-            &read_utf8(skill_src_file)?,
-            prompter,
-            report,
-        )?;
+        let raw = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -150,19 +163,123 @@ pub(in super::super) fn import_single_skill_file(
             report,
         )
     } else {
-        let bytes = fs::read(skill_src_file).map_err(|source| ImportError::ReadFile {
-            path: skill_src_file.to_path_buf(),
-            source,
-        })?;
-        write_store_file(
-            store_root,
-            &target,
-            &bytes,
-            FilePermissions::Default,
-            OverwriteMode::Overwrite,
-            report,
-        )
+        match sanitize_skill_support_bytes(skill_src_file, source.bytes, prompter, report)? {
+            Some(bytes) => write_store_file(
+                store_root,
+                &target,
+                &bytes,
+                FilePermissions::Default,
+                OverwriteMode::Overwrite,
+                report,
+            ),
+            None => Ok(()),
+        }
     }
+}
+
+fn sanitize_skill_support_file(
+    path: &Path,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<Option<Vec<u8>>, ImportError> {
+    let Some(bytes) =
+        read_bounded_bytes(path, MAX_STORE_FILE_BYTES).map_err(|source| ImportError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?
+    else {
+        report.warnings.push(format!(
+            "skipped oversized skill support file: {}",
+            path.display()
+        ));
+        return Ok(None);
+    };
+    sanitize_skill_support_bytes(path, &bytes, prompter, report)
+}
+
+fn sanitize_skill_support_bytes(
+    path: &Path,
+    bytes: &[u8],
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<Option<Vec<u8>>, ImportError> {
+    if bytes.len() as u64 > MAX_STORE_FILE_BYTES {
+        report.warnings.push(format!(
+            "skipped oversized skill support file: {}",
+            path.display()
+        ));
+        return Ok(None);
+    }
+    let Ok(raw) = std::str::from_utf8(bytes) else {
+        report.warnings.push(format!(
+            "skipped non-UTF-8 skill support file: {}",
+            path.display()
+        ));
+        return Ok(None);
+    };
+    if contains_pem_private_key_block(raw) {
+        report.warnings.push(format!(
+            "skipped PEM private key skill support file: {}",
+            path.display()
+        ));
+        return Ok(None);
+    }
+    let replaced_before = report.replaced_secrets.len();
+    let skipped_before = report.skipped_secrets.len();
+    let sanitized = sanitize_support_file_secrets(path, raw, prompter, report)?;
+    if report.replaced_secrets.len() == replaced_before
+        && report.skipped_secrets.len() == skipped_before
+    {
+        return Ok(Some(bytes.to_vec()));
+    }
+    Ok(Some(sanitized.into_bytes()))
+}
+
+fn contains_pem_private_key_block(raw: &str) -> bool {
+    let lines: Vec<&str> = raw.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(begin) = line.find(PEM_BEGIN_PREFIX) else {
+            continue;
+        };
+        let Some((marker_end, armor_kind)) = find_private_key_marker_end(&line[begin..]) else {
+            continue;
+        };
+        let after_marker = &line[begin + marker_end..];
+        if let Some(escaped) = after_marker
+            .find("\\n")
+            .map(|offset| &after_marker[offset + 2..])
+            && escaped
+                .split("\\n")
+                .map(trim_pem_candidate)
+                .find(|segment| !segment.is_empty())
+                .is_some_and(|segment| {
+                    is_pem_header_line(segment, armor_kind) || is_pem_body_line(segment)
+                })
+        {
+            return true;
+        }
+        let Some(next) = lines[index + 1..]
+            .iter()
+            .map(|candidate| trim_pem_candidate(candidate))
+            .find(|candidate| !candidate.is_empty())
+        else {
+            return false;
+        };
+        if is_pem_header_line(next, armor_kind) || is_pem_body_line(next) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_private_key_marker_end(line: &str) -> Option<(usize, KeyArmorKind)> {
+    [
+        (PEM_PRIVATE_KEY_SUFFIX, KeyArmorKind::Pem),
+        (PEM_PGP_PRIVATE_KEY_SUFFIX, KeyArmorKind::Pgp),
+    ]
+    .into_iter()
+    .filter_map(|(suffix, kind)| line.find(suffix).map(|pos| (pos + suffix.len(), kind)))
+    .min_by_key(|(end, _)| *end)
 }
 
 fn write_skill_dir(
@@ -190,8 +307,25 @@ fn write_skill_dir(
         }
         let dest_file = dest_dir.join(rel);
         if rel == Path::new("SKILL.md") {
-            let raw =
-                sanitize_markdown_secrets(&src_file, &read_utf8(&src_file)?, prompter, report)?;
+            let Some(skill_bytes) =
+                read_bounded_bytes(&src_file, MAX_STORE_FILE_BYTES).map_err(|source| {
+                    ImportError::ReadFile {
+                        path: src_file.clone(),
+                        source,
+                    }
+                })?
+            else {
+                report.warnings.push(format!(
+                    "skipped oversized file in skill directory: {}",
+                    src_file.display()
+                ));
+                continue;
+            };
+            let raw_text = String::from_utf8(skill_bytes).map_err(|err| ImportError::ReadFile {
+                path: src_file.clone(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+            })?;
+            let raw = sanitize_markdown_secrets(&src_file, &raw_text, prompter, report)?;
             let converted = convert_markdown_for_store(
                 &raw,
                 MarkdownImportOptions {
@@ -209,11 +343,7 @@ fn write_skill_dir(
                 overwrite,
                 report,
             )?;
-        } else {
-            let bytes = fs::read(&src_file).map_err(|source| ImportError::ReadFile {
-                path: src_file,
-                source,
-            })?;
+        } else if let Some(bytes) = sanitize_skill_support_file(&src_file, prompter, report)? {
             write_store_file(
                 store_root,
                 &dest_file,
@@ -240,8 +370,11 @@ fn skills_equal(
         let c_path = c_dir.join(rel);
         let a_path = a_dir.join(rel);
         if rel == Path::new("SKILL.md") {
+            let (Some(c_raw), Some(a_raw)) = (read_utf8(&c_path)?, read_utf8(&a_path)?) else {
+                return Ok(false);
+            };
             let c_norm = convert_markdown_for_store(
-                &read_utf8(&c_path)?,
+                &c_raw,
                 MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: false,
@@ -250,7 +383,7 @@ fn skills_equal(
                 },
             )?;
             let a_norm = convert_markdown_for_store(
-                &read_utf8(&a_path)?,
+                &a_raw,
                 MarkdownImportOptions {
                     harness: Harness::Agy,
                     is_root: false,
@@ -262,14 +395,26 @@ fn skills_equal(
                 return Ok(false);
             }
         } else {
-            let c_bytes = fs::read(&c_path).map_err(|source| ImportError::ReadFile {
-                path: c_path,
-                source,
-            })?;
-            let a_bytes = fs::read(&a_path).map_err(|source| ImportError::ReadFile {
-                path: a_path,
-                source,
-            })?;
+            let Some(c_bytes) =
+                read_bounded_bytes(&c_path, MAX_STORE_FILE_BYTES).map_err(|source| {
+                    ImportError::ReadFile {
+                        path: c_path,
+                        source,
+                    }
+                })?
+            else {
+                return Ok(false);
+            };
+            let Some(a_bytes) =
+                read_bounded_bytes(&a_path, MAX_STORE_FILE_BYTES).map_err(|source| {
+                    ImportError::ReadFile {
+                        path: a_path,
+                        source,
+                    }
+                })?
+            else {
+                return Ok(false);
+            };
             if c_bytes != a_bytes {
                 return Ok(false);
             }
@@ -308,14 +453,22 @@ fn collect_skill_dirs(dir: &Path) -> Result<BTreeMap<String, PathBuf>, ImportErr
 }
 
 fn is_denylisted_skill_component(name: &str) -> bool {
-    name == ".git"
-        || name == "node_modules"
-        || name == ".DS_Store"
-        || name.starts_with(".env")
-        || name.starts_with("id_")
-        || Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pem") || ext.eq_ignore_ascii_case("key"))
+    let lower = name.to_ascii_lowercase();
+    lower == ".git"
+        || lower == "node_modules"
+        || lower == ".ds_store"
+        || lower.starts_with(".env")
+        || lower.starts_with("id_")
+        || lower.starts_with("credentials")
+        || lower.starts_with("secrets.")
+        || lower == ".npmrc"
+        || lower == ".netrc"
+        || Path::new(&lower).extension().is_some_and(|ext| {
+            matches!(
+                ext.to_str(),
+                Some("pem" | "key" | "p12" | "pfx" | "keystore")
+            )
+        })
 }
 
 fn is_denylisted_skill_rel_path(rel_path: &Path) -> bool {

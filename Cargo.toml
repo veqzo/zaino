@@ -27,6 +27,7 @@ gpui = { package = "gpui-pre", version = "0.3.16", default-features = false }
 gpui-platform = { package = "gpui-pre-platform", version = "0.3.16", default-features = false }
 http = "1.4"
 notify = "8.0"
+pulldown-cmark = { version = "0.12", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std", "preserve_order", "float_roundtrip"] }
 serde_yaml_ng = "0.10"
@@ -34,7 +35,7 @@ sha2 = { version = "0.10", default-features = false, features = ["std"] }
 subtle = { version = "2.6", default-features = false }
 tempfile = "3.27"
 thiserror = { version = "2.0", default-features = false, features = ["std"] }
-tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util", "process"] }
 tokio-tungstenite = "0.26"
 tokio-util = { version = "0.7", default-features = false }
 toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse", "display"] }

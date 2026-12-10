@@ -351,10 +351,11 @@ fn detect_hook_command_secret(cmd: &str) -> bool {
     for (idx, tok) in tokens.iter().enumerate() {
         let stripped = tok.trim_matches(|ch| ch == '"' || ch == '\'');
         if let Some((name, raw_val)) = stripped.split_once('=') {
+            let val_single_quoted = raw_val.starts_with('\'');
             let val = raw_val.trim_matches(|ch| ch == '"' || ch == '\'');
             if !name.is_empty()
                 && !val.is_empty()
-                && !is_only_var_refs(val)
+                && (val_single_quoted || !is_only_var_refs(val))
                 && is_secret_key_name(name)
             {
                 return true;
@@ -380,8 +381,9 @@ fn has_user_pass_secret(raw: &str) -> bool {
     let Some((_user, pass)) = cleaned.split_once(':') else {
         return false;
     };
+    let pass_single_quoted = pass.starts_with('\'');
     let pass = pass.trim_matches(|ch| ch == '"' || ch == '\'');
-    !pass.is_empty() && !is_only_var_refs(pass)
+    !pass.is_empty() && (pass_single_quoted || !is_only_var_refs(pass))
 }
 
 fn has_secret_header_shape(cmd: &str) -> bool {

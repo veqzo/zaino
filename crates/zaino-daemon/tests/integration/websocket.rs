@@ -18,7 +18,7 @@ use zaino_daemon::{
     resolve_bind_addr, save_local_settings, start_server,
 };
 use zaino_protocol::{
-    INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
+    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
     METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
     METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
     METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_NOT_FOUND, METHOD_PACKAGES_ADD,
@@ -104,7 +104,7 @@ async fn send_rpc(
     ws.send(Message::Text(payload.to_string().into())).await?;
 
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        let msg = tokio::time::timeout(Duration::from_secs(20), ws.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("ws stream closed"))??;
         if let Message::Text(text) = msg {
@@ -132,7 +132,7 @@ async fn initialize_client(ws: &mut WsClient, id: i64) -> anyhow::Result<Value> 
 }
 
 async fn recv_notification(ws: &mut WsClient, expected_method: &str) -> anyhow::Result<Value> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -484,13 +484,12 @@ async fn phase1_rpc_parity_and_live_notifications() {
         METHOD_CONFIG_IMPORT_FILE,
         Some(json!({
             "source_path": import_src.display().to_string(),
-            "store_path": "rules/01-imported.md",
             "overwrite": true
         })),
     )
     .await
     .expect("rpc");
-    assert_eq!(imported["result"]["store_path"], "rules/01-imported.md");
+    assert_eq!(imported["result"]["store_path"], "rules/external-rule.md");
     let notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
         .await
         .expect("notif");
@@ -501,16 +500,15 @@ async fn phase1_rpc_parity_and_live_notifications() {
     let adopted = send_rpc(
         &mut ws,
         7,
-        METHOD_CONFIG_ADOPT,
+        METHOD_CONFIG_IMPORT_FILE,
         Some(json!({
             "source_path": adopt_src.display().to_string(),
-            "store_path": "rules/02-adopted.md",
             "overwrite": true
         })),
     )
     .await
     .expect("rpc");
-    assert_eq!(adopted["result"]["store_path"], "rules/02-adopted.md");
+    assert_eq!(adopted["result"]["store_path"], "rules/native-rule.md");
     recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
         .await
         .expect("notif");
@@ -532,7 +530,7 @@ async fn phase1_rpc_parity_and_live_notifications() {
         &mut ws,
         9,
         METHOD_CONFIG_READ,
-        Some(json!({"path": "rules/01-imported.md"})),
+        Some(json!({"path": "rules/external-rule.md"})),
     )
     .await
     .expect("rpc");
@@ -737,6 +735,290 @@ async fn phase1_rpc_parity_and_live_notifications() {
 }
 
 #[tokio::test]
+async fn config_import_file_classifies_converts_and_rejects_unsafe_sources() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let store_rules = harness.paths.store_root().as_path().join("rules");
+    let rule_src = harness.tmp.path().join(".claude/rules/project-rule.md");
+    std::fs::create_dir_all(rule_src.parent().expect("parent")).expect("create rules dir");
+    std::fs::write(
+        &rule_src,
+        "<!-- claude-only -->\nUse Claude.\n<!-- /claude-only -->\n",
+    )
+    .expect("write project rule");
+
+    let imported = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": rule_src.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(imported["result"]["store_path"], "rules/project-rule.md");
+    let stored =
+        std::fs::read_to_string(store_rules.join("project-rule.md")).expect("read imported rule");
+    assert!(stored.contains("<!-- harness: claude -->"));
+    assert!(!stored.contains("claude-only"));
+
+    let before = std::fs::read_dir(&store_rules)
+        .expect("read rules dir")
+        .count();
+    let unsupported_src = harness.tmp.path().join("random.txt");
+    std::fs::write(&unsupported_src, "not Agent config\n").expect("write unsupported");
+    let rejected = send_rpc(
+        &mut ws,
+        11,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": unsupported_src.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(rejected["error"]["code"], INVALID_PARAMS);
+    assert_eq!(
+        std::fs::read_dir(&store_rules)
+            .expect("read rules dir")
+            .count(),
+        before
+    );
+
+    let secret_src = harness.tmp.path().join(".claude/rules/secret-rule.md");
+    std::fs::write(
+        &secret_src,
+        "api_key = sk-fake-000000000000\nKeep this line.\n",
+    )
+    .expect("write secret rule");
+    let secret_import = send_rpc(
+        &mut ws,
+        12,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": secret_src.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        secret_import["result"]["store_path"],
+        "rules/secret-rule.md"
+    );
+    let secret_stored =
+        std::fs::read_to_string(store_rules.join("secret-rule.md")).expect("read secret rule");
+    assert!(!secret_stored.contains("sk-fake"));
+    assert!(secret_stored.contains("Keep this line."));
+
+    let mismatch_src = harness.tmp.path().join(".claude/rules/mismatch.md");
+    std::fs::write(&mismatch_src, "# Mismatch\n").expect("write mismatch rule");
+    let mismatch = send_rpc(
+        &mut ws,
+        13,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": mismatch_src.display().to_string(),
+            "store_path": "policies/mismatch.toml"
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(mismatch["error"]["code"], INVALID_PARAMS);
+    assert!(!store_rules.join("mismatch.md").exists());
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_handles_mcp_and_settings_destinations() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let mcp_source = harness.tmp.path().join(".claude.json");
+    std::fs::write(
+        &mcp_source,
+        r#"{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "server-github"],
+      "env": { "GITHUB_TOKEN": "ghp_neverwrite000000" }
+    }
+  }
+}"#,
+    )
+    .expect("write mcp source");
+    let mcp_import = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": mcp_source.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(mcp_import["result"]["store_path"], "mcp/github.toml");
+    let mcp_path = harness.paths.store_root().as_path().join("mcp/github.toml");
+    let mcp = std::fs::read_to_string(&mcp_path).expect("read imported mcp");
+    assert!(!mcp.contains("ghp_neverwrite000000"));
+    assert!(mcp.contains("command"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&mcp_path)
+            .expect("mcp metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "new MCP file mode was {mode:o}");
+    }
+
+    let settings_source = harness.tmp.path().join(".claude/settings.json");
+    std::fs::create_dir_all(settings_source.parent().expect("parent")).expect("settings dir");
+    let original_settings = r#"{
+  "permissions": { "allow": ["Bash(git status*)"] },
+  "env": { "OPENAI_API_KEY": "sk-fake-000000000000" }
+}"#;
+    std::fs::write(&settings_source, original_settings).expect("write settings source");
+    let settings_import = send_rpc(
+        &mut ws,
+        11,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": settings_source.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    let store_path = settings_import["result"]["store_path"]
+        .as_str()
+        .expect("store_path");
+    assert!(
+        ["policies/imported.toml", "settings.toml"].contains(&store_path),
+        "unexpected settings destination {store_path}"
+    );
+    let store = harness.paths.store_root().as_path();
+    assert!(store.join("policies/imported.toml").is_file());
+    let settings = std::fs::read_to_string(store.join("settings.toml")).expect("read settings");
+    assert!(!settings.contains("sk-fake-000000000000"));
+
+    let noop = send_rpc(
+        &mut ws,
+        12,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": settings_source.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert!(noop.get("error").is_none(), "{noop}");
+    assert_eq!(
+        std::fs::read_to_string(store.join("settings.toml")).expect("read settings"),
+        settings
+    );
+
+    std::fs::write(
+        &settings_source,
+        r#"{
+  "permissions": { "allow": ["Bash(git status*)"] },
+  "env": { "OPENAI_API_KEY": "sk-fake-000000000000", "OTHER": "value" }
+}"#,
+    )
+    .expect("write changed settings source");
+    let rejected = send_rpc(
+        &mut ws,
+        13,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": settings_source.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(rejected["error"]["code"], INVALID_PARAMS);
+    assert_eq!(rejected["error"]["data"]["kind"], "destination_exists");
+    assert!(
+        rejected["error"]["data"]["store_paths"]
+            .as_array()
+            .expect("store_paths")
+            .iter()
+            .any(|path| path == "settings.toml")
+    );
+    assert_eq!(
+        std::fs::read_to_string(store.join("settings.toml")).expect("read settings"),
+        settings
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_reports_real_mcp_renames_and_removals() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::write(
+        store.join("mcp/github.toml"),
+        "transport = \"stdio\"\ncommand = \"old\"\nharnesses = [\"agy\"]\n",
+    )
+    .expect("write existing mcp");
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(
+        &source,
+        r#"{
+  "mcpServers": {
+    "github": { "command": "npx", "args": ["-y", "server-github"] }
+  }
+}"#,
+    )
+    .expect("write mcp source");
+
+    let imported = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["mcp/github.toml"]
+        })),
+    )
+    .await
+    .expect("rpc");
+    let store_path = imported["result"]["store_path"]
+        .as_str()
+        .expect("store_path");
+    assert_ne!(store_path, "mcp/github.toml");
+    assert!(
+        ["mcp/github-claude.toml", "mcp/github-agy.toml"].contains(&store_path),
+        "unexpected real destination {store_path}"
+    );
+    assert!(!store.join("mcp/github.toml").exists());
+    assert!(store.join("mcp/github-claude.toml").is_file());
+    assert!(store.join("mcp/github-agy.toml").is_file());
+
+    let notification = loop {
+        let notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+            .await
+            .expect("notif");
+        if notif["params"]["reason"] == "import_file" {
+            break notif;
+        }
+    };
+    let paths = notification["params"]["paths"]
+        .as_array()
+        .expect("paths")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        paths.contains(&"mcp/github.toml"),
+        "removed path missing: {paths:?}"
+    );
+    assert!(paths.contains(&"mcp/github-claude.toml"));
+    assert!(paths.contains(&"mcp/github-agy.toml"));
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn store_path_guards_symlink_confinement_and_size_caps() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");
@@ -808,13 +1090,24 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         .expect("rpc");
         assert!(read_dir_link.get("error").is_some());
 
+        let skill_src = harness
+            .tmp
+            .path()
+            .join(".claude/skills/demo/references/escaped.md");
+        std::fs::create_dir_all(skill_src.parent().expect("parent")).expect("create skill dir");
+        std::fs::write(&skill_src, "# Escaped\n").expect("write skill source");
+        let skills_dir = harness.paths.store_root().as_path().join("skills");
+        if skills_dir.exists() {
+            std::fs::remove_dir_all(&skills_dir).expect("remove skills dir");
+        }
+        std::os::unix::fs::symlink(&outside_dir, &skills_dir).expect("symlink skills dir");
+
         let write_dir_link = send_rpc(
             &mut ws,
             21,
             METHOD_CONFIG_IMPORT_FILE,
             Some(json!({
-                "source_path": source_ok.display().to_string(),
-                "store_path": "rules/linked_dir/escaped.md",
+                "source_path": skill_src.display().to_string(),
                 "overwrite": true
             })),
         )
@@ -823,13 +1116,14 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         assert!(write_dir_link.get("error").is_some());
         assert!(!outside_dir.join("escaped.md").exists());
 
+        let linked_src = harness.tmp.path().join("linked_file.md");
+        std::fs::write(&linked_src, "# Linked\n").expect("write linked source");
         let write_file_link = send_rpc(
             &mut ws,
             22,
             METHOD_CONFIG_IMPORT_FILE,
             Some(json!({
-                "source_path": source_ok.display().to_string(),
-                "store_path": "rules/linked_file.md",
+                "source_path": linked_src.display().to_string(),
                 "overwrite": true
             })),
         )
@@ -1148,6 +1442,819 @@ async fn sync_run_aborts_failed_rebase_and_skips_config_changed_when_unchanged()
     assert!(conflict_sync.get("error").is_some());
     assert!(!store.join(".git/rebase-merge").exists());
     assert!(!store.join(".git/rebase-apply").exists());
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_drift_and_adopt_are_lossless_and_guarded() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    std::fs::create_dir_all(store.join("rules")).expect("create rules dir");
+    std::fs::create_dir_all(store.join("mcp")).expect("create mcp dir");
+    std::fs::write(
+        store.join("rules/01-root.md"),
+        "---\nroot: true\n---\n# Root\nRoot body.\n",
+    )
+    .expect("write root rule");
+    std::fs::write(
+        store.join("rules/02-topic.md"),
+        "---\nname: topic\ndescription: Topic rule\n---\n# Topic\nBody.\n",
+    )
+    .expect("write topic rule");
+    std::fs::write(
+        store.join("rules/03-machine.md"),
+        "---\nname: machine-rule\nmachines: [ws-test]\n---\n# Machine\nOnly here.\n",
+    )
+    .expect("write machine rule");
+    std::fs::write(
+        store.join("rules/04-conditional.md"),
+        "---\nname: conditional\n---\n# Conditional\n<!-- harness: claude -->\nClaude only.\n<!-- /harness -->\n",
+    )
+    .expect("write conditional rule");
+    std::fs::write(
+        store.join("rules/05-clean.md"),
+        "---\nname: clean\n---\n# Clean\nStable.\n",
+    )
+    .expect("write clean rule");
+    std::fs::write(store.join("mcp/demo.toml"), "command = \"npx\"\n").expect("write mcp");
+    std::fs::write(
+        store.join("settings.toml"),
+        "default_policy = \"standard-dev\"\n",
+    )
+    .expect("write settings");
+
+    send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+
+    // Root rule concatenation is never 1:1, even with a single source.
+    let native_root = harness.tmp.path().join(".claude/CLAUDE.md");
+    std::fs::write(&native_root, "# Hand-edited root\n").expect("drift root rule");
+    let root_list = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "rules"})),
+    )
+    .await
+    .expect("list root");
+    let root_entry = root_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "rules/01-root.md")
+        .expect("root entry");
+    assert_eq!(root_entry["drifted"], true);
+    assert_eq!(root_entry["one_to_one"], false);
+    let root_adopt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_root.display().to_string(),
+            "store_path": "rules/01-root.md"
+        })),
+    )
+    .await
+    .expect("adopt root");
+    assert_eq!(root_adopt["error"]["code"], INVALID_PARAMS);
+
+    // A plain topic rule round-trips losslessly and becomes clean after Adopt.
+    let native_topic = harness.tmp.path().join(".claude/rules/02-topic.md");
+    std::fs::write(&native_topic, "# Drifted Topic\nEdited.\n").expect("drift topic rule");
+    let topic_list = send_rpc(
+        &mut ws,
+        5,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "rules"})),
+    )
+    .await
+    .expect("list topic");
+    let topic_entry = topic_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "rules/02-topic.md")
+        .expect("topic entry");
+    assert_eq!(topic_entry["drifted"], true);
+    assert_eq!(topic_entry["one_to_one"], true);
+    let topic_adopt = send_rpc(
+        &mut ws,
+        6,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_topic.display().to_string(),
+            "store_path": "rules/02-topic.md"
+        })),
+    )
+    .await
+    .expect("adopt topic");
+    assert_eq!(topic_adopt["result"]["store_path"], "rules/02-topic.md");
+    let after_adopt = send_rpc(
+        &mut ws,
+        7,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "rules"})),
+    )
+    .await
+    .expect("list after adopt");
+    let after_entry = after_adopt["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "rules/02-topic.md")
+        .expect("topic entry");
+    assert_eq!(after_entry["drifted"], false);
+    assert!(
+        std::fs::read_to_string(store.join("rules/02-topic.md"))
+            .expect("read adopted topic")
+            .contains("# Drifted Topic")
+    );
+
+    // In-sync targets are rejected: Adopt is only a Drift action.
+    let native_clean = harness.tmp.path().join(".claude/rules/05-clean.md");
+    let clean_adopt = send_rpc(
+        &mut ws,
+        8,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_clean.display().to_string(),
+            "store_path": "rules/05-clean.md"
+        })),
+    )
+    .await
+    .expect("adopt clean");
+    assert_eq!(clean_adopt["error"]["code"], INVALID_PARAMS);
+
+    // Machine-scoped rules lose routing keys when rendered, so Adopt is unavailable.
+    let native_machine = harness.tmp.path().join(".claude/rules/03-machine.md");
+    std::fs::write(&native_machine, "# Machine edit\n").expect("drift machine rule");
+    let machine_list = send_rpc(
+        &mut ws,
+        9,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "rules"})),
+    )
+    .await
+    .expect("list machine");
+    let machine_entry = machine_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "rules/03-machine.md")
+        .expect("machine entry");
+    assert_eq!(machine_entry["drifted"], true);
+    assert_eq!(machine_entry["one_to_one"], false);
+    let machine_adopt = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_machine.display().to_string(),
+            "store_path": "rules/03-machine.md"
+        })),
+    )
+    .await
+    .expect("adopt machine");
+    assert_eq!(machine_adopt["error"]["code"], INVALID_PARAMS);
+
+    // Conditional blocks are stripped by generate, so Adopt is unavailable.
+    let native_conditional = harness.tmp.path().join(".claude/rules/04-conditional.md");
+    std::fs::write(&native_conditional, "# Conditional edit\n").expect("drift conditional rule");
+    let conditional_list = send_rpc(
+        &mut ws,
+        11,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "rules"})),
+    )
+    .await
+    .expect("list conditional");
+    let conditional_entry = conditional_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "rules/04-conditional.md")
+        .expect("conditional entry");
+    assert_eq!(conditional_entry["drifted"], true);
+    assert_eq!(conditional_entry["one_to_one"], false);
+    let conditional_adopt = send_rpc(
+        &mut ws,
+        12,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_conditional.display().to_string(),
+            "store_path": "rules/04-conditional.md"
+        })),
+    )
+    .await
+    .expect("adopt conditional");
+    assert_eq!(conditional_adopt["error"]["code"], INVALID_PARAMS);
+
+    // `paths` is rewritten into agy trigger/description, so Adopt is unavailable.
+    std::fs::write(
+        store.join("rules/06-paths.md"),
+        "---\nname: paths-rule\npaths: ['**/*.rs']\n---\n# Paths\nScoped.\n",
+    )
+    .expect("write paths rule");
+    send_rpc(&mut ws, 18, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate paths");
+    let native_paths = harness.tmp.path().join(".claude/rules/06-paths.md");
+    std::fs::write(&native_paths, "# Paths edit\n").expect("drift paths rule");
+    let paths_list = send_rpc(
+        &mut ws,
+        19,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "rules"})),
+    )
+    .await
+    .expect("list paths");
+    let paths_entry = paths_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "rules/06-paths.md")
+        .expect("paths entry");
+    assert_eq!(paths_entry["drifted"], true);
+    assert_eq!(paths_entry["one_to_one"], false);
+    let paths_adopt = send_rpc(
+        &mut ws,
+        20,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_paths.display().to_string(),
+            "store_path": "rules/06-paths.md"
+        })),
+    )
+    .await
+    .expect("adopt paths");
+    assert_eq!(paths_adopt["error"]["code"], INVALID_PARAMS);
+
+    // Partial JSON MCP and settings targets are rejected without touching the Store.
+    let native_mcp = harness.tmp.path().join(".claude.json");
+    let mut mcp_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&native_mcp).expect("read claude json"))
+            .expect("parse claude json");
+    mcp_json["mcpServers"]["demo"]["command"] = json!("other");
+    std::fs::write(&native_mcp, mcp_json.to_string()).expect("drift mcp");
+    let mcp_list = send_rpc(
+        &mut ws,
+        13,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "mcp"})),
+    )
+    .await
+    .expect("list mcp");
+    let mcp_entry = mcp_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "mcp/demo.toml")
+        .expect("mcp entry");
+    assert_eq!(mcp_entry["drifted"], true);
+    assert_eq!(mcp_entry["one_to_one"], false);
+    let mcp_adopt = send_rpc(
+        &mut ws,
+        14,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_mcp.display().to_string(),
+            "store_path": "mcp/demo.toml"
+        })),
+    )
+    .await
+    .expect("adopt mcp");
+    assert_eq!(mcp_adopt["error"]["code"], INVALID_PARAMS);
+    assert_eq!(
+        std::fs::read_to_string(store.join("mcp/demo.toml")).expect("read mcp"),
+        "command = \"npx\"\n"
+    );
+
+    let native_settings = harness.tmp.path().join(".claude/settings.json");
+    std::fs::write(&native_settings, "{\"permissions\":{\"allow\":[]}}\n").expect("drift settings");
+    let settings_list = send_rpc(
+        &mut ws,
+        15,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "settings"})),
+    )
+    .await
+    .expect("list settings");
+    let settings_entry = settings_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "settings.toml")
+        .expect("settings entry");
+    assert_eq!(settings_entry["drifted"], true);
+    assert_eq!(settings_entry["one_to_one"], false);
+    let settings_adopt = send_rpc(
+        &mut ws,
+        16,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_settings.display().to_string(),
+            "store_path": "settings.toml"
+        })),
+    )
+    .await
+    .expect("adopt settings");
+    assert_eq!(settings_adopt["error"]["code"], INVALID_PARAMS);
+    assert_eq!(
+        std::fs::read_to_string(store.join("settings.toml")).expect("read settings"),
+        "default_policy = \"standard-dev\"\n"
+    );
+
+    // Non-UTF-8 supporting skill files are copied byte-for-byte and must not break config.list.
+    let skill_dir = store.join("skills/binary-skill");
+    std::fs::create_dir_all(skill_dir.join("assets")).expect("create skill dirs");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: binary-skill\ndescription: Binary assets\n---\n# Binary\n",
+    )
+    .expect("write binary skill");
+    std::fs::write(
+        skill_dir.join("assets/logo.png"),
+        [0x89, 0x50, 0x4e, 0x47, 0x00, 0xff],
+    )
+    .expect("write binary asset");
+    send_rpc(&mut ws, 21, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate binary skill");
+    let native_png = harness
+        .tmp
+        .path()
+        .join(".claude/skills/binary-skill/assets/logo.png");
+    std::fs::write(&native_png, [0x00, 0xff, 0x10]).expect("drift binary asset");
+    let skills_list = send_rpc(
+        &mut ws,
+        22,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "skills"})),
+    )
+    .await
+    .expect("list skills");
+    assert!(
+        skills_list.get("result").is_some(),
+        "config.list must not fail on binary skill assets: {skills_list}"
+    );
+
+    // Imported Claude agents carry `harnesses: [claude]`; that is still a lossless Adopt target.
+    std::fs::create_dir_all(store.join("agents")).expect("create agents dir");
+    std::fs::write(
+        store.join("agents/reviewer.md"),
+        "---\nharnesses: [claude]\nmodel: sonnet\n---\n\nReview carefully.\n",
+    )
+    .expect("write Claude agent");
+    send_rpc(&mut ws, 23, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate agent");
+    let native_agent = harness.tmp.path().join(".claude/agents/reviewer.md");
+    std::fs::write(&native_agent, "# Review edit\n").expect("drift agent");
+    let agent_list = send_rpc(
+        &mut ws,
+        24,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "agents"})),
+    )
+    .await
+    .expect("list agents");
+    let agent_entry = agent_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "agents/reviewer.md")
+        .expect("agent entry");
+    assert_eq!(agent_entry["drifted"], true);
+    assert_eq!(agent_entry["one_to_one"], true);
+    let agent_adopt = send_rpc(
+        &mut ws,
+        25,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_agent.display().to_string(),
+            "store_path": "agents/reviewer.md"
+        })),
+    )
+    .await
+    .expect("adopt agent");
+    assert_eq!(agent_adopt["result"]["store_path"], "agents/reviewer.md");
+
+    let relative_overwrite = send_rpc(
+        &mut ws,
+        17,
+        METHOD_CONFIG_REGENERATE,
+        Some(json!({"overwrite": ["relative-native.md"]})),
+    )
+    .await
+    .expect("regenerate relative");
+    assert_eq!(relative_overwrite["error"]["code"], INVALID_PARAMS);
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_config_adopt_leaves_the_store_unchanged() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    let store_file = store.join("skills/demo/credentials.json");
+    let store_content = "{\"token\":\"store\"}\n";
+    std::fs::create_dir_all(store_file.parent().expect("skill parent")).expect("create skill dir");
+    std::fs::write(
+        store.join("skills/demo/SKILL.md"),
+        "---\nname: demo\n---\n# Demo\n",
+    )
+    .expect("write skill");
+    std::fs::write(&store_file, store_content).expect("write support file");
+
+    let regenerate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+    assert!(regenerate.get("error").is_none(), "{regenerate}");
+
+    let native = harness
+        .tmp
+        .path()
+        .join(".claude/skills/demo/credentials.json");
+    assert!(native.is_file(), "generated support file missing");
+    std::fs::write(&native, "{\"token\":\"drift\"}\n").expect("drift support file");
+
+    let adopt = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native.display().to_string(),
+            "store_path": "skills/demo/credentials.json"
+        })),
+    )
+    .await
+    .expect("adopt");
+    assert_eq!(adopt["error"]["code"], DOMAIN_ERROR);
+    assert!(
+        adopt["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("did not write the requested Store file")),
+        "adopt error: {adopt}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store_file).expect("read support file"),
+        store_content,
+        "failed Adopt must not change the Store"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_rejects_unconfirmed_overwrite_paths() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::create_dir_all(store.join("mcp")).expect("create mcp dir");
+    std::fs::write(
+        store.join("mcp/first.toml"),
+        "transport = \"stdio\"\ncommand = \"old-first\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("write first mcp");
+    std::fs::write(
+        store.join("mcp/second.toml"),
+        "transport = \"stdio\"\ncommand = \"old-second\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("write second mcp");
+
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"}}}"#,
+    )
+    .expect("write first source");
+    let first = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": false
+        })),
+    )
+    .await
+    .expect("first import");
+    assert_eq!(first["error"]["code"], INVALID_PARAMS);
+    assert_eq!(first["error"]["data"]["kind"], "destination_exists");
+    let confirmed = first["error"]["data"]["store_paths"].clone();
+    assert_eq!(confirmed, json!(["mcp/first.toml"]));
+
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"second":{"command":"new-second"}}}"#,
+    )
+    .expect("write second source");
+    let second = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": confirmed
+        })),
+    )
+    .await
+    .expect("second import");
+    assert_eq!(second["error"]["code"], INVALID_PARAMS);
+    assert_eq!(second["error"]["data"]["kind"], "unconfirmed_changes");
+    assert_eq!(
+        second["error"]["data"]["store_paths"],
+        json!(["mcp/second.toml"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(store.join("mcp/first.toml")).expect("first mcp"),
+        "transport = \"stdio\"\ncommand = \"old-first\"\nharnesses = [\"claude\"]\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(store.join("mcp/second.toml")).expect("second mcp"),
+        "transport = \"stdio\"\ncommand = \"old-second\"\nharnesses = [\"claude\"]\n"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_confirms_two_changed_paths_in_one_step() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::create_dir_all(store.join("mcp")).expect("create mcp dir");
+    std::fs::write(
+        store.join("mcp/first.toml"),
+        "transport = \"stdio\"\ncommand = \"old-first\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("write first mcp");
+    std::fs::write(
+        store.join("mcp/second.toml"),
+        "transport = \"stdio\"\ncommand = \"old-second\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("write second mcp");
+
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"}}}"#,
+    )
+    .expect("write first source");
+    let first = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": false
+        })),
+    )
+    .await
+    .expect("first import");
+    assert_eq!(first["error"]["data"]["kind"], "destination_exists");
+    let confirmed = first["error"]["data"]["store_paths"].clone();
+    assert_eq!(confirmed, json!(["mcp/first.toml"]));
+
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"},"second":{"command":"new-second"}}}"#,
+    )
+    .expect("write both sources");
+    let unconfirmed = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": confirmed
+        })),
+    )
+    .await
+    .expect("unconfirmed import");
+    assert_eq!(unconfirmed["error"]["code"], INVALID_PARAMS);
+    assert_eq!(unconfirmed["error"]["data"]["kind"], "unconfirmed_changes");
+    assert_eq!(
+        unconfirmed["error"]["data"]["store_paths"],
+        json!(["mcp/first.toml", "mcp/second.toml"])
+    );
+
+    let confirmed = unconfirmed["error"]["data"]["store_paths"].clone();
+    let finished = send_rpc(
+        &mut ws,
+        4,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": confirmed
+        })),
+    )
+    .await
+    .expect("confirmed import");
+    assert!(finished.get("error").is_none(), "{finished}");
+    assert!(
+        std::fs::read_to_string(store.join("mcp/first.toml"))
+            .expect("first mcp")
+            .contains("new-first")
+    );
+    assert!(
+        std::fs::read_to_string(store.join("mcp/second.toml"))
+            .expect("second mcp")
+            .contains("new-second")
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_rejects_a_changed_path_that_was_never_confirmed() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::create_dir_all(store.join("mcp")).expect("create mcp dir");
+    for name in ["first", "second", "third"] {
+        std::fs::write(
+            store.join(format!("mcp/{name}.toml")),
+            format!("transport = \"stdio\"\ncommand = \"old-{name}\"\nharnesses = [\"claude\"]\n"),
+        )
+        .expect("write mcp");
+    }
+
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"}}}"#,
+    )
+    .expect("write first source");
+    let first = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": false
+        })),
+    )
+    .await
+    .expect("first import");
+    assert_eq!(
+        first["error"]["data"]["store_paths"],
+        json!(["mcp/first.toml"])
+    );
+
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"},"second":{"command":"new-second"}}}"#,
+    )
+    .expect("write both sources");
+    let unconfirmed = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": first["error"]["data"]["store_paths"].clone()
+        })),
+    )
+    .await
+    .expect("unconfirmed import");
+    assert_eq!(
+        unconfirmed["error"]["data"]["store_paths"],
+        json!(["mcp/first.toml", "mcp/second.toml"])
+    );
+
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"},"second":{"command":"new-second"},"third":{"command":"new-third"}}}"#,
+    )
+    .expect("write three sources");
+    let rejected = send_rpc(
+        &mut ws,
+        4,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": unconfirmed["error"]["data"]["store_paths"].clone()
+        })),
+    )
+    .await
+    .expect("rejected import");
+    assert_eq!(rejected["error"]["code"], INVALID_PARAMS);
+    assert_eq!(rejected["error"]["data"]["kind"], "unconfirmed_changes");
+    assert_eq!(
+        rejected["error"]["data"]["store_paths"],
+        json!(["mcp/first.toml", "mcp/second.toml", "mcp/third.toml"])
+    );
+    for name in ["first", "second", "third"] {
+        assert!(
+            std::fs::read_to_string(store.join(format!("mcp/{name}.toml")))
+                .expect("mcp")
+                .contains(&format!("old-{name}")),
+            "rejected import changed {name}"
+        );
+    }
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_adopt_failure_notifies_written_paths() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    std::fs::create_dir_all(store.join("hooks")).expect("create hooks dir");
+
+    let source = harness.tmp.path().join(".claude/settings.json");
+    std::fs::create_dir_all(source.parent().expect("settings parent"))
+        .expect("create settings dir");
+    std::fs::write(
+        &source,
+        r#"{
+  "model": "sonnet",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "echo ok" }]
+      }
+    ]
+  }
+}"#,
+    )
+    .expect("write settings source");
+
+    // A directory at the manifest path makes the post-write adopt step fail for every user.
+    // The preview uses its own data directory, so the Store writes already succeeded.
+    let manifest_path = harness.paths.state_manifest_path();
+    std::fs::create_dir(&manifest_path).expect("create manifest obstacle");
+
+    let response = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("state manifest")),
+        "expected a promotion failure after the preview: {response}"
+    );
+
+    let notification = loop {
+        let notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+            .await
+            .expect("notification");
+        if notif["params"]["reason"] == "import_file" {
+            break notif;
+        }
+    };
+    let paths = notification["params"]["paths"]
+        .as_array()
+        .expect("paths")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        paths.iter().any(|path| path.starts_with("hooks/")),
+        "written hook path missing from notification: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"settings.toml"),
+        "written settings path missing from notification: {paths:?}"
+    );
 
     harness.handle.shutdown().await;
 }

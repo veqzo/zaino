@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod daemon_client;
 pub mod daemon_launcher;
+pub(crate) mod editor;
 pub mod model;
 pub mod motion;
 pub mod theme;

@@ -16,7 +16,7 @@ use self::settings::{
     write_settings_if_nonempty,
 };
 use super::markdown::read_optional_utf8;
-use super::{ImportError, ImportReport, OverwriteMode, SecretPrompter};
+use super::{ImportError, ImportReport, ImportSource, OverwriteMode, SecretPrompter};
 
 pub(super) fn import_all_structured(
     home_dir: &Path,
@@ -70,37 +70,35 @@ pub(super) fn import_all_structured(
 }
 
 pub(super) fn import_claude_mcp_file(
-    source_path: &Path,
+    source: ImportSource<'_>,
     store_root: &Path,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    import_mcp_file(source_path, store_root, Harness::Claude, prompter, report)
+    import_mcp_file(source, store_root, Harness::Claude, prompter, report)
 }
 
 pub(super) fn import_agy_mcp_file(
-    source_path: &Path,
+    source: ImportSource<'_>,
     store_root: &Path,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    import_mcp_file(source_path, store_root, Harness::Agy, prompter, report)
+    import_mcp_file(source, store_root, Harness::Agy, prompter, report)
 }
 
 pub(super) fn import_claude_settings_file(
-    source_path: &Path,
+    source: ImportSource<'_>,
     store_root: &Path,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let Some(raw) = read_optional_utf8(source_path)? else {
-        return Ok(());
-    };
+    let raw = source.text()?;
     let mut settings_file = load_existing_settings(store_root)?;
     settings_file.claude.clear();
     import_claude_settings_value(
-        source_path,
-        &raw,
+        source.path,
+        raw,
         store_root,
         &mut settings_file,
         OverwriteMode::Overwrite,
@@ -112,17 +110,15 @@ pub(super) fn import_claude_settings_file(
 }
 
 pub(super) fn import_agy_hooks_file(
-    source_path: &Path,
+    source: ImportSource<'_>,
     store_root: &Path,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let Some(raw) = read_optional_utf8(source_path)? else {
-        return Ok(());
-    };
+    let raw = source.text()?;
     import_agy_hooks_str(
-        source_path,
-        &raw,
+        source.path,
+        raw,
         store_root,
         OverwriteMode::Overwrite,
         prompter,
@@ -131,19 +127,17 @@ pub(super) fn import_agy_hooks_file(
 }
 
 pub(super) fn import_agy_settings_file(
-    source_path: &Path,
+    source: ImportSource<'_>,
     store_root: &Path,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let Some(raw) = read_optional_utf8(source_path)? else {
-        return Ok(());
-    };
+    let raw = source.text()?;
     let mut settings_file = load_existing_settings(store_root)?;
     settings_file.agy.clear();
     import_agy_settings_str(
-        source_path,
-        &raw,
+        source.path,
+        raw,
         &mut settings_file,
         OverwriteMode::Overwrite,
         prompter,

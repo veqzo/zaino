@@ -2165,8 +2165,7 @@ fn repeated_begin_markers_and_inline_assignments_are_scanned_in_linear_time()
 }
 
 #[test]
-fn markdown_rule_over_max_store_file_bytes_is_skipped_with_warning() -> Result<(), Box<dyn Error>>
-{
+fn markdown_rule_over_max_store_file_bytes_is_skipped_with_warning() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     let oversized_rule = home.join(".claude/rules/too-big.md");
@@ -2190,6 +2189,38 @@ fn markdown_rule_over_max_store_file_bytes_is_skipped_with_warning() -> Result<(
             .iter()
             .any(|warning| warning.contains("skipped oversized file:")
                 && warning.contains("too-big.md")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_yaml_pem_marker_followed_by_version_is_imported() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/yaml-version");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: yaml-version\n---\n\nSafe.\n",
+    )?;
+    let rsa_begin = pem_marker("BEGIN", "RSA PRIVATE KEY");
+    let rule = format!("pattern: \"{rsa_begin}\"\nVersion: 2\n");
+    write_fixture(&skill_dir.join("rules/scanner.yaml"), &rule)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/yaml-version/rules/scanner.yaml"),
+    )?;
+
+    assert_eq!(stored, rule, "YAML rule with Version: 2 must be imported");
+    assert!(
+        report.warnings.is_empty(),
         "warnings: {:?}",
         report.warnings
     );

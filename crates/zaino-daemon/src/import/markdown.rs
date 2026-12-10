@@ -23,6 +23,13 @@ use skills::import_skills;
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
 const PEM_END_PREFIX: &str = "-----END ";
 const PEM_PRIVATE_KEY_WORD: &str = "PRIVATE KEY";
+const PEM_PGP_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY BLOCK-----";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyArmorKind {
+    Pem,
+    Pgp,
+}
 
 pub(super) fn import_all_markdown(
     home_dir: &Path,
@@ -502,6 +509,11 @@ fn sanitize_text_secrets(
     while index < lines.len() {
         let line = lines[index];
         if line.contains(PEM_BEGIN_PREFIX) && line.contains(PEM_PRIVATE_KEY_WORD) {
+            let armor_kind = if line.contains(PEM_PGP_PRIVATE_KEY_SUFFIX) {
+                KeyArmorKind::Pgp
+            } else {
+                KeyArmorKind::Pem
+            };
             let inline_block = line.contains(PEM_END_PREFIX)
                 || line
                     .find(PEM_BEGIN_PREFIX)
@@ -542,8 +554,25 @@ fn sanitize_text_secrets(
                 } else {
                     pem_end_exhausted = true;
                     let mut body_start = index + 1;
-                    while body_start < lines.len() && is_pem_header_line(lines[body_start]) {
-                        body_start += 1;
+                    match armor_kind {
+                        KeyArmorKind::Pem => {
+                            let has_headers = body_start < lines.len()
+                                && pem_content(lines[body_start]).starts_with("Proc-Type:");
+                            if has_headers {
+                                while body_start < lines.len()
+                                    && is_pem_header_line(lines[body_start], KeyArmorKind::Pem)
+                                {
+                                    body_start += 1;
+                                }
+                            }
+                        }
+                        KeyArmorKind::Pgp => {
+                            while body_start < lines.len()
+                                && is_pem_header_line(lines[body_start], KeyArmorKind::Pgp)
+                            {
+                                body_start += 1;
+                            }
+                        }
                     }
                     while body_start < lines.len() && pem_content(lines[body_start]).is_empty() {
                         body_start += 1;
@@ -558,7 +587,8 @@ fn sanitize_text_secrets(
                     {
                         body_end += 1;
                     }
-                    if body_end > body_start
+                    if armor_kind == KeyArmorKind::Pgp
+                        && body_end > body_start
                         && body_end < lines.len()
                         && is_pgp_checksum_line(lines[body_end])
                     {
@@ -790,19 +820,13 @@ pub(super) fn trim_pem_candidate(line: &str) -> &str {
     }
 }
 
-pub(super) fn is_pem_header_line(line: &str) -> bool {
+pub(super) fn is_pem_header_line(line: &str, kind: KeyArmorKind) -> bool {
     let content = trim_pem_candidate(line);
-    [
-        "Proc-Type:",
-        "DEK-Info:",
-        "Version:",
-        "Comment:",
-        "Hash:",
-        "Charset:",
-        "MessageID:",
-    ]
-    .iter()
-    .any(|prefix| {
+    let prefixes: &[&str] = match kind {
+        KeyArmorKind::Pem => &["Proc-Type:", "DEK-Info:", "Comment:"],
+        KeyArmorKind::Pgp => &["Version:", "Comment:", "Hash:", "Charset:", "MessageID:"],
+    };
+    prefixes.iter().any(|prefix| {
         content
             .strip_prefix(prefix)
             .is_some_and(|value| !value.trim().is_empty())

@@ -46,6 +46,7 @@ pub struct MockDaemonClient {
     regenerate_calls: Mutex<Vec<ConfigRegenerateParams>>,
     regenerate_result: Mutex<ConfigRegenerateResult>,
     import_calls: Mutex<Vec<ConfigImportFileParams>>,
+    import_result: Mutex<ConfigImportFileResult>,
     effective_result: Mutex<EffectiveComputeResult>,
     effective_calls: Mutex<Vec<EffectiveComputeParams>>,
     suggestions: Mutex<DirectoriesSuggestResult>,
@@ -109,6 +110,10 @@ impl MockDaemonClient {
                 entry_errors: Vec::new(),
             }),
             import_calls: Mutex::new(Vec::new()),
+            import_result: Mutex::new(ConfigImportFileResult {
+                store_path: "rules/imported.md".to_owned(),
+                bytes_written: 0,
+            }),
             effective_result: Mutex::new(EffectiveComputeResult {
                 dir: "/tmp/project".to_owned(),
                 harness: HarnessKind::Claude,
@@ -234,6 +239,13 @@ impl MockDaemonClient {
         self.import_calls
             .lock()
             .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    /// Replaces the payload returned by `config.import_file`.
+    pub fn set_import_result(&self, result: ConfigImportFileResult) {
+        if let Ok(mut guard) = self.import_result.lock() {
+            *guard = result;
+        }
     }
 
     /// Replaces the payload returned by `effective.compute`.
@@ -606,11 +618,14 @@ impl DaemonClient for MockDaemonClient {
                 .map_err(|_| DaemonClientError::Transport {
                     detail: "mock lock poisoned".to_owned(),
                 })?
-                .push(params.clone());
-            Ok(ConfigImportFileResult {
-                store_path: params.store_path,
-                bytes_written: 0,
-            })
+                .push(params);
+            let guard = self
+                .import_result
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            Ok(guard.clone())
         })
     }
 

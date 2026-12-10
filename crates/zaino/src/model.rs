@@ -9,7 +9,7 @@ pub(crate) mod settings;
 pub(crate) mod sync;
 
 pub use connection::ConnectionState;
-pub use effective::{EffectiveModel, RoleChoice};
+pub(crate) use effective::RoleChoice;
 pub use packages::{
     AddDialogPhase, AddPackageDialog, AddSkillChoice, ConflictState, DiscoverRequest, PackageBusy,
     PackageCard, PackageSkillRow, PackageToast, PackagesLoaded, SkillPackagesViewModel,

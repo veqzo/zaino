@@ -416,7 +416,7 @@ impl ZainoShell {
         cx.notify();
     }
 
-    fn render_agent_config_page(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_agent_config_page(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let mode = match self.state.route {
             NavRoute::AgentConfig(mode) => mode,
             _ => AgentConfigMode::Files,
@@ -441,12 +441,12 @@ impl ZainoShell {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .child(self.render_mode_switch(window, cx))
+                    .child(self.render_mode_switch(cx))
                     .child(div().flex_1().min_h(px(0.0)).child(content)),
             )
     }
 
-    fn render_mode_switch(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_mode_switch(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mode = match self.state.route {
             NavRoute::AgentConfig(mode) => mode,
             _ => AgentConfigMode::Files,
@@ -471,7 +471,6 @@ impl ZainoShell {
                         "agent-config-files",
                         "Files",
                         mode == AgentConfigMode::Files,
-                        window,
                         cx.listener(|shell, _, _, cx| {
                             shell.set_agent_config_mode(AgentConfigMode::Files, cx);
                         }),
@@ -480,7 +479,6 @@ impl ZainoShell {
                         "agent-config-effective",
                         "Effective",
                         mode == AgentConfigMode::Effective,
-                        window,
                         cx.listener(|shell, _, _, cx| {
                             shell.set_agent_config_mode(AgentConfigMode::Effective, cx);
                         }),
@@ -626,7 +624,7 @@ impl ZainoShell {
                 ..
             } => {
                 if matches!(self.state.route, NavRoute::AgentConfig(_)) {
-                    return self.render_agent_config_page(window, cx);
+                    return self.render_agent_config_page(cx);
                 }
                 if self.state.route == NavRoute::Settings {
                     return div()
@@ -933,7 +931,6 @@ fn mode_switch_cell(
     id: &'static str,
     label: &'static str,
     active: bool,
-    _window: &Window,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()

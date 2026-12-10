@@ -75,8 +75,6 @@ pub enum RowAction {
     Import {
         /// Absolute native path.
         source_path: String,
-        /// Store-relative destination path.
-        store_path: String,
     },
 }
 
@@ -107,6 +105,8 @@ pub struct CategoryTotal {
 pub enum EffectiveState {
     /// No directory has been picked yet.
     Empty,
+    /// A directory is typed but no request is in flight.
+    Idle,
     /// A request is in flight.
     Loading,
     /// The request failed.
@@ -259,6 +259,10 @@ impl EffectiveModel {
         self.generation = self.generation.wrapping_add(1);
         self.result = None;
         self.status = LoadStatus::Idle;
+        if !self.action.busy {
+            self.action.message = None;
+            self.action.error = None;
+        }
     }
 
     /// Starts a fresh `effective.compute` request.
@@ -328,7 +332,11 @@ impl EffectiveModel {
             }
             return EffectiveState::Ready;
         }
-        EffectiveState::Loading
+        if matches!(self.status, LoadStatus::Loading) {
+            EffectiveState::Loading
+        } else {
+            EffectiveState::Idle
+        }
     }
 
     /// Notice shown when the selected Harness is not installed on this Machine.
@@ -465,6 +473,8 @@ impl EffectiveModel {
     }
 
     /// Opens the autocomplete popover when there is at least one match.
+    ///
+    /// Opening does not highlight a row; only ↑/↓ sets the highlight.
     pub fn open_suggestions(&mut self) {
         if self.visible_suggestions().is_empty() {
             self.suggest_open = false;
@@ -472,9 +482,7 @@ impl EffectiveModel {
             return;
         }
         self.suggest_open = true;
-        if self.suggestion_index.is_none() {
-            self.suggestion_index = Some(0);
-        }
+        self.suggestion_index = None;
     }
 
     /// Closes the autocomplete popover.
@@ -484,6 +492,8 @@ impl EffectiveModel {
     }
 
     /// Moves the highlighted suggestion, wrapping at both ends.
+    ///
+    /// The first ↓ highlights the first row and the first ↑ highlights the last row.
     pub fn move_suggestion(&mut self, delta: isize) {
         let len = self.visible_suggestions().len();
         if len == 0 {
@@ -491,8 +501,11 @@ impl EffectiveModel {
             self.suggestion_index = None;
             return;
         }
-        let current = self.suggestion_index.unwrap_or(0);
-        self.suggestion_index = Some(wrap_suggestion(current, delta, len));
+        self.suggestion_index = Some(match self.suggestion_index {
+            None if delta >= 0 => 0,
+            None => len - 1,
+            Some(current) => wrap_suggestion(current, delta, len),
+        });
         self.suggest_open = true;
     }
 
@@ -597,55 +610,50 @@ pub fn row_action(row: &EffectiveConfigRowDto) -> Option<RowAction> {
         ItemSourceDto::Project => Some(RowAction::OpenInEditor {
             path: row.path.clone(),
         }),
-        ItemSourceDto::Unmanaged => {
-            let params = import_params(row)?;
-            Some(RowAction::Import {
-                source_path: params.source_path,
-                store_path: params.store_path,
-            })
-        }
+        ItemSourceDto::Unmanaged => import_params(row).map(|params| RowAction::Import {
+            source_path: params.source_path,
+        }),
         ItemSourceDto::Leak { .. } => None,
     }
 }
 
-/// Builds `config.import_file` parameters for an Unmanaged row.
+/// Whether the Daemon can classify an Unmanaged native file by its extension.
 #[must_use]
-pub fn import_params(row: &EffectiveConfigRowDto) -> Option<ConfigImportFileParams> {
-    if !matches!(row.source, ItemSourceDto::Unmanaged) {
-        return None;
-    }
-    Some(ConfigImportFileParams {
-        source_path: row.path.clone(),
-        store_path: import_store_path(row)?,
-        overwrite: false,
-    })
-}
-
-/// Derives a Store-relative destination for an imported native file.
-#[must_use]
-pub fn import_store_path(row: &EffectiveConfigRowDto) -> Option<String> {
-    let normalized = row.path.replace('\\', "/");
-    let file_name = normalized.rsplit('/').find(|part| !part.is_empty())?;
+pub fn can_import(row: &EffectiveConfigRowDto) -> bool {
+    let Some(extension) = row
+        .path
+        .rsplit(['/', '\\'])
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+    else {
+        return false;
+    };
     match row.category {
-        ConfigCategoryKind::Rules => Some(format!("rules/{file_name}")),
-        ConfigCategoryKind::Skills => {
-            let marker = "/skills/";
-            normalized.rfind(marker).map_or_else(
-                || Some(format!("skills/{}/SKILL.md", sanitize_name(&row.name))),
-                |index| {
-                    let rest = &normalized[index + marker.len()..];
-                    (!rest.is_empty()).then(|| format!("skills/{rest}"))
-                },
-            )
-        }
-        ConfigCategoryKind::Mcp => Some(format!("mcp/{}.toml", file_stem(file_name))),
-        ConfigCategoryKind::Policy => Some(format!("policies/{}.toml", file_stem(file_name))),
+        ConfigCategoryKind::Rules | ConfigCategoryKind::Skills => extension == "md",
+        ConfigCategoryKind::Mcp | ConfigCategoryKind::Policy => extension == "json",
         ConfigCategoryKind::Commands
         | ConfigCategoryKind::Agents
         | ConfigCategoryKind::Roles
         | ConfigCategoryKind::Lineups
-        | ConfigCategoryKind::Settings => None,
+        | ConfigCategoryKind::Settings => false,
     }
+}
+
+/// Builds `config.import_file` parameters for an Unmanaged row.
+///
+/// The Daemon chooses the Store destination from the source classification; the Client
+/// never guesses a Store path.
+#[must_use]
+pub fn import_params(row: &EffectiveConfigRowDto) -> Option<ConfigImportFileParams> {
+    if !matches!(row.source, ItemSourceDto::Unmanaged) || !can_import(row) {
+        return None;
+    }
+    Some(ConfigImportFileParams {
+        source_path: row.path.clone(),
+        store_path: None,
+        overwrite: false,
+    })
 }
 
 /// Token label shown on the row (`≈123`, `≈?`, or `0` for unknown MCP schemas).
@@ -682,7 +690,7 @@ fn row_tokens(row: &EffectiveConfigRowDto) -> usize {
     }
 }
 
-const fn bar_category(category: ConfigCategoryKind) -> BarCategory {
+pub(crate) const fn bar_category(category: ConfigCategoryKind) -> BarCategory {
     match category {
         ConfigCategoryKind::Skills => BarCategory::Skills,
         ConfigCategoryKind::Mcp => BarCategory::Mcp,
@@ -694,18 +702,6 @@ const fn bar_category(category: ConfigCategoryKind) -> BarCategory {
         | ConfigCategoryKind::Lineups
         | ConfigCategoryKind::Settings => BarCategory::Policy,
     }
-}
-
-fn file_stem(file_name: &str) -> &str {
-    file_name
-        .rsplit_once('.')
-        .map_or(file_name, |(stem, _)| stem)
-}
-
-fn sanitize_name(name: &str) -> String {
-    name.trim()
-        .to_ascii_lowercase()
-        .replace(|character: char| character.is_whitespace(), "-")
 }
 
 fn wrap_suggestion(current: usize, delta: isize, len: usize) -> usize {
@@ -856,6 +852,9 @@ mod tests {
         model.set_dir("home");
         assert_eq!(model.visible_suggestions().len(), 3);
         model.open_suggestions();
+        assert_eq!(model.suggestion_index(), None);
+        assert!(model.accept_suggestion().is_none());
+        model.move_suggestion(1);
         assert_eq!(model.suggestion_index(), Some(0));
         model.move_suggestion(-1);
         assert_eq!(model.suggestion_index(), Some(2));
@@ -871,6 +870,7 @@ mod tests {
             suggestion("/home/me/site", "site", DirectoryOrigin::GitRepo),
         ]);
         model.open_suggestions();
+        model.move_suggestion(1);
         model.move_suggestion(1);
 
         assert_eq!(model.accept_suggestion().as_deref(), Some("/home/me/site"));
@@ -1017,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn project_rows_open_in_editor_and_unmanaged_rows_import_into_category_paths() {
+    fn project_rows_open_in_editor_and_unmanaged_rows_let_the_daemon_pick_import_paths() {
         let project = project_row(
             "CLAUDE.md",
             "/home/me/site/CLAUDE.md",
@@ -1043,8 +1043,14 @@ mod tests {
             import_params(&skill),
             Some(zaino_protocol::ConfigImportFileParams {
                 source_path: "/home/me/site/.claude/skills/tdd/SKILL.md".to_owned(),
-                store_path: "skills/tdd/SKILL.md".to_owned(),
+                store_path: None,
                 overwrite: false,
+            })
+        );
+        assert_eq!(
+            row_action(&skill),
+            Some(RowAction::Import {
+                source_path: "/home/me/site/.claude/skills/tdd/SKILL.md".to_owned(),
             })
         );
 
@@ -1057,8 +1063,18 @@ mod tests {
         );
         assert_eq!(
             import_params(&policy).map(|params| params.store_path),
-            Some("policies/settings.toml".to_owned())
+            Some(None)
         );
+
+        let random = unmanaged_row(
+            "notes",
+            "/home/me/site/notes.txt",
+            ConfigCategoryKind::Rules,
+            LoadTimingKind::AtStart,
+            10,
+        );
+        assert!(import_params(&random).is_none());
+        assert!(row_action(&random).is_none());
     }
 
     #[test]
@@ -1091,6 +1107,57 @@ mod tests {
     }
 
     #[test]
+    fn invalidate_clears_finished_feedback_but_keeps_a_busy_action() {
+        let mut model = EffectiveModel::new();
+        model.set_dir("/home/me/site");
+        model.finish_action("Imported");
+        model.set_dir("/home/me/other");
+        assert!(model.action().message.is_none());
+        assert!(model.action().error.is_none());
+
+        model.begin_action();
+        model.set_dir("/home/me/third");
+        assert!(model.action().busy);
+    }
+
+    #[test]
+    fn stale_failures_are_dropped_by_the_generation_counter() {
+        let mut model = EffectiveModel::new();
+        model.set_dir("/home/me/site");
+        let first = model.generation();
+        model.set_harness(HarnessKind::Agy);
+
+        assert!(!model.fail_compute(first, "old request failed"));
+        assert_eq!(model.state(), EffectiveState::Idle);
+    }
+
+    #[test]
+    fn fresh_failure_sets_the_error_state_for_retry() {
+        let mut model = EffectiveModel::new();
+        model.set_dir("/home/me/site");
+        let generation = model.generation();
+
+        assert!(model.fail_compute(generation, "Daemon offline"));
+        assert_eq!(
+            model.state(),
+            EffectiveState::Error("Daemon offline".to_owned())
+        );
+    }
+
+    #[test]
+    fn begin_compute_keeps_the_old_result_while_reloading() {
+        let mut model = EffectiveModel::new();
+        model.set_dir("/home/me/site");
+        let generation = model.generation();
+        assert!(model.apply_compute(generation, result("/home/me/site", Vec::new())));
+
+        assert!(model.begin_compute().is_some());
+        assert!(model.result().is_some());
+        assert_eq!(model.state(), EffectiveState::Ready);
+        assert_eq!(model.generation(), generation.wrapping_add(1));
+    }
+
+    #[test]
     fn harness_and_role_changes_clear_the_previous_result() {
         let mut model = EffectiveModel::new();
         model.set_dir("/home/me/site");
@@ -1100,7 +1167,7 @@ mod tests {
 
         assert!(model.set_harness(HarnessKind::Agy));
         assert!(model.result().is_none());
-        assert_eq!(model.state(), EffectiveState::Loading);
+        assert_eq!(model.state(), EffectiveState::Idle);
 
         assert!(model.apply_compute(model.generation(), result("/home/me/site", Vec::new())));
         assert!(model.set_role(Some(RoleChoice {
@@ -1259,6 +1326,10 @@ mod tests {
     #[tokio::test]
     async fn import_action_sends_config_import_file_to_the_mock_daemon() {
         let mock = MockDaemonClient::new();
+        mock.set_import_result(zaino_protocol::ConfigImportFileResult {
+            store_path: "rules/notes.md".to_owned(),
+            bytes_written: 12,
+        });
         let row = unmanaged_row(
             "notes",
             "/home/me/site/.claude/rules/notes.md",
@@ -1278,5 +1349,6 @@ mod tests {
             mock.import_calls()[0].source_path,
             "/home/me/site/.claude/rules/notes.md"
         );
+        assert_eq!(mock.import_calls()[0].store_path, None);
     }
 }

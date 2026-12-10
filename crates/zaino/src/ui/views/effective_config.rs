@@ -10,8 +10,8 @@ use gpui::{
 };
 use tokio::runtime::Runtime;
 use zaino_protocol::{
-    ConfigCategoryKind, ConfigImportFileParams, ConfigListParams, DirectoriesSuggestParams,
-    EffectiveConfigRowDto, HarnessKind,
+    ConfigImportFileParams, ConfigListParams, DirectoriesSuggestParams, EffectiveConfigRowDto,
+    HarnessKind,
 };
 
 use crate::assets::{FontFamilies, IconName};
@@ -20,8 +20,9 @@ use crate::editor;
 use crate::model::RoleChoice;
 use crate::model::agent_config::LoadStatus;
 use crate::model::effective::{
-    BarCategory, EffectiveModel, EffectiveState, RowAction, SourceKind, category_color,
-    harness_label, row_action, source_kind, suggestion_origin_label, token_hint, token_label,
+    BarCategory, EffectiveModel, EffectiveState, RowAction, SourceKind, bar_category,
+    category_color, harness_label, row_action, source_kind, suggestion_origin_label, token_hint,
+    token_label,
 };
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, layout};
@@ -285,10 +286,7 @@ impl EffectiveConfigView {
                 cx.emit(EffectiveEvent::OpenStoreFile(store_path));
             }
             RowAction::OpenInEditor { path } => self.open_in_editor(path, cx),
-            RowAction::Import {
-                source_path,
-                store_path,
-            } => self.import_file(source_path, store_path, cx),
+            RowAction::Import { source_path } => self.import_file(source_path, cx),
         }
     }
 
@@ -316,7 +314,7 @@ impl EffectiveConfigView {
         .detach();
     }
 
-    fn import_file(&mut self, source_path: String, store_path: String, cx: &mut Context<Self>) {
+    fn import_file(&mut self, source_path: String, cx: &mut Context<Self>) {
         if self.model.action().busy {
             return;
         }
@@ -328,7 +326,7 @@ impl EffectiveConfigView {
         self.model.begin_action();
         let params = ConfigImportFileParams {
             source_path,
-            store_path,
+            store_path: None,
             overwrite: false,
         };
         let task = self
@@ -359,6 +357,22 @@ impl EffectiveConfigView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+            && !event.keystroke.modifiers.alt
+            && key == "v"
+        {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
+                if !cleaned.is_empty() {
+                    let dir = format!("{}{}", self.model.dir(), cleaned);
+                    self.model.set_dir(dir);
+                    self.model.open_suggestions();
+                    cx.notify();
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
         match key {
             "down" => {
                 if self.model.suggestions_open() {
@@ -380,15 +394,18 @@ impl EffectiveConfigView {
                 cx.notify();
             }
             "enter" => {
-                if self.model.suggestions_open() {
+                if self.model.suggestions_open() && self.model.suggestion_index().is_some() {
                     self.accept_suggestion(cx);
                 } else {
+                    self.model.close_suggestions();
                     self.compute(cx);
                 }
                 cx.stop_propagation();
             }
             "escape" => {
-                if self.model.suggestions_open() {
+                if self.role_open {
+                    self.role_open = false;
+                } else if self.model.suggestions_open() {
                     self.model.close_suggestions();
                 } else {
                     window.blur(cx);
@@ -418,6 +435,19 @@ impl EffectiveConfigView {
                     cx.notify();
                 }
             }
+        }
+    }
+
+    fn handle_view_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" && self.role_open {
+            self.role_open = false;
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -691,6 +721,12 @@ impl EffectiveConfigView {
     fn render_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.model.state() {
             EffectiveState::Empty => self.render_empty(cx),
+            EffectiveState::Idle => centered_message(
+                "Press Enter to load this directory",
+                "Effective config updates when you confirm the path.",
+                colors::TEXT_3.to_hsla(),
+                None,
+            ),
             EffectiveState::Loading => centered_message(
                 "Loading Effective config…",
                 "Asking zaino-daemon what this directory loads.",
@@ -703,12 +739,26 @@ impl EffectiveConfigView {
                 colors::DANGER.to_hsla(),
                 Some(Box::new(cx.listener(|view, _, _, cx| view.compute(cx)))),
             ),
-            EffectiveState::DirectoryIssue(reason) => centered_message(
-                "Directory unavailable",
-                &reason,
-                colors::DANGER.to_hsla(),
-                None,
-            ),
+            EffectiveState::DirectoryIssue(reason) => {
+                let mut column = div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0));
+                if let Some(notice) = self.model.harness_notice() {
+                    column = column.child(notice_card(notice));
+                }
+                column
+                    .child(centered_message(
+                        "Directory unavailable",
+                        &reason,
+                        colors::DANGER.to_hsla(),
+                        None,
+                    ))
+                    .into_any_element()
+            }
             EffectiveState::Ready => self.render_ready(cx),
         }
     }
@@ -1014,7 +1064,7 @@ impl EffectiveConfigView {
                 div()
                     .size(px(7.0))
                     .rounded_full()
-                    .bg(category_color(category_slot(row.category)).to_hsla()),
+                    .bg(category_color(bar_category(row.category)).to_hsla()),
             )
             .child(name_and_path);
 
@@ -1027,35 +1077,36 @@ impl EffectiveConfigView {
             );
         }
         row_element = row_element.child(render_source_pill(&source));
-        if let Some(action) =
-            action.filter(|action| !matches!(action, RowAction::OpenInFiles { .. }))
-        {
-            let (label, id) = match action {
-                RowAction::OpenInEditor { .. } => ("Open in editor", "effective-open-editor"),
-                RowAction::Import { .. } => ("Import", "effective-import"),
-                RowAction::OpenInFiles { .. } => unreachable!("filtered above"),
+        if let Some(action) = action {
+            let button = match &action {
+                RowAction::OpenInEditor { .. } => {
+                    Some(("Open in editor", "effective-open-editor", colors::INFO))
+                }
+                RowAction::Import { .. } => Some(("Import", "effective-import", colors::WARNING)),
+                RowAction::OpenInFiles { .. } => None,
             };
-            row_element = row_element.child(
-                div()
+            if let Some((label, id, color)) = button {
+                let busy = self.model.action().busy;
+                let mut action_button = div()
                     .id(SharedString::from(format!("{id}-{group}-{index}")))
-                    .opacity(0.0)
-                    .group_hover(group_name.clone(), |style| style.opacity(1.0))
+                    .opacity(if busy { 0.45 } else { 0.0 })
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(px(6.0))
                     .text_size(px(10.5))
-                    .text_color(if label == "Import" {
-                        colors::WARNING.to_hsla()
-                    } else {
-                        colors::INFO.to_hsla()
-                    })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(colors::BG_SELECTED.to_hsla()))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.on_row_action(action.clone(), cx);
-                    }))
-                    .child(label),
-            );
+                    .text_color(color.to_hsla())
+                    .child(label);
+                if !busy {
+                    action_button = action_button
+                        .group_hover(group_name.clone(), |style| style.opacity(1.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors::BG_SELECTED.to_hsla()))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.on_row_action(action.clone(), cx);
+                        }));
+                }
+                row_element = row_element.child(action_button);
+            }
         }
         let token_label_text = token_label(row);
         let token = div()
@@ -1111,18 +1162,36 @@ impl Render for EffectiveConfigView {
             window.request_animation_frame();
         }
         let body = self.render_body(cx);
-        div()
+        let mut root = div()
+            .id("effective-view-root")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .child(
+            .on_key_down(cx.listener(Self::handle_view_key_down));
+        if self.role_open {
+            root = root.child(
                 div()
-                    .flex_shrink_0()
-                    .p(px(20.0))
-                    .pb(px(0.0))
-                    .child(self.render_control_row(window, cx)),
-            )
-            .child(body)
+                    .id("effective-role-scrim")
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.role_open = false;
+                        cx.notify();
+                    })),
+            );
+        }
+        root.child(
+            div()
+                .flex_shrink_0()
+                .p(px(20.0))
+                .pb(px(0.0))
+                .child(self.render_control_row(window, cx)),
+        )
+        .child(body)
     }
 }
 
@@ -1265,20 +1334,6 @@ fn centered_message(
     column.into_any_element()
 }
 
-const fn category_slot(category: ConfigCategoryKind) -> BarCategory {
-    match category {
-        ConfigCategoryKind::Skills => BarCategory::Skills,
-        ConfigCategoryKind::Mcp => BarCategory::Mcp,
-        ConfigCategoryKind::Rules => BarCategory::Rules,
-        ConfigCategoryKind::Policy
-        | ConfigCategoryKind::Commands
-        | ConfigCategoryKind::Agents
-        | ConfigCategoryKind::Roles
-        | ConfigCategoryKind::Lineups
-        | ConfigCategoryKind::Settings => BarCategory::Policy,
-    }
-}
-
 const fn category_legend(category: BarCategory) -> &'static str {
     match category {
         BarCategory::Skills => "skills",
@@ -1303,27 +1358,4 @@ fn tokens_to_f32(tokens: usize) -> f32 {
 )]
 fn tokens_from_f32(value: f32) -> usize {
     value.max(0.0).round() as usize
-}
-
-#[cfg(test)]
-mod tests {
-    use zaino_protocol::{
-        ConfigCategoryKind, EffectiveConfigRowDto, ItemSourceDto, LoadTimingKind,
-    };
-
-    use super::category_slot;
-    use crate::model::effective::BarCategory;
-
-    #[test]
-    fn unknown_config_categories_fall_back_to_the_policy_colour() {
-        let row = EffectiveConfigRowDto {
-            name: "agents".to_owned(),
-            path: "agents/helper.md".to_owned(),
-            category: ConfigCategoryKind::Agents,
-            timing: LoadTimingKind::AtStart,
-            source: ItemSourceDto::Project,
-            tokens: zaino_protocol::TokenEstimateDto::Exact { tokens: 10 },
-        };
-        assert_eq!(category_slot(row.category), BarCategory::Policy);
-    }
 }

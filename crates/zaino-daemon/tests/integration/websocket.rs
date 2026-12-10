@@ -484,13 +484,12 @@ async fn phase1_rpc_parity_and_live_notifications() {
         METHOD_CONFIG_IMPORT_FILE,
         Some(json!({
             "source_path": import_src.display().to_string(),
-            "store_path": "rules/01-imported.md",
             "overwrite": true
         })),
     )
     .await
     .expect("rpc");
-    assert_eq!(imported["result"]["store_path"], "rules/01-imported.md");
+    assert_eq!(imported["result"]["store_path"], "rules/external-rule.md");
     let notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
         .await
         .expect("notif");
@@ -504,13 +503,12 @@ async fn phase1_rpc_parity_and_live_notifications() {
         METHOD_CONFIG_IMPORT_FILE,
         Some(json!({
             "source_path": adopt_src.display().to_string(),
-            "store_path": "rules/02-adopted.md",
             "overwrite": true
         })),
     )
     .await
     .expect("rpc");
-    assert_eq!(adopted["result"]["store_path"], "rules/02-adopted.md");
+    assert_eq!(adopted["result"]["store_path"], "rules/native-rule.md");
     recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
         .await
         .expect("notif");
@@ -532,7 +530,7 @@ async fn phase1_rpc_parity_and_live_notifications() {
         &mut ws,
         9,
         METHOD_CONFIG_READ,
-        Some(json!({"path": "rules/01-imported.md"})),
+        Some(json!({"path": "rules/external-rule.md"})),
     )
     .await
     .expect("rpc");
@@ -737,6 +735,99 @@ async fn phase1_rpc_parity_and_live_notifications() {
 }
 
 #[tokio::test]
+async fn config_import_file_classifies_converts_and_rejects_unsafe_sources() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let store_rules = harness.paths.store_root().as_path().join("rules");
+    let rule_src = harness.tmp.path().join(".claude/rules/project-rule.md");
+    std::fs::create_dir_all(rule_src.parent().expect("parent")).expect("create rules dir");
+    std::fs::write(
+        &rule_src,
+        "<!-- claude-only -->\nUse Claude.\n<!-- /claude-only -->\n",
+    )
+    .expect("write project rule");
+
+    let imported = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": rule_src.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(imported["result"]["store_path"], "rules/project-rule.md");
+    let stored =
+        std::fs::read_to_string(store_rules.join("project-rule.md")).expect("read imported rule");
+    assert!(stored.contains("<!-- harness: claude -->"));
+    assert!(!stored.contains("claude-only"));
+
+    let before = std::fs::read_dir(&store_rules)
+        .expect("read rules dir")
+        .count();
+    let unsupported_src = harness.tmp.path().join("random.txt");
+    std::fs::write(&unsupported_src, "not Agent config\n").expect("write unsupported");
+    let rejected = send_rpc(
+        &mut ws,
+        11,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": unsupported_src.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(rejected["error"]["code"], INVALID_PARAMS);
+    assert_eq!(
+        std::fs::read_dir(&store_rules)
+            .expect("read rules dir")
+            .count(),
+        before
+    );
+
+    let secret_src = harness.tmp.path().join(".claude/rules/secret-rule.md");
+    std::fs::write(
+        &secret_src,
+        "api_key = sk-fake-000000000000\nKeep this line.\n",
+    )
+    .expect("write secret rule");
+    let secret_import = send_rpc(
+        &mut ws,
+        12,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": secret_src.display().to_string() })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        secret_import["result"]["store_path"],
+        "rules/secret-rule.md"
+    );
+    let secret_stored =
+        std::fs::read_to_string(store_rules.join("secret-rule.md")).expect("read secret rule");
+    assert!(!secret_stored.contains("sk-fake"));
+    assert!(secret_stored.contains("Keep this line."));
+
+    let mismatch_src = harness.tmp.path().join(".claude/rules/mismatch.md");
+    std::fs::write(&mismatch_src, "# Mismatch\n").expect("write mismatch rule");
+    let mismatch = send_rpc(
+        &mut ws,
+        13,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": mismatch_src.display().to_string(),
+            "store_path": "policies/mismatch.toml"
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(mismatch["error"]["code"], INVALID_PARAMS);
+    assert!(!store_rules.join("mismatch.md").exists());
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn store_path_guards_symlink_confinement_and_size_caps() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");
@@ -808,13 +899,24 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         .expect("rpc");
         assert!(read_dir_link.get("error").is_some());
 
+        let skill_src = harness
+            .tmp
+            .path()
+            .join(".claude/skills/demo/references/escaped.md");
+        std::fs::create_dir_all(skill_src.parent().expect("parent")).expect("create skill dir");
+        std::fs::write(&skill_src, "# Escaped\n").expect("write skill source");
+        let skills_dir = harness.paths.store_root().as_path().join("skills");
+        if skills_dir.exists() {
+            std::fs::remove_dir_all(&skills_dir).expect("remove skills dir");
+        }
+        std::os::unix::fs::symlink(&outside_dir, &skills_dir).expect("symlink skills dir");
+
         let write_dir_link = send_rpc(
             &mut ws,
             21,
             METHOD_CONFIG_IMPORT_FILE,
             Some(json!({
-                "source_path": source_ok.display().to_string(),
-                "store_path": "rules/linked_dir/escaped.md",
+                "source_path": skill_src.display().to_string(),
                 "overwrite": true
             })),
         )
@@ -823,13 +925,14 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         assert!(write_dir_link.get("error").is_some());
         assert!(!outside_dir.join("escaped.md").exists());
 
+        let linked_src = harness.tmp.path().join("linked_file.md");
+        std::fs::write(&linked_src, "# Linked\n").expect("write linked source");
         let write_file_link = send_rpc(
             &mut ws,
             22,
             METHOD_CONFIG_IMPORT_FILE,
             Some(json!({
-                "source_path": source_ok.display().to_string(),
-                "store_path": "rules/linked_file.md",
+                "source_path": linked_src.display().to_string(),
                 "overwrite": true
             })),
         )

@@ -3,4 +3,7 @@
 pub mod shell;
 pub mod sidebar;
 
+pub mod agent_config;
+pub mod pixel_bar;
+
 pub use shell::ZainoShell;

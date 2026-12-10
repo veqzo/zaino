@@ -8,7 +8,11 @@ use tempfile::TempDir;
 use zaino::daemon_client::{DaemonClient, DaemonNotification, MockDaemonClient};
 use zaino::daemon_launcher::{DaemonLaunchConfig, DaemonLaunchError, connect_or_launch};
 use zaino::model::ConnectionState;
-use zaino_protocol::{ConfigListParams, PROTOCOL_VERSION};
+use zaino::model::agent_config::FilesModel;
+use zaino_protocol::{
+    ConfigCategoryKind, ConfigListParams, ConfigListResult, ConfigReadParams, PROTOCOL_VERSION,
+    StoreEntrySummary,
+};
 
 #[test]
 fn client_uses_current_protocol_version() {
@@ -36,6 +40,62 @@ async fn mock_daemon_client_supports_offline_and_notifications() -> anyhow::Resu
     ));
     let notif = rx.recv().await?;
     assert!(matches!(notif, DaemonNotification::ConfigChanged(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn files_view_model_uses_mock_daemon_client_for_list_read_and_drift_actions()
+-> anyhow::Result<()> {
+    let mock = MockDaemonClient::new();
+    mock.set_config_entries(ConfigListResult {
+        entries: vec![
+            StoreEntrySummary {
+                path: "rules/style.md".to_owned(),
+                category: ConfigCategoryKind::Rules,
+                name: "style".to_owned(),
+                approx_tokens: Some(42),
+                drifted: true,
+                native_path: Some("/home/user/.claude/rules/style.md".to_owned()),
+            },
+            StoreEntrySummary {
+                path: "settings.toml".to_owned(),
+                category: ConfigCategoryKind::Settings,
+                name: "settings".to_owned(),
+                approx_tokens: None,
+                drifted: false,
+                native_path: None,
+            },
+        ],
+    });
+    mock.set_file_content(
+        "rules/style.md",
+        "---\nname: style\ndescription: House style\n---\n# Style\n",
+    );
+
+    let list = mock.config_list(ConfigListParams::default()).await?;
+    let mut model = FilesModel::new();
+    let selected = model
+        .set_entries_and_pick(list)
+        .context("first Store entry selected")?;
+    assert_eq!(selected, "rules/style.md");
+    assert_eq!(model.drift_count(), 1);
+
+    let read = mock
+        .config_read(ConfigReadParams {
+            path: selected.clone(),
+        })
+        .await?;
+    model.apply_content(&read.content);
+    let detail = model.detail().context("detail parsed")?;
+    assert_eq!(detail.parsed.frontmatter.rows[0].key, "name");
+
+    let regenerate = model.regenerate_params().context("regenerate params")?;
+    mock.config_regenerate(regenerate).await?;
+    let adopt = model.adopt_params().context("adopt params")?;
+    mock.config_adopt(adopt).await?;
+
+    assert_eq!(mock.regenerate_calls().len(), 1);
+    assert_eq!(mock.adopt_calls().len(), 1);
     Ok(())
 }
 

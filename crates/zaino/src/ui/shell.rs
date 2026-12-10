@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -16,6 +16,7 @@ use crate::daemon_launcher::{DaemonLaunchConfig, ManagedDaemonProcess, connect_o
 use crate::model::{AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem};
 use crate::motion::Tween;
 use crate::theme::{colors, layout};
+use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::sidebar::{SidebarFocus, render_sidebar};
 
 /// Root Phase 1 GPUI view owning shell state, daemon connection, and keyboard focus.
@@ -26,6 +27,7 @@ pub struct ZainoShell {
     connection: ConnectionState,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
+    files_view: gpui::Entity<AgentConfigFiles>,
     sidebar_focus: SidebarFocus,
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
@@ -35,6 +37,8 @@ pub struct ZainoShell {
 impl ZainoShell {
     /// Creates the Phase 1 shell and starts connecting / auto-launching `zaino-daemon` in the background.
     pub fn new(tokio_rt: Arc<Runtime>, fonts: FontFamilies, cx: &mut Context<Self>) -> Self {
+        let files_view =
+            cx.new(|cx| AgentConfigFiles::new(Arc::clone(&tokio_rt), fonts.clone(), false, cx));
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -42,6 +46,7 @@ impl ZainoShell {
             connection: ConnectionState::Connecting,
             client: None,
             managed_daemon: None,
+            files_view,
             sidebar_focus: SidebarFocus::new(cx),
             retry_focus: cx.focus_handle(),
             retry_focus_pending: false,
@@ -72,8 +77,12 @@ impl ZainoShell {
                 match outcome {
                     Ok(launched) => {
                         shell.connection.mark_connected(launched.init);
-                        shell.client = Some(Arc::new(launched.client));
+                        let client: Arc<dyn DaemonClient> = Arc::new(launched.client);
+                        shell.client = Some(Arc::clone(&client));
                         shell.managed_daemon = launched.process;
+                        shell
+                            .files_view
+                            .update(cx, |view, cx| view.attach_client(&client, cx));
                         shell.listen_for_daemon_notifications(cx);
                     }
                     Err(reason) => {
@@ -268,6 +277,12 @@ impl ZainoShell {
                 machine,
                 ..
             } => {
+                if matches!(
+                    self.state.route,
+                    NavRoute::AgentConfig(AgentConfigMode::Files)
+                ) {
+                    return div().size_full().child(self.files_view.clone());
+                }
                 let (title, subtitle, subtitle_mono) = match self.state.route {
                     NavRoute::AgentConfig(AgentConfigMode::Files) => {
                         match &self.state.selected_store_file {
@@ -368,6 +383,11 @@ impl Render for ZainoShell {
         if !self.state.reduce_motion && self.view_rise.active() {
             window.request_animation_frame();
         }
+
+        self.state.drift_count = self.files_view.read(cx).drift_count();
+        self.files_view.update(cx, |view, _| {
+            view.set_reduce_motion(self.state.reduce_motion);
+        });
 
         let sidebar = render_sidebar(
             &self.state,

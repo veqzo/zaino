@@ -522,47 +522,62 @@ fn sanitize_text_secrets(
             Vec::new()
         };
 
+        let mut assignment_cursor = 0usize;
         for (token_index, &(start, end)) in spans.iter().enumerate() {
             rebuilt.push_str(&line[cursor..start]);
             let tok = &line[start..end];
-            if let Some(assignment) = assignment_values.get(token_index).and_then(Option::as_ref) {
-                let value = &line[assignment.value_start..assignment.value_end];
-                let candidate = SecretCandidate {
-                    source_path: src_path.to_path_buf(),
-                    field_path: field_path.clone(),
-                    suggested_var: suggest_var_name(file_stem, Some(&format!("LINE_{line_num}"))),
-                    redacted_preview: redact_secret_preview(value),
-                };
-                let value_start = assignment.value_start - start;
-                let value_end = assignment.value_end - start;
-                match prompter.confirm_secret(&candidate)? {
-                    SecretDecision::ReplaceWithVar(var_name) => {
-                        if !is_valid_var_name(&var_name) {
-                            return Err(ImportError::InvalidVarName { name: var_name });
+            while assignment_cursor < assignment_values.len()
+                && assignment_values[assignment_cursor].token_index < token_index
+            {
+                assignment_cursor += 1;
+            }
+            if assignment_cursor < assignment_values.len()
+                && assignment_values[assignment_cursor].token_index == token_index
+            {
+                let mut tok_cursor = start;
+                while assignment_cursor < assignment_values.len()
+                    && assignment_values[assignment_cursor].token_index == token_index
+                {
+                    let assignment = assignment_values[assignment_cursor];
+                    assignment_cursor += 1;
+                    let value = &line[assignment.value_start..assignment.value_end];
+                    let candidate = SecretCandidate {
+                        source_path: src_path.to_path_buf(),
+                        field_path: field_path.clone(),
+                        suggested_var: suggest_var_name(
+                            file_stem,
+                            Some(&format!("LINE_{line_num}")),
+                        ),
+                        redacted_preview: redact_secret_preview(value),
+                    };
+                    rebuilt.push_str(&line[tok_cursor..assignment.value_start]);
+                    match prompter.confirm_secret(&candidate)? {
+                        SecretDecision::ReplaceWithVar(var_name) => {
+                            if !is_valid_var_name(&var_name) {
+                                return Err(ImportError::InvalidVarName { name: var_name });
+                            }
+                            rebuilt.push_str("${");
+                            rebuilt.push_str(&var_name);
+                            rebuilt.push('}');
+                            report.replaced_secrets.push(ReplacedSecret {
+                                field_path: field_path.clone(),
+                                var_name,
+                            });
                         }
-                        rebuilt.push_str(&tok[..value_start]);
-                        rebuilt.push_str("${");
-                        rebuilt.push_str(&var_name);
-                        rebuilt.push('}');
-                        rebuilt.push_str(&tok[value_end..]);
-                        report.replaced_secrets.push(ReplacedSecret {
-                            field_path: field_path.clone(),
-                            var_name,
-                        });
+                        SecretDecision::Skip => {
+                            report.skipped_secrets.push(SkippedSecret {
+                                source_path: src_path.to_path_buf(),
+                                field_path: field_path.clone(),
+                            });
+                            report.warnings.push(format!(
+                                "dropped secret-like value on line {line_num} in {}",
+                                src_path.display()
+                            ));
+                        }
                     }
-                    SecretDecision::Skip => {
-                        rebuilt.push_str(&tok[..value_start]);
-                        rebuilt.push_str(&tok[value_end..]);
-                        report.skipped_secrets.push(SkippedSecret {
-                            source_path: src_path.to_path_buf(),
-                            field_path: field_path.clone(),
-                        });
-                        report.warnings.push(format!(
-                            "dropped secret-like value on line {line_num} in {}",
-                            src_path.display()
-                        ));
-                    }
+                    tok_cursor = assignment.value_end;
                 }
+                rebuilt.push_str(&line[tok_cursor..end]);
                 cursor = end;
                 continue;
             }
@@ -729,44 +744,185 @@ fn is_placeholder_or_var(raw: &str) -> bool {
 
 #[derive(Clone, Copy)]
 struct AssignmentValue {
+    token_index: usize,
     value_start: usize,
     value_end: usize,
 }
 
-fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Option<AssignmentValue>> {
-    let mut values = vec![None; spans.len()];
+fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<AssignmentValue> {
+    let mut values = Vec::new();
     for (index, &(start, end)) in spans.iter().enumerate() {
+        // Skip tokens already claimed as the RHS of a preceding `name =` or `name :` token.
+        if values
+            .last()
+            .is_some_and(|last: &AssignmentValue| last.token_index == index)
+        {
+            continue;
+        }
         let token = &line[start..end];
-        if let Some(separator) = token.find('=') {
-            let name = &token[..separator];
-            let value_start = start + separator + 1;
-            if let Some((trimmed_start, trimmed_end)) =
-                trimmed_assignment_value(line, value_start, end)
-                && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
+        if matches!(token, "=" | ":") {
+            if let Some(prev_index) = index.checked_sub(1)
+                && let Some(&(name_start, name_end)) = spans.get(prev_index)
+                && let Some(&(value_start, value_end)) = spans.get(index + 1)
+                && let Some((trimmed_start, trimmed_end)) =
+                    trimmed_assignment_value(line, value_start, value_end)
+                && is_secret_assignment(
+                    &line[name_start..name_end],
+                    &line[trimmed_start..trimmed_end],
+                )
             {
-                values[index] = Some(AssignmentValue {
+                values.push(AssignmentValue {
+                    token_index: index + 1,
                     value_start: trimmed_start,
                     value_end: trimmed_end,
                 });
             }
-        } else if let Some(name) = token.strip_suffix(':')
-            && let Some(&(value_start, value_end)) = spans.get(index + 1)
-            && let Some((trimmed_start, trimmed_end)) =
-                trimmed_assignment_value(line, value_start, value_end)
-            && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
-        {
-            values[index + 1] = Some(AssignmentValue {
-                value_start: trimmed_start,
-                value_end: trimmed_end,
-            });
+            continue;
         }
+        if let Some(name) = token.strip_suffix(':')
+            && !name.is_empty()
+            && !name.contains(':')
+        {
+            if let Some(&(value_start, value_end)) = spans.get(index + 1)
+                && let Some((trimmed_start, trimmed_end)) =
+                    trimmed_assignment_value(line, value_start, value_end)
+                && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
+            {
+                values.push(AssignmentValue {
+                    token_index: index + 1,
+                    value_start: trimmed_start,
+                    value_end: trimmed_end,
+                });
+            }
+            continue;
+        }
+        scan_inline_assignments(line, index, start, end, &mut values);
     }
     values
 }
 
+fn scan_inline_assignments(
+    line: &str,
+    token_index: usize,
+    start: usize,
+    end: usize,
+    values: &mut Vec<AssignmentValue>,
+) {
+    let token = &line[start..end];
+    let bytes = token.as_bytes();
+    let mut seg_start = 0usize;
+    let mut pos = 0usize;
+    let mut in_quote: Option<u8> = None;
+
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        if let Some(quote) = in_quote {
+            if byte == b'\\' && pos + 1 < bytes.len() {
+                pos += 2;
+                continue;
+            }
+            if byte == quote {
+                in_quote = None;
+            }
+            pos += 1;
+            continue;
+        }
+
+        if (byte == b'"' || byte == b'\'')
+            && (pos == seg_start
+                || matches!(
+                    bytes[pos - 1],
+                    b'{' | b'[' | b'(' | b',' | b';' | b'=' | b':'
+                ))
+        {
+            in_quote = Some(byte);
+            pos += 1;
+            continue;
+        }
+
+        if byte == b',' || byte == b';' {
+            pos += 1;
+            seg_start = pos;
+            continue;
+        }
+
+        if byte != b'=' && byte != b':' {
+            pos += 1;
+            continue;
+        }
+
+        let name = &token[seg_start..pos];
+        let val_rel_start = pos + 1;
+        if val_rel_start >= bytes.len() {
+            break;
+        }
+
+        let (raw_end, next_pos) = inline_value_bounds(&token[val_rel_start..], val_rel_start);
+        if let Some((trimmed_start, trimmed_end)) =
+            trimmed_assignment_value(line, start + val_rel_start, start + raw_end)
+            && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
+        {
+            values.push(AssignmentValue {
+                token_index,
+                value_start: trimmed_start,
+                value_end: trimmed_end,
+            });
+        }
+        pos = next_pos;
+        seg_start = next_pos;
+    }
+}
+
+fn inline_value_bounds(rest: &str, offset: usize) -> (usize, usize) {
+    let bytes = rest.as_bytes();
+    if let Some(&quote) = bytes.first().filter(|&&b| b == b'"' || b == b'\'')
+        && let Some(close_idx) = find_unescaped_quote(&rest[1..], quote)
+    {
+        let end = offset + 1 + close_idx + 1;
+        return (end, end);
+    }
+    let rel_end = rest.find([',', ';']).unwrap_or(rest.len());
+    let next = if rel_end < rest.len() {
+        offset + rel_end + 1
+    } else {
+        offset + rel_end
+    };
+    (offset + rel_end, next)
+}
+
+fn find_unescaped_quote(raw: &str, quote: u8) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn trimmed_assignment_value(line: &str, start: usize, end: usize) -> Option<(usize, usize)> {
     let raw = &line[start..end];
-    let trimmed = trim_token_suffix(raw);
+    if let Some(quote) = raw.bytes().next().filter(|&b| b == b'"' || b == b'\'')
+        && let Some(close_idx) = find_unescaped_quote(&raw[1..], quote)
+    {
+        let trimmed = &raw[1..=close_idx];
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some((start + 1, start + 1 + close_idx));
+    }
+    let pre_trimmed = if raw.contains('{') {
+        raw
+    } else {
+        raw.trim_end_matches(['}', ']'])
+    };
+    let trimmed = trim_token_suffix(pre_trimmed);
     if trimmed.is_empty() {
         return None;
     }
@@ -775,8 +931,9 @@ fn trimmed_assignment_value(line: &str, start: usize, end: usize) -> Option<(usi
 }
 
 fn is_secret_assignment(name: &str, value: &str) -> bool {
-    let name = name.trim_matches(|ch| ch == '"' || ch == '\'');
-    let name = name.trim_start_matches('-');
+    let name = name
+        .trim_start_matches(['{', '[', '(', ',', ';', '"', '\'', '-'])
+        .trim_end_matches(['"', '\'']);
     if name.is_empty() || is_lookalike_assignment_name(name) {
         return false;
     }

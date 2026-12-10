@@ -469,7 +469,7 @@ fn support_file_var_ref_syntax(path: &Path) -> VarRefSyntax {
             name.eq_ignore_ascii_case("dockerfile")
                 || name == ".env"
                 || name == ".envrc"
-                || name.starts_with(".env.")
+                || is_shell_env_variant(name)
         })
     {
         return VarRefSyntax::ShellAndBraced;
@@ -489,6 +489,18 @@ fn support_file_var_ref_syntax(path: &Path) -> VarRefSyntax {
         return VarRefSyntax::ShellAndBraced;
     }
     VarRefSyntax::BracedOnly
+}
+
+/// `.env.*` files are shell files unless the final extension names a structured format.
+fn is_shell_env_variant(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(".env.") else {
+        return false;
+    };
+    let extension = suffix.rsplit('.').next().unwrap_or(suffix);
+    !matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "json" | "yaml" | "yml" | "toml"
+    )
 }
 
 pub(super) fn sanitize_markdown_secrets(
@@ -540,7 +552,8 @@ fn sanitize_text_secrets(
     let mut index = 0usize;
     // A BEGIN without an END means no later BEGIN can be terminated either.
     let mut pem_end_exhausted = false;
-    let mut open_fence: Option<(u8, usize, VarRefSyntax)> = None;
+    // Fence state with the blockquote depth at which it opened.
+    let mut open_fence: Option<(u8, usize, VarRefSyntax, usize)> = None;
 
     while index < lines.len() {
         let line = lines[index];
@@ -652,18 +665,25 @@ fn sanitize_text_secrets(
             AssignmentScope::AllLines(syntax) => (true, syntax),
             AssignmentScope::FencedCodeBlocks => {
                 let stripped = strip_blockquote_prefixes(line);
-                if let Some((fence_char, min_len, fence_syntax)) = open_fence {
+                let depth = blockquote_depth(line);
+                if let Some((fence_char, min_len, fence_syntax, fence_depth)) = open_fence
+                    && depth >= fence_depth
+                {
                     if is_fence_close(stripped, fence_char, min_len) {
                         open_fence = None;
                         (false, VarRefSyntax::BracedOnly)
                     } else {
                         (true, fence_syntax)
                     }
-                } else if let Some(fence) = parse_fence_open(stripped) {
-                    open_fence = Some(fence);
-                    (false, VarRefSyntax::BracedOnly)
                 } else {
-                    (is_indented_code_line(stripped), VarRefSyntax::BracedOnly)
+                    // A fence cannot outlive the blockquote container it opened in.
+                    open_fence = None;
+                    if let Some((fence_char, min_len, fence_syntax)) = parse_fence_open(stripped) {
+                        open_fence = Some((fence_char, min_len, fence_syntax, depth));
+                        (false, VarRefSyntax::BracedOnly)
+                    } else {
+                        (is_indented_code_line(stripped), VarRefSyntax::BracedOnly)
+                    }
                 }
             }
         };
@@ -811,6 +831,18 @@ fn strip_blockquote_prefixes(mut line: &str) -> &str {
         } else {
             return line;
         }
+    }
+}
+
+fn blockquote_depth(mut line: &str) -> usize {
+    let mut depth = 0usize;
+    loop {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        let Some(rest) = trimmed.strip_prefix('>') else {
+            return depth;
+        };
+        depth += 1;
+        line = rest.strip_prefix(' ').unwrap_or(rest);
     }
 }
 
@@ -1483,4 +1515,54 @@ fn whitespace_token_spans(line: &str) -> Vec<(usize, usize)> {
         spans.push((start, line.len()));
     }
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{
+        ImportError, ImportReport, SecretCandidate, SecretDecision, SecretPrompter,
+        sanitize_support_file_secrets,
+    };
+
+    struct ReplacePrompter;
+
+    impl SecretPrompter for ReplacePrompter {
+        fn confirm_secret(
+            &mut self,
+            candidate: &SecretCandidate,
+        ) -> Result<SecretDecision, ImportError> {
+            Ok(SecretDecision::ReplaceWithVar(
+                candidate.suggested_var.clone(),
+            ))
+        }
+    }
+
+    #[test]
+    fn env_variant_shell_match_excludes_structured_extensions() {
+        let mut report = ImportReport::default();
+        let mut prompter = ReplacePrompter;
+
+        let json = sanitize_support_file_secrets(
+            Path::new(".env.json"),
+            "{\n  \"password\": \"$Summer2024\"\n}\n",
+            &mut prompter,
+            &mut report,
+        )
+        .expect("sanitize .env.json");
+        assert!(!json.contains("$Summer2024"), ".env.json leaked:\n{json}");
+
+        let local = sanitize_support_file_secrets(
+            Path::new(".env.local"),
+            "TOKEN=$TOKEN\n",
+            &mut prompter,
+            &mut report,
+        )
+        .expect("sanitize .env.local");
+        assert!(
+            local.contains("TOKEN=$TOKEN"),
+            ".env.local lost shell ref:\n{local}"
+        );
+    }
 }

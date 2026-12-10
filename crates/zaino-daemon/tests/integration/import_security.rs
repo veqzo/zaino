@@ -2725,3 +2725,73 @@ fn bare_dollar_names_in_markdown_depend_on_fence_language() -> Result<(), Box<dy
     assert_eq!(report.replaced_secrets.len(), 6, "stored:\n{stored}");
     Ok(())
 }
+
+#[test]
+fn shell_fence_inside_blockquote_does_not_leak_shell_mode() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let rules_dir = home.join(".claude/rules");
+    write_fixture(
+        &rules_dir.join("blockquote-fence.md"),
+        concat!(
+            "> ```sh\n",
+            "> export KEEP=$KEEP\n",
+            "\n",
+            "Later indented code:\n\n",
+            "    PASSWORD=\"$Summer2024\"\n\n",
+            "Later fenced code:\n\n",
+            "```json\n",
+            "\"password\": \"$Summer2025\"\n",
+            "```\n",
+        ),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("rules/blockquote-fence.md"),
+    )?;
+
+    assert!(
+        stored.contains("export KEEP=$KEEP"),
+        "blockquote shell fence lost bare ref:\n{stored}"
+    );
+    for leaked in ["$Summer2024", "$Summer2025"] {
+        assert!(
+            !stored.contains(leaked),
+            "shell mode leaked past blockquote for `{leaked}`:\n{stored}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn closed_blockquote_shell_fence_keeps_bare_dollar_refs() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let rules_dir = home.join(".claude/rules");
+    write_fixture(
+        &rules_dir.join("blockquote-closed-fence.md"),
+        concat!("> ```sh\n", "> export TOKEN=$TOKEN\n", "> ```\n",),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("rules/blockquote-closed-fence.md"),
+    )?;
+
+    assert!(
+        stored.contains("export TOKEN=$TOKEN"),
+        "closed blockquote shell fence lost bare ref:\n{stored}"
+    );
+    Ok(())
+}

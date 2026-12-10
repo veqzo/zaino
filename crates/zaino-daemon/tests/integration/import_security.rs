@@ -2228,8 +2228,8 @@ fn skill_support_yaml_pem_marker_followed_by_version_is_imported() -> Result<(),
 }
 
 #[test]
-fn dollar_prefixed_literals_are_replaced_while_real_var_refs_are_kept()
--> Result<(), Box<dyn Error>> {
+fn dollar_prefixed_literals_are_replaced_while_real_var_refs_are_kept() -> Result<(), Box<dyn Error>>
+{
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     let skill_dir = home.join(".claude/skills/dollar-vars");
@@ -2244,7 +2244,7 @@ fn dollar_prefixed_literals_are_replaced_while_real_var_refs_are_kept()
         "export KEEP_QUOTED=\"$HOME\"\n",
         "export SECRET_SQ_LIT='$Summer2024!'\n", // secret-scan:allow
         "export SECRET_DQ_LIT=\"$Summer2024!\"\n", // secret-scan:allow
-        "export SECRET_UNQ_LIT=$Summer2024!\n", // secret-scan:allow
+        "export SECRET_UNQ_LIT=$Summer2024!\n",  // secret-scan:allow
         "export SECRET_SQ_VAR='$DB_PASSWORD'\n", // secret-scan:allow
         "Authorization: Bearer '$DB_PASSWORD_123456'\n",
     );
@@ -2268,11 +2268,7 @@ fn dollar_prefixed_literals_are_replaced_while_real_var_refs_are_kept()
     ] {
         assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
     }
-    for leaked in [
-        "$Summer2024!",
-        "'$DB_PASSWORD'",
-        "'$DB_PASSWORD_123456'",
-    ] {
+    for leaked in ["$Summer2024!", "'$DB_PASSWORD'", "'$DB_PASSWORD_123456'"] {
         assert!(
             !stored.contains(leaked),
             "must replace `{leaked}` in:\n{stored}"
@@ -2338,8 +2334,8 @@ fn go_walrus_assignments_are_replaced_and_lookalikes_kept() -> Result<(), Box<dy
 }
 
 #[test]
-fn markdown_indented_fences_blockquotes_and_indented_code_are_scanned()
--> Result<(), Box<dyn Error>> {
+fn markdown_indented_fences_blockquotes_and_indented_code_are_scanned() -> Result<(), Box<dyn Error>>
+{
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     let rule = concat!(
@@ -2368,8 +2364,7 @@ fn markdown_indented_fences_blockquotes_and_indented_code_are_scanned()
     let paths = test_paths(&home)?;
     let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
-    let stored =
-        fs::read_to_string(paths.store_root().as_path().join("rules/codeblocks.md"))?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/codeblocks.md"))?;
 
     for kept in [
         "export BAO_TOKEN=opaque_prose_keep_one",
@@ -2453,7 +2448,11 @@ fn quoted_values_with_spaces_and_escaped_quotes_are_replaced_and_skipped()
         replaced.contains("max_tokens = \"not a secret value\""),
         "lookalike must stay unchanged in:\n{replaced}"
     );
-    assert_eq!(replace_report.replaced_secrets.len(), 5, "replaced:\n{replaced}");
+    assert_eq!(
+        replace_report.replaced_secrets.len(),
+        5,
+        "replaced:\n{replaced}"
+    );
 
     // Skip path
     let skip_home = tmp.path().join("skip-home");

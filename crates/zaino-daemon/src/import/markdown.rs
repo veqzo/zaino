@@ -1158,11 +1158,8 @@ fn scan_inline_assignments(
             break;
         }
 
-        let (raw_end, next_pos) = inline_value_bounds(
-            &token[val_rel_start..],
-            val_rel_start,
-            *exhausted_quotes,
-        );
+        let (raw_end, next_pos) =
+            inline_value_bounds(&token[val_rel_start..], val_rel_start, *exhausted_quotes);
         if let Some((trimmed_start, trimmed_end)) = trimmed_assignment_value(
             line,
             start + val_rel_start,

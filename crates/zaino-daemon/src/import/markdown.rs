@@ -615,18 +615,19 @@ fn sanitize_text_secrets(
         let in_fence = match assignment_scope {
             AssignmentScope::AllLines => true,
             AssignmentScope::FencedCodeBlocks => {
+                let stripped = strip_blockquote_prefixes(line);
                 if let Some((fence_char, min_len)) = open_fence {
-                    if is_fence_close(line, fence_char, min_len) {
+                    if is_fence_close(stripped, fence_char, min_len) {
                         open_fence = None;
                         false
                     } else {
                         true
                     }
-                } else if let Some(fence) = parse_fence_open(line) {
+                } else if let Some(fence) = parse_fence_open(stripped) {
                     open_fence = Some(fence);
                     false
                 } else {
-                    false
+                    is_indented_code_line(stripped)
                 }
             }
         };
@@ -645,7 +646,11 @@ fn sanitize_text_secrets(
         };
 
         let mut assignment_cursor = 0usize;
+        let mut skip_until_token = 0usize;
         for (token_index, &(start, end)) in spans.iter().enumerate() {
+            if token_index < skip_until_token {
+                continue;
+            }
             rebuilt.push_str(&line[cursor..start]);
             let tok = &line[start..end];
             while assignment_cursor < assignment_values.len()
@@ -657,11 +662,13 @@ fn sanitize_text_secrets(
                 && assignment_values[assignment_cursor].token_index == token_index
             {
                 let mut tok_cursor = start;
+                let mut span_end_token = token_index;
                 while assignment_cursor < assignment_values.len()
-                    && assignment_values[assignment_cursor].token_index == token_index
+                    && assignment_values[assignment_cursor].token_index <= span_end_token
                 {
                     let assignment = assignment_values[assignment_cursor];
                     assignment_cursor += 1;
+                    span_end_token = span_end_token.max(assignment.end_token_index);
                     let value = &line[assignment.value_start..assignment.value_end];
                     let candidate = SecretCandidate {
                         source_path: src_path.to_path_buf(),
@@ -699,8 +706,10 @@ fn sanitize_text_secrets(
                     }
                     tok_cursor = assignment.value_end;
                 }
-                rebuilt.push_str(&line[tok_cursor..end]);
-                cursor = end;
+                let span_end = spans[span_end_token].1;
+                rebuilt.push_str(&line[tok_cursor..span_end]);
+                cursor = span_end;
+                skip_until_token = span_end_token + 1;
                 continue;
             }
             if is_secret_value_pattern(tok) || auth_tokens[token_index] {
@@ -756,13 +765,36 @@ fn sanitize_text_secrets(
     Ok(out)
 }
 
-fn leading_spaces_up_to_three(line: &str) -> Option<&str> {
-    let spaces = line.bytes().take_while(|&b| b == b' ').count();
-    (spaces <= 3).then(|| &line[spaces..])
+fn strip_blockquote_prefixes(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            // In CommonMark, one optional space after `>` is part of the quote marker;
+            // remaining spaces belong to content indentation (e.g. `>     code`).
+            line = rest.strip_prefix(' ').unwrap_or(rest);
+        } else {
+            return line;
+        }
+    }
+}
+
+fn is_indented_code_line(stripped: &str) -> bool {
+    let mut col = 0usize;
+    for byte in stripped.bytes() {
+        match byte {
+            b' ' => col += 1,
+            b'\t' => col += 4 - (col % 4),
+            _ => break,
+        }
+        if col >= 4 {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
-    let rest = leading_spaces_up_to_three(line)?;
+    let rest = line.trim_start_matches([' ', '\t']);
     let first = *rest.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
@@ -779,9 +811,7 @@ fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
 }
 
 fn is_fence_close(line: &str, fence_char: u8, min_len: usize) -> bool {
-    let Some(rest) = leading_spaces_up_to_three(line) else {
-        return false;
-    };
+    let rest = line.trim_start_matches([' ', '\t']);
     let len = rest.bytes().take_while(|&b| b == fence_char).count();
     if len < min_len {
         return false;
@@ -894,80 +924,185 @@ fn auth_scheme_credential_tokens(line: &str, spans: &[(usize, usize)]) -> Vec<bo
 }
 
 fn is_placeholder_or_var(raw: &str) -> bool {
+    let single_quoted = raw.starts_with('\'');
     let candidate = trim_token_suffix(raw);
+    is_placeholder_or_var_inner(candidate, single_quoted)
+}
+
+fn is_placeholder_or_var_inner(candidate: &str, single_quoted: bool) -> bool {
     if let Some(inner) = candidate
         .strip_prefix('<')
         .and_then(|rest| rest.strip_suffix('>'))
     {
         return !inner.is_empty() && !inner.contains(['<', '>']);
     }
-    candidate.starts_with('$') || is_only_var_refs(candidate)
+    if single_quoted {
+        return false;
+    }
+    if let Some(name) = candidate.strip_prefix('$')
+        && is_valid_var_name(name)
+    {
+        return true;
+    }
+    is_only_var_refs(candidate)
 }
 
 #[derive(Clone, Copy)]
 struct AssignmentValue {
     token_index: usize,
+    end_token_index: usize,
     value_start: usize,
     value_end: usize,
 }
 
+fn token_index_for_byte(spans: &[(usize, usize)], start_token: usize, byte_pos: usize) -> usize {
+    let mut idx = start_token;
+    while idx + 1 < spans.len() && byte_pos > spans[idx].1 {
+        idx += 1;
+    }
+    idx
+}
+
 fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<AssignmentValue> {
     let mut values = Vec::new();
+    let mut exhausted_quotes = 0u8;
+    let mut skip_until_token = 0usize;
     for (index, &(start, end)) in spans.iter().enumerate() {
+        if index < skip_until_token {
+            continue;
+        }
         // Skip tokens already claimed as the RHS of a preceding `name =` or `name :` token.
         if values
             .last()
-            .is_some_and(|last: &AssignmentValue| last.token_index == index)
+            .is_some_and(|last: &AssignmentValue| last.end_token_index >= index)
         {
             continue;
         }
         let token = &line[start..end];
-        if matches!(token, "=" | ":") {
+        if matches!(token, "=" | ":" | ":=") {
             if let Some(prev_index) = index.checked_sub(1)
                 && let Some(&(name_start, name_end)) = spans.get(prev_index)
                 && let Some(&(value_start, value_end)) = spans.get(index + 1)
                 && let Some((trimmed_start, trimmed_end)) =
-                    trimmed_assignment_value(line, value_start, value_end)
+                    trimmed_assignment_value(line, value_start, value_end, &mut exhausted_quotes)
                 && is_secret_assignment(
                     &line[name_start..name_end],
                     &line[trimmed_start..trimmed_end],
+                    line[value_start..value_end].starts_with('\''),
                 )
             {
+                let end_token_index = token_index_for_byte(spans, index + 1, trimmed_end);
                 values.push(AssignmentValue {
                     token_index: index + 1,
+                    end_token_index,
                     value_start: trimmed_start,
                     value_end: trimmed_end,
                 });
+                skip_until_token = end_token_index + 1;
+                if trimmed_end + 1 < spans[end_token_index].1 {
+                    scan_inline_assignments(
+                        line,
+                        spans,
+                        end_token_index,
+                        trimmed_end + 1,
+                        spans[end_token_index].1,
+                        &mut exhausted_quotes,
+                        &mut values,
+                    );
+                    if let Some(last) = values.last()
+                        && last.end_token_index >= skip_until_token
+                    {
+                        skip_until_token = last.end_token_index + 1;
+                    }
+                }
             }
             continue;
         }
-        if let Some(name) = token.strip_suffix(':')
+        if let Some(name) = token
+            .strip_suffix(":=")
+            .or_else(|| token.strip_suffix(':'))
+            .or_else(|| token.strip_suffix('='))
             && !name.is_empty()
-            && !name.contains(':')
+            && !name.contains([':', '='])
         {
             if let Some(&(value_start, value_end)) = spans.get(index + 1)
                 && let Some((trimmed_start, trimmed_end)) =
-                    trimmed_assignment_value(line, value_start, value_end)
-                && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
+                    trimmed_assignment_value(line, value_start, value_end, &mut exhausted_quotes)
+                && is_secret_assignment(
+                    name,
+                    &line[trimmed_start..trimmed_end],
+                    line[value_start..value_end].starts_with('\''),
+                )
             {
+                let end_token_index = token_index_for_byte(spans, index + 1, trimmed_end);
                 values.push(AssignmentValue {
                     token_index: index + 1,
+                    end_token_index,
                     value_start: trimmed_start,
                     value_end: trimmed_end,
                 });
+                skip_until_token = end_token_index + 1;
+                if trimmed_end + 1 < spans[end_token_index].1 {
+                    scan_inline_assignments(
+                        line,
+                        spans,
+                        end_token_index,
+                        trimmed_end + 1,
+                        spans[end_token_index].1,
+                        &mut exhausted_quotes,
+                        &mut values,
+                    );
+                    if let Some(last) = values.last()
+                        && last.end_token_index >= skip_until_token
+                    {
+                        skip_until_token = last.end_token_index + 1;
+                    }
+                }
             }
             continue;
         }
-        scan_inline_assignments(line, index, start, end, &mut values);
+        scan_inline_assignments(
+            line,
+            spans,
+            index,
+            start,
+            end,
+            &mut exhausted_quotes,
+            &mut values,
+        );
+        while let Some(last) = values.last().copied()
+            && last.end_token_index > index
+        {
+            let tail_token = last.end_token_index;
+            skip_until_token = tail_token + 1;
+            if last.value_end + 1 < spans[tail_token].1 {
+                let before_len = values.len();
+                scan_inline_assignments(
+                    line,
+                    spans,
+                    tail_token,
+                    last.value_end + 1,
+                    spans[tail_token].1,
+                    &mut exhausted_quotes,
+                    &mut values,
+                );
+                if values.len() > before_len {
+                    continue;
+                }
+            }
+            break;
+        }
     }
     values
 }
 
 fn scan_inline_assignments(
     line: &str,
+    spans: &[(usize, usize)],
     token_index: usize,
     start: usize,
     end: usize,
+    exhausted_quotes: &mut u8,
     values: &mut Vec<AssignmentValue>,
 ) {
     let token = &line[start..end];
@@ -975,7 +1110,6 @@ fn scan_inline_assignments(
     let mut seg_start = 0usize;
     let mut pos = 0usize;
     let mut in_quote: Option<u8> = None;
-    let mut exhausted_quotes = 0u8;
 
     while pos < bytes.len() {
         let byte = bytes[pos];
@@ -1015,41 +1149,52 @@ fn scan_inline_assignments(
         }
 
         let name = &token[seg_start..pos];
-        let val_rel_start = pos + 1;
+        let val_rel_start = if byte == b':' && bytes.get(pos + 1) == Some(&b'=') {
+            pos + 2
+        } else {
+            pos + 1
+        };
         if val_rel_start >= bytes.len() {
             break;
         }
 
-        let (raw_end, next_pos) = inline_value_bounds(
-            &token[val_rel_start..],
-            val_rel_start,
-            &mut exhausted_quotes,
-        );
-        if let Some((trimmed_start, trimmed_end)) =
-            trimmed_assignment_value(line, start + val_rel_start, start + raw_end)
-            && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
-        {
+        let (raw_end, next_pos) =
+            inline_value_bounds(&token[val_rel_start..], val_rel_start, *exhausted_quotes);
+        if let Some((trimmed_start, trimmed_end)) = trimmed_assignment_value(
+            line,
+            start + val_rel_start,
+            start + raw_end,
+            exhausted_quotes,
+        ) && is_secret_assignment(
+            name,
+            &line[trimmed_start..trimmed_end],
+            line[start + val_rel_start..start + raw_end].starts_with('\''),
+        ) {
+            let end_token_index = token_index_for_byte(spans, token_index, trimmed_end);
             values.push(AssignmentValue {
                 token_index,
+                end_token_index,
                 value_start: trimmed_start,
                 value_end: trimmed_end,
             });
+            if trimmed_end > end {
+                break;
+            }
         }
         pos = next_pos;
         seg_start = next_pos;
     }
 }
 
-fn inline_value_bounds(rest: &str, offset: usize, exhausted_quotes: &mut u8) -> (usize, usize) {
+fn inline_value_bounds(rest: &str, offset: usize, exhausted_quotes: u8) -> (usize, usize) {
     let bytes = rest.as_bytes();
     if let Some(&quote) = bytes.first().filter(|&&b| b == b'"' || b == b'\'') {
         let quote_bit = if quote == b'"' { 1 } else { 2 };
-        if (*exhausted_quotes & quote_bit) == 0 {
-            if let Some(close_idx) = find_unescaped_quote(&rest[1..], quote) {
-                let end = offset + 1 + close_idx + 1;
-                return (end, end);
-            }
-            *exhausted_quotes |= quote_bit;
+        if (exhausted_quotes & quote_bit) == 0
+            && let Some(close_idx) = find_unescaped_quote(&rest[1..], quote)
+        {
+            let end = offset + 1 + close_idx + 1;
+            return (end, end);
         }
     }
     let rel_end = rest.find([',', ';']).unwrap_or(rest.len());
@@ -1077,16 +1222,24 @@ fn find_unescaped_quote(raw: &str, quote: u8) -> Option<usize> {
     None
 }
 
-fn trimmed_assignment_value(line: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+fn trimmed_assignment_value(
+    line: &str,
+    start: usize,
+    end: usize,
+    exhausted_quotes: &mut u8,
+) -> Option<(usize, usize)> {
     let raw = &line[start..end];
-    if let Some(quote) = raw.bytes().next().filter(|&b| b == b'"' || b == b'\'')
-        && let Some(close_idx) = find_unescaped_quote(&raw[1..], quote)
-    {
-        let trimmed = &raw[1..=close_idx];
-        if trimmed.is_empty() {
-            return None;
+    if let Some(quote) = raw.bytes().next().filter(|&b| b == b'"' || b == b'\'') {
+        let quote_bit = if quote == b'"' { 1 } else { 2 };
+        if (*exhausted_quotes & quote_bit) == 0 {
+            if let Some(close_idx) = find_unescaped_quote(&line[start + 1..], quote) {
+                if close_idx == 0 {
+                    return None;
+                }
+                return Some((start + 1, start + 1 + close_idx));
+            }
+            *exhausted_quotes |= quote_bit;
         }
-        return Some((start + 1, start + 1 + close_idx));
     }
     let pre_trimmed = if raw.contains('{') {
         raw
@@ -1101,7 +1254,7 @@ fn trimmed_assignment_value(line: &str, start: usize, end: usize) -> Option<(usi
     Some((start + offset, start + offset + trimmed.len()))
 }
 
-fn is_secret_assignment(name: &str, value: &str) -> bool {
+fn is_secret_assignment(name: &str, value: &str, single_quoted: bool) -> bool {
     let name = name
         .trim_start_matches(['{', '[', '(', ',', ';', '"', '\'', '-'])
         .trim_end_matches(['"', '\'']);
@@ -1112,7 +1265,7 @@ fn is_secret_assignment(name: &str, value: &str) -> bool {
         return false;
     }
     (is_secret_key_name(name) || name.eq_ignore_ascii_case("pin"))
-        && assignment_value_is_secret(value)
+        && assignment_value_is_secret(value, single_quoted)
 }
 
 fn is_lookalike_assignment_name(name: &str) -> bool {
@@ -1142,10 +1295,10 @@ fn is_plain_identifier(value: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-fn assignment_value_is_secret(value: &str) -> bool {
+fn assignment_value_is_secret(value: &str, single_quoted: bool) -> bool {
     !value.contains(['(', '[', '{'])
         && !is_qualified_identifier(value)
-        && !is_placeholder_or_var(value)
+        && !is_placeholder_or_var_inner(value, single_quoted)
         && !value.eq_ignore_ascii_case("Bearer")
         && !value.eq_ignore_ascii_case("Basic")
         && !is_placeholder_word(value)
@@ -1192,11 +1345,7 @@ fn trim_token_suffix(raw: &str) -> &str {
 }
 
 fn is_trailing_token_punctuation(ch: char) -> bool {
-    !ch.is_ascii_alphanumeric()
-        && !matches!(
-            ch,
-            '-' | '_' | '+' | '/' | '=' | '<' | '>' | '$' | '{' | '}'
-        )
+    matches!(ch, '.' | ',' | ';' | ':' | ')' | ']' | '`' | '"' | '\'')
 }
 
 fn trim_auth_token(token: &str) -> &str {

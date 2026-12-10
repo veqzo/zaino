@@ -395,14 +395,26 @@ fn skills_equal(
                 return Ok(false);
             }
         } else {
-            let c_bytes = fs::read(&c_path).map_err(|source| ImportError::ReadFile {
-                path: c_path,
-                source,
-            })?;
-            let a_bytes = fs::read(&a_path).map_err(|source| ImportError::ReadFile {
-                path: a_path,
-                source,
-            })?;
+            let Some(c_bytes) =
+                read_bounded_bytes(&c_path, MAX_STORE_FILE_BYTES).map_err(|source| {
+                    ImportError::ReadFile {
+                        path: c_path,
+                        source,
+                    }
+                })?
+            else {
+                return Ok(false);
+            };
+            let Some(a_bytes) =
+                read_bounded_bytes(&a_path, MAX_STORE_FILE_BYTES).map_err(|source| {
+                    ImportError::ReadFile {
+                        path: a_path,
+                        source,
+                    }
+                })?
+            else {
+                return Ok(false);
+            };
             if c_bytes != a_bytes {
                 return Ok(false);
             }

@@ -406,3 +406,43 @@ fn redact_secret_preview_never_exposes_tail_or_arbitrary_head() {
     assert!(unprefixed.contains("28"), "unprefixed: {unprefixed}");
     assert!(!unprefixed.contains("opaq") && !unprefixed.contains("1234"));
 }
+
+#[test]
+fn detects_nested_url_query_fragment_and_userinfo_without_false_positives() {
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://app.example/cb?next=https://idp.example/x?access_token=opaque1234567890"
+        )
+        .is_some(),
+        "nested query access_token must be detected"
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://app.example/cb#access_token=opaque1234567890&token_type=bearer"
+        )
+        .is_some(),
+        "fragment access_token must be detected"
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://a.example/?u=https://user:opaquepass@b.example/"
+        )
+        .is_some(),
+        "nested URL userinfo must be detected"
+    );
+    assert!(
+        zaino_config::detect_secret_value(
+            "mcp",
+            Some("url"),
+            "https://a.example/?next=https://b.example/?page=2"
+        )
+        .is_none(),
+        "benign nested URL lookalike must not be detected"
+    );
+}

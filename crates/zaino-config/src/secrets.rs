@@ -736,7 +736,7 @@ fn has_url_userinfo(val: &str) -> bool {
                 return true;
             }
         }
-        cursor += rel + 3;
+        cursor += rel + 3 + authority.len();
     }
     false
 }
@@ -746,9 +746,9 @@ fn has_secret_url_query_param(val: &str) -> bool {
     while let Some(rel) = val[cursor..].find("://") {
         let after_scheme = &val[cursor + rel + 3..];
         let url_rest = extract_value_token(after_scheme);
-        let before_fragment = url_rest.split('#').next().unwrap_or(url_rest);
-        if let Some((_, query)) = before_fragment.split_once('?') {
-            for pair in query.split('&') {
+        if let Some(params_start) = url_rest.find(['?', '#']) {
+            let params = &url_rest[params_start + 1..];
+            for pair in params.split(['&', '?', ';', '#']) {
                 let Some((param_name, param_val)) = pair.split_once('=') else {
                     continue;
                 };
@@ -763,7 +763,7 @@ fn has_secret_url_query_param(val: &str) -> bool {
                 }
             }
         }
-        cursor += rel + 3;
+        cursor += rel + 3 + url_rest.len();
     }
     false
 }

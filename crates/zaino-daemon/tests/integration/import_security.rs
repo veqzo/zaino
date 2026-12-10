@@ -2226,3 +2226,361 @@ fn skill_support_yaml_pem_marker_followed_by_version_is_imported() -> Result<(),
     );
     Ok(())
 }
+
+#[test]
+fn dollar_prefixed_literals_are_replaced_while_real_var_refs_are_kept() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/dollar-vars");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: dollar-vars\n---\n\nSafe.\n",
+    )?;
+    let script = concat!(
+        "export KEEP_BRACED=${DB_PASSWORD}\n",
+        "export KEEP_BARE=$DB_PASSWORD\n",
+        "export KEEP_MULTI=\"${A}${B}\"\n",
+        "export KEEP_QUOTED=\"$HOME\"\n",
+        "export SECRET_SQ_LIT='$Summer2024!'\n", // secret-scan:allow
+        "export SECRET_DQ_LIT=\"$Summer2024!\"\n", // secret-scan:allow
+        "export SECRET_UNQ_LIT=$Summer2024!\n",  // secret-scan:allow
+        "export SECRET_SQ_VAR='$DB_PASSWORD'\n", // secret-scan:allow
+        "Authorization: Bearer '$DB_PASSWORD_123456'\n",
+    );
+    write_fixture(&skill_dir.join("scripts/env.sh"), script)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/dollar-vars/scripts/env.sh"),
+    )?;
+
+    for kept in [
+        "export KEEP_BRACED=${DB_PASSWORD}",
+        "export KEEP_BARE=$DB_PASSWORD",
+        "export KEEP_MULTI=\"${A}${B}\"",
+        "export KEEP_QUOTED=\"$HOME\"",
+    ] {
+        assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
+    }
+    for leaked in ["$Summer2024!", "'$DB_PASSWORD'", "'$DB_PASSWORD_123456'"] {
+        assert!(
+            !stored.contains(leaked),
+            "must replace `{leaked}` in:\n{stored}"
+        );
+    }
+    assert_eq!(report.replaced_secrets.len(), 5, "stored:\n{stored}");
+    Ok(())
+}
+
+#[test]
+fn go_walrus_assignments_are_replaced_and_lookalikes_kept() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/go-walrus");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: go-walrus\n---\n\nSafe.\n",
+    )?;
+    let go_src = concat!(
+        "package main\n",
+        "func init() {\n",
+        "\tapiKey := \"opaque_go_secret_one\"\n",
+        "\tapi_key := 'opaque_go_secret_two'\n",
+        "\tsecretToken:=\"opaque_go_secret_three\"\n",
+        "\tauth_token:= \"opaque_go_secret_four\"\n",
+        "\tcount := 4096\n",
+        "\tmax_count:=4096\n",
+        "\tsort_key := name\n",
+        "}\n",
+    );
+    write_fixture(&skill_dir.join("scripts/main.go"), go_src)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/go-walrus/scripts/main.go"),
+    )?;
+
+    for secret in [
+        "opaque_go_secret_one",
+        "opaque_go_secret_two",
+        "opaque_go_secret_three",
+        "opaque_go_secret_four",
+    ] {
+        assert!(
+            !stored.contains(secret),
+            "must replace `{secret}` in:\n{stored}"
+        );
+    }
+    assert!(
+        stored.contains("secretToken:=\"${"),
+        "inline := must keep := intact in:\n{stored}"
+    );
+    for kept in ["count := 4096", "max_count:=4096", "sort_key := name"] {
+        assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
+    }
+    assert_eq!(report.replaced_secrets.len(), 4, "stored:\n{stored}");
+    Ok(())
+}
+
+#[test]
+fn markdown_indented_fences_blockquotes_and_indented_code_are_scanned() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let rule = concat!(
+        "# Nested and indented code\n\n",
+        "Prose outside:\n",
+        "export BAO_TOKEN=opaque_prose_keep_one\n",
+        "> export BAO_TOKEN=opaque_blockquote_prose_keep_two\n\n",
+        "    ```bash\n",
+        "    export API_KEY=opaque_indented_fence_three\n",
+        "    ```\n\n",
+        "> ```sh\n",
+        "> export BAO_TOKEN=opaque_bq_fence_four\n",
+        "> ```\n\n",
+        "> > ~~~env\n",
+        "> > SECRET_KEY=opaque_nested_bq_fence_five\n",
+        "> > ~~~\n\n",
+        "    DISCORD_TOKEN=opaque_indented_spaces_six\n",
+        "\tAUTH_TOKEN=opaque_indented_tab_seven\n",
+        ">     ACCESS_TOKEN=opaque_bq_indented_eight\n\n",
+        "    max_tokens = 4096\n",
+        "> > ```\n",
+        "> > CLIENT_SECRET=opaque_unclosed_bq_fence_nine\n",
+    );
+    write_fixture(&home.join(".claude/rules/codeblocks.md"), rule)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/codeblocks.md"))?;
+
+    for kept in [
+        "export BAO_TOKEN=opaque_prose_keep_one",
+        "> export BAO_TOKEN=opaque_blockquote_prose_keep_two",
+        "    max_tokens = 4096",
+    ] {
+        assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
+    }
+    for secret in [
+        "opaque_indented_fence_three",
+        "opaque_bq_fence_four",
+        "opaque_nested_bq_fence_five",
+        "opaque_indented_spaces_six",
+        "opaque_indented_tab_seven",
+        "opaque_bq_indented_eight",
+        "opaque_unclosed_bq_fence_nine",
+    ] {
+        assert!(
+            !stored.contains(secret),
+            "must replace `{secret}` in:\n{stored}"
+        );
+    }
+    assert_eq!(report.replaced_secrets.len(), 7, "stored:\n{stored}");
+    Ok(())
+}
+
+#[test]
+fn quoted_values_with_spaces_and_escaped_quotes_are_replaced_and_skipped()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/spaced-quotes");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: spaced-quotes\n---\n\nSafe.\n",
+    )?;
+    let env_src = concat!(
+        "PASSPHRASE = \"correct horse battery staple\"\n",
+        "API_KEY='single quoted multi word secret'\n",
+        "SECRET_KEY=\"escaped \\\"quote\\\" inside secret\"\n",
+        "TOKEN=\"one, two\",PASSWD=\"three four\"\n",
+        "max_tokens = \"not a secret value\"\n",
+    );
+    write_fixture(&skill_dir.join("scripts/config.sh"), env_src)?;
+
+    // Replace path
+    let replace_paths = test_paths(&home)?;
+    let mut replace_prompter = AcceptAllPrompter;
+    let replace_report = run_import(&replace_paths, &mut replace_prompter)?;
+    let replaced = fs::read_to_string(
+        replace_paths
+            .store_root()
+            .as_path()
+            .join("skills/spaced-quotes/scripts/config.sh"),
+    )?;
+
+    for leaked in [
+        "correct",
+        "horse",
+        "battery",
+        "staple",
+        "single quoted multi word secret",
+        "escaped",
+        "one, two",
+        "three four",
+    ] {
+        assert!(
+            !replaced.contains(leaked),
+            "replace must remove `{leaked}` in:\n{replaced}"
+        );
+    }
+    assert!(
+        replaced.contains("PASSPHRASE = \"${"),
+        "must preserve closing quote in:\n{replaced}"
+    );
+    assert!(
+        replaced.contains("}\"\nAPI_KEY='${"),
+        "must preserve closing quote and single quotes in:\n{replaced}"
+    );
+    assert!(
+        replaced.contains("max_tokens = \"not a secret value\""),
+        "lookalike must stay unchanged in:\n{replaced}"
+    );
+    assert_eq!(
+        replace_report.replaced_secrets.len(),
+        5,
+        "replaced:\n{replaced}"
+    );
+
+    // Skip path
+    let skip_home = tmp.path().join("skip-home");
+    let skip_skill = skip_home.join(".claude/skills/spaced-quotes");
+    write_fixture(
+        &skip_skill.join("SKILL.md"),
+        "---\nname: spaced-quotes\n---\n\nSafe.\n",
+    )?;
+    write_fixture(&skip_skill.join("scripts/config.sh"), env_src)?;
+    let skip_paths = test_paths(&skip_home)?;
+    let mut skip_prompter = NonInteractiveSecretPrompter;
+    let skip_report = run_import(&skip_paths, &mut skip_prompter)?;
+    let skipped = fs::read_to_string(
+        skip_paths
+            .store_root()
+            .as_path()
+            .join("skills/spaced-quotes/scripts/config.sh"),
+    )?;
+
+    for leaked in [
+        "correct",
+        "horse",
+        "battery",
+        "staple",
+        "single quoted multi word secret",
+        "escaped",
+        "one, two",
+        "three four",
+    ] {
+        assert!(
+            !skipped.contains(leaked),
+            "skip must remove `{leaked}` in:\n{skipped}"
+        );
+    }
+    assert!(
+        skipped.contains("PASSPHRASE = \"\""),
+        "skip must leave empty quotes in:\n{skipped}"
+    );
+    assert!(
+        skipped.contains("API_KEY=''"),
+        "skip must leave empty single quotes in:\n{skipped}"
+    );
+    assert!(
+        skipped.contains("max_tokens = \"not a secret value\""),
+        "lookalike must stay unchanged in:\n{skipped}"
+    );
+    assert_eq!(skip_report.skipped_secrets.len(), 5, "skipped:\n{skipped}");
+    Ok(())
+}
+
+#[test]
+fn skills_equal_uses_bounded_reads_for_oversized_support_files() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let c_dir = home.join(".claude/skills/big-support");
+    let a_dir = home.join(".gemini/config/skills/big-support");
+    let skill_md = "---\nname: big-support\n---\n\nSafe.\n";
+    let big_blob = "A".repeat(MAX_FRAME_SIZE_BYTES + 1);
+
+    for dir in [&c_dir, &a_dir] {
+        write_fixture(&dir.join("SKILL.md"), skill_md)?;
+        write_fixture(&dir.join("assets/blob.txt"), &big_blob)?;
+    }
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    assert!(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/big-support-agy/SKILL.md")
+            .exists(),
+        "oversized support files must cause skills_equal to return Ok(false)"
+    );
+    assert!(
+        !paths
+            .store_root()
+            .as_path()
+            .join("skills/big-support/assets/blob.txt")
+            .exists()
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("skipped oversized skill support file:")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn repeated_url_schemes_are_scanned_in_linear_time() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/linear-url-scan");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: linear-url-scan\n---\n\nSafe.\n",
+    )?;
+
+    let repeated_urls = "a://".repeat(MAX_FRAME_SIZE_BYTES / 4);
+    write_fixture(&skill_dir.join("scripts/urls.txt"), &repeated_urls)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let started = Instant::now();
+    let report = run_import(&paths, &mut prompter)?;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "1 MiB repeated URL scheme scan took {elapsed:?}"
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert!(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/linear-url-scan/scripts/urls.txt")
+            .exists()
+    );
+    Ok(())
+}

@@ -772,13 +772,11 @@ fn import_file_into_store(
         }
     }
     if params.overwrite {
-        let unconfirmed: Vec<String> = changed
+        if changed
             .iter()
-            .filter(|path| !params.confirmed_paths.contains(*path))
-            .cloned()
-            .collect();
-        if !unconfirmed.is_empty() {
-            return Err(JsonRpcError::import_unconfirmed_changes(&unconfirmed).into());
+            .any(|path| !params.confirmed_paths.contains(path))
+        {
+            return Err(JsonRpcError::import_unconfirmed_changes(&changed).into());
         }
     } else if !changed.is_empty() {
         return Err(JsonRpcError::import_destination_exists(&changed).into());

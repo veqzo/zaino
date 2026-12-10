@@ -20,9 +20,9 @@ use crate::editor;
 use crate::model::RoleChoice;
 use crate::model::agent_config::LoadStatus;
 use crate::model::effective::{
-    BAR_SEGMENTS, BarCategory, EffectiveModel, EffectiveState, RowAction, SourceKind, bar_category,
-    category_color, harness_label, row_action, source_kind, suggestion_origin_label, token_hint,
-    token_label,
+    BAR_SEGMENTS, BarCategory, EffectiveModel, EffectiveState, ImportConfirmationKind, RowAction,
+    SourceKind, bar_category, category_color, harness_label, row_action, source_kind,
+    suggestion_origin_label, token_hint, token_label,
 };
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, layout};
@@ -368,11 +368,12 @@ impl EffectiveConfigView {
                         view.compute(cx);
                     }
                     Ok(Err(err)) => {
-                        if let Some(store_paths) = import_destination_exists(&err) {
-                            let _ = view.model.fail_import_destination_exists(
+                        if let Some((kind, store_paths)) = import_confirmation(&err) {
+                            let _ = view.model.fail_import_confirmation(
                                 generation,
                                 source_path.clone(),
                                 store_paths,
+                                kind,
                             );
                         } else {
                             view.model.fail_action(err.to_string());
@@ -973,6 +974,10 @@ impl EffectiveConfigView {
             return div().into_any_element();
         };
         let paths = pending.store_paths.join(", ");
+        let (title, action) = match pending.kind {
+            ImportConfirmationKind::DestinationExists => ("Store file already exists", "Overwrite"),
+            ImportConfirmationKind::UnconfirmedChanges => ("Unconfirmed import changes", "Confirm"),
+        };
         div()
             .w_full()
             .p(px(12.0))
@@ -994,7 +999,7 @@ impl EffectiveConfigView {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::TEXT.to_hsla())
-                            .child("Store file already exists"),
+                            .child(title),
                     )
                     .child(
                         div()
@@ -1015,7 +1020,7 @@ impl EffectiveConfigView {
                     .cursor_pointer()
                     .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
                     .on_click(cx.listener(|view, _, _, cx| view.confirm_overwrite_import(cx)))
-                    .child("Overwrite"),
+                    .child(action),
             )
             .child(
                 div()
@@ -1349,7 +1354,7 @@ fn harness_icon(harness: HarnessKind) -> IconName {
     }
 }
 
-fn import_destination_exists(error: &DaemonClientError) -> Option<Vec<String>> {
+fn import_confirmation(error: &DaemonClientError) -> Option<(ImportConfirmationKind, Vec<String>)> {
     let DaemonClientError::Rpc {
         data: Some(data), ..
     } = error
@@ -1357,10 +1362,12 @@ fn import_destination_exists(error: &DaemonClientError) -> Option<Vec<String>> {
         return None;
     };
     match serde_json::from_value::<ImportFileErrorData>(data.clone()) {
-        Ok(
-            ImportFileErrorData::DestinationExists { store_paths }
-            | ImportFileErrorData::UnconfirmedChanges { store_paths },
-        ) => Some(store_paths),
+        Ok(ImportFileErrorData::DestinationExists { store_paths }) => {
+            Some((ImportConfirmationKind::DestinationExists, store_paths))
+        }
+        Ok(ImportFileErrorData::UnconfirmedChanges { store_paths }) => {
+            Some((ImportConfirmationKind::UnconfirmedChanges, store_paths))
+        }
         Err(err) => {
             tracing::warn!(error = %err, "unrecognized import error data");
             None
@@ -1528,8 +1535,9 @@ fn tokens_from_f32(value: f32) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::import_destination_exists;
+    use super::import_confirmation;
     use crate::daemon_client::DaemonClientError;
+    use crate::model::effective::ImportConfirmationKind;
     use zaino_protocol::{INVALID_PARAMS, ImportFileErrorData};
 
     #[test]
@@ -1544,8 +1552,31 @@ mod tests {
             data: Some(data),
         };
         assert_eq!(
-            import_destination_exists(&error),
-            Some(vec!["mcp/second.toml".to_owned()])
+            import_confirmation(&error),
+            Some((
+                ImportConfirmationKind::UnconfirmedChanges,
+                vec!["mcp/second.toml".to_owned()]
+            ))
+        );
+    }
+
+    #[test]
+    fn destination_exists_uses_the_overwrite_confirmation() {
+        let data = serde_json::to_value(ImportFileErrorData::DestinationExists {
+            store_paths: vec!["settings.toml".to_owned()],
+        })
+        .expect("serialize import error");
+        let error = DaemonClientError::Rpc {
+            code: INVALID_PARAMS,
+            message: "Store destination already exists".to_owned(),
+            data: Some(data),
+        };
+        assert_eq!(
+            import_confirmation(&error),
+            Some((
+                ImportConfirmationKind::DestinationExists,
+                vec!["settings.toml".to_owned()]
+            ))
         );
     }
 }

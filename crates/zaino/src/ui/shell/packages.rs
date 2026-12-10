@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::model::AddDialogPhase;
 use crate::model::packages::SkillPackagesViewModel;
-use crate::ui::text_input::is_text_keystroke;
+use crate::ui::text_input::text_from_key_down;
 use crate::ui::views::skill_packages::DialogField;
 
 use super::ZainoShell;
@@ -152,26 +152,31 @@ impl ZainoShell {
             && event.keystroke.key == "v"
         {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
-                if !cleaned.is_empty() {
-                    match field {
-                        DialogField::Repo => self.skill_packages.append_dialog_repo(&cleaned),
-                        DialogField::GitRef => self.skill_packages.append_dialog_ref(&cleaned),
-                    }
-                    cx.notify();
-                }
+                self.packages_insert_text(field, &text, cx);
             }
+            cx.stop_propagation();
             return;
         }
-        if is_text_keystroke(&event.keystroke)
-            && let Some(text) = event.keystroke.key_char.as_deref()
-        {
-            match field {
-                DialogField::Repo => self.skill_packages.append_dialog_repo(text),
-                DialogField::GitRef => self.skill_packages.append_dialog_ref(text),
-            }
-            cx.notify();
+        if let Some(text) = text_from_key_down(&event.keystroke) {
+            self.packages_insert_text(field, text, cx);
         }
+    }
+
+    pub(crate) fn packages_insert_text(
+        &mut self,
+        field: DialogField,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        match field {
+            DialogField::Repo => self.skill_packages.append_dialog_repo(&text),
+            DialogField::GitRef => self.skill_packages.append_dialog_ref(&text),
+        }
+        cx.notify();
     }
 
     pub(crate) fn packages_discover(&mut self, cx: &mut Context<Self>) {

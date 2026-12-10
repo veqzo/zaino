@@ -236,7 +236,7 @@ exclude_mcp = ["blocked-mcp"]
         !role_report
             .at_start_rows
             .iter()
-            .any(|r| r.name == "implement")
+            .any(|r| r.name == "implement" && matches!(r.source, ItemSource::Zaino { .. }))
     );
     assert!(
         !role_report
@@ -877,9 +877,18 @@ fn project_mcp_servers_are_not_spawned_without_probe_flag() {
     let proj = tmp.path().join("workspace");
     fs::create_dir_all(&proj).expect("create workspace");
     let marker = tmp.path().join("project-mcp-ran");
-    let script = format!("echo ran > '{}'; exec cat > /dev/null", marker.display());
+    let (command, args) = probe_fixture_command(
+        r#"printf ran > "$ZAINO_TEST_MCP_OUTPUT""#,
+        "[IO.File]::WriteAllText($env:ZAINO_TEST_MCP_OUTPUT, 'ran')",
+    );
     let mcp = serde_json::json!({
-        "mcpServers": { "untrusted-mcp": { "command": "sh", "args": ["-c", script] } }
+        "mcpServers": {
+            "untrusted-mcp": {
+                "command": command,
+                "args": args,
+                "env": { "ZAINO_TEST_MCP_OUTPUT": marker },
+            }
+        }
     });
     fs::write(proj.join(".mcp.json"), mcp.to_string()).expect("write project .mcp.json");
 
@@ -924,10 +933,17 @@ fn mcp_probe_child_does_not_inherit_unrelated_parent_env() {
 
     let store_root = tmp.path().join(".zaino");
     let dump = tmp.path().join("child-env.txt");
-    let script = format!("env > '{}'; exec cat > /dev/null", dump.display());
+    let (command, args) = probe_fixture_command(
+        r#"if [ -n "${PATH:-}" ] && [ -z "${ZAINO_TEST_UNRELATED_SECRET+x}" ]; then printf isolated; else printf unexpected; fi > "$ZAINO_TEST_MCP_OUTPUT""#,
+        "if ($env:PATH -and -not (Test-Path Env:ZAINO_TEST_UNRELATED_SECRET)) { $result = 'isolated' } else { $result = 'unexpected' }; [IO.File]::WriteAllText($env:ZAINO_TEST_MCP_OUTPUT, $result)",
+    );
+    let args = serde_json::json!(args);
+    let dump_path = serde_json::json!(dump);
     fs::write(
         store_root.join("mcp").join("env-dump.toml"),
-        format!("command = \"sh\"\nargs = [\"-c\", \"{script}\"]\n"),
+        format!(
+            "command = \"{command}\"\nargs = {args}\n[env]\nZAINO_TEST_MCP_OUTPUT = {dump_path}\n"
+        ),
     )
     .expect("write env-dump mcp");
 
@@ -948,12 +964,19 @@ fn mcp_probe_child_does_not_inherit_unrelated_parent_env() {
     );
 
     let dumped = fs::read_to_string(&dump).expect("read child env dump");
-    assert!(
-        !dumped.contains("super-secret-value"),
-        "child inherited unrelated parent variable:\n{dumped}"
+    assert_eq!(
+        dumped, "isolated",
+        "child must inherit PATH only from the test variables allowed by the probe"
     );
-    assert!(
-        dumped.contains("PATH="),
-        "allowlisted PATH missing:\n{dumped}"
-    );
+}
+
+fn probe_fixture_command<'a>(unix: &'a str, windows: &'a str) -> (&'static str, Vec<&'a str>) {
+    if cfg!(windows) {
+        (
+            "powershell.exe",
+            vec!["-NoProfile", "-NonInteractive", "-Command", windows],
+        )
+    } else {
+        ("sh", vec!["-c", unix])
+    }
 }

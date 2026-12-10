@@ -256,7 +256,7 @@ fn normalize_component_text(raw: &std::ffi::OsStr) -> String {
 
 fn normalize_lexical(path: &Path) -> Vec<NormalizedComponent> {
     let mut out = Vec::new();
-    for component in path.components() {
+    for component in dunce::simplified(path).components() {
         match component {
             Component::Prefix(prefix) => {
                 out.push(NormalizedComponent::Prefix(normalize_component_text(

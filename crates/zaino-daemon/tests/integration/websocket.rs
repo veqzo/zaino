@@ -132,6 +132,14 @@ async fn initialize_client(ws: &mut WsClient, id: i64) -> anyhow::Result<Value> 
 }
 
 async fn recv_notification(ws: &mut WsClient, expected_method: &str) -> anyhow::Result<Value> {
+    recv_notification_matching(ws, expected_method, |_| true).await
+}
+
+async fn recv_notification_matching(
+    ws: &mut WsClient,
+    expected_method: &str,
+    matches_params: impl Fn(&Value) -> bool,
+) -> anyhow::Result<Value> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -143,7 +151,9 @@ async fn recv_notification(ws: &mut WsClient, expected_method: &str) -> anyhow::
             .ok_or_else(|| anyhow::anyhow!("ws stream closed"))??;
         if let Message::Text(text) = msg {
             let val: Value = serde_json::from_str(&text)?;
-            if val.get("method").and_then(Value::as_str) == Some(expected_method) {
+            if val.get("method").and_then(Value::as_str) == Some(expected_method)
+                && matches_params(&val["params"])
+            {
                 return Ok(val);
             }
         }
@@ -490,10 +500,14 @@ async fn phase1_rpc_parity_and_live_notifications() {
     .await
     .expect("rpc");
     assert_eq!(imported["result"]["store_path"], "rules/external-rule.md");
-    let notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
-        .await
-        .expect("notif");
-    assert_eq!(notif["params"]["reason"], "import_file");
+    recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["reason"] == "import_file"
+            && params["paths"]
+                .as_array()
+                .is_some_and(|paths| paths.iter().any(|path| path == "rules/external-rule.md"))
+    })
+    .await
+    .expect("notif");
 
     let adopt_src = harness.tmp.path().join("native-rule.md");
     std::fs::write(&adopt_src, "# Adopted Rule\nBody.\n").expect("write native rule");
@@ -509,9 +523,14 @@ async fn phase1_rpc_parity_and_live_notifications() {
     .await
     .expect("rpc");
     assert_eq!(adopted["result"]["store_path"], "rules/native-rule.md");
-    recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
-        .await
-        .expect("notif");
+    recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["reason"] == "import_file"
+            && params["paths"]
+                .as_array()
+                .is_some_and(|paths| paths.iter().any(|path| path == "rules/native-rule.md"))
+    })
+    .await
+    .expect("notif");
 
     let listed = send_rpc(
         &mut ws,
@@ -552,9 +571,11 @@ async fn phase1_rpc_parity_and_live_notifications() {
             .len(),
         0
     );
-    recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
-        .await
-        .expect("notif");
+    recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["reason"] == "regenerate"
+    })
+    .await
+    .expect("notif");
 
     // effective.compute
     let eff = send_rpc(
@@ -578,10 +599,14 @@ async fn phase1_rpc_parity_and_live_notifications() {
         .as_path()
         .join("rules/03-watched.md");
     std::fs::write(&watched_file, "# Watched\nDisk edit.\n").expect("write watched file");
-    let fs_notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
-        .await
-        .expect("notif");
-    assert_eq!(fs_notif["params"]["reason"], "filesystem");
+    recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["reason"] == "filesystem"
+            && params["paths"]
+                .as_array()
+                .is_some_and(|paths| paths.iter().any(|path| path == "rules/03-watched.md"))
+    })
+    .await
+    .expect("notif");
 
     // Skill packages RPCs against a real temp git repo
     let pkg_repo = harness.tmp.path().join("demo-skills");
@@ -614,10 +639,11 @@ async fn phase1_rpc_parity_and_live_notifications() {
     .await
     .expect("rpc");
     assert_eq!(added["result"]["name"], "demo-skills");
-    let pkg_notif = recv_notification(&mut ws, NOTIFY_PACKAGES_CHANGED)
-        .await
-        .expect("notif");
-    assert_eq!(pkg_notif["params"]["reason"], "add");
+    recv_notification_matching(&mut ws, NOTIFY_PACKAGES_CHANGED, |params| {
+        params["reason"] == "add"
+    })
+    .await
+    .expect("notif");
 
     let pkg_list = send_rpc(&mut ws, 14, METHOD_PACKAGES_LIST, None)
         .await
@@ -645,7 +671,9 @@ async fn phase1_rpc_parity_and_live_notifications() {
     assert!(
         tokio::time::timeout(
             Duration::from_millis(200),
-            recv_notification(&mut ws, NOTIFY_PACKAGES_CHANGED),
+            recv_notification_matching(&mut ws, NOTIFY_PACKAGES_CHANGED, |params| {
+                params["reason"] == "update"
+            }),
         )
         .await
         .is_err(),
@@ -692,9 +720,11 @@ async fn phase1_rpc_parity_and_live_notifications() {
     .await
     .expect("rpc");
     assert_eq!(pkg_remove["result"]["name"], "demo-skills");
-    recv_notification(&mut ws, NOTIFY_PACKAGES_CHANGED)
-        .await
-        .expect("notif");
+    recv_notification_matching(&mut ws, NOTIFY_PACKAGES_CHANGED, |params| {
+        params["reason"] == "remove"
+    })
+    .await
+    .expect("notif");
 
     // sync.status & sync.run against a git-initialized Store
     let store = harness.paths.store_root().as_path();

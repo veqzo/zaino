@@ -93,8 +93,17 @@ pub(super) fn stage_package_merge(
         skipped_symlinks.extend(current_read.skipped_symlinks);
         let current_files = current_read.files;
 
-        let merge_result =
-            three_way_merge_trees(&skill.name, &current_files, &base_files, &other_files)?;
+        let legacy_checkout = skill
+            .content_hash
+            .as_ref()
+            .is_some_and(|hash| *hash != content_hash(&base_files));
+        let merge_result = three_way_merge_trees(
+            &skill.name,
+            &current_files,
+            &base_files,
+            &other_files,
+            legacy_checkout,
+        )?;
 
         staged.push(StagedSkillMerge {
             skill: PackageSkill {
@@ -134,7 +143,9 @@ pub(super) fn apply_staged_skill_trees(
     Ok(())
 }
 
-fn find_license_in_tree(files: &BTreeMap<PathBuf, Vec<u8>>) -> Option<(String, Vec<u8>)> {
+pub(super) fn find_license_in_tree(
+    files: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Option<(String, Vec<u8>)> {
     for candidate in LICENSE_CANDIDATES {
         for (path, bytes) in files {
             if path.components().count() == 1
@@ -158,6 +169,7 @@ fn three_way_merge_trees(
     current: &BTreeMap<PathBuf, Vec<u8>>,
     base: &BTreeMap<PathBuf, Vec<u8>>,
     other: &BTreeMap<PathBuf, Vec<u8>>,
+    legacy_checkout: bool,
 ) -> Result<MergeTreeResult, PackageError> {
     let mut all_paths = BTreeSet::new();
     all_paths.extend(current.keys().cloned());
@@ -180,7 +192,7 @@ fn three_way_merge_trees(
             (Some(cur), Some(bas), Some(oth)) => {
                 if cur == oth || bas == oth {
                     merged.insert(rel, cur.clone());
-                } else if cur == bas {
+                } else if matches_base(cur, bas, legacy_checkout) {
                     merged.insert(rel, oth.clone());
                 } else {
                     let (bytes, has_conflict) = merge_file_bytes(tmp.path(), cur, bas, oth)?;
@@ -191,7 +203,7 @@ fn three_way_merge_trees(
                 }
             }
             (Some(cur), Some(bas), None) => {
-                if cur != bas {
+                if !matches_base(cur, bas, legacy_checkout) {
                     // Invariant: a modify/delete file has no conflict markers, so the report note
                     // is the only record of which side `--write-conflicts` kept (local here).
                     conflicts.push(format!(
@@ -231,6 +243,20 @@ fn three_way_merge_trees(
     }
 
     Ok(MergeTreeResult { merged, conflicts })
+}
+
+fn matches_base(current: &[u8], base: &[u8], legacy_checkout: bool) -> bool {
+    if current == base {
+        return true;
+    }
+    // Older installs copied the checkout, which could apply Windows CRLF conversion.
+    if !legacy_checkout || current.contains(&0) || base.contains(&0) {
+        return false;
+    }
+    let (Ok(current), Ok(base)) = (std::str::from_utf8(current), std::str::from_utf8(base)) else {
+        return false;
+    };
+    current.ends_with('\n') == base.ends_with('\n') && current.lines().eq(base.lines())
 }
 
 fn merge_file_bytes(
@@ -297,6 +323,15 @@ fn merge_file_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_package_checkout_matches_base_only_for_line_endings() {
+        assert!(matches_base(b"skill\r\n", b"skill\n", true));
+        assert!(!matches_base(b"skill\r\n", b"skill\n", false));
+        assert!(!matches_base(b"edited\r\n", b"skill\n", true));
+        assert!(!matches_base(b"skill", b"skill\n", true));
+        assert!(!matches_base(b"binary\0\r\n", b"binary\0\n", true));
+    }
 
     fn run(cwd: &Path, args: &[&str]) {
         let output = std::process::Command::new("git")

@@ -544,7 +544,6 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
 #[cfg(test)]
 mod tests {
     use super::read_auth_token;
-    use crate::daemon_client::DaemonClientError;
 
     #[test]
     fn reads_trimmed_token_from_user_only_file() {
@@ -566,6 +565,8 @@ mod tests {
     #[test]
     fn rejects_group_or_world_accessible_token_file() {
         use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::daemon_client::DaemonClientError;
 
         let dir = tempfile::TempDir::new().expect("token temp dir");
         let path = dir.path().join("auth-token");

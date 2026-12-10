@@ -17,8 +17,9 @@ use zaino_harness::FilePermissions;
 
 use self::cache::{
     DiscoveredSkill, checkout_cache_commit, content_hash, discover_skills, ensure_not_symlink,
-    read_dir_files, reject_option_like, resolve_skill_license, resolve_target_commit,
-    select_skills, store_skills_root, sync_cache_repo, write_tree_files,
+    read_dir_files, read_root_license_files, read_tree_files, reject_option_like,
+    resolve_skill_license, resolve_target_commit, select_skills, store_skills_root,
+    sync_cache_repo, write_tree_files,
 };
 use self::merge::{StagedSkillMerge, apply_staged_skill_trees, stage_package_merge};
 use self::patches::{read_existing_patch_summaries, sync_package_patches};
@@ -339,7 +340,7 @@ pub fn discover_package(
         } else {
             cache_dir.join(&skill.upstream_path)
         };
-        let license = resolve_skill_license(&skill_dir, &cache_dir)?.map(|resolved| resolved.label);
+        let license = resolve_skill_license(&skill_dir, &cache_dir)?;
         skills.push(DiscoveredSkillInfo {
             name: skill.local_name,
             rel_path: skill.upstream_path,
@@ -385,10 +386,8 @@ pub fn add_package(
     let discovered = discover_skills(&cache_dir, pkg_name.as_str())?;
     let selected = select_skills(&discovered, &opts.skills)?;
 
-    let cache_root = std::fs::canonicalize(&cache_dir).map_err(|source| PackageError::Io {
-        path: cache_dir.clone(),
-        source,
-    })?;
+    let root_files = read_root_license_files(&cache_dir, &commit)?.files;
+    let root_license = merge::find_license_in_tree(&root_files);
 
     let mut seen_names = BTreeSet::new();
     for skill in &selected {
@@ -423,7 +422,13 @@ pub fn add_package(
     let mut skipped_symlinks = Vec::new();
 
     for skill in &selected {
-        let prepared = match prepare_skill(&cache_root, skill, &mut detected_licenses) {
+        let prepared = match prepare_skill(
+            &cache_dir,
+            &commit,
+            skill,
+            root_license.as_ref(),
+            &mut detected_licenses,
+        ) {
             Ok(prepared) => prepared,
             Err(err) => {
                 rollback_written(&written_dirs);
@@ -490,35 +495,31 @@ struct PreparedSkill {
     skipped_symlinks: Vec<String>,
 }
 
-/// Reads one selected skill from the cache checkout and prepares its manifest entry.
+/// Reads one selected skill from the same Git blobs that updates use.
 fn prepare_skill(
-    cache_root: &Path,
+    cache_dir: &Path,
+    commit: &str,
     skill: &DiscoveredSkill,
+    root_license: Option<&(String, Vec<u8>)>,
     detected_licenses: &mut BTreeSet<String>,
 ) -> Result<PreparedSkill, PackageError> {
-    let src_dir = if skill.upstream_path == "." {
-        cache_root.to_path_buf()
-    } else {
-        cache_root.join(&skill.upstream_path)
-    };
-    let src_dir = std::fs::canonicalize(&src_dir).map_err(|source| PackageError::Io {
-        path: src_dir.clone(),
-        source,
-    })?;
-    let read = read_dir_files(&src_dir, &[cache_root.to_path_buf()])?;
+    let read = read_tree_files(cache_dir, commit, &skill.upstream_path)?;
     let mut files = read.files;
-    let license_info = resolve_skill_license(&src_dir, cache_root)?;
-
-    let (license_file, license_from_root) = match license_info {
-        Some(resolved) => {
-            detected_licenses.insert(resolved.label);
-            files
-                .entry(PathBuf::from(&resolved.file_name))
-                .or_insert(resolved.bytes);
-            (Some(resolved.file_name), resolved.from_root)
-        }
-        None => (None, false),
+    let (license, license_from_root) = if let Some(license) = merge::find_license_in_tree(&files) {
+        (Some(license), false)
+    } else if skill.upstream_path != "." {
+        (root_license.cloned(), root_license.is_some())
+    } else {
+        (None, false)
     };
+    let license_file = license.map(|(name, bytes)| {
+        detected_licenses.insert(zaino_config::detect_license_name(
+            &String::from_utf8_lossy(&bytes),
+            &name,
+        ));
+        files.entry(PathBuf::from(&name)).or_insert(bytes);
+        name
+    });
 
     let package_skill = PackageSkill {
         name: skill.local_name.clone(),

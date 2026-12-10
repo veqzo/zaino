@@ -632,9 +632,9 @@ impl SettingsViewModel {
         self.client.reduce_motion = reduce_motion;
     }
 
-    /// Appends one character to a text field.
-    pub fn push_char(&mut self, field: SettingsField, ch: char) {
-        self.field_mut(field).push(ch);
+    /// Appends text to a text field.
+    pub fn append_text(&mut self, field: SettingsField, text: &str) {
+        self.field_mut(field).push_str(text);
     }
 
     /// Removes the last character from a text field.

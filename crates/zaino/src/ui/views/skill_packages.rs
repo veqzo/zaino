@@ -12,6 +12,7 @@ use crate::model::packages::{
 };
 use crate::theme::{colors, layout};
 use crate::ui::shell::ZainoShell;
+use crate::ui::text_input::field_content;
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
 const DIALOG_WIDTH: f32 = 460.0;
@@ -473,9 +474,6 @@ fn render_add_dialog(
         return div();
     };
 
-    let repo_focused = focus.dialog_repo.is_focused(window);
-    let ref_focused = focus.dialog_ref.is_focused(window);
-
     let mut body = div()
         .flex()
         .flex_col()
@@ -493,7 +491,7 @@ fn render_add_dialog(
             &dialog.repo,
             DialogField::Repo,
             &focus.dialog_repo,
-            repo_focused,
+            window,
             fonts,
             cx,
         ))
@@ -503,7 +501,7 @@ fn render_add_dialog(
             &dialog.git_ref,
             DialogField::GitRef,
             &focus.dialog_ref,
-            ref_focused,
+            window,
             fonts,
             cx,
         ));
@@ -667,19 +665,19 @@ fn render_text_field(
     value: &str,
     field: DialogField,
     focus_handle: &FocusHandle,
-    focused: bool,
+    window: &Window,
     fonts: &FontFamilies,
     cx: &mut Context<ZainoShell>,
 ) -> Div {
-    let display = if value.is_empty() {
-        div()
-            .text_color(colors::TEXT_MUTED.to_hsla())
-            .child(placeholder)
-    } else {
-        div()
-            .text_color(colors::TEXT_BODY.to_hsla())
-            .child(value.to_owned())
-    };
+    let focused = focus_handle.is_focused(window);
+    let display = field_content(
+        value,
+        placeholder,
+        focus_handle,
+        window,
+        cx,
+        cx.listener(move |this, text: &str, _, cx| this.packages_insert_text(field, text, cx)),
+    );
 
     let focus_for_click = focus_handle.clone();
     div()

@@ -457,12 +457,21 @@ impl SettingsPage {
             return;
         };
         let key = event.keystroke.key.as_str();
-        let changed = match key {
+        if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+            && !event.keystroke.modifiers.alt
+            && key == "v"
+        {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.insert_text(field, &text, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        match key {
             "escape" => {
                 window.blur(cx);
                 cx.stop_propagation();
                 cx.notify();
-                return;
             }
             "enter" => {
                 if field == SettingsField::SearchRoot {
@@ -474,29 +483,34 @@ impl SettingsPage {
                 }
                 cx.stop_propagation();
                 cx.notify();
-                return;
             }
             "backspace" => {
                 self.model.backspace(field);
-                true
+                self.notify_text_edit(field, cx);
+                cx.stop_propagation();
             }
-            _ => event
-                .keystroke
-                .key_char
-                .as_deref()
-                .and_then(|text| text.chars().next())
-                .filter(|_| crate::ui::text_input::is_text_keystroke(&event.keystroke))
-                .map(|ch| {
-                    self.model.push_char(field, ch);
-                })
-                .is_some(),
-        };
-        if changed {
-            if field == SettingsField::CustomTemplate {
-                self.schedule_client_save(cx);
+            _ => {
+                if let Some(text) = crate::ui::text_input::text_from_key_down(&event.keystroke) {
+                    self.insert_text(field, text, cx);
+                    cx.stop_propagation();
+                }
             }
-            cx.stop_propagation();
-            cx.notify();
         }
+    }
+
+    fn insert_text(&mut self, field: SettingsField, text: &str, cx: &mut Context<Self>) {
+        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        self.model.append_text(field, &text);
+        self.notify_text_edit(field, cx);
+    }
+
+    fn notify_text_edit(&mut self, field: SettingsField, cx: &mut Context<Self>) {
+        if field == SettingsField::CustomTemplate {
+            self.schedule_client_save(cx);
+        }
+        cx.notify();
     }
 }

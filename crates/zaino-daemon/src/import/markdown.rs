@@ -402,6 +402,8 @@ pub(super) fn sanitize_markdown_secrets(
     let lines: Vec<&str> = raw.lines().collect();
     let mut kept_lines = Vec::new();
     let mut index = 0usize;
+    // A BEGIN without an END means no later BEGIN can be terminated either.
+    let mut pem_end_exhausted = false;
 
     while index < lines.len() {
         let line = lines[index];
@@ -413,22 +415,40 @@ pub(super) fn sanitize_markdown_secrets(
                 source_path: src_path.to_path_buf(),
                 field_path: field_path.clone(),
             });
-            if let Some(offset) = lines[index + 1..]
-                .iter()
-                .position(|candidate| candidate.trim_start().starts_with("-----END "))
-            {
-                let end_index = index + 1 + offset;
+            let end_index = if pem_end_exhausted {
+                None
+            } else {
+                lines[index + 1..]
+                    .iter()
+                    .position(|candidate| candidate.trim_start().starts_with("-----END "))
+                    .map(|offset| index + 1 + offset)
+            };
+            if let Some(end_index) = end_index {
                 report.warnings.push(format!(
                     "dropped PEM private key block starting at line {begin_line} in {}",
                     src_path.display()
                 ));
                 index = end_index + 1;
             } else {
-                report.warnings.push(format!(
-                    "dropped unterminated PEM private key marker at line {begin_line} in {}",
-                    src_path.display()
-                ));
-                index += 1;
+                pem_end_exhausted = true;
+                let body_start = index + 1;
+                let mut body_end = body_start;
+                while body_end < lines.len() && is_pem_body_line(lines[body_end]) {
+                    body_end += 1;
+                }
+                let skipped_body = body_end - body_start;
+                if skipped_body == 0 {
+                    report.warnings.push(format!(
+                        "dropped unterminated PEM private key marker at line {begin_line} in {}",
+                        src_path.display()
+                    ));
+                } else {
+                    report.warnings.push(format!(
+                        "dropped unterminated PEM private key marker at line {begin_line} in {} (skipped {skipped_body} base64 lines)",
+                        src_path.display()
+                    ));
+                }
+                index = body_end;
             }
             continue;
         }
@@ -503,13 +523,26 @@ enum AuthScheme {
     Basic,
 }
 
+fn is_pem_body_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 16
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
 fn auth_scheme_token(token: &str) -> Option<AuthScheme> {
     let lower = token.to_ascii_lowercase();
     for (scheme, kind) in [("bearer", AuthScheme::Bearer), ("basic", AuthScheme::Basic)] {
         let Some(prefix) = lower.strip_suffix(scheme) else {
             continue;
         };
-        if prefix.is_empty() || prefix.ends_with([':', '"', '=']) {
+        if prefix.is_empty()
+            || prefix
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_alphanumeric())
+        {
             return Some(kind);
         }
     }
@@ -539,11 +572,32 @@ fn auth_scheme_credential_tokens(line: &str, spans: &[(usize, usize)]) -> Vec<bo
 }
 
 fn is_placeholder_or_var(raw: &str) -> bool {
-    let candidate = raw.trim_matches(|ch| ch == '"' || ch == '\'');
-    candidate.contains('<')
-        || candidate.contains('>')
-        || candidate.starts_with('$')
-        || is_only_var_refs(candidate)
+    let candidate = trim_token_suffix(raw);
+    if let Some(inner) = candidate
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        return !inner.is_empty() && !inner.contains(['<', '>']);
+    }
+    candidate.starts_with('$') || is_only_var_refs(candidate)
+}
+
+fn trim_token_suffix(raw: &str) -> &str {
+    let mut token = raw.trim_matches(|ch| ch == '"' || ch == '\'');
+    // Drop a trailing HTML tag such as `</code>` before judging the token.
+    if token.ends_with('>')
+        && let Some(start) = token.rfind('<')
+        && start > 0
+    {
+        token = &token[..start];
+    }
+    token.trim_end_matches(|ch: char| {
+        !ch.is_ascii_alphanumeric()
+            && !matches!(
+                ch,
+                '-' | '_' | '.' | '+' | '/' | '=' | '<' | '>' | '$' | '{' | '}'
+            )
+    })
 }
 
 fn trim_auth_token(token: &str) -> &str {
@@ -556,18 +610,7 @@ fn looks_like_bearer_credential(token: &str) -> bool {
     if token.len() < 16 || token.chars().any(char::is_whitespace) {
         return false;
     }
-    if is_jwt_shape(token) {
-        return true;
-    }
-    let has_lower = token.chars().any(|ch| ch.is_ascii_lowercase());
-    let has_upper = token.chars().any(|ch| ch.is_ascii_uppercase());
-    let has_digit = token.chars().any(|ch| ch.is_ascii_digit());
-    let has_symbol = token.chars().any(|ch| !ch.is_ascii_alphanumeric());
-    if has_digit || (has_lower && (has_upper || has_symbol)) {
-        return true;
-    }
-    // A single character class is credible only for a long opaque token.
-    token.len() >= 24 && !(has_upper && has_symbol)
+    is_jwt_shape(token) || token.chars().any(|ch| ch.is_ascii_digit())
 }
 
 fn looks_like_basic_credential(token: &str) -> bool {
@@ -576,7 +619,16 @@ fn looks_like_basic_credential(token: &str) -> bool {
     let decoded = engine
         .decode(token)
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(token));
-    decoded.is_ok_and(|bytes| bytes.contains(&b':'))
+    let Ok(bytes) = decoded else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Some((user, _password)) = text.split_once(':') else {
+        return false;
+    };
+    !user.is_empty() && !text.chars().any(char::is_control)
 }
 
 fn is_jwt_shape(token: &str) -> bool {

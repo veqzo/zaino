@@ -677,7 +677,7 @@ fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<()
     )?;
     write_fixture(
         &skill_dir.join("scripts/api.sh"),
-        "curl -H \"Authorization: Bearer opaque_token_value\" https://example.com\n",
+        "curl -H \"Authorization: Bearer opaque_token_value1\" https://example.com\n",
     )?;
     let crlf = b"line one\r\nline two\r\n";
     fs::create_dir_all(skill_dir.join("assets"))?;
@@ -710,7 +710,7 @@ fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<()
     );
     assert!(note.contains(expected_note.as_str()), "note: {note}");
     let api = fs::read_to_string(store_skill.join("scripts/api.sh"))?;
-    assert!(!api.contains("opaque_token_value"), "api: {api}");
+    assert!(!api.contains("opaque_token_value1"), "api: {api}");
     assert!(api.contains("${"), "api: {api}");
     assert_eq!(
         fs::read(store_skill.join("assets/notes.txt"))?,
@@ -727,7 +727,7 @@ fn markdown_prose_survives_auth_scheme_detection_while_credentials_do_not()
     let home = tmp.path().join("home");
     write_fixture(
         &home.join(".claude/rules/auth.md"),
-        "## Basic Usage\n\nThis is a basic example.\n\nSend a Bearer token with each request.\n\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\ncurl -H \"Authorization: Bearer abc123def456ghi789\" https://example.com\n",
+        "## Basic Usage\n\n## Basic Overview\n\n## Basic Options\n\nBasic Open\n\nThis is a basic example.\n\nSend a Bearer token with each request.\n\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\ncurl -H \"Authorization: Bearer abc123def456ghi789\" https://example.com\n",
     )?;
 
     let paths = test_paths(&home)?;
@@ -735,7 +735,10 @@ fn markdown_prose_survives_auth_scheme_detection_while_credentials_do_not()
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/auth.md"))?;
 
-    assert!(stored.contains("## Basic Usage"), "stored: {stored}");
+    for heading in ["## Basic Usage", "## Basic Overview", "## Basic Options"] {
+        assert!(stored.contains(heading), "missing {heading}: {stored}");
+    }
+    assert!(stored.contains("Basic Open"), "stored: {stored}");
     assert!(
         stored.contains("This is a basic example."),
         "stored: {stored}"
@@ -854,6 +857,50 @@ fn markdown_unterminated_pem_marker_keeps_the_rest_and_reports() -> Result<(), B
 }
 
 #[test]
+fn markdown_unterminated_pem_skips_the_following_base64_body() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/rules/body.md"),
+        &format!(
+            "# Partial\n\nBefore.\n{}\nMIIEfakekeymaterial1\nMIIEfakekeymaterial2\nAfter unterminated marker.\n",
+            pem_marker("BEGIN", "PRIVATE KEY")
+        ),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/body.md"))?;
+
+    assert!(stored.contains("Before."), "stored: {stored}");
+    assert!(
+        stored.contains("After unterminated marker."),
+        "stored: {stored}"
+    );
+    assert!(!stored.contains("BEGIN PRIVATE KEY"), "stored: {stored}");
+    assert!(!stored.contains("MIIEfakekeymaterial"), "stored: {stored}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unterminated PEM private key")
+                && warning.contains("skipped 2 base64 lines")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .skipped_secrets
+            .iter()
+            .any(|secret| secret.field_path == "line 4"),
+        "skipped secrets: {:?}",
+        report.skipped_secrets
+    );
+    Ok(())
+}
+
+#[test]
 fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_placeholders()
 -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
@@ -864,10 +911,16 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
          Json: {\"Authorization\":\"Bearer abc123def456ghi789\"}\n\
          Short basic: Authorization: Basic dXNlcjpwYXNz\n\
          Numeric: Authorization: Bearer 1234567890123456\n\
+         Backtick: `Bearer abc123def456ghi789`\n\
+         Quote: Authorization: 'Bearer abc123def456ghi789'\n\
+         Paren: (Bearer abc123def456ghi789)\n\
+         Html: <code>Authorization: Bearer abc123def456ghi789</code>\n\
          Placeholder angle: Authorization: Bearer <YOUR_ACCESS_TOKEN>\n\
          Placeholder dollar: Authorization: Bearer $API_KEY\n\
          Placeholder braces: Authorization: Bearer ${VAR}\n\
-         Identifier: Basic AuthenticationMiddleware\n",
+         Identifier: Basic AuthenticationMiddleware\n\
+         Underscored: Authorization: Bearer your_access_token_here\n\
+         Hyphenated: Authorization: Bearer your-api-token-goes-here\n",
     )?;
 
     let paths = test_paths(&home)?;
@@ -895,7 +948,15 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
         "stored: {stored}"
     );
     assert!(
-        report.skipped_secrets.len() >= 4,
+        stored.contains("Authorization: Bearer your_access_token_here"),
+        "stored: {stored}"
+    );
+    assert!(
+        stored.contains("Authorization: Bearer your-api-token-goes-here"),
+        "stored: {stored}"
+    );
+    assert!(
+        report.skipped_secrets.len() >= 8,
         "skipped secrets: {:?}",
         report.skipped_secrets
     );
@@ -905,7 +966,7 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
             .iter()
             .filter(|warning| warning.contains("dropped line"))
             .count()
-            >= 4,
+            >= 8,
         "warnings: {:?}",
         report.warnings
     );

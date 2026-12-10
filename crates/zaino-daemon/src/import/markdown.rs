@@ -466,11 +466,15 @@ fn sanitize_text_secrets(
                 } else {
                     pem_end_exhausted = true;
                     let mut body_start = index + 1;
-                    while body_start < lines.len() && is_pem_header_line(lines[body_start]) {
-                        body_start += 1;
-                    }
-                    if body_start < lines.len() && pem_content(lines[body_start]).is_empty() {
-                        body_start += 1;
+                    let has_headers = body_start < lines.len()
+                        && pem_content(lines[body_start]).starts_with("Proc-Type:");
+                    if has_headers {
+                        while body_start < lines.len() && is_pem_header_line(lines[body_start]) {
+                            body_start += 1;
+                        }
+                        if body_start < lines.len() && pem_content(lines[body_start]).is_empty() {
+                            body_start += 1;
+                        }
                     }
                     let mut body_end = body_start;
                     while body_end < lines.len() && is_pem_body_line(lines[body_end]) {
@@ -754,10 +758,30 @@ fn assignment_name_is_secret(name: &str) -> bool {
 }
 
 fn assignment_value_is_secret(value: &str) -> bool {
-    !is_placeholder_or_var(value)
+    value.len() >= 8
+        && !value.chars().all(|ch| ch.is_ascii_digit())
+        && !value.contains(['(', '[', '{'])
+        && !is_qualified_identifier(value)
+        && !is_placeholder_or_var(value)
         && !value.eq_ignore_ascii_case("Bearer")
         && !value.eq_ignore_ascii_case("Basic")
         && !is_placeholder_word(value)
+}
+
+fn is_qualified_identifier(value: &str) -> bool {
+    let mut parts = value.split('.');
+    let (Some(left), Some(right)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    parts.next().is_none()
+        && !left.is_empty()
+        && !right.is_empty()
+        && left
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && right
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn is_placeholder_word(value: &str) -> bool {

@@ -623,13 +623,13 @@ const SECRET_VALUE_PREFIXES: [&str; 33] = [
 
 const MAX_SECRET_TOKEN_BYTES: usize = 8 * 1024;
 
-fn has_known_secret_prefix(token: &str) -> bool {
+// `has_dot` says whether `token` contains a `.`. Callers track it so long tokens stay linear.
+fn has_known_secret_prefix(token: &str, has_dot: bool) -> bool {
     for prefix in SECRET_VALUE_PREFIXES {
         if token.starts_with(prefix)
             && token.len() >= 12
             && !is_only_var_refs(&token[prefix.len()..])
-            && (prefix != "eyJ"
-                || (token.bytes().take(256).any(|byte| byte == b'.') && is_jwt_shape(token)))
+            && (prefix != "eyJ" || (has_dot && is_jwt_shape(token)))
         {
             return true;
         }
@@ -647,9 +647,13 @@ pub fn is_secret_value_pattern(val: &str) -> bool {
     }
 
     let mut token_end = 0usize;
+    let mut next_dot = val.find('.');
     for (idx, _) in val.char_indices() {
         if idx >= token_end {
             token_end = idx + extract_value_token(&val[idx..]).len();
+        }
+        if next_dot.is_some_and(|dot| dot < idx) {
+            next_dot = val[idx..].find('.').map(|offset| idx + offset);
         }
         if !is_token_boundary(val, idx) {
             continue;
@@ -659,7 +663,8 @@ pub fn is_secret_value_pattern(val: &str) -> bool {
         while !val.is_char_boundary(capped_end) {
             capped_end -= 1;
         }
-        if has_known_secret_prefix(&val[idx..capped_end]) {
+        let has_dot = next_dot.is_some_and(|dot| dot < capped_end);
+        if has_known_secret_prefix(&val[idx..capped_end], has_dot) {
             return true;
         }
         if let Some(rest) = strip_auth_scheme_prefix(slice, "Bearer ")
@@ -751,7 +756,9 @@ fn has_secret_url_query_param(val: &str) -> bool {
                 if trimmed_val.is_empty() || is_only_var_refs(trimmed_val) {
                     continue;
                 }
-                if is_secret_key_name(param_name) || has_known_secret_prefix(trimmed_val) {
+                if is_secret_key_name(param_name)
+                    || has_known_secret_prefix(trimmed_val, trimmed_val.contains('.'))
+                {
                     return true;
                 }
             }

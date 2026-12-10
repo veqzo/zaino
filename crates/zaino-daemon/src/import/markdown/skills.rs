@@ -13,7 +13,6 @@ use super::super::{
 use super::{read_utf8, sanitize_markdown_secrets, sanitize_support_file_secrets};
 
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
-const PEM_END_PREFIX: &str = "-----END ";
 const PEM_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY-----";
 
 pub(super) fn import_skills(
@@ -225,13 +224,34 @@ fn sanitize_skill_support_bytes(
 }
 
 fn contains_pem_private_key_block(raw: &str) -> bool {
-    let Some(begin) = raw.find(PEM_BEGIN_PREFIX) else {
-        return false;
-    };
-    let after_begin = &raw[begin..];
-    let begin_line = after_begin.split('\n').next().unwrap_or(after_begin);
-    begin_line.contains(PEM_PRIVATE_KEY_SUFFIX)
-        && (after_begin.contains(PEM_END_PREFIX) || after_begin.contains("\\n"))
+    raw.match_indices(PEM_BEGIN_PREFIX).any(|(begin, _)| {
+        let after_begin = &raw[begin..];
+        let line = after_begin.split('\n').next().unwrap_or(after_begin);
+        line.contains(PEM_PRIVATE_KEY_SUFFIX)
+            && is_pem_marker_prefix(raw[..begin].rsplit('\n').next().unwrap_or(&raw[..begin]))
+    })
+}
+
+// A marker is a key when it starts the line value after quote, list, or assignment prefixes.
+fn is_pem_marker_prefix(prefix: &str) -> bool {
+    let mut rest = prefix.trim_start();
+    while let Some(after) = rest.strip_prefix('>') {
+        rest = after.trim_start();
+    }
+    if rest.starts_with(['-', '*', '+']) {
+        rest = rest[1..].trim_start();
+    } else {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 && rest[digits..].starts_with(". ") {
+            rest = rest[digits + 2..].trim_start();
+        }
+    }
+    let rest = rest.trim_end();
+    rest.is_empty()
+        || rest.ends_with(':')
+        || rest.ends_with('=')
+        || rest.ends_with('"')
+        || rest.ends_with('\'')
 }
 
 fn write_skill_dir(

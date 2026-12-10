@@ -461,6 +461,19 @@ fn preview_import(
     source: &Path,
     classified: Option<&NativeTargetKind>,
 ) -> Result<ImportPreview, JsonRpcError> {
+    let source_len = std::fs::metadata(source)
+        .map_err(|err| {
+            JsonRpcError::domain_error(format!(
+                "failed to inspect import source `{}`: {err}",
+                source.display()
+            ))
+        })?
+        .len();
+    if source_len > MAX_STORE_FILE_BYTES {
+        return Err(JsonRpcError::domain_error(format!(
+            "source file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"
+        )));
+    }
     let dir = tempfile::tempdir().map_err(|err| {
         JsonRpcError::domain_error(format!("failed to create import preview: {err}"))
     })?;
@@ -478,19 +491,6 @@ fn preview_import(
         preview_paths.store_root().as_path(),
         &preview_store_entries(classified),
     )?;
-    let source_len = std::fs::metadata(source)
-        .map_err(|err| {
-            JsonRpcError::domain_error(format!(
-                "failed to inspect import source `{}`: {err}",
-                source.display()
-            ))
-        })?
-        .len();
-    if source_len > MAX_STORE_FILE_BYTES {
-        return Err(JsonRpcError::domain_error(format!(
-            "source file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"
-        )));
-    }
     let source_bytes = std::fs::read(source).map_err(|err| {
         JsonRpcError::domain_error(format!(
             "failed to read import source `{}`: {err}",

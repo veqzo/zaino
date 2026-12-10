@@ -1299,3 +1299,170 @@ fn skill_files_over_max_store_size_are_skipped() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn skill_support_pem_after_certificate_is_skipped() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/pem-after-cert");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: pem-after-cert\n---\n\nSafe.\n",
+    )?;
+    let cert_begin = pem_marker("BEGIN", "CERTIFICATE");
+    let cert_end = pem_marker("END", "CERTIFICATE");
+    let key_begin = pem_marker("BEGIN", "PRIVATE KEY");
+    let key_end = pem_marker("END", "PRIVATE KEY");
+    write_fixture(
+        &skill_dir.join("references/bundle.txt"),
+        &format!(
+            "{cert_begin}\nMIIEfakecertificate\n{cert_end}\n\n{key_begin}\nMIIEfakekeymaterial\n{key_end}\n"
+        ),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let bundle = paths
+        .store_root()
+        .as_path()
+        .join("skills/pem-after-cert/references/bundle.txt");
+    assert!(!bundle.exists(), "private key file reached the Store");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_assignment_lookalikes_are_kept() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/assignment-lookalikes");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: assignment-lookalikes\n---\n\nSafe.\n",
+    )?;
+    let script =
+        "max_tokens=4096\nsession=requests.Session()\ncache_key=f\"{x}\"\nsort_key: name\n";
+    write_fixture(&skill_dir.join("scripts/config.py"), script)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/assignment-lookalikes/scripts/config.py"),
+    )?;
+
+    assert_eq!(stored, script, "lookalike assignments must not change");
+    assert!(
+        report.replaced_secrets.is_empty(),
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    assert!(
+        report.skipped_secrets.is_empty(),
+        "skipped: {:?}",
+        report.skipped_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_one_line_json_private_key_is_not_stored() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/gcp");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: gcp\n---\n\nSafe.\n",
+    )?;
+    let key_begin = pem_marker("BEGIN", "PRIVATE KEY");
+    let key_end = pem_marker("END", "PRIVATE KEY");
+    write_fixture(
+        &skill_dir.join("sa-key.json"),
+        &format!("{{\"private_key\": \"{key_begin}\\nMIIEfakekeymaterial\\n{key_end}\\n\"}}\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let key = paths.store_root().as_path().join("skills/gcp/sa-key.json");
+    assert!(!key.exists(), "one-line JSON private key reached the Store");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_unterminated_pem_keeps_a_prose_note_after_the_marker() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let begin = pem_marker("BEGIN", "PRIVATE KEY");
+    write_fixture(
+        &home.join(".claude/rules/note.md"),
+        &format!("# Partial\n\nBefore.\n{begin}\nNote: this prose line must stay.\nAfter.\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/note.md"))?;
+
+    assert!(
+        stored.contains("Note: this prose line must stay."),
+        "stored: {stored}"
+    );
+    assert!(stored.contains("After."), "stored: {stored}");
+    assert!(!stored.contains(&begin), "stored: {stored}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unterminated PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn long_jwt_header_is_detected() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let header = format!("eyJ{}", "A".repeat(300));
+    let jwt = format!("{header}.payload.signature");
+    write_fixture(
+        &home.join(".claude/rules/long-jwt.md"),
+        &format!("# JWT\n\n{jwt}\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/long-jwt.md"))?;
+
+    assert!(!stored.contains(&header), "stored: {stored:.120}");
+    assert!(!stored.contains("signature"), "stored: {stored:.120}");
+    assert!(
+        !report.warnings.is_empty(),
+        "expected a warning for the dropped JWT"
+    );
+    Ok(())
+}

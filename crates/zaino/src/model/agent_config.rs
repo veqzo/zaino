@@ -1,0 +1,475 @@
+//! Pure Agent config Files mode view model (`DESIGN.md` §4.8, §12, §7).
+
+pub mod cache;
+pub mod frontmatter;
+pub mod markdown;
+
+use std::sync::Arc;
+
+use zaino_protocol::{
+    ConfigAdoptParams, ConfigCategoryKind, ConfigListResult, ConfigRegenerateParams,
+    StoreEntrySummary,
+};
+
+use cache::{ParseCache, ParsedFile};
+
+/// One row in the Files mode file list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRow {
+    /// Store-relative POSIX path.
+    pub path: String,
+    /// Display name or stem.
+    pub name: String,
+    /// Store category.
+    pub category: ConfigCategoryKind,
+    /// `≈` token estimate when the entry is text-backed.
+    pub approx_tokens: Option<usize>,
+    /// Whether the generated native target has Drift.
+    pub drifted: bool,
+    /// Absolute native target path when one exists.
+    pub native_path: Option<String>,
+}
+
+impl FileRow {
+    /// Formats the `≈` token count for the list row, if known.
+    #[must_use]
+    pub fn token_label(&self) -> Option<String> {
+        self.approx_tokens.map(|tokens| format!("≈{tokens}"))
+    }
+}
+
+/// Detail payload shown for the selected Store file.
+#[derive(Debug, Clone)]
+pub struct FileDetail {
+    /// Selected row metadata.
+    pub row: FileRow,
+    /// Parsed frontmatter and Markdown.
+    pub parsed: Arc<ParsedFile>,
+}
+
+/// Load state for the file list or the detail pane.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LoadStatus {
+    /// Nothing requested yet.
+    #[default]
+    Idle,
+    /// Request in flight.
+    Loading,
+    /// Request failed with a user-facing reason.
+    Error(String),
+}
+
+/// Drift action in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesAction {
+    /// Overwrite the drifted native file from the Store.
+    Regenerate,
+    /// Adopt the native file into the Store.
+    Adopt,
+}
+
+/// Result message shown after a drift action.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ActionState {
+    /// Action currently running.
+    pub running: Option<FilesAction>,
+    /// Success message.
+    pub message: Option<String>,
+    /// Failure message.
+    pub error: Option<String>,
+}
+
+/// Pure Files mode model: file rows, selection, parsed detail, and drift actions.
+#[derive(Debug, Default)]
+pub struct FilesModel {
+    entries: Vec<FileRow>,
+    selected: Option<String>,
+    detail: Option<Arc<ParsedFile>>,
+    list_status: LoadStatus,
+    detail_status: LoadStatus,
+    action: ActionState,
+    cache: ParseCache,
+}
+
+impl FilesModel {
+    /// Creates an empty model.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the file list from a `config.list` result, keeping a still-valid selection.
+    pub fn set_entries(&mut self, result: ConfigListResult) {
+        let selected = self.selected.clone();
+        self.entries = result.entries.into_iter().map(FileRow::from).collect();
+        self.entries
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        self.entries.dedup_by(|left, right| left.path == right.path);
+        self.selected =
+            selected.filter(|path| self.entries.iter().any(|entry| &entry.path == path));
+        if self.selected.is_none() {
+            self.detail = None;
+        }
+    }
+
+    /// Replaces the list and selects the first row when nothing valid is selected.
+    ///
+    /// Returns the path that the detail pane should load, if any.
+    pub fn set_entries_and_pick(&mut self, result: ConfigListResult) -> Option<String> {
+        self.set_entries(result);
+        if self.selected.is_none() {
+            let first = self.entries.first()?.path.clone();
+            if !self.select(&first) {
+                return None;
+            }
+        }
+        self.selected.clone()
+    }
+
+    /// All file rows sorted by Store path.
+    #[must_use]
+    pub fn entries(&self) -> &[FileRow] {
+        &self.entries
+    }
+
+    /// Currently selected Store path.
+    #[must_use]
+    pub fn selected_path(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    /// Currently selected row, if the selection still exists.
+    #[must_use]
+    pub fn selected_row(&self) -> Option<&FileRow> {
+        let selected = self.selected.as_deref()?;
+        self.entries.iter().find(|entry| entry.path == selected)
+    }
+
+    /// Selects a Store path. Returns `false` when the path is not in the list.
+    pub fn select(&mut self, path: &str) -> bool {
+        if !self.entries.iter().any(|entry| entry.path == path) {
+            return false;
+        }
+        self.selected = Some(path.to_owned());
+        self.detail = None;
+        self.detail_status = LoadStatus::Loading;
+        self.action = ActionState::default();
+        true
+    }
+
+    /// Parses and caches detail content, returning the parsed file to render.
+    pub fn apply_content(&mut self, content: &str) -> Arc<ParsedFile> {
+        let parsed = self.cache.get_or_parse(content);
+        self.detail = Some(Arc::clone(&parsed));
+        self.detail_status = LoadStatus::Idle;
+        parsed
+    }
+
+    /// Stores an off-thread parse under `hash` and shows it in the detail pane.
+    pub fn apply_parsed(&mut self, hash: String, parsed: Arc<ParsedFile>) -> Arc<ParsedFile> {
+        let parsed = self.cache.insert(hash, parsed);
+        self.detail = Some(Arc::clone(&parsed));
+        self.detail_status = LoadStatus::Idle;
+        parsed
+    }
+
+    /// Detail parsed from the last [`Self::apply_content`] call.
+    #[must_use]
+    pub fn detail(&self) -> Option<FileDetail> {
+        Some(FileDetail {
+            row: self.selected_row()?.clone(),
+            parsed: Arc::clone(self.detail.as_ref()?),
+        })
+    }
+
+    /// Sets the file list load state.
+    pub fn set_list_status(&mut self, status: LoadStatus) {
+        self.list_status = status;
+    }
+
+    /// Sets the detail load state.
+    pub fn set_detail_status(&mut self, status: LoadStatus) {
+        self.detail_status = status;
+    }
+
+    /// File list load state.
+    #[must_use]
+    pub const fn list_status(&self) -> &LoadStatus {
+        &self.list_status
+    }
+
+    /// Detail load state.
+    #[must_use]
+    pub const fn detail_status(&self) -> &LoadStatus {
+        &self.detail_status
+    }
+
+    /// Error message when the file list failed to load.
+    #[must_use]
+    pub fn list_status_error(&self) -> Option<&str> {
+        match &self.list_status {
+            LoadStatus::Error(reason) => Some(reason),
+            LoadStatus::Idle | LoadStatus::Loading => None,
+        }
+    }
+
+    /// Error message when the detail pane failed to load.
+    #[must_use]
+    pub fn detail_status_error(&self) -> Option<&str> {
+        match &self.detail_status {
+            LoadStatus::Error(reason) => Some(reason),
+            LoadStatus::Idle | LoadStatus::Loading => None,
+        }
+    }
+
+    /// Number of drifted entries shown in the sidebar hint slot.
+    #[must_use]
+    pub fn drift_count(&self) -> usize {
+        self.entries.iter().filter(|entry| entry.drifted).count()
+    }
+
+    /// Current drift action state.
+    #[must_use]
+    pub const fn action(&self) -> &ActionState {
+        &self.action
+    }
+
+    /// Marks an action as running.
+    pub fn begin_action(&mut self, action: FilesAction) {
+        self.action = ActionState {
+            running: Some(action),
+            message: None,
+            error: None,
+        };
+    }
+
+    /// Records a successful action message.
+    pub fn finish_action(&mut self, message: impl Into<String>) {
+        self.action = ActionState {
+            running: None,
+            message: Some(message.into()),
+            error: None,
+        };
+    }
+
+    /// Records an action failure.
+    pub fn fail_action(&mut self, error: impl Into<String>) {
+        self.action = ActionState {
+            running: None,
+            message: None,
+            error: Some(error.into()),
+        };
+    }
+
+    /// Returns `config.regenerate` parameters that overwrite the selected drifted native file.
+    #[must_use]
+    pub fn regenerate_params(&self) -> Option<ConfigRegenerateParams> {
+        let row = self.selected_row()?;
+        if !row.drifted {
+            return None;
+        }
+        Some(ConfigRegenerateParams {
+            overwrite: row.native_path.iter().cloned().collect(),
+        })
+    }
+
+    /// Returns `config.adopt` parameters that pull the selected native file into the Store.
+    #[must_use]
+    pub fn adopt_params(&self) -> Option<ConfigAdoptParams> {
+        let row = self.selected_row()?;
+        let source_path = row.native_path.clone()?;
+        if !row.drifted {
+            return None;
+        }
+        Some(ConfigAdoptParams {
+            source_path,
+            store_path: row.path.clone(),
+            overwrite: true,
+        })
+    }
+
+    /// Returns the selected path that must reload after a `config.changed` notification.
+    ///
+    /// An empty path list means a full refresh, so the selected file reloads too. Native-only
+    /// paths do not match the Store path and leave the current detail alone until a list refresh
+    /// marks it clean.
+    #[must_use]
+    pub fn on_config_changed(&self, changed_paths: &[String]) -> Option<String> {
+        let selected = self.selected.as_deref()?;
+        if changed_paths.is_empty() || changed_paths.iter().any(|path| path == selected) {
+            Some(selected.to_owned())
+        } else {
+            None
+        }
+    }
+}
+
+impl From<StoreEntrySummary> for FileRow {
+    fn from(entry: StoreEntrySummary) -> Self {
+        Self {
+            path: entry.path,
+            name: entry.name,
+            category: entry.category,
+            approx_tokens: entry.approx_tokens,
+            drifted: entry.drifted,
+            native_path: entry.native_path,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zaino_protocol::{
+        ConfigAdoptParams, ConfigCategoryKind, ConfigListResult, ConfigRegenerateParams,
+        StoreEntrySummary,
+    };
+
+    use super::{FilesAction, FilesModel, LoadStatus};
+
+    fn entry(
+        path: &str,
+        category: ConfigCategoryKind,
+        tokens: Option<usize>,
+        drifted: bool,
+    ) -> StoreEntrySummary {
+        StoreEntrySummary {
+            path: path.to_owned(),
+            category,
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            approx_tokens: tokens,
+            drifted,
+            native_path: drifted.then(|| format!("/home/user/.claude/{path}")),
+        }
+    }
+
+    fn list(entries: Vec<StoreEntrySummary>) -> ConfigListResult {
+        ConfigListResult { entries }
+    }
+
+    #[test]
+    fn file_list_sorts_rows_and_exposes_drift_and_token_labels() {
+        let mut model = FilesModel::new();
+        model.set_entries(list(vec![
+            entry("skills/tdd.md", ConfigCategoryKind::Skills, Some(120), true),
+            entry("rules/style.md", ConfigCategoryKind::Rules, Some(42), false),
+        ]));
+
+        let paths: Vec<_> = model
+            .entries()
+            .iter()
+            .map(|row| row.path.as_str())
+            .collect();
+        assert_eq!(paths, ["rules/style.md", "skills/tdd.md"]);
+        assert_eq!(model.drift_count(), 1);
+        assert_eq!(model.entries()[0].token_label().as_deref(), Some("≈42"));
+        assert!(model.entries()[1].drifted);
+        assert_eq!(
+            model.entries()[1].native_path.as_deref(),
+            Some("/home/user/.claude/skills/tdd.md")
+        );
+    }
+
+    #[test]
+    fn refresh_keeps_a_valid_selection_and_drops_a_missing_one() {
+        let mut model = FilesModel::new();
+        model.set_entries_and_pick(list(vec![
+            entry("rules/a.md", ConfigCategoryKind::Rules, None, false),
+            entry("rules/b.md", ConfigCategoryKind::Rules, None, false),
+        ]));
+        assert_eq!(model.selected_path(), Some("rules/a.md"));
+        assert!(model.select("rules/b.md"));
+
+        model.set_entries_and_pick(list(vec![
+            entry("rules/b.md", ConfigCategoryKind::Rules, None, false),
+            entry("rules/c.md", ConfigCategoryKind::Rules, None, false),
+        ]));
+        assert_eq!(model.selected_path(), Some("rules/b.md"));
+
+        model.set_entries_and_pick(list(vec![entry(
+            "rules/c.md",
+            ConfigCategoryKind::Rules,
+            None,
+            false,
+        )]));
+        assert_eq!(model.selected_path(), Some("rules/c.md"));
+        assert!(!model.select("rules/missing.md"));
+    }
+
+    #[test]
+    fn drift_actions_build_rpc_params_only_for_drifted_rows() {
+        let mut model = FilesModel::new();
+        model.set_entries_and_pick(list(vec![
+            entry("rules/clean.md", ConfigCategoryKind::Rules, None, false),
+            entry("rules/drifted.md", ConfigCategoryKind::Rules, None, true),
+        ]));
+        assert!(model.regenerate_params().is_none());
+        assert!(model.adopt_params().is_none());
+
+        assert!(model.select("rules/drifted.md"));
+        assert_eq!(
+            model.regenerate_params(),
+            Some(ConfigRegenerateParams {
+                overwrite: vec!["/home/user/.claude/rules/drifted.md".to_owned()],
+            })
+        );
+        assert_eq!(
+            model.adopt_params(),
+            Some(ConfigAdoptParams {
+                source_path: "/home/user/.claude/rules/drifted.md".to_owned(),
+                store_path: "rules/drifted.md".to_owned(),
+                overwrite: true,
+            })
+        );
+    }
+
+    #[test]
+    fn config_changed_reloads_the_selected_store_path() {
+        let mut model = FilesModel::new();
+        model.set_entries_and_pick(list(vec![entry(
+            "rules/style.md",
+            ConfigCategoryKind::Rules,
+            None,
+            false,
+        )]));
+
+        assert_eq!(
+            model.on_config_changed(&["rules/style.md".to_owned()]),
+            Some("rules/style.md".to_owned())
+        );
+        assert_eq!(
+            model.on_config_changed(&[]),
+            Some("rules/style.md".to_owned())
+        );
+        assert_eq!(
+            model.on_config_changed(&["rules/other.md".to_owned()]),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_content_sets_detail_and_action_state_transitions() {
+        let mut model = FilesModel::new();
+        model.set_entries_and_pick(list(vec![entry(
+            "rules/style.md",
+            ConfigCategoryKind::Rules,
+            None,
+            false,
+        )]));
+        model.apply_content("---\nname: style\n---\n# Style\n");
+
+        let detail = model.detail().expect("detail expected");
+        assert_eq!(detail.row.path, "rules/style.md");
+        assert_eq!(detail.parsed.frontmatter.rows[0].key, "name");
+        assert_eq!(model.detail_status(), &LoadStatus::Idle);
+
+        model.begin_action(FilesAction::Regenerate);
+        assert_eq!(model.action().running, Some(FilesAction::Regenerate));
+        model.finish_action("Regenerated 1 file");
+        assert_eq!(
+            model.action().message.as_deref(),
+            Some("Regenerated 1 file")
+        );
+        model.fail_action("boom");
+        assert_eq!(model.action().error.as_deref(), Some("boom"));
+    }
+}

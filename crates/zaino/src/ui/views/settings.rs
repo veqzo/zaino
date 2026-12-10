@@ -19,6 +19,7 @@ use crate::model::{
     SettingsViewModel, client_settings_path,
 };
 use crate::theme::{colors, layout};
+use crate::ui::text_input::{select_all, take_selection, text_from_key_down};
 
 mod render;
 
@@ -456,6 +457,11 @@ impl SettingsPage {
         let Some(field) = self.focus.focused(window) else {
             return;
         };
+        if select_all(&event.keystroke, self.focus.handle(field), window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let key = event.keystroke.key.as_str();
         if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
             && !event.keystroke.modifiers.alt
@@ -469,6 +475,7 @@ impl SettingsPage {
         }
         match key {
             "escape" => {
+                take_selection(self.focus.handle(field), cx);
                 window.blur(cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -485,12 +492,16 @@ impl SettingsPage {
                 cx.notify();
             }
             "backspace" => {
-                self.model.backspace(field);
+                if take_selection(self.focus.handle(field), cx) {
+                    self.model.clear_text(field);
+                } else {
+                    self.model.backspace(field);
+                }
                 self.notify_text_edit(field, cx);
                 cx.stop_propagation();
             }
             _ => {
-                if let Some(text) = crate::ui::text_input::text_from_key_down(&event.keystroke) {
+                if let Some(text) = text_from_key_down(&event.keystroke) {
                     self.insert_text(field, text, cx);
                     cx.stop_propagation();
                 }
@@ -502,6 +513,9 @@ impl SettingsPage {
         let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
         if text.is_empty() {
             return;
+        }
+        if take_selection(self.focus.handle(field), cx) {
+            self.model.clear_text(field);
         }
         self.model.append_text(field, &text);
         self.notify_text_edit(field, cx);

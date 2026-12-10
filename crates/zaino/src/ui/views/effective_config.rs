@@ -30,7 +30,9 @@ use crate::ui::segmented::{
     SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, StackedBar, highlight_overlay,
     segment_fractions,
 };
-use crate::ui::text_input::{field_content, text_from_key_down};
+use crate::ui::text_input::{
+    field_content, focus_field, select_all, take_selection, text_from_key_down,
+};
 
 const HARNESS_WIDTHS: [f32; 2] = [104.0, 68.0];
 
@@ -399,6 +401,11 @@ impl EffectiveConfigView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if select_all(&event.keystroke, &self.dir_focus, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let key = event.keystroke.key.as_str();
         if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
             && !event.keystroke.modifiers.alt
@@ -446,6 +453,7 @@ impl EffectiveConfigView {
                 } else if self.model.suggestions_open() {
                     self.model.close_suggestions();
                 } else {
+                    take_selection(&self.dir_focus, cx);
                     window.blur(cx);
                 }
                 cx.stop_propagation();
@@ -453,7 +461,11 @@ impl EffectiveConfigView {
             }
             "backspace" => {
                 let mut dir = self.model.dir().to_owned();
-                dir.pop();
+                if take_selection(&self.dir_focus, cx) {
+                    dir.clear();
+                } else {
+                    dir.pop();
+                }
                 self.model.set_dir(dir);
                 self.model.open_suggestions();
                 cx.stop_propagation();
@@ -473,7 +485,12 @@ impl EffectiveConfigView {
         if text.is_empty() {
             return;
         }
-        self.model.set_dir(format!("{}{}", self.model.dir(), text));
+        let dir = if take_selection(&self.dir_focus, cx) {
+            text
+        } else {
+            format!("{}{}", self.model.dir(), text)
+        };
+        self.model.set_dir(dir);
         self.model.open_suggestions();
         cx.notify();
     }
@@ -541,8 +558,8 @@ impl EffectiveConfigView {
             .font_family(self.fonts.mono.clone())
             .text_size(px(12.0))
             .cursor_text()
-            .on_click(cx.listener(|view, _, window, cx| {
-                window.focus(&view.dir_focus, cx);
+            .on_click(cx.listener(|view, event, window, cx| {
+                focus_field(event, &view.dir_focus, window, cx);
                 view.model.open_suggestions();
                 cx.notify();
             }))

@@ -625,6 +625,15 @@ impl SkillPackagesViewModel {
         }
     }
 
+    pub(crate) fn clear_dialog_field(&mut self, field: fn(&mut AddPackageDialog) -> &mut String) {
+        if let Some(dialog) = self.add_dialog.as_mut()
+            && !field(dialog).is_empty()
+        {
+            field(dialog).clear();
+            self.reset_discovery_on_edit();
+        }
+    }
+
     /// Appends typed text to the dialog's repository field.
     pub fn append_dialog_repo(&mut self, text: &str) {
         self.reset_discovery_on_edit();

@@ -12,7 +12,7 @@ use crate::model::packages::{
 };
 use crate::theme::{colors, layout};
 use crate::ui::shell::ZainoShell;
-use crate::ui::text_input::field_content;
+use crate::ui::text_input::{field_content, focus_field};
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
 const DIALOG_WIDTH: f32 = 460.0;
@@ -712,8 +712,8 @@ fn render_text_field(
                 .font_family(fonts.mono.clone())
                 .text_size(px(12.0))
                 .cursor_text()
-                .on_click(cx.listener(move |_this, _, window, cx| {
-                    window.focus(&focus_for_click, cx);
+                .on_click(cx.listener(move |_this, event, window, cx| {
+                    focus_field(event, &focus_for_click, window, cx);
                     cx.notify();
                 }))
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {

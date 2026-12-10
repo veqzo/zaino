@@ -615,18 +615,19 @@ fn sanitize_text_secrets(
         let in_fence = match assignment_scope {
             AssignmentScope::AllLines => true,
             AssignmentScope::FencedCodeBlocks => {
+                let stripped = strip_blockquote_prefixes(line);
                 if let Some((fence_char, min_len)) = open_fence {
-                    if is_fence_close(line, fence_char, min_len) {
+                    if is_fence_close(stripped, fence_char, min_len) {
                         open_fence = None;
                         false
                     } else {
                         true
                     }
-                } else if let Some(fence) = parse_fence_open(line) {
+                } else if let Some(fence) = parse_fence_open(stripped) {
                     open_fence = Some(fence);
                     false
                 } else {
-                    false
+                    is_indented_code_line(stripped)
                 }
             }
         };
@@ -756,13 +757,36 @@ fn sanitize_text_secrets(
     Ok(out)
 }
 
-fn leading_spaces_up_to_three(line: &str) -> Option<&str> {
-    let spaces = line.bytes().take_while(|&b| b == b' ').count();
-    (spaces <= 3).then(|| &line[spaces..])
+fn strip_blockquote_prefixes(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            // In CommonMark, one optional space after `>` is part of the quote marker;
+            // remaining spaces belong to content indentation (e.g. `>     code`).
+            line = rest.strip_prefix(' ').unwrap_or(rest);
+        } else {
+            return line;
+        }
+    }
+}
+
+fn is_indented_code_line(stripped: &str) -> bool {
+    let mut col = 0usize;
+    for byte in stripped.bytes() {
+        match byte {
+            b' ' => col += 1,
+            b'\t' => col += 4 - (col % 4),
+            _ => break,
+        }
+        if col >= 4 {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
-    let rest = leading_spaces_up_to_three(line)?;
+    let rest = line.trim_start_matches([' ', '\t']);
     let first = *rest.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
@@ -779,9 +803,7 @@ fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
 }
 
 fn is_fence_close(line: &str, fence_char: u8, min_len: usize) -> bool {
-    let Some(rest) = leading_spaces_up_to_three(line) else {
-        return false;
-    };
+    let rest = line.trim_start_matches([' ', '\t']);
     let len = rest.bytes().take_while(|&b| b == fence_char).count();
     if len < min_len {
         return false;

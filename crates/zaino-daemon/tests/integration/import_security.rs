@@ -2336,3 +2336,62 @@ fn go_walrus_assignments_are_replaced_and_lookalikes_kept() -> Result<(), Box<dy
     assert_eq!(report.replaced_secrets.len(), 4, "stored:\n{stored}");
     Ok(())
 }
+
+#[test]
+fn markdown_indented_fences_blockquotes_and_indented_code_are_scanned()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let rule = concat!(
+        "# Nested and indented code\n\n",
+        "Prose outside:\n",
+        "export BAO_TOKEN=opaque_prose_keep_one\n",
+        "> export BAO_TOKEN=opaque_blockquote_prose_keep_two\n\n",
+        "    ```bash\n",
+        "    export API_KEY=opaque_indented_fence_three\n",
+        "    ```\n\n",
+        "> ```sh\n",
+        "> export BAO_TOKEN=opaque_bq_fence_four\n",
+        "> ```\n\n",
+        "> > ~~~env\n",
+        "> > SECRET_KEY=opaque_nested_bq_fence_five\n",
+        "> > ~~~\n\n",
+        "    DISCORD_TOKEN=opaque_indented_spaces_six\n",
+        "\tAUTH_TOKEN=opaque_indented_tab_seven\n",
+        ">     ACCESS_TOKEN=opaque_bq_indented_eight\n\n",
+        "    max_tokens = 4096\n",
+        "> > ```\n",
+        "> > CLIENT_SECRET=opaque_unclosed_bq_fence_nine\n",
+    );
+    write_fixture(&home.join(".claude/rules/codeblocks.md"), rule)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored =
+        fs::read_to_string(paths.store_root().as_path().join("rules/codeblocks.md"))?;
+
+    for kept in [
+        "export BAO_TOKEN=opaque_prose_keep_one",
+        "> export BAO_TOKEN=opaque_blockquote_prose_keep_two",
+        "    max_tokens = 4096",
+    ] {
+        assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
+    }
+    for secret in [
+        "opaque_indented_fence_three",
+        "opaque_bq_fence_four",
+        "opaque_nested_bq_fence_five",
+        "opaque_indented_spaces_six",
+        "opaque_indented_tab_seven",
+        "opaque_bq_indented_eight",
+        "opaque_unclosed_bq_fence_nine",
+    ] {
+        assert!(
+            !stored.contains(secret),
+            "must replace `{secret}` in:\n{stored}"
+        );
+    }
+    assert_eq!(report.replaced_secrets.len(), 7, "stored:\n{stored}");
+    Ok(())
+}

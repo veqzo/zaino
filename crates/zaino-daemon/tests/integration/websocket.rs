@@ -18,7 +18,7 @@ use zaino_daemon::{
     resolve_bind_addr, save_local_settings, start_server,
 };
 use zaino_protocol::{
-    INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
+    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
     METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
     METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
     METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_NOT_FOUND, METHOD_PACKAGES_ADD,
@@ -1843,6 +1843,63 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     .await
     .expect("regenerate relative");
     assert_eq!(relative_overwrite["error"]["code"], INVALID_PARAMS);
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_config_adopt_leaves_the_store_unchanged() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    let store_file = store.join("skills/demo/credentials.json");
+    let store_content = "{\"token\":\"store\"}\n";
+    std::fs::create_dir_all(store_file.parent().expect("skill parent")).expect("create skill dir");
+    std::fs::write(
+        store.join("skills/demo/SKILL.md"),
+        "---\nname: demo\n---\n# Demo\n",
+    )
+    .expect("write skill");
+    std::fs::write(&store_file, store_content).expect("write support file");
+
+    let regenerate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+    assert!(regenerate.get("error").is_none(), "{regenerate}");
+
+    let native = harness
+        .tmp
+        .path()
+        .join(".claude/skills/demo/credentials.json");
+    assert!(native.is_file(), "generated support file missing");
+    std::fs::write(&native, "{\"token\":\"drift\"}\n").expect("drift support file");
+
+    let adopt = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native.display().to_string(),
+            "store_path": "skills/demo/credentials.json"
+        })),
+    )
+    .await
+    .expect("adopt");
+    assert_eq!(adopt["error"]["code"], DOMAIN_ERROR);
+    assert!(
+        adopt["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("did not write the requested Store file")),
+        "adopt error: {adopt}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store_file).expect("read support file"),
+        store_content,
+        "failed Adopt must not change the Store"
+    );
 
     harness.handle.shutdown().await;
 }

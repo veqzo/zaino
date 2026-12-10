@@ -620,6 +620,25 @@ pub(super) fn write_store_file(
     Ok(())
 }
 
+pub(super) fn remove_store_file(
+    store_root: &Path,
+    path: &Path,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    refuse_store_symlinks(store_root, path)?;
+    match fs::remove_file(path) {
+        Ok(()) => {
+            report.removed_files.push(path.to_path_buf());
+            Ok(())
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ImportError::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 fn refuse_store_symlinks(store_root: &Path, target: &Path) -> Result<(), ImportError> {
     if fs::symlink_metadata(store_root).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(ImportError::SymlinkTarget {

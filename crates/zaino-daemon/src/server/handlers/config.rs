@@ -1108,7 +1108,7 @@ pub(super) async fn handle_config_regenerate(
 
 #[cfg(test)]
 mod tests {
-    use super::{ImportReport, preview_import, promote_import_preview};
+    use super::{ImportReport, changed_paths_from, preview_import, promote_import_preview};
     use crate::{DaemonPaths, PathOverrides};
     use zaino_harness::{FilePermissions, NativeTargetKind, classify_native_path};
 
@@ -1236,6 +1236,43 @@ mod tests {
         assert_eq!(
             failure.report.imported_files,
             Vec::<std::path::PathBuf>::new()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn promotion_write_failure_lists_only_written_paths() -> anyhow::Result<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let real = test_paths(tmp.path(), "real")?;
+        let preview = test_paths(tmp.path(), "preview")?;
+        let real_first = real.store_root().as_path().join("mcp/first.toml");
+        let preview_first = preview.store_root().as_path().join("mcp/first.toml");
+        let preview_second = preview.store_root().as_path().join("mcp/second.toml");
+        std::fs::create_dir_all(real_first.parent().expect("real parent"))?;
+        std::fs::create_dir_all(preview_first.parent().expect("preview parent"))?;
+        std::fs::write(&preview_first, "first")?;
+        std::fs::write(&preview_second, "second")?;
+        // A directory at the second target blocks the atomic rename for every user. It is
+        // created after the preview, so the preview itself cannot fail on it.
+        std::fs::create_dir(real.store_root().as_path().join("mcp/second.toml"))?;
+
+        let mut report = ImportReport::default();
+        for preview_file in [&preview_first, &preview_second] {
+            report.imported_files.push(preview_file.clone());
+            report
+                .imported_permissions
+                .insert(preview_file.clone(), FilePermissions::Default);
+        }
+        let source = tmp.path().join("source.json");
+        std::fs::write(&source, b"{}")?;
+        let failure = promote_import_preview(&real, &preview, &report, &source, b"{}")
+            .expect_err("second target is a directory");
+
+        assert_eq!(std::fs::read_to_string(&real_first)?, "first");
+        assert_eq!(failure.report.imported_files, vec![real_first]);
+        assert_eq!(
+            changed_paths_from(&real, &failure.report),
+            vec!["mcp/first.toml".to_owned()]
         );
         Ok(())
     }

@@ -2182,15 +2182,7 @@ async fn config_import_file_rejects_a_changed_path_that_was_never_confirmed() {
 }
 
 #[tokio::test]
-async fn partial_promotion_sends_config_changed_for_written_paths() {
-    struct RemoveTreeOnDrop(std::path::PathBuf);
-
-    impl Drop for RemoveTreeOnDrop {
-        fn drop(&mut self) {
-            drop(std::fs::remove_dir_all(&self.0));
-        }
-    }
-
+async fn config_import_file_adopt_failure_notifies_written_paths() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");
     let init = initialize_client(&mut ws, 1).await.expect("init");
@@ -2222,7 +2214,6 @@ async fn partial_promotion_sends_config_changed_for_written_paths() {
     // The preview uses its own data directory, so the Store writes already succeeded.
     let manifest_path = harness.paths.state_manifest_path();
     std::fs::create_dir(&manifest_path).expect("create manifest obstacle");
-    let _obstacle = RemoveTreeOnDrop(manifest_path);
 
     let response = send_rpc(
         &mut ws,

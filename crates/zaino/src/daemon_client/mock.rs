@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::broadcast;
 use zaino_protocol::{
@@ -12,6 +13,16 @@ use zaino_protocol::{
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
+
+#[derive(Debug, Clone)]
+enum MockSyncRun {
+    Ok(SyncRunResult),
+    Err {
+        code: i32,
+        message: String,
+        data: Option<serde_json::Value>,
+    },
+}
 
 /// Deterministic in-memory mock implementing [`DaemonClient`].
 #[derive(Debug)]
@@ -24,7 +35,15 @@ pub struct MockDaemonClient {
     regenerate_calls: Mutex<Vec<ConfigRegenerateParams>>,
     regenerate_result: Mutex<ConfigRegenerateResult>,
     sync_status: Mutex<SyncStatusResult>,
+    sync_run: Mutex<MockSyncRun>,
+    settings: Mutex<SettingsGetResult>,
+    last_settings_update: Mutex<Option<SettingsUpdateParams>>,
     fail_initialize: Mutex<Option<String>>,
+    restart_accepted: Mutex<bool>,
+    sync_status_calls: AtomicUsize,
+    sync_run_calls: AtomicUsize,
+    settings_update_calls: AtomicUsize,
+    restart_calls: AtomicUsize,
 }
 
 impl Default for MockDaemonClient {
@@ -72,7 +91,26 @@ impl MockDaemonClient {
                 behind: 0,
                 state: "uninitialized".to_owned(),
             }),
+            sync_run: Mutex::new(MockSyncRun::Ok(SyncRunResult {
+                committed: false,
+                rebased: false,
+                pushed: false,
+                generated_files: 0,
+                message: "mock sync complete".to_owned(),
+            })),
+            settings: Mutex::new(SettingsGetResult {
+                machine: Some("mock-machine".to_owned()),
+                remote: None,
+                search_roots: Vec::new(),
+                recent_directories: Vec::new(),
+            }),
+            last_settings_update: Mutex::new(None),
             fail_initialize: Mutex::new(None),
+            restart_accepted: Mutex::new(true),
+            sync_status_calls: AtomicUsize::new(0),
+            sync_run_calls: AtomicUsize::new(0),
+            settings_update_calls: AtomicUsize::new(0),
+            restart_calls: AtomicUsize::new(0),
         }
     }
 
@@ -117,6 +155,110 @@ impl MockDaemonClient {
         self.regenerate_calls
             .lock()
             .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    /// Replaces the payload returned by `sync.status`.
+    pub fn set_sync_status(&self, status: SyncStatusResult) {
+        if let Ok(mut guard) = self.sync_status.lock() {
+            *guard = status;
+        }
+    }
+
+    /// Replaces the successful payload returned by `sync.run`.
+    pub fn set_sync_run_ok(&self, result: SyncRunResult) {
+        if let Ok(mut guard) = self.sync_run.lock() {
+            *guard = MockSyncRun::Ok(result);
+        }
+    }
+
+    /// Makes `sync.run` return a JSON-RPC error with `code` and `message`.
+    pub fn fail_sync_run(&self, code: i32, message: impl Into<String>) {
+        if let Ok(mut guard) = self.sync_run.lock() {
+            *guard = MockSyncRun::Err {
+                code,
+                message: message.into(),
+                data: None,
+            };
+        }
+    }
+
+    /// Makes `sync.run` return the structured rebase-conflict error.
+    pub fn fail_sync_run_conflict(&self, files: &[&str]) {
+        if let Ok(mut guard) = self.sync_run.lock() {
+            *guard = MockSyncRun::Err {
+                code: zaino_protocol::SYNC_CONFLICT,
+                message: "sync aborted due to rebase conflict".to_owned(),
+                data: Some(serde_json::json!({ "files": files })),
+            };
+        }
+    }
+
+    /// Makes `sync.run` return the structured remote-unreachable error.
+    pub fn fail_sync_run_remote(&self, remote: &str, detail: &str) {
+        if let Ok(mut guard) = self.sync_run.lock() {
+            *guard = MockSyncRun::Err {
+                code: zaino_protocol::SYNC_REMOTE_UNREACHABLE,
+                message: "git remote is unreachable".to_owned(),
+                data: Some(serde_json::json!({
+                    "remote": remote,
+                    "detail": detail,
+                })),
+            };
+        }
+    }
+
+    /// Replaces the payload returned by `daemon.status`.
+    pub fn set_daemon_status(&self, status: DaemonStatusResult) {
+        if let Ok(mut guard) = self.status.lock() {
+            *guard = status;
+        }
+    }
+
+    /// Sets whether `daemon.restart` reports `accepted`.
+    pub fn set_restart_accepted(&self, accepted: bool) {
+        if let Ok(mut guard) = self.restart_accepted.lock() {
+            *guard = accepted;
+        }
+    }
+
+    /// Replaces the payload returned by `settings.get`.
+    pub fn set_settings(&self, settings: SettingsGetResult) {
+        if let Ok(mut guard) = self.settings.lock() {
+            *guard = settings;
+        }
+    }
+
+    /// Returns the last `settings.update` parameters, if any.
+    pub fn last_settings_update(&self) -> Option<SettingsUpdateParams> {
+        self.last_settings_update
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Returns the current Machine-local settings payload.
+    pub fn settings(&self) -> Option<SettingsGetResult> {
+        self.settings.lock().ok().map(|guard| guard.clone())
+    }
+
+    /// Returns how many times `sync.status` was called.
+    pub fn sync_status_count(&self) -> usize {
+        self.sync_status_calls.load(Ordering::SeqCst)
+    }
+
+    /// Returns how many times `sync.run` was called.
+    pub fn sync_run_count(&self) -> usize {
+        self.sync_run_calls.load(Ordering::SeqCst)
+    }
+
+    /// Returns how many times `settings.update` was called.
+    pub fn settings_update_count(&self) -> usize {
+        self.settings_update_calls.load(Ordering::SeqCst)
+    }
+
+    /// Returns how many times `daemon.restart` was called.
+    pub fn restart_count(&self) -> usize {
+        self.restart_calls.load(Ordering::SeqCst)
     }
 
     /// Emits a notification to all subscribers.
@@ -165,9 +307,15 @@ impl DaemonClient for MockDaemonClient {
 
     fn daemon_restart(&self) -> ClientFuture<'_, DaemonRestartResult> {
         Box::pin(async move {
+            self.restart_calls.fetch_add(1, Ordering::SeqCst);
+            let accepted = self.restart_accepted.lock().is_ok_and(|guard| *guard);
             Ok(DaemonRestartResult {
-                accepted: true,
-                message: "mock restart accepted".to_owned(),
+                accepted,
+                message: if accepted {
+                    "mock restart accepted".to_owned()
+                } else {
+                    "mock restart rejected".to_owned()
+                },
             })
         })
     }
@@ -240,6 +388,7 @@ impl DaemonClient for MockDaemonClient {
 
     fn sync_status(&self) -> ClientFuture<'_, SyncStatusResult> {
         Box::pin(async move {
+            self.sync_status_calls.fetch_add(1, Ordering::SeqCst);
             let guard = self
                 .sync_status
                 .lock()
@@ -252,35 +401,65 @@ impl DaemonClient for MockDaemonClient {
 
     fn sync_run(&self) -> ClientFuture<'_, SyncRunResult> {
         Box::pin(async move {
-            Ok(SyncRunResult {
-                committed: false,
-                rebased: false,
-                pushed: false,
-                generated_files: 0,
-                message: "mock sync complete".to_owned(),
-            })
+            self.sync_run_calls.fetch_add(1, Ordering::SeqCst);
+            let guard = self
+                .sync_run
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            match guard.clone() {
+                MockSyncRun::Ok(result) => Ok(result),
+                MockSyncRun::Err {
+                    code,
+                    message,
+                    data,
+                } => Err(DaemonClientError::Rpc {
+                    code,
+                    message,
+                    data,
+                }),
+            }
         })
     }
 
     fn settings_get(&self) -> ClientFuture<'_, SettingsGetResult> {
         Box::pin(async move {
-            Ok(SettingsGetResult {
-                machine: Some("mock-machine".to_owned()),
-                remote: None,
-                search_roots: Vec::new(),
-                recent_directories: Vec::new(),
-            })
+            let guard = self
+                .settings
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            Ok(guard.clone())
         })
     }
 
     fn settings_update(&self, params: SettingsUpdateParams) -> ClientFuture<'_, SettingsGetResult> {
         Box::pin(async move {
-            Ok(SettingsGetResult {
-                machine: params.machine.or_else(|| Some("mock-machine".to_owned())),
-                remote: params.remote.flatten(),
-                search_roots: params.search_roots.unwrap_or_default(),
-                recent_directories: params.recent_directories.unwrap_or_default(),
-            })
+            self.settings_update_calls.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut guard) = self.last_settings_update.lock() {
+                *guard = Some(params.clone());
+            }
+            let mut guard = self
+                .settings
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(machine) = params.machine {
+                guard.machine = Some(machine);
+            }
+            if let Some(remote) = params.remote {
+                guard.remote = remote;
+            }
+            if let Some(search_roots) = params.search_roots {
+                guard.search_roots = search_roots;
+            }
+            if let Some(recent_directories) = params.recent_directories {
+                guard.recent_directories = recent_directories;
+            }
+            Ok(guard.clone())
         })
     }
 

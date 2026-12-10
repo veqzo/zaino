@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
@@ -11,13 +12,19 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 use crate::assets::FontFamilies;
-use crate::daemon_client::DaemonClient;
+use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
 use crate::daemon_launcher::{DaemonLaunchConfig, ManagedDaemonProcess, connect_or_launch};
-use crate::model::{AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem};
+use crate::model::{
+    AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
+    SyncToast, SyncViewModel,
+};
 use crate::motion::Tween;
 use crate::theme::{colors, layout};
 use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::sidebar::{SidebarFocus, render_sidebar};
+use crate::ui::sync_row::SyncPulseRing;
+use crate::ui::views::SettingsPage;
+use crate::ui::views::settings::SettingsEvent;
 
 /// Root Phase 1 GPUI view owning shell state, daemon connection, and keyboard focus.
 pub struct ZainoShell {
@@ -32,17 +39,32 @@ pub struct ZainoShell {
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
     view_rise: Tween,
+    sync: SyncViewModel,
+    sync_pulse: gpui::Entity<SyncPulseRing>,
+    settings_page: gpui::Entity<SettingsPage>,
+    settings_subscription: Option<gpui::Subscription>,
+    ui_toast: Option<SyncToast>,
+    ui_toast_seq: u64,
+    restart_pending: bool,
 }
 
 impl ZainoShell {
     /// Creates the Phase 1 shell and starts connecting / auto-launching `zaino-daemon` in the background.
     pub fn new(tokio_rt: Arc<Runtime>, fonts: FontFamilies, cx: &mut Context<Self>) -> Self {
-        let files_view =
-            cx.new(|cx| AgentConfigFiles::new(Arc::clone(&tokio_rt), fonts.clone(), false, cx));
+        let settings_page = cx.new(|cx| SettingsPage::new(Arc::clone(&tokio_rt), cx));
+        let reduce_motion = settings_page.read(cx).reduce_motion();
+        cx.set_reduce_motion(reduce_motion);
+        let sync_pulse = cx.new(|_| SyncPulseRing::new());
+        let files_view = cx.new(|cx| {
+            AgentConfigFiles::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
+        });
         let mut shell = Self {
             tokio_rt,
             fonts,
-            state: ShellState::default(),
+            state: ShellState {
+                reduce_motion,
+                ..ShellState::default()
+            },
             connection: ConnectionState::Connecting,
             client: None,
             managed_daemon: None,
@@ -50,8 +72,32 @@ impl ZainoShell {
             sidebar_focus: SidebarFocus::new(cx),
             retry_focus: cx.focus_handle(),
             retry_focus_pending: false,
-            view_rise: Tween::settled(0.0, Duration::from_millis(180), false),
+            view_rise: Tween::settled(0.0, Duration::from_millis(180), reduce_motion),
+            sync: SyncViewModel::new(),
+            sync_pulse,
+            settings_page,
+            settings_subscription: None,
+            ui_toast: None,
+            ui_toast_seq: 0,
+            restart_pending: false,
         };
+        let subscription = cx.subscribe(
+            &shell.settings_page,
+            |shell, _page, event, cx| match event {
+                SettingsEvent::RestartAccepted => {
+                    if shell.connection.is_offline() {
+                        shell.retry_daemon(cx);
+                    } else {
+                        shell.restart_pending = true;
+                    }
+                    cx.notify();
+                }
+                SettingsEvent::Toast { text, is_error } => {
+                    shell.show_toast(text.clone(), *is_error, cx);
+                }
+            },
+        );
+        shell.settings_subscription = Some(subscription);
         shell.start_daemon_connection(cx);
         shell
     }
@@ -83,6 +129,12 @@ impl ZainoShell {
                         shell
                             .files_view
                             .update(cx, |view, cx| view.attach_client(&client, cx));
+                        if let Some(client) = shell.client.clone() {
+                            shell.settings_page.update(cx, |page, cx| {
+                                page.connect(client, cx);
+                            });
+                        }
+                        shell.load_sync_status(cx);
                         shell.listen_for_daemon_notifications(cx);
                     }
                     Err(reason) => {
@@ -110,11 +162,24 @@ impl ZainoShell {
                         let updated = this.update(cx, |shell, cx| {
                             let was_connected = shell.connection.is_connected();
                             shell.connection.apply_notification(&notification);
+                            shell.sync.apply_notification(&notification);
+                            if let DaemonNotification::SyncStatusChanged(changed) = &notification {
+                                let status = changed.status.clone();
+                                shell
+                                    .settings_page
+                                    .update(cx, |page, _cx| page.apply_sync_status(status));
+                            }
+                            shell.refresh_sync_state(cx);
                             if was_connected && shell.connection.is_offline() {
                                 shell.client = None;
-                                shell.retry_focus_pending = true;
-                                cx.notify();
+                                if shell.restart_pending {
+                                    shell.restart_pending = false;
+                                    shell.retry_daemon(cx);
+                                } else {
+                                    shell.retry_focus_pending = true;
+                                }
                             }
+                            cx.notify();
                         });
                         if updated.is_err() {
                             break;
@@ -126,6 +191,131 @@ impl ZainoShell {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
+        })
+        .detach();
+    }
+
+    fn refresh_sync_state(&mut self, cx: &mut Context<Self>) {
+        self.state.sync = self.sync.badge();
+        let syncing = matches!(self.state.sync, SyncBadge::Syncing);
+        self.sync_pulse
+            .update(cx, |pulse, cx| pulse.configure(syncing, cx));
+    }
+
+    fn load_sync_status(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let rt = Arc::clone(&self.tokio_rt);
+        let (tx, rx) = oneshot::channel();
+        rt.spawn(async move {
+            let status = client.sync_status().await;
+            drop(tx.send(status));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(status) = rx.await else {
+                drop(this.update(cx, |shell, cx| {
+                    let err = DaemonClientError::Transport {
+                        detail: "sync.status task stopped unexpectedly".to_owned(),
+                    };
+                    tracing::warn!(error = %err, "sync.status failed");
+                    shell.sync.record_failure(&err);
+                    shell.refresh_sync_state(cx);
+                    shell.schedule_toast_clear(cx);
+                    cx.notify();
+                }));
+                return;
+            };
+            drop(this.update(cx, |shell, cx| {
+                match status {
+                    Ok(status) => {
+                        shell.sync.apply_status(status);
+                        shell.refresh_sync_state(cx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "sync.status failed");
+                        shell.sync.record_failure(&err);
+                        shell.refresh_sync_state(cx);
+                        shell.schedule_toast_clear(cx);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn run_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.sync.begin_sync() {
+            return;
+        }
+        self.refresh_sync_state(cx);
+        let Some(client) = self.client.clone() else {
+            self.sync.finish_sync(Err(DaemonClientError::Transport {
+                detail: "Daemon is not connected".to_owned(),
+            }));
+            self.refresh_sync_state(cx);
+            self.schedule_toast_clear(cx);
+            cx.notify();
+            return;
+        };
+        let rt = Arc::clone(&self.tokio_rt);
+        let (tx, rx) = oneshot::channel();
+        rt.spawn(async move {
+            let result = client.sync_run().await;
+            drop(tx.send(result));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match rx.await {
+                Ok(result) => result,
+                Err(_) => Err(DaemonClientError::Transport {
+                    detail: "sync.run task stopped unexpectedly".to_owned(),
+                }),
+            };
+            drop(this.update(cx, |shell, cx| {
+                shell.sync.finish_sync(result);
+                shell.refresh_sync_state(cx);
+                shell.schedule_toast_clear(cx);
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        self.ui_toast_seq = self.ui_toast_seq.wrapping_add(1);
+        let id = self.ui_toast_seq;
+        self.ui_toast = Some(SyncToast {
+            text: text.into(),
+            is_error,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2200))
+                .await;
+            drop(this.update(cx, |shell, cx| {
+                if shell.ui_toast_seq == id {
+                    shell.ui_toast = None;
+                    cx.notify();
+                }
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn schedule_toast_clear(&mut self, cx: &mut Context<Self>) {
+        let toast_id = self.sync.toast_id();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2200))
+                .await;
+            drop(this.update(cx, |shell, cx| {
+                if shell.sync.toast_id() == toast_id {
+                    shell.sync.clear_toast();
+                    cx.notify();
+                }
+            }));
         })
         .detach();
     }
@@ -148,19 +338,20 @@ impl ZainoShell {
         cx: &mut Context<Self>,
     ) {
         let prev_route = self.state.route;
-        let should_sync = self.state.activate_sidebar_item(item);
+        if item == SidebarItem::SyncRow {
+            match self.sync.action() {
+                SyncAction::RunSync => self.run_sync(cx),
+                SyncAction::OpenSettings => self.state.navigate(NavRoute::Settings),
+                SyncAction::OpenConflictPopover => self.sync.toggle_conflict_popover(),
+                SyncAction::Ignore => {}
+            }
+        } else {
+            self.state.activate_sidebar_item(item);
+        }
         if self.state.route != prev_route {
             self.view_rise =
                 Tween::settled(8.0, Duration::from_millis(180), self.state.reduce_motion);
             self.view_rise.retarget(0.0);
-        }
-        if should_sync && let Some(client) = self.client.clone() {
-            let rt = Arc::clone(&self.tokio_rt);
-            rt.spawn(async move {
-                if let Err(err) = client.sync_run().await {
-                    tracing::warn!(error = %err, "sync.run failed");
-                }
-            });
         }
         cx.notify();
     }
@@ -200,7 +391,11 @@ impl ZainoShell {
                 }
             }
             "escape" => {
-                window.blur(cx);
+                if self.sync.is_popover_open() {
+                    self.sync.close_conflict_popover();
+                } else {
+                    window.blur(cx);
+                }
                 cx.notify();
             }
             _ => {}
@@ -283,6 +478,24 @@ impl ZainoShell {
                 ) {
                     return div().size_full().child(self.files_view.clone());
                 }
+                if self.state.route == NavRoute::Settings {
+                    return div()
+                        .flex_1()
+                        .h_full()
+                        .pt(px(layout::MAIN_PANEL_MARGIN))
+                        .pr(px(layout::MAIN_PANEL_MARGIN))
+                        .pb(px(layout::MAIN_PANEL_MARGIN))
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded(px(layout::PANEL_RADIUS))
+                                .border_1()
+                                .border_color(colors::BORDER_FAINT.to_hsla())
+                                .bg(colors::BG_SURFACE.to_hsla())
+                                .overflow_hidden()
+                                .child(self.settings_page.clone()),
+                        );
+                }
                 let (title, subtitle, subtitle_mono) = match self.state.route {
                     NavRoute::AgentConfig(AgentConfigMode::Files) => {
                         match &self.state.selected_store_file {
@@ -359,6 +572,103 @@ impl ZainoShell {
                     .child(content),
             )
     }
+    fn render_conflict_popover(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let files = self.sync.conflict_files().to_vec();
+        let mut card = div()
+            .id("sync-conflict-popover")
+            .absolute()
+            .left(px(12.0))
+            .bottom(px(48.0))
+            .w(px(320.0))
+            .p(px(12.0))
+            .rounded(px(11.0))
+            .border_1()
+            .border_color(colors::BORDER_POPOVER.to_hsla())
+            .bg(colors::BG_POPOVER.to_hsla())
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(colors::TEXT.to_hsla())
+                    .child("Sync stopped"),
+            );
+        for file in files {
+            card = card.child(
+                div()
+                    .font_family(self.fonts.mono.clone())
+                    .text_size(px(11.0))
+                    .text_color(colors::TEXT_2.to_hsla())
+                    .child(file),
+            );
+        }
+        card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pt(px(4.0))
+                .child(
+                    div()
+                        .id("sync-open-store")
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(colors::BORDER.to_hsla())
+                        .text_size(px(11.0))
+                        .text_color(colors::TEXT_2.to_hsla())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_page.update(cx, |page, page_cx| {
+                                page.open_store_in_editor(page_cx);
+                            });
+                            cx.notify();
+                        }))
+                        .child("Open Store in editor"),
+                )
+                .child(
+                    div()
+                        .id("sync-retry")
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .text_size(px(11.0))
+                        .text_color(colors::TEXT_2.to_hsla())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync.resolve_failure();
+                            this.run_sync(cx);
+                        }))
+                        .child("Retry sync"),
+                )
+                .child(
+                    div()
+                        .id("sync-close-popover")
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .text_size(px(11.0))
+                        .text_color(colors::TEXT_3.to_hsla())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync.close_conflict_popover();
+                            cx.notify();
+                        }))
+                        .child("Close"),
+                ),
+        )
+    }
 }
 
 impl Drop for ZainoShell {
@@ -380,27 +690,81 @@ impl Render for ZainoShell {
             });
         }
 
+        let reduce_motion = self.settings_page.read(cx).reduce_motion();
+        if self.state.reduce_motion != reduce_motion {
+            self.state.reduce_motion = reduce_motion;
+            self.view_rise.set_reduce_motion(reduce_motion);
+        }
+
         if !self.state.reduce_motion && self.view_rise.active() {
             window.request_animation_frame();
         }
 
         self.state.drift_count = self.files_view.read(cx).drift_count();
+        let editor_template = self.settings_page.read(cx).editor_template();
         self.files_view.update(cx, |view, _| {
             view.set_reduce_motion(self.state.reduce_motion);
+            view.set_editor_template(editor_template);
         });
 
         let sidebar = render_sidebar(
             &self.state,
             &self.sidebar_focus,
             self.connection.is_connected(),
+            &self.sync_pulse,
             window,
             cx,
             Self::activate_sidebar,
         );
         let main_panel = self.render_main_panel(window, cx);
+        let popover = if self.sync.is_popover_open() {
+            let card = self.render_conflict_popover(cx);
+            Some(
+                div()
+                    .id("sync-popover-scrim")
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sync.close_conflict_popover();
+                        cx.notify();
+                    }))
+                    .child(card),
+            )
+        } else {
+            None
+        };
+        let toast = self
+            .ui_toast
+            .as_ref()
+            .or_else(|| self.sync.toast())
+            .map(|toast| {
+                let color = if toast.is_error {
+                    colors::DANGER
+                } else {
+                    colors::SUCCESS
+                };
+                div()
+                    .absolute()
+                    .bottom(px(16.0))
+                    .right(px(16.0))
+                    .max_w(px(420.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(11.0))
+                    .border_1()
+                    .border_color(colors::BORDER_POPOVER.to_hsla())
+                    .bg(colors::BG_POPOVER.to_hsla())
+                    .text_size(px(12.0))
+                    .text_color(color.to_hsla())
+                    .child(toast.text.clone())
+            });
 
         div()
             .id("zaino-shell-root")
+            .relative()
             .size_full()
             .font_family(self.fonts.ui.clone())
             .bg(colors::BG_WINDOW.to_hsla())
@@ -410,5 +774,7 @@ impl Render for ZainoShell {
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(sidebar)
             .child(main_panel)
+            .when_some(popover, gpui::ParentElement::child)
+            .when_some(toast, gpui::ParentElement::child)
     }
 }

@@ -104,6 +104,8 @@ pub enum DaemonClientError {
         code: i32,
         /// JSON-RPC error message.
         message: String,
+        /// Optional structured error data.
+        data: Option<serde_json::Value>,
     },
     /// Daemon returned an unexpected response envelope (missing `result`).
     #[error("Daemon RPC `{method}` returned neither result nor error")]

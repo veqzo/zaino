@@ -414,6 +414,7 @@ fn handle_text_frame(
             Err(DaemonClientError::Rpc {
                 code: err.code,
                 message: err.message,
+                data: err.data,
             })
         } else if let Some(result) = resp.result {
             Ok(result)

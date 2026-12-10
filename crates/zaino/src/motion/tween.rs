@@ -54,6 +54,13 @@ impl Tween {
         self.active_at(Instant::now())
     }
 
+    /// Applies a new Reduce motion preference immediately.
+    ///
+    /// Turning it on jumps this tween to its target and stops it from requesting frames.
+    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        self.reduce_motion = reduce_motion;
+    }
+
     /// Retargets the tween toward `to` starting from its current value at `now`.
     pub fn retarget_at(&mut self, to: f32, now: Instant) {
         if (to - self.to).abs() <= f32::EPSILON {
@@ -118,6 +125,20 @@ mod tests {
         let dur = Duration::from_millis(220);
         let mut tween = Tween::settled(0.0, dur, true);
         tween.retarget_at(272.0, t0);
+
+        assert!(!tween.active_at(t0));
+        assert!((tween.value_at(t0) - 272.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn enabling_reduce_motion_mid_flight_jumps_to_the_end_state() {
+        let t0 = Instant::now();
+        let dur = Duration::from_millis(220);
+        let mut tween = Tween::settled(0.0, dur, false);
+        tween.retarget_at(272.0, t0);
+
+        assert!(tween.active_at(t0));
+        tween.set_reduce_motion(true);
 
         assert!(!tween.active_at(t0));
         assert!((tween.value_at(t0) - 272.0).abs() < 1e-4);

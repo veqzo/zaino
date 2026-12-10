@@ -35,7 +35,7 @@ sha2 = { version = "0.10", default-features = false, features = ["std"] }
 subtle = { version = "2.6", default-features = false }
 tempfile = "3.27"
 thiserror = { version = "2.0", default-features = false, features = ["std"] }
-tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util", "process"] }
 tokio-tungstenite = "0.26"
 tokio-util = { version = "0.7", default-features = false }
 toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse", "display"] }

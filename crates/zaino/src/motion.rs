@@ -2,6 +2,7 @@
 
 pub mod dither;
 pub mod pixel_bar;
+pub(crate) mod pulse;
 pub mod tween;
 
 pub use dither::{BAYER_4X4, DitherCell, lit_cells};

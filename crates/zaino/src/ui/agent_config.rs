@@ -15,6 +15,7 @@ use zaino_protocol::{ConfigCategoryKind, ConfigListParams, ConfigReadParams};
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonNotification};
+use crate::editor;
 use crate::model::agent_config::cache::{content_hash, parse_file};
 use crate::model::agent_config::frontmatter::FrontmatterView;
 use crate::model::agent_config::markdown::{InlineSpan, ListMarker, MarkdownBlock, MarkdownDoc};
@@ -33,6 +34,7 @@ pub struct AgentConfigFiles {
     pixel_bar: Entity<PixelBar>,
     notify_client: Option<Arc<dyn DaemonClient>>,
     editor_busy: bool,
+    editor_template: String,
     load_seq: u64,
 }
 
@@ -54,6 +56,7 @@ impl AgentConfigFiles {
             pixel_bar: cx.new(|_| PixelBar::new(reduce_motion)),
             notify_client: None,
             editor_busy: false,
+            editor_template: String::new(),
             load_seq: 0,
         }
     }
@@ -76,6 +79,13 @@ impl AgentConfigFiles {
     /// Updates the Reduce motion preference for the Regenerate pixel bar.
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         self.reduce_motion = reduce_motion;
+    }
+
+    /// Updates the external editor command template from Settings.
+    pub fn set_editor_template(&mut self, template: String) {
+        if template != self.editor_template {
+            self.editor_template = template;
+        }
     }
 
     /// Number of drifted files for the sidebar hint slot.
@@ -368,8 +378,11 @@ impl AgentConfigFiles {
         };
         self.editor_busy = true;
         let path = store_root.join(&row.path);
-        let runtime = Arc::clone(&self.runtime);
-        let task = runtime.spawn_blocking(move || open_in_editor(&path, None));
+        let template = self.editor_template.clone();
+        let path_string = path.display().to_string();
+        let task = self.runtime.spawn(async move {
+            editor::launch(&template, &path_string, None, None).map_err(|err| err.to_string())
+        });
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
@@ -1041,44 +1054,6 @@ fn render_inline(
 fn is_allowed_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
-}
-
-/// Thin seam for "Open in editor". #70 owns `crate::editor` and swaps this body at merge.
-pub(crate) fn open_in_editor(path: &std::path::Path, _line: Option<u32>) -> Result<(), String> {
-    use std::process::Command;
-    use std::time::{Duration, Instant};
-
-    const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
-    const POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .map_err(|_| "no external editor configured; set VISUAL or EDITOR".to_owned())?;
-    let mut child = Command::new(editor.trim())
-        .arg(path)
-        .spawn()
-        .map_err(|err| format!("failed to open `{}`: {err}", path.display()))?;
-
-    let deadline = Instant::now() + LAUNCH_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => {
-                return Err(format!(
-                    "`{}` exited with {status} while opening `{}`",
-                    editor.trim(),
-                    path.display()
-                ));
-            }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
-            Ok(None) => {
-                // The editor is running. Reap it in the background so no zombie remains.
-                std::thread::spawn(move || drop(child.wait()));
-                return Ok(());
-            }
-            Err(err) => return Err(format!("failed to wait for `{}`: {err}", editor.trim())),
-        }
-    }
 }
 
 fn section_label(label: &'static str) -> gpui::Div {

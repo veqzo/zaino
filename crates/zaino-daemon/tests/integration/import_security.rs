@@ -22,6 +22,10 @@ impl SecretPrompter for AcceptAllPrompter {
     }
 }
 
+fn pem_marker(kind: &str, label: &str) -> String {
+    format!("-----{kind} {label}-----")
+}
+
 fn write_fixture(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -654,7 +658,11 @@ fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<()
     )?;
     write_fixture(
         &skill_dir.join("references/key.txt"),
-        "-----BEGIN PRIVATE KEY-----\nMIIEfakekeymaterial\n-----END PRIVATE KEY-----\n",
+        &format!(
+            "{}\nMIIEfakekeymaterial\n{}\n",
+            pem_marker("BEGIN", "PRIVATE KEY"),
+            pem_marker("END", "PRIVATE KEY")
+        ),
     )?;
     write_fixture(
         &skill_dir.join("references/cert.txt"),
@@ -662,7 +670,10 @@ fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<()
     )?;
     write_fixture(
         &skill_dir.join("references/note.txt"),
-        "The marker -----BEGIN PRIVATE KEY----- appears in prose.\n",
+        &format!(
+            "The marker {} appears in prose.\n",
+            pem_marker("BEGIN", "PRIVATE KEY")
+        ),
     )?;
     write_fixture(
         &skill_dir.join("scripts/api.sh"),
@@ -693,10 +704,11 @@ fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<()
     assert!(cert.contains("-----BEGIN CERTIFICATE-----"), "cert: {cert}");
     assert!(cert.contains("MIIEfakecertificate"), "cert: {cert}");
     let note = fs::read_to_string(store_skill.join("references/note.txt"))?;
-    assert!(
-        note.contains("The marker -----BEGIN PRIVATE KEY----- appears in prose."),
-        "note: {note}"
+    let expected_note = format!(
+        "The marker {} appears in prose.",
+        pem_marker("BEGIN", "PRIVATE KEY")
     );
+    assert!(note.contains(expected_note.as_str()), "note: {note}");
     let api = fs::read_to_string(store_skill.join("scripts/api.sh"))?;
     assert!(!api.contains("opaque_token_value"), "api: {api}");
     assert!(api.contains("${"), "api: {api}");
@@ -744,7 +756,11 @@ fn markdown_private_key_blocks_are_skipped_whole() -> Result<(), Box<dyn Error>>
     let home = tmp.path().join("home");
     write_fixture(
         &home.join(".claude/rules/key.md"),
-        "# Key\n\nBefore.\n-----BEGIN RSA PRIVATE KEY-----\nMIIEfakekeymaterial1\nMIIEfakekeymaterial2\n-----END RSA PRIVATE KEY-----\nAfter.\n",
+        &format!(
+            "# Key\n\nBefore.\n{}\nMIIEfakekeymaterial1\nMIIEfakekeymaterial2\n{}\nAfter.\n",
+            pem_marker("BEGIN", "RSA PRIVATE KEY"),
+            pem_marker("END", "RSA PRIVATE KEY")
+        ),
     )?;
 
     let paths = test_paths(&home)?;

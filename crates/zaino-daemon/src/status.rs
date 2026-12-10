@@ -17,7 +17,7 @@ use zaino_harness::Harness;
 
 use crate::paths::DaemonPaths;
 
-use discovery::{discover_project_items, discover_unmanaged_items};
+use discovery::{discover_project_items, discover_unmanaged_items, managed_entry};
 use mcp_probe::McpSchemaCache;
 
 pub use mcp_probe::{LiveMcpProber, McpProbeTarget, McpProber};
@@ -842,7 +842,7 @@ fn native_skill_path(home_dir: &Path, harness: Harness, skill_name: &str) -> Pat
 }
 
 fn is_file_drifted(manifest: Option<&StateManifest>, target_path: &Path) -> bool {
-    let Some(entry) = manifest.and_then(|m| m.entries.get(target_path)) else {
+    let Some(entry) = managed_entry(manifest, target_path) else {
         return false;
     };
     let Ok(bytes) = std::fs::read(target_path) else {

@@ -6,8 +6,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
-use zaino_config::{StateManifest, estimate_tokens, parse_markdown_document};
+use zaino_config::{ManifestEntry, StateManifest, estimate_tokens, parse_markdown_document};
 use zaino_harness::Harness;
+
+use crate::paths::paths_lexically_equal;
 
 use super::mcp_probe::{McpProber, McpSchemaCache, probe_target_from_json};
 use super::{ConfigCategory, EffectiveConfigRow, ItemSource, LoadTiming, TokenEstimate};
@@ -121,9 +123,7 @@ fn discover_claude_home_leak(
     if !dot_claude.is_dir() {
         return;
     }
-    let is_managed = |path: &Path| -> bool {
-        manifest.is_some_and(|manifest| manifest.entries.contains_key(path))
-    };
+    let is_managed = |path: &Path| managed_entry(manifest, path).is_some();
     let leak_source = || ItemSource::Leak {
         reason: "Claude Code loads `~/.claude/` as a parent directory when running under `$HOME`."
             .to_owned(),
@@ -521,8 +521,7 @@ pub(crate) fn discover_unmanaged_items(
     cache_dirty: &mut bool,
 ) -> Vec<EffectiveConfigRow> {
     let mut rows = Vec::new();
-    let is_managed =
-        |path: &Path| -> bool { manifest.is_some_and(|m| m.entries.contains_key(path)) };
+    let is_managed = |path: &Path| managed_entry(manifest, path).is_some();
 
     match harness {
         Harness::Claude => {
@@ -587,7 +586,7 @@ pub(crate) fn discover_unmanaged_items(
             if let Some(content) = read_optional_string(&settings_path)
                 && let Some(tokens) = unmanaged_claude_settings_tokens(
                     &content,
-                    manifest.and_then(|m| m.entries.get(&settings_path)),
+                    managed_entry(manifest, &settings_path),
                 )
             {
                 rows.push(EffectiveConfigRow {
@@ -603,7 +602,7 @@ pub(crate) fn discover_unmanaged_items(
             let claude_json = home_dir.join(".claude.json");
             collect_unmanaged_mcp_entries(
                 &claude_json,
-                manifest.and_then(|m| m.entries.get(&claude_json)),
+                managed_entry(manifest, &claude_json),
                 cache,
                 prober,
                 cache_dirty,
@@ -685,7 +684,7 @@ pub(crate) fn discover_unmanaged_items(
             let mcp_json = root.join("mcp_config.json");
             collect_unmanaged_mcp_entries(
                 &mcp_json,
-                manifest.and_then(|m| m.entries.get(&mcp_json)),
+                managed_entry(manifest, &mcp_json),
                 cache,
                 prober,
                 cache_dirty,
@@ -695,6 +694,18 @@ pub(crate) fn discover_unmanaged_items(
     }
 
     rows
+}
+
+pub(super) fn managed_entry<'a>(
+    manifest: Option<&'a StateManifest>,
+    path: &Path,
+) -> Option<&'a ManifestEntry> {
+    let entries = &manifest?.entries;
+    entries.get(dunce::simplified(path)).or_else(|| {
+        entries
+            .iter()
+            .find_map(|(key, entry)| paths_lexically_equal(key, path).then_some(entry))
+    })
 }
 
 fn collect_unmanaged_mcp_entries(

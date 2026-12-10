@@ -2,5 +2,6 @@
 
 pub mod shell;
 pub mod sidebar;
+pub mod views;
 
 pub use shell::ZainoShell;

@@ -1,5 +1,7 @@
 //! Root Phase 1 GPUI window shell (`DESIGN.md` §3, §15.1).
 
+mod packages;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +16,7 @@ use tokio::sync::oneshot;
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
 use crate::daemon_launcher::{DaemonLaunchConfig, ManagedDaemonProcess, connect_or_launch};
+use crate::model::packages::SkillPackagesViewModel;
 use crate::model::{
     AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
     SyncToast, SyncViewModel,
@@ -27,6 +30,7 @@ use crate::ui::views::EffectiveConfigView;
 use crate::ui::views::SettingsPage;
 use crate::ui::views::effective_config::EffectiveEvent;
 use crate::ui::views::settings::SettingsEvent;
+use crate::ui::views::skill_packages::{self, SkillPackagesFocus};
 
 /// Root Phase 1 GPUI view owning shell state, daemon connection, and keyboard focus.
 pub struct ZainoShell {
@@ -39,6 +43,8 @@ pub struct ZainoShell {
     files_view: gpui::Entity<AgentConfigFiles>,
     effective_view: gpui::Entity<EffectiveConfigView>,
     sidebar_focus: SidebarFocus,
+    packages_focus: SkillPackagesFocus,
+    skill_packages: SkillPackagesViewModel,
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
     view_rise: Tween,
@@ -78,6 +84,8 @@ impl ZainoShell {
             files_view,
             effective_view,
             sidebar_focus: SidebarFocus::new(cx),
+            packages_focus: SkillPackagesFocus::new(cx),
+            skill_packages: SkillPackagesViewModel::new(),
             retry_focus: cx.focus_handle(),
             retry_focus_pending: false,
             view_rise: Tween::settled(0.0, Duration::from_millis(180), reduce_motion),
@@ -155,6 +163,9 @@ impl ZainoShell {
                         }
                         shell.load_sync_status(cx);
                         shell.listen_for_daemon_notifications(cx);
+                        if shell.state.route == NavRoute::SkillPackages {
+                            shell.reload_skill_packages(cx);
+                        }
                     }
                     Err(reason) => {
                         tracing::warn!(%reason, "zaino-daemon unavailable; entering offline state");
@@ -181,6 +192,11 @@ impl ZainoShell {
                         let updated = this.update(cx, |shell, cx| {
                             let was_connected = shell.connection.is_connected();
                             shell.connection.apply_notification(&notification);
+                            if was_connected
+                                && shell.skill_packages.apply_notification(&notification)
+                            {
+                                shell.reload_skill_packages(cx);
+                            }
                             shell.sync.apply_notification(&notification);
                             if let DaemonNotification::SyncStatusChanged(changed) = &notification {
                                 let status = changed.status.clone();
@@ -372,6 +388,9 @@ impl ZainoShell {
                 Tween::settled(8.0, Duration::from_millis(180), self.state.reduce_motion);
             self.view_rise.retarget(0.0);
         }
+        if item == SidebarItem::SkillPackages && self.connection.is_connected() {
+            self.reload_skill_packages(cx);
+        }
         cx.notify();
     }
 
@@ -475,6 +494,18 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.skill_packages.add_dialog.is_some() {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.skill_packages.close_add_dialog();
+                    cx.notify();
+                }
+                "enter" => self.packages_dialog_enter(cx),
+                _ => {}
+            }
+            return;
+        }
+
         match event.keystroke.key.as_str() {
             "down" => {
                 let next = self
@@ -580,6 +611,15 @@ impl ZainoShell {
                             .child("Retry"),
                     )
             }
+            ConnectionState::Connected { .. } if self.state.route == NavRoute::SkillPackages => {
+                skill_packages::render_skill_packages_page(
+                    &self.skill_packages,
+                    &self.fonts,
+                    &self.packages_focus,
+                    window,
+                    cx,
+                )
+            }
             ConnectionState::Connected {
                 daemon_version,
                 machine,
@@ -622,11 +662,7 @@ impl ZainoShell {
                         format!("Machine: {}", machine.as_deref().unwrap_or("unconfigured")),
                         false,
                     ),
-                    NavRoute::SkillPackages => (
-                        "Skill packages",
-                        "Manage vendored Skill packages from git repositories".to_owned(),
-                        false,
-                    ),
+                    NavRoute::SkillPackages => ("Skill packages", String::new(), false),
                     NavRoute::Settings => (
                         "Settings",
                         format!(

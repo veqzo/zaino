@@ -8,13 +8,22 @@ use tokio::sync::broadcast;
 use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigImportFileParams, ConfigImportFileResult,
     ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
-    ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult, DaemonStatusResult,
-    DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
-    EffectiveComputeResult, HarnessKind, InitializeResult, ProtocolVersion, SettingsGetResult,
-    SettingsUpdateParams, SyncRunResult, SyncStatusResult,
+    ConfigRegenerateResult, DOMAIN_ERROR, DaemonCapabilities, DaemonRestartResult,
+    DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
+    EffectiveComputeResult, HarnessKind, InitializeResult, PackagesAddParams, PackagesAddResult,
+    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
+    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
+    ProtocolVersion, SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SyncRunResult,
+    SyncStatusResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
+
+#[derive(Debug, Clone, PartialEq)]
+struct MockRpcError {
+    message: String,
+    data: Option<serde_json::Value>,
+}
 
 #[derive(Debug, Clone)]
 enum MockSyncRun {
@@ -46,6 +55,16 @@ pub struct MockDaemonClient {
     settings: Mutex<SettingsGetResult>,
     last_settings_update: Mutex<Option<SettingsUpdateParams>>,
     fail_initialize: Mutex<Option<String>>,
+    packages: Mutex<PackagesListResult>,
+    discover_result: Mutex<Result<PackagesDiscoverResult, String>>,
+    add_result: Mutex<PackagesAddResult>,
+    check_updates_result: Mutex<Result<PackagesCheckUpdatesResult, MockRpcError>>,
+    update_result: Mutex<Result<PackagesUpdateResult, MockRpcError>>,
+    remove_result: Mutex<Result<PackagesRemoveResult, MockRpcError>>,
+    add_calls: Mutex<Vec<PackagesAddParams>>,
+    update_calls: Mutex<Vec<PackagesUpdateParams>>,
+    remove_calls: Mutex<Vec<PackagesRemoveParams>>,
+    check_updates_calls: Mutex<usize>,
     restart_accepted: Mutex<bool>,
     sync_status_calls: AtomicUsize,
     sync_run_calls: AtomicUsize,
@@ -131,6 +150,34 @@ impl MockDaemonClient {
             }),
             last_settings_update: Mutex::new(None),
             fail_initialize: Mutex::new(None),
+            packages: Mutex::new(PackagesListResult {
+                packages: Vec::new(),
+            }),
+            discover_result: Mutex::new(Ok(PackagesDiscoverResult {
+                repo: String::new(),
+                commit: String::new(),
+                skills: Vec::new(),
+            })),
+            add_result: Mutex::new(PackagesAddResult {
+                name: String::new(),
+                commit: String::new(),
+                skills: Vec::new(),
+                notices_path: String::new(),
+            }),
+            check_updates_result: Mutex::new(Ok(PackagesCheckUpdatesResult {
+                packages: Vec::new(),
+            })),
+            update_result: Mutex::new(Ok(PackagesUpdateResult {
+                outcomes: Vec::new(),
+            })),
+            remove_result: Mutex::new(Ok(PackagesRemoveResult {
+                name: String::new(),
+                removed_skills: Vec::new(),
+            })),
+            add_calls: Mutex::new(Vec::new()),
+            update_calls: Mutex::new(Vec::new()),
+            remove_calls: Mutex::new(Vec::new()),
+            check_updates_calls: Mutex::new(0),
             restart_accepted: Mutex::new(true),
             sync_status_calls: AtomicUsize::new(0),
             sync_run_calls: AtomicUsize::new(0),
@@ -322,6 +369,111 @@ impl MockDaemonClient {
     /// Emits a notification to all subscribers.
     pub fn emit_notification(&self, notification: DaemonNotification) {
         drop(self.notifications.send(notification));
+    }
+
+    /// Replaces the `packages.list` result.
+    pub fn set_packages(&self, packages: PackagesListResult) {
+        if let Ok(mut guard) = self.packages.lock() {
+            *guard = packages;
+        }
+    }
+
+    /// Replaces the `config.list` skill entries used for token counts.
+    pub fn set_skill_entries(&self, entries: Vec<StoreEntrySummary>) {
+        if let Ok(mut guard) = self.config_entries.lock() {
+            guard.entries = entries;
+        }
+    }
+
+    /// Sets the next `packages.discover` result.
+    pub fn set_discover_result(&self, result: Result<PackagesDiscoverResult, String>) {
+        if let Ok(mut guard) = self.discover_result.lock() {
+            *guard = result;
+        }
+    }
+
+    /// Sets the next `packages.add` result.
+    pub fn set_add_result(&self, result: PackagesAddResult) {
+        if let Ok(mut guard) = self.add_result.lock() {
+            *guard = result;
+        }
+    }
+
+    /// Sets the next `packages.check_updates` result.
+    pub fn set_check_updates_result(&self, result: PackagesCheckUpdatesResult) {
+        if let Ok(mut guard) = self.check_updates_result.lock() {
+            *guard = Ok(result);
+        }
+    }
+
+    /// Sets the next `packages.check_updates` error.
+    pub fn set_check_updates_error(&self, message: impl Into<String>) {
+        if let Ok(mut guard) = self.check_updates_result.lock() {
+            *guard = Err(MockRpcError {
+                message: message.into(),
+                data: None,
+            });
+        }
+    }
+
+    /// Sets the next `packages.update` result.
+    pub fn set_update_result(&self, result: PackagesUpdateResult) {
+        if let Ok(mut guard) = self.update_result.lock() {
+            *guard = Ok(result);
+        }
+    }
+
+    /// Sets the next `packages.update` error with optional structured JSON-RPC data.
+    pub fn set_update_error(&self, message: impl Into<String>, data: Option<serde_json::Value>) {
+        if let Ok(mut guard) = self.update_result.lock() {
+            *guard = Err(MockRpcError {
+                message: message.into(),
+                data,
+            });
+        }
+    }
+
+    /// Sets the next `packages.remove` result.
+    pub fn set_remove_result(&self, result: PackagesRemoveResult) {
+        if let Ok(mut guard) = self.remove_result.lock() {
+            *guard = Ok(result);
+        }
+    }
+
+    /// Sets the next `packages.remove` error.
+    pub fn set_remove_error(&self, message: impl Into<String>) {
+        if let Ok(mut guard) = self.remove_result.lock() {
+            *guard = Err(MockRpcError {
+                message: message.into(),
+                data: None,
+            });
+        }
+    }
+
+    /// Returns the recorded `packages.add` calls.
+    pub fn add_calls(&self) -> Vec<PackagesAddParams> {
+        self.add_calls.lock().map_or_default(|guard| guard.clone())
+    }
+
+    /// Returns the recorded `packages.update` calls.
+    pub fn update_calls(&self) -> Vec<PackagesUpdateParams> {
+        self.update_calls
+            .lock()
+            .map_or_default(|guard| guard.clone())
+    }
+
+    /// Returns the recorded `packages.remove` calls.
+    pub fn remove_calls(&self) -> Vec<PackagesRemoveParams> {
+        self.remove_calls
+            .lock()
+            .map_or_default(|guard| guard.clone())
+    }
+
+    /// Returns how many `packages.check_updates` calls ran.
+    pub fn check_updates_calls(&self) -> usize {
+        self.check_updates_calls
+            .lock()
+            .map_or_default(|guard| *guard)
     }
 }
 
@@ -573,6 +725,127 @@ impl DaemonClient for MockDaemonClient {
                 guard.recent_directories = recent_directories;
             }
             Ok(guard.clone())
+        })
+    }
+
+    fn packages_list(&self) -> ClientFuture<'_, PackagesListResult> {
+        Box::pin(async move {
+            let guard = self
+                .packages
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            Ok(guard.clone())
+        })
+    }
+
+    fn packages_discover(
+        &self,
+        _params: PackagesDiscoverParams,
+    ) -> ClientFuture<'_, PackagesDiscoverResult> {
+        Box::pin(async move {
+            let guard = self
+                .discover_result
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            match guard.as_ref() {
+                Ok(result) => Ok(result.clone()),
+                Err(message) => Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.clone(),
+                    data: None,
+                }),
+            }
+        })
+    }
+
+    fn packages_add(&self, params: PackagesAddParams) -> ClientFuture<'_, PackagesAddResult> {
+        Box::pin(async move {
+            if let Ok(mut calls) = self.add_calls.lock() {
+                calls.push(params);
+            }
+            let guard = self
+                .add_result
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            Ok(guard.clone())
+        })
+    }
+
+    fn packages_check_updates(&self) -> ClientFuture<'_, PackagesCheckUpdatesResult> {
+        Box::pin(async move {
+            if let Ok(mut calls) = self.check_updates_calls.lock() {
+                *calls += 1;
+            }
+            let guard =
+                self.check_updates_result
+                    .lock()
+                    .map_err(|_| DaemonClientError::Transport {
+                        detail: "mock lock poisoned".to_owned(),
+                    })?;
+            match guard.as_ref() {
+                Ok(result) => Ok(result.clone()),
+                Err(err) => Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: err.message.clone(),
+                    data: err.data.clone(),
+                }),
+            }
+        })
+    }
+
+    fn packages_update(
+        &self,
+        params: PackagesUpdateParams,
+    ) -> ClientFuture<'_, PackagesUpdateResult> {
+        Box::pin(async move {
+            if let Ok(mut calls) = self.update_calls.lock() {
+                calls.push(params);
+            }
+            let guard = self
+                .update_result
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            match guard.as_ref() {
+                Ok(result) => Ok(result.clone()),
+                Err(err) => Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: err.message.clone(),
+                    data: err.data.clone(),
+                }),
+            }
+        })
+    }
+
+    fn packages_remove(
+        &self,
+        params: PackagesRemoveParams,
+    ) -> ClientFuture<'_, PackagesRemoveResult> {
+        Box::pin(async move {
+            if let Ok(mut calls) = self.remove_calls.lock() {
+                calls.push(params);
+            }
+            let guard = self
+                .remove_result
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            match guard.as_ref() {
+                Ok(result) => Ok(result.clone()),
+                Err(err) => Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: err.message.clone(),
+                    data: err.data.clone(),
+                }),
+            }
         })
     }
 

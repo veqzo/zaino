@@ -610,6 +610,33 @@ pub struct PackagesUpdateResult {
     pub outcomes: Vec<PackageUpdateOutcomeDto>,
 }
 
+/// Error kind for a `packages.update` merge conflict.
+pub const PACKAGE_UPDATE_MERGE_CONFLICT_KIND: &str = "merge_conflict";
+
+/// Structured JSON-RPC error data for a `packages.update` merge conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageUpdateConflictData {
+    /// Error kind marker; equals [`PACKAGE_UPDATE_MERGE_CONFLICT_KIND`] for merge conflicts.
+    pub kind: String,
+    /// Package names that hit conflicts.
+    #[serde(default)]
+    pub packages: Vec<String>,
+    /// Conflicting Store-relative paths.
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+}
+
+impl PackageUpdateConflictData {
+    /// Builds merge-conflict error data with the canonical kind marker.
+    pub fn merge_conflict(packages: Vec<String>, conflicts: Vec<String>) -> Self {
+        Self {
+            kind: PACKAGE_UPDATE_MERGE_CONFLICT_KIND.to_owned(),
+            packages,
+            conflicts,
+        }
+    }
+}
+
 /// Parameters for `packages.remove`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackagesRemoveParams {

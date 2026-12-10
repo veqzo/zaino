@@ -84,4 +84,9 @@ mod tests {
             }
         )));
     }
+
+    #[test]
+    fn key_without_a_character_is_a_shortcut() {
+        assert!(!is_text_keystroke(&key("down", None, Modifiers::default())));
+    }
 }

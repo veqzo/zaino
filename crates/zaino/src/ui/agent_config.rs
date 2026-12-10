@@ -393,8 +393,13 @@ impl AgentConfigFiles {
             cx.notify();
             return;
         };
+        let Some(path) = crate::ui::store_file_path(&store_root, &row.path) else {
+            self.model
+                .fail_action("Config file is not a Store-relative path");
+            cx.notify();
+            return;
+        };
         self.editor_busy = true;
-        let path = store_root.join(&row.path);
         let template = self.editor_template.clone();
         let path_string = path.display().to_string();
         let task = self.runtime.spawn(async move {

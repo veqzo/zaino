@@ -19,7 +19,8 @@ use crate::drift::{
 use crate::generate::{GenerateOptions, load_manifest, run_generate_with_options};
 use crate::import::{
     ImportReport, ImportSource, MAX_STORE_FILE_BYTES, NonInteractiveSecretPrompter, OverwriteMode,
-    import_path_with_source, refuse_store_symlinks, remove_store_file, write_store_file,
+    import_path_with_source, read_bounded_bytes, refuse_store_symlinks, remove_store_file,
+    write_store_file,
 };
 use crate::paths::{DaemonPaths, paths_lexically_equal};
 
@@ -206,13 +207,17 @@ pub(super) async fn handle_config_read(
                 parsed.path
             )));
         }
-        if meta.len() > MAX_STORE_FILE_BYTES {
-            return Err(JsonRpcError::domain_error(format!(
-                "`{}` exceeds maximum file size of {MAX_STORE_FILE_BYTES} bytes",
-                parsed.path
-            )));
-        }
-        let content = std::fs::read_to_string(&target).map_err(|err| {
+        let bytes = read_bounded_bytes(&target, MAX_STORE_FILE_BYTES)
+            .map_err(|err| {
+                JsonRpcError::domain_error(format!("failed to read `{}`: {err}", parsed.path))
+            })?
+            .ok_or_else(|| {
+                JsonRpcError::domain_error(format!(
+                    "`{}` exceeds maximum file size of {MAX_STORE_FILE_BYTES} bytes",
+                    parsed.path
+                ))
+            })?;
+        let content = String::from_utf8(bytes).map_err(|err| {
             JsonRpcError::domain_error(format!("failed to read `{}`: {err}", parsed.path))
         })?;
         Ok(ConfigReadResult {
@@ -461,19 +466,18 @@ fn preview_import(
     source: &Path,
     classified: Option<&NativeTargetKind>,
 ) -> Result<ImportPreview, JsonRpcError> {
-    let source_len = std::fs::metadata(source)
+    let source_bytes = read_bounded_bytes(source, MAX_STORE_FILE_BYTES)
         .map_err(|err| {
             JsonRpcError::domain_error(format!(
-                "failed to inspect import source `{}`: {err}",
+                "failed to read import source `{}`: {err}",
                 source.display()
             ))
         })?
-        .len();
-    if source_len > MAX_STORE_FILE_BYTES {
-        return Err(JsonRpcError::domain_error(format!(
-            "source file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"
-        )));
-    }
+        .ok_or_else(|| {
+            JsonRpcError::domain_error(format!(
+                "source file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"
+            ))
+        })?;
     let dir = tempfile::tempdir().map_err(|err| {
         JsonRpcError::domain_error(format!("failed to create import preview: {err}"))
     })?;
@@ -491,12 +495,6 @@ fn preview_import(
         preview_paths.store_root().as_path(),
         &preview_store_entries(classified),
     )?;
-    let source_bytes = std::fs::read(source).map_err(|err| {
-        JsonRpcError::domain_error(format!(
-            "failed to read import source `{}`: {err}",
-            source.display()
-        ))
-    })?;
     let mut prompter = NonInteractiveSecretPrompter;
     let report = import_path_with_source(
         &preview_paths,

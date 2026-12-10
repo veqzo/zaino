@@ -1224,17 +1224,19 @@ fn markdown_unterminated_encrypted_pem_skips_headers_and_body() -> Result<(), Bo
 fn long_no_whitespace_token_is_scanned_in_linear_time() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
-    let mut token = String::with_capacity(MAX_FRAME_SIZE_BYTES);
-    while token.len() + 4 <= MAX_FRAME_SIZE_BYTES {
+    let prefix = "# Long\n\n";
+    let suffix = "\n";
+    let token_len = MAX_FRAME_SIZE_BYTES - prefix.len() - suffix.len();
+    let mut token = String::with_capacity(token_len);
+    while token.len() + 4 <= token_len {
         token.push_str("eyJ-");
     }
-    while token.len() < MAX_FRAME_SIZE_BYTES {
+    while token.len() < token_len {
         token.push('A');
     }
-    write_fixture(
-        &home.join(".claude/rules/long.md"),
-        &format!("# Long\n\n{token}\n"),
-    )?;
+    let content = format!("{prefix}{token}{suffix}");
+    assert_eq!(content.len(), MAX_FRAME_SIZE_BYTES);
+    write_fixture(&home.join(".claude/rules/long.md"), &content)?;
 
     let paths = test_paths(&home)?;
     let mut prompter = NonInteractiveSecretPrompter;
@@ -1930,6 +1932,297 @@ fn skill_support_spaced_and_json_lookalikes_are_kept() -> Result<(), Box<dyn Err
         report.skipped_secrets.is_empty(),
         "skipped: {:?}",
         report.skipped_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_fenced_assignments_are_replaced_and_prose_kept() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let rule = concat!(
+        "# Rule\n\n",
+        "Prose outside fence:\n",
+        "export BAO_TOKEN=opaque_prose_token_one\n",
+        "API_KEY = \"opaque_prose_key_two\"\n\n",
+        "```bash\n",
+        "export BAO_TOKEN=opaque_fence_token_three\n",
+        "max_tokens = 4096\n",
+        "```\n\n",
+        "   ~~~python\n",
+        "API_KEY = \"opaque_tilde_fence_four\"\n",
+        "~~~\n\n",
+        "```\n",
+        "DISCORD_TOKEN=opaque_unclosed_fence_five\n",
+    );
+    write_fixture(&home.join(".claude/rules/fenced.md"), rule)?;
+    write_fixture(
+        &home.join(".claude/skills/fenced-skill/SKILL.md"),
+        "---\nname: fenced-skill\n---\n\n```sh\nexport BAO_TOKEN=opaque_skill_fence_six\n```\n",
+    )?;
+    write_fixture(
+        &home.join(".claude/commands/fenced-cmd.md"),
+        "Run:\n\n~~~\nAPI_KEY = \"opaque_cmd_fence_seven\"\n~~~\n",
+    )?;
+    write_fixture(
+        &home.join(".claude/agents/fenced-agent.md"),
+        "Agent:\n\n```env\nSECRET_KEY=opaque_agent_fence_eight\n```\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let stored_rule = fs::read_to_string(paths.store_root().as_path().join("rules/fenced.md"))?;
+    let stored_skill = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/fenced-skill/SKILL.md"),
+    )?;
+    let stored_cmd =
+        fs::read_to_string(paths.store_root().as_path().join("commands/fenced-cmd.md"))?;
+    let stored_agent =
+        fs::read_to_string(paths.store_root().as_path().join("agents/fenced-agent.md"))?;
+
+    assert!(
+        stored_rule.contains("export BAO_TOKEN=opaque_prose_token_one"),
+        "prose line must remain unchanged: {stored_rule}"
+    );
+    assert!(
+        stored_rule.contains("API_KEY = \"opaque_prose_key_two\""),
+        "prose line must remain unchanged: {stored_rule}"
+    );
+    assert!(
+        stored_rule.contains("max_tokens = 4096"),
+        "lookalike in fence must be kept: {stored_rule}"
+    );
+    for secret in [
+        "opaque_fence_token_three",
+        "opaque_tilde_fence_four",
+        "opaque_unclosed_fence_five",
+    ] {
+        assert!(!stored_rule.contains(secret), "stored_rule: {stored_rule}");
+    }
+    assert!(
+        !stored_skill.contains("opaque_skill_fence_six"),
+        "stored_skill: {stored_skill}"
+    );
+    assert!(
+        !stored_cmd.contains("opaque_cmd_fence_seven"),
+        "stored_cmd: {stored_cmd}"
+    );
+    assert!(
+        !stored_agent.contains("opaque_agent_fence_eight"),
+        "stored_agent: {stored_agent}"
+    );
+    assert_eq!(report.replaced_secrets.len(), 6);
+    Ok(())
+}
+
+#[test]
+fn pgp_private_key_blocks_are_skipped_in_support_and_dropped_in_markdown()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let pgp_begin = pem_marker("BEGIN", "PGP PRIVATE KEY BLOCK");
+    let pgp_end = pem_marker("END", "PGP PRIVATE KEY BLOCK");
+
+    let skill_dir = home.join(".claude/skills/pgp-skill");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: pgp-skill\n---\n\nSafe.\n",
+    )?;
+    let support_key = format!(
+        "{pgp_begin}\nVersion: GnuPG v2\nComment: test key\nHash: SHA256\nCharset: UTF-8\nMessageID: <id@example>\n\nlQOYBGPgpBodyLineOneBase64Data123456\nabcd1234\n=wxyz\n{pgp_end}\n"
+    );
+    write_fixture(&skill_dir.join("keys/signing.asc"), &support_key)?;
+
+    let terminated_rule = format!(
+        "# Terminated PGP\n\nBefore.\n{pgp_begin}\nVersion: GnuPG v2\n\nlQOYBGPgpBodyLineOneBase64Data123456\n=wxyz\n{pgp_end}\nAfter.\n"
+    );
+    write_fixture(&home.join(".claude/rules/pgp-term.md"), &terminated_rule)?;
+
+    let unterminated_rule = format!(
+        "# Unterminated PGP\n\nBefore.\n{pgp_begin}\nVersion: GnuPG v2\nComment: test\nHash: SHA256\nCharset: UTF-8\nMessageID: <id@example>\n\nlQOYBGPgpUnterminatedBodyLine123456\nshorttail\n=abcd\nAfter.\n"
+    );
+    write_fixture(
+        &home.join(".claude/rules/pgp-unterm.md"),
+        &unterminated_rule,
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    assert!(
+        !paths
+            .store_root()
+            .as_path()
+            .join("skills/pgp-skill/keys/signing.asc")
+            .exists(),
+        "PGP private key support file must be skipped"
+    );
+
+    let stored_term = fs::read_to_string(paths.store_root().as_path().join("rules/pgp-term.md"))?;
+    assert!(
+        stored_term.contains("Before."),
+        "stored_term: {stored_term}"
+    );
+    assert!(stored_term.contains("After."), "stored_term: {stored_term}");
+    assert!(
+        !stored_term.contains("lQOYBGPgpBodyLineOneBase64Data123456"),
+        "stored_term: {stored_term}"
+    );
+    assert!(!stored_term.contains("=wxyz"), "stored_term: {stored_term}");
+
+    let stored_unterm =
+        fs::read_to_string(paths.store_root().as_path().join("rules/pgp-unterm.md"))?;
+    assert!(
+        stored_unterm.contains("Before."),
+        "stored_unterm: {stored_unterm}"
+    );
+    assert!(
+        stored_unterm.contains("After."),
+        "stored_unterm: {stored_unterm}"
+    );
+    for leaked in [
+        "Version: GnuPG v2",
+        "Comment: test",
+        "Hash: SHA256",
+        "Charset: UTF-8",
+        "MessageID:",
+        "lQOYBGPgpUnterminatedBodyLine123456",
+        "shorttail",
+        "=abcd",
+    ] {
+        assert!(
+            !stored_unterm.contains(leaked),
+            "leaked `{leaked}` in stored_unterm: {stored_unterm}"
+        );
+    }
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("skipped PEM private key skill support file")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn repeated_begin_markers_and_inline_assignments_are_scanned_in_linear_time()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/linear-scan");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: linear-scan\n---\n\nSafe.\n",
+    )?;
+
+    let begin_prefix = format!("{} ", "-----BEGIN");
+    let mut repeated_begins = String::with_capacity(MAX_FRAME_SIZE_BYTES);
+    while repeated_begins.len() + begin_prefix.len() <= MAX_FRAME_SIZE_BYTES {
+        repeated_begins.push_str(&begin_prefix);
+    }
+    write_fixture(&skill_dir.join("scripts/begins.txt"), &repeated_begins)?;
+
+    let mut repeated_assigns = String::with_capacity(MAX_FRAME_SIZE_BYTES);
+    let mut idx = 0usize;
+    while repeated_assigns.len() + 16 <= MAX_FRAME_SIZE_BYTES {
+        use std::fmt::Write as _;
+        write!(repeated_assigns, "k{idx}=\"v{idx},")?;
+        idx += 1;
+    }
+    write_fixture(&skill_dir.join("scripts/assigns.txt"), &repeated_assigns)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let started = Instant::now();
+    let report = run_import(&paths, &mut prompter)?;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "1 MiB repeated marker/assignment scan took {elapsed:?}"
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert!(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/linear-scan/scripts/begins.txt")
+            .exists()
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_rule_over_max_store_file_bytes_is_skipped_with_warning() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let oversized_rule = home.join(".claude/rules/too-big.md");
+    write_fixture(&oversized_rule, &"A".repeat(MAX_FRAME_SIZE_BYTES + 1))?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    assert!(
+        !paths
+            .store_root()
+            .as_path()
+            .join("rules/too-big.md")
+            .exists(),
+        "oversized rule must not be written to Store"
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("skipped oversized file:")
+                && warning.contains("too-big.md")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_yaml_pem_marker_followed_by_version_is_imported() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/yaml-version");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: yaml-version\n---\n\nSafe.\n",
+    )?;
+    let rsa_begin = pem_marker("BEGIN", "RSA PRIVATE KEY");
+    let rule = format!("pattern: \"{rsa_begin}\"\nVersion: 2\n");
+    write_fixture(&skill_dir.join("rules/scanner.yaml"), &rule)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/yaml-version/rules/scanner.yaml"),
+    )?;
+
+    assert_eq!(stored, rule, "YAML rule with Version: 2 must be imported");
+    assert!(
+        report.warnings.is_empty(),
+        "warnings: {:?}",
+        report.warnings
     );
     Ok(())
 }

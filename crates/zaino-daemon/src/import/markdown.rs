@@ -13,8 +13,9 @@ use zaino_config::{
 use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
 
 use super::{
-    ImportError, ImportReport, OverwriteMode, ReplacedSecret, SecretCandidate, SecretDecision,
-    SecretPrompter, SkippedSecret, write_store_file,
+    ImportError, ImportReport, MAX_STORE_FILE_BYTES, OverwriteMode, ReplacedSecret,
+    SecretCandidate, SecretDecision, SecretPrompter, SkippedSecret, read_bounded_bytes,
+    write_store_file,
 };
 pub(super) use skills::import_single_skill_file;
 use skills::import_skills;
@@ -22,6 +23,13 @@ use skills::import_skills;
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
 const PEM_END_PREFIX: &str = "-----END ";
 const PEM_PRIVATE_KEY_WORD: &str = "PRIVATE KEY";
+const PEM_PGP_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY BLOCK-----";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyArmorKind {
+    Pem,
+    Pgp,
+}
 
 pub(super) fn import_all_markdown(
     home_dir: &Path,
@@ -48,12 +56,20 @@ fn import_root_rules(
     let claude_path = home_dir.join(".claude").join("CLAUDE.md");
     let agy_path = home_dir.join(".gemini").join("config").join("AGENTS.md");
 
-    let claude_raw = read_optional_utf8(&claude_path)?
-        .map(|raw| sanitize_markdown_secrets(&claude_path, &raw, prompter, report))
-        .transpose()?;
-    let agy_raw = read_optional_utf8(&agy_path)?
-        .map(|raw| sanitize_markdown_secrets(&agy_path, &raw, prompter, report))
-        .transpose()?;
+    let claude_raw = if claude_path.is_file() {
+        read_markdown_utf8(&claude_path, report)?
+            .map(|raw| sanitize_markdown_secrets(&claude_path, &raw, prompter, report))
+            .transpose()?
+    } else {
+        None
+    };
+    let agy_raw = if agy_path.is_file() {
+        read_markdown_utf8(&agy_path, report)?
+            .map(|raw| sanitize_markdown_secrets(&agy_path, &raw, prompter, report))
+            .transpose()?
+    } else {
+        None
+    };
 
     match (claude_raw, agy_raw) {
         (None, None) => {}
@@ -182,7 +198,10 @@ fn import_topic_rules(
 
     let mut seen_claude: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (name, path) in claude_files {
-        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
+        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
+            continue;
+        };
+        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -196,7 +215,10 @@ fn import_topic_rules(
     }
 
     for (name, path) in agy_files {
-        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
+        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
+            continue;
+        };
+        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let agy_converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -289,7 +311,10 @@ fn import_claude_commands(
 ) -> Result<(), ImportError> {
     let dir = home_dir.join(".claude").join("commands");
     for (name, path) in collect_md_files(&dir)? {
-        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
+        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
+            continue;
+        };
+        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -320,7 +345,10 @@ fn import_claude_agents(
 ) -> Result<(), ImportError> {
     let dir = home_dir.join(".claude").join("agents");
     for (name, path) in collect_md_files(&dir)? {
-        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
+        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
+            continue;
+        };
+        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -383,14 +411,48 @@ pub(super) fn read_optional_utf8(path: &Path) -> Result<Option<String>, ImportEr
     if !path.is_file() {
         return Ok(None);
     }
-    read_utf8(path).map(Some)
+    match read_utf8(path)? {
+        Some(text) => Ok(Some(text)),
+        None => Err(ImportError::FileTooLarge {
+            path: path.to_path_buf(),
+            max_bytes: MAX_STORE_FILE_BYTES,
+        }),
+    }
 }
 
-pub(super) fn read_utf8(path: &Path) -> Result<String, ImportError> {
-    fs::read_to_string(path).map_err(|source| ImportError::ReadFile {
+pub(super) fn read_markdown_utf8(
+    path: &Path,
+    report: &mut ImportReport,
+) -> Result<Option<String>, ImportError> {
+    let Some(text) = read_utf8(path)? else {
+        report
+            .warnings
+            .push(format!("skipped oversized file: {}", path.display()));
+        return Ok(None);
+    };
+    Ok(Some(text))
+}
+
+pub(super) fn read_utf8(path: &Path) -> Result<Option<String>, ImportError> {
+    let Some(bytes) =
+        read_bounded_bytes(path, MAX_STORE_FILE_BYTES).map_err(|source| ImportError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).map_err(|err| ImportError::ReadFile {
         path: path.to_path_buf(),
-        source,
-    })
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+    })?;
+    Ok(Some(text))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssignmentScope {
+    FencedCodeBlocks,
+    AllLines,
 }
 
 pub(super) fn sanitize_markdown_secrets(
@@ -399,7 +461,14 @@ pub(super) fn sanitize_markdown_secrets(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<String, ImportError> {
-    sanitize_text_secrets(src_path, raw, prompter, report, false)
+    sanitize_text_secrets(
+        src_path,
+        raw,
+        prompter,
+        report,
+        AssignmentScope::FencedCodeBlocks,
+        false,
+    )
 }
 
 pub(super) fn sanitize_support_file_secrets(
@@ -408,7 +477,14 @@ pub(super) fn sanitize_support_file_secrets(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<String, ImportError> {
-    sanitize_text_secrets(src_path, raw, prompter, report, true)
+    sanitize_text_secrets(
+        src_path,
+        raw,
+        prompter,
+        report,
+        AssignmentScope::AllLines,
+        true,
+    )
 }
 
 fn sanitize_text_secrets(
@@ -416,7 +492,8 @@ fn sanitize_text_secrets(
     raw: &str,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
-    check_assignments: bool,
+    assignment_scope: AssignmentScope,
+    require_pem_at_start_or_inline: bool,
 ) -> Result<String, ImportError> {
     let file_stem = src_path
         .file_stem()
@@ -427,10 +504,16 @@ fn sanitize_text_secrets(
     let mut index = 0usize;
     // A BEGIN without an END means no later BEGIN can be terminated either.
     let mut pem_end_exhausted = false;
+    let mut open_fence: Option<(u8, usize)> = None;
 
     while index < lines.len() {
         let line = lines[index];
         if line.contains(PEM_BEGIN_PREFIX) && line.contains(PEM_PRIVATE_KEY_WORD) {
+            let armor_kind = if line.contains(PEM_PGP_PRIVATE_KEY_SUFFIX) {
+                KeyArmorKind::Pgp
+            } else {
+                KeyArmorKind::Pem
+            };
             let inline_block = line.contains(PEM_END_PREFIX)
                 || line
                     .find(PEM_BEGIN_PREFIX)
@@ -441,7 +524,7 @@ fn sanitize_text_secrets(
                             .any(|segment| !trim_pem_candidate(segment).is_empty())
                     });
             let marker_at_start = pem_content(line).starts_with(PEM_BEGIN_PREFIX);
-            if !check_assignments || marker_at_start || inline_block {
+            if !require_pem_at_start_or_inline || marker_at_start || inline_block {
                 let begin_line = index + 1;
                 let field_path = format!("line {begin_line}");
                 report.skipped_secrets.push(SkippedSecret {
@@ -471,11 +554,24 @@ fn sanitize_text_secrets(
                 } else {
                     pem_end_exhausted = true;
                     let mut body_start = index + 1;
-                    let has_headers = body_start < lines.len()
-                        && pem_content(lines[body_start]).starts_with("Proc-Type:");
-                    if has_headers {
-                        while body_start < lines.len() && is_pem_header_line(lines[body_start]) {
-                            body_start += 1;
+                    match armor_kind {
+                        KeyArmorKind::Pem => {
+                            let has_headers = body_start < lines.len()
+                                && pem_content(lines[body_start]).starts_with("Proc-Type:");
+                            if has_headers {
+                                while body_start < lines.len()
+                                    && is_pem_header_line(lines[body_start], KeyArmorKind::Pem)
+                                {
+                                    body_start += 1;
+                                }
+                            }
+                        }
+                        KeyArmorKind::Pgp => {
+                            while body_start < lines.len()
+                                && is_pem_header_line(lines[body_start], KeyArmorKind::Pgp)
+                            {
+                                body_start += 1;
+                            }
                         }
                     }
                     while body_start < lines.len() && pem_content(lines[body_start]).is_empty() {
@@ -488,6 +584,13 @@ fn sanitize_text_secrets(
                     if body_end > body_start
                         && body_end < lines.len()
                         && is_pem_tail_line(lines[body_end])
+                    {
+                        body_end += 1;
+                    }
+                    if armor_kind == KeyArmorKind::Pgp
+                        && body_end > body_start
+                        && body_end < lines.len()
+                        && is_pgp_checksum_line(lines[body_end])
                     {
                         body_end += 1;
                     }
@@ -509,6 +612,25 @@ fn sanitize_text_secrets(
             }
         }
 
+        let in_fence = match assignment_scope {
+            AssignmentScope::AllLines => true,
+            AssignmentScope::FencedCodeBlocks => {
+                if let Some((fence_char, min_len)) = open_fence {
+                    if is_fence_close(line, fence_char, min_len) {
+                        open_fence = None;
+                        false
+                    } else {
+                        true
+                    }
+                } else if let Some(fence) = parse_fence_open(line) {
+                    open_fence = Some(fence);
+                    false
+                } else {
+                    false
+                }
+            }
+        };
+
         let line_num = index + 1;
         let field_path = format!("line {line_num}");
         let mut rebuilt = String::with_capacity(line.len());
@@ -516,7 +638,7 @@ fn sanitize_text_secrets(
         let mut drop_line = false;
         let spans = whitespace_token_spans(line);
         let auth_tokens = auth_scheme_credential_tokens(line, &spans);
-        let assignment_values = if check_assignments {
+        let assignment_values = if in_fence {
             assignment_secret_values(line, &spans)
         } else {
             Vec::new()
@@ -634,6 +756,39 @@ fn sanitize_text_secrets(
     Ok(out)
 }
 
+fn leading_spaces_up_to_three(line: &str) -> Option<&str> {
+    let spaces = line.bytes().take_while(|&b| b == b' ').count();
+    (spaces <= 3).then(|| &line[spaces..])
+}
+
+fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
+    let rest = leading_spaces_up_to_three(line)?;
+    let first = *rest.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &rest[len..];
+    if first == b'`' && info.as_bytes().contains(&b'`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+fn is_fence_close(line: &str, fence_char: u8, min_len: usize) -> bool {
+    let Some(rest) = leading_spaces_up_to_three(line) else {
+        return false;
+    };
+    let len = rest.bytes().take_while(|&b| b == fence_char).count();
+    if len < min_len {
+        return false;
+    }
+    rest[len..].bytes().all(|b| matches!(b, b' ' | b'\t'))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuthScheme {
     Bearer,
@@ -665,15 +820,17 @@ pub(super) fn trim_pem_candidate(line: &str) -> &str {
     }
 }
 
-pub(super) fn is_pem_header_line(line: &str) -> bool {
+pub(super) fn is_pem_header_line(line: &str, kind: KeyArmorKind) -> bool {
     let content = trim_pem_candidate(line);
-    ["Proc-Type:", "DEK-Info:", "Comment:"]
-        .iter()
-        .any(|prefix| {
-            content
-                .strip_prefix(prefix)
-                .is_some_and(|value| !value.trim().is_empty())
-        })
+    let prefixes: &[&str] = match kind {
+        KeyArmorKind::Pem => &["Proc-Type:", "DEK-Info:", "Comment:"],
+        KeyArmorKind::Pgp => &["Version:", "Comment:", "Hash:", "Charset:", "MessageID:"],
+    };
+    prefixes.iter().any(|prefix| {
+        content
+            .strip_prefix(prefix)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
 }
 
 pub(super) fn is_pem_body_line(line: &str) -> bool {
@@ -684,6 +841,11 @@ pub(super) fn is_pem_body_line(line: &str) -> bool {
 fn is_pem_tail_line(line: &str) -> bool {
     let trimmed = trim_pem_candidate(line);
     (1..16).contains(&trimmed.len()) && is_base64_text(trimmed)
+}
+
+fn is_pgp_checksum_line(line: &str) -> bool {
+    let trimmed = trim_pem_candidate(line);
+    trimmed.len() == 5 && trimmed.starts_with('=') && is_base64_text(&trimmed[1..])
 }
 
 fn is_base64_text(text: &str) -> bool {
@@ -813,6 +975,7 @@ fn scan_inline_assignments(
     let mut seg_start = 0usize;
     let mut pos = 0usize;
     let mut in_quote: Option<u8> = None;
+    let mut exhausted_quotes = 0u8;
 
     while pos < bytes.len() {
         let byte = bytes[pos];
@@ -857,7 +1020,11 @@ fn scan_inline_assignments(
             break;
         }
 
-        let (raw_end, next_pos) = inline_value_bounds(&token[val_rel_start..], val_rel_start);
+        let (raw_end, next_pos) = inline_value_bounds(
+            &token[val_rel_start..],
+            val_rel_start,
+            &mut exhausted_quotes,
+        );
         if let Some((trimmed_start, trimmed_end)) =
             trimmed_assignment_value(line, start + val_rel_start, start + raw_end)
             && is_secret_assignment(name, &line[trimmed_start..trimmed_end])
@@ -873,13 +1040,17 @@ fn scan_inline_assignments(
     }
 }
 
-fn inline_value_bounds(rest: &str, offset: usize) -> (usize, usize) {
+fn inline_value_bounds(rest: &str, offset: usize, exhausted_quotes: &mut u8) -> (usize, usize) {
     let bytes = rest.as_bytes();
-    if let Some(&quote) = bytes.first().filter(|&&b| b == b'"' || b == b'\'')
-        && let Some(close_idx) = find_unescaped_quote(&rest[1..], quote)
-    {
-        let end = offset + 1 + close_idx + 1;
-        return (end, end);
+    if let Some(&quote) = bytes.first().filter(|&&b| b == b'"' || b == b'\'') {
+        let quote_bit = if quote == b'"' { 1 } else { 2 };
+        if (*exhausted_quotes & quote_bit) == 0 {
+            if let Some(close_idx) = find_unescaped_quote(&rest[1..], quote) {
+                let end = offset + 1 + close_idx + 1;
+                return (end, end);
+            }
+            *exhausted_quotes |= quote_bit;
+        }
     }
     let rel_end = rest.find([',', ';']).unwrap_or(rest.len());
     let next = if rel_end < rest.len() {

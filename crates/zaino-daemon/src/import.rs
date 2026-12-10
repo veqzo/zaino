@@ -27,6 +27,20 @@ use structured::{
 
 pub(crate) const MAX_STORE_FILE_BYTES: u64 = zaino_protocol::MAX_FRAME_SIZE_BYTES as u64;
 
+pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let file = fs::File::open(path)?;
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        Ok(None)
+    } else {
+        Ok(Some(bytes))
+    }
+}
+
 /// Candidate secret value detected in a native structured config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretCandidate {
@@ -208,6 +222,14 @@ pub enum ImportError {
         #[source]
         source: std::io::Error,
     },
+    /// Source file exceeds the maximum allowed Store file size.
+    #[error("file `{path}` exceeds maximum size of {max_bytes} bytes")]
+    FileTooLarge {
+        /// File path.
+        path: PathBuf,
+        /// Maximum allowed size in bytes.
+        max_bytes: u64,
+    },
     /// Writing a Store target file failed.
     #[error("failed to write Store file `{path}`: {source}")]
     WriteFile {
@@ -348,10 +370,34 @@ pub fn import_path(
     if !abs_path.is_file() {
         return Err(ImportError::MissingSourceFile { path: abs_path });
     }
-    let source_bytes = fs::read(&abs_path).map_err(|source| ImportError::ReadFile {
-        path: abs_path.clone(),
-        source,
-    })?;
+    let Some(source_bytes) =
+        read_bounded_bytes(&abs_path, MAX_STORE_FILE_BYTES).map_err(|source| {
+            ImportError::ReadFile {
+                path: abs_path.clone(),
+                source,
+            }
+        })?
+    else {
+        init_store(paths.store_root())?;
+        let canonical_home =
+            fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
+        if matches!(
+            classify_native_path(&canonical_home, &abs_path),
+            Some(NativeTargetKind::ClaudeSkill { .. } | NativeTargetKind::AgySkill { .. })
+        ) {
+            return Ok(ImportReport {
+                warnings: vec![format!(
+                    "skipped oversized skill file: {}",
+                    abs_path.display()
+                )],
+                ..Default::default()
+            });
+        }
+        return Err(ImportError::FileTooLarge {
+            path: abs_path,
+            max_bytes: MAX_STORE_FILE_BYTES,
+        });
+    };
     import_path_with_source(
         paths,
         ImportSource {

@@ -120,6 +120,15 @@ pub enum EffectiveState {
     Ready,
 }
 
+/// Reason an import asks the user to confirm Store changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportConfirmationKind {
+    /// The Store destination already exists with different content.
+    DestinationExists,
+    /// The overwrite confirmation did not cover every changed Store path.
+    UnconfirmedChanges,
+}
+
 /// Confirmation shown when an import would overwrite an existing Store file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportConfirmation {
@@ -129,6 +138,8 @@ pub struct ImportConfirmation {
     pub source_path: String,
     /// Store-relative paths that would change.
     pub store_paths: Vec<String>,
+    /// Why the confirmation is shown.
+    pub kind: ImportConfirmationKind,
 }
 
 /// Busy and result feedback for editor and import actions.
@@ -580,23 +591,29 @@ impl EffectiveModel {
     /// Records an import that needs overwrite confirmation.
     ///
     /// A reply for an older generation is ignored.
-    pub fn fail_import_destination_exists(
+    pub fn fail_import_confirmation(
         &mut self,
         generation: u64,
         source_path: impl Into<String>,
         store_paths: Vec<String>,
+        kind: ImportConfirmationKind,
     ) -> bool {
         if generation != self.generation {
             return false;
         }
+        let error = match kind {
+            ImportConfirmationKind::DestinationExists => "Store destination already exists",
+            ImportConfirmationKind::UnconfirmedChanges => "Import changes need confirmation",
+        };
         self.action = EffectiveActionState {
             busy: false,
             message: None,
-            error: Some("Store destination already exists".to_owned()),
+            error: Some(error.to_owned()),
             pending_import: Some(ImportConfirmation {
                 generation,
                 source_path: source_path.into(),
                 store_paths,
+                kind,
             }),
         };
         true
@@ -795,8 +812,8 @@ mod tests {
     };
 
     use super::{
-        BarCategory, EffectiveModel, EffectiveState, RoleChoice, RowAction, SourceKind,
-        import_params, row_action, source_kind, token_hint, token_label,
+        BarCategory, EffectiveModel, EffectiveState, ImportConfirmationKind, RoleChoice, RowAction,
+        SourceKind, import_params, row_action, source_kind, token_hint, token_label,
     };
     use crate::daemon_client::{DaemonClient, MockDaemonClient};
 
@@ -1200,19 +1217,21 @@ mod tests {
         let mut model = EffectiveModel::new();
         model.set_dir("/home/me/site");
         let generation = model.generation();
-        assert!(model.fail_import_destination_exists(
+        assert!(model.fail_import_confirmation(
             generation,
             "/home/me/site/.claude/settings.json",
             vec![
                 "settings.toml".to_owned(),
                 "policies/imported.toml".to_owned(),
             ],
+            ImportConfirmationKind::DestinationExists,
         ));
 
         let pending = model.pending_import().expect("pending import");
         assert_eq!(pending.generation, generation);
         assert_eq!(pending.source_path, "/home/me/site/.claude/settings.json");
         assert_eq!(pending.store_paths.len(), 2);
+        assert_eq!(pending.kind, ImportConfirmationKind::DestinationExists);
         assert!(!model.action().busy);
 
         let params = model.request_overwrite_import().expect("overwrite params");
@@ -1234,10 +1253,11 @@ mod tests {
         let mut model = EffectiveModel::new();
         model.set_dir("/home/me/site");
         let generation = model.generation();
-        assert!(model.fail_import_destination_exists(
+        assert!(model.fail_import_confirmation(
             generation,
             "/home/me/site/.claude/settings.json",
             vec!["settings.toml".to_owned()],
+            ImportConfirmationKind::DestinationExists,
         ));
         model.cancel_pending_import();
         assert!(model.pending_import().is_none());
@@ -1251,10 +1271,11 @@ mod tests {
         let generation = model.generation();
         model.set_harness(HarnessKind::Agy);
 
-        assert!(!model.fail_import_destination_exists(
+        assert!(!model.fail_import_confirmation(
             generation,
             "/home/me/site/.claude/settings.json",
             vec!["settings.toml".to_owned()],
+            ImportConfirmationKind::UnconfirmedChanges,
         ));
         assert!(model.pending_import().is_none());
     }

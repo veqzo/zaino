@@ -58,7 +58,7 @@ pub enum ImportFileErrorData {
     },
     /// The overwrite confirmation does not cover every Store path that would change.
     UnconfirmedChanges {
-        /// Store-relative paths that the Client did not confirm.
+        /// Store-relative paths that would change.
         store_paths: Vec<String>,
     },
 }

@@ -112,6 +112,11 @@ impl SettingsPage {
         self.model.reduce_motion()
     }
 
+    /// Returns the active external editor command template.
+    pub fn editor_template(&self) -> String {
+        self.model.client_settings().local_template().to_owned()
+    }
+
     /// Connects the page to the Daemon and loads its values.
     pub fn connect(&mut self, client: Arc<dyn DaemonClient>, cx: &mut Context<Self>) {
         self.client = Some(client);

@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use thiserror::Error;
 use zaino_config::{
-    ManifestEntry, ManifestError, ManifestSubEntry, StateManifest, canonical_json_hash, sha256_hex,
+    ManifestEntry, ManifestError, ManifestSubEntry, StateManifest, canonical_json_hash,
+    has_conditional_directives, parse_markdown_document, sha256_hex,
 };
 use zaino_harness::{
     NativeTargetKind, allowed_partial_json_targets, classify_native_path, native_scan_dirs,
@@ -176,10 +177,17 @@ pub(crate) enum PlannedPatchDecision {
 /// `InSync`, `Drifted`, or `Unmanaged`.
 pub fn detect_drift(paths: &DaemonPaths) -> Result<DriftReport, DriftError> {
     let manifest = load_manifest(&paths.state_manifest_path())?;
+    detect_drift_with_manifest(paths, manifest.as_ref())
+}
+
+fn detect_drift_with_manifest(
+    paths: &DaemonPaths,
+    manifest: Option<&StateManifest>,
+) -> Result<DriftReport, DriftError> {
     let mut report = DriftReport::default();
     let mut tracked_canonical = BTreeSet::new();
 
-    if let Some(manifest) = &manifest {
+    if let Some(manifest) = manifest {
         for (path, entry) in &manifest.entries {
             if let Some(canon) = canonicalize_if_exists(path)? {
                 tracked_canonical.insert(canon);
@@ -195,7 +203,7 @@ pub fn detect_drift(paths: &DaemonPaths) -> Result<DriftReport, DriftError> {
 
     let native_files = collect_existing_native_files(paths.home_dir())?;
     for native_path in native_files {
-        let is_tracked_lexical = manifest.as_ref().is_some_and(|m| {
+        let is_tracked_lexical = manifest.is_some_and(|m| {
             m.entries
                 .keys()
                 .any(|tracked| paths_lexically_equal(tracked, &native_path))
@@ -221,6 +229,171 @@ pub fn detect_drift(paths: &DaemonPaths) -> Result<DriftReport, DriftError> {
     }
 
     Ok(report)
+}
+
+/// One Store-relative file with Drift and whether its native target can be adopted 1:1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriftedStoreTarget {
+    /// Native file that drifted.
+    pub native_path: PathBuf,
+    /// `true` when one Store file maps to this native file without concatenation or partial JSON.
+    pub one_to_one: bool,
+}
+
+/// Maps each Store-relative path with Drift to its native target and Adopt capability.
+///
+/// Root rule concatenation and partial JSON files can map several Store entries to one native
+/// file, so each Store path keeps the first native target found. Returns an empty map when no
+/// tracked native file has Drift.
+pub fn drifted_store_targets(
+    paths: &DaemonPaths,
+) -> Result<BTreeMap<String, DriftedStoreTarget>, DriftError> {
+    let manifest = load_manifest(&paths.state_manifest_path())?;
+    let report = detect_drift_with_manifest(paths, manifest.as_ref())?;
+    if report.drifted.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let Some(manifest) = manifest else {
+        return Ok(BTreeMap::new());
+    };
+
+    let mut targets = BTreeMap::new();
+    for status in &report.drifted {
+        let Some((_, entry)) = manifest
+            .entries
+            .iter()
+            .find(|(path, _)| paths_lexically_equal(path, &status.path))
+        else {
+            continue;
+        };
+        let one_to_one = one_to_one_store_path(paths, &status.path, entry)?.is_some();
+        for source in &entry.sources {
+            targets
+                .entry(source.clone())
+                .or_insert_with(|| DriftedStoreTarget {
+                    native_path: status.path.clone(),
+                    one_to_one,
+                });
+        }
+        if let Some(sub_entries) = &entry.owned_sub_entries {
+            for entries in sub_entries.values() {
+                for sub_entry in entries.values() {
+                    targets
+                        .entry(sub_entry.store_path.clone())
+                        .or_insert_with(|| DriftedStoreTarget {
+                            native_path: status.path.clone(),
+                            one_to_one,
+                        });
+                }
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// Returns the Store-relative destination when `native_path` round-trips 1:1 to its Store source.
+///
+/// Routing keys, `paths`, and conditional comment blocks are removed or rewritten during
+/// generation, so adopting their rendered native file would silently change scope. Such entries
+/// return `None` and Adopt stays unavailable.
+pub(crate) fn one_to_one_store_path(
+    paths: &DaemonPaths,
+    native_path: &Path,
+    entry: &ManifestEntry,
+) -> Result<Option<String>, DriftError> {
+    if entry.is_partial_json() || entry.sources.len() != 1 {
+        return Ok(None);
+    }
+    let Some(source) = entry.sources.first() else {
+        return Ok(None);
+    };
+    let canonical_home =
+        canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
+    let Some(kind) = classify_native_path(&canonical_home, native_path) else {
+        return Ok(None);
+    };
+    let Some(expected) = one_to_one_destination(&kind) else {
+        return Ok(None);
+    };
+    if &expected != source {
+        return Ok(None);
+    }
+    if matches!(
+        &kind,
+        NativeTargetKind::ClaudeSkill { rel_path, .. }
+            | NativeTargetKind::AgySkill { rel_path, .. }
+            if rel_path.as_path() != Path::new("SKILL.md")
+    ) {
+        // Supporting skill files are copied byte-for-byte, so they need no text parsing.
+        return Ok(Some(expected));
+    }
+
+    let store_file = paths.store_root().as_path().join(source);
+    let raw = match fs::read_to_string(&store_file) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(DriftError::ReadFile {
+                path: store_file,
+                source,
+            });
+        }
+    };
+    let Ok(document) = parse_markdown_document(&raw) else {
+        return Ok(None);
+    };
+
+    // Claude commands and agents are imported with `harnesses: [claude]`; that single routing
+    // key is a lossless round-trip for those Claude-only entries.
+    let claude_only = matches!(
+        kind,
+        NativeTargetKind::ClaudeCommand { .. } | NativeTargetKind::ClaudeAgent { .. }
+    );
+    // A malformed `harnesses` value cannot round-trip, so it blocks Adopt.
+    let allowed_claude_harness = claude_only
+        && match document.frontmatter.get_string_or_list("harnesses") {
+            Ok(None) => true,
+            Ok(Some(values)) => values.len() == 1 && values[0] == "claude",
+            Err(_) => false,
+        };
+    let has_routing = document.frontmatter.contains_key("roles")
+        || document.frontmatter.contains_key("machines")
+        || (!allowed_claude_harness && document.frontmatter.contains_key("harnesses"));
+    if has_routing
+        || document.frontmatter.contains_key("paths")
+        || document.frontmatter.contains_key("trigger")
+        || has_conditional_directives(&document.body)
+    {
+        return Ok(None);
+    }
+    Ok(Some(expected))
+}
+
+fn one_to_one_destination(kind: &NativeTargetKind) -> Option<String> {
+    match kind {
+        NativeTargetKind::ClaudeTopicRule { file_name }
+        | NativeTargetKind::AgyTopicRule { file_name } => Some(format!("rules/{file_name}")),
+        NativeTargetKind::ClaudeSkill {
+            skill_name,
+            rel_path,
+        }
+        | NativeTargetKind::AgySkill {
+            skill_name,
+            rel_path,
+        } => Some(format!(
+            "skills/{skill_name}/{}",
+            rel_path.to_string_lossy().replace('\\', "/")
+        )),
+        NativeTargetKind::ClaudeCommand { file_name } => Some(format!("commands/{file_name}")),
+        NativeTargetKind::ClaudeAgent { file_name } => Some(format!("agents/{file_name}")),
+        NativeTargetKind::ClaudeRootRule
+        | NativeTargetKind::ClaudeMcpConfig
+        | NativeTargetKind::ClaudeSettings
+        | NativeTargetKind::AgyRootRule
+        | NativeTargetKind::AgyMcpConfig
+        | NativeTargetKind::AgyHooks
+        | NativeTargetKind::AgySettings => None,
+    }
 }
 
 pub(crate) fn check_planned_file(

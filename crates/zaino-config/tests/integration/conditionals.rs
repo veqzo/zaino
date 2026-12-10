@@ -1,4 +1,7 @@
-use zaino_config::{ConditionContext, ConditionKind, ConditionalError, evaluate_conditionals};
+use zaino_config::{
+    ConditionContext, ConditionKind, ConditionalError, evaluate_conditionals,
+    has_conditional_directives,
+};
 
 #[test]
 fn evaluates_harness_role_and_machine_blocks_and_cleans_blank_lines() {
@@ -206,4 +209,33 @@ Inline `<!-- orchestrator -->` stays literal.
         )
     );
     assert!(converted.contains("Inline `<!-- orchestrator -->` stays literal."));
+}
+
+#[test]
+fn detects_mid_line_and_compact_conditional_directives() {
+    assert!(has_conditional_directives(
+        "Intro text <!-- harness: claude -->\nbody\n"
+    ));
+    assert!(has_conditional_directives("<!--harness:claude-->\nbody\n"));
+    assert!(has_conditional_directives("text <!-- /machine -->\n"));
+}
+
+#[test]
+fn detects_directives_after_single_line_and_indented_fences() {
+    assert!(has_conditional_directives(
+        "```js```\n<!-- harness: claude -->\nbody\n"
+    ));
+    assert!(has_conditional_directives(
+        "    ```js\n    code\n    ```\n<!-- role: reviewer -->\n"
+    ));
+}
+
+#[test]
+fn ignores_directives_inside_fenced_code_and_plain_comments() {
+    assert!(!has_conditional_directives(
+        "```markdown\n<!-- harness: claude -->\n<!-- /harness -->\n```\n"
+    ));
+    assert!(!has_conditional_directives(
+        "<!-- ordinary comment -->\nno directives\n"
+    ));
 }

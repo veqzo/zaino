@@ -13,7 +13,7 @@ mod structured_store;
 
 pub use conditionals::{
     ConditionContext, ConditionKind, ConditionalError, convert_legacy_conditionals,
-    evaluate_conditionals,
+    evaluate_conditionals, has_conditional_directives,
 };
 pub use dotenv::{DotenvError, parse_dotenv};
 pub use frontmatter::{

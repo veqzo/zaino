@@ -16,6 +16,7 @@ use crate::ui::views::skill_packages::DialogField;
 use super::ZainoShell;
 
 fn store_file_path(store_root: &str, fetch_file: &str) -> Option<PathBuf> {
+    // Defence in depth: the joined path is absolute, but never pass a leading flag as a file.
     if fetch_file.starts_with('-') {
         return None;
     }

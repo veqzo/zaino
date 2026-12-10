@@ -125,6 +125,30 @@ impl ClientSettings {
         }
         let raw = serde_json::to_string_pretty(self).map_err(ClientSettingsError::Serialize)?;
         let temporary = path.with_extension("json.tmp");
+        match std::fs::symlink_metadata(&temporary) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ClientSettingsError::Write {
+                    path: temporary,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "refusing symlink at settings temp path",
+                    ),
+                });
+            }
+            Ok(_) => {
+                std::fs::remove_file(&temporary).map_err(|source| ClientSettingsError::Write {
+                    path: temporary.clone(),
+                    source,
+                })?;
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ClientSettingsError::Write {
+                    path: temporary,
+                    source,
+                });
+            }
+        }
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1063,5 +1087,21 @@ mod tests {
                 "do not touch"
             );
         }
+    }
+
+    #[test]
+    fn stale_settings_temp_file_does_not_block_saving() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        let temporary = path.with_extension("json.tmp");
+        std::fs::write(&temporary, "stale").expect("write stale temp");
+        let settings = ClientSettings::default();
+        settings.save_to_path(&path).expect("save settings");
+
+        assert!(!temporary.exists());
+        assert_eq!(
+            ClientSettings::load_from_path(&path).expect("load settings"),
+            settings
+        );
     }
 }

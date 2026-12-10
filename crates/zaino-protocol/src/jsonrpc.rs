@@ -56,6 +56,11 @@ pub enum ImportFileErrorData {
         /// Store-relative paths that would change.
         store_paths: Vec<String>,
     },
+    /// The overwrite confirmation does not cover every Store path that would change.
+    UnconfirmedChanges {
+        /// Store-relative paths that the Client did not confirm.
+        store_paths: Vec<String>,
+    },
 }
 
 /// JSON-RPC 2.0 request identifier (string or integer).
@@ -236,6 +241,21 @@ impl JsonRpcError {
             data: Some(data),
         }
     }
+
+    /// Creates an `INVALID_PARAMS` error for an overwrite request whose changed Store paths
+    /// were not part of the Client confirmation.
+    #[expect(clippy::expect_used, reason = "serializing a plain enum cannot fail")]
+    pub fn import_unconfirmed_changes(store_paths: &[String]) -> Self {
+        let data = serde_json::to_value(ImportFileErrorData::UnconfirmedChanges {
+            store_paths: store_paths.to_vec(),
+        })
+        .expect("import error data: plain enum serialization cannot fail");
+        Self {
+            code: INVALID_PARAMS,
+            message: "Import confirmation does not cover every changed Store path".to_owned(),
+            data: Some(data),
+        }
+    }
 }
 
 /// Outgoing server-push JSON-RPC 2.0 notification envelope.
@@ -293,6 +313,20 @@ mod tests {
             data,
             ImportFileErrorData::DestinationExists {
                 store_paths: vec!["settings.toml".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn import_unconfirmed_changes_carries_structured_paths() {
+        let error = JsonRpcError::import_unconfirmed_changes(&["mcp/second.toml".to_owned()]);
+        assert_eq!(error.code, INVALID_PARAMS);
+        let data: ImportFileErrorData =
+            serde_json::from_value(error.data.expect("data")).expect("import error data");
+        assert_eq!(
+            data,
+            ImportFileErrorData::UnconfirmedChanges {
+                store_paths: vec!["mcp/second.toml".to_owned()],
             }
         );
     }

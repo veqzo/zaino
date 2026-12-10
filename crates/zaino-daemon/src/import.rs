@@ -3,6 +3,7 @@
 mod markdown;
 mod structured;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -156,6 +157,8 @@ pub struct SkippedSecret {
 pub struct ImportReport {
     /// Store files written or updated during this import run.
     pub imported_files: Vec<PathBuf>,
+    /// Permission policy used for each file in [`Self::imported_files`].
+    pub imported_permissions: BTreeMap<PathBuf, FilePermissions>,
     /// Store destinations this import considered, including files that were already identical.
     pub destinations: Vec<PathBuf>,
     /// Store files removed during this import run (for example a renamed MCP file).
@@ -331,6 +334,10 @@ pub fn import_path(
     if !abs_path.is_file() {
         return Err(ImportError::MissingSourceFile { path: abs_path });
     }
+    let source_bytes = fs::read(&abs_path).map_err(|source| ImportError::ReadFile {
+        path: abs_path.clone(),
+        source,
+    })?;
 
     let store_root = paths.store_root().as_path();
     let canonical_home =
@@ -477,7 +484,7 @@ pub fn import_path(
     }
 
     if !report.imported_files.is_empty() {
-        record_adopted_path(paths, &abs_path, &report)?;
+        record_adopted_path(paths, &abs_path, &report, &source_bytes)?;
     }
     Ok(report)
 }
@@ -617,6 +624,9 @@ pub(super) fn write_store_file(
         source,
     })?;
     report.imported_files.push(path.to_path_buf());
+    report
+        .imported_permissions
+        .insert(path.to_path_buf(), permissions);
     Ok(())
 }
 
@@ -639,7 +649,7 @@ pub(super) fn remove_store_file(
     }
 }
 
-fn refuse_store_symlinks(store_root: &Path, target: &Path) -> Result<(), ImportError> {
+pub(super) fn refuse_store_symlinks(store_root: &Path, target: &Path) -> Result<(), ImportError> {
     if fs::symlink_metadata(store_root).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(ImportError::SymlinkTarget {
             path: store_root.to_path_buf(),

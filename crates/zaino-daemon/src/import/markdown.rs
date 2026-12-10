@@ -406,11 +406,13 @@ pub(super) fn sanitize_markdown_secrets(
         let mut rebuilt = String::with_capacity(line.len());
         let mut cursor = 0usize;
         let mut drop_line = false;
+        let mut detected = false;
 
         for (start, end) in whitespace_token_spans(line) {
             rebuilt.push_str(&line[cursor..start]);
             let tok = &line[start..end];
             if is_secret_value_pattern(tok) {
+                detected = true;
                 let candidate = SecretCandidate {
                     source_path: src_path.to_path_buf(),
                     field_path: field_path.clone(),
@@ -447,6 +449,41 @@ pub(super) fn sanitize_markdown_secrets(
                 rebuilt.push_str(tok);
             }
             cursor = end;
+        }
+
+        if !drop_line && !detected && is_secret_value_pattern(line) {
+            let candidate = SecretCandidate {
+                source_path: src_path.to_path_buf(),
+                field_path: field_path.clone(),
+                suggested_var: suggest_var_name(file_stem, Some(&format!("LINE_{line_num}"))),
+                redacted_preview: redact_secret_preview(line),
+            };
+            match prompter.confirm_secret(&candidate)? {
+                SecretDecision::ReplaceWithVar(var_name) => {
+                    if !is_valid_var_name(&var_name) {
+                        return Err(ImportError::InvalidVarName { name: var_name });
+                    }
+                    rebuilt.clear();
+                    rebuilt.push_str("${");
+                    rebuilt.push_str(&var_name);
+                    rebuilt.push('}');
+                    report.replaced_secrets.push(ReplacedSecret {
+                        field_path: field_path.clone(),
+                        var_name,
+                    });
+                }
+                SecretDecision::Skip => {
+                    report.skipped_secrets.push(SkippedSecret {
+                        source_path: src_path.to_path_buf(),
+                        field_path: field_path.clone(),
+                    });
+                    report.warnings.push(format!(
+                        "dropped line {line_num} in {} containing secret-like value",
+                        src_path.display()
+                    ));
+                    drop_line = true;
+                }
+            }
         }
 
         if !drop_line {

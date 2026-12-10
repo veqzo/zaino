@@ -642,3 +642,52 @@ fn skill_denylist_is_case_insensitive_and_covers_secret_names() -> Result<(), Bo
     );
     Ok(())
 }
+
+#[test]
+fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/pem-bearer");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: pem-bearer\n---\n\nSafe skill.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("references/key.txt"),
+        "-----BEGIN PRIVATE KEY-----\nMIIEfakekeymaterial\n-----END PRIVATE KEY-----\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/api.sh"),
+        "curl -H \"Authorization: Bearer opaque_token_value\" https://example.com\n",
+    )?;
+    let crlf = b"line one\r\nline two\r\n";
+    fs::create_dir_all(skill_dir.join("assets"))?;
+    fs::write(skill_dir.join("assets/notes.txt"), crlf)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store_skill = paths.store_root().as_path().join("skills/pem-bearer");
+
+    assert!(
+        !store_skill.join("references/key.txt").exists(),
+        "PEM private key file must not be imported"
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    let api = fs::read_to_string(store_skill.join("scripts/api.sh"))?;
+    assert!(!api.contains("opaque_token_value"), "api: {api}");
+    assert!(api.contains("${"), "api: {api}");
+    assert_eq!(
+        fs::read(store_skill.join("assets/notes.txt"))?,
+        crlf,
+        "CRLF support file must round-trip unchanged"
+    );
+    Ok(())
+}

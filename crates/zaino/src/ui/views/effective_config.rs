@@ -332,6 +332,7 @@ impl EffectiveConfigView {
                 source_path,
                 store_path: None,
                 overwrite: false,
+                confirmed_paths: Vec::new(),
             },
             cx,
         );
@@ -1357,6 +1358,7 @@ fn import_destination_exists(error: &DaemonClientError) -> Option<Vec<String>> {
     };
     match serde_json::from_value::<ImportFileErrorData>(data.clone()) {
         Ok(ImportFileErrorData::DestinationExists { store_paths }) => Some(store_paths),
+        Ok(ImportFileErrorData::UnconfirmedChanges { .. }) => None,
         Err(err) => {
             tracing::warn!(error = %err, "unrecognized import error data");
             None

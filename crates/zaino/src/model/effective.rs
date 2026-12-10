@@ -626,6 +626,7 @@ impl EffectiveModel {
             source_path: pending.source_path,
             store_path: None,
             overwrite: true,
+            confirmed_paths: pending.store_paths,
         })
     }
 }
@@ -725,6 +726,7 @@ pub fn import_params(row: &EffectiveConfigRowDto) -> Option<ConfigImportFilePara
         source_path: row.path.clone(),
         store_path: None,
         overwrite: false,
+        confirmed_paths: Vec::new(),
     })
 }
 
@@ -1117,6 +1119,7 @@ mod tests {
                 source_path: "/home/me/site/.claude/skills/tdd/SKILL.md".to_owned(),
                 store_path: None,
                 overwrite: false,
+                confirmed_paths: Vec::new(),
             })
         );
         assert_eq!(
@@ -1216,6 +1219,13 @@ mod tests {
         assert_eq!(params.source_path, "/home/me/site/.claude/settings.json");
         assert_eq!(params.store_path, None);
         assert!(params.overwrite);
+        assert_eq!(
+            params.confirmed_paths,
+            vec![
+                "settings.toml".to_owned(),
+                "policies/imported.toml".to_owned()
+            ]
+        );
         assert!(model.pending_import().is_none());
     }
 

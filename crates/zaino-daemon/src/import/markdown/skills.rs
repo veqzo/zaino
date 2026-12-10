@@ -173,14 +173,28 @@ fn sanitize_skill_support_file(
         path: path.to_path_buf(),
         source,
     })?;
-    let Ok(raw) = String::from_utf8(bytes) else {
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
         report.warnings.push(format!(
             "skipped non-UTF-8 skill support file: {}",
             path.display()
         ));
         return Ok(None);
     };
-    let sanitized = sanitize_markdown_secrets(path, &raw, prompter, report)?;
+    if raw.contains("-----BEGIN ") && raw.contains("PRIVATE KEY") {
+        report.warnings.push(format!(
+            "skipped PEM private key skill support file: {}",
+            path.display()
+        ));
+        return Ok(None);
+    }
+    let replaced_before = report.replaced_secrets.len();
+    let skipped_before = report.skipped_secrets.len();
+    let sanitized = sanitize_markdown_secrets(path, raw, prompter, report)?;
+    if report.replaced_secrets.len() == replaced_before
+        && report.skipped_secrets.len() == skipped_before
+    {
+        return Ok(Some(bytes));
+    }
     Ok(Some(sanitized.into_bytes()))
 }
 

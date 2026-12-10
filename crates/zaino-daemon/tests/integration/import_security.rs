@@ -2503,3 +2503,47 @@ fn quoted_values_with_spaces_and_escaped_quotes_are_replaced_and_skipped()
     assert_eq!(skip_report.skipped_secrets.len(), 5, "skipped:\n{skipped}");
     Ok(())
 }
+
+#[test]
+fn skills_equal_uses_bounded_reads_for_oversized_support_files() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let c_dir = home.join(".claude/skills/big-support");
+    let a_dir = home.join(".gemini/config/skills/big-support");
+    let skill_md = "---\nname: big-support\n---\n\nSafe.\n";
+    let big_blob = "A".repeat(MAX_FRAME_SIZE_BYTES + 1);
+
+    for dir in [&c_dir, &a_dir] {
+        write_fixture(&dir.join("SKILL.md"), skill_md)?;
+        write_fixture(&dir.join("assets/blob.txt"), &big_blob)?;
+    }
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    assert!(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/big-support-agy/SKILL.md")
+            .exists(),
+        "oversized support files must cause skills_equal to return Ok(false)"
+    );
+    assert!(
+        !paths
+            .store_root()
+            .as_path()
+            .join("skills/big-support/assets/blob.txt")
+            .exists()
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("skipped oversized skill support file:")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}

@@ -2395,3 +2395,111 @@ fn markdown_indented_fences_blockquotes_and_indented_code_are_scanned()
     assert_eq!(report.replaced_secrets.len(), 7, "stored:\n{stored}");
     Ok(())
 }
+
+#[test]
+fn quoted_values_with_spaces_and_escaped_quotes_are_replaced_and_skipped()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/spaced-quotes");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: spaced-quotes\n---\n\nSafe.\n",
+    )?;
+    let env_src = concat!(
+        "PASSPHRASE = \"correct horse battery staple\"\n",
+        "API_KEY='single quoted multi word secret'\n",
+        "SECRET_KEY=\"escaped \\\"quote\\\" inside secret\"\n",
+        "TOKEN=\"one, two\",PASSWD=\"three four\"\n",
+        "max_tokens = \"not a secret value\"\n",
+    );
+    write_fixture(&skill_dir.join("scripts/config.sh"), env_src)?;
+
+    // Replace path
+    let replace_paths = test_paths(&home)?;
+    let mut replace_prompter = AcceptAllPrompter;
+    let replace_report = run_import(&replace_paths, &mut replace_prompter)?;
+    let replaced = fs::read_to_string(
+        replace_paths
+            .store_root()
+            .as_path()
+            .join("skills/spaced-quotes/scripts/config.sh"),
+    )?;
+
+    for leaked in [
+        "correct",
+        "horse",
+        "battery",
+        "staple",
+        "single quoted multi word secret",
+        "escaped",
+        "one, two",
+        "three four",
+    ] {
+        assert!(
+            !replaced.contains(leaked),
+            "replace must remove `{leaked}` in:\n{replaced}"
+        );
+    }
+    assert!(
+        replaced.contains("PASSPHRASE = \"${"),
+        "must preserve closing quote in:\n{replaced}"
+    );
+    assert!(
+        replaced.contains("}\"\nAPI_KEY='${"),
+        "must preserve closing quote and single quotes in:\n{replaced}"
+    );
+    assert!(
+        replaced.contains("max_tokens = \"not a secret value\""),
+        "lookalike must stay unchanged in:\n{replaced}"
+    );
+    assert_eq!(replace_report.replaced_secrets.len(), 5, "replaced:\n{replaced}");
+
+    // Skip path
+    let skip_home = tmp.path().join("skip-home");
+    let skip_skill = skip_home.join(".claude/skills/spaced-quotes");
+    write_fixture(
+        &skip_skill.join("SKILL.md"),
+        "---\nname: spaced-quotes\n---\n\nSafe.\n",
+    )?;
+    write_fixture(&skip_skill.join("scripts/config.sh"), env_src)?;
+    let skip_paths = test_paths(&skip_home)?;
+    let mut skip_prompter = NonInteractiveSecretPrompter;
+    let skip_report = run_import(&skip_paths, &mut skip_prompter)?;
+    let skipped = fs::read_to_string(
+        skip_paths
+            .store_root()
+            .as_path()
+            .join("skills/spaced-quotes/scripts/config.sh"),
+    )?;
+
+    for leaked in [
+        "correct",
+        "horse",
+        "battery",
+        "staple",
+        "single quoted multi word secret",
+        "escaped",
+        "one, two",
+        "three four",
+    ] {
+        assert!(
+            !skipped.contains(leaked),
+            "skip must remove `{leaked}` in:\n{skipped}"
+        );
+    }
+    assert!(
+        skipped.contains("PASSPHRASE = \"\""),
+        "skip must leave empty quotes in:\n{skipped}"
+    );
+    assert!(
+        skipped.contains("API_KEY=''"),
+        "skip must leave empty single quotes in:\n{skipped}"
+    );
+    assert!(
+        skipped.contains("max_tokens = \"not a secret value\""),
+        "lookalike must stay unchanged in:\n{skipped}"
+    );
+    assert_eq!(skip_report.skipped_secrets.len(), 5, "skipped:\n{skipped}");
+    Ok(())
+}

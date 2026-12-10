@@ -100,6 +100,11 @@ pub enum SyncBadge {
         /// Short git error tooltip.
         reason: String,
     },
+    /// Any other sync error.
+    Error {
+        /// Human-readable error message.
+        message: String,
+    },
 }
 
 /// Shared Phase 1 shell state and cross-view selection routing.
@@ -133,8 +138,8 @@ impl ShellState {
 
     /// Activates the given sidebar item (used by click and keyboard `Enter`).
     ///
-    /// Returns `true` if activating the item should trigger a Store `sync.run` RPC.
-    pub fn activate_sidebar_item(&mut self, item: SidebarItem) -> bool {
+    /// The Sync row has its own view model and is handled by the shell.
+    pub fn activate_sidebar_item(&mut self, item: SidebarItem) {
         match item {
             SidebarItem::AgentConfig => {
                 let mode = match self.route {
@@ -142,26 +147,14 @@ impl ShellState {
                     _ => AgentConfigMode::Files,
                 };
                 self.route = NavRoute::AgentConfig(mode);
-                false
             }
             SidebarItem::SkillPackages => {
                 self.route = NavRoute::SkillPackages;
-                false
             }
             SidebarItem::Settings => {
                 self.route = NavRoute::Settings;
-                false
             }
-            SidebarItem::SyncRow => match self.sync {
-                SyncBadge::NotSetUp => {
-                    self.route = NavRoute::Settings;
-                    false
-                }
-                SyncBadge::Syncing | SyncBadge::Conflict { .. } => false,
-                SyncBadge::Clean { .. }
-                | SyncBadge::LocalChanges { .. }
-                | SyncBadge::RemoteUnreachable { .. } => true,
-            },
+            SidebarItem::SyncRow => {}
         }
     }
 
@@ -184,7 +177,7 @@ impl ShellState {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentConfigMode, NavRoute, ShellState, SidebarItem, SyncBadge};
+    use super::{AgentConfigMode, NavRoute, ShellState, SidebarItem};
 
     #[test]
     fn cross_view_navigation_opens_store_file_in_agent_config_files_mode() {
@@ -212,20 +205,19 @@ mod tests {
     }
 
     #[test]
-    fn sync_row_activation_routes_or_triggers_sync_per_state() {
+    fn nav_rows_change_route_while_the_sync_row_is_owned_by_its_view_model() {
         let mut state = ShellState::default();
-        assert!(!state.activate_sidebar_item(SidebarItem::SyncRow));
+        state.activate_sidebar_item(SidebarItem::SkillPackages);
+        assert_eq!(state.route, NavRoute::SkillPackages);
+
+        state.activate_sidebar_item(SidebarItem::Settings);
         assert_eq!(state.route, NavRoute::Settings);
 
-        state.sync = SyncBadge::LocalChanges {
-            label: "3 changes to sync".to_owned(),
-        };
-        assert!(state.activate_sidebar_item(SidebarItem::SyncRow));
+        state.activate_sidebar_item(SidebarItem::AgentConfig);
+        assert_eq!(state.route, NavRoute::AgentConfig(AgentConfigMode::Files));
 
-        state.sync = SyncBadge::Conflict {
-            label: "Sync stopped · 2 conflicts".to_owned(),
-        };
-        assert!(!state.activate_sidebar_item(SidebarItem::SyncRow));
+        state.activate_sidebar_item(SidebarItem::SyncRow);
+        assert_eq!(state.route, NavRoute::AgentConfig(AgentConfigMode::Files));
     }
 
     #[test]

@@ -10,7 +10,8 @@ pub use bind::{BindAddrError, DEFAULT_DAEMON_PORT, ENV_BIND, resolve_bind_addr};
 pub use jsonrpc::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
     JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, NOT_INITIALIZED, PARSE_ERROR, RequestId,
+    MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, NOT_INITIALIZED, PARSE_ERROR, RequestId, SYNC_CONFLICT,
+    SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData, SyncRemoteUnreachableErrorData,
 };
 pub use methods::{
     ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind,

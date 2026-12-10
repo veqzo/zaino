@@ -19,8 +19,8 @@ use crate::drift::{
 };
 use crate::generate::{GenerateOptions, load_manifest, run_generate_with_options};
 use crate::import::{
-    ImportReport, NonInteractiveSecretPrompter, OverwriteMode, import_path, refuse_store_symlinks,
-    remove_store_file, write_store_file,
+    ImportReport, ImportSource, NonInteractiveSecretPrompter, OverwriteMode,
+    import_path_with_source, refuse_store_symlinks, remove_store_file, write_store_file,
 };
 use crate::paths::{DaemonPaths, paths_lexically_equal};
 
@@ -317,15 +317,22 @@ fn adopt_into_store(
             });
         }
     };
+    let changed_paths = changed_paths_from(paths, &report);
     let destination = paths.store_root().as_path().join(&rel);
-    let len = std::fs::metadata(&destination)
-        .map_err(|err| {
-            JsonRpcError::domain_error(format!("failed to inspect adopted file: {err}"))
-        })?
-        .len();
+    let len = match std::fs::metadata(&destination) {
+        Ok(meta) => meta.len(),
+        Err(err) => {
+            return Err(AdoptionFailure {
+                changed_paths,
+                error: Box::new(JsonRpcError::domain_error(format!(
+                    "failed to inspect adopted file: {err}"
+                ))),
+            });
+        }
+    };
     Ok(AdoptOutcome {
         bytes_written: usize::try_from(len).unwrap_or(usize::MAX),
-        changed_paths: changed_paths_from(paths, &report),
+        changed_paths,
     })
 }
 
@@ -481,8 +488,15 @@ fn preview_import(
         ))
     })?;
     let mut prompter = NonInteractiveSecretPrompter;
-    let report =
-        import_path(&preview_paths, source, &mut prompter).map_err(import_error_to_jsonrpc)?;
+    let report = import_path_with_source(
+        &preview_paths,
+        ImportSource {
+            path: source,
+            bytes: &source_bytes,
+        },
+        &mut prompter,
+    )
+    .map_err(import_error_to_jsonrpc)?;
     Ok(ImportPreview {
         _dir: dir,
         paths: preview_paths,
@@ -731,6 +745,9 @@ fn import_file_into_store(
         }
     }
     for removed in &preview_removed {
+        if preview.paths.store_root().as_path().join(removed).exists() {
+            continue;
+        }
         let target = paths.store_root().as_path().join(removed);
         match std::fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -793,7 +810,7 @@ fn import_file_into_store(
         .or(expected)
         .or_else(|| destinations.first().cloned())
         .unwrap_or_default();
-    let bytes_written = real_report
+    let bytes_written = match real_report
         .imported_files
         .iter()
         .try_fold(0usize, |total, path| {
@@ -807,7 +824,15 @@ fn import_file_into_store(
                 JsonRpcError::domain_error("imported Store file size does not fit usize")
             })?;
             Ok::<usize, JsonRpcError>(total.saturating_add(len))
-        })?;
+        }) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(ImportFileFailure {
+                changed_paths,
+                error: Box::new(error),
+            });
+        }
+    };
 
     Ok(ImportFileOutcome {
         store_path,

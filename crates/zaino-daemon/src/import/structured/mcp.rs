@@ -9,7 +9,9 @@ use serde_json::{Map, Value};
 use zaino_harness::{FilePermissions, Harness};
 
 use super::super::markdown::read_optional_utf8;
-use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
+use super::super::{
+    ImportError, ImportReport, ImportSource, OverwriteMode, SecretPrompter, write_store_file,
+};
 use super::sanitize_filename_stem;
 use super::secrets::{resolve_secret_string, resolve_secret_string_map};
 
@@ -126,16 +128,14 @@ pub(super) fn import_all_mcp(
 }
 
 pub(super) fn import_mcp_file(
-    source_path: &Path,
+    source: ImportSource<'_>,
     store_root: &Path,
     harness: Harness,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let Some(raw) = read_optional_utf8(source_path)? else {
-        return Ok(());
-    };
-    let servers = parse_mcp_servers_json(source_path, &raw, harness, prompter, report)?;
+    let raw = source.text()?;
+    let servers = parse_mcp_servers_json(source.path, raw, harness, prompter, report)?;
     let mut used_stems = HashSet::new();
     for (name, mcp) in servers {
         write_single_mcp_toml(store_root, &name, mcp, harness, &mut used_stems, report)?;

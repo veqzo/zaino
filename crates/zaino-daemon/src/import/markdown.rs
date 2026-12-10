@@ -399,20 +399,33 @@ pub(super) fn sanitize_markdown_secrets(
         .and_then(|s| s.to_str())
         .unwrap_or("MARKDOWN");
     let mut kept_lines = Vec::new();
+    let mut in_pem_private_key = false;
 
     for (line_idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if in_pem_private_key {
+            if trimmed.contains("-----END") {
+                in_pem_private_key = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY") {
+            in_pem_private_key = true;
+            continue;
+        }
+
         let line_num = line_idx + 1;
         let field_path = format!("line {line_num}");
         let mut rebuilt = String::with_capacity(line.len());
         let mut cursor = 0usize;
         let mut drop_line = false;
-        let mut detected = false;
+        let spans = whitespace_token_spans(line);
+        let auth_tokens = auth_scheme_credential_tokens(line, &spans);
 
-        for (start, end) in whitespace_token_spans(line) {
+        for (index, &(start, end)) in spans.iter().enumerate() {
             rebuilt.push_str(&line[cursor..start]);
             let tok = &line[start..end];
-            if is_secret_value_pattern(tok) {
-                detected = true;
+            if is_secret_value_pattern(tok) || auth_tokens[index] {
                 let candidate = SecretCandidate {
                     source_path: src_path.to_path_buf(),
                     field_path: field_path.clone(),
@@ -451,41 +464,6 @@ pub(super) fn sanitize_markdown_secrets(
             cursor = end;
         }
 
-        if !drop_line && !detected && is_secret_value_pattern(line) {
-            let candidate = SecretCandidate {
-                source_path: src_path.to_path_buf(),
-                field_path: field_path.clone(),
-                suggested_var: suggest_var_name(file_stem, Some(&format!("LINE_{line_num}"))),
-                redacted_preview: redact_secret_preview(line),
-            };
-            match prompter.confirm_secret(&candidate)? {
-                SecretDecision::ReplaceWithVar(var_name) => {
-                    if !is_valid_var_name(&var_name) {
-                        return Err(ImportError::InvalidVarName { name: var_name });
-                    }
-                    rebuilt.clear();
-                    rebuilt.push_str("${");
-                    rebuilt.push_str(&var_name);
-                    rebuilt.push('}');
-                    report.replaced_secrets.push(ReplacedSecret {
-                        field_path: field_path.clone(),
-                        var_name,
-                    });
-                }
-                SecretDecision::Skip => {
-                    report.skipped_secrets.push(SkippedSecret {
-                        source_path: src_path.to_path_buf(),
-                        field_path: field_path.clone(),
-                    });
-                    report.warnings.push(format!(
-                        "dropped line {line_num} in {} containing secret-like value",
-                        src_path.display()
-                    ));
-                    drop_line = true;
-                }
-            }
-        }
-
         if !drop_line {
             rebuilt.push_str(&line[cursor..]);
             kept_lines.push(rebuilt);
@@ -497,6 +475,46 @@ pub(super) fn sanitize_markdown_secrets(
         out.push('\n');
     }
     Ok(out)
+}
+
+fn auth_scheme_credential_tokens(line: &str, spans: &[(usize, usize)]) -> Vec<bool> {
+    let mut tokens = vec![false; spans.len()];
+    for index in 0..spans.len().saturating_sub(1) {
+        let scheme =
+            line[spans[index].0..spans[index].1].trim_matches(|ch: char| !ch.is_ascii_alphabetic());
+        if !scheme.eq_ignore_ascii_case("bearer") && !scheme.eq_ignore_ascii_case("basic") {
+            continue;
+        }
+        let token = trim_auth_token(&line[spans[index + 1].0..spans[index + 1].1]);
+        if looks_like_credential(token) {
+            tokens[index + 1] = true;
+        }
+    }
+    tokens
+}
+
+fn trim_auth_token(token: &str) -> &str {
+    token.trim_matches(|ch: char| {
+        !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.' | '+' | '/' | '=')
+    })
+}
+
+fn looks_like_credential(token: &str) -> bool {
+    if token.len() < 16 || token.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let has_lower = token.chars().any(|ch| ch.is_ascii_lowercase());
+    let has_upper = token.chars().any(|ch| ch.is_ascii_uppercase());
+    let has_digit = token.chars().any(|ch| ch.is_ascii_digit());
+    let has_symbol = token.chars().any(|ch| !ch.is_ascii_alphanumeric());
+    let classes = [has_lower, has_upper, has_digit, has_symbol]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+    if classes >= 2 {
+        return true;
+    }
+    token.split('.').count() == 3 && token.split('.').all(|segment| segment.len() >= 4)
 }
 
 fn whitespace_token_spans(line: &str) -> Vec<(usize, usize)> {

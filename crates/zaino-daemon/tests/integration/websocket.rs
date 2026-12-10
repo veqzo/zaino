@@ -1991,3 +1991,82 @@ async fn config_import_file_rejects_unconfirmed_overwrite_paths() {
 
     harness.handle.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_promotion_sends_config_changed_for_written_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    std::fs::create_dir_all(store.join("hooks")).expect("create hooks dir");
+    std::fs::set_permissions(store.join("hooks"), std::fs::Permissions::from_mode(0o700))
+        .expect("set hooks mode");
+
+    let source = harness.tmp.path().join(".claude/settings.json");
+    std::fs::create_dir_all(source.parent().expect("settings parent"))
+        .expect("create settings dir");
+    std::fs::write(
+        &source,
+        r#"{
+  "model": "sonnet",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "echo ok" }]
+      }
+    ]
+  }
+}"#,
+    )
+    .expect("write settings source");
+
+    // Make the Store root read-only so the hook write succeeds and settings.toml fails.
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o555))
+        .expect("set store mode");
+
+    let response = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert!(response.get("error").is_some(), "{response}");
+
+    let notification = loop {
+        let notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+            .await
+            .expect("notification");
+        if notif["params"]["reason"] == "import_file" {
+            break notif;
+        }
+    };
+    let paths = notification["params"]["paths"]
+        .as_array()
+        .expect("paths")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        paths.iter().any(|path| path.starts_with("hooks/")),
+        "written hook path missing from notification: {paths:?}"
+    );
+    assert!(
+        !store.join("settings.toml").exists(),
+        "failed promotion must not create settings.toml"
+    );
+
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700))
+        .expect("restore store mode");
+    harness.handle.shutdown().await;
+}

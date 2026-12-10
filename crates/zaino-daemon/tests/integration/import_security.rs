@@ -657,6 +657,14 @@ fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<()
         "-----BEGIN PRIVATE KEY-----\nMIIEfakekeymaterial\n-----END PRIVATE KEY-----\n",
     )?;
     write_fixture(
+        &skill_dir.join("references/cert.txt"),
+        "-----BEGIN CERTIFICATE-----\nMIIEfakecertificate\n-----END CERTIFICATE-----\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("references/note.txt"),
+        "The marker -----BEGIN PRIVATE KEY----- appears in prose.\n",
+    )?;
+    write_fixture(
         &skill_dir.join("scripts/api.sh"),
         "curl -H \"Authorization: Bearer opaque_token_value\" https://example.com\n",
     )?;
@@ -681,6 +689,14 @@ fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<()
         "warnings: {:?}",
         report.warnings
     );
+    let cert = fs::read_to_string(store_skill.join("references/cert.txt"))?;
+    assert!(cert.contains("-----BEGIN CERTIFICATE-----"), "cert: {cert}");
+    assert!(cert.contains("MIIEfakecertificate"), "cert: {cert}");
+    let note = fs::read_to_string(store_skill.join("references/note.txt"))?;
+    assert!(
+        note.contains("The marker -----BEGIN PRIVATE KEY----- appears in prose."),
+        "note: {note}"
+    );
     let api = fs::read_to_string(store_skill.join("scripts/api.sh"))?;
     assert!(!api.contains("opaque_token_value"), "api: {api}");
     assert!(api.contains("${"), "api: {api}");
@@ -689,5 +705,60 @@ fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<()
         crlf,
         "CRLF support file must round-trip unchanged"
     );
+    Ok(())
+}
+
+#[test]
+fn markdown_prose_survives_auth_scheme_detection_while_credentials_do_not()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/rules/auth.md"),
+        "## Basic Usage\n\nThis is a basic example.\n\nSend a Bearer token with each request.\n\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\ncurl -H \"Authorization: Bearer abc123def456ghi789\" https://example.com\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/auth.md"))?;
+
+    assert!(stored.contains("## Basic Usage"), "stored: {stored}");
+    assert!(
+        stored.contains("This is a basic example."),
+        "stored: {stored}"
+    );
+    assert!(
+        stored.contains("Send a Bearer token with each request."),
+        "stored: {stored}"
+    );
+    assert!(!stored.contains("eyJhbGciOiJIUzI1NiJ9"), "stored: {stored}");
+    assert!(!stored.contains("abc123def456ghi789"), "stored: {stored}");
+    assert!(report.skipped_secrets.len() >= 2, "{report:?}");
+    Ok(())
+}
+
+#[test]
+fn markdown_private_key_blocks_are_skipped_whole() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/rules/key.md"),
+        "# Key\n\nBefore.\n-----BEGIN RSA PRIVATE KEY-----\nMIIEfakekeymaterial1\nMIIEfakekeymaterial2\n-----END RSA PRIVATE KEY-----\nAfter.\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let _report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/key.md"))?;
+
+    assert!(stored.contains("Before."), "stored: {stored}");
+    assert!(stored.contains("After."), "stored: {stored}");
+    assert!(
+        !stored.contains("BEGIN RSA PRIVATE KEY"),
+        "stored: {stored}"
+    );
+    assert!(!stored.contains("END RSA PRIVATE KEY"), "stored: {stored}");
+    assert!(!stored.contains("MIIEfakekeymaterial"), "stored: {stored}");
     Ok(())
 }

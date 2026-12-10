@@ -1,7 +1,7 @@
 //! Skill packages shell actions and async plumbing (`DESIGN.md` §15.2).
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +14,23 @@ use crate::ui::text_input::is_text_keystroke;
 use crate::ui::views::skill_packages::DialogField;
 
 use super::ZainoShell;
+
+fn store_file_path(store_root: &str, fetch_file: &str) -> Option<PathBuf> {
+    // Defence in depth: the joined path is absolute, but never pass a leading flag as a file.
+    if fetch_file.starts_with('-') {
+        return None;
+    }
+    let relative = Path::new(fetch_file);
+    if relative.components().next().is_none()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let path = PathBuf::from(store_root).join(relative);
+    path.is_absolute().then_some(path)
+}
 
 impl ZainoShell {
     pub(super) fn reload_skill_packages(&mut self, cx: &mut Context<Self>) {
@@ -332,11 +349,13 @@ impl ZainoShell {
         let fetch_file = file.clone();
         let future = async move {
             match client.daemon_status().await {
-                Ok(status) => {
-                    let path = PathBuf::from(status.store_root).join(&fetch_file);
-                    crate::editor::launch(&template, &path.to_string_lossy(), None, None)
-                        .map_err(|err| err.to_string())
-                }
+                Ok(status) => match store_file_path(&status.store_root, &fetch_file) {
+                    Some(path) => {
+                        crate::editor::launch(&template, &path.to_string_lossy(), None, None)
+                            .map_err(|err| err.to_string())
+                    }
+                    None => Err("package file is not a Store-relative path".to_owned()),
+                },
                 Err(err) => Err(err.to_string()),
             }
         };
@@ -349,5 +368,26 @@ impl ZainoShell {
             SkillPackagesViewModel::fail_editor_launch,
         );
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::store_file_path;
+
+    #[test]
+    fn editor_paths_must_be_store_relative_and_normal() {
+        let root = std::env::temp_dir();
+        let root_text = root.to_string_lossy();
+        assert_eq!(
+            store_file_path(&root_text, "skills/alpha/SKILL.md"),
+            Some(root.join("skills/alpha/SKILL.md"))
+        );
+        assert!(store_file_path(&root_text, "/etc/passwd").is_none());
+        assert!(store_file_path(&root_text, "../escape.md").is_none());
+        assert!(store_file_path(&root_text, "skills/../../escape.md").is_none());
+        assert!(store_file_path(&root_text, "-rf").is_none());
+        assert!(store_file_path(&root_text, "").is_none());
+        assert!(store_file_path("relative-store", "skills/alpha/SKILL.md").is_none());
     }
 }

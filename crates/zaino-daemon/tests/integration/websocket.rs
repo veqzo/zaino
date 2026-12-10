@@ -18,7 +18,7 @@ use zaino_daemon::{
     resolve_bind_addr, save_local_settings, start_server,
 };
 use zaino_protocol::{
-    INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
+    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
     METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
     METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
     METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_NOT_FOUND, METHOD_PACKAGES_ADD,
@@ -857,10 +857,20 @@ async fn config_import_file_handles_mcp_and_settings_destinations() {
     .await
     .expect("rpc");
     assert_eq!(mcp_import["result"]["store_path"], "mcp/github.toml");
-    let mcp = std::fs::read_to_string(harness.paths.store_root().as_path().join("mcp/github.toml"))
-        .expect("read imported mcp");
+    let mcp_path = harness.paths.store_root().as_path().join("mcp/github.toml");
+    let mcp = std::fs::read_to_string(&mcp_path).expect("read imported mcp");
     assert!(!mcp.contains("ghp_neverwrite000000"));
     assert!(mcp.contains("command"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&mcp_path)
+            .expect("mcp metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "new MCP file mode was {mode:o}");
+    }
 
     let settings_source = harness.tmp.path().join(".claude/settings.json");
     std::fs::create_dir_all(settings_source.parent().expect("parent")).expect("settings dir");
@@ -966,7 +976,8 @@ async fn config_import_file_reports_real_mcp_renames_and_removals() {
         METHOD_CONFIG_IMPORT_FILE,
         Some(json!({
             "source_path": source.display().to_string(),
-            "overwrite": true
+            "overwrite": true,
+            "confirmed_paths": ["mcp/github.toml"]
         })),
     )
     .await
@@ -1844,5 +1855,218 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     .expect("regenerate relative");
     assert_eq!(relative_overwrite["error"]["code"], INVALID_PARAMS);
 
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_config_adopt_leaves_the_store_unchanged() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    let store_file = store.join("skills/demo/credentials.json");
+    let store_content = "{\"token\":\"store\"}\n";
+    std::fs::create_dir_all(store_file.parent().expect("skill parent")).expect("create skill dir");
+    std::fs::write(
+        store.join("skills/demo/SKILL.md"),
+        "---\nname: demo\n---\n# Demo\n",
+    )
+    .expect("write skill");
+    std::fs::write(&store_file, store_content).expect("write support file");
+
+    let regenerate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+    assert!(regenerate.get("error").is_none(), "{regenerate}");
+
+    let native = harness
+        .tmp
+        .path()
+        .join(".claude/skills/demo/credentials.json");
+    assert!(native.is_file(), "generated support file missing");
+    std::fs::write(&native, "{\"token\":\"drift\"}\n").expect("drift support file");
+
+    let adopt = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native.display().to_string(),
+            "store_path": "skills/demo/credentials.json"
+        })),
+    )
+    .await
+    .expect("adopt");
+    assert_eq!(adopt["error"]["code"], DOMAIN_ERROR);
+    assert!(
+        adopt["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("did not write the requested Store file")),
+        "adopt error: {adopt}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store_file).expect("read support file"),
+        store_content,
+        "failed Adopt must not change the Store"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_rejects_unconfirmed_overwrite_paths() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::create_dir_all(store.join("mcp")).expect("create mcp dir");
+    std::fs::write(
+        store.join("mcp/first.toml"),
+        "transport = \"stdio\"\ncommand = \"old-first\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("write first mcp");
+    std::fs::write(
+        store.join("mcp/second.toml"),
+        "transport = \"stdio\"\ncommand = \"old-second\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("write second mcp");
+
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"}}}"#,
+    )
+    .expect("write first source");
+    let first = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": false
+        })),
+    )
+    .await
+    .expect("first import");
+    assert_eq!(first["error"]["code"], INVALID_PARAMS);
+    assert_eq!(first["error"]["data"]["kind"], "destination_exists");
+    let confirmed = first["error"]["data"]["store_paths"].clone();
+    assert_eq!(confirmed, json!(["mcp/first.toml"]));
+
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"second":{"command":"new-second"}}}"#,
+    )
+    .expect("write second source");
+    let second = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": confirmed
+        })),
+    )
+    .await
+    .expect("second import");
+    assert_eq!(second["error"]["code"], INVALID_PARAMS);
+    assert_eq!(second["error"]["data"]["kind"], "unconfirmed_changes");
+    assert_eq!(
+        second["error"]["data"]["store_paths"],
+        json!(["mcp/second.toml"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(store.join("mcp/first.toml")).expect("first mcp"),
+        "transport = \"stdio\"\ncommand = \"old-first\"\nharnesses = [\"claude\"]\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(store.join("mcp/second.toml")).expect("second mcp"),
+        "transport = \"stdio\"\ncommand = \"old-second\"\nharnesses = [\"claude\"]\n"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_promotion_sends_config_changed_for_written_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    std::fs::create_dir_all(store.join("hooks")).expect("create hooks dir");
+    std::fs::set_permissions(store.join("hooks"), std::fs::Permissions::from_mode(0o700))
+        .expect("set hooks mode");
+
+    let source = harness.tmp.path().join(".claude/settings.json");
+    std::fs::create_dir_all(source.parent().expect("settings parent"))
+        .expect("create settings dir");
+    std::fs::write(
+        &source,
+        r#"{
+  "model": "sonnet",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "echo ok" }]
+      }
+    ]
+  }
+}"#,
+    )
+    .expect("write settings source");
+
+    // Make the Store root read-only so the hook write succeeds and settings.toml fails.
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o555))
+        .expect("set store mode");
+
+    let response = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert!(response.get("error").is_some(), "{response}");
+
+    let notification = loop {
+        let notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+            .await
+            .expect("notification");
+        if notif["params"]["reason"] == "import_file" {
+            break notif;
+        }
+    };
+    let paths = notification["params"]["paths"]
+        .as_array()
+        .expect("paths")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        paths.iter().any(|path| path.starts_with("hooks/")),
+        "written hook path missing from notification: {paths:?}"
+    );
+    assert!(
+        !store.join("settings.toml").exists(),
+        "failed promotion must not create settings.toml"
+    );
+
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700))
+        .expect("restore store mode");
     harness.handle.shutdown().await;
 }

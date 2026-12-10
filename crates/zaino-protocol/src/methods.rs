@@ -254,6 +254,9 @@ pub struct ConfigImportFileParams {
     /// Whether an existing Store destination may be replaced.
     #[serde(default)]
     pub overwrite: bool,
+    /// Store-relative paths the Client showed in its overwrite confirmation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_paths: Vec<String>,
 }
 
 /// Result returned by `config.import_file`.

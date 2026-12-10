@@ -324,7 +324,7 @@ pub(crate) fn one_to_one_store_path(
             | NativeTargetKind::AgySkill { rel_path, .. }
             if rel_path.as_path() != Path::new("SKILL.md")
     ) {
-        // Supporting skill files are copied byte-for-byte, so they need no text parsing.
+        // Supporting skill files only need the secret scan, so they need no Markdown parsing.
         return Ok(Some(expected));
     }
 
@@ -563,6 +563,7 @@ pub(crate) fn record_adopted_path(
     paths: &DaemonPaths,
     abs_path: &Path,
     report: &ImportReport,
+    disk_bytes: &[u8],
 ) -> Result<(), DriftError> {
     let manifest_path = paths.state_manifest_path();
     let mut manifest = if let Some(manifest) = load_manifest(&manifest_path)? {
@@ -590,11 +591,7 @@ pub(crate) fn record_adopted_path(
 
     if is_partial {
         let key = matched_key.unwrap_or_else(|| abs_path.to_path_buf());
-        let Some(disk_bytes) = read_optional_bytes(abs_path)? else {
-            manifest.entries.remove(&key);
-            return Ok(save_manifest(paths, &manifest)?);
-        };
-        let disk_obj = parse_json_object(abs_path, &disk_bytes)?;
+        let disk_obj = parse_json_object(abs_path, disk_bytes)?;
         let entry = manifest
             .entries
             .entry(key.clone())
@@ -614,10 +611,7 @@ pub(crate) fn record_adopted_path(
         return Ok(save_manifest(paths, &manifest)?);
     }
 
-    let Some(disk_bytes) = read_optional_bytes(abs_path)? else {
-        return Ok(());
-    };
-    let disk_hash = sha256_hex(&disk_bytes);
+    let disk_hash = sha256_hex(disk_bytes);
 
     if let Some(key) = matched_key {
         if let Some(entry) = manifest.entries.get_mut(&key) {

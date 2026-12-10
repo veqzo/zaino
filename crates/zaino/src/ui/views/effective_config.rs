@@ -332,6 +332,7 @@ impl EffectiveConfigView {
                 source_path,
                 store_path: None,
                 overwrite: false,
+                confirmed_paths: Vec::new(),
             },
             cx,
         );
@@ -1356,7 +1357,10 @@ fn import_destination_exists(error: &DaemonClientError) -> Option<Vec<String>> {
         return None;
     };
     match serde_json::from_value::<ImportFileErrorData>(data.clone()) {
-        Ok(ImportFileErrorData::DestinationExists { store_paths }) => Some(store_paths),
+        Ok(
+            ImportFileErrorData::DestinationExists { store_paths }
+            | ImportFileErrorData::UnconfirmedChanges { store_paths },
+        ) => Some(store_paths),
         Err(err) => {
             tracing::warn!(error = %err, "unrecognized import error data");
             None
@@ -1520,4 +1524,28 @@ fn tokens_to_f32(tokens: usize) -> f32 {
 )]
 fn tokens_from_f32(value: f32) -> usize {
     value.max(0.0).round() as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::import_destination_exists;
+    use crate::daemon_client::DaemonClientError;
+    use zaino_protocol::{INVALID_PARAMS, ImportFileErrorData};
+
+    #[test]
+    fn unconfirmed_changes_reopens_the_inline_confirmation() {
+        let data = serde_json::to_value(ImportFileErrorData::UnconfirmedChanges {
+            store_paths: vec!["mcp/second.toml".to_owned()],
+        })
+        .expect("serialize import error");
+        let error = DaemonClientError::Rpc {
+            code: INVALID_PARAMS,
+            message: "Import confirmation does not cover every changed Store path".to_owned(),
+            data: Some(data),
+        };
+        assert_eq!(
+            import_destination_exists(&error),
+            Some(vec!["mcp/second.toml".to_owned()])
+        );
+    }
 }

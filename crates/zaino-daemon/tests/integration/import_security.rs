@@ -22,6 +22,10 @@ impl SecretPrompter for AcceptAllPrompter {
     }
 }
 
+fn pem_marker(kind: &str, label: &str) -> String {
+    format!("-----{kind} {label}-----")
+}
+
 fn write_fixture(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -512,5 +516,265 @@ fn store_permissions_symlink_refusal_legacy_hook_names_and_symlinked_roots()
             .ok_or("must refuse symlink parent in store")?;
         assert!(err2.to_string().contains("symlink"), "err2: {err2}");
     }
+    Ok(())
+}
+
+#[test]
+fn skill_support_files_are_secret_scanned_and_non_utf8_is_skipped() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/sec-support");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: sec-support\n---\n\nSafe skill.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/deploy.sh"),
+        "#!/bin/sh\nAPI_TOKEN=sk_live_fake00000000\necho safe\n",
+    )?;
+    let non_utf8 = skill_dir.join("assets/logo.bin");
+    fs::create_dir_all(non_utf8.parent().ok_or("logo parent")?)?;
+    fs::write(&non_utf8, [0xff, 0xfe, 0x00, 0x80])?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store_skill = paths.store_root().as_path().join("skills/sec-support");
+    let script = fs::read_to_string(store_skill.join("scripts/deploy.sh"))?;
+    assert!(!script.contains("sk_live_fake00000000"), "script: {script}");
+    assert!(script.contains("echo safe"), "script: {script}");
+    assert!(
+        !store_skill.join("assets/logo.bin").exists(),
+        "non-UTF-8 support file must not be imported"
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("non-UTF-8 skill support file")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert!(!report.warnings.join("\n").contains("sk_live_fake00000000"));
+
+    write_fixture(
+        &skill_dir.join("scripts/deploy.sh"),
+        "#!/bin/sh\nGITHUB_TOKEN=ghp_fake000000000000\necho adopted\n",
+    )?;
+    import_path(&paths, &skill_dir.join("scripts/deploy.sh"), &mut prompter)?;
+    let adopted = fs::read_to_string(store_skill.join("scripts/deploy.sh"))?;
+    assert!(
+        !adopted.contains("ghp_fake000000000000"),
+        "adopted: {adopted}"
+    );
+    assert!(adopted.contains("echo adopted"), "adopted: {adopted}");
+
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/sec-support-var");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: sec-support-var\n---\n\nSafe skill.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/deploy.sh"),
+        "#!/bin/sh\nAPI_TOKEN=sk_live_fake00000000\necho safe\n",
+    )?;
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    assert_eq!(report.replaced_secrets.len(), 1);
+    let script = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/sec-support-var/scripts/deploy.sh"),
+    )?;
+    assert!(!script.contains("sk_live_fake00000000"), "script: {script}");
+    assert!(script.contains("${"), "script: {script}");
+    assert!(script.contains("echo safe"), "script: {script}");
+    Ok(())
+}
+
+#[test]
+fn skill_denylist_is_case_insensitive_and_covers_secret_names() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/denylist");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: denylist\n---\n\nSafe skill.\n",
+    )?;
+    let blocked = [
+        "credentials.json",
+        "Credentials/notes.txt",
+        "secrets.yaml",
+        ".npmrc",
+        ".NPMRC",
+        ".netrc",
+        "client.p12",
+        "client.PFX",
+        "store.keystore",
+        ".ENV",
+        "ID_RSA",
+    ];
+    for rel in blocked {
+        write_fixture(&skill_dir.join(rel), "must not reach the Store\n")?;
+    }
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store_skill = paths.store_root().as_path().join("skills/denylist");
+    for rel in blocked {
+        assert!(
+            !store_skill.join(rel).exists(),
+            "denylisted entry `{rel}` reached the Store"
+        );
+    }
+    assert!(report.warnings.join("\n").contains("credentials.json"));
+
+    let single_report = import_path(&paths, &skill_dir.join(".NPMRC"), &mut prompter)?;
+    assert!(!store_skill.join(".NPMRC").exists());
+    assert!(
+        single_report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(".NPMRC")),
+        "warnings: {:?}",
+        single_report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/pem-bearer");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: pem-bearer\n---\n\nSafe skill.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("references/key.txt"),
+        &format!(
+            "{}\nMIIEfakekeymaterial\n{}\n",
+            pem_marker("BEGIN", "PRIVATE KEY"),
+            pem_marker("END", "PRIVATE KEY")
+        ),
+    )?;
+    write_fixture(
+        &skill_dir.join("references/cert.txt"),
+        "-----BEGIN CERTIFICATE-----\nMIIEfakecertificate\n-----END CERTIFICATE-----\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("references/note.txt"),
+        &format!(
+            "The marker {} appears in prose.\n",
+            pem_marker("BEGIN", "PRIVATE KEY")
+        ),
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/api.sh"),
+        "curl -H \"Authorization: Bearer opaque_token_value\" https://example.com\n",
+    )?;
+    let crlf = b"line one\r\nline two\r\n";
+    fs::create_dir_all(skill_dir.join("assets"))?;
+    fs::write(skill_dir.join("assets/notes.txt"), crlf)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store_skill = paths.store_root().as_path().join("skills/pem-bearer");
+
+    assert!(
+        !store_skill.join("references/key.txt").exists(),
+        "PEM private key file must not be imported"
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    let cert = fs::read_to_string(store_skill.join("references/cert.txt"))?;
+    assert!(cert.contains("-----BEGIN CERTIFICATE-----"), "cert: {cert}");
+    assert!(cert.contains("MIIEfakecertificate"), "cert: {cert}");
+    let note = fs::read_to_string(store_skill.join("references/note.txt"))?;
+    let expected_note = format!(
+        "The marker {} appears in prose.",
+        pem_marker("BEGIN", "PRIVATE KEY")
+    );
+    assert!(note.contains(expected_note.as_str()), "note: {note}");
+    let api = fs::read_to_string(store_skill.join("scripts/api.sh"))?;
+    assert!(!api.contains("opaque_token_value"), "api: {api}");
+    assert!(api.contains("${"), "api: {api}");
+    assert_eq!(
+        fs::read(store_skill.join("assets/notes.txt"))?,
+        crlf,
+        "CRLF support file must round-trip unchanged"
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_prose_survives_auth_scheme_detection_while_credentials_do_not()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/rules/auth.md"),
+        "## Basic Usage\n\nThis is a basic example.\n\nSend a Bearer token with each request.\n\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\ncurl -H \"Authorization: Bearer abc123def456ghi789\" https://example.com\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/auth.md"))?;
+
+    assert!(stored.contains("## Basic Usage"), "stored: {stored}");
+    assert!(
+        stored.contains("This is a basic example."),
+        "stored: {stored}"
+    );
+    assert!(
+        stored.contains("Send a Bearer token with each request."),
+        "stored: {stored}"
+    );
+    assert!(!stored.contains("eyJhbGciOiJIUzI1NiJ9"), "stored: {stored}");
+    assert!(!stored.contains("abc123def456ghi789"), "stored: {stored}");
+    assert!(report.skipped_secrets.len() >= 2, "{report:?}");
+    Ok(())
+}
+
+#[test]
+fn markdown_private_key_blocks_are_skipped_whole() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/rules/key.md"),
+        &format!(
+            "# Key\n\nBefore.\n{}\nMIIEfakekeymaterial1\nMIIEfakekeymaterial2\n{}\nAfter.\n",
+            pem_marker("BEGIN", "RSA PRIVATE KEY"),
+            pem_marker("END", "RSA PRIVATE KEY")
+        ),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let _report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/key.md"))?;
+
+    assert!(stored.contains("Before."), "stored: {stored}");
+    assert!(stored.contains("After."), "stored: {stored}");
+    assert!(
+        !stored.contains("BEGIN RSA PRIVATE KEY"),
+        "stored: {stored}"
+    );
+    assert!(!stored.contains("END RSA PRIVATE KEY"), "stored: {stored}");
+    assert!(!stored.contains("MIIEfakekeymaterial"), "stored: {stored}");
     Ok(())
 }

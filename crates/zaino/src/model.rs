@@ -2,11 +2,13 @@
 
 pub mod agent_config;
 pub mod connection;
+pub(crate) mod effective;
 pub mod routing;
 pub(crate) mod settings;
 pub(crate) mod sync;
 
 pub use connection::ConnectionState;
+pub use effective::{EffectiveModel, RoleChoice};
 pub use routing::{AgentConfigMode, NavRoute, ShellState, SidebarItem, SyncBadge};
 pub(crate) use settings::{
     ClientSaveQueue, ClientSettings, EditorPreset, SaveFinish, SaveStart, SettingsField,

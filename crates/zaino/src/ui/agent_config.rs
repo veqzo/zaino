@@ -36,6 +36,7 @@ pub struct AgentConfigFiles {
     editor_busy: bool,
     editor_template: String,
     load_seq: u64,
+    pending_select: Option<String>,
 }
 
 impl AgentConfigFiles {
@@ -58,6 +59,7 @@ impl AgentConfigFiles {
             editor_busy: false,
             editor_template: String::new(),
             load_seq: 0,
+            pending_select: None,
         }
     }
 
@@ -98,6 +100,17 @@ impl AgentConfigFiles {
     #[must_use]
     pub fn selected_path(&self) -> Option<&str> {
         self.model.selected_path()
+    }
+
+    /// Opens a Store path in Files mode, refreshing the list when it is not loaded yet.
+    pub fn open_store_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.model.select(path) {
+            self.load_file(path, cx);
+            cx.notify();
+            return;
+        }
+        self.pending_select = Some(path.to_owned());
+        self.refresh_list(cx);
     }
 
     fn listen_for_notifications(client: &Arc<dyn DaemonClient>, cx: &mut Context<Self>) {
@@ -165,7 +178,11 @@ impl AgentConfigFiles {
                 match result {
                     Ok(Ok(entries)) => {
                         view.model.set_list_status(LoadStatus::Idle);
-                        if let Some(path) = view.model.set_entries_and_pick(entries) {
+                        let preferred = view.pending_select.take();
+                        if let Some(path) = view
+                            .model
+                            .set_entries_preferring(entries, preferred.as_deref())
+                        {
                             view.load_file(&path, cx);
                         }
                     }

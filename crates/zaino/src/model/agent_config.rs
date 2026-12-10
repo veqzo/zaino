@@ -122,7 +122,21 @@ impl FilesModel {
     ///
     /// Returns the path that the detail pane should load, if any.
     pub fn set_entries_and_pick(&mut self, result: ConfigListResult) -> Option<String> {
+        self.set_entries_preferring(result, None)
+    }
+
+    /// Replaces the list and selects `preferred` before falling back to the first row.
+    ///
+    /// Returns the path that the detail pane should load, if any.
+    pub fn set_entries_preferring(
+        &mut self,
+        result: ConfigListResult,
+        preferred: Option<&str>,
+    ) -> Option<String> {
         self.set_entries(result);
+        if let Some(path) = preferred.filter(|path| self.select(path)) {
+            return Some(path.to_owned());
+        }
         if self.selected.is_none() {
             let first = self.entries.first()?.path.clone();
             if !self.select(&first) {

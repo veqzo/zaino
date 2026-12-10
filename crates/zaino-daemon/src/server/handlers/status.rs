@@ -173,14 +173,10 @@ fn convert_effective_report(report: EffectiveConfigReport) -> EffectiveComputeRe
         })
         .collect();
 
-    let warnings = [
-        report.harness_notice,
-        report.role_notice,
-        report.directory_issue,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let warnings = [report.harness_notice, report.role_notice]
+        .into_iter()
+        .flatten()
+        .collect();
 
     EffectiveComputeResult {
         dir: report.dir.display().to_string(),
@@ -192,6 +188,7 @@ fn convert_effective_report(report: EffectiveConfigReport) -> EffectiveComputeRe
         role_id: report.role_id,
         role_name: report.role_name,
         harness_installed: report.harness_installed,
+        directory_issue: report.directory_issue,
         rows,
         total_at_start_tokens: report.at_start_tokens,
         warnings,

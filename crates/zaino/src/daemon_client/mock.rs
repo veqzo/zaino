@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::broadcast;
 use zaino_protocol::{
-    ConfigAdoptParams, ConfigAdoptResult, ConfigListParams, ConfigListResult, ConfigReadParams,
-    ConfigReadResult, ConfigRegenerateParams, ConfigRegenerateResult, DaemonCapabilities,
-    DaemonRestartResult, DaemonStatusResult, InitializeResult, ProtocolVersion, SettingsGetResult,
+    ConfigAdoptParams, ConfigAdoptResult, ConfigImportFileParams, ConfigImportFileResult,
+    ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
+    ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult, DaemonStatusResult,
+    DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
+    EffectiveComputeResult, HarnessKind, InitializeResult, ProtocolVersion, SettingsGetResult,
     SettingsUpdateParams, SyncRunResult, SyncStatusResult,
 };
 
@@ -34,6 +36,11 @@ pub struct MockDaemonClient {
     adopt_calls: Mutex<Vec<ConfigAdoptParams>>,
     regenerate_calls: Mutex<Vec<ConfigRegenerateParams>>,
     regenerate_result: Mutex<ConfigRegenerateResult>,
+    import_calls: Mutex<Vec<ConfigImportFileParams>>,
+    effective_result: Mutex<EffectiveComputeResult>,
+    effective_calls: Mutex<Vec<EffectiveComputeParams>>,
+    suggestions: Mutex<DirectoriesSuggestResult>,
+    suggest_calls: AtomicUsize,
     sync_status: Mutex<SyncStatusResult>,
     sync_run: Mutex<MockSyncRun>,
     settings: Mutex<SettingsGetResult>,
@@ -82,6 +89,24 @@ impl MockDaemonClient {
                 warnings: Vec::new(),
                 entry_errors: Vec::new(),
             }),
+            import_calls: Mutex::new(Vec::new()),
+            effective_result: Mutex::new(EffectiveComputeResult {
+                dir: "/tmp/project".to_owned(),
+                harness: HarnessKind::Claude,
+                machine: "mock-machine".to_owned(),
+                role_id: None,
+                role_name: None,
+                harness_installed: true,
+                directory_issue: None,
+                rows: Vec::new(),
+                total_at_start_tokens: 0,
+                warnings: Vec::new(),
+            }),
+            effective_calls: Mutex::new(Vec::new()),
+            suggestions: Mutex::new(DirectoriesSuggestResult {
+                directories: Vec::new(),
+            }),
+            suggest_calls: AtomicUsize::new(0),
             sync_status: Mutex::new(SyncStatusResult {
                 initialized: false,
                 remote: None,
@@ -155,6 +180,39 @@ impl MockDaemonClient {
         self.regenerate_calls
             .lock()
             .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    /// Returns every `config.import_file` call received so far.
+    pub fn import_calls(&self) -> Vec<ConfigImportFileParams> {
+        self.import_calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    /// Replaces the payload returned by `effective.compute`.
+    pub fn set_effective_result(&self, result: EffectiveComputeResult) {
+        if let Ok(mut guard) = self.effective_result.lock() {
+            *guard = result;
+        }
+    }
+
+    /// Returns every `effective.compute` call received so far.
+    pub fn effective_calls(&self) -> Vec<EffectiveComputeParams> {
+        self.effective_calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    /// Replaces the payload returned by `directories.suggest`.
+    pub fn set_suggestions(&self, result: DirectoriesSuggestResult) {
+        if let Ok(mut guard) = self.suggestions.lock() {
+            *guard = result;
+        }
+    }
+
+    /// Returns how many times `directories.suggest` was called.
+    pub fn suggest_count(&self) -> usize {
+        self.suggest_calls.load(Ordering::SeqCst)
     }
 
     /// Replaces the payload returned by `sync.status`.
@@ -382,6 +440,61 @@ impl DaemonClient for MockDaemonClient {
                     .map_err(|_| DaemonClientError::Transport {
                         detail: "mock lock poisoned".to_owned(),
                     })?;
+            Ok(guard.clone())
+        })
+    }
+
+    fn config_import_file(
+        &self,
+        params: ConfigImportFileParams,
+    ) -> ClientFuture<'_, ConfigImportFileResult> {
+        Box::pin(async move {
+            self.import_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params.clone());
+            Ok(ConfigImportFileResult {
+                store_path: params.store_path,
+                bytes_written: 0,
+            })
+        })
+    }
+
+    fn effective_compute(
+        &self,
+        params: EffectiveComputeParams,
+    ) -> ClientFuture<'_, EffectiveComputeResult> {
+        Box::pin(async move {
+            self.effective_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params);
+            let guard = self
+                .effective_result
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            Ok(guard.clone())
+        })
+    }
+
+    fn directories_suggest(
+        &self,
+        _params: DirectoriesSuggestParams,
+    ) -> ClientFuture<'_, DirectoriesSuggestResult> {
+        Box::pin(async move {
+            self.suggest_calls.fetch_add(1, Ordering::SeqCst);
+            let guard = self
+                .suggestions
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
             Ok(guard.clone())
         })
     }

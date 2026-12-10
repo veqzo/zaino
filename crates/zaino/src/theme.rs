@@ -142,6 +142,18 @@ pub mod colors {
     /// Danger card border (`#442428`).
     pub const DANGER_BORDER: ColorToken = ColorToken::opaque(0x44_24_28);
 
+    /// Notice background (`#17151f`).
+    pub const NOTICE_BG: ColorToken = ColorToken::opaque(0x17_15_1f);
+    /// Notice border (`#2d2845`).
+    pub const NOTICE_BORDER: ColorToken = ColorToken::opaque(0x2d_28_45);
+
+    /// Project pill background (`#14202e`).
+    pub const PILL_PROJECT_BG: ColorToken = ColorToken::opaque(0x14_20_2e);
+    /// Unmanaged pill background (`#26240f`).
+    pub const PILL_UNMANAGED_BG: ColorToken = ColorToken::opaque(0x26_24_0f);
+    /// Leak pill background (`#2a1719`).
+    pub const PILL_LEAK_BG: ColorToken = ColorToken::opaque(0x2a_17_19);
+
     /// Claude Code identity colour (`#8b7cff`).
     pub const HARNESS_CLAUDE: ColorToken = ColorToken::opaque(0x8b_7c_ff);
     /// Codex identity colour (`#5fe0a8`).

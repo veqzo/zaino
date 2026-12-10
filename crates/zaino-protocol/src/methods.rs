@@ -387,6 +387,9 @@ pub struct EffectiveComputeResult {
     pub role_name: Option<String>,
     /// Whether the Harness executable is installed on `PATH`.
     pub harness_installed: bool,
+    /// Non-fatal issue when the target directory is missing or unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_issue: Option<String>,
     /// Effective config rows.
     pub rows: Vec<EffectiveConfigRowDto>,
     /// Total `At start` approximate tokens.

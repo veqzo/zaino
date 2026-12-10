@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use thiserror::Error;
 use zaino_config::{
-    ManifestEntry, ManifestError, ManifestSubEntry, ROUTING_KEYS, StateManifest,
-    canonical_json_hash, parse_markdown_document, sha256_hex,
+    ManifestEntry, ManifestError, ManifestSubEntry, StateManifest, canonical_json_hash,
+    has_conditional_directives, parse_markdown_document, sha256_hex,
 };
 use zaino_harness::{
     NativeTargetKind, allowed_partial_json_targets, classify_native_path, native_scan_dirs,
@@ -318,6 +318,15 @@ pub(crate) fn one_to_one_store_path(
     if &expected != source {
         return Ok(None);
     }
+    if matches!(
+        &kind,
+        NativeTargetKind::ClaudeSkill { rel_path, .. }
+            | NativeTargetKind::AgySkill { rel_path, .. }
+            if rel_path.as_path() != Path::new("SKILL.md")
+    ) {
+        // Supporting skill files are copied byte-for-byte, so they need no text parsing.
+        return Ok(Some(expected));
+    }
 
     let store_file = paths.store_root().as_path().join(source);
     let raw = match fs::read_to_string(&store_file) {
@@ -333,12 +342,29 @@ pub(crate) fn one_to_one_store_path(
     let Ok(document) = parse_markdown_document(&raw) else {
         return Ok(None);
     };
-    let has_routing = ROUTING_KEYS
-        .iter()
-        .any(|key| document.frontmatter.contains_key(key));
+
+    // Claude commands and agents are imported with `harnesses: [claude]`; that single routing
+    // key is a lossless round-trip for those Claude-only entries.
+    let claude_only = matches!(
+        kind,
+        NativeTargetKind::ClaudeCommand { .. } | NativeTargetKind::ClaudeAgent { .. }
+    );
+    let harnesses = document
+        .frontmatter
+        .get_string_or_list("harnesses")
+        .ok()
+        .flatten();
+    let allowed_claude_harness = claude_only
+        && harnesses
+            .as_ref()
+            .is_none_or(|values| values.len() == 1 && values[0] == "claude");
+    let has_routing = document.frontmatter.contains_key("roles")
+        || document.frontmatter.contains_key("machines")
+        || (!allowed_claude_harness && document.frontmatter.contains_key("harnesses"));
     if has_routing
         || document.frontmatter.contains_key("paths")
-        || has_conditional_blocks(&document.body)
+        || document.frontmatter.contains_key("trigger")
+        || has_conditional_directives(&document.body)
     {
         return Ok(None);
     }
@@ -370,44 +396,6 @@ fn one_to_one_destination(kind: &NativeTargetKind) -> Option<String> {
         | NativeTargetKind::AgyHooks
         | NativeTargetKind::AgySettings => None,
     }
-}
-
-fn has_conditional_blocks(body: &str) -> bool {
-    let mut fence: Option<(char, usize)> = None;
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        if let Some((marker, length)) = fence {
-            let count = trimmed.chars().take_while(|&ch| ch == marker).count();
-            if count >= length && trimmed[count..].trim().is_empty() {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some(count) = opening_fence_len(trimmed, '`') {
-            fence = Some(('`', count));
-            continue;
-        }
-        if let Some(count) = opening_fence_len(trimmed, '~') {
-            fence = Some(('~', count));
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("<!-- harness:")
-            || lower.starts_with("<!-- /harness")
-            || lower.starts_with("<!-- role:")
-            || lower.starts_with("<!-- /role")
-            || lower.starts_with("<!-- machine:")
-            || lower.starts_with("<!-- /machine")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn opening_fence_len(line: &str, marker: char) -> Option<usize> {
-    let count = line.chars().take_while(|&ch| ch == marker).count();
-    (count >= 3).then_some(count)
 }
 
 pub(crate) fn check_planned_file(

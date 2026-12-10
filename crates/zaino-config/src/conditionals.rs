@@ -288,6 +288,33 @@ fn matches_ctx(kind: ConditionKind, values: &[String], ctx: &ConditionContext<'_
     }
 }
 
+/// Returns `true` when `body` contains a harness, role, or machine conditional directive
+/// outside fenced code blocks.
+///
+/// This shares the same fence tracking and line tokenizer as [`evaluate_conditionals`], so
+/// mid-line directives, compact `<!--harness:claude-->` forms, and fenced code blocks behave
+/// consistently. Malformed directives count as present because they are not lossless.
+#[must_use]
+pub fn has_conditional_directives(body: &str) -> bool {
+    let normalized = body.replace("\r\n", "\n");
+    let mut fence = FenceTracker::default();
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if fence.step(line) {
+            continue;
+        }
+        let Ok(segments) = tokenize_line(line, idx + 1) else {
+            return true;
+        };
+        if segments
+            .iter()
+            .any(|segment| matches!(segment, Segment::Open { .. } | Segment::Close { .. }))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn tokenize_line(line: &str, lineno: usize) -> Result<Vec<Segment<'_>>, ConditionalError> {
     let mut segments = Vec::new();
     let mut cursor = 0usize;

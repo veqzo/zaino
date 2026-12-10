@@ -267,6 +267,18 @@ impl FilesModel {
         };
     }
 
+    /// Records a failure message without clearing an in-flight action.
+    pub fn set_error(&mut self, error: impl Into<String>) {
+        self.action.error = Some(error.into());
+        self.action.message = None;
+    }
+
+    /// Records a success message without clearing an in-flight action.
+    pub fn set_message(&mut self, message: impl Into<String>) {
+        self.action.message = Some(message.into());
+        self.action.error = None;
+    }
+
     /// Records an action failure.
     pub fn fail_action(&mut self, error: impl Into<String>) {
         self.action = ActionState {
@@ -505,6 +517,28 @@ mod tests {
         let second = model.cached(&hash).expect("cached parse");
 
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn editor_notice_does_not_clear_an_in_flight_action() {
+        let mut model = FilesModel::new();
+        model.set_entries_and_pick(list(vec![entry(
+            "rules/style.md",
+            ConfigCategoryKind::Rules,
+            None,
+            false,
+        )]));
+        model.begin_action(FilesAction::Adopt);
+        model.set_message("Opened in external editor");
+        assert_eq!(model.action().running, Some(FilesAction::Adopt));
+        assert_eq!(
+            model.action().message.as_deref(),
+            Some("Opened in external editor")
+        );
+
+        model.set_error("editor failed");
+        assert_eq!(model.action().running, Some(FilesAction::Adopt));
+        assert_eq!(model.action().error.as_deref(), Some("editor failed"));
     }
 
     #[test]

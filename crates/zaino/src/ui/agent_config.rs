@@ -376,9 +376,9 @@ impl AgentConfigFiles {
             drop(this.update(cx, |view, cx| {
                 view.editor_busy = false;
                 match outcome {
-                    Ok(Ok(())) => view.model.finish_action("Opened in external editor"),
-                    Ok(Err(err)) => view.model.fail_action(err),
-                    Err(err) => view.model.fail_action(format!("Editor task failed: {err}")),
+                    Ok(Ok(())) => view.model.set_message("Opened in external editor"),
+                    Ok(Err(err)) => view.model.set_error(err),
+                    Err(err) => view.model.set_error(format!("Editor task failed: {err}")),
                 }
                 cx.notify();
             }));

@@ -1476,6 +1476,81 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         "default_policy = \"standard-dev\"\n"
     );
 
+    // Non-UTF-8 supporting skill files are copied byte-for-byte and must not break config.list.
+    let skill_dir = store.join("skills/binary-skill");
+    std::fs::create_dir_all(skill_dir.join("assets")).expect("create skill dirs");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: binary-skill\ndescription: Binary assets\n---\n# Binary\n",
+    )
+    .expect("write binary skill");
+    std::fs::write(
+        skill_dir.join("assets/logo.png"),
+        [0x89, 0x50, 0x4e, 0x47, 0x00, 0xff],
+    )
+    .expect("write binary asset");
+    send_rpc(&mut ws, 21, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate binary skill");
+    let native_png = harness
+        .tmp
+        .path()
+        .join(".claude/skills/binary-skill/assets/logo.png");
+    std::fs::write(&native_png, [0x00, 0xff, 0x10]).expect("drift binary asset");
+    let skills_list = send_rpc(
+        &mut ws,
+        22,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "skills"})),
+    )
+    .await
+    .expect("list skills");
+    assert!(
+        skills_list.get("result").is_some(),
+        "config.list must not fail on binary skill assets: {skills_list}"
+    );
+
+    // Imported Claude agents carry `harnesses: [claude]`; that is still a lossless Adopt target.
+    std::fs::create_dir_all(store.join("agents")).expect("create agents dir");
+    std::fs::write(
+        store.join("agents/reviewer.md"),
+        "---\nharnesses: [claude]\nmodel: sonnet\n---\n\nReview carefully.\n",
+    )
+    .expect("write Claude agent");
+    send_rpc(&mut ws, 23, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate agent");
+    let native_agent = harness.tmp.path().join(".claude/agents/reviewer.md");
+    std::fs::write(&native_agent, "# Review edit\n").expect("drift agent");
+    let agent_list = send_rpc(
+        &mut ws,
+        24,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "agents"})),
+    )
+    .await
+    .expect("list agents");
+    let agent_entry = agent_list["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "agents/reviewer.md")
+        .expect("agent entry");
+    assert_eq!(agent_entry["drifted"], true);
+    assert_eq!(agent_entry["one_to_one"], true);
+    let agent_adopt = send_rpc(
+        &mut ws,
+        25,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_agent.display().to_string(),
+            "store_path": "agents/reviewer.md"
+        })),
+    )
+    .await
+    .expect("adopt agent");
+    assert_eq!(agent_adopt["result"]["store_path"], "agents/reviewer.md");
+
     let relative_overwrite = send_rpc(
         &mut ws,
         17,

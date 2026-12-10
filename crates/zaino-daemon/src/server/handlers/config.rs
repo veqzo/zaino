@@ -1252,8 +1252,8 @@ mod tests {
         std::fs::create_dir_all(preview_first.parent().expect("preview parent"))?;
         std::fs::write(&preview_first, "first")?;
         std::fs::write(&preview_second, "second")?;
-        // A directory at the second target blocks the atomic rename for every user. It is
-        // created after the preview, so the preview itself cannot fail on it.
+        // The preview report is synthetic (built by hand below), so the directory at the
+        // second real target blocks the atomic rename for every user without touching a preview.
         std::fs::create_dir(real.store_root().as_path().join("mcp/second.toml"))?;
 
         let mut report = ImportReport::default();
@@ -1269,6 +1269,11 @@ mod tests {
             .expect_err("second target is a directory");
 
         assert_eq!(std::fs::read_to_string(&real_first)?, "first");
+        assert!(
+            failure.error.message.contains("mcp/second.toml"),
+            "error must name the failed target: {}",
+            failure.error.message
+        );
         assert_eq!(failure.report.imported_files, vec![real_first]);
         assert_eq!(
             changed_paths_from(&real, &failure.report),

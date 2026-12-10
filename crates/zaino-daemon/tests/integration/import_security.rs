@@ -710,7 +710,7 @@ fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<()
     );
     assert!(note.contains(expected_note.as_str()), "note: {note}");
     let api = fs::read_to_string(store_skill.join("scripts/api.sh"))?;
-    assert!(!api.contains("opaque_token_value1"), "api: {api}");
+    assert!(!api.contains("opaque_token_value"), "api: {api}");
     assert!(api.contains("${"), "api: {api}");
     assert_eq!(
         fs::read(store_skill.join("assets/notes.txt"))?,
@@ -863,7 +863,7 @@ fn markdown_unterminated_pem_skips_the_following_base64_body() -> Result<(), Box
     write_fixture(
         &home.join(".claude/rules/body.md"),
         &format!(
-            "# Partial\n\nBefore.\n{}\nMIIEfakekeymaterial1\nMIIEfakekeymaterial2\nAfter unterminated marker.\n",
+            "# Partial\n\nBefore.\n{}\nMIIEfakekeymaterial1\nMIIEfakekeymaterial2\nMIIE\nAfter unterminated marker.\n",
             pem_marker("BEGIN", "PRIVATE KEY")
         ),
     )?;
@@ -879,13 +879,13 @@ fn markdown_unterminated_pem_skips_the_following_base64_body() -> Result<(), Box
         "stored: {stored}"
     );
     assert!(!stored.contains("BEGIN PRIVATE KEY"), "stored: {stored}");
-    assert!(!stored.contains("MIIEfakekeymaterial"), "stored: {stored}");
+    assert!(!stored.contains("MIIE"), "stored: {stored}");
     assert!(
         report
             .warnings
             .iter()
             .any(|warning| warning.contains("unterminated PEM private key")
-                && warning.contains("skipped 2 base64 lines")),
+                && warning.contains("skipped 3 base64 lines")),
         "warnings: {:?}",
         report.warnings
     );
@@ -915,6 +915,9 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
          Quote: Authorization: 'Bearer abc123def456ghi789'\n\
          Paren: (Bearer abc123def456ghi789)\n\
          Html: <code>Authorization: Bearer abc123def456ghi789</code>\n\
+         Html basic: <code>Authorization: Basic dXNlcjpwYXNz</code>\n\
+         Basic dot: Authorization: Basic dXNlcjpwYXNz.\n\
+         Short html bearer: <code>Authorization: Bearer abc123def456</code>\n\
          Placeholder angle: Authorization: Bearer <YOUR_ACCESS_TOKEN>\n\
          Placeholder dollar: Authorization: Bearer $API_KEY\n\
          Placeholder braces: Authorization: Bearer ${VAR}\n\
@@ -956,7 +959,11 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
         "stored: {stored}"
     );
     assert!(
-        report.skipped_secrets.len() >= 8,
+        stored.contains("<code>Authorization: Bearer abc123def456</code>"),
+        "short Bearer must survive the HTML tag trim: {stored}"
+    );
+    assert!(
+        report.skipped_secrets.len() >= 10,
         "skipped secrets: {:?}",
         report.skipped_secrets
     );
@@ -966,7 +973,7 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
             .iter()
             .filter(|warning| warning.contains("dropped line"))
             .count()
-            >= 8,
+            >= 10,
         "warnings: {:?}",
         report.warnings
     );

@@ -436,6 +436,9 @@ pub(super) fn sanitize_markdown_secrets(
                 while body_end < lines.len() && is_pem_body_line(lines[body_end]) {
                     body_end += 1;
                 }
+                if body_end < lines.len() && is_pem_tail_line(lines[body_end]) {
+                    body_end += 1;
+                }
                 let skipped_body = body_end - body_start;
                 if skipped_body == 0 {
                     report.warnings.push(format!(
@@ -525,10 +528,17 @@ enum AuthScheme {
 
 fn is_pem_body_line(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.len() >= 16
-        && trimmed
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    trimmed.len() >= 16 && is_base64_text(trimmed)
+}
+
+fn is_pem_tail_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    (1..16).contains(&trimmed.len()) && is_base64_text(trimmed)
+}
+
+fn is_base64_text(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
 }
 
 fn auth_scheme_token(token: &str) -> Option<AuthScheme> {
@@ -559,7 +569,7 @@ fn auth_scheme_credential_tokens(line: &str, spans: &[(usize, usize)]) -> Vec<bo
         if is_placeholder_or_var(raw) {
             continue;
         }
-        let token = trim_auth_token(raw);
+        let token = trim_auth_token(trim_token_suffix(raw));
         let credential = match scheme {
             AuthScheme::Bearer => looks_like_bearer_credential(token),
             AuthScheme::Basic => looks_like_basic_credential(token),
@@ -584,20 +594,24 @@ fn is_placeholder_or_var(raw: &str) -> bool {
 
 fn trim_token_suffix(raw: &str) -> &str {
     let mut token = raw.trim_matches(|ch| ch == '"' || ch == '\'');
+    token = token.trim_end_matches(is_trailing_token_punctuation);
     // Drop a trailing HTML tag such as `</code>` before judging the token.
     if token.ends_with('>')
         && let Some(start) = token.rfind('<')
         && start > 0
     {
         token = &token[..start];
+        token = token.trim_end_matches(is_trailing_token_punctuation);
     }
-    token.trim_end_matches(|ch: char| {
-        !ch.is_ascii_alphanumeric()
-            && !matches!(
-                ch,
-                '-' | '_' | '.' | '+' | '/' | '=' | '<' | '>' | '$' | '{' | '}'
-            )
-    })
+    token
+}
+
+fn is_trailing_token_punctuation(ch: char) -> bool {
+    !ch.is_ascii_alphanumeric()
+        && !matches!(
+            ch,
+            '-' | '_' | '+' | '/' | '=' | '<' | '>' | '$' | '{' | '}'
+        )
 }
 
 fn trim_auth_token(token: &str) -> &str {

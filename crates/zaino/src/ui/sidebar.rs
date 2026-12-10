@@ -1,13 +1,14 @@
 //! Phase 1 fixed 244px sidebar (`DESIGN.md` §4.1, §15.1, §15.3).
 
 use gpui::{
-    Context, Div, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
+    Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
 };
 
 use crate::assets::IconName;
 use crate::model::{NavRoute, ShellState, SidebarItem, SyncBadge};
 use crate::theme::{colors, layout};
+use crate::ui::sync_row::{SyncPulseRing, sync_tooltip};
 
 /// Focus handles for keyboard navigation (`↑` / `↓` / `Enter` / `Esc`) across sidebar rows.
 pub struct SidebarFocus {
@@ -55,6 +56,7 @@ pub fn render_sidebar<V: 'static>(
     state: &ShellState,
     focus: &SidebarFocus,
     daemon_connected: bool,
+    pulse: &Entity<SyncPulseRing>,
     window: &Window,
     cx: &mut Context<V>,
     on_activate: impl Fn(&mut V, SidebarItem, &mut Window, &mut Context<V>) + Copy + 'static,
@@ -99,6 +101,7 @@ pub fn render_sidebar<V: 'static>(
 
     let sync_row = render_sync_row(
         &state.sync,
+        pulse,
         focus.handle(SidebarItem::SyncRow),
         window,
         cx.listener(move |this, _, window, cx| {
@@ -244,6 +247,7 @@ fn render_nav_row(
 
 fn render_sync_row(
     sync: &SyncBadge,
+    pulse: &Entity<SyncPulseRing>,
     focus_handle: &FocusHandle,
     window: &Window,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -259,8 +263,18 @@ fn render_sync_row(
         }
     };
 
+    let dot: gpui::AnyElement = if matches!(sync, SyncBadge::Syncing) {
+        pulse.clone().into_any_element()
+    } else {
+        div()
+            .size(px(6.0))
+            .rounded_full()
+            .bg(dot_color)
+            .into_any_element()
+    };
+
     let focused = focus_handle.is_focused(window);
-    div()
+    let mut row = div()
         .id("nav-sync-row")
         .track_focus(focus_handle)
         .h(px(layout::FOOTER_ROW_HEIGHT))
@@ -278,11 +292,17 @@ fn render_sync_row(
         })
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
         .on_click(on_click)
-        .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+        .child(dot)
         .child(
             div()
                 .text_size(px(12.0))
                 .text_color(colors::TEXT_2.to_hsla())
                 .child(text),
-        )
+        );
+
+    if let SyncBadge::RemoteUnreachable { reason } = sync {
+        row = row.tooltip(sync_tooltip(SharedString::from(reason.clone())));
+    }
+
+    row
 }

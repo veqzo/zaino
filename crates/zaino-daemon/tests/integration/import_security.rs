@@ -2547,3 +2547,41 @@ fn skills_equal_uses_bounded_reads_for_oversized_support_files() -> Result<(), B
     );
     Ok(())
 }
+
+#[test]
+fn repeated_url_schemes_are_scanned_in_linear_time() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/linear-url-scan");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: linear-url-scan\n---\n\nSafe.\n",
+    )?;
+
+    let repeated_urls = "a://".repeat(MAX_FRAME_SIZE_BYTES / 4);
+    write_fixture(&skill_dir.join("scripts/urls.txt"), &repeated_urls)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let started = Instant::now();
+    let report = run_import(&paths, &mut prompter)?;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "1 MiB repeated URL scheme scan took {elapsed:?}"
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert!(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/linear-url-scan/scripts/urls.txt")
+            .exists()
+    );
+    Ok(())
+}

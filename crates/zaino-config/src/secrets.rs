@@ -736,7 +736,7 @@ fn has_url_userinfo(val: &str) -> bool {
                 return true;
             }
         }
-        cursor += rel + 3;
+        cursor += rel + 3 + authority.len();
     }
     false
 }
@@ -763,7 +763,7 @@ fn has_secret_url_query_param(val: &str) -> bool {
                 }
             }
         }
-        cursor += rel + 3;
+        cursor += rel + 3 + url_rest.len();
     }
     false
 }

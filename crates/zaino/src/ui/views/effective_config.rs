@@ -26,7 +26,12 @@ use crate::model::effective::{
 };
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, layout};
+use crate::ui::segmented::{SlidingHighlight, StackedBar, highlight_overlay};
 use crate::ui::text_input::is_text_keystroke;
+
+const HARNESS_WIDTHS: [f32; 2] = [104.0, 68.0];
+const HARNESS_HEIGHT: f32 = 28.0;
+const BAR_SEGMENTS: usize = 4;
 
 /// Events sent from the Effective mode view to the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +56,8 @@ pub(crate) struct EffectiveConfigView {
     role_open: bool,
     editor_template: String,
     count_tween: Tween,
+    harness_highlight: SlidingHighlight,
+    category_bar: StackedBar<BAR_SEGMENTS>,
 }
 
 impl EffectiveConfigView {
@@ -72,6 +79,8 @@ impl EffectiveConfigView {
             role_open: false,
             editor_template: String::new(),
             count_tween: Tween::settled(0.0, Duration::from_millis(260), reduce_motion),
+            harness_highlight: SlidingHighlight::new(&HARNESS_WIDTHS, 0, reduce_motion),
+            category_bar: StackedBar::new(reduce_motion),
         }
     }
 
@@ -95,6 +104,8 @@ impl EffectiveConfigView {
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         self.reduce_motion = reduce_motion;
         self.count_tween.set_reduce_motion(reduce_motion);
+        self.harness_highlight.set_reduce_motion(reduce_motion);
+        self.category_bar.set_reduce_motion(reduce_motion);
     }
 
     /// Updates the external editor command template from Settings.
@@ -612,60 +623,75 @@ impl EffectiveConfigView {
     }
 
     fn render_harness_control(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let mut track = div()
+        let selected = self.model.harness();
+        let selected_index = usize::from(selected == HarnessKind::Agy);
+        self.harness_highlight
+            .retarget(&HARNESS_WIDTHS, selected_index);
+        let highlight = self.harness_highlight.span();
+
+        let mut cells = Vec::with_capacity(HARNESS_WIDTHS.len());
+        for (index, harness) in [HarnessKind::Claude, HarnessKind::Agy]
+            .into_iter()
+            .enumerate()
+        {
+            let active = selected == harness;
+            let mut cell = div()
+                .id(if harness == HarnessKind::Claude {
+                    "effective-harness-claude"
+                } else {
+                    "effective-harness-agy"
+                })
+                .w(px(HARNESS_WIDTHS[index]))
+                .h(px(HARNESS_HEIGHT))
+                .flex_shrink_0()
+                .rounded(px(7.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .text_size(px(11.0))
+                .text_color(if active {
+                    colors::TEXT.to_hsla()
+                } else {
+                    colors::TEXT_3.to_hsla()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.select_harness(harness, cx);
+                }))
+                .child(
+                    svg()
+                        .path(harness_icon(harness).asset_path())
+                        .size(px(14.0))
+                        .text_color(if harness == HarnessKind::Claude {
+                            colors::HARNESS_CLAUDE.to_hsla()
+                        } else {
+                            colors::HARNESS_AGY.to_hsla()
+                        }),
+                )
+                .child(harness_label(harness));
+            if !active {
+                cell = cell.hover(|style| style.bg(colors::BG_HOVER.to_hsla()));
+            }
+            cells.push(cell);
+        }
+
+        div()
             .h(px(32.0))
             .flex_shrink_0()
             .p(px(2.0))
             .rounded(px(9.0))
             .bg(colors::BG_RAISED.to_hsla())
-            .flex()
-            .items_center()
-            .gap(px(1.0));
-        for harness in [HarnessKind::Claude, HarnessKind::Agy] {
-            let active = self.model.harness() == harness;
-            track = track.child(
+            .child(
                 div()
-                    .id(if harness == HarnessKind::Claude {
-                        "effective-harness-claude"
-                    } else {
-                        "effective-harness-agy"
-                    })
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .rounded(px(7.0))
+                    .relative()
+                    .h(px(HARNESS_HEIGHT))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .bg(if active {
-                        colors::BG_SEGMENT.to_hsla()
-                    } else {
-                        colors::TRANSPARENT.to_hsla()
-                    })
-                    .text_size(px(11.0))
-                    .text_color(if active {
-                        colors::TEXT.to_hsla()
-                    } else {
-                        colors::TEXT_3.to_hsla()
-                    })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.select_harness(harness, cx);
-                    }))
-                    .child(
-                        svg()
-                            .path(harness_icon(harness).asset_path())
-                            .size(px(14.0))
-                            .text_color(if harness == HarnessKind::Claude {
-                                colors::HARNESS_CLAUDE.to_hsla()
-                            } else {
-                                colors::HARNESS_AGY.to_hsla()
-                            }),
-                    )
-                    .child(harness_label(harness)),
-            );
-        }
-        track.into_any_element()
+                    .child(highlight_overlay(highlight, HARNESS_HEIGHT))
+                    .children(cells),
+            )
+            .into_any_element()
     }
 
     fn render_role_control(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1009,7 +1035,14 @@ impl EffectiveConfigView {
             tokens_from_f32(self.count_tween.value())
         };
         let totals = self.model.category_totals();
-        let bar = Self::render_category_bar(&totals);
+        let targets = std::array::from_fn(|index| {
+            totals
+                .get(index)
+                .map_or(0.0, |total| tokens_to_f32(total.tokens))
+        });
+        self.category_bar.retarget(targets);
+        let values = self.category_bar.values();
+        let bar = Self::render_category_bar(&totals, &values);
         let legend = totals
             .iter()
             .map(|total| format!("{} {}", category_legend(total.category), total.tokens))
@@ -1055,7 +1088,10 @@ impl EffectiveConfigView {
             .into_any_element()
     }
 
-    fn render_category_bar(totals: &[crate::model::effective::CategoryTotal]) -> AnyElement {
+    fn render_category_bar(
+        totals: &[crate::model::effective::CategoryTotal],
+        values: &[f32],
+    ) -> AnyElement {
         let mut bar = div()
             .h(px(7.0))
             .w_full()
@@ -1063,11 +1099,11 @@ impl EffectiveConfigView {
             .overflow_hidden()
             .bg(colors::TRACK.to_hsla())
             .flex();
-        for total in totals.iter().filter(|total| total.tokens > 0) {
+        for (total, value) in totals.iter().zip(values) {
             bar = bar.child(
                 div()
                     .h_full()
-                    .flex_grow(tokens_to_f32(total.tokens))
+                    .flex_grow(*value)
                     .bg(category_color(total.category).to_hsla()),
             );
         }
@@ -1258,10 +1294,14 @@ impl EffectiveConfigView {
 
 impl Render for EffectiveConfigView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.reduce_motion && self.count_tween.active() {
+        let body = self.render_body(cx);
+        let ready = matches!(self.model.state(), EffectiveState::Ready);
+        if !self.reduce_motion
+            && (self.harness_highlight.active()
+                || (ready && (self.count_tween.active() || self.category_bar.active())))
+        {
             window.request_animation_frame();
         }
-        let body = self.render_body(cx);
         let mut root = div()
             .id("effective-view-root")
             .relative()

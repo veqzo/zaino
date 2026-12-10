@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use zaino_config::StoreRoot;
@@ -8,6 +9,7 @@ use zaino_daemon::{
     DaemonPaths, NonInteractiveSecretPrompter, PathOverrides, SecretCandidate, SecretDecision,
     SecretPrompter, import_path, run_import,
 };
+use zaino_protocol::MAX_FRAME_SIZE_BYTES;
 
 struct AcceptAllPrompter;
 
@@ -1031,6 +1033,269 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
             >= 12,
         "warnings: {:?}",
         report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_pem_anywhere_and_quoted_blocks_are_dropped() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let begin = pem_marker("BEGIN", "PRIVATE KEY");
+    let end = pem_marker("END", "PRIVATE KEY");
+    write_fixture(
+        &home.join(".claude/rules/pem-anywhere.md"),
+        &format!(
+            "# Keys\n\n> {begin}\n> MIIEquotedkeymaterial\n> {end}\n\n- {begin}\n  MIIElistkeymaterial\n  {end}\n\nInline: {{\"private_key\": \"{begin}\\nMIIEjsonkeymaterial\\n{end}\"}}\n\nAfter.\n"
+        ),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/pem-anywhere.md"))?;
+
+    assert!(stored.contains("After."), "stored: {stored}");
+    assert!(
+        !stored.contains("MIIEquotedkeymaterial"),
+        "stored: {stored}"
+    );
+    assert!(!stored.contains("MIIElistkeymaterial"), "stored: {stored}");
+    assert!(!stored.contains("MIIEjsonkeymaterial"), "stored: {stored}");
+    assert!(!stored.contains(&begin), "stored: {stored}");
+    assert!(!stored.contains(&end), "stored: {stored}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert!(
+        report.skipped_secrets.len() >= 3,
+        "skipped: {:?}",
+        report.skipped_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_assignments_are_replaced_and_placeholders_kept() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/assignments");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: assignments\n---\n\nSafe.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/deploy.sh"),
+        "#!/bin/sh\nexport DISCORD_TOKEN=discordopaquevalue1\nBAO_TOKEN=baoopaquevalue2\napi_key: apiopaquevalue3\nTOKEN=${TOKEN}\nTOKEN=$TOKEN\nTOKEN=<your-token>\nTOKEN=your_access_token_here\necho safe\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let script = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/assignments/scripts/deploy.sh"),
+    )?;
+
+    assert!(!script.contains("discordopaquevalue1"), "script: {script}");
+    assert!(!script.contains("baoopaquevalue2"), "script: {script}");
+    assert!(!script.contains("apiopaquevalue3"), "script: {script}");
+    assert!(script.contains("TOKEN=${TOKEN}"), "script: {script}");
+    assert!(script.contains("TOKEN=$TOKEN"), "script: {script}");
+    assert!(script.contains("TOKEN=<your-token>"), "script: {script}");
+    assert!(
+        script.contains("TOKEN=your_access_token_here"),
+        "script: {script}"
+    );
+    assert!(script.contains("echo safe"), "script: {script}");
+    assert!(script.contains("${"), "script: {script}");
+    assert!(
+        report.replaced_secrets.len() >= 3,
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_assignments_remove_only_the_value_when_skipped() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/assignments-skip");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: assignments-skip\n---\n\nSafe.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/deploy.sh"),
+        "#!/bin/sh\nexport API_TOKEN=opaquevalue1\necho safe\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let script = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/assignments-skip/scripts/deploy.sh"),
+    )?;
+
+    assert!(!script.contains("opaquevalue1"), "script: {script}");
+    assert!(script.contains("API_TOKEN="), "script: {script}");
+    assert!(script.contains("echo safe"), "script: {script}");
+    assert!(
+        !report.skipped_secrets.is_empty(),
+        "skipped: {:?}",
+        report.skipped_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_basic_with_empty_user_is_caught() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/rules/basic-empty.md"),
+        "## Basic Overview\n\nAuthorization: Basic OnBhdA==\n\nThe user part is empty.\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/basic-empty.md"))?;
+
+    assert!(stored.contains("## Basic Overview"), "stored: {stored}");
+    assert!(!stored.contains("OnBhdA=="), "stored: {stored}");
+    assert!(
+        report
+            .skipped_secrets
+            .iter()
+            .any(|secret| secret.field_path == "line 3"),
+        "skipped: {:?}",
+        report.skipped_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_unterminated_encrypted_pem_skips_headers_and_body() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let begin = pem_marker("BEGIN", "PRIVATE KEY");
+    write_fixture(
+        &home.join(".claude/rules/encrypted.md"),
+        &format!(
+            "# Encrypted\n\nBefore.\n{begin}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0123456789ABCDEF\n\nMIIEencryptedbodyline1\nMIIEencryptedbodyline2\nAfter.\n"
+        ),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/encrypted.md"))?;
+
+    assert!(stored.contains("Before."), "stored: {stored}");
+    assert!(stored.contains("After."), "stored: {stored}");
+    assert!(!stored.contains("Proc-Type"), "stored: {stored}");
+    assert!(!stored.contains("DEK-Info"), "stored: {stored}");
+    assert!(!stored.contains("MIIE"), "stored: {stored}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unterminated PEM private key")
+                && warning.contains("skipped 2 base64 lines")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn long_no_whitespace_token_is_scanned_in_linear_time() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let mut token = String::with_capacity(MAX_FRAME_SIZE_BYTES);
+    while token.len() + 4 <= MAX_FRAME_SIZE_BYTES {
+        token.push_str("eyJ-");
+    }
+    while token.len() < MAX_FRAME_SIZE_BYTES {
+        token.push('A');
+    }
+    write_fixture(
+        &home.join(".claude/rules/long.md"),
+        &format!("# Long\n\n{token}\n"),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let started = Instant::now();
+    let report = run_import(&paths, &mut prompter)?;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "long token scan took {elapsed:?}"
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "warnings: {:?}",
+        report.warnings
+    );
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/long.md"))?;
+    assert!(stored.contains("Long"), "stored: {stored:.80}");
+    assert!(stored.contains("eyJ-"), "stored: {stored:.80}");
+    Ok(())
+}
+
+#[test]
+fn skill_files_over_max_store_size_are_skipped() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/oversized");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: oversized\n---\n\nSafe.\n",
+    )?;
+    let big = skill_dir.join("references/big.txt");
+    fs::create_dir_all(big.parent().ok_or("big parent")?)?;
+    fs::write(&big, vec![b'A'; MAX_FRAME_SIZE_BYTES + 1])?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store_big = paths
+        .store_root()
+        .as_path()
+        .join("skills/oversized/references/big.txt");
+    assert!(!store_big.exists(), "oversized file reached the Store");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("oversized")),
+        "warnings: {:?}",
+        report.warnings
+    );
+
+    let single = import_path(&paths, &big, &mut prompter)?;
+    assert!(!store_big.exists(), "oversized file reached the Store");
+    assert!(
+        single
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("oversized")),
+        "warnings: {:?}",
+        single.warnings
     );
     Ok(())
 }

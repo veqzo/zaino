@@ -86,6 +86,8 @@ pub(crate) struct SettingsPage {
     client_settings_writable: bool,
     busy: bool,
     save_sequence: u64,
+    save_in_flight: bool,
+    pending_settings: Option<ClientSettings>,
 }
 
 impl SettingsPage {
@@ -101,6 +103,8 @@ impl SettingsPage {
             client_settings_writable: false,
             busy: false,
             save_sequence: 0,
+            save_in_flight: false,
+            pending_settings: None,
         };
         page.load_client_settings(cx);
         page
@@ -166,11 +170,30 @@ impl SettingsPage {
             return;
         }
         let Some(path) = self.settings_path.clone() else {
-            self.model
-                .set_error("could not resolve the Client settings directory");
+            let error = "could not resolve the Client settings directory";
+            self.model.set_error(error);
+            Self::emit_toast(error, true, cx);
+            cx.notify();
             return;
         };
         let settings = self.model.client_settings().clone();
+        self.save_sequence = self.save_sequence.wrapping_add(1);
+        let generation = self.save_sequence;
+        if self.save_in_flight {
+            self.pending_settings = Some(settings);
+            return;
+        }
+        self.start_client_save(generation, settings, path, cx);
+    }
+
+    fn start_client_save(
+        &mut self,
+        generation: u64,
+        settings: ClientSettings,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_in_flight = true;
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
             let result = tokio::task::spawn_blocking(move || settings.save_to_path(&path))
@@ -185,12 +208,26 @@ impl SettingsPage {
                 Err(_) => Err("Client settings task stopped unexpectedly".to_owned()),
             };
             drop(this.update(cx, |page, cx| {
-                if let Err(error) = result {
-                    tracing::warn!(error, "failed to save Client settings");
-                    page.model.set_error(error.clone());
-                    Self::emit_toast(format!("Client settings: {error}"), true, cx);
+                page.save_in_flight = false;
+                if generation == page.save_sequence {
+                    if let Err(error) = result {
+                        tracing::warn!(error, "failed to save Client settings");
+                        page.model.set_error(error.clone());
+                        Self::emit_toast(format!("Client settings: {error}"), true, cx);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
+                if let Some(next) = page.pending_settings.take() {
+                    page.save_sequence = page.save_sequence.wrapping_add(1);
+                    let next_generation = page.save_sequence;
+                    let Some(path) = page.settings_path.clone() else {
+                        page.model
+                            .set_error("could not resolve the Client settings directory");
+                        cx.notify();
+                        return;
+                    };
+                    page.start_client_save(next_generation, next, path, cx);
+                }
             }));
         })
         .detach();
@@ -249,11 +286,10 @@ impl SettingsPage {
             return;
         }
         self.busy = true;
-        let mut model = self.model.clone();
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
-            let outcome = model.load(client.as_ref()).await;
-            drop(tx.send((model, outcome)));
+            let outcome = SettingsViewModel::fetch(client.as_ref()).await;
+            drop(tx.send(outcome));
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
@@ -268,12 +304,13 @@ impl SettingsPage {
             };
             drop(this.update(cx, |page, cx| {
                 page.busy = false;
-                let (model, outcome) = result;
-                page.model = model;
-                if let Err(err) = outcome {
-                    tracing::warn!(error = %err, "failed to load Daemon settings");
-                    page.model.set_error(err.to_string());
-                    Self::emit_toast(err.to_string(), true, cx);
+                match result {
+                    Ok(snapshot) => page.model.apply_snapshot(snapshot),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to load Daemon settings");
+                        page.model.set_error(err.to_string());
+                        Self::emit_toast(err.to_string(), true, cx);
+                    }
                 }
                 cx.notify();
             }));
@@ -295,11 +332,12 @@ impl SettingsPage {
             return;
         }
         self.busy = true;
-        let mut model = self.model.clone();
+        let params = self.model.daemon_update_params();
+        let sent = self.model.draft();
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
-            let outcome = model.save_daemon(client.as_ref()).await;
-            drop(tx.send((model, outcome)));
+            let outcome = client.settings_update(params).await;
+            drop(tx.send(outcome));
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
@@ -314,12 +352,13 @@ impl SettingsPage {
             };
             drop(this.update(cx, |page, cx| {
                 page.busy = false;
-                let (model, outcome) = result;
-                page.model = model;
-                if let Err(err) = outcome {
-                    tracing::warn!(error = %err, "settings.update failed");
-                    page.model.set_error(err.to_string());
-                    Self::emit_toast(err.to_string(), true, cx);
+                match result {
+                    Ok(settings) => page.model.apply_saved(&settings, &sent),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "settings.update failed");
+                        page.model.set_error(err.to_string());
+                        Self::emit_toast(err.to_string(), true, cx);
+                    }
                 }
                 cx.notify();
             }));
@@ -336,11 +375,10 @@ impl SettingsPage {
             return;
         }
         self.busy = true;
-        let mut model = self.model.clone();
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
-            let outcome = model.restart_daemon(client.as_ref()).await;
-            drop(tx.send((model, outcome)));
+            let outcome = client.daemon_restart().await;
+            drop(tx.send(outcome));
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
@@ -355,10 +393,14 @@ impl SettingsPage {
             };
             drop(this.update(cx, |page, cx| {
                 page.busy = false;
-                let (model, outcome) = result;
-                page.model = model;
-                match outcome {
-                    Ok(_) => cx.emit(SettingsEvent::RestartAccepted),
+                match result {
+                    Ok(restart) => match page.model.apply_restart(&restart) {
+                        Ok(()) => cx.emit(SettingsEvent::RestartAccepted),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "daemon.restart was rejected");
+                            Self::emit_toast(err.to_string(), true, cx);
+                        }
+                    },
                     Err(err) => {
                         tracing::warn!(error = %err, "daemon.restart failed");
                         page.model.set_error(err.to_string());
@@ -380,7 +422,7 @@ impl SettingsPage {
         let (tx, rx) = oneshot::channel();
         let store_for_task = store.clone();
         self.rt.spawn(async move {
-            let result = editor::launch(&template, &store_for_task, None, None).await;
+            let result = editor::launch(&template, &store_for_task, None, None);
             drop(tx.send(result));
         });
         cx.spawn(async move |this, cx| {

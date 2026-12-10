@@ -4,13 +4,9 @@
 //! argument. File opens pass a line; directory opens pass `None`.
 
 use std::process::Stdio;
-use std::time::Duration;
 
 use thiserror::Error;
 use tokio::process::Command;
-
-/// Maximum time allowed for spawning the editor process.
-pub(crate) const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Errors produced while launching the configured editor.
 #[derive(Debug, Error)]
@@ -18,9 +14,6 @@ pub(crate) enum EditorError {
     /// The template contained no command tokens.
     #[error("editor command template is empty")]
     EmptyTemplate,
-    /// Spawning the editor timed out.
-    #[error("editor launch timed out after {}s", SPAWN_TIMEOUT.as_secs())]
-    SpawnTimeout,
     /// Spawning the editor failed.
     #[error("failed to launch editor `{program}`: {source}")]
     Spawn {
@@ -34,35 +27,90 @@ pub(crate) enum EditorError {
 
 /// Splits `template` into argv tokens, then substitutes placeholders inside each token.
 ///
-/// When `line` is `None` a `:{line}` or `{line}` suffix is removed so directories do not
-/// receive a trailing line number.
+/// When `line` is `None` a `:{line}` or `{line}` suffix is removed, and a flag token
+/// immediately before a lone `{line}` token is dropped too. A flag token is a token that
+/// starts with `-`.
 pub(crate) fn build_argv(
     template: &str,
     path: &str,
     line: Option<u32>,
     host: Option<&str>,
 ) -> Vec<String> {
-    template
-        .split_whitespace()
-        .map(|token| {
-            let mut token = token.replace("{path}", path);
-            if let Some(line_number) = line {
-                token = token.replace("{line}", &line_number.to_string());
-            } else {
-                token = token.replace(":{line}", "");
-                token = token.replace("{line}", "");
+    let mut argv = Vec::new();
+    for token in template.split_whitespace() {
+        if line.is_none() && token == "{line}" {
+            if argv
+                .last()
+                .is_some_and(|previous: &String| previous.starts_with('-'))
+            {
+                argv.pop();
             }
-            if let Some(host) = host {
-                token = token.replace("{host}", host);
-            }
-            token
-        })
-        .filter(|token| !token.is_empty())
-        .collect()
+            continue;
+        }
+        argv.push(render_token(token, path, line, host));
+    }
+    argv
+}
+
+/// Substitutes every placeholder in one pass so replacement values are never re-scanned.
+fn render_token(token: &str, path: &str, line: Option<u32>, host: Option<&str>) -> String {
+    let mut output = String::with_capacity(token.len());
+    let mut index = 0;
+    while index < token.len() {
+        let rest = &token[index..];
+        if let Some(consumed) = substitute_once(rest, path, line, host, &mut output) {
+            index += consumed;
+            continue;
+        }
+        if let Some(character) = rest.chars().next() {
+            output.push(character);
+            index += character.len_utf8();
+        } else {
+            break;
+        }
+    }
+    output
+}
+
+fn substitute_once(
+    rest: &str,
+    path: &str,
+    line: Option<u32>,
+    host: Option<&str>,
+    output: &mut String,
+) -> Option<usize> {
+    match line {
+        Some(line) if rest.starts_with("{line}") => {
+            output.push_str(&line.to_string());
+            return Some("{line}".len());
+        }
+        None if rest.starts_with(":{line}") => {
+            return Some(":{line}".len());
+        }
+        None if rest.starts_with("{line}") => {
+            return Some("{line}".len());
+        }
+        _ => {}
+    }
+    if rest.starts_with("{path}") {
+        output.push_str(path);
+        return Some("{path}".len());
+    }
+    if let Some(host) = host
+        && rest.starts_with("{host}")
+    {
+        output.push_str(host);
+        return Some("{host}".len());
+    }
+    None
 }
 
 /// Spawns the editor and reaps the child in the background.
-pub(crate) async fn launch(
+///
+/// `tokio::process::Command::spawn` is synchronous and returns immediately; it does not
+/// wait for the editor process. The child is reaped by a detached task, so call this from
+/// a Tokio runtime context.
+pub(crate) fn launch(
     template: &str,
     path: &str,
     line: Option<u32>,
@@ -76,19 +124,15 @@ pub(crate) async fn launch(
 
     let mut command = Command::new(program);
     command
-        .kill_on_drop(true)
         .args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let spawn_result = tokio::time::timeout(SPAWN_TIMEOUT, async move { command.spawn() }).await;
-    let mut child = spawn_result
-        .map_err(|_| EditorError::SpawnTimeout)?
-        .map_err(|source| EditorError::Spawn {
-            program: executable,
-            source,
-        })?;
+    let mut child = command.spawn().map_err(|source| EditorError::Spawn {
+        program: executable,
+        source,
+    })?;
 
     tokio::spawn(async move {
         if let Err(err) = child.wait().await {
@@ -115,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_opens_do_not_append_a_line_number() {
+    fn directory_opens_do_not_append_a_line_number_or_leave_a_flag() {
         let argv = build_argv("code --goto {path}:{line}", "/home/me/My Files", None, None);
         assert_eq!(argv, ["code", "--goto", "/home/me/My Files"]);
 
@@ -123,7 +167,13 @@ mod tests {
         assert_eq!(zed, ["zed", "/tmp/store"]);
 
         let custom = build_argv("my-editor --line {line} {path}", "/tmp/store", None, None);
-        assert_eq!(custom, ["my-editor", "--line", "/tmp/store"]);
+        assert_eq!(custom, ["my-editor", "/tmp/store"]);
+    }
+
+    #[test]
+    fn substitutes_each_placeholder_exactly_once_per_token() {
+        let argv = build_argv("editor {path} --label {path}", "/tmp/{path}", None, None);
+        assert_eq!(argv, ["editor", "/tmp/{path}", "--label", "/tmp/{path}"]);
     }
 
     #[test]
@@ -145,9 +195,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn empty_template_is_reported_instead_of_silently_ignored() {
-        let result = launch("", "/tmp/a.md", Some(1), None).await;
+    #[test]
+    fn empty_template_is_reported_instead_of_silently_ignored() {
+        let result = launch("", "/tmp/a.md", Some(1), None);
         assert!(matches!(result, Err(EditorError::EmptyTemplate)));
     }
 }

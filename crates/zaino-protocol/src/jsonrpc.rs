@@ -179,22 +179,28 @@ impl JsonRpcError {
 
     /// Creates a `-32004` sync rebase-conflict error with structured file data.
     pub fn sync_conflict(files: &[String]) -> Self {
+        let data = serde_json::to_value(SyncConflictErrorData {
+            files: files.to_vec(),
+        })
+        .ok();
         Self {
             code: SYNC_CONFLICT,
             message: "sync aborted due to rebase conflict".to_owned(),
-            data: Some(serde_json::json!({ "files": files })),
+            data,
         }
     }
 
     /// Creates a `-32005` sync remote-unreachable error with structured detail.
     pub fn sync_remote_unreachable(remote: impl Into<String>, detail: impl Into<String>) -> Self {
+        let data = serde_json::to_value(SyncRemoteUnreachableErrorData {
+            remote: remote.into(),
+            detail: detail.into(),
+        })
+        .ok();
         Self {
             code: SYNC_REMOTE_UNREACHABLE,
             message: "git remote is unreachable".to_owned(),
-            data: Some(serde_json::json!({
-                "remote": remote.into(),
-                "detail": detail.into(),
-            })),
+            data,
         }
     }
 }

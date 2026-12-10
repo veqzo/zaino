@@ -10,8 +10,6 @@ use zaino_protocol::{
     SyncRunResult, SyncStatusResult,
 };
 
-#[cfg(test)]
-use crate::daemon_client::DaemonClient;
 use crate::daemon_client::{DaemonClientError, DaemonNotification};
 use crate::model::SyncBadge;
 
@@ -182,38 +180,12 @@ impl SyncViewModel {
         }
     }
 
-    /// Refreshes the row from `sync.status`.
-    #[cfg(test)]
-    pub async fn refresh(&mut self, client: &dyn DaemonClient) -> Result<(), DaemonClientError> {
-        match client.sync_status().await {
-            Ok(status) => {
-                self.apply_status(status);
-                Ok(())
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "sync.status failed");
-                self.record_failure(&err);
-                Err(err)
-            }
-        }
-    }
-
-    /// Runs `sync.run` and records its result. Does nothing when the row is not runnable.
-    #[cfg(test)]
-    pub async fn run(&mut self, client: &dyn DaemonClient) {
-        if !self.begin_sync() {
-            return;
-        }
-        let result = client.sync_run().await;
-        self.finish_sync(result);
-    }
-
     /// Opens or closes the conflict popover.
     pub fn toggle_conflict_popover(&mut self) {
-        if self.conflict_files().is_empty() {
-            self.popover_open = false;
-        } else {
+        if matches!(self.failure, Some(SyncFailure::Conflict { .. })) {
             self.popover_open = !self.popover_open;
+        } else {
+            self.popover_open = false;
         }
     }
 
@@ -331,20 +303,32 @@ fn classify_failure(error: &DaemonClientError) -> SyncFailure {
     };
 
     if *code == SYNC_CONFLICT {
-        let files = data
+        let files = match data
             .as_ref()
-            .and_then(|data| serde_json::from_value::<SyncConflictErrorData>(data.clone()).ok())
-            .map_or_default(|parsed| parsed.files);
+            .map(|data| serde_json::from_value::<SyncConflictErrorData>(data.clone()))
+        {
+            Some(Ok(parsed)) => parsed.files,
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "malformed sync conflict error data");
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
         return SyncFailure::Conflict { files };
     }
 
     if *code == SYNC_REMOTE_UNREACHABLE {
-        let reason = data
+        let reason = match data
             .as_ref()
-            .and_then(|data| {
-                serde_json::from_value::<SyncRemoteUnreachableErrorData>(data.clone()).ok()
-            })
-            .map_or_else(|| message.clone(), |parsed| parsed.detail);
+            .map(|data| serde_json::from_value::<SyncRemoteUnreachableErrorData>(data.clone()))
+        {
+            Some(Ok(parsed)) => parsed.detail,
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "malformed sync remote-unreachable error data");
+                message.clone()
+            }
+            None => message.clone(),
+        };
         return SyncFailure::RemoteUnreachable { reason };
     }
 
@@ -360,7 +344,9 @@ mod tests {
     use zaino_protocol::{SyncRunResult, SyncStatusChangedNotification, SyncStatusResult};
 
     use super::{SyncAction, SyncViewModel};
-    use crate::daemon_client::{DaemonClientError, DaemonNotification, MockDaemonClient};
+    use crate::daemon_client::{
+        DaemonClient, DaemonClientError, DaemonNotification, MockDaemonClient,
+    };
     use crate::model::SyncBadge;
 
     fn status(initialized: bool, remote: Option<&str>, dirty: bool) -> SyncStatusResult {
@@ -514,10 +500,12 @@ mod tests {
         mock.set_sync_run_ok(run_result());
 
         let mut model = SyncViewModel::new();
-        model.refresh(&mock).await.expect("refresh");
+        model.apply_status(status(true, Some("remote"), true));
         assert!(matches!(model.badge(), SyncBadge::LocalChanges { .. }));
 
-        model.run(&mock).await;
+        assert!(model.begin_sync());
+        let result = mock.sync_run().await.expect("mock sync");
+        model.finish_sync(Ok(result));
         assert!(!model.running);
         assert_eq!(mock.sync_run_count(), 1);
         let toast = model.toast().expect("toast");
@@ -535,8 +523,10 @@ mod tests {
         mock.fail_sync_run_conflict(&["skills/a/SKILL.md"]);
 
         let mut model = SyncViewModel::new();
-        model.refresh(&mock).await.expect("refresh");
-        model.run(&mock).await;
+        model.apply_status(status(true, Some("remote"), true));
+        assert!(model.begin_sync());
+        let error = mock.sync_run().await.expect_err("conflict");
+        model.finish_sync(Err(error));
 
         assert!(model.is_popover_open());
         assert_eq!(model.conflict_files(), ["skills/a/SKILL.md"]);
@@ -554,9 +544,36 @@ mod tests {
         mock.set_sync_status(status(true, Some("remote"), false));
 
         let mut model = SyncViewModel::new();
-        model.refresh(&mock).await.expect("refresh");
+        let status = mock.sync_status().await.expect("sync status");
+        model.apply_status(status);
         assert_eq!(mock.sync_status_count(), 1);
         assert!(matches!(model.badge(), SyncBadge::Clean { .. }));
+    }
+
+    #[test]
+    fn malformed_conflict_data_still_opens_the_popover_and_allows_a_retry() {
+        let mut model = SyncViewModel::new();
+        model.finish_sync(Err(DaemonClientError::Rpc {
+            code: zaino_protocol::SYNC_CONFLICT,
+            message: "sync aborted due to rebase conflict".to_owned(),
+            data: Some(serde_json::json!({ "files": "not-a-list" })),
+        }));
+
+        assert_eq!(
+            model.badge(),
+            SyncBadge::Conflict {
+                label: "Sync stopped · conflict".to_owned()
+            }
+        );
+        assert!(model.is_popover_open());
+        model.toggle_conflict_popover();
+        assert!(!model.is_popover_open());
+        model.toggle_conflict_popover();
+        assert!(model.is_popover_open(), "variant keeps the popover open");
+
+        model.resolve_failure();
+        model.apply_status(status(true, Some("remote"), true));
+        assert!(model.begin_sync());
     }
 
     #[test]

@@ -79,7 +79,11 @@ impl ZainoShell {
             &shell.settings_page,
             |shell, _page, event, cx| match event {
                 SettingsEvent::RestartAccepted => {
-                    shell.restart_pending = true;
+                    if shell.connection.is_offline() {
+                        shell.retry_daemon(cx);
+                    } else {
+                        shell.restart_pending = true;
+                    }
                     cx.notify();
                 }
                 SettingsEvent::Toast { text, is_error } => {

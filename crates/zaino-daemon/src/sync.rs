@@ -346,7 +346,15 @@ fn run_sync_inner(
         let allow_file = is_local_repo(remote_url);
         let head_before_pull = rev_parse_head_opt(store_root)?;
         let pull_refspec = format!("refs/heads/{branch}");
-        let pull_args = ["pull", "--rebase", "origin", "--", pull_refspec.as_str()];
+        let pull_args = [
+            "-c",
+            "core.autocrlf=false",
+            "pull",
+            "--rebase",
+            "origin",
+            "--",
+            pull_refspec.as_str(),
+        ];
         let pull_out = match run_git_raw_with_protocol(
             Some(store_root),
             pull_args,
@@ -605,7 +613,8 @@ fn auto_commit_pending_changes(
         return Ok((Vec::new(), None));
     }
 
-    run_git(Some(store_root), ["add", "-A"])?;
+    // Keep auto-committed worktree bytes so rebasing can restore the same line endings.
+    run_git(Some(store_root), ["-c", "core.autocrlf=false", "add", "-A"])?;
     let staged_out = run_git(Some(store_root), ["diff", "--cached", "--name-only", "-z"])?;
     let staged_paths = parse_nul_paths(&staged_out.stdout);
     if staged_paths.is_empty() {
@@ -696,7 +705,10 @@ fn cleanup_failed_sync(
     created_commit: bool,
 ) -> Result<(), GitError> {
     if is_rebase_in_progress(store_root)? {
-        run_git(Some(store_root), ["rebase", "--abort"])?;
+        run_git(
+            Some(store_root),
+            ["-c", "core.autocrlf=false", "rebase", "--abort"],
+        )?;
     }
     if created_commit {
         restore_pre_sync_head(store_root, pre_sync_head)?;

@@ -783,6 +783,34 @@ fn import_path_adopts_hooks_sub_entries_and_new_top_level_sections() {
 }
 
 #[test]
+fn generate_recognizes_an_imported_native_rule() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init.status.success(), "{}", stderr_text(&init));
+
+    let rule = tmp.path().join(".claude/rules/imported.md");
+    write_native_file(&rule, "# Imported rule\n");
+    let import = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&rule)
+        .arg("--non-interactive")
+        .output()
+        .expect("import native rule");
+    assert!(import.status.success(), "{}", stderr_text(&import));
+
+    let generate = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    assert!(generate.status.success(), "{}", stderr_text(&generate));
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after generate");
+    assert!(
+        report.in_sync.iter().any(|entry| entry.path == rule),
+        "imported rule must stay managed: {report:?}"
+    );
+}
+
+#[test]
 fn import_path_creates_manifest_entry_when_manifest_is_absent() {
     let tmp = TempDir::new().expect("temp dir");
     let init_out = daemon_cmd(&tmp)

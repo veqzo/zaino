@@ -582,6 +582,7 @@ pub(crate) fn record_adopted_path(
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
     let kind = classify_native_path(&canonical_home, abs_path);
     let partial_targets = allowed_partial_json_targets(paths.home_dir());
+    let default_key = dunce::simplified(abs_path);
     let is_partial = partial_targets.iter().any(|target| {
         paths_lexically_equal(target, abs_path)
             || matched_key
@@ -590,7 +591,7 @@ pub(crate) fn record_adopted_path(
     });
 
     if is_partial {
-        let key = matched_key.unwrap_or_else(|| abs_path.to_path_buf());
+        let key = matched_key.unwrap_or_else(|| default_key.to_path_buf());
         let disk_obj = parse_json_object(abs_path, disk_bytes)?;
         let entry = manifest
             .entries
@@ -619,7 +620,7 @@ pub(crate) fn record_adopted_path(
         }
     } else if let Some(kind) = kind {
         manifest.entries.insert(
-            abs_path.to_path_buf(),
+            default_key.to_path_buf(),
             ManifestEntry {
                 harness: harness_for_kind(&kind).to_owned(),
                 sources: store_sources(paths, report),

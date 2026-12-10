@@ -2017,3 +2017,95 @@ fn markdown_fenced_assignments_are_replaced_and_prose_kept() -> Result<(), Box<d
     assert_eq!(report.replaced_secrets.len(), 6);
     Ok(())
 }
+
+#[test]
+fn pgp_private_key_blocks_are_skipped_in_support_and_dropped_in_markdown() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let pgp_begin = pem_marker("BEGIN", "PGP PRIVATE KEY BLOCK");
+    let pgp_end = pem_marker("END", "PGP PRIVATE KEY BLOCK");
+
+    let skill_dir = home.join(".claude/skills/pgp-skill");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: pgp-skill\n---\n\nSafe.\n",
+    )?;
+    let support_key = format!(
+        "{pgp_begin}\nVersion: GnuPG v2\nComment: test key\nHash: SHA256\nCharset: UTF-8\nMessageID: <id@example>\n\nlQOYBGPgpBodyLineOneBase64Data123456\nabcd1234\n=wxyz\n{pgp_end}\n"
+    );
+    write_fixture(&skill_dir.join("keys/signing.asc"), &support_key)?;
+
+    let terminated_rule = format!(
+        "# Terminated PGP\n\nBefore.\n{pgp_begin}\nVersion: GnuPG v2\n\nlQOYBGPgpBodyLineOneBase64Data123456\n=wxyz\n{pgp_end}\nAfter.\n"
+    );
+    write_fixture(&home.join(".claude/rules/pgp-term.md"), &terminated_rule)?;
+
+    let unterminated_rule = format!(
+        "# Unterminated PGP\n\nBefore.\n{pgp_begin}\nVersion: GnuPG v2\nComment: test\nHash: SHA256\nCharset: UTF-8\nMessageID: <id@example>\n\nlQOYBGPgpUnterminatedBodyLine123456\nshorttail\n=abcd\nAfter.\n"
+    );
+    write_fixture(
+        &home.join(".claude/rules/pgp-unterm.md"),
+        &unterminated_rule,
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    assert!(
+        !paths
+            .store_root()
+            .as_path()
+            .join("skills/pgp-skill/keys/signing.asc")
+            .exists(),
+        "PGP private key support file must be skipped"
+    );
+
+    let stored_term = fs::read_to_string(paths.store_root().as_path().join("rules/pgp-term.md"))?;
+    assert!(stored_term.contains("Before."), "stored_term: {stored_term}");
+    assert!(stored_term.contains("After."), "stored_term: {stored_term}");
+    assert!(
+        !stored_term.contains("lQOYBGPgpBodyLineOneBase64Data123456"),
+        "stored_term: {stored_term}"
+    );
+    assert!(
+        !stored_term.contains("=wxyz"),
+        "stored_term: {stored_term}"
+    );
+
+    let stored_unterm =
+        fs::read_to_string(paths.store_root().as_path().join("rules/pgp-unterm.md"))?;
+    assert!(
+        stored_unterm.contains("Before."),
+        "stored_unterm: {stored_unterm}"
+    );
+    assert!(
+        stored_unterm.contains("After."),
+        "stored_unterm: {stored_unterm}"
+    );
+    for leaked in [
+        "Version: GnuPG v2",
+        "Comment: test",
+        "Hash: SHA256",
+        "Charset: UTF-8",
+        "MessageID:",
+        "lQOYBGPgpUnterminatedBodyLine123456",
+        "shorttail",
+        "=abcd",
+    ] {
+        assert!(
+            !stored_unterm.contains(leaked),
+            "leaked `{leaked}` in stored_unterm: {stored_unterm}"
+        );
+    }
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("skipped PEM private key skill support file")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}

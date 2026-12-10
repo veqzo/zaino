@@ -17,6 +17,7 @@ use super::{
 
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
 const PEM_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY-----";
+const PEM_PGP_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY BLOCK-----";
 
 pub(super) fn import_skills(
     home_dir: &Path,
@@ -230,10 +231,10 @@ fn contains_pem_private_key_block(raw: &str) -> bool {
     raw.match_indices(PEM_BEGIN_PREFIX).any(|(begin, _)| {
         let after_begin = &raw[begin..];
         let line = after_begin.split('\n').next().unwrap_or(after_begin);
-        let Some(key_pos) = line.find(PEM_PRIVATE_KEY_SUFFIX) else {
+        let Some(marker_end) = find_private_key_marker_end(line) else {
             return false;
         };
-        let after_marker = &line[key_pos + PEM_PRIVATE_KEY_SUFFIX.len()..];
+        let after_marker = &line[marker_end..];
         if let Some(escaped) = after_marker
             .find("\\n")
             .map(|index| &after_marker[index + 2..])
@@ -254,6 +255,13 @@ fn contains_pem_private_key_block(raw: &str) -> bool {
             .find(|line| !line.is_empty())
             .is_some_and(|line| is_pem_header_line(line) || is_pem_body_line(line))
     })
+}
+
+fn find_private_key_marker_end(line: &str) -> Option<usize> {
+    [PEM_PRIVATE_KEY_SUFFIX, PEM_PGP_PRIVATE_KEY_SUFFIX]
+        .into_iter()
+        .filter_map(|suffix| line.find(suffix).map(|pos| pos + suffix.len()))
+        .min()
 }
 
 fn write_skill_dir(

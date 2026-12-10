@@ -493,12 +493,8 @@ fn sanitize_text_secrets(
                 } else {
                     pem_end_exhausted = true;
                     let mut body_start = index + 1;
-                    let has_headers = body_start < lines.len()
-                        && pem_content(lines[body_start]).starts_with("Proc-Type:");
-                    if has_headers {
-                        while body_start < lines.len() && is_pem_header_line(lines[body_start]) {
-                            body_start += 1;
-                        }
+                    while body_start < lines.len() && is_pem_header_line(lines[body_start]) {
+                        body_start += 1;
                     }
                     while body_start < lines.len() && pem_content(lines[body_start]).is_empty() {
                         body_start += 1;
@@ -510,6 +506,12 @@ fn sanitize_text_secrets(
                     if body_end > body_start
                         && body_end < lines.len()
                         && is_pem_tail_line(lines[body_end])
+                    {
+                        body_end += 1;
+                    }
+                    if body_end > body_start
+                        && body_end < lines.len()
+                        && is_pgp_checksum_line(lines[body_end])
                     {
                         body_end += 1;
                     }
@@ -741,13 +743,21 @@ pub(super) fn trim_pem_candidate(line: &str) -> &str {
 
 pub(super) fn is_pem_header_line(line: &str) -> bool {
     let content = trim_pem_candidate(line);
-    ["Proc-Type:", "DEK-Info:", "Comment:"]
-        .iter()
-        .any(|prefix| {
-            content
-                .strip_prefix(prefix)
-                .is_some_and(|value| !value.trim().is_empty())
-        })
+    [
+        "Proc-Type:",
+        "DEK-Info:",
+        "Version:",
+        "Comment:",
+        "Hash:",
+        "Charset:",
+        "MessageID:",
+    ]
+    .iter()
+    .any(|prefix| {
+        content
+            .strip_prefix(prefix)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
 }
 
 pub(super) fn is_pem_body_line(line: &str) -> bool {
@@ -758,6 +768,11 @@ pub(super) fn is_pem_body_line(line: &str) -> bool {
 fn is_pem_tail_line(line: &str) -> bool {
     let trimmed = trim_pem_candidate(line);
     (1..16).contains(&trimmed.len()) && is_base64_text(trimmed)
+}
+
+fn is_pgp_checksum_line(line: &str) -> bool {
+    let trimmed = trim_pem_candidate(line);
+    trimmed.len() == 5 && trimmed.starts_with('=') && is_base64_text(&trimmed[1..])
 }
 
 fn is_base64_text(text: &str) -> bool {

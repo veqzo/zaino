@@ -32,6 +32,7 @@ pub struct AgentConfigFiles {
     store_root: Option<PathBuf>,
     pixel_bar: Entity<PixelBar>,
     notify_client: Option<Arc<dyn DaemonClient>>,
+    editor_busy: bool,
     load_seq: u64,
 }
 
@@ -52,6 +53,7 @@ impl AgentConfigFiles {
             store_root: None,
             pixel_bar: cx.new(|_| PixelBar::new(reduce_motion)),
             notify_client: None,
+            editor_busy: false,
             load_seq: 0,
         }
     }
@@ -352,6 +354,9 @@ impl AgentConfigFiles {
     }
 
     fn open_selected_in_editor(&mut self, cx: &mut Context<Self>) {
+        if self.editor_busy {
+            return;
+        }
         let Some(row) = self.model.selected_row().cloned() else {
             return;
         };
@@ -361,13 +366,15 @@ impl AgentConfigFiles {
             cx.notify();
             return;
         };
-        self.model.begin_action(FilesAction::OpenEditor);
+        self.editor_busy = true;
         let path = store_root.join(&row.path);
         let runtime = Arc::clone(&self.runtime);
         let task = runtime.spawn_blocking(move || open_in_editor(&path, None));
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             drop(this.update(cx, |view, cx| {
+                view.editor_busy = false;
                 match outcome {
                     Ok(Ok(())) => view.model.finish_action("Opened in external editor"),
                     Ok(Err(err)) => view.model.fail_action(err),
@@ -455,10 +462,18 @@ impl AgentConfigFiles {
                 .items_center()
                 .cursor_pointer()
                 .text_size(px(12.0))
-                .text_color(colors::TEXT_2.to_hsla())
+                .text_color(if self.editor_busy {
+                    colors::TEXT_MUTED.to_hsla()
+                } else {
+                    colors::TEXT_2.to_hsla()
+                })
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                 .on_click(cx.listener(|view, _, _, cx| view.open_selected_in_editor(cx)))
-                .child("Open in editor")
+                .child(if self.editor_busy {
+                    "Opening…"
+                } else {
+                    "Open in editor"
+                })
         });
 
         let mut header = div()

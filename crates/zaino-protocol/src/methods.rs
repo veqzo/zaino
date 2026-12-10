@@ -231,9 +231,6 @@ pub struct ConfigAdoptParams {
     pub source_path: String,
     /// Store-relative destination path (e.g. `"rules/adopted.md"`).
     pub store_path: String,
-    /// Whether to overwrite an existing Store file.
-    #[serde(default)]
-    pub overwrite: bool,
 }
 
 /// Result returned by `config.adopt`.

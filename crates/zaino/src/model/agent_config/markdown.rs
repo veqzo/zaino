@@ -429,12 +429,16 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "test asserts the parsed paragraph block variant"
+    )]
     fn raw_html_becomes_plain_text_and_never_executes() {
         let doc = parse_markdown("<script>alert(1)</script>\n");
-        assert!(matches!(doc.blocks[0], MarkdownBlock::Paragraph(_)));
-        if let MarkdownBlock::Paragraph(spans) = &doc.blocks[0] {
-            assert_eq!(text(spans).trim_end(), "<script>alert(1)</script>");
-        }
+        let MarkdownBlock::Paragraph(spans) = &doc.blocks[0] else {
+            panic!("paragraph expected");
+        };
+        assert_eq!(text(spans).trim_end(), "<script>alert(1)</script>");
     }
 
     #[test]
@@ -452,15 +456,21 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "test asserts the parsed paragraph block variant"
+    )]
     fn html_block_flushes_before_the_following_paragraph() {
         let doc = parse_markdown("<div>\nraw\n</div>\n\nAfter\n");
         assert_eq!(doc.blocks.len(), 2);
-        if let MarkdownBlock::Paragraph(spans) = &doc.blocks[0] {
-            assert!(text(spans).contains("<div>"));
-        }
-        if let MarkdownBlock::Paragraph(spans) = &doc.blocks[1] {
-            assert_eq!(text(spans).trim_end(), "After");
-        }
+        let MarkdownBlock::Paragraph(spans) = &doc.blocks[0] else {
+            panic!("paragraph expected");
+        };
+        assert!(text(spans).contains("<div>"));
+        let MarkdownBlock::Paragraph(spans) = &doc.blocks[1] else {
+            panic!("paragraph expected");
+        };
+        assert_eq!(text(spans).trim_end(), "After");
     }
 
     #[test]

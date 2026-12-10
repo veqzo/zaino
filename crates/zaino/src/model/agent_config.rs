@@ -72,8 +72,6 @@ pub enum FilesAction {
     Regenerate,
     /// Adopt the native file into the Store.
     Adopt,
-    /// Open the selected Store file in the external editor.
-    OpenEditor,
 }
 
 /// Result message shown after a drift action.
@@ -301,7 +299,6 @@ impl FilesModel {
         Some(ConfigAdoptParams {
             source_path,
             store_path: row.path.clone(),
-            overwrite: true,
         })
     }
 
@@ -445,7 +442,6 @@ mod tests {
             Some(ConfigAdoptParams {
                 source_path: "/home/user/.claude/rules/drifted.md".to_owned(),
                 store_path: "rules/drifted.md".to_owned(),
-                overwrite: true,
             })
         );
     }

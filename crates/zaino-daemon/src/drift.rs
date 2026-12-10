@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use thiserror::Error;
 use zaino_config::{
-    ManifestEntry, ManifestError, ManifestSubEntry, StateManifest, canonical_json_hash, sha256_hex,
+    ManifestEntry, ManifestError, ManifestSubEntry, ROUTING_KEYS, StateManifest,
+    canonical_json_hash, parse_markdown_document, sha256_hex,
 };
 use zaino_harness::{
     NativeTargetKind, allowed_partial_json_targets, classify_native_path, native_scan_dirs,
@@ -265,7 +266,7 @@ pub fn drifted_store_targets(
         else {
             continue;
         };
-        let one_to_one = is_one_to_one_target(paths, &status.path, entry)?;
+        let one_to_one = one_to_one_store_path(paths, &status.path, entry)?.is_some();
         for source in &entry.sources {
             targets
                 .entry(source.clone())
@@ -290,28 +291,123 @@ pub fn drifted_store_targets(
     Ok(targets)
 }
 
-pub(crate) fn is_one_to_one_target(
+/// Returns the Store-relative destination when `native_path` round-trips 1:1 to its Store source.
+///
+/// Routing keys, `paths`, and conditional comment blocks are removed or rewritten during
+/// generation, so adopting their rendered native file would silently change scope. Such entries
+/// return `None` and Adopt stays unavailable.
+pub(crate) fn one_to_one_store_path(
     paths: &DaemonPaths,
     native_path: &Path,
     entry: &ManifestEntry,
-) -> Result<bool, DriftError> {
+) -> Result<Option<String>, DriftError> {
     if entry.is_partial_json() || entry.sources.len() != 1 {
-        return Ok(false);
+        return Ok(None);
     }
+    let Some(source) = entry.sources.first() else {
+        return Ok(None);
+    };
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
     let Some(kind) = classify_native_path(&canonical_home, native_path) else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(matches!(
-        kind,
-        NativeTargetKind::ClaudeTopicRule { .. }
-            | NativeTargetKind::ClaudeSkill { .. }
-            | NativeTargetKind::ClaudeCommand { .. }
-            | NativeTargetKind::ClaudeAgent { .. }
-            | NativeTargetKind::AgyTopicRule { .. }
-            | NativeTargetKind::AgySkill { .. }
-    ))
+    let Some(expected) = one_to_one_destination(&kind) else {
+        return Ok(None);
+    };
+    if &expected != source {
+        return Ok(None);
+    }
+
+    let store_file = paths.store_root().as_path().join(source);
+    let raw = match fs::read_to_string(&store_file) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(DriftError::ReadFile {
+                path: store_file,
+                source,
+            });
+        }
+    };
+    let Ok(document) = parse_markdown_document(&raw) else {
+        return Ok(None);
+    };
+    let has_routing = ROUTING_KEYS
+        .iter()
+        .any(|key| document.frontmatter.contains_key(key));
+    if has_routing
+        || document.frontmatter.contains_key("paths")
+        || has_conditional_blocks(&document.body)
+    {
+        return Ok(None);
+    }
+    Ok(Some(expected))
+}
+
+fn one_to_one_destination(kind: &NativeTargetKind) -> Option<String> {
+    match kind {
+        NativeTargetKind::ClaudeTopicRule { file_name }
+        | NativeTargetKind::AgyTopicRule { file_name } => Some(format!("rules/{file_name}")),
+        NativeTargetKind::ClaudeSkill {
+            skill_name,
+            rel_path,
+        }
+        | NativeTargetKind::AgySkill {
+            skill_name,
+            rel_path,
+        } => Some(format!(
+            "skills/{skill_name}/{}",
+            rel_path.to_string_lossy().replace('\\', "/")
+        )),
+        NativeTargetKind::ClaudeCommand { file_name } => Some(format!("commands/{file_name}")),
+        NativeTargetKind::ClaudeAgent { file_name } => Some(format!("agents/{file_name}")),
+        NativeTargetKind::ClaudeRootRule
+        | NativeTargetKind::ClaudeMcpConfig
+        | NativeTargetKind::ClaudeSettings
+        | NativeTargetKind::AgyRootRule
+        | NativeTargetKind::AgyMcpConfig
+        | NativeTargetKind::AgyHooks
+        | NativeTargetKind::AgySettings => None,
+    }
+}
+
+fn has_conditional_blocks(body: &str) -> bool {
+    let mut fence: Option<(char, usize)> = None;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if let Some((marker, length)) = fence {
+            let count = trimmed.chars().take_while(|&ch| ch == marker).count();
+            if count >= length && trimmed[count..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(count) = opening_fence_len(trimmed, '`') {
+            fence = Some(('`', count));
+            continue;
+        }
+        if let Some(count) = opening_fence_len(trimmed, '~') {
+            fence = Some(('~', count));
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("<!-- harness:")
+            || lower.starts_with("<!-- /harness")
+            || lower.starts_with("<!-- role:")
+            || lower.starts_with("<!-- /role")
+            || lower.starts_with("<!-- machine:")
+            || lower.starts_with("<!-- /machine")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn opening_fence_len(line: &str, marker: char) -> Option<usize> {
+    let count = line.chars().take_while(|&ch| ch == marker).count();
+    (count >= 3).then_some(count)
 }
 
 pub(crate) fn check_planned_file(

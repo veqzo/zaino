@@ -324,7 +324,7 @@ pub(crate) fn one_to_one_store_path(
             | NativeTargetKind::AgySkill { rel_path, .. }
             if rel_path.as_path() != Path::new("SKILL.md")
     ) {
-        // Supporting skill files are copied byte-for-byte, so they need no text parsing.
+        // Supporting skill files only need the secret scan, so they need no Markdown parsing.
         return Ok(Some(expected));
     }
 

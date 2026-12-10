@@ -150,19 +150,38 @@ pub(in super::super) fn import_single_skill_file(
             report,
         )
     } else {
-        let bytes = fs::read(skill_src_file).map_err(|source| ImportError::ReadFile {
-            path: skill_src_file.to_path_buf(),
-            source,
-        })?;
-        write_store_file(
-            store_root,
-            &target,
-            &bytes,
-            FilePermissions::Default,
-            OverwriteMode::Overwrite,
-            report,
-        )
+        match sanitize_skill_support_file(skill_src_file, prompter, report)? {
+            Some(bytes) => write_store_file(
+                store_root,
+                &target,
+                &bytes,
+                FilePermissions::Default,
+                OverwriteMode::Overwrite,
+                report,
+            ),
+            None => Ok(()),
+        }
     }
+}
+
+fn sanitize_skill_support_file(
+    path: &Path,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<Option<Vec<u8>>, ImportError> {
+    let bytes = fs::read(path).map_err(|source| ImportError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let Ok(raw) = String::from_utf8(bytes) else {
+        report.warnings.push(format!(
+            "skipped non-UTF-8 skill support file: {}",
+            path.display()
+        ));
+        return Ok(None);
+    };
+    let sanitized = sanitize_markdown_secrets(path, &raw, prompter, report)?;
+    Ok(Some(sanitized.into_bytes()))
 }
 
 fn write_skill_dir(
@@ -209,11 +228,7 @@ fn write_skill_dir(
                 overwrite,
                 report,
             )?;
-        } else {
-            let bytes = fs::read(&src_file).map_err(|source| ImportError::ReadFile {
-                path: src_file,
-                source,
-            })?;
+        } else if let Some(bytes) = sanitize_skill_support_file(&src_file, prompter, report)? {
             write_store_file(
                 store_root,
                 &dest_file,
@@ -308,14 +323,22 @@ fn collect_skill_dirs(dir: &Path) -> Result<BTreeMap<String, PathBuf>, ImportErr
 }
 
 fn is_denylisted_skill_component(name: &str) -> bool {
-    name == ".git"
-        || name == "node_modules"
-        || name == ".DS_Store"
-        || name.starts_with(".env")
-        || name.starts_with("id_")
-        || Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pem") || ext.eq_ignore_ascii_case("key"))
+    let lower = name.to_ascii_lowercase();
+    lower == ".git"
+        || lower == "node_modules"
+        || lower == ".ds_store"
+        || lower.starts_with(".env")
+        || lower.starts_with("id_")
+        || lower.starts_with("credentials")
+        || lower.starts_with("secrets.")
+        || lower == ".npmrc"
+        || lower == ".netrc"
+        || Path::new(&lower).extension().is_some_and(|ext| {
+            matches!(
+                ext.to_str(),
+                Some("pem" | "key" | "p12" | "pfx" | "keystore")
+            )
+        })
 }
 
 fn is_denylisted_skill_rel_path(rel_path: &Path) -> bool {

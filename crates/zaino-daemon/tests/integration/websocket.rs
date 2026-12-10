@@ -1992,10 +1992,204 @@ async fn config_import_file_rejects_unconfirmed_overwrite_paths() {
     harness.handle.shutdown().await;
 }
 
-#[cfg(unix)]
+#[tokio::test]
+async fn config_import_file_confirms_two_changed_paths_in_one_step() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::create_dir_all(store.join("mcp")).expect("create mcp dir");
+    std::fs::write(
+        store.join("mcp/first.toml"),
+        "transport = \"stdio\"\ncommand = \"old-first\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("write first mcp");
+    std::fs::write(
+        store.join("mcp/second.toml"),
+        "transport = \"stdio\"\ncommand = \"old-second\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("write second mcp");
+
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"}}}"#,
+    )
+    .expect("write first source");
+    let first = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": false
+        })),
+    )
+    .await
+    .expect("first import");
+    assert_eq!(first["error"]["data"]["kind"], "destination_exists");
+    let confirmed = first["error"]["data"]["store_paths"].clone();
+    assert_eq!(confirmed, json!(["mcp/first.toml"]));
+
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"},"second":{"command":"new-second"}}}"#,
+    )
+    .expect("write both sources");
+    let unconfirmed = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": confirmed
+        })),
+    )
+    .await
+    .expect("unconfirmed import");
+    assert_eq!(unconfirmed["error"]["code"], INVALID_PARAMS);
+    assert_eq!(unconfirmed["error"]["data"]["kind"], "unconfirmed_changes");
+    assert_eq!(
+        unconfirmed["error"]["data"]["store_paths"],
+        json!(["mcp/first.toml", "mcp/second.toml"])
+    );
+
+    let confirmed = unconfirmed["error"]["data"]["store_paths"].clone();
+    let finished = send_rpc(
+        &mut ws,
+        4,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": confirmed
+        })),
+    )
+    .await
+    .expect("confirmed import");
+    assert!(finished.get("error").is_none(), "{finished}");
+    assert!(
+        std::fs::read_to_string(store.join("mcp/first.toml"))
+            .expect("first mcp")
+            .contains("new-first")
+    );
+    assert!(
+        std::fs::read_to_string(store.join("mcp/second.toml"))
+            .expect("second mcp")
+            .contains("new-second")
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_rejects_a_changed_path_that_was_never_confirmed() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::create_dir_all(store.join("mcp")).expect("create mcp dir");
+    for name in ["first", "second", "third"] {
+        std::fs::write(
+            store.join(format!("mcp/{name}.toml")),
+            format!("transport = \"stdio\"\ncommand = \"old-{name}\"\nharnesses = [\"claude\"]\n"),
+        )
+        .expect("write mcp");
+    }
+
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"}}}"#,
+    )
+    .expect("write first source");
+    let first = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": false
+        })),
+    )
+    .await
+    .expect("first import");
+    assert_eq!(
+        first["error"]["data"]["store_paths"],
+        json!(["mcp/first.toml"])
+    );
+
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"},"second":{"command":"new-second"}}}"#,
+    )
+    .expect("write both sources");
+    let unconfirmed = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": first["error"]["data"]["store_paths"].clone()
+        })),
+    )
+    .await
+    .expect("unconfirmed import");
+    assert_eq!(
+        unconfirmed["error"]["data"]["store_paths"],
+        json!(["mcp/first.toml", "mcp/second.toml"])
+    );
+
+    std::fs::write(
+        &source,
+        r#"{"mcpServers":{"first":{"command":"new-first"},"second":{"command":"new-second"},"third":{"command":"new-third"}}}"#,
+    )
+    .expect("write three sources");
+    let rejected = send_rpc(
+        &mut ws,
+        4,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": unconfirmed["error"]["data"]["store_paths"].clone()
+        })),
+    )
+    .await
+    .expect("rejected import");
+    assert_eq!(rejected["error"]["code"], INVALID_PARAMS);
+    assert_eq!(rejected["error"]["data"]["kind"], "unconfirmed_changes");
+    assert_eq!(
+        rejected["error"]["data"]["store_paths"],
+        json!(["mcp/first.toml", "mcp/second.toml", "mcp/third.toml"])
+    );
+    for name in ["first", "second", "third"] {
+        assert!(
+            std::fs::read_to_string(store.join(format!("mcp/{name}.toml")))
+                .expect("mcp")
+                .contains(&format!("old-{name}")),
+            "rejected import changed {name}"
+        );
+    }
+
+    harness.handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn partial_promotion_sends_config_changed_for_written_paths() {
-    use std::os::unix::fs::PermissionsExt;
+    struct RemoveTreeOnDrop(std::path::PathBuf);
+
+    impl Drop for RemoveTreeOnDrop {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
 
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");
@@ -2004,8 +2198,6 @@ async fn partial_promotion_sends_config_changed_for_written_paths() {
 
     let store = harness.paths.store_root().as_path().to_path_buf();
     std::fs::create_dir_all(store.join("hooks")).expect("create hooks dir");
-    std::fs::set_permissions(store.join("hooks"), std::fs::Permissions::from_mode(0o700))
-        .expect("set hooks mode");
 
     let source = harness.tmp.path().join(".claude/settings.json");
     std::fs::create_dir_all(source.parent().expect("settings parent"))
@@ -2026,9 +2218,11 @@ async fn partial_promotion_sends_config_changed_for_written_paths() {
     )
     .expect("write settings source");
 
-    // Make the Store root read-only so the hook write succeeds and settings.toml fails.
-    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o555))
-        .expect("set store mode");
+    // A directory at the manifest path makes the post-write adopt step fail for every user.
+    // The preview uses its own data directory, so the Store writes already succeeded.
+    let manifest_path = harness.paths.state_manifest_path();
+    std::fs::create_dir(&manifest_path).expect("create manifest obstacle");
+    let _obstacle = RemoveTreeOnDrop(manifest_path);
 
     let response = send_rpc(
         &mut ws,
@@ -2041,7 +2235,12 @@ async fn partial_promotion_sends_config_changed_for_written_paths() {
     )
     .await
     .expect("rpc");
-    assert!(response.get("error").is_some(), "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("state manifest")),
+        "expected a promotion failure after the preview: {response}"
+    );
 
     let notification = loop {
         let notif = recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
@@ -2062,11 +2261,9 @@ async fn partial_promotion_sends_config_changed_for_written_paths() {
         "written hook path missing from notification: {paths:?}"
     );
     assert!(
-        !store.join("settings.toml").exists(),
-        "failed promotion must not create settings.toml"
+        paths.contains(&"settings.toml"),
+        "written settings path missing from notification: {paths:?}"
     );
 
-    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700))
-        .expect("restore store mode");
     harness.handle.shutdown().await;
 }

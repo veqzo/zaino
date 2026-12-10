@@ -747,6 +747,16 @@ fn markdown_prose_survives_auth_scheme_detection_while_credentials_do_not()
     assert!(!stored.contains("eyJhbGciOiJIUzI1NiJ9"), "stored: {stored}");
     assert!(!stored.contains("abc123def456ghi789"), "stored: {stored}");
     assert!(report.skipped_secrets.len() >= 2, "{report:?}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains("dropped line"))
+            .count()
+            >= 2,
+        "warnings: {:?}",
+        report.warnings
+    );
     Ok(())
 }
 
@@ -765,7 +775,7 @@ fn markdown_private_key_blocks_are_skipped_whole() -> Result<(), Box<dyn Error>>
 
     let paths = test_paths(&home)?;
     let mut prompter = NonInteractiveSecretPrompter;
-    let _report = run_import(&paths, &mut prompter)?;
+    let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/key.md"))?;
 
     assert!(stored.contains("Before."), "stored: {stored}");
@@ -776,5 +786,128 @@ fn markdown_private_key_blocks_are_skipped_whole() -> Result<(), Box<dyn Error>>
     );
     assert!(!stored.contains("END RSA PRIVATE KEY"), "stored: {stored}");
     assert!(!stored.contains("MIIEfakekeymaterial"), "stored: {stored}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("PEM private key block")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .skipped_secrets
+            .iter()
+            .any(|secret| secret.field_path == "line 4"
+                && secret
+                    .source_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    == Some("key.md")),
+        "skipped secrets: {:?}",
+        report.skipped_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_unterminated_pem_marker_keeps_the_rest_and_reports() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/rules/partial.md"),
+        &format!(
+            "# Partial\n\nBefore.\n{}\nBearer abc123def456ghi789\nAfter unterminated marker.\n",
+            pem_marker("BEGIN", "PRIVATE KEY")
+        ),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/partial.md"))?;
+
+    assert!(stored.contains("Before."), "stored: {stored}");
+    assert!(
+        stored.contains("After unterminated marker."),
+        "stored: {stored}"
+    );
+    assert!(!stored.contains("BEGIN PRIVATE KEY"), "stored: {stored}");
+    assert!(!stored.contains("abc123def456ghi789"), "stored: {stored}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unterminated PEM private key")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .skipped_secrets
+            .iter()
+            .any(|secret| secret.field_path == "line 4"),
+        "skipped secrets: {:?}",
+        report.skipped_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_placeholders()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/rules/auth-gaps.md"),
+        "Glued: Authorization:Bearer abc123def456ghi789\n\
+         Json: {\"Authorization\":\"Bearer abc123def456ghi789\"}\n\
+         Short basic: Authorization: Basic dXNlcjpwYXNz\n\
+         Numeric: Authorization: Bearer 1234567890123456\n\
+         Placeholder angle: Authorization: Bearer <YOUR_ACCESS_TOKEN>\n\
+         Placeholder dollar: Authorization: Bearer $API_KEY\n\
+         Placeholder braces: Authorization: Bearer ${VAR}\n\
+         Identifier: Basic AuthenticationMiddleware\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/auth-gaps.md"))?;
+
+    assert!(!stored.contains("abc123def456ghi789"), "stored: {stored}");
+    assert!(!stored.contains("dXNlcjpwYXNz"), "stored: {stored}");
+    assert!(!stored.contains("1234567890123456"), "stored: {stored}");
+    assert!(
+        stored.contains("Authorization: Bearer <YOUR_ACCESS_TOKEN>"),
+        "stored: {stored}"
+    );
+    assert!(
+        stored.contains("Authorization: Bearer $API_KEY"),
+        "stored: {stored}"
+    );
+    assert!(
+        stored.contains("Authorization: Bearer ${VAR}"),
+        "stored: {stored}"
+    );
+    assert!(
+        stored.contains("Basic AuthenticationMiddleware"),
+        "stored: {stored}"
+    );
+    assert!(
+        report.skipped_secrets.len() >= 4,
+        "skipped secrets: {:?}",
+        report.skipped_secrets
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains("dropped line"))
+            .count()
+            >= 4,
+        "warnings: {:?}",
+        report.warnings
+    );
     Ok(())
 }

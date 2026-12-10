@@ -3,15 +3,15 @@
 use serde_json::Value;
 use zaino_protocol::{
     DiscoveredSkillDto, JsonRpcError, PackageListItemDto, PackageSkillPatchDto,
-    PackageUpdateCheckDto, PackageUpdateOutcomeDto, PackagesAddParams, PackagesAddResult,
-    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
-    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    UpstreamStatusDto,
+    PackageUpdateCheckDto, PackageUpdateConflictData, PackageUpdateOutcomeDto, PackagesAddParams,
+    PackagesAddResult, PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult,
+    PackagesListResult, PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams,
+    PackagesUpdateResult, UpstreamStatusDto,
 };
 
 use crate::package::{
-    PackageAddOptions, PackageUpdateOptions, UpstreamStatus, add_package, discover_package,
-    list_packages, remove_package, update_packages,
+    PackageAddOptions, PackageError, PackageUpdateOptions, UpstreamStatus, add_package,
+    discover_package, list_packages, remove_package, update_packages,
 };
 
 use super::{
@@ -26,6 +26,20 @@ fn convert_upstream_status(status: UpstreamStatus) -> UpstreamStatusDto {
         UpstreamStatus::PinnedToCommit => UpstreamStatusDto::PinnedToCommit,
         UpstreamStatus::CheckFailed(reason) => UpstreamStatusDto::CheckFailed { reason },
     }
+}
+
+fn package_update_error_to_rpc(err: &PackageError) -> JsonRpcError {
+    if let PackageError::MergeConflict {
+        packages,
+        conflicts,
+    } = err
+    {
+        let data = PackageUpdateConflictData::merge_conflict(packages.clone(), conflicts.clone());
+        let mut rpc = JsonRpcError::domain_error(err.to_string());
+        rpc.data = serde_json::to_value(data).ok();
+        return rpc;
+    }
+    JsonRpcError::domain_error(err.to_string())
 }
 
 pub(super) async fn handle_packages_list(
@@ -161,7 +175,7 @@ pub(super) async fn handle_packages_update(
                 write_conflicts: parsed.write_conflicts,
             },
         )
-        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        .map_err(|err| package_update_error_to_rpc(&err))?;
         let outcomes = report
             .outcomes
             .into_iter()
@@ -202,4 +216,35 @@ pub(super) async fn handle_packages_remove(
 
     emit_packages_changed(&state.notifications, "remove");
     to_json(&result)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::package_update_error_to_rpc;
+    use crate::package::PackageError;
+
+    #[test]
+    fn merge_conflict_error_carries_structured_data() {
+        let rpc = package_update_error_to_rpc(&PackageError::MergeConflict {
+            packages: vec!["conflict-pack".to_owned()],
+            conflicts: vec!["skills/core/SKILL.md".to_owned()],
+        });
+
+        assert_eq!(
+            rpc.data,
+            Some(json!({
+                "kind": "merge_conflict",
+                "packages": ["conflict-pack"],
+                "conflicts": ["skills/core/SKILL.md"],
+            }))
+        );
+    }
+
+    #[test]
+    fn non_conflict_package_errors_have_no_structured_data() {
+        let rpc = package_update_error_to_rpc(&PackageError::RefWithoutPackageName);
+        assert!(rpc.data.is_none());
+    }
 }

@@ -7,12 +7,14 @@
 use std::collections::HashMap;
 
 use zaino_protocol::{
-    ConfigCategoryKind, ConfigListParams, DiscoveredSkillDto, PackageListItemDto,
-    PackagesAddParams, PackagesDiscoverParams, PackagesRemoveParams, PackagesUpdateParams,
-    StoreEntrySummary, UpstreamStatusDto,
+    ConfigCategoryKind, ConfigListParams, DiscoveredSkillDto, PACKAGE_UPDATE_MERGE_CONFLICT_KIND,
+    PackageListItemDto, PackageUpdateConflictData, PackagesAddParams, PackagesAddResult,
+    PackagesDiscoverParams, PackagesDiscoverResult, PackagesRemoveParams, PackagesRemoveResult,
+    PackagesUpdateParams, PackagesUpdateResult, StoreEntrySummary, UpstreamStatusDto,
 };
 
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
+use crate::model::ShellState;
 
 /// Local patch summary shown in a skill row's `patched` pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,18 @@ impl UpdateState {
     }
 }
 
+/// Busy operation running against one package card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PackageBusy {
+    /// No package operation is running.
+    #[default]
+    Idle,
+    /// `packages.update` is in flight.
+    Updating,
+    /// `packages.remove` is in flight.
+    Removing,
+}
+
 /// Inline conflict state rendered at the bottom of a package card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConflictState {
@@ -105,6 +119,8 @@ pub struct PackageCard {
     pub update: UpdateState,
     /// Inline conflict state, if the last update stopped on conflicts.
     pub conflict: Option<ConflictState>,
+    /// Package-local busy operation.
+    pub busy: PackageBusy,
 }
 
 impl PackageCard {
@@ -149,6 +165,7 @@ impl PackageCard {
             skills,
             update: UpdateState::from_upstream(&item.upstream),
             conflict: None,
+            busy: PackageBusy::Idle,
         }
     }
 }
@@ -196,6 +213,44 @@ pub struct AddPackageDialog {
     pub error: Option<String>,
 }
 
+/// Transient page toast for editor results and other package actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageToast {
+    /// Monotonic toast identifier.
+    pub id: u64,
+    /// Text to show.
+    pub text: String,
+    /// Whether the toast reports an error.
+    pub is_error: bool,
+}
+
+/// Result of loading `packages.list` plus Store skill token counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackagesLoaded {
+    /// Built package cards.
+    pub packages: Vec<PackageCard>,
+    /// Number of cards with an available update.
+    pub update_count: usize,
+}
+
+/// Result of `packages.check_updates`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateChecks {
+    /// Per-package update state.
+    pub states: Vec<(String, UpdateState)>,
+}
+
+/// Request returned when a discovery starts, so stale results can be dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoverRequest {
+    /// Discovery generation.
+    pub generation: u64,
+    /// Requested repository.
+    pub repo: String,
+    /// Requested ref, if any.
+    pub git_ref: Option<String>,
+}
+
 /// Pure Skill packages page state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SkillPackagesViewModel {
@@ -209,6 +264,15 @@ pub struct SkillPackagesViewModel {
     pub update_count: usize,
     /// Error from the last package action that did not fit in a card.
     pub action_error: Option<String>,
+    /// Whether a `packages.check_updates` call is in flight.
+    pub checking: bool,
+    /// Whether a `packages.add` call is in flight.
+    pub installing: bool,
+    /// Current page toast.
+    pub toast: Option<PackageToast>,
+    load_generation: u64,
+    discover_generation: u64,
+    toast_seq: u64,
 }
 
 impl SkillPackagesViewModel {
@@ -227,16 +291,25 @@ impl SkillPackagesViewModel {
         self.packages.iter().find(|card| card.name == name)
     }
 
-    /// Loads `packages.list` and the Store skill list used for `≈` token counts.
-    pub async fn load(&mut self, client: &dyn DaemonClient) {
-        let packages = match client.packages_list().await {
-            Ok(result) => result.packages,
-            Err(err) => {
-                self.load_error = Some(describe_error(&err));
-                return;
-            }
-        };
+    /// Returns `true` while any package operation, check, discovery, or install is running.
+    pub fn is_busy(&self) -> bool {
+        self.checking
+            || self.installing
+            || self
+                .add_dialog
+                .as_ref()
+                .is_some_and(|dialog| matches!(dialog.phase, AddDialogPhase::Discovering))
+            || self
+                .packages
+                .iter()
+                .any(|card| card.busy != PackageBusy::Idle)
+    }
 
+    /// Fetches `packages.list` and Store skill token counts without touching live state.
+    pub async fn fetch_packages(
+        client: &dyn DaemonClient,
+    ) -> Result<PackagesLoaded, DaemonClientError> {
+        let packages = client.packages_list().await?.packages;
         let entries = match client
             .config_list(ConfigListParams {
                 category: Some(ConfigCategoryKind::Skills),
@@ -245,46 +318,160 @@ impl SkillPackagesViewModel {
         {
             Ok(result) => result.entries,
             Err(err) => {
-                tracing::debug!(error = %err, "failed to load Store skills for token counts");
+                tracing::warn!(error = %err, "failed to load Store skills for token counts");
                 Vec::new()
             }
         };
-
-        let previous_conflicts: HashMap<String, Option<ConflictState>> = self
-            .packages
+        let cards: Vec<PackageCard> = packages
             .iter()
-            .map(|card| (card.name.clone(), card.conflict.clone()))
+            .map(|item| PackageCard::from_dto(item, &entries))
             .collect();
-
-        self.packages = packages
+        let update_count = cards
             .iter()
-            .map(|item| {
-                let mut card = PackageCard::from_dto(item, &entries);
-                card.conflict = previous_conflicts
-                    .get(&card.name)
-                    .cloned()
-                    .unwrap_or_default();
-                card
-            })
-            .collect();
-        self.load_error = None;
-        self.recompute_update_count();
+            .filter(|card| matches!(card.update, UpdateState::UpdateAvailable { .. }))
+            .count();
+        Ok(PackagesLoaded {
+            packages: cards,
+            update_count,
+        })
     }
 
-    /// Runs `packages.check_updates` and updates every card and the sidebar update hint.
-    pub async fn check_updates(&mut self, client: &dyn DaemonClient) {
+    /// Fetches `packages.check_updates` without touching live state.
+    pub async fn fetch_check_updates(
+        client: &dyn DaemonClient,
+    ) -> Result<UpdateChecks, DaemonClientError> {
+        let result = client.packages_check_updates().await?;
+        let states = result
+            .packages
+            .into_iter()
+            .map(|check| (check.name, UpdateState::from_upstream(&check.upstream)))
+            .collect();
+        Ok(UpdateChecks { states })
+    }
+
+    /// Fetches `packages.discover` for a started discovery.
+    pub async fn fetch_discover(
+        client: &dyn DaemonClient,
+        request: &DiscoverRequest,
+    ) -> Result<PackagesDiscoverResult, DaemonClientError> {
+        client
+            .packages_discover(PackagesDiscoverParams {
+                repo: request.repo.clone(),
+                git_ref: request.git_ref.clone(),
+            })
+            .await
+    }
+
+    /// Fetches `packages.add` for an installed selection.
+    pub async fn fetch_add(
+        client: &dyn DaemonClient,
+        params: PackagesAddParams,
+    ) -> Result<PackagesAddResult, DaemonClientError> {
+        client.packages_add(params).await
+    }
+
+    /// Fetches `packages.update` for one package.
+    pub async fn fetch_update(
+        client: &dyn DaemonClient,
+        name: &str,
+        write_conflicts: bool,
+    ) -> Result<PackagesUpdateResult, DaemonClientError> {
+        client
+            .packages_update(PackagesUpdateParams {
+                name: Some(name.to_owned()),
+                git_ref: None,
+                write_conflicts,
+            })
+            .await
+    }
+
+    /// Fetches `packages.remove` for one package.
+    pub async fn fetch_remove(
+        client: &dyn DaemonClient,
+        name: &str,
+    ) -> Result<PackagesRemoveResult, DaemonClientError> {
+        client
+            .packages_remove(PackagesRemoveParams {
+                name: name.to_owned(),
+                force: false,
+            })
+            .await
+    }
+
+    /// Starts a load and returns its generation; stale results are dropped by [`Self::apply_load_result`].
+    pub fn begin_load(&mut self) -> u64 {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.load_generation
+    }
+
+    /// Applies a load result if `generation` is still current.
+    pub fn apply_load_result(
+        &mut self,
+        generation: u64,
+        result: Result<PackagesLoaded, DaemonClientError>,
+    ) {
+        if generation != self.load_generation {
+            return;
+        }
+        match result {
+            Ok(delta) => {
+                let mut previous: HashMap<String, PackageCard> = self
+                    .packages
+                    .drain(..)
+                    .map(|card| (card.name.clone(), card))
+                    .collect();
+                self.packages = delta
+                    .packages
+                    .into_iter()
+                    .map(|mut card| {
+                        if let Some(existing) = previous.remove(&card.name) {
+                            if existing.busy != PackageBusy::Idle {
+                                return existing;
+                            }
+                            if let Some(conflict) = existing
+                                .conflict
+                                .filter(|conflict| !conflict.markers_written)
+                            {
+                                card.conflict = Some(conflict);
+                            }
+                        }
+                        card
+                    })
+                    .collect();
+                self.recompute_update_count();
+                self.load_error = None;
+            }
+            Err(err) => self.load_error = Some(describe_error(&err)),
+        }
+    }
+
+    /// Loads `packages.list` and the Store skill list used for `≈` token counts.
+    pub async fn load(&mut self, client: &dyn DaemonClient) {
+        let generation = self.begin_load();
+        let result = Self::fetch_packages(client).await;
+        self.apply_load_result(generation, result);
+    }
+
+    /// Marks all cards `Checking` unless another operation is running.
+    pub fn begin_check_updates(&mut self) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        self.checking = true;
         for card in &mut self.packages {
             card.update = UpdateState::Checking;
         }
-        match client.packages_check_updates().await {
-            Ok(result) => {
-                for check in result.packages {
-                    if let Some(card) = self
-                        .packages
-                        .iter_mut()
-                        .find(|card| card.name == check.name)
-                    {
-                        card.update = UpdateState::from_upstream(&check.upstream);
+        true
+    }
+
+    /// Applies `packages.check_updates` and updates every card and the sidebar update hint.
+    pub fn apply_check_updates_result(&mut self, result: Result<UpdateChecks, DaemonClientError>) {
+        self.checking = false;
+        match result {
+            Ok(delta) => {
+                for (name, state) in delta.states {
+                    if let Some(card) = self.card_mut(&name) {
+                        card.update = state;
                     }
                 }
                 for card in &mut self.packages {
@@ -292,33 +479,58 @@ impl SkillPackagesViewModel {
                         card.update = UpdateState::NotChecked;
                     }
                 }
-                self.recompute_update_count();
                 self.action_error = None;
             }
             Err(err) => {
+                let reason = describe_error(&err);
                 for card in &mut self.packages {
                     if card.update == UpdateState::Checking {
                         card.update = UpdateState::CheckFailed {
-                            reason: describe_error(&err),
+                            reason: reason.clone(),
                         };
                     }
                 }
-                self.action_error = Some(describe_error(&err));
+                self.action_error = Some(reason);
             }
         }
+        self.recompute_update_count();
     }
 
-    /// Runs `packages.update` for one package and applies the outcome or conflict state.
-    pub async fn update_package(&mut self, client: &dyn DaemonClient, name: &str) {
-        let params = PackagesUpdateParams {
-            name: Some(name.to_owned()),
-            git_ref: None,
-            write_conflicts: false,
+    /// Runs `packages.check_updates` and updates the sidebar update hint.
+    pub async fn check_updates(&mut self, client: &dyn DaemonClient) {
+        if !self.begin_check_updates() {
+            return;
+        }
+        let result = Self::fetch_check_updates(client).await;
+        self.apply_check_updates_result(result);
+    }
+
+    /// Marks one package `Updating` unless another operation is running.
+    pub fn begin_update(&mut self, name: &str) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        let Some(card) = self.card_mut(name) else {
+            return false;
         };
-        match client.packages_update(params).await {
-            Ok(result) => {
-                if let Some(outcome) = result.outcomes.into_iter().find(|item| item.name == name) {
-                    self.apply_update_outcome(name, &outcome, false);
+        card.busy = PackageBusy::Updating;
+        true
+    }
+
+    /// Applies a `packages.update` outcome or structured/plain error.
+    pub fn apply_update_result(
+        &mut self,
+        name: &str,
+        result: Result<PackagesUpdateResult, DaemonClientError>,
+        wrote_markers: bool,
+    ) {
+        if let Some(card) = self.card_mut(name) {
+            card.busy = PackageBusy::Idle;
+        }
+        match result {
+            Ok(update) => {
+                if let Some(outcome) = update.outcomes.into_iter().find(|item| item.name == name) {
+                    self.apply_update_outcome(name, &outcome, wrote_markers);
                 }
                 self.action_error = None;
             }
@@ -335,18 +547,48 @@ impl SkillPackagesViewModel {
         self.recompute_update_count();
     }
 
+    /// Runs `packages.update` for one package and applies the outcome or conflict state.
+    pub async fn update_package(&mut self, client: &dyn DaemonClient, name: &str) {
+        if !self.begin_update(name) {
+            return;
+        }
+        let result = Self::fetch_update(client, name, false).await;
+        self.apply_update_result(name, result, false);
+    }
+
     /// Re-runs `packages.update` with `write_conflicts` after the user accepted markers.
     pub async fn write_conflict_markers(&mut self, client: &dyn DaemonClient, name: &str) {
-        let params = PackagesUpdateParams {
-            name: Some(name.to_owned()),
-            git_ref: None,
-            write_conflicts: true,
+        if !self.begin_update(name) {
+            return;
+        }
+        let result = Self::fetch_update(client, name, true).await;
+        self.apply_update_result(name, result, true);
+    }
+
+    /// Marks one package `Removing` unless another operation is running.
+    pub fn begin_remove(&mut self, name: &str) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        let Some(card) = self.card_mut(name) else {
+            return false;
         };
-        match client.packages_update(params).await {
-            Ok(result) => {
-                if let Some(outcome) = result.outcomes.into_iter().find(|item| item.name == name) {
-                    self.apply_update_outcome(name, &outcome, true);
-                }
+        card.busy = PackageBusy::Removing;
+        true
+    }
+
+    /// Applies a `packages.remove` result and drops the card on success.
+    pub fn apply_remove_result(
+        &mut self,
+        name: &str,
+        result: Result<PackagesRemoveResult, DaemonClientError>,
+    ) {
+        if let Some(card) = self.card_mut(name) {
+            card.busy = PackageBusy::Idle;
+        }
+        match result {
+            Ok(_) => {
+                self.packages.retain(|card| card.name != name);
                 self.action_error = None;
             }
             Err(err) => self.action_error = Some(describe_error(&err)),
@@ -356,32 +598,41 @@ impl SkillPackagesViewModel {
 
     /// Runs `packages.remove` and drops the card on success.
     pub async fn remove_package(&mut self, client: &dyn DaemonClient, name: &str) {
-        let params = PackagesRemoveParams {
-            name: name.to_owned(),
-            force: false,
-        };
-        match client.packages_remove(params).await {
-            Ok(_) => {
-                self.packages.retain(|card| card.name != name);
-                self.recompute_update_count();
-                self.action_error = None;
-            }
-            Err(err) => self.action_error = Some(describe_error(&err)),
+        if !self.begin_remove(name) {
+            return;
         }
+        let result = Self::fetch_remove(client, name).await;
+        self.apply_remove_result(name, result);
     }
 
     /// Opens the Add package dialog in the editing phase.
     pub fn open_add_dialog(&mut self) {
+        self.discover_generation = self.discover_generation.wrapping_add(1);
         self.add_dialog = Some(AddPackageDialog::default());
     }
 
     /// Closes the Add package dialog.
     pub fn close_add_dialog(&mut self) {
+        self.discover_generation = self.discover_generation.wrapping_add(1);
         self.add_dialog = None;
+    }
+
+    fn cancel_discovery_on_edit(&mut self) {
+        let cancelling = self
+            .add_dialog
+            .as_ref()
+            .is_some_and(|dialog| matches!(dialog.phase, AddDialogPhase::Discovering));
+        if cancelling {
+            self.discover_generation = self.discover_generation.wrapping_add(1);
+            if let Some(dialog) = self.add_dialog.as_mut() {
+                dialog.phase = AddDialogPhase::Editing;
+            }
+        }
     }
 
     /// Appends typed text to the dialog's repository field.
     pub fn append_dialog_repo(&mut self, text: &str) {
+        self.cancel_discovery_on_edit();
         if let Some(dialog) = self.add_dialog.as_mut() {
             dialog.repo.push_str(text);
             dialog.error = None;
@@ -390,6 +641,7 @@ impl SkillPackagesViewModel {
 
     /// Removes the last character from the dialog's repository field.
     pub fn backspace_dialog_repo(&mut self) {
+        self.cancel_discovery_on_edit();
         if let Some(dialog) = self.add_dialog.as_mut() {
             dialog.repo.pop();
         }
@@ -397,6 +649,7 @@ impl SkillPackagesViewModel {
 
     /// Appends typed text to the dialog's ref field.
     pub fn append_dialog_ref(&mut self, text: &str) {
+        self.cancel_discovery_on_edit();
         if let Some(dialog) = self.add_dialog.as_mut() {
             dialog.git_ref.push_str(text);
             dialog.error = None;
@@ -405,35 +658,53 @@ impl SkillPackagesViewModel {
 
     /// Removes the last character from the dialog's ref field.
     pub fn backspace_dialog_ref(&mut self) {
+        self.cancel_discovery_on_edit();
         if let Some(dialog) = self.add_dialog.as_mut() {
             dialog.git_ref.pop();
         }
     }
 
-    /// Runs `packages.discover` for the dialog's repo and ref.
-    pub async fn discover(&mut self, client: &dyn DaemonClient) {
-        let params = {
-            let Some(dialog) = self.add_dialog.as_mut() else {
-                return;
-            };
-            let repo = dialog.repo.trim().to_owned();
-            if repo.is_empty() {
-                dialog.error = Some("Enter a repository URL".to_owned());
-                return;
-            }
-            dialog.phase = AddDialogPhase::Discovering;
-            dialog.error = None;
-            let git_ref = dialog.git_ref.trim().to_owned();
-            PackagesDiscoverParams {
-                repo,
-                git_ref: (!git_ref.is_empty()).then_some(git_ref),
-            }
-        };
+    /// Starts `packages.discover` and returns the request to fetch.
+    pub fn begin_discover(&mut self) -> Option<DiscoverRequest> {
+        if self.is_busy() {
+            return None;
+        }
+        let next_generation = self.discover_generation.wrapping_add(1);
+        let dialog = self.add_dialog.as_mut()?;
+        if !matches!(dialog.phase, AddDialogPhase::Editing) {
+            return None;
+        }
+        let repo = dialog.repo.trim().to_owned();
+        if repo.is_empty() {
+            dialog.error = Some("Enter a repository URL".to_owned());
+            return None;
+        }
+        let git_ref = dialog.git_ref.trim().to_owned();
+        dialog.phase = AddDialogPhase::Discovering;
+        dialog.error = None;
+        self.discover_generation = next_generation;
+        Some(DiscoverRequest {
+            generation: next_generation,
+            repo,
+            git_ref: (!git_ref.is_empty()).then_some(git_ref),
+        })
+    }
 
-        let result = client.packages_discover(params).await;
+    /// Applies a `packages.discover` result if the dialog still waits for it.
+    pub fn apply_discover_result(
+        &mut self,
+        generation: u64,
+        result: Result<PackagesDiscoverResult, DaemonClientError>,
+    ) {
+        if generation != self.discover_generation {
+            return;
+        }
         let Some(dialog) = self.add_dialog.as_mut() else {
             return;
         };
+        if !matches!(dialog.phase, AddDialogPhase::Discovering) {
+            return;
+        }
         match result {
             Ok(report) if report.skills.is_empty() => {
                 dialog.phase = AddDialogPhase::Editing;
@@ -450,6 +721,15 @@ impl SkillPackagesViewModel {
                 dialog.error = Some(describe_error(&err));
             }
         }
+    }
+
+    /// Runs `packages.discover` for the dialog's repo and ref.
+    pub async fn discover(&mut self, client: &dyn DaemonClient) {
+        let Some(request) = self.begin_discover() else {
+            return;
+        };
+        let result = Self::fetch_discover(client, &request).await;
+        self.apply_discover_result(request.generation, result);
     }
 
     /// Toggles one discovered skill checkbox.
@@ -485,32 +765,37 @@ impl SkillPackagesViewModel {
         !self.selected_skills().is_empty()
     }
 
-    /// Runs `packages.add` with the selected skills and closes the dialog on success.
-    pub async fn install_selected(&mut self, client: &dyn DaemonClient) {
-        let params = {
-            let Some(dialog) = self.add_dialog.as_ref() else {
-                return;
-            };
-            let AddDialogPhase::Discovered { skills, .. } = &dialog.phase else {
-                return;
-            };
-            let selected: Vec<String> = skills
-                .iter()
-                .filter(|skill| skill.selected)
-                .map(|skill| skill.rel_path.clone())
-                .collect();
-            if selected.is_empty() {
-                return;
-            }
-            let git_ref = dialog.git_ref.trim().to_owned();
-            PackagesAddParams {
-                repo: dialog.repo.trim().to_owned(),
-                git_ref: (!git_ref.is_empty()).then_some(git_ref),
-                skills: selected,
-            }
+    /// Starts `packages.add` and returns the request to fetch.
+    pub fn begin_install(&mut self) -> Option<PackagesAddParams> {
+        if self.is_busy() {
+            return None;
+        }
+        let dialog = self.add_dialog.as_ref()?;
+        let AddDialogPhase::Discovered { skills, .. } = &dialog.phase else {
+            return None;
         };
+        let selected: Vec<String> = skills
+            .iter()
+            .filter(|skill| skill.selected)
+            .map(|skill| skill.rel_path.clone())
+            .collect();
+        if selected.is_empty() {
+            return None;
+        }
+        let git_ref = dialog.git_ref.trim().to_owned();
+        let params = PackagesAddParams {
+            repo: dialog.repo.trim().to_owned(),
+            git_ref: (!git_ref.is_empty()).then_some(git_ref),
+            skills: selected,
+        };
+        self.installing = true;
+        Some(params)
+    }
 
-        match client.packages_add(params).await {
+    /// Applies a `packages.add` result and closes the dialog on success.
+    pub fn apply_install_result(&mut self, result: Result<PackagesAddResult, DaemonClientError>) {
+        self.installing = false;
+        match result {
             Ok(_) => {
                 self.add_dialog = None;
                 self.action_error = None;
@@ -523,9 +808,62 @@ impl SkillPackagesViewModel {
         }
     }
 
+    /// Runs `packages.add` with the selected skills and closes the dialog on success.
+    pub async fn install_selected(&mut self, client: &dyn DaemonClient) {
+        let Some(params) = self.begin_install() else {
+            return;
+        };
+        let result = Self::fetch_add(client, params).await;
+        self.apply_install_result(result);
+    }
+
     /// Returns `true` when `notification` requires reloading `packages.list`.
     pub fn apply_notification(&mut self, notification: &DaemonNotification) -> bool {
         matches!(notification, DaemonNotification::PackagesChanged(_))
+    }
+
+    /// Mirrors the update count into the sidebar hint slot.
+    pub fn apply_sidebar_hint(&self, state: &mut ShellState) {
+        state.update_count = if self.update_count > 0 {
+            Some(self.update_count)
+        } else {
+            None
+        };
+    }
+
+    /// Shows a page toast and returns its identifier.
+    pub fn show_toast(&mut self, text: impl Into<String>, is_error: bool) -> u64 {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let id = self.toast_seq;
+        self.toast = Some(PackageToast {
+            id,
+            text: text.into(),
+            is_error,
+        });
+        id
+    }
+
+    /// Returns the current toast.
+    pub fn toast(&self) -> Option<&PackageToast> {
+        self.toast.as_ref()
+    }
+
+    /// Returns a sequence number that changes each time a toast is shown.
+    pub const fn toast_id(&self) -> u64 {
+        self.toast_seq
+    }
+
+    /// Clears the current toast.
+    pub fn clear_toast(&mut self) {
+        self.toast = None;
+    }
+
+    /// Shows the editor result as a toast (`DESIGN.md` §10.6).
+    pub fn show_editor_result(&mut self, file: &str, result: Result<(), String>) {
+        match result {
+            Ok(()) => drop(self.show_toast(format!("Opened {file} in editor"), false)),
+            Err(err) => drop(self.show_toast(format!("Could not open {file}: {err}"), true)),
+        }
     }
 
     fn apply_update_outcome(
@@ -542,13 +880,13 @@ impl SkillPackagesViewModel {
         if outcome.updated {
             card.update = UpdateState::UpToDate;
         }
-        if !outcome.conflicts.is_empty() {
+        if outcome.conflicts.is_empty() {
+            card.conflict = None;
+        } else {
             card.conflict = Some(ConflictState {
                 files: outcome.conflicts.clone(),
                 markers_written: wrote_markers,
             });
-        } else if wrote_markers {
-            card.conflict = None;
         }
     }
 
@@ -578,16 +916,22 @@ fn choice_from_dto(skill: DiscoveredSkillDto) -> AddSkillChoice {
 pub fn display_repo(repo: &str) -> String {
     let trimmed = repo.trim().trim_end_matches('/');
     let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let normalized = without_git.replace(':', "/");
+    let normalized = without_git.replace([':', '\\'], "/");
+    let is_remote = without_git.contains("://") || without_git.contains('@');
     let parts: Vec<&str> = normalized
         .rsplit('/')
         .filter(|part| !part.is_empty())
-        .take(2)
         .collect();
-    match parts.as_slice() {
-        [name, owner] => format!("{owner}/{name}"),
-        [name] => (*name).to_owned(),
-        _ => repo.to_owned(),
+    if is_remote {
+        match parts.as_slice() {
+            [name, owner, ..] => format!("{owner}/{name}"),
+            [name] => (*name).to_owned(),
+            _ => repo.to_owned(),
+        }
+    } else {
+        parts
+            .first()
+            .map_or_else(|| repo.to_owned(), |name| (*name).to_owned())
     }
 }
 
@@ -604,36 +948,42 @@ fn describe_error(err: &DaemonClientError) -> String {
 }
 
 fn conflict_from_error(err: &DaemonClientError) -> Option<ConflictState> {
-    let DaemonClientError::Rpc { message, .. } = err else {
+    let DaemonClientError::Rpc {
+        data: Some(data), ..
+    } = err
+    else {
         return None;
     };
-    parse_merge_conflict_message(message)
+    let data: PackageUpdateConflictData = serde_json::from_value(data.clone()).ok()?;
+    (data.kind == PACKAGE_UPDATE_MERGE_CONFLICT_KIND && !data.conflicts.is_empty()).then_some(
+        ConflictState {
+            files: data.conflicts,
+            markers_written: false,
+        },
+    )
 }
 
-fn parse_merge_conflict_message(message: &str) -> Option<ConflictState> {
-    let marker = "update aborted for package(s) `";
-    let start = message.find(marker)? + marker.len();
-    let rest = &message[start..];
-    let end = rest.find("` due to conflicts")?;
-    let files: Vec<String> = rest[end..]
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.strip_prefix("  "))
-        .map(strip_conflict_annotation)
-        .filter(|line| !line.is_empty())
-        .collect();
-    (!files.is_empty()).then_some(ConflictState {
-        files,
-        markers_written: false,
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::{display_repo, short_commit};
 
-fn strip_conflict_annotation(line: &str) -> String {
-    let line = line.trim();
-    for suffix in [" (modify/delete:", " (delete/modify:"] {
-        if let Some(index) = line.find(suffix) {
-            return line[..index].to_owned();
-        }
+    #[test]
+    fn display_repo_handles_urls_scp_paths_and_windows_separators() {
+        assert_eq!(
+            display_repo("https://github.com/acme/skills.git"),
+            "acme/skills"
+        );
+        assert_eq!(
+            display_repo("git@github.com:acme/skills.git"),
+            "acme/skills"
+        );
+        assert_eq!(display_repo(r"C:\Users\me\skills"), "skills");
+        assert_eq!(display_repo("/tmp/local-repo"), "local-repo");
     }
-    line.to_owned()
+
+    #[test]
+    fn short_commit_keeps_seven_characters() {
+        assert_eq!(short_commit("abcdef1234567890"), "abcdef1");
+        assert_eq!(short_commit("abc"), "abc");
+    }
 }

@@ -14,6 +14,12 @@ use zaino_protocol::{
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
 
+#[derive(Debug, Clone, PartialEq)]
+struct MockRpcError {
+    message: String,
+    data: Option<serde_json::Value>,
+}
+
 /// Deterministic in-memory mock implementing [`DaemonClient`].
 #[derive(Debug)]
 pub struct MockDaemonClient {
@@ -25,9 +31,9 @@ pub struct MockDaemonClient {
     packages: Mutex<PackagesListResult>,
     discover_result: Mutex<Result<PackagesDiscoverResult, String>>,
     add_result: Mutex<PackagesAddResult>,
-    check_updates_result: Mutex<PackagesCheckUpdatesResult>,
-    update_result: Mutex<Result<PackagesUpdateResult, String>>,
-    remove_result: Mutex<Result<PackagesRemoveResult, String>>,
+    check_updates_result: Mutex<Result<PackagesCheckUpdatesResult, MockRpcError>>,
+    update_result: Mutex<Result<PackagesUpdateResult, MockRpcError>>,
+    remove_result: Mutex<Result<PackagesRemoveResult, MockRpcError>>,
     add_calls: Mutex<Vec<PackagesAddParams>>,
     update_calls: Mutex<Vec<PackagesUpdateParams>>,
     remove_calls: Mutex<Vec<PackagesRemoveParams>>,
@@ -83,9 +89,9 @@ impl MockDaemonClient {
                 skills: Vec::new(),
                 notices_path: String::new(),
             }),
-            check_updates_result: Mutex::new(PackagesCheckUpdatesResult {
+            check_updates_result: Mutex::new(Ok(PackagesCheckUpdatesResult {
                 packages: Vec::new(),
-            }),
+            })),
             update_result: Mutex::new(Ok(PackagesUpdateResult {
                 outcomes: Vec::new(),
             })),
@@ -143,21 +149,51 @@ impl MockDaemonClient {
     /// Sets the next `packages.check_updates` result.
     pub fn set_check_updates_result(&self, result: PackagesCheckUpdatesResult) {
         if let Ok(mut guard) = self.check_updates_result.lock() {
-            *guard = result;
+            *guard = Ok(result);
         }
     }
 
-    /// Sets the next `packages.update` result, or an RPC error message.
-    pub fn set_update_result(&self, result: Result<PackagesUpdateResult, String>) {
+    /// Sets the next `packages.check_updates` error.
+    pub fn set_check_updates_error(&self, message: impl Into<String>) {
+        if let Ok(mut guard) = self.check_updates_result.lock() {
+            *guard = Err(MockRpcError {
+                message: message.into(),
+                data: None,
+            });
+        }
+    }
+
+    /// Sets the next `packages.update` result.
+    pub fn set_update_result(&self, result: PackagesUpdateResult) {
         if let Ok(mut guard) = self.update_result.lock() {
-            *guard = result;
+            *guard = Ok(result);
         }
     }
 
-    /// Sets the next `packages.remove` result, or an RPC error message.
-    pub fn set_remove_result(&self, result: Result<PackagesRemoveResult, String>) {
+    /// Sets the next `packages.update` error with optional structured JSON-RPC data.
+    pub fn set_update_error(&self, message: impl Into<String>, data: Option<serde_json::Value>) {
+        if let Ok(mut guard) = self.update_result.lock() {
+            *guard = Err(MockRpcError {
+                message: message.into(),
+                data,
+            });
+        }
+    }
+
+    /// Sets the next `packages.remove` result.
+    pub fn set_remove_result(&self, result: PackagesRemoveResult) {
         if let Ok(mut guard) = self.remove_result.lock() {
-            *guard = result;
+            *guard = Ok(result);
+        }
+    }
+
+    /// Sets the next `packages.remove` error.
+    pub fn set_remove_error(&self, message: impl Into<String>) {
+        if let Ok(mut guard) = self.remove_result.lock() {
+            *guard = Err(MockRpcError {
+                message: message.into(),
+                data: None,
+            });
         }
     }
 
@@ -330,6 +366,7 @@ impl DaemonClient for MockDaemonClient {
                 Err(message) => Err(DaemonClientError::Rpc {
                     code: DOMAIN_ERROR,
                     message: message.clone(),
+                    data: None,
                 }),
             }
         })
@@ -361,7 +398,14 @@ impl DaemonClient for MockDaemonClient {
                     .map_err(|_| DaemonClientError::Transport {
                         detail: "mock lock poisoned".to_owned(),
                     })?;
-            Ok(guard.clone())
+            match guard.as_ref() {
+                Ok(result) => Ok(result.clone()),
+                Err(err) => Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: err.message.clone(),
+                    data: err.data.clone(),
+                }),
+            }
         })
     }
 
@@ -381,9 +425,10 @@ impl DaemonClient for MockDaemonClient {
                 })?;
             match guard.as_ref() {
                 Ok(result) => Ok(result.clone()),
-                Err(message) => Err(DaemonClientError::Rpc {
+                Err(err) => Err(DaemonClientError::Rpc {
                     code: DOMAIN_ERROR,
-                    message: message.clone(),
+                    message: err.message.clone(),
+                    data: err.data.clone(),
                 }),
             }
         })
@@ -405,9 +450,10 @@ impl DaemonClient for MockDaemonClient {
                 })?;
             match guard.as_ref() {
                 Ok(result) => Ok(result.clone()),
-                Err(message) => Err(DaemonClientError::Rpc {
+                Err(err) => Err(DaemonClientError::Rpc {
                     code: DOMAIN_ERROR,
-                    message: message.clone(),
+                    message: err.message.clone(),
+                    data: err.data.clone(),
                 }),
             }
         })

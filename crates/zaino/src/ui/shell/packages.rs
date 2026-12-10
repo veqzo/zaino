@@ -3,45 +3,54 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{Context, KeyDownEvent, Window};
 use tokio::sync::oneshot;
 
-use crate::daemon_client::DaemonClient;
+use crate::model::AddDialogPhase;
 use crate::model::packages::SkillPackagesViewModel;
-use crate::ui::views::skill_packages::{self, DialogField};
+use crate::ui::views::skill_packages::DialogField;
 
 use super::ZainoShell;
 
 impl ZainoShell {
     pub(super) fn reload_skill_packages(&mut self, cx: &mut Context<Self>) {
-        self.spawn_packages_task(cx, |mut view_model, client| async move {
-            view_model.load(&*client).await;
-            view_model
-        });
-    }
-
-    fn spawn_packages_task<F, Fut>(&mut self, cx: &mut Context<Self>, task: F)
-    where
-        F: FnOnce(SkillPackagesViewModel, Arc<dyn DaemonClient>) -> Fut + Send + 'static,
-        Fut: Future<Output = SkillPackagesViewModel> + Send + 'static,
-    {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let generation = self.skill_packages.begin_load();
+        let future = async move { SkillPackagesViewModel::fetch_packages(&*client).await };
+        self.spawn_packages_op(cx, future, move |view_model, result| {
+            view_model.apply_load_result(generation, result);
+        });
+    }
+
+    fn spawn_packages_op<T, Fut, Apply>(
+        &mut self,
+        cx: &mut Context<Self>,
+        future: Fut,
+        apply: Apply,
+    ) where
+        T: Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+        Apply: FnOnce(&mut SkillPackagesViewModel, T) + 'static,
+    {
         let runtime = Arc::clone(&self.tokio_rt);
-        let view_model = self.skill_packages.clone();
         let (tx, rx) = oneshot::channel();
         runtime.spawn(async move {
-            let view_model = task(view_model, client).await;
-            drop(tx.send(view_model));
+            drop(tx.send(future.await));
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(view_model) = rx.await {
+            if let Ok(result) = rx.await {
                 drop(this.update(cx, |shell, cx| {
-                    shell.skill_packages = view_model;
+                    apply(&mut shell.skill_packages, result);
                     shell.sync_update_hint();
+                    if shell.skill_packages.toast().is_some() {
+                        let toast_id = shell.skill_packages.toast_id();
+                        Self::schedule_packages_toast_clear(toast_id, cx);
+                    }
                     cx.notify();
                 }));
             }
@@ -49,22 +58,49 @@ impl ZainoShell {
         .detach();
     }
 
-    fn sync_update_hint(&mut self) {
-        self.state.update_count = if self.skill_packages.update_count > 0 {
-            Some(self.skill_packages.update_count)
-        } else {
-            None
-        };
+    fn schedule_packages_toast_clear(toast_id: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2200))
+                .await;
+            drop(this.update(cx, |shell, cx| {
+                if shell.skill_packages.toast_id() == toast_id {
+                    shell.skill_packages.clear_toast();
+                    cx.notify();
+                }
+            }));
+        })
+        .detach();
     }
 
-    pub(crate) fn packages_open_dialog(&mut self, cx: &mut Context<Self>) {
+    fn sync_update_hint(&mut self) {
+        self.skill_packages.apply_sidebar_hint(&mut self.state);
+    }
+
+    pub(crate) fn packages_open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.skill_packages.open_add_dialog();
+        window.focus(&self.packages_focus.dialog_repo, cx);
         cx.notify();
     }
 
     pub(crate) fn packages_close_dialog(&mut self, cx: &mut Context<Self>) {
         self.skill_packages.close_add_dialog();
         cx.notify();
+    }
+
+    pub(super) fn packages_dialog_enter(&mut self, cx: &mut Context<Self>) {
+        let phase = self
+            .skill_packages
+            .add_dialog
+            .as_ref()
+            .map(|dialog| dialog.phase.clone());
+        match phase {
+            Some(AddDialogPhase::Editing) => self.packages_discover(cx),
+            Some(AddDialogPhase::Discovered { .. }) if self.skill_packages.can_install() => {
+                self.packages_install(cx);
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn packages_dialog_key(
@@ -79,11 +115,6 @@ impl ZainoShell {
         }
 
         match event.keystroke.key.as_str() {
-            "escape" => {
-                self.skill_packages.close_add_dialog();
-                cx.notify();
-                return;
-            }
             "tab" => {
                 let target = match field {
                     DialogField::Repo => self.packages_focus.dialog_ref.clone(),
@@ -105,6 +136,18 @@ impl ZainoShell {
         }
 
         if event.keystroke.modifiers.control || event.keystroke.modifiers.platform {
+            if event.keystroke.key == "v"
+                && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            {
+                let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
+                if !cleaned.is_empty() {
+                    match field {
+                        DialogField::Repo => self.skill_packages.append_dialog_repo(&cleaned),
+                        DialogField::GitRef => self.skill_packages.append_dialog_ref(&cleaned),
+                    }
+                    cx.notify();
+                }
+            }
             return;
         }
         if let Some(text) = event.keystroke.key_char.as_deref()
@@ -120,9 +163,17 @@ impl ZainoShell {
     }
 
     pub(crate) fn packages_discover(&mut self, cx: &mut Context<Self>) {
-        self.spawn_packages_task(cx, |mut view_model, client| async move {
-            view_model.discover(&*client).await;
-            view_model
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(request) = self.skill_packages.begin_discover() else {
+            return;
+        };
+        let generation = request.generation;
+        let future =
+            async move { SkillPackagesViewModel::fetch_discover(&*client, &request).await };
+        self.spawn_packages_op(cx, future, move |view_model, result| {
+            view_model.apply_discover_result(generation, result);
         });
     }
 
@@ -132,40 +183,76 @@ impl ZainoShell {
     }
 
     pub(crate) fn packages_install(&mut self, cx: &mut Context<Self>) {
-        self.spawn_packages_task(cx, |mut view_model, client| async move {
-            view_model.install_selected(&*client).await;
-            view_model
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(params) = self.skill_packages.begin_install() else {
+            return;
+        };
+        let future = async move { SkillPackagesViewModel::fetch_add(&*client, params).await };
+        self.spawn_packages_op(cx, future, |view_model, result| {
+            view_model.apply_install_result(result);
         });
     }
 
     pub(crate) fn packages_check_updates(&mut self, cx: &mut Context<Self>) {
-        self.spawn_packages_task(cx, |mut view_model, client| async move {
-            view_model.check_updates(&*client).await;
-            view_model
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if !self.skill_packages.begin_check_updates() {
+            return;
+        }
+        let future = async move { SkillPackagesViewModel::fetch_check_updates(&*client).await };
+        self.spawn_packages_op(cx, future, |view_model, result| {
+            view_model.apply_check_updates_result(result);
         });
     }
 
     pub(crate) fn packages_update(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let name = name.to_owned();
-        self.spawn_packages_task(cx, move |mut view_model, client| async move {
-            view_model.update_package(&*client, &name).await;
-            view_model
+        if !self.skill_packages.begin_update(&name) {
+            return;
+        }
+        let fetch_name = name.clone();
+        let future =
+            async move { SkillPackagesViewModel::fetch_update(&*client, &fetch_name, false).await };
+        self.spawn_packages_op(cx, future, move |view_model, result| {
+            view_model.apply_update_result(&name, result, false);
         });
     }
 
     pub(crate) fn packages_write_conflict_markers(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let name = name.to_owned();
-        self.spawn_packages_task(cx, move |mut view_model, client| async move {
-            view_model.write_conflict_markers(&*client, &name).await;
-            view_model
+        if !self.skill_packages.begin_update(&name) {
+            return;
+        }
+        let fetch_name = name.clone();
+        let future =
+            async move { SkillPackagesViewModel::fetch_update(&*client, &fetch_name, true).await };
+        self.spawn_packages_op(cx, future, move |view_model, result| {
+            view_model.apply_update_result(&name, result, true);
         });
     }
 
     pub(crate) fn packages_remove(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let name = name.to_owned();
-        self.spawn_packages_task(cx, move |mut view_model, client| async move {
-            view_model.remove_package(&*client, &name).await;
-            view_model
+        if !self.skill_packages.begin_remove(&name) {
+            return;
+        }
+        let fetch_name = name.clone();
+        let future =
+            async move { SkillPackagesViewModel::fetch_remove(&*client, &fetch_name).await };
+        self.spawn_packages_op(cx, future, move |view_model, result| {
+            view_model.apply_remove_result(&name, result);
         });
     }
 
@@ -185,32 +272,24 @@ impl ZainoShell {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let runtime = Arc::clone(&self.tokio_rt);
-        runtime.spawn(async move {
+        let fetch_file = file.clone();
+        let future = async move {
             match client.daemon_status().await {
                 Ok(status) => {
-                    let path = PathBuf::from(status.store_root).join(&file);
+                    let path = PathBuf::from(status.store_root).join(&fetch_file);
                     let outcome =
-                        tokio::task::spawn_blocking(move || skill_packages::open_in_editor(&path))
+                        tokio::task::spawn_blocking(move || crate::editor::open_in_editor(&path))
                             .await;
                     match outcome {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            tracing::warn!(
-                                error = %err,
-                                file,
-                                "failed to open conflict file in editor"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, file, "editor task failed");
-                        }
+                        Ok(result) => result,
+                        Err(err) => Err(err.to_string()),
                     }
                 }
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to resolve Store root for editor");
-                }
+                Err(err) => Err(err.to_string()),
             }
+        };
+        self.spawn_packages_op(cx, future, move |view_model, result| {
+            view_model.show_editor_result(&file, result);
         });
         cx.notify();
     }

@@ -1,7 +1,5 @@
 //! Skill packages page and Add package dialog (`DESIGN.md` §15.2).
 
-use std::path::Path;
-
 use gpui::{
     Context, Div, FocusHandle, InteractiveElement as _, KeyDownEvent, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
@@ -9,8 +7,8 @@ use gpui::{
 
 use crate::assets::FontFamilies;
 use crate::model::packages::{
-    AddDialogPhase, ConflictState, PackageCard, PackageSkillRow, SkillPackagesViewModel,
-    UpdateState,
+    AddDialogPhase, ConflictState, PackageBusy, PackageCard, PackageSkillRow,
+    SkillPackagesViewModel, UpdateState, short_commit,
 };
 use crate::theme::{colors, layout};
 use crate::ui::shell::ZainoShell;
@@ -20,7 +18,7 @@ const DIALOG_WIDTH: f32 = 460.0;
 
 /// Dialog text field that currently receives typed characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DialogField {
+pub(crate) enum DialogField {
     /// Repository URL or local path.
     Repo,
     /// Optional branch, tag, or commit.
@@ -28,7 +26,7 @@ pub enum DialogField {
 }
 
 /// Focus handles for the Add package dialog text fields.
-pub struct SkillPackagesFocus {
+pub(crate) struct SkillPackagesFocus {
     /// Repository field.
     pub dialog_repo: FocusHandle,
     /// Ref field.
@@ -37,7 +35,7 @@ pub struct SkillPackagesFocus {
 
 impl SkillPackagesFocus {
     /// Allocates focus handles for the Add package dialog.
-    pub fn new(cx: &mut Context<ZainoShell>) -> Self {
+    pub(crate) fn new(cx: &mut Context<ZainoShell>) -> Self {
         Self {
             dialog_repo: cx.focus_handle(),
             dialog_ref: cx.focus_handle(),
@@ -46,7 +44,7 @@ impl SkillPackagesFocus {
 }
 
 /// Renders the Skill packages page inside the main panel.
-pub fn render_skill_packages_page(
+pub(crate) fn render_skill_packages_page(
     view_model: &SkillPackagesViewModel,
     fonts: &FontFamilies,
     focus: &SkillPackagesFocus,
@@ -58,7 +56,7 @@ pub fn render_skill_packages_page(
         "Add package",
         true,
         false,
-        cx.listener(|this, _, _, cx| this.packages_open_dialog(cx)),
+        cx.listener(|this, _, window, cx| this.packages_open_dialog(window, cx)),
     );
 
     let header = div()
@@ -123,6 +121,36 @@ pub fn render_skill_packages_page(
         page = page.child(render_add_dialog(view_model, fonts, focus, window, cx));
     }
 
+    if let Some(toast) = &view_model.toast {
+        let color = if toast.is_error {
+            colors::DANGER
+        } else {
+            colors::SUCCESS
+        };
+        page = page.child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .p(px(16.0))
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(px(layout::BUTTON_RADIUS))
+                        .border_1()
+                        .border_color(colors::BORDER_POPOVER.to_hsla())
+                        .bg(colors::BG_POPOVER.to_hsla())
+                        .text_size(px(12.0))
+                        .text_color(color.to_hsla())
+                        .child(toast.text.clone()),
+                ),
+        );
+    }
+
     page
 }
 
@@ -145,7 +173,7 @@ fn render_empty_state(cx: &mut Context<ZainoShell>) -> Div {
             "Add package",
             true,
             false,
-            cx.listener(|this, _, _, cx| this.packages_open_dialog(cx)),
+            cx.listener(|this, _, window, cx| this.packages_open_dialog(window, cx)),
         ))
 }
 
@@ -217,49 +245,63 @@ fn render_package_head(
 
     head = head.child(div().flex_1());
 
-    match &card.update {
-        UpdateState::UpdateAvailable { commit } => {
-            head = head.child(render_button(
-                ("packages-update", index),
-                format!("Update to {}", short_commit(commit)),
-                true,
-                false,
-                cx.listener(move |this, _, _, cx| this.packages_update(&update_name, cx)),
-            ));
+    if card.busy == PackageBusy::Updating {
+        head = head.child(muted_label("Updating…"));
+    } else if card.busy == PackageBusy::Removing {
+        head = head.child(muted_label("Removing…"));
+    } else {
+        match &card.update {
+            UpdateState::UpdateAvailable { commit } => {
+                head = head.child(render_button(
+                    ("packages-update", index),
+                    format!("Update to {}", short_commit(commit)),
+                    true,
+                    false,
+                    cx.listener(move |this, _, _, cx| this.packages_update(&update_name, cx)),
+                ));
+            }
+            UpdateState::Checking => {
+                head = head.child(muted_label("Checking…"));
+            }
+            UpdateState::CheckFailed { reason } => {
+                head = head.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(colors::DANGER.to_hsla())
+                        .child(reason.clone()),
+                );
+                head = head.child(render_button(
+                    ("packages-recheck", index),
+                    "Check for updates",
+                    false,
+                    false,
+                    cx.listener(|this, _, _, cx| this.packages_check_updates(cx)),
+                ));
+            }
+            UpdateState::UpToDate | UpdateState::Pinned => {
+                head = head.child(muted_label("Up to date"));
+            }
+            UpdateState::NotChecked => {
+                head = head.child(render_button(
+                    ("packages-check", index),
+                    "Check for updates",
+                    false,
+                    false,
+                    cx.listener(|this, _, _, cx| this.packages_check_updates(cx)),
+                ));
+            }
         }
-        UpdateState::Checking => {
-            head = head.child(muted_label("Checking…"));
-        }
-        UpdateState::CheckFailed { .. } => {
-            head = head.child(render_button(
-                ("packages-recheck", index),
-                "Check for updates",
-                false,
-                false,
-                cx.listener(|this, _, _, cx| this.packages_check_updates(cx)),
-            ));
-        }
-        UpdateState::UpToDate | UpdateState::Pinned => {
-            head = head.child(muted_label("Up to date"));
-        }
-        UpdateState::NotChecked => {
-            head = head.child(render_button(
-                ("packages-check", index),
-                "Check for updates",
-                false,
-                false,
-                cx.listener(|this, _, _, cx| this.packages_check_updates(cx)),
-            ));
-        }
+
+        head = head.child(render_button(
+            ("packages-remove", index),
+            "Remove",
+            false,
+            false,
+            cx.listener(move |this, _, _, cx| this.packages_remove(&remove_name, cx)),
+        ));
     }
 
-    head.child(render_button(
-        ("packages-remove", index),
-        "Remove",
-        false,
-        false,
-        cx.listener(move |this, _, _, cx| this.packages_remove(&remove_name, cx)),
-    ))
+    head
 }
 
 fn render_skill_row(
@@ -545,7 +587,7 @@ fn render_add_dialog(
         }
     };
 
-    let add_enabled = view_model.can_install();
+    let add_enabled = view_model.can_install() && !view_model.is_busy();
     let mut footer = div()
         .flex()
         .items_center()
@@ -559,7 +601,9 @@ fn render_add_dialog(
             cx.listener(|this, _, _, cx| this.packages_close_dialog(cx)),
         ));
 
-    if add_enabled {
+    if view_model.installing {
+        footer = footer.child(muted_label("Adding…"));
+    } else if add_enabled {
         footer = footer.child(render_button(
             ("packages-dialog-add", 0),
             "Add",
@@ -724,32 +768,4 @@ fn muted_label(label: impl Into<String>) -> Div {
         .text_size(px(11.0))
         .text_color(colors::TEXT_MUTED.to_hsla())
         .child(label.into())
-}
-
-fn short_commit(commit: &str) -> String {
-    commit.chars().take(7).collect()
-}
-
-/// Opens a Store path with the operating system's default editor handler.
-pub(crate) fn open_in_editor(path: &Path) -> std::io::Result<()> {
-    let program = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(target_os = "windows") {
-        "explorer"
-    } else {
-        "xdg-open"
-    };
-    let mut child = std::process::Command::new(program).arg(path).spawn()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if child.try_wait()?.is_some() {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
-            drop(child.kill());
-            drop(child.wait());
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
 }

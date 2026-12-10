@@ -13,7 +13,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 use crate::assets::FontFamilies;
-use crate::daemon_client::{DaemonClient, DaemonNotification};
+use crate::daemon_client::DaemonClient;
 use crate::daemon_launcher::{DaemonLaunchConfig, ManagedDaemonProcess, connect_or_launch};
 use crate::model::packages::SkillPackagesViewModel;
 use crate::model::{AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem};
@@ -113,7 +113,7 @@ impl ZainoShell {
                             let was_connected = shell.connection.is_connected();
                             shell.connection.apply_notification(&notification);
                             if was_connected
-                                && matches!(notification, DaemonNotification::PackagesChanged(_))
+                                && shell.skill_packages.apply_notification(&notification)
                             {
                                 shell.reload_skill_packages(cx);
                             }
@@ -182,9 +182,13 @@ impl ZainoShell {
         cx: &mut Context<Self>,
     ) {
         if self.skill_packages.add_dialog.is_some() {
-            if event.keystroke.key == "escape" {
-                self.skill_packages.close_add_dialog();
-                cx.notify();
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.skill_packages.close_add_dialog();
+                    cx.notify();
+                }
+                "enter" => self.packages_dialog_enter(cx),
+                _ => {}
             }
             return;
         }

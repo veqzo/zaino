@@ -1,12 +1,13 @@
 //! Pure Client state models (headless, zero GPUI dependencies).
 
 pub mod connection;
-pub mod packages;
+pub(crate) mod packages;
 pub mod routing;
 
 pub use connection::ConnectionState;
 pub use packages::{
-    AddDialogPhase, AddPackageDialog, AddSkillChoice, ConflictState, PackageCard, PackageSkillRow,
-    SkillPackagesViewModel, SkillPatchSummary, UpdateState,
+    AddDialogPhase, AddPackageDialog, AddSkillChoice, ConflictState, DiscoverRequest, PackageBusy,
+    PackageCard, PackageSkillRow, PackageToast, PackagesLoaded, SkillPackagesViewModel,
+    SkillPatchSummary, UpdateChecks, UpdateState,
 };
 pub use routing::{AgentConfigMode, NavRoute, ShellState, SidebarItem, SyncBadge};

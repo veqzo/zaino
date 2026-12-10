@@ -190,6 +190,12 @@ pub struct StoreEntrySummary {
     /// Approximate token estimate when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approx_tokens: Option<usize>,
+    /// Whether a native target generated from this entry has Drift.
+    #[serde(default)]
+    pub drifted: bool,
+    /// Absolute native target path when this entry generated one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_path: Option<String>,
 }
 
 /// Result returned by `config.list`.
@@ -259,7 +265,11 @@ pub struct ConfigImportFileResult {
 
 /// Parameters for `config.regenerate`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigRegenerateParams {}
+pub struct ConfigRegenerateParams {
+    /// Absolute native target paths to overwrite even when they have Drift.
+    #[serde(default)]
+    pub overwrite: Vec<String>,
+}
 
 /// Result returned by `config.regenerate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

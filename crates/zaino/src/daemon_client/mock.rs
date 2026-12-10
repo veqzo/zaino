@@ -1,10 +1,12 @@
 //! In-memory mock [`DaemonClient`] for headless Client tests.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use tokio::sync::broadcast;
 use zaino_protocol::{
-    ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult, DaemonCapabilities,
+    ConfigAdoptParams, ConfigAdoptResult, ConfigListParams, ConfigListResult, ConfigReadParams,
+    ConfigReadResult, ConfigRegenerateParams, ConfigRegenerateResult, DaemonCapabilities,
     DaemonRestartResult, DaemonStatusResult, InitializeResult, ProtocolVersion, SettingsGetResult,
     SettingsUpdateParams, SyncRunResult, SyncStatusResult,
 };
@@ -17,6 +19,10 @@ pub struct MockDaemonClient {
     notifications: broadcast::Sender<DaemonNotification>,
     status: Mutex<DaemonStatusResult>,
     config_entries: Mutex<ConfigListResult>,
+    config_contents: Mutex<HashMap<String, String>>,
+    adopt_calls: Mutex<Vec<ConfigAdoptParams>>,
+    regenerate_calls: Mutex<Vec<ConfigRegenerateParams>>,
+    regenerate_result: Mutex<ConfigRegenerateResult>,
     sync_status: Mutex<SyncStatusResult>,
     fail_initialize: Mutex<Option<String>>,
 }
@@ -46,6 +52,17 @@ impl MockDaemonClient {
             config_entries: Mutex::new(ConfigListResult {
                 entries: Vec::new(),
             }),
+            config_contents: Mutex::new(HashMap::new()),
+            adopt_calls: Mutex::new(Vec::new()),
+            regenerate_calls: Mutex::new(Vec::new()),
+            regenerate_result: Mutex::new(ConfigRegenerateResult {
+                machine: "mock-machine".to_owned(),
+                written_files: Vec::new(),
+                removed_files: Vec::new(),
+                skipped_drifted: Vec::new(),
+                warnings: Vec::new(),
+                entry_errors: Vec::new(),
+            }),
             sync_status: Mutex::new(SyncStatusResult {
                 initialized: false,
                 remote: None,
@@ -64,6 +81,41 @@ impl MockDaemonClient {
         if let Ok(mut guard) = self.fail_initialize.lock() {
             *guard = reason;
         }
+    }
+
+    /// Replaces the entries returned by `config.list`.
+    pub fn set_config_entries(&self, entries: ConfigListResult) {
+        if let Ok(mut guard) = self.config_entries.lock() {
+            *guard = entries;
+        }
+    }
+
+    /// Sets the content returned by `config.read` for `path`.
+    pub fn set_file_content(&self, path: impl Into<String>, content: impl Into<String>) {
+        if let Ok(mut guard) = self.config_contents.lock() {
+            let _ = guard.insert(path.into(), content.into());
+        }
+    }
+
+    /// Replaces the result returned by `config.regenerate`.
+    pub fn set_regenerate_result(&self, result: ConfigRegenerateResult) {
+        if let Ok(mut guard) = self.regenerate_result.lock() {
+            *guard = result;
+        }
+    }
+
+    /// Returns every `config.adopt` call received so far.
+    pub fn adopt_calls(&self) -> Vec<ConfigAdoptParams> {
+        self.adopt_calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    /// Returns every `config.regenerate` call received so far.
+    pub fn regenerate_calls(&self) -> Vec<ConfigRegenerateParams> {
+        self.regenerate_calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone())
     }
 
     /// Emits a notification to all subscribers.
@@ -133,10 +185,55 @@ impl DaemonClient for MockDaemonClient {
 
     fn config_read(&self, params: ConfigReadParams) -> ClientFuture<'_, ConfigReadResult> {
         Box::pin(async move {
+            let content = self
+                .config_contents
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .get(&params.path)
+                .cloned()
+                .unwrap_or_default();
             Ok(ConfigReadResult {
                 path: params.path,
-                content: String::new(),
+                content,
             })
+        })
+    }
+
+    fn config_adopt(&self, params: ConfigAdoptParams) -> ClientFuture<'_, ConfigAdoptResult> {
+        Box::pin(async move {
+            self.adopt_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params.clone());
+            Ok(ConfigAdoptResult {
+                store_path: params.store_path,
+                bytes_written: 0,
+            })
+        })
+    }
+
+    fn config_regenerate(
+        &self,
+        params: ConfigRegenerateParams,
+    ) -> ClientFuture<'_, ConfigRegenerateResult> {
+        Box::pin(async move {
+            self.regenerate_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params);
+            let guard =
+                self.regenerate_result
+                    .lock()
+                    .map_err(|_| DaemonClientError::Transport {
+                        detail: "mock lock poisoned".to_owned(),
+                    })?;
+            Ok(guard.clone())
         })
     }
 

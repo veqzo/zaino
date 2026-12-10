@@ -223,6 +223,48 @@ pub fn detect_drift(paths: &DaemonPaths) -> Result<DriftReport, DriftError> {
     Ok(report)
 }
 
+/// Maps each Store-relative path with Drift to the native target path that drifted.
+///
+/// Root rule concatenation and partial JSON files can map several Store entries to one native
+/// file, so each Store path keeps the first native target found. Returns an empty map when no
+/// tracked native file has Drift.
+pub fn drifted_store_targets(paths: &DaemonPaths) -> Result<BTreeMap<String, PathBuf>, DriftError> {
+    let report = detect_drift(paths)?;
+    if report.drifted.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let manifest = load_manifest(&paths.state_manifest_path())?;
+    let Some(manifest) = manifest else {
+        return Ok(BTreeMap::new());
+    };
+
+    let mut targets = BTreeMap::new();
+    for status in &report.drifted {
+        let Some((_, entry)) = manifest
+            .entries
+            .iter()
+            .find(|(path, _)| paths_lexically_equal(path, &status.path))
+        else {
+            continue;
+        };
+        for source in &entry.sources {
+            targets
+                .entry(source.clone())
+                .or_insert_with(|| status.path.clone());
+        }
+        if let Some(sub_entries) = &entry.owned_sub_entries {
+            for entries in sub_entries.values() {
+                for sub_entry in entries.values() {
+                    targets
+                        .entry(sub_entry.store_path.clone())
+                        .or_insert_with(|| status.path.clone());
+                }
+            }
+        }
+    }
+    Ok(targets)
+}
+
 pub(crate) fn check_planned_file(
     target_path: &Path,
     previous: Option<&StateManifest>,

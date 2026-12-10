@@ -558,6 +558,68 @@ async fn phase1_rpc_parity_and_live_notifications() {
         .await
         .expect("notif");
 
+    // config.list reports Drift and the native target; config.regenerate can overwrite it.
+    let native_claude = harness.tmp.path().join(".claude/CLAUDE.md");
+    assert!(
+        native_claude.is_file(),
+        "regenerate writes {}",
+        native_claude.display()
+    );
+    std::fs::write(&native_claude, "# Hand-edited\n").expect("drift native file");
+    let drifted = send_rpc(
+        &mut ws,
+        100,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "rules"})),
+    )
+    .await
+    .expect("rpc");
+    let drifted_entry = drifted["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "rules/01-imported.md")
+        .expect("imported rule entry");
+    assert_eq!(drifted_entry["drifted"], true);
+    assert_eq!(
+        drifted_entry["native_path"].as_str(),
+        Some(native_claude.to_string_lossy().as_ref())
+    );
+
+    let overwritten = send_rpc(
+        &mut ws,
+        101,
+        METHOD_CONFIG_REGENERATE,
+        Some(json!({"overwrite": [native_claude.display().to_string()]})),
+    )
+    .await
+    .expect("rpc");
+    assert!(
+        overwritten["result"]["written_files"]
+            .as_array()
+            .expect("written_files")
+            .iter()
+            .any(|path| path == &native_claude.display().to_string())
+    );
+    recv_notification(&mut ws, NOTIFY_CONFIG_CHANGED)
+        .await
+        .expect("notif");
+    let clean = send_rpc(
+        &mut ws,
+        102,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category": "rules"})),
+    )
+    .await
+    .expect("rpc");
+    let clean_entry = clean["result"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "rules/01-imported.md")
+        .expect("imported rule entry");
+    assert_eq!(clean_entry["drifted"], false);
+
     // effective.compute
     let eff = send_rpc(
         &mut ws,

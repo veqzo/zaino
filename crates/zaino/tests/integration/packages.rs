@@ -1,6 +1,7 @@
 use zaino::daemon_client::{DaemonClient, DaemonNotification, MockDaemonClient};
 use zaino::model::{
-    AddDialogPhase, PackageBusy, ShellState, SkillPackagesViewModel, UpdateChecks, UpdateState,
+    AddDialogPhase, AddPackageDialog, AddSkillChoice, PackageBusy, ShellState,
+    SkillPackagesViewModel, UpdateChecks, UpdateState,
 };
 use zaino_protocol::{
     ConfigCategoryKind, DiscoveredSkillDto, PackageListItemDto, PackageSkillPatchDto,
@@ -668,7 +669,7 @@ async fn editor_results_show_and_clear_toasts() {
 }
 
 #[tokio::test]
-async fn background_transport_failure_clears_busy_states() -> anyhow::Result<()> {
+async fn per_operation_transport_failures_clear_only_their_state() -> anyhow::Result<()> {
     let mock = MockDaemonClient::new();
     mock.set_packages(PackagesListResult {
         packages: vec![package(PACKAGE_NAME, UpstreamStatusDto::UpToDate)],
@@ -678,13 +679,13 @@ async fn background_transport_failure_clears_busy_states() -> anyhow::Result<()>
     view_model.load(&mock).await;
 
     assert!(view_model.begin_check_updates());
-    view_model.apply_transport_error();
+    SkillPackagesViewModel::fail_check_updates(&mut view_model);
     assert!(!view_model.checking);
     assert!(!view_model.is_busy());
     assert!(view_model.action_error.is_some());
 
     assert!(view_model.begin_update(PACKAGE_NAME));
-    view_model.apply_transport_error();
+    SkillPackagesViewModel::fail_update(&mut view_model, PACKAGE_NAME);
     assert_eq!(
         view_model.package(PACKAGE_NAME).map(|card| card.busy),
         Some(PackageBusy::Idle)
@@ -692,12 +693,80 @@ async fn background_transport_failure_clears_busy_states() -> anyhow::Result<()>
 
     view_model.open_add_dialog();
     view_model.append_dialog_repo("https://github.com/acme/plugins.git");
-    assert!(view_model.begin_discover().is_some());
-    view_model.apply_transport_error();
+    let request = view_model.begin_discover().expect("discover request");
+    SkillPackagesViewModel::fail_discover(&mut view_model, request.generation);
     let dialog = view_model.add_dialog.as_ref().expect("dialog open");
     assert!(matches!(dialog.phase, AddDialogPhase::Editing));
     assert!(dialog.error.is_some());
+
+    assert!(view_model.begin_editor_launch());
+    SkillPackagesViewModel::fail_editor_launch(&mut view_model);
+    assert!(!view_model.editor_launching);
     Ok(())
+}
+
+#[tokio::test]
+async fn lost_reload_does_not_clear_an_in_flight_update() -> anyhow::Result<()> {
+    let mock = MockDaemonClient::new();
+    mock.set_packages(PackagesListResult {
+        packages: vec![package(PACKAGE_NAME, UpstreamStatusDto::UpToDate)],
+    });
+
+    let mut view_model = SkillPackagesViewModel::new();
+    view_model.load(&mock).await;
+    assert!(view_model.begin_update(PACKAGE_NAME));
+
+    SkillPackagesViewModel::fail_load(&mut view_model);
+
+    assert_eq!(
+        view_model.package(PACKAGE_NAME).map(|card| card.busy),
+        Some(PackageBusy::Updating)
+    );
+    assert!(view_model.is_busy());
+    Ok(())
+}
+
+#[tokio::test]
+async fn backspace_on_empty_fields_keeps_discovered_phase() {
+    let mut view_model = SkillPackagesViewModel::new();
+    view_model.add_dialog = Some(AddPackageDialog {
+        repo: String::new(),
+        git_ref: String::new(),
+        phase: AddDialogPhase::Discovered {
+            commit: COMMIT.to_owned(),
+            skills: vec![AddSkillChoice {
+                name: "alpha".to_owned(),
+                rel_path: "skills/alpha".to_owned(),
+                license: None,
+                selected: true,
+            }],
+        },
+        error: None,
+    });
+
+    view_model.backspace_dialog_repo();
+    assert!(matches!(
+        view_model.add_dialog.as_ref().map(|dialog| &dialog.phase),
+        Some(AddDialogPhase::Discovered { .. })
+    ));
+    assert!(view_model.can_install());
+
+    view_model.backspace_dialog_ref();
+    assert!(matches!(
+        view_model.add_dialog.as_ref().map(|dialog| &dialog.phase),
+        Some(AddDialogPhase::Discovered { .. })
+    ));
+    assert!(view_model.can_install());
+
+    // A real deletion still resets the discovered selection.
+    if let Some(dialog) = view_model.add_dialog.as_mut() {
+        dialog.repo.push('x');
+    }
+    view_model.backspace_dialog_repo();
+    assert!(matches!(
+        view_model.add_dialog.as_ref().map(|dialog| &dialog.phase),
+        Some(AddDialogPhase::Editing)
+    ));
 }
 
 #[tokio::test]

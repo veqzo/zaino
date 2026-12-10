@@ -22,20 +22,27 @@ impl ZainoShell {
         };
         let generation = self.skill_packages.begin_load();
         let future = async move { SkillPackagesViewModel::fetch_packages(&*client).await };
-        self.spawn_packages_op(cx, future, move |view_model, result| {
-            view_model.apply_load_result(generation, result);
-        });
+        self.spawn_packages_op(
+            cx,
+            future,
+            move |view_model, result| {
+                view_model.apply_load_result(generation, result);
+            },
+            SkillPackagesViewModel::fail_load,
+        );
     }
 
-    fn spawn_packages_op<T, Fut, Apply>(
+    fn spawn_packages_op<T, Fut, Apply, Lost>(
         &mut self,
         cx: &mut Context<Self>,
         future: Fut,
         apply: Apply,
+        on_lost: Lost,
     ) where
         T: Send + 'static,
         Fut: Future<Output = T> + Send + 'static,
         Apply: FnOnce(&mut SkillPackagesViewModel, T) + 'static,
+        Lost: FnOnce(&mut SkillPackagesViewModel) + 'static,
     {
         let runtime = Arc::clone(&self.tokio_rt);
         let (tx, rx) = oneshot::channel();
@@ -49,7 +56,7 @@ impl ZainoShell {
                 let toast_id = shell.skill_packages.toast_id();
                 match outcome {
                     Ok(result) => apply(&mut shell.skill_packages, result),
-                    Err(_) => shell.skill_packages.apply_transport_error(),
+                    Err(_) => on_lost(&mut shell.skill_packages),
                 }
                 shell.sync_update_hint();
                 if shell.skill_packages.toast_id() != toast_id
@@ -177,9 +184,14 @@ impl ZainoShell {
         let generation = request.generation;
         let future =
             async move { SkillPackagesViewModel::fetch_discover(&*client, &request).await };
-        self.spawn_packages_op(cx, future, move |view_model, result| {
-            view_model.apply_discover_result(generation, result);
-        });
+        self.spawn_packages_op(
+            cx,
+            future,
+            move |view_model, result| {
+                view_model.apply_discover_result(generation, result);
+            },
+            move |view_model| view_model.fail_discover(generation),
+        );
     }
 
     pub(crate) fn packages_toggle_skill(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -195,9 +207,14 @@ impl ZainoShell {
             return;
         };
         let future = async move { SkillPackagesViewModel::fetch_add(&*client, params).await };
-        self.spawn_packages_op(cx, future, |view_model, result| {
-            view_model.apply_install_result(result);
-        });
+        self.spawn_packages_op(
+            cx,
+            future,
+            |view_model, result| {
+                view_model.apply_install_result(result);
+            },
+            SkillPackagesViewModel::fail_install,
+        );
     }
 
     pub(crate) fn packages_check_updates(&mut self, cx: &mut Context<Self>) {
@@ -208,9 +225,14 @@ impl ZainoShell {
             return;
         }
         let future = async move { SkillPackagesViewModel::fetch_check_updates(&*client).await };
-        self.spawn_packages_op(cx, future, |view_model, result| {
-            view_model.apply_check_updates_result(result);
-        });
+        self.spawn_packages_op(
+            cx,
+            future,
+            |view_model, result| {
+                view_model.apply_check_updates_result(result);
+            },
+            SkillPackagesViewModel::fail_check_updates,
+        );
     }
 
     pub(crate) fn packages_update(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -222,11 +244,18 @@ impl ZainoShell {
             return;
         }
         let fetch_name = name.clone();
+        let apply_name = name.clone();
+        let lost_name = name;
         let future =
             async move { SkillPackagesViewModel::fetch_update(&*client, &fetch_name, false).await };
-        self.spawn_packages_op(cx, future, move |view_model, result| {
-            view_model.apply_update_result(&name, result, false);
-        });
+        self.spawn_packages_op(
+            cx,
+            future,
+            move |view_model, result| {
+                view_model.apply_update_result(&apply_name, result, false);
+            },
+            move |view_model| view_model.fail_update(&lost_name),
+        );
     }
 
     pub(crate) fn packages_write_conflict_markers(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -238,11 +267,18 @@ impl ZainoShell {
             return;
         }
         let fetch_name = name.clone();
+        let apply_name = name.clone();
+        let lost_name = name;
         let future =
             async move { SkillPackagesViewModel::fetch_update(&*client, &fetch_name, true).await };
-        self.spawn_packages_op(cx, future, move |view_model, result| {
-            view_model.apply_update_result(&name, result, true);
-        });
+        self.spawn_packages_op(
+            cx,
+            future,
+            move |view_model, result| {
+                view_model.apply_update_result(&apply_name, result, true);
+            },
+            move |view_model| view_model.fail_update(&lost_name),
+        );
     }
 
     pub(crate) fn packages_remove(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -254,11 +290,18 @@ impl ZainoShell {
             return;
         }
         let fetch_name = name.clone();
+        let apply_name = name.clone();
+        let lost_name = name;
         let future =
             async move { SkillPackagesViewModel::fetch_remove(&*client, &fetch_name).await };
-        self.spawn_packages_op(cx, future, move |view_model, result| {
-            view_model.apply_remove_result(&name, result);
-        });
+        self.spawn_packages_op(
+            cx,
+            future,
+            move |view_model, result| {
+                view_model.apply_remove_result(&apply_name, result);
+            },
+            move |view_model| view_model.fail_remove(&lost_name),
+        );
     }
 
     pub(crate) fn packages_dismiss_conflict(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -297,9 +340,14 @@ impl ZainoShell {
                 Err(err) => Err(err.to_string()),
             }
         };
-        self.spawn_packages_op(cx, future, move |view_model, result| {
-            view_model.apply_editor_result(&file, result);
-        });
+        self.spawn_packages_op(
+            cx,
+            future,
+            move |view_model, result| {
+                view_model.apply_editor_result(&file, result);
+            },
+            SkillPackagesViewModel::fail_editor_launch,
+        );
         cx.notify();
     }
 }

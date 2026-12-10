@@ -636,9 +636,12 @@ impl SkillPackagesViewModel {
 
     /// Removes the last character from the dialog's repository field.
     pub fn backspace_dialog_repo(&mut self) {
-        self.reset_discovery_on_edit();
-        if let Some(dialog) = self.add_dialog.as_mut() {
-            dialog.repo.pop();
+        let removed = self
+            .add_dialog
+            .as_mut()
+            .is_some_and(|dialog| dialog.repo.pop().is_some());
+        if removed {
+            self.reset_discovery_on_edit();
         }
     }
 
@@ -653,9 +656,12 @@ impl SkillPackagesViewModel {
 
     /// Removes the last character from the dialog's ref field.
     pub fn backspace_dialog_ref(&mut self) {
-        self.reset_discovery_on_edit();
-        if let Some(dialog) = self.add_dialog.as_mut() {
-            dialog.git_ref.pop();
+        let removed = self
+            .add_dialog
+            .as_mut()
+            .is_some_and(|dialog| dialog.git_ref.pop().is_some());
+        if removed {
+            self.reset_discovery_on_edit();
         }
     }
 
@@ -827,28 +833,73 @@ impl SkillPackagesViewModel {
         }
     }
 
-    /// Clears busy states after a background operation lost its response channel.
-    pub fn apply_transport_error(&mut self) {
-        let reason = "Daemon operation was cancelled".to_owned();
+    /// Records a lost load response without touching other operations.
+    pub fn fail_load(&mut self) {
+        self.load_error = Some(Self::cancelled_reason());
+    }
+
+    /// Clears a lost `packages.check_updates` operation.
+    pub fn fail_check_updates(&mut self) {
+        let reason = Self::cancelled_reason();
         self.checking = false;
-        self.installing = false;
-        self.editor_launching = false;
         for card in &mut self.packages {
-            card.busy = PackageBusy::Idle;
             if card.update == UpdateState::Checking {
                 card.update = UpdateState::CheckFailed {
                     reason: reason.clone(),
                 };
             }
         }
+        self.action_error = Some(reason);
+        self.recompute_update_count();
+    }
+
+    /// Clears the busy flag left by a lost `packages.update` operation.
+    pub fn fail_update(&mut self, name: &str) {
+        if let Some(card) = self.card_mut(name) {
+            card.busy = PackageBusy::Idle;
+        }
+        self.action_error = Some(Self::cancelled_reason());
+    }
+
+    /// Clears the busy flag left by a lost `packages.remove` operation.
+    pub fn fail_remove(&mut self, name: &str) {
+        if let Some(card) = self.card_mut(name) {
+            card.busy = PackageBusy::Idle;
+        }
+        self.action_error = Some(Self::cancelled_reason());
+    }
+
+    /// Clears the installing flag left by a lost `packages.add` operation.
+    pub fn fail_install(&mut self) {
+        let reason = Self::cancelled_reason();
+        self.installing = false;
+        if let Some(dialog) = self.add_dialog.as_mut() {
+            dialog.error = Some(reason);
+        }
+    }
+
+    /// Clears a lost discovery only when `generation` is still current.
+    pub fn fail_discover(&mut self, generation: u64) {
+        if generation != self.discover_generation {
+            return;
+        }
+        let reason = Self::cancelled_reason();
         if let Some(dialog) = self.add_dialog.as_mut()
             && matches!(dialog.phase, AddDialogPhase::Discovering)
         {
             dialog.phase = AddDialogPhase::Editing;
-            dialog.error = Some(reason.clone());
+            dialog.error = Some(reason);
         }
-        self.action_error = Some(reason);
-        self.recompute_update_count();
+    }
+
+    /// Clears the editor-launch single-flight slot.
+    pub fn fail_editor_launch(&mut self) {
+        self.editor_launching = false;
+        self.action_error = Some(Self::cancelled_reason());
+    }
+
+    fn cancelled_reason() -> String {
+        "Daemon operation was cancelled".to_owned()
     }
 
     /// Mirrors the update count into the sidebar hint slot.

@@ -2584,3 +2584,144 @@ fn repeated_url_schemes_are_scanned_in_linear_time() -> Result<(), Box<dyn Error
     );
     Ok(())
 }
+
+#[test]
+fn bare_dollar_names_are_replaced_in_non_shell_support_files_and_kept_in_shell_files()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/dollar-scope");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: dollar-scope\n---\n\nSafe.\n",
+    )?;
+
+    write_fixture(
+        &skill_dir.join("config.json"),
+        concat!(
+            "{\n",
+            "  \"password\": \"$Summer2024\",\n",
+            "  \"token\": \"${TOKEN}\",\n",
+            "  \"auth\": \"Bearer $Summer2024_1234\"\n",
+            "}\n",
+        ),
+    )?;
+    write_fixture(
+        &skill_dir.join("bot.py"),
+        concat!("DB_PASSWORD = \"$Hunter2\"\n", "API_TOKEN = \"${TOKEN}\"\n",),
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/run.sh"),
+        "export TOKEN=$TOKEN\nexport SECRET='$TOKEN'\n",
+    )?;
+    write_fixture(&skill_dir.join("sample.env"), "TOKEN=$TOKEN\n")?;
+    write_fixture(&skill_dir.join("sample.envrc"), "export TOKEN=$TOKEN\n")?;
+    write_fixture(&skill_dir.join("Dockerfile"), "ENV TOKEN=$TOKEN\n")?;
+    write_fixture(&skill_dir.join("scripts/run.ps1"), "$TOKEN = $TOKEN\n")?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store = paths.store_root().as_path().join("skills/dollar-scope");
+
+    let json = fs::read_to_string(store.join("config.json"))?;
+    assert!(!json.contains("$Summer2024"), "json leaked:\n{json}");
+    assert!(
+        !json.contains("$Summer2024_1234"),
+        "json bearer leaked:\n{json}"
+    );
+    assert!(json.contains("\"${TOKEN}\""), "json lost braced:\n{json}");
+
+    let py = fs::read_to_string(store.join("bot.py"))?;
+    assert!(!py.contains("$Hunter2"), "py leaked:\n{py}");
+    assert!(py.contains("\"${TOKEN}\""), "py lost braced:\n{py}");
+
+    let sh = fs::read_to_string(store.join("scripts/run.sh"))?;
+    assert!(sh.contains("export TOKEN=$TOKEN"), "sh lost bare:\n{sh}");
+    assert!(!sh.contains("'$TOKEN'"), "sh leaked single-quoted:\n{sh}");
+
+    for rel in [
+        "sample.env",
+        "sample.envrc",
+        "Dockerfile",
+        "scripts/run.ps1",
+    ] {
+        let content = fs::read_to_string(store.join(rel))?;
+        assert!(
+            content.contains("$TOKEN"),
+            "{rel} lost bare dollar ref:\n{content}"
+        );
+    }
+
+    assert_eq!(report.replaced_secrets.len(), 4, "report: {report:?}");
+    Ok(())
+}
+
+#[test]
+fn bare_dollar_names_in_markdown_depend_on_fence_language() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let rules_dir = home.join(".claude/rules");
+    write_fixture(
+        &rules_dir.join("dollar-fences.md"),
+        concat!(
+            "Prose Authorization: Bearer $ProseSecret_12345\n",
+            "Prose braced Authorization: Bearer ${PROSE_VAR_12345}\n\n",
+            "```bash title=\"run\"\n",
+            "export TOKEN=$TOKEN\n",
+            "Authorization: Bearer $BASH_VAR_12345\n",
+            "export SECRET='$TOKEN'\n",
+            "```\n\n",
+            "```SH\n",
+            "export OTHER_TOKEN=$OTHER_TOKEN\n",
+            "```\n\n",
+            "```json\n",
+            "\"password\": \"$JsonSecret\"\n",
+            "\"token\": \"${JSON_VAR}\"\n",
+            "```\n\n",
+            "```\n",
+            "TOKEN=$UnlabeledSecret\n",
+            "KEEP=${UNLABELED_VAR}\n",
+            "```\n\n",
+            "    TOKEN=$IndentedSecret\n",
+            "    KEEP=${INDENTED_VAR}\n\n",
+            ">     TOKEN=$QuoteIndentedSecret\n",
+            ">     KEEP=${QUOTE_INDENTED_VAR}\n",
+        ),
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/dollar-fences.md"))?;
+
+    for kept in [
+        "Authorization: Bearer ${PROSE_VAR_12345}",
+        "export TOKEN=$TOKEN",
+        "Authorization: Bearer $BASH_VAR_12345",
+        "export OTHER_TOKEN=$OTHER_TOKEN",
+        "\"token\": \"${JSON_VAR}\"",
+        "KEEP=${UNLABELED_VAR}",
+        "KEEP=${INDENTED_VAR}",
+        "KEEP=${QUOTE_INDENTED_VAR}",
+    ] {
+        assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
+    }
+
+    for leaked in [
+        "$ProseSecret_12345",
+        "'$TOKEN'",
+        "$JsonSecret",
+        "$UnlabeledSecret",
+        "$IndentedSecret",
+        "$QuoteIndentedSecret",
+    ] {
+        assert!(
+            !stored.contains(leaked),
+            "must replace `{leaked}` in:\n{stored}"
+        );
+    }
+
+    assert_eq!(report.replaced_secrets.len(), 6, "stored:\n{stored}");
+    Ok(())
+}

@@ -450,9 +450,45 @@ pub(super) fn read_utf8(path: &Path) -> Result<Option<String>, ImportError> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum VarRefSyntax {
+    ShellAndBraced,
+    BracedOnly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AssignmentScope {
     FencedCodeBlocks,
-    AllLines,
+    AllLines(VarRefSyntax),
+}
+
+fn support_file_var_ref_syntax(path: &Path) -> VarRefSyntax {
+    if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("dockerfile")
+                || name == ".env"
+                || name == ".envrc"
+                || name.starts_with(".env.")
+        })
+    {
+        return VarRefSyntax::ShellAndBraced;
+    }
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("sh")
+                || ext.eq_ignore_ascii_case("bash")
+                || ext.eq_ignore_ascii_case("zsh")
+                || ext.eq_ignore_ascii_case("env")
+                || ext.eq_ignore_ascii_case("envrc")
+                || ext.eq_ignore_ascii_case("ps1")
+        })
+    {
+        return VarRefSyntax::ShellAndBraced;
+    }
+    VarRefSyntax::BracedOnly
 }
 
 pub(super) fn sanitize_markdown_secrets(
@@ -482,7 +518,7 @@ pub(super) fn sanitize_support_file_secrets(
         raw,
         prompter,
         report,
-        AssignmentScope::AllLines,
+        AssignmentScope::AllLines(support_file_var_ref_syntax(src_path)),
         true,
     )
 }
@@ -504,7 +540,7 @@ fn sanitize_text_secrets(
     let mut index = 0usize;
     // A BEGIN without an END means no later BEGIN can be terminated either.
     let mut pem_end_exhausted = false;
-    let mut open_fence: Option<(u8, usize)> = None;
+    let mut open_fence: Option<(u8, usize, VarRefSyntax)> = None;
 
     while index < lines.len() {
         let line = lines[index];
@@ -612,22 +648,22 @@ fn sanitize_text_secrets(
             }
         }
 
-        let in_fence = match assignment_scope {
-            AssignmentScope::AllLines => true,
+        let (in_fence, var_ref_syntax) = match assignment_scope {
+            AssignmentScope::AllLines(syntax) => (true, syntax),
             AssignmentScope::FencedCodeBlocks => {
                 let stripped = strip_blockquote_prefixes(line);
-                if let Some((fence_char, min_len)) = open_fence {
+                if let Some((fence_char, min_len, fence_syntax)) = open_fence {
                     if is_fence_close(stripped, fence_char, min_len) {
                         open_fence = None;
-                        false
+                        (false, VarRefSyntax::BracedOnly)
                     } else {
-                        true
+                        (true, fence_syntax)
                     }
                 } else if let Some(fence) = parse_fence_open(stripped) {
                     open_fence = Some(fence);
-                    false
+                    (false, VarRefSyntax::BracedOnly)
                 } else {
-                    is_indented_code_line(stripped)
+                    (is_indented_code_line(stripped), VarRefSyntax::BracedOnly)
                 }
             }
         };
@@ -638,9 +674,9 @@ fn sanitize_text_secrets(
         let mut cursor = 0usize;
         let mut drop_line = false;
         let spans = whitespace_token_spans(line);
-        let auth_tokens = auth_scheme_credential_tokens(line, &spans);
+        let auth_tokens = auth_scheme_credential_tokens(line, &spans, var_ref_syntax);
         let assignment_values = if in_fence {
-            assignment_secret_values(line, &spans)
+            assignment_secret_values(line, &spans, var_ref_syntax)
         } else {
             Vec::new()
         };
@@ -793,7 +829,7 @@ fn is_indented_code_line(stripped: &str) -> bool {
     false
 }
 
-fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
+fn parse_fence_open(line: &str) -> Option<(u8, usize, VarRefSyntax)> {
     let rest = line.trim_start_matches([' ', '\t']);
     let first = *rest.as_bytes().first()?;
     if first != b'`' && first != b'~' {
@@ -807,7 +843,21 @@ fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
     if first == b'`' && info.as_bytes().contains(&b'`') {
         return None;
     }
-    Some((first, len))
+    Some((first, len, fence_var_ref_syntax(info)))
+}
+
+fn fence_var_ref_syntax(info: &str) -> VarRefSyntax {
+    let Some(lang) = info.split_whitespace().next() else {
+        return VarRefSyntax::BracedOnly;
+    };
+    if matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "shell" | "zsh" | "console" | "env" | "dotenv" | "powershell" | "ps1"
+    ) {
+        VarRefSyntax::ShellAndBraced
+    } else {
+        VarRefSyntax::BracedOnly
+    }
 }
 
 fn is_fence_close(line: &str, fence_char: u8, min_len: usize) -> bool {
@@ -901,14 +951,18 @@ fn auth_scheme_token(token: &str) -> Option<AuthScheme> {
     None
 }
 
-fn auth_scheme_credential_tokens(line: &str, spans: &[(usize, usize)]) -> Vec<bool> {
+fn auth_scheme_credential_tokens(
+    line: &str,
+    spans: &[(usize, usize)],
+    var_ref_syntax: VarRefSyntax,
+) -> Vec<bool> {
     let mut tokens = vec![false; spans.len()];
     for index in 0..spans.len().saturating_sub(1) {
         let Some(scheme) = auth_scheme_token(&line[spans[index].0..spans[index].1]) else {
             continue;
         };
         let raw = &line[spans[index + 1].0..spans[index + 1].1];
-        if is_placeholder_or_var(raw) {
+        if is_placeholder_or_var(raw, var_ref_syntax) {
             continue;
         }
         let token = trim_auth_token(trim_token_suffix(raw));
@@ -923,13 +977,17 @@ fn auth_scheme_credential_tokens(line: &str, spans: &[(usize, usize)]) -> Vec<bo
     tokens
 }
 
-fn is_placeholder_or_var(raw: &str) -> bool {
+fn is_placeholder_or_var(raw: &str, var_ref_syntax: VarRefSyntax) -> bool {
     let single_quoted = raw.starts_with('\'');
     let candidate = trim_token_suffix(raw);
-    is_placeholder_or_var_inner(candidate, single_quoted)
+    is_placeholder_or_var_inner(candidate, single_quoted, var_ref_syntax)
 }
 
-fn is_placeholder_or_var_inner(candidate: &str, single_quoted: bool) -> bool {
+fn is_placeholder_or_var_inner(
+    candidate: &str,
+    single_quoted: bool,
+    var_ref_syntax: VarRefSyntax,
+) -> bool {
     if let Some(inner) = candidate
         .strip_prefix('<')
         .and_then(|rest| rest.strip_suffix('>'))
@@ -939,7 +997,8 @@ fn is_placeholder_or_var_inner(candidate: &str, single_quoted: bool) -> bool {
     if single_quoted {
         return false;
     }
-    if let Some(name) = candidate.strip_prefix('$')
+    if var_ref_syntax == VarRefSyntax::ShellAndBraced
+        && let Some(name) = candidate.strip_prefix('$')
         && is_valid_var_name(name)
     {
         return true;
@@ -963,7 +1022,11 @@ fn token_index_for_byte(spans: &[(usize, usize)], start_token: usize, byte_pos: 
     idx
 }
 
-fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<AssignmentValue> {
+fn assignment_secret_values(
+    line: &str,
+    spans: &[(usize, usize)],
+    var_ref_syntax: VarRefSyntax,
+) -> Vec<AssignmentValue> {
     let mut values = Vec::new();
     let mut exhausted_quotes = 0u8;
     let mut skip_until_token = 0usize;
@@ -989,6 +1052,7 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Assignm
                     &line[name_start..name_end],
                     &line[trimmed_start..trimmed_end],
                     line[value_start..value_end].starts_with('\''),
+                    var_ref_syntax,
                 )
             {
                 let end_token_index = token_index_for_byte(spans, index + 1, trimmed_end);
@@ -1006,6 +1070,7 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Assignm
                         end_token_index,
                         trimmed_end + 1,
                         spans[end_token_index].1,
+                        var_ref_syntax,
                         &mut exhausted_quotes,
                         &mut values,
                     );
@@ -1032,6 +1097,7 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Assignm
                     name,
                     &line[trimmed_start..trimmed_end],
                     line[value_start..value_end].starts_with('\''),
+                    var_ref_syntax,
                 )
             {
                 let end_token_index = token_index_for_byte(spans, index + 1, trimmed_end);
@@ -1049,6 +1115,7 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Assignm
                         end_token_index,
                         trimmed_end + 1,
                         spans[end_token_index].1,
+                        var_ref_syntax,
                         &mut exhausted_quotes,
                         &mut values,
                     );
@@ -1067,6 +1134,7 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Assignm
             index,
             start,
             end,
+            var_ref_syntax,
             &mut exhausted_quotes,
             &mut values,
         );
@@ -1083,6 +1151,7 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Assignm
                     tail_token,
                     last.value_end + 1,
                     spans[tail_token].1,
+                    var_ref_syntax,
                     &mut exhausted_quotes,
                     &mut values,
                 );
@@ -1096,12 +1165,17 @@ fn assignment_secret_values(line: &str, spans: &[(usize, usize)]) -> Vec<Assignm
     values
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inline assignment scanner needs line slice, span range, syntax mode, and output accumulators"
+)]
 fn scan_inline_assignments(
     line: &str,
     spans: &[(usize, usize)],
     token_index: usize,
     start: usize,
     end: usize,
+    var_ref_syntax: VarRefSyntax,
     exhausted_quotes: &mut u8,
     values: &mut Vec<AssignmentValue>,
 ) {
@@ -1169,6 +1243,7 @@ fn scan_inline_assignments(
             name,
             &line[trimmed_start..trimmed_end],
             line[start + val_rel_start..start + raw_end].starts_with('\''),
+            var_ref_syntax,
         ) {
             let end_token_index = token_index_for_byte(spans, token_index, trimmed_end);
             values.push(AssignmentValue {
@@ -1254,7 +1329,12 @@ fn trimmed_assignment_value(
     Some((start + offset, start + offset + trimmed.len()))
 }
 
-fn is_secret_assignment(name: &str, value: &str, single_quoted: bool) -> bool {
+fn is_secret_assignment(
+    name: &str,
+    value: &str,
+    single_quoted: bool,
+    var_ref_syntax: VarRefSyntax,
+) -> bool {
     let name = name
         .trim_start_matches(['{', '[', '(', ',', ';', '"', '\'', '-'])
         .trim_end_matches(['"', '\'']);
@@ -1265,7 +1345,7 @@ fn is_secret_assignment(name: &str, value: &str, single_quoted: bool) -> bool {
         return false;
     }
     (is_secret_key_name(name) || name.eq_ignore_ascii_case("pin"))
-        && assignment_value_is_secret(value, single_quoted)
+        && assignment_value_is_secret(value, single_quoted, var_ref_syntax)
 }
 
 fn is_lookalike_assignment_name(name: &str) -> bool {
@@ -1295,10 +1375,14 @@ fn is_plain_identifier(value: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-fn assignment_value_is_secret(value: &str, single_quoted: bool) -> bool {
+fn assignment_value_is_secret(
+    value: &str,
+    single_quoted: bool,
+    var_ref_syntax: VarRefSyntax,
+) -> bool {
     !value.contains(['(', '[', '{'])
         && !is_qualified_identifier(value)
-        && !is_placeholder_or_var_inner(value, single_quoted)
+        && !is_placeholder_or_var_inner(value, single_quoted, var_ref_syntax)
         && !value.eq_ignore_ascii_case("Bearer")
         && !value.eq_ignore_ascii_case("Basic")
         && !is_placeholder_word(value)

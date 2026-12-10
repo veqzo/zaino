@@ -2,23 +2,43 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
+    Context, Div, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 use crate::daemon_client::DaemonClient;
+use crate::editor;
 use crate::model::{
     ClientSettings, EditorPreset, SettingsField, SettingsViewModel, client_settings_path,
 };
 use crate::theme::{colors, layout};
 
+mod render;
+
+/// Events sent from the Settings page to the shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SettingsEvent {
+    /// The Daemon accepted `daemon.restart`; reconnect when the transport closes.
+    RestartAccepted,
+    /// A short result toast.
+    Toast {
+        /// Toast text.
+        text: String,
+        /// Whether the toast reports an error.
+        is_error: bool,
+    },
+}
+
+impl EventEmitter<SettingsEvent> for SettingsPage {}
+
 /// Focus handles for the editable Settings text fields.
-pub struct SettingsFocus {
+pub(crate) struct SettingsFocus {
     machine: FocusHandle,
     remote: FocusHandle,
     search_root: FocusHandle,
@@ -57,30 +77,33 @@ impl SettingsFocus {
 }
 
 /// GPUI entity that owns the Settings view model and its local text-field focus.
-pub struct SettingsPage {
+pub(crate) struct SettingsPage {
     rt: Arc<Runtime>,
     model: SettingsViewModel,
     focus: SettingsFocus,
     client: Option<Arc<dyn DaemonClient>>,
     settings_path: Option<PathBuf>,
+    client_settings_writable: bool,
+    busy: bool,
+    save_sequence: u64,
 }
 
 impl SettingsPage {
-    /// Creates the Settings page and loads per-device Client settings.
+    /// Creates the Settings page and loads per-device Client settings off the UI thread.
     pub fn new(rt: Arc<Runtime>, cx: &mut Context<Self>) -> Self {
         let settings_path = client_settings_path().ok();
-        let client_settings = settings_path
-            .as_deref()
-            .map(ClientSettings::load_from_path)
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        Self {
+        let mut page = Self {
             rt,
-            model: SettingsViewModel::new(client_settings),
+            model: SettingsViewModel::new(ClientSettings::default()),
             focus: SettingsFocus::new(cx),
             client: None,
             settings_path,
-        }
+            client_settings_writable: false,
+            busy: false,
+            save_sequence: 0,
+        };
+        page.load_client_settings(cx);
+        page
     }
 
     /// Returns the Reduce motion preference loaded from local Client settings.
@@ -99,35 +122,38 @@ impl SettingsPage {
         self.model.apply_sync_status(status);
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
+    fn load_client_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.settings_path.clone() else {
+            self.model
+                .set_error("could not resolve the Client settings directory");
             return;
         };
-        let rt = Arc::clone(&self.rt);
         let (tx, rx) = oneshot::channel();
-        rt.spawn(async move {
-            let status = client.daemon_status().await;
-            let settings = client.settings_get().await;
-            let sync = client.sync_status().await;
-            drop(tx.send((status, settings, sync)));
+        self.rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || ClientSettings::load_from_path(&path))
+                .await
+                .map_err(|err| format!("Client settings task failed: {err}"))
+                .and_then(|result| result.map_err(|err| err.to_string()));
+            drop(tx.send(result));
         });
         cx.spawn(async move |this, cx| {
-            let Ok((status, settings, sync)) = rx.await else {
-                return;
+            let result = match rx.await {
+                Ok(result) => result,
+                Err(_) => Err("Client settings task stopped unexpectedly".to_owned()),
             };
             drop(this.update(cx, |page, cx| {
-                if let Ok(status) = status {
-                    page.model.apply_daemon_status(status);
-                } else if let Err(err) = status {
-                    page.model.set_error(err.to_string());
-                }
-                if let Ok(settings) = settings {
-                    page.model.apply_settings(settings);
-                } else if let Err(err) = settings {
-                    page.model.set_error(err.to_string());
-                }
-                if let Ok(sync) = sync {
-                    page.model.apply_sync_status(sync);
+                match result {
+                    Ok(settings) => {
+                        page.client_settings_writable = true;
+                        cx.set_reduce_motion(settings.reduce_motion);
+                        page.model.set_client_settings(settings);
+                    }
+                    Err(error) => {
+                        tracing::warn!(error, "failed to load Client settings");
+                        page.client_settings_writable = false;
+                        page.model.set_error(error.clone());
+                        Self::emit_toast(format!("Client settings: {error}"), true, cx);
+                    }
                 }
                 cx.notify();
             }));
@@ -135,19 +161,60 @@ impl SettingsPage {
         .detach();
     }
 
-    fn persist_client_settings(&mut self) {
-        let Some(path) = self.settings_path.as_deref() else {
+    fn persist_client_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.client_settings_writable {
+            return;
+        }
+        let Some(path) = self.settings_path.clone() else {
+            self.model
+                .set_error("could not resolve the Client settings directory");
             return;
         };
-        if let Err(err) = self.model.save_client_settings(path) {
-            tracing::warn!(error = %err, "failed to save Client settings");
-            self.model.set_error(err.to_string());
-        }
+        let settings = self.model.client_settings().clone();
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || settings.save_to_path(&path))
+                .await
+                .map_err(|err| format!("Client settings task failed: {err}"))
+                .and_then(|result| result.map_err(|err| err.to_string()));
+            drop(tx.send(result));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match rx.await {
+                Ok(result) => result,
+                Err(_) => Err("Client settings task stopped unexpectedly".to_owned()),
+            };
+            drop(this.update(cx, |page, cx| {
+                if let Err(error) = result {
+                    tracing::warn!(error, "failed to save Client settings");
+                    page.model.set_error(error.clone());
+                    Self::emit_toast(format!("Client settings: {error}"), true, cx);
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn schedule_client_save(&mut self, cx: &mut Context<Self>) {
+        self.save_sequence = self.save_sequence.wrapping_add(1);
+        let generation = self.save_sequence;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            drop(this.update(cx, |page, cx| {
+                if page.save_sequence == generation {
+                    page.persist_client_settings(cx);
+                }
+            }));
+        })
+        .detach();
     }
 
     fn choose_preset(&mut self, preset: EditorPreset, window: &mut Window, cx: &mut Context<Self>) {
         self.model.set_editor_preset(preset);
-        self.persist_client_settings();
+        self.persist_client_settings(cx);
         if preset == EditorPreset::Custom {
             window.focus(self.focus.handle(SettingsField::CustomTemplate), cx);
         }
@@ -158,7 +225,7 @@ impl SettingsPage {
         let reduce = !self.model.reduce_motion();
         self.model.set_reduce_motion(reduce);
         cx.set_reduce_motion(reduce);
-        self.persist_client_settings();
+        self.persist_client_settings(cx);
         cx.notify();
     }
 
@@ -174,65 +241,39 @@ impl SettingsPage {
         }
     }
 
-    fn save_daemon(&mut self, cx: &mut Context<Self>) {
+    fn reload(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        if !self.model.daemon_fields_dirty() {
-            self.model.set_notice("No changes to save");
-            cx.notify();
+        if self.busy {
             return;
         }
-        let rt = Arc::clone(&self.rt);
-        let params = self.model.daemon_update_params();
+        self.busy = true;
+        let mut model = self.model.clone();
         let (tx, rx) = oneshot::channel();
-        rt.spawn(async move {
-            let result = client.settings_update(params).await;
-            drop(tx.send(result));
+        self.rt.spawn(async move {
+            let outcome = model.load(client.as_ref()).await;
+            drop(tx.send((model, outcome)));
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else {
+                drop(this.update(cx, |page, cx| {
+                    page.busy = false;
+                    page.model
+                        .set_error("Daemon settings task stopped unexpectedly");
+                    Self::emit_toast("Daemon settings task stopped unexpectedly", true, cx);
+                    cx.notify();
+                }));
                 return;
             };
             drop(this.update(cx, |page, cx| {
-                page.apply_update_result(result);
-                cx.notify();
-            }));
-        })
-        .detach();
-    }
-
-    fn apply_update_result(
-        &mut self,
-        result: Result<zaino_protocol::SettingsGetResult, crate::daemon_client::DaemonClientError>,
-    ) {
-        match result {
-            Ok(settings) => {
-                self.model.apply_settings(settings);
-                self.model.set_notice("Settings saved");
-            }
-            Err(err) => self.model.set_error(err.to_string()),
-        }
-    }
-
-    fn restart_daemon(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let rt = Arc::clone(&self.rt);
-        let (tx, rx) = oneshot::channel();
-        rt.spawn(async move {
-            let result = client.daemon_restart().await;
-            drop(tx.send(result));
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
-            };
-            drop(this.update(cx, |page, cx| {
-                match result {
-                    Ok(restart) => page.model.set_notice(restart.message),
-                    Err(err) => page.model.set_error(err.to_string()),
+                page.busy = false;
+                let (model, outcome) = result;
+                page.model = model;
+                if let Err(err) = outcome {
+                    tracing::warn!(error = %err, "failed to load Daemon settings");
+                    page.model.set_error(err.to_string());
+                    Self::emit_toast(err.to_string(), true, cx);
                 }
                 cx.notify();
             }));
@@ -240,15 +281,132 @@ impl SettingsPage {
         .detach();
     }
 
-    /// Opens the Store root in the configured external editor.
-    pub fn open_store_in_editor(&mut self) {
-        let Some(store) = self.model.store_path().map(str::to_owned) else {
+    fn save_daemon(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            self.model.set_error("Daemon is not connected");
             return;
         };
-        let command = self.model.client_settings().editor_command(&store, 1);
-        let rt = Arc::clone(&self.rt);
-        rt.spawn(async move {
-            spawn_editor_command(&command);
+        if self.busy {
+            return;
+        }
+        if !self.model.daemon_fields_dirty() {
+            self.model.set_notice("No changes to save");
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        let mut model = self.model.clone();
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let outcome = model.save_daemon(client.as_ref()).await;
+            drop(tx.send((model, outcome)));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                drop(this.update(cx, |page, cx| {
+                    page.busy = false;
+                    page.model
+                        .set_error("settings.update task stopped unexpectedly");
+                    Self::emit_toast("settings.update task stopped unexpectedly", true, cx);
+                    cx.notify();
+                }));
+                return;
+            };
+            drop(this.update(cx, |page, cx| {
+                page.busy = false;
+                let (model, outcome) = result;
+                page.model = model;
+                if let Err(err) = outcome {
+                    tracing::warn!(error = %err, "settings.update failed");
+                    page.model.set_error(err.to_string());
+                    Self::emit_toast(err.to_string(), true, cx);
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn restart_daemon(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            self.model.set_error("Daemon is not connected");
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let mut model = self.model.clone();
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let outcome = model.restart_daemon(client.as_ref()).await;
+            drop(tx.send((model, outcome)));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                drop(this.update(cx, |page, cx| {
+                    page.busy = false;
+                    page.model
+                        .set_error("daemon.restart task stopped unexpectedly");
+                    Self::emit_toast("daemon.restart task stopped unexpectedly", true, cx);
+                    cx.notify();
+                }));
+                return;
+            };
+            drop(this.update(cx, |page, cx| {
+                page.busy = false;
+                let (model, outcome) = result;
+                page.model = model;
+                match outcome {
+                    Ok(_) => cx.emit(SettingsEvent::RestartAccepted),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "daemon.restart failed");
+                        page.model.set_error(err.to_string());
+                        Self::emit_toast(err.to_string(), true, cx);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    pub fn open_store_in_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.model.store_path().map(str::to_owned) else {
+            self.model.set_error("Store path is unavailable");
+            return;
+        };
+        let template = self.model.client_settings().local_template().to_owned();
+        let (tx, rx) = oneshot::channel();
+        let store_for_task = store.clone();
+        self.rt.spawn(async move {
+            let result = editor::launch(&template, &store_for_task, None, None).await;
+            drop(tx.send(result));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match rx.await {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(_) => Err("editor launch task stopped unexpectedly".to_owned()),
+            };
+            drop(this.update(cx, |page, cx| {
+                match result {
+                    Ok(()) => Self::emit_toast(format!("Opened {store} in editor"), false, cx),
+                    Err(error) => {
+                        tracing::warn!(error, "failed to open Store in editor");
+                        page.model.set_error(error.clone());
+                        Self::emit_toast(error, true, cx);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn emit_toast(text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        cx.emit(SettingsEvent::Toast {
+            text: text.into(),
+            is_error,
         });
     }
 
@@ -272,6 +430,8 @@ impl SettingsPage {
             "enter" => {
                 if field == SettingsField::SearchRoot {
                     self.add_root(cx);
+                } else if field == SettingsField::CustomTemplate {
+                    self.persist_client_settings(cx);
                 } else {
                     self.save_daemon(cx);
                 }
@@ -300,497 +460,10 @@ impl SettingsPage {
         };
         if changed {
             if field == SettingsField::CustomTemplate {
-                self.persist_client_settings();
+                self.schedule_client_save(cx);
             }
             cx.stop_propagation();
             cx.notify();
         }
     }
-}
-
-fn spawn_editor_command(command: &str) {
-    let mut parts = command.split_whitespace();
-    let Some(program) = parts.next() else {
-        return;
-    };
-    match std::process::Command::new(program)
-        .args(parts)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                drop(child.wait());
-            });
-        }
-        Err(err) => tracing::warn!(error = %err, program, "failed to open editor"),
-    }
-}
-
-impl Render for SettingsPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = div()
-            .id("settings-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(self.render_daemon_card(cx))
-            .child(self.render_machine_card(window, cx))
-            .child(self.render_sync_card(window, cx))
-            .child(self.render_directories_card(window, cx))
-            .child(self.render_editor_card(window, cx))
-            .child(self.render_motion_card(cx));
-
-        let mut page = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .p(px(24.0))
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .child(
-                div()
-                    .text_size(px(22.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(colors::TEXT.to_hsla())
-                    .child("Settings"),
-            )
-            .child(self.render_save_bar(cx))
-            .child(content);
-
-        if let Some(error) = self.model.error() {
-            page = page.child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(colors::DANGER.to_hsla())
-                    .child(error.to_owned()),
-            );
-        }
-
-        page
-    }
-}
-
-impl SettingsPage {
-    fn render_save_bar(&self, cx: &mut Context<Self>) -> Div {
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(px(12.0))
-            .text_color(colors::TEXT_3.to_hsla());
-        if let Some(notice) = self.model.notice() {
-            bar = bar.child(
-                div()
-                    .text_color(colors::SUCCESS.to_hsla())
-                    .child(notice.to_owned()),
-            );
-        } else {
-            bar = bar.child(div().child("Daemon settings stay on this Machine."));
-        }
-        bar.child(
-            div()
-                .id("settings-save")
-                .px(px(12.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .bg(colors::PRIMARY_BG.to_hsla())
-                .text_color(colors::PRIMARY_FG.to_hsla())
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .when(!self.model.daemon_fields_dirty(), |el| el.opacity(0.5))
-                .on_click(cx.listener(|this, _, _, cx| this.save_daemon(cx)))
-                .child("Save changes"),
-        )
-    }
-
-    fn render_daemon_card(&self, cx: &mut Context<Self>) -> Div {
-        let (dot, text) = match self.model.daemon_status() {
-            Some(status) => (
-                colors::SUCCESS.to_hsla(),
-                format!(
-                    "Connected · v{} · {}",
-                    status.version,
-                    status.machine.as_deref().unwrap_or("unconfigured")
-                ),
-            ),
-            None => (
-                colors::IDLE.to_hsla(),
-                "Daemon status unavailable".to_owned(),
-            ),
-        };
-        card("Daemon").child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(div().size(px(6.0)).rounded_full().bg(dot))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(colors::TEXT_2.to_hsla())
-                                .child(text),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("settings-restart")
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(colors::BORDER.to_hsla())
-                        .text_size(px(12.0))
-                        .text_color(colors::TEXT_2.to_hsla())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                        .on_click(cx.listener(|this, _, _, cx| this.restart_daemon(cx)))
-                        .child("Restart"),
-                ),
-        )
-    }
-
-    fn render_machine_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        card("Machine").child(self.edit_row(
-            "settings-machine",
-            "Machine name",
-            self.model.machine(),
-            "workstation",
-            SettingsField::Machine,
-            window,
-            cx,
-        ))
-    }
-
-    fn render_sync_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let branch = self.model.branch().unwrap_or("unconfigured");
-        let store = self
-            .model
-            .store_path()
-            .map_or_else(|| "~/.zaino".to_owned(), str::to_owned);
-        card("Sync")
-            .child(self.edit_row(
-                "settings-remote",
-                "Remote",
-                self.model.remote(),
-                "git@example.com:zaino.git",
-                SettingsField::Remote,
-                window,
-                cx,
-            ))
-            .child(read_only_row("Branch", branch))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(read_only_row("Store path", &store))
-                    .child(
-                        div()
-                            .id("settings-open-store")
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(colors::BORDER.to_hsla())
-                            .text_size(px(11.0))
-                            .text_color(colors::TEXT_2.to_hsla())
-                            .cursor_pointer()
-                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_store_in_editor();
-                                cx.notify();
-                            }))
-                            .child("Open in editor"),
-                    ),
-            )
-    }
-
-    fn render_directories_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let mut card = card("Directories");
-        for (index, root) in self.model.search_roots().iter().enumerate() {
-            let root = root.clone();
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_family(layout::FONT_MONO)
-                            .text_size(px(11.0))
-                            .text_color(colors::TEXT_2.to_hsla())
-                            .child(root),
-                    )
-                    .child(
-                        div()
-                            .id(gpui::ElementId::named_usize("settings-remove-root", index))
-                            .size(px(18.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .text_size(px(12.0))
-                            .text_color(colors::TEXT_3.to_hsla())
-                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_root(index, cx);
-                            }))
-                            .child("×"),
-                    ),
-            );
-        }
-        card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(text_field(
-                    "settings-new-root",
-                    self.model.new_root(),
-                    "Add a search root…",
-                    self.focus.handle(SettingsField::SearchRoot),
-                    window,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .id("settings-add-root")
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(colors::BORDER.to_hsla())
-                        .text_size(px(11.0))
-                        .text_color(colors::TEXT_2.to_hsla())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                        .on_click(cx.listener(|this, _, _, cx| this.add_root(cx)))
-                        .child("Add root"),
-                ),
-        )
-    }
-
-    fn render_editor_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let mut card = card("Editor").child(
-            div().flex().items_center().gap(px(6.0)).children(
-                EditorPreset::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, preset)| {
-                        let active = self.model.editor_preset() == preset;
-                        div()
-                            .id(gpui::ElementId::named_usize("editor-preset", index))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(if active {
-                                colors::ACCENT_BORDER.to_hsla()
-                            } else {
-                                colors::BORDER.to_hsla()
-                            })
-                            .bg(if active {
-                                colors::ACCENT_PILL_BG.to_hsla()
-                            } else {
-                                colors::TRANSPARENT.to_hsla()
-                            })
-                            .text_size(px(11.0))
-                            .text_color(if active {
-                                colors::TEXT.to_hsla()
-                            } else {
-                                colors::TEXT_2.to_hsla()
-                            })
-                            .cursor_pointer()
-                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.choose_preset(preset, window, cx);
-                            }))
-                            .child(preset.label())
-                    }),
-            ),
-        );
-        if self.model.editor_preset() == EditorPreset::Custom {
-            card = card.child(self.edit_row(
-                "settings-custom-template",
-                "Template",
-                self.model.custom_template(),
-                "{path}:{line}",
-                SettingsField::CustomTemplate,
-                window,
-                cx,
-            ));
-        }
-        card
-    }
-
-    fn render_motion_card(&self, cx: &mut Context<Self>) -> Div {
-        let on = self.model.reduce_motion();
-        card("Motion").child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(colors::TEXT_2.to_hsla())
-                        .child("Reduce motion"),
-                )
-                .child(
-                    div()
-                        .id("settings-reduce-motion")
-                        .w(px(28.0))
-                        .h(px(16.0))
-                        .rounded_full()
-                        .bg(if on {
-                            colors::ACCENT.to_hsla()
-                        } else {
-                            colors::BG_SEGMENT.to_hsla()
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_reduce_motion(cx);
-                        }))
-                        .child(
-                            div()
-                                .size(px(12.0))
-                                .rounded_full()
-                                .bg(colors::TEXT.to_hsla())
-                                .mt(px(2.0))
-                                .ml(px(if on { 14.0 } else { 2.0 })),
-                        ),
-                ),
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "text field helper groups id, value, placeholder, field kind, focus handle, and render context"
-    )]
-    fn edit_row(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        value: &str,
-        placeholder: &'static str,
-        field: SettingsField,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(colors::TEXT_MUTED.to_hsla())
-                    .child(label),
-            )
-            .child(text_field(
-                id,
-                value,
-                placeholder,
-                self.focus.handle(field),
-                window,
-                cx,
-            ))
-    }
-}
-
-fn card(title: &'static str) -> Div {
-    div()
-        .w_full()
-        .p(px(14.0))
-        .rounded(px(16.0))
-        .border_1()
-        .border_color(colors::BORDER_CARD.to_hsla())
-        .bg(colors::BG_CARD.to_hsla())
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .text_size(px(11.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(colors::TEXT_3.to_hsla())
-                .child(title),
-        )
-}
-
-fn read_only_row(label: &'static str, value: &str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.0))
-        .child(
-            div()
-                .w(px(90.0))
-                .text_size(px(11.0))
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_1()
-                .text_size(px(12.0))
-                .text_color(colors::TEXT_2.to_hsla())
-                .child(value.to_owned()),
-        )
-}
-
-fn text_field(
-    id: &'static str,
-    value: &str,
-    placeholder: &'static str,
-    focus: &FocusHandle,
-    window: &Window,
-    cx: &mut Context<SettingsPage>,
-) -> impl IntoElement {
-    let focused = focus.is_focused(window);
-    let handle = focus.clone();
-    let shown = if value.is_empty() {
-        placeholder.to_owned()
-    } else {
-        value.to_owned()
-    };
-    let color = if value.is_empty() {
-        colors::TEXT_MUTED
-    } else {
-        colors::TEXT
-    };
-    div()
-        .id(id)
-        .track_focus(focus)
-        .flex_1()
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(if focused {
-            colors::ACCENT.to_hsla()
-        } else {
-            colors::BORDER.to_hsla()
-        })
-        .bg(colors::BG_INPUT.to_hsla())
-        .text_size(px(12.0))
-        .text_color(color.to_hsla())
-        .on_click(cx.listener(move |_this, _, window, cx| {
-            window.focus(&handle, cx);
-            cx.notify();
-        }))
-        .child(shown)
 }

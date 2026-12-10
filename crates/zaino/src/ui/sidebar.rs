@@ -11,7 +11,7 @@ use crate::theme::{colors, layout};
 use crate::ui::sync_row::{SyncPulseRing, sync_tooltip};
 
 /// Focus handles for keyboard navigation (`↑` / `↓` / `Enter` / `Esc`) across sidebar rows.
-pub struct SidebarFocus {
+pub(crate) struct SidebarFocus {
     /// Agent config row focus handle.
     pub agent_config: FocusHandle,
     /// Skill packages row focus handle.
@@ -52,7 +52,7 @@ impl SidebarFocus {
 }
 
 /// Renders the fixed 244px Phase 1 sidebar (`DESIGN.md` §15.1).
-pub fn render_sidebar<V: 'static>(
+pub(crate) fn render_sidebar<V: 'static>(
     state: &ShellState,
     focus: &SidebarFocus,
     daemon_connected: bool,
@@ -261,6 +261,7 @@ fn render_sync_row(
         SyncBadge::RemoteUnreachable { .. } => {
             (colors::WARNING.to_hsla(), "Remote not reachable".to_owned())
         }
+        SyncBadge::Error { .. } => (colors::DANGER.to_hsla(), "Sync failed".to_owned()),
     };
 
     let dot: gpui::AnyElement = if matches!(sync, SyncBadge::Syncing) {
@@ -302,6 +303,9 @@ fn render_sync_row(
 
     if let SyncBadge::RemoteUnreachable { reason } = sync {
         row = row.tooltip(sync_tooltip(SharedString::from(reason.clone())));
+    }
+    if let SyncBadge::Error { message } = sync {
+        row = row.tooltip(sync_tooltip(SharedString::from(message.clone())));
     }
 
     row

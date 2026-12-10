@@ -15,7 +15,11 @@ use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
 #[derive(Debug, Clone)]
 enum MockSyncRun {
     Ok(SyncRunResult),
-    Err { code: i32, message: String },
+    Err {
+        code: i32,
+        message: String,
+        data: Option<serde_json::Value>,
+    },
 }
 
 /// Deterministic in-memory mock implementing [`DaemonClient`].
@@ -29,6 +33,7 @@ pub struct MockDaemonClient {
     settings: Mutex<SettingsGetResult>,
     last_settings_update: Mutex<Option<SettingsUpdateParams>>,
     fail_initialize: Mutex<Option<String>>,
+    restart_accepted: Mutex<bool>,
     sync_status_calls: AtomicUsize,
     sync_run_calls: AtomicUsize,
     settings_update_calls: AtomicUsize,
@@ -84,6 +89,7 @@ impl MockDaemonClient {
             }),
             last_settings_update: Mutex::new(None),
             fail_initialize: Mutex::new(None),
+            restart_accepted: Mutex::new(true),
             sync_status_calls: AtomicUsize::new(0),
             sync_run_calls: AtomicUsize::new(0),
             settings_update_calls: AtomicUsize::new(0),
@@ -118,6 +124,32 @@ impl MockDaemonClient {
             *guard = MockSyncRun::Err {
                 code,
                 message: message.into(),
+                data: None,
+            };
+        }
+    }
+
+    /// Makes `sync.run` return the structured rebase-conflict error.
+    pub fn fail_sync_run_conflict(&self, files: &[&str]) {
+        if let Ok(mut guard) = self.sync_run.lock() {
+            *guard = MockSyncRun::Err {
+                code: zaino_protocol::SYNC_CONFLICT,
+                message: "sync aborted due to rebase conflict".to_owned(),
+                data: Some(serde_json::json!({ "files": files })),
+            };
+        }
+    }
+
+    /// Makes `sync.run` return the structured remote-unreachable error.
+    pub fn fail_sync_run_remote(&self, remote: &str, detail: &str) {
+        if let Ok(mut guard) = self.sync_run.lock() {
+            *guard = MockSyncRun::Err {
+                code: zaino_protocol::SYNC_REMOTE_UNREACHABLE,
+                message: "git remote is unreachable".to_owned(),
+                data: Some(serde_json::json!({
+                    "remote": remote,
+                    "detail": detail,
+                })),
             };
         }
     }
@@ -126,6 +158,13 @@ impl MockDaemonClient {
     pub fn set_daemon_status(&self, status: DaemonStatusResult) {
         if let Ok(mut guard) = self.status.lock() {
             *guard = status;
+        }
+    }
+
+    /// Sets whether `daemon.restart` reports `accepted`.
+    pub fn set_restart_accepted(&self, accepted: bool) {
+        if let Ok(mut guard) = self.restart_accepted.lock() {
+            *guard = accepted;
         }
     }
 
@@ -216,9 +255,14 @@ impl DaemonClient for MockDaemonClient {
     fn daemon_restart(&self) -> ClientFuture<'_, DaemonRestartResult> {
         Box::pin(async move {
             self.restart_calls.fetch_add(1, Ordering::SeqCst);
+            let accepted = self.restart_accepted.lock().is_ok_and(|guard| *guard);
             Ok(DaemonRestartResult {
-                accepted: true,
-                message: "mock restart accepted".to_owned(),
+                accepted,
+                message: if accepted {
+                    "mock restart accepted".to_owned()
+                } else {
+                    "mock restart rejected".to_owned()
+                },
             })
         })
     }
@@ -268,7 +312,15 @@ impl DaemonClient for MockDaemonClient {
                 })?;
             match guard.clone() {
                 MockSyncRun::Ok(result) => Ok(result),
-                MockSyncRun::Err { code, message } => Err(DaemonClientError::Rpc { code, message }),
+                MockSyncRun::Err {
+                    code,
+                    message,
+                    data,
+                } => Err(DaemonClientError::Rpc {
+                    code,
+                    message,
+                    data,
+                }),
             }
         })
     }

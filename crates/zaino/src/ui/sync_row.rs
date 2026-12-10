@@ -10,7 +10,7 @@ use crate::motion::pulse::{DOT_DIAMETER, PULSE_PERIOD, pulse_frame};
 use crate::theme::colors;
 
 /// Isolated pulse-ring entity rendered behind the Sync row status dot.
-pub struct SyncPulseRing {
+pub(crate) struct SyncPulseRing {
     syncing: bool,
 }
 
@@ -75,7 +75,7 @@ impl Render for SyncPulseRing {
 }
 
 /// Tooltip view used for the git error on the "Remote not reachable" Sync row.
-pub struct SyncTooltip {
+pub(crate) struct SyncTooltip {
     text: SharedString,
 }
 
@@ -103,6 +103,8 @@ impl Render for SyncTooltip {
 }
 
 /// Builds the tooltip view for a Sync row.
-pub fn sync_tooltip(reason: SharedString) -> impl Fn(&mut Window, &mut gpui::App) -> AnyView {
+pub(crate) fn sync_tooltip(
+    reason: SharedString,
+) -> impl Fn(&mut Window, &mut gpui::App) -> AnyView {
     move |_window, cx| cx.new(|_| SyncTooltip::new(reason.clone())).into()
 }

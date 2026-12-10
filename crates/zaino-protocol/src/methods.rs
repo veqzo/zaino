@@ -667,17 +667,55 @@ pub struct SettingsGetResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsUpdateParams {
     /// Optional new Machine name.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
     /// Optional new remote URL (`Some(Some(url))` sets, `Some(None)` clears, `None` leaves unchanged).
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "double_option::serialize",
+        deserialize_with = "double_option::deserialize"
+    )]
     pub remote: Option<Option<String>>,
     /// Optional replacement list of search roots.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_roots: Option<Vec<String>>,
     /// Optional replacement list of recent directories.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_directories: Option<Vec<String>>,
+}
+
+mod double_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[expect(
+        clippy::ref_option,
+        clippy::option_option,
+        reason = "serde passes the field by reference and the tri-state must stay explicit"
+    )]
+    pub(super) fn serialize<S>(
+        value: &Option<Option<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(value) => value.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    #[expect(
+        clippy::option_option,
+        reason = "the wire field must distinguish absent, clear, and set"
+    )]
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer).map(Some)
+    }
 }
 
 /// Payload for `config.changed` notifications.
@@ -701,4 +739,35 @@ pub struct SyncStatusChangedNotification {
 pub struct PackagesChangedNotification {
     /// Reason for the notification (`"filesystem"`, `"add"`, `"update"`, `"remove"`).
     pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsUpdateParams;
+
+    #[test]
+    fn settings_update_remote_distinguishes_absent_clear_and_set() {
+        let absent: SettingsUpdateParams = serde_json::from_str("{}").expect("absent");
+        assert_eq!(absent.remote, None);
+        assert_eq!(serde_json::to_string(&absent).expect("serialize"), "{}");
+
+        let clear: SettingsUpdateParams =
+            serde_json::from_str(r#"{"remote":null}"#).expect("clear");
+        assert_eq!(clear.remote, Some(None));
+        assert_eq!(
+            serde_json::to_string(&clear).expect("serialize"),
+            r#"{"remote":null}"#
+        );
+
+        let set: SettingsUpdateParams =
+            serde_json::from_str(r#"{"remote":"git@example.com:zaino.git"}"#).expect("set");
+        assert_eq!(
+            set.remote,
+            Some(Some("git@example.com:zaino.git".to_owned()))
+        );
+        assert_eq!(
+            serde_json::to_string(&set).expect("serialize"),
+            r#"{"remote":"git@example.com:zaino.git"}"#
+        );
+    }
 }

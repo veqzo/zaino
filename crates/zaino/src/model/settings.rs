@@ -15,14 +15,14 @@ use zaino_protocol::{
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 
 /// Environment override for the Client settings directory (used by tests and portable builds).
-pub const ENV_CLIENT_CONFIG_DIR: &str = "ZAINO_CLIENT_CONFIG_DIR";
+pub(crate) const ENV_CLIENT_CONFIG_DIR: &str = "ZAINO_CLIENT_CONFIG_DIR";
 /// File name for per-device Client settings.
-pub const CLIENT_SETTINGS_FILE: &str = "client-settings.json";
+pub(crate) const CLIENT_SETTINGS_FILE: &str = "client-settings.json";
 
 /// External editor presets from `DESIGN.md` §10.6 and §15.4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum EditorPreset {
+pub(crate) enum EditorPreset {
     /// Visual Studio Code.
     #[default]
     VsCode,
@@ -57,21 +57,12 @@ impl EditorPreset {
             Self::Custom => None,
         }
     }
-
-    /// Built-in remote command template, if the preset can jump to a remote line.
-    pub const fn remote_template(self) -> Option<&'static str> {
-        match self {
-            Self::VsCode => Some("code --remote ssh-remote+{host} {path}:{line}"),
-            Self::Cursor => Some("cursor --remote ssh-remote+{host} {path}:{line}"),
-            Self::Zed | Self::Custom => None,
-        }
-    }
 }
 
 /// Per-device Client settings that never sync to `~/.zaino`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ClientSettings {
+pub(crate) struct ClientSettings {
     /// External editor preset.
     pub editor_preset: EditorPreset,
     /// Local command template used when `editor_preset` is [`EditorPreset::Custom`].
@@ -100,21 +91,6 @@ impl ClientSettings {
             EditorPreset::Custom => &self.custom_local_template,
             preset => preset.local_template().unwrap_or_default(),
         }
-    }
-
-    /// Returns the remote command template for the active preset, if any.
-    pub fn remote_template(&self) -> &str {
-        match self.editor_preset {
-            EditorPreset::Custom => &self.custom_remote_template,
-            preset => preset.remote_template().unwrap_or_default(),
-        }
-    }
-
-    /// Expands the local template with `{path}` and `{line}`.
-    pub fn editor_command(&self, path: &str, line: u32) -> String {
-        self.local_template()
-            .replace("{path}", path)
-            .replace("{line}", &line.to_string())
     }
 
     /// Loads settings from `path`, returning defaults when the file does not exist.
@@ -146,8 +122,15 @@ impl ClientSettings {
 }
 
 /// Resolves the per-device Client settings path.
-pub fn client_settings_path() -> Result<PathBuf, ClientSettingsError> {
-    if let Some(dir) = std::env::var_os(ENV_CLIENT_CONFIG_DIR) {
+pub(crate) fn client_settings_path() -> Result<PathBuf, ClientSettingsError> {
+    client_settings_path_for(std::env::var_os(ENV_CLIENT_CONFIG_DIR))
+}
+
+/// Resolves the per-device Client settings path for an explicit optional override.
+pub(crate) fn client_settings_path_for(
+    config_dir: Option<std::ffi::OsString>,
+) -> Result<PathBuf, ClientSettingsError> {
+    if let Some(dir) = config_dir {
         return Ok(PathBuf::from(dir).join(CLIENT_SETTINGS_FILE));
     }
     let dirs =
@@ -189,7 +172,7 @@ pub enum ClientSettingsError {
 
 /// Editable text field on the Settings page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsField {
+pub(crate) enum SettingsField {
     /// Machine name.
     Machine,
     /// Store git remote URL.
@@ -209,10 +192,9 @@ struct DaemonDraft {
 
 /// Pure view model for the Settings page.
 #[derive(Debug, Clone, Default)]
-pub struct SettingsViewModel {
+pub(crate) struct SettingsViewModel {
     client: ClientSettings,
     daemon: Option<DaemonStatusResult>,
-    daemon_settings: Option<SettingsGetResult>,
     sync: Option<SyncStatusResult>,
     machine: String,
     remote: String,
@@ -247,9 +229,8 @@ impl SettingsViewModel {
     pub fn apply_daemon_status(&mut self, status: DaemonStatusResult) {
         self.daemon = Some(status);
     }
-
     /// Applies a `settings.get` or `settings.update` payload and resets the dirty baseline.
-    pub fn apply_settings(&mut self, settings: SettingsGetResult) {
+    pub fn apply_settings(&mut self, settings: &SettingsGetResult) {
         self.machine = settings.machine.clone().unwrap_or_default();
         self.remote = settings.remote.clone().unwrap_or_default();
         self.search_roots.clone_from(&settings.search_roots);
@@ -258,7 +239,6 @@ impl SettingsViewModel {
             remote: self.remote.clone(),
             search_roots: self.search_roots.clone(),
         };
-        self.daemon_settings = Some(settings);
     }
 
     /// Applies a `sync.status` payload used for the read-only branch and Store path rows.
@@ -274,7 +254,7 @@ impl SettingsViewModel {
             let status = client.daemon_status().await?;
             self.apply_daemon_status(status);
             let settings = client.settings_get().await?;
-            self.apply_settings(settings);
+            self.apply_settings(&settings);
             let sync = client.sync_status().await?;
             self.apply_sync_status(sync);
             Ok(())
@@ -289,8 +269,8 @@ impl SettingsViewModel {
 
     /// Returns whether Daemon-persisted fields differ from the loaded values.
     pub fn daemon_fields_dirty(&self) -> bool {
-        self.machine != self.saved.machine
-            || self.remote != self.saved.remote
+        self.machine.trim() != self.saved.machine
+            || self.remote.trim() != self.saved.remote
             || self.search_roots != self.saved.search_roots
     }
 
@@ -330,7 +310,7 @@ impl SettingsViewModel {
         self.busy = false;
         match result {
             Ok(settings) => {
-                self.apply_settings(settings);
+                self.apply_settings(&settings);
                 self.notice = Some("Settings saved".to_owned());
                 Ok(())
             }
@@ -356,7 +336,11 @@ impl SettingsViewModel {
             }
             Ok(restart) => {
                 self.error = Some(restart.message.clone());
-                Ok(restart.message)
+                Err(DaemonClientError::Rpc {
+                    code: zaino_protocol::INTERNAL_ERROR,
+                    message: restart.message,
+                    data: None,
+                })
             }
             Err(err) => {
                 self.error = Some(err.to_string());
@@ -366,16 +350,19 @@ impl SettingsViewModel {
     }
 
     /// Sets the Machine name draft.
+    #[cfg(test)]
     pub fn set_machine(&mut self, machine: impl Into<String>) {
         self.machine = machine.into();
     }
 
     /// Sets the git remote draft.
+    #[cfg(test)]
     pub fn set_remote(&mut self, remote: impl Into<String>) {
         self.remote = remote.into();
     }
 
     /// Sets the new directory search-root draft.
+    #[cfg(test)]
     pub fn set_new_root(&mut self, root: impl Into<String>) {
         self.new_root = root.into();
     }
@@ -405,19 +392,9 @@ impl SettingsViewModel {
         self.client.editor_preset = preset;
     }
 
-    /// Sets the custom local editor template.
-    pub fn set_custom_template(&mut self, template: impl Into<String>) {
-        self.client.custom_local_template = template.into();
-    }
-
     /// Sets the Reduce motion preference.
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         self.client.reduce_motion = reduce_motion;
-    }
-
-    /// Persists per-device Client settings to `path`.
-    pub fn save_client_settings(&self, path: &Path) -> Result<(), ClientSettingsError> {
-        self.client.save_to_path(path)
     }
 
     /// Appends one character to a text field.
@@ -464,16 +441,6 @@ impl SettingsViewModel {
         self.daemon.as_ref()
     }
 
-    /// Returns the last `settings.get` payload.
-    pub const fn daemon_settings(&self) -> Option<&SettingsGetResult> {
-        self.daemon_settings.as_ref()
-    }
-
-    /// Returns the last `sync.status` payload.
-    pub const fn sync_status(&self) -> Option<&SyncStatusResult> {
-        self.sync.as_ref()
-    }
-
     /// Returns the Store root reported by `daemon.status`.
     pub fn store_path(&self) -> Option<&str> {
         self.daemon
@@ -510,11 +477,6 @@ impl SettingsViewModel {
         self.error = None;
     }
 
-    /// Returns whether a Daemon RPC is in flight.
-    pub const fn is_busy(&self) -> bool {
-        self.busy
-    }
-
     /// Returns the editor preset.
     pub const fn editor_preset(&self) -> EditorPreset {
         self.client.editor_preset
@@ -538,7 +500,10 @@ mod tests {
         SyncStatusResult,
     };
 
-    use super::{ClientSettings, EditorPreset, SettingsViewModel, client_settings_path};
+    use super::{
+        CLIENT_SETTINGS_FILE, ClientSettings, EditorPreset, SettingsViewModel,
+        client_settings_path_for,
+    };
     use crate::daemon_client::MockDaemonClient;
 
     fn daemon_status() -> DaemonStatusResult {
@@ -658,7 +623,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_settings_round_trip_editor_and_reduce_motion() {
+    async fn rejected_restart_is_surfaced_as_an_error() {
+        let mock = MockDaemonClient::new();
+        mock.set_restart_accepted(false);
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        let error = model.restart_daemon(&mock).await.expect_err("rejected");
+        assert!(error.to_string().contains("mock restart rejected"));
+        assert_eq!(model.error(), Some("mock restart rejected"));
+    }
+
+    #[test]
+    fn client_settings_round_trip_editor_and_reduce_motion() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let path = tmp.path().join("client-settings.json");
         let settings = ClientSettings {
@@ -671,14 +646,10 @@ mod tests {
 
         let loaded = ClientSettings::load_from_path(&path).expect("load");
         assert_eq!(loaded, settings);
-        assert_eq!(
-            loaded.editor_command("/tmp/file.md", 12),
-            "my-editor --line 12 /tmp/file.md"
-        );
     }
 
-    #[tokio::test]
-    async fn missing_client_settings_file_returns_defaults() {
+    #[test]
+    fn missing_client_settings_file_returns_defaults() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let loaded =
             ClientSettings::load_from_path(&tmp.path().join("missing.json")).expect("defaults");
@@ -686,12 +657,38 @@ mod tests {
     }
 
     #[test]
-    fn settings_path_honors_the_environment_override() {
-        // The environment is process-wide, so only assert the shape of the default path
-        // when no override is set in this test process.
-        if std::env::var_os(super::ENV_CLIENT_CONFIG_DIR).is_none() {
-            let path = client_settings_path().expect("path");
-            assert!(path.ends_with(super::CLIENT_SETTINGS_FILE));
-        }
+    fn invalid_client_settings_file_is_reported_not_replaced_with_defaults() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("client-settings.json");
+        std::fs::write(&path, "{not json").expect("write invalid");
+        let error = ClientSettings::load_from_path(&path).expect_err("parse error");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to parse Client settings")
+        );
+    }
+
+    #[test]
+    fn settings_path_honors_an_explicit_override() {
+        let override_dir = std::ffi::OsString::from("/tmp/zaino-client-override");
+        let path = client_settings_path_for(Some(override_dir)).expect("path");
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/tmp/zaino-client-override").join(CLIENT_SETTINGS_FILE)
+        );
+    }
+
+    #[test]
+    fn dirty_check_ignores_surrounding_whitespace() {
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.apply_settings(&settings_get());
+        model.set_machine(" laptop ");
+        model.set_remote(" git@example.com:zaino.git ");
+        assert!(!model.daemon_fields_dirty());
+        assert_eq!(
+            model.daemon_update_params(),
+            SettingsUpdateParams::default()
+        );
     }
 }

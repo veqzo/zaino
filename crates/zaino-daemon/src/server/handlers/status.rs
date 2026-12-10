@@ -21,7 +21,7 @@ use crate::status::{
     ConfigCategory, EffectiveConfigReport, EffectiveConfigRequest, ItemSource, LiveMcpProber,
     LoadTiming, TokenEstimate, evaluate_effective_config,
 };
-use crate::sync::{run_sync_rpc, sync_status};
+use crate::sync::{SyncError, run_sync_rpc, sync_status};
 
 use super::{
     ServerState, emit_config_changed, emit_sync_status_changed, parse_params,
@@ -316,8 +316,20 @@ pub(super) async fn handle_sync_run(
     let paths = state.paths.clone();
     let (result, status) = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
-        let res = run_sync_rpc(&paths, &machine)
-            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        let res = run_sync_rpc(&paths, &machine).map_err(|err| match err {
+            SyncError::RebaseConflict(conflict) => {
+                let files: Vec<String> = conflict
+                    .files
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
+                JsonRpcError::sync_conflict(&files)
+            }
+            SyncError::RemoteUnreachable { remote, detail } => {
+                JsonRpcError::sync_remote_unreachable(remote, detail)
+            }
+            other => JsonRpcError::domain_error(other.to_string()),
+        })?;
         let status =
             sync_status(&paths).map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         Ok((res, status))

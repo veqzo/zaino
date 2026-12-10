@@ -2,7 +2,7 @@
 
 pub mod shell;
 pub mod sidebar;
-pub mod sync_row;
-pub mod views;
+pub(crate) mod sync_row;
+pub(crate) mod views;
 
 pub use shell::ZainoShell;

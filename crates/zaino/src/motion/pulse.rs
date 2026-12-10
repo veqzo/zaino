@@ -41,7 +41,8 @@ pub fn pulse_frame(phase: f32) -> Option<PulseFrame> {
 }
 
 /// Returns whether the pulse ring is visible at `phase`.
-pub fn pulse_active(phase: f32) -> bool {
+#[cfg(test)]
+pub(crate) fn pulse_active(phase: f32) -> bool {
     pulse_frame(phase).is_some()
 }
 

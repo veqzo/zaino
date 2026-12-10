@@ -26,6 +26,26 @@ pub const NOT_INITIALIZED: i32 = -32001;
 pub const INCOMPATIBLE_VERSION: i32 = -32002;
 /// Application error: Daemon domain operation failed.
 pub const DOMAIN_ERROR: i32 = -32003;
+/// Application error: Store sync stopped on a git rebase conflict.
+pub const SYNC_CONFLICT: i32 = -32004;
+/// Application error: the Store git remote could not be reached.
+pub const SYNC_REMOTE_UNREACHABLE: i32 = -32005;
+
+/// Structured data stored in a [`SYNC_CONFLICT`] JSON-RPC error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncConflictErrorData {
+    /// Store-relative paths that conflicted during the rebase.
+    pub files: Vec<String>,
+}
+
+/// Structured data stored in a [`SYNC_REMOTE_UNREACHABLE`] JSON-RPC error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRemoteUnreachableErrorData {
+    /// Remote URL with embedded credentials redacted.
+    pub remote: String,
+    /// Trimmed git stderr detail.
+    pub detail: String,
+}
 
 /// JSON-RPC 2.0 request identifier (string or integer).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -156,6 +176,27 @@ impl JsonRpcError {
     pub fn domain_error(message: impl Into<String>) -> Self {
         Self::new(DOMAIN_ERROR, message)
     }
+
+    /// Creates a `-32004` sync rebase-conflict error with structured file data.
+    pub fn sync_conflict(files: &[String]) -> Self {
+        Self {
+            code: SYNC_CONFLICT,
+            message: "sync aborted due to rebase conflict".to_owned(),
+            data: Some(serde_json::json!({ "files": files })),
+        }
+    }
+
+    /// Creates a `-32005` sync remote-unreachable error with structured detail.
+    pub fn sync_remote_unreachable(remote: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            code: SYNC_REMOTE_UNREACHABLE,
+            message: "git remote is unreachable".to_owned(),
+            data: Some(serde_json::json!({
+                "remote": remote.into(),
+                "detail": detail.into(),
+            })),
+        }
+    }
 }
 
 /// Outgoing server-push JSON-RPC 2.0 notification envelope.
@@ -178,5 +219,28 @@ impl JsonRpcNotification {
             method: method.into(),
             params: Some(params),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        JsonRpcError, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
+        SyncRemoteUnreachableErrorData,
+    };
+
+    #[test]
+    fn sync_error_helpers_carry_structured_data() {
+        let conflict = JsonRpcError::sync_conflict(&["rules/a.md".to_owned()]);
+        assert_eq!(conflict.code, SYNC_CONFLICT);
+        let data: SyncConflictErrorData =
+            serde_json::from_value(conflict.data.expect("data")).expect("conflict data");
+        assert_eq!(data.files, ["rules/a.md"]);
+
+        let remote = JsonRpcError::sync_remote_unreachable("git@example.com:zaino.git", "boom");
+        assert_eq!(remote.code, SYNC_REMOTE_UNREACHABLE);
+        let data: SyncRemoteUnreachableErrorData =
+            serde_json::from_value(remote.data.expect("data")).expect("remote data");
+        assert_eq!(data.detail, "boom");
     }
 }

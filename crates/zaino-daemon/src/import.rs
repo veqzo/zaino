@@ -156,6 +156,10 @@ pub struct SkippedSecret {
 pub struct ImportReport {
     /// Store files written or updated during this import run.
     pub imported_files: Vec<PathBuf>,
+    /// Store destinations this import considered, including files that were already identical.
+    pub destinations: Vec<PathBuf>,
+    /// Store files removed during this import run (for example a renamed MCP file).
+    pub removed_files: Vec<PathBuf>,
     /// Legacy git-sync hook commands (`sync.sh`, `push.sh`) skipped during import.
     pub skipped_legacy_hooks: Vec<String>,
     /// Secrets confirmed and replaced with `${VAR}` references.
@@ -586,6 +590,7 @@ pub(super) fn write_store_file(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     refuse_store_symlinks(store_root, path)?;
+    report.destinations.push(path.to_path_buf());
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_file()
     {

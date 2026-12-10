@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 use zaino_config::{StoreSnapshot, estimate_tokens, load_store};
-use zaino_harness::FilePermissions;
+use zaino_harness::{NativeTargetKind, classify_native_path};
 use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind, ConfigImportFileParams,
     ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
@@ -15,10 +15,9 @@ use zaino_protocol::{
 };
 
 use crate::drift::{DriftedStoreTarget, drifted_store_targets, one_to_one_store_path};
-use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 use crate::generate::{GenerateOptions, load_manifest, run_generate_with_options};
 use crate::import::{NonInteractiveSecretPrompter, import_path};
-use crate::paths::{DaemonPaths, create_private_dir_all, paths_lexically_equal};
+use crate::paths::{DaemonPaths, paths_lexically_equal};
 
 const MAX_STORE_FILE_BYTES: u64 = MAX_FRAME_SIZE_BYTES as u64;
 
@@ -329,80 +328,365 @@ pub(super) async fn handle_config_import_file(
 ) -> Result<Value, JsonRpcError> {
     let parsed: ConfigImportFileParams = parse_required_params(params)?;
     let _guard = state.mutation_lock.lock().await;
-    let bytes_written = import_file_into_store(
-        &state.paths,
-        &parsed.source_path,
-        &parsed.store_path,
-        parsed.overwrite,
-    )
-    .await?;
+    let paths = state.paths.clone();
+    let result = run_blocking(move || import_file_into_store(&paths, &parsed)).await?;
 
-    emit_config_changed(
-        &state.notifications,
-        vec![parsed.store_path.clone()],
-        "import_file",
-    );
+    if !result.changed_paths.is_empty() {
+        emit_config_changed(
+            &state.notifications,
+            result.changed_paths.clone(),
+            "import_file",
+        );
+    }
+    if let Some(message) = result.inconsistency {
+        return Err(JsonRpcError::domain_error(message));
+    }
     to_json(&ConfigImportFileResult {
-        store_path: parsed.store_path,
-        bytes_written,
+        store_path: result.store_path,
+        bytes_written: result.bytes_written,
     })
 }
 
-async fn import_file_into_store(
+struct ImportFileOutcome {
+    store_path: String,
+    bytes_written: usize,
+    changed_paths: Vec<String>,
+    inconsistency: Option<String>,
+}
+
+fn import_file_into_store(
     paths: &DaemonPaths,
-    source_path: &str,
-    store_path: &str,
-    overwrite: bool,
-) -> Result<usize, JsonRpcError> {
-    let rel = validate_store_rel_path(store_path)?;
-    let src = PathBuf::from(source_path);
-    if !src.is_absolute() {
+    params: &ConfigImportFileParams,
+) -> Result<ImportFileOutcome, JsonRpcError> {
+    let requested = PathBuf::from(&params.source_path);
+    if !requested.is_absolute() {
         return Err(JsonRpcError::invalid_params(
             "source_path must be an absolute path",
         ));
     }
-    let paths_clone = paths.clone();
-    let store_path_owned = store_path.to_owned();
-    run_blocking(move || {
-        let src_meta = std::fs::symlink_metadata(&src).map_err(|err| {
-            JsonRpcError::domain_error(format!("failed to inspect source: {err}"))
-        })?;
-        if !src_meta.is_file() {
-            return Err(JsonRpcError::domain_error(
-                "source_path must point to a regular file",
-            ));
+    let source = std::fs::canonicalize(&requested).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            JsonRpcError::invalid_params(format!(
+                "source_path `{}` does not exist",
+                requested.display()
+            ))
+        } else {
+            JsonRpcError::domain_error(format!("failed to resolve source path: {err}"))
         }
-        if src_meta.len() > MAX_STORE_FILE_BYTES {
-            return Err(JsonRpcError::domain_error(format!(
-                "source file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"
-            )));
-        }
-        let content = std::fs::read(&src)
-            .map_err(|err| JsonRpcError::domain_error(format!("failed to read source: {err}")))?;
-        let dest = resolve_store_path_no_symlinks(paths_clone.store_root().as_path(), &rel)?;
-        match std::fs::symlink_metadata(&dest) {
-            Ok(_) if !overwrite => {
-                return Err(JsonRpcError::domain_error(format!(
-                    "Store file `{store_path_owned}` already exists"
-                )));
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(JsonRpcError::domain_error(format!(
-                    "failed to inspect Store destination `{store_path_owned}`: {err}"
-                )));
-            }
-        }
-        if let Some(parent) = dest.parent() {
-            create_private_dir_all(parent)
-                .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-        }
-        write_bytes_atomic_nofollow(&dest, &content, FilePermissions::Default)
-            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-        Ok(content.len())
+    })?;
+    let src_meta = std::fs::metadata(&source)
+        .map_err(|err| JsonRpcError::domain_error(format!("failed to inspect source: {err}")))?;
+    if !src_meta.is_file() {
+        return Err(JsonRpcError::invalid_params(
+            "source_path must point to a regular file",
+        ));
+    }
+    if src_meta.len() > MAX_STORE_FILE_BYTES {
+        return Err(JsonRpcError::domain_error(format!(
+            "source file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"
+        )));
+    }
+    let canonical_home =
+        std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
+    let classified = classify_native_path(&canonical_home, &source);
+
+    // Import into a throwaway copy of the relevant Store state first. This rejects unsupported
+    // sources, reveals the daemon-chosen destinations, and detects differing existing files
+    // before the real Store is touched.
+    let preview = tempfile::tempdir().map_err(|err| {
+        JsonRpcError::domain_error(format!("failed to create import preview: {err}"))
+    })?;
+    let preview_paths = DaemonPaths::resolve(&crate::PathOverrides {
+        home_dir: Some(paths.home_dir().to_path_buf()),
+        store_dir: Some(preview.path().join("store")),
+        config_dir: Some(preview.path().join("config")),
+        data_dir: Some(preview.path().join("data")),
     })
-    .await
+    .map_err(|err| {
+        JsonRpcError::domain_error(format!("failed to prepare import preview: {err}"))
+    })?;
+    copy_store_for_preview(
+        paths.store_root().as_path(),
+        preview_paths.store_root().as_path(),
+        &preview_store_entries(classified.as_ref()),
+    )?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let preview_report =
+        import_path(&preview_paths, &source, &mut prompter).map_err(import_error_to_jsonrpc)?;
+    let preview_entries: Vec<(String, PathBuf)> = preview_report
+        .destinations
+        .iter()
+        .filter_map(|absolute| {
+            absolute
+                .strip_prefix(preview_paths.store_root().as_path())
+                .ok()
+                .map(|relative| (store_rel_string(relative), absolute.clone()))
+        })
+        .collect();
+    let preview_removed = store_relative_paths(&preview_paths, &preview_report.removed_files);
+    let destinations: Vec<String> = preview_entries
+        .iter()
+        .map(|(relative, _)| relative.clone())
+        .collect();
+    if destinations.is_empty() {
+        return Err(JsonRpcError::invalid_params(
+            "source_path contains no importable Agent config",
+        ));
+    }
+
+    let expected = params
+        .store_path
+        .as_deref()
+        .map(|raw| validate_store_rel_path(raw).map(|rel| store_rel_string(&rel)))
+        .transpose()?;
+    if let Some(expected) = &expected
+        && !destinations
+            .iter()
+            .any(|destination| destination == expected)
+    {
+        return Err(JsonRpcError::invalid_params(format!(
+            "store_path `{expected}` does not match the classified destination"
+        )));
+    }
+
+    if !params.overwrite {
+        let mut changed = Vec::new();
+        for (relative, preview_absolute) in &preview_entries {
+            let target = paths.store_root().as_path().join(relative);
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(JsonRpcError::domain_error(format!(
+                        "Store destination `{relative}` is a symlink"
+                    )));
+                }
+                Ok(_) => {
+                    let existing = std::fs::read(&target).map_err(|err| {
+                        JsonRpcError::domain_error(format!(
+                            "failed to read existing Store file `{relative}`: {err}"
+                        ))
+                    })?;
+                    let would_write = std::fs::read(preview_absolute).map_err(|err| {
+                        JsonRpcError::domain_error(format!(
+                            "failed to read import preview for `{relative}`: {err}"
+                        ))
+                    })?;
+                    if existing != would_write {
+                        changed.push(relative.clone());
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(JsonRpcError::domain_error(format!(
+                        "failed to inspect Store destination `{relative}`: {err}"
+                    )));
+                }
+            }
+        }
+        for removed in &preview_removed {
+            let target = paths.store_root().as_path().join(removed);
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(JsonRpcError::domain_error(format!(
+                        "Store destination `{removed}` is a symlink"
+                    )));
+                }
+                Ok(_) if !changed.iter().any(|path| path == removed) => {
+                    changed.push(removed.clone());
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(JsonRpcError::domain_error(format!(
+                        "failed to inspect Store destination `{removed}`: {err}"
+                    )));
+                }
+            }
+        }
+        if !changed.is_empty() {
+            return Err(JsonRpcError::import_destination_exists(&changed));
+        }
+    }
+
+    let real_report =
+        import_path(paths, &source, &mut prompter).map_err(import_error_to_jsonrpc)?;
+    let written = store_relative_paths(paths, &real_report.imported_files);
+    let removed = store_relative_paths(paths, &real_report.removed_files);
+    let mut changed_paths = written.clone();
+    for path in &removed {
+        if !changed_paths.iter().any(|existing| existing == path) {
+            changed_paths.push(path.clone());
+        }
+    }
+    let inconsistency = written
+        .iter()
+        .find(|path| !destinations.iter().any(|destination| destination == *path))
+        .map(|unexpected| {
+            format!("import changed Store path `{unexpected}` outside the preview destinations")
+        })
+        .or_else(|| {
+            removed
+                .iter()
+                .find(|path| !preview_removed.iter().any(|removed| removed == *path))
+                .map(|unexpected| {
+                    format!(
+                        "import removed Store path `{unexpected}` outside the preview destinations"
+                    )
+                })
+        });
+
+    let store_path = written
+        .last()
+        .cloned()
+        .or_else(|| removed.first().cloned())
+        .or(expected)
+        .or_else(|| destinations.first().cloned())
+        .unwrap_or_default();
+    let bytes_written = real_report
+        .imported_files
+        .iter()
+        .try_fold(0usize, |total, path| {
+            let meta = std::fs::metadata(path).map_err(|err| {
+                JsonRpcError::domain_error(format!(
+                    "failed to inspect imported Store file `{}`: {err}",
+                    path.display()
+                ))
+            })?;
+            let len = usize::try_from(meta.len()).map_err(|_| {
+                JsonRpcError::domain_error("imported Store file size does not fit usize")
+            })?;
+            Ok::<usize, JsonRpcError>(total.saturating_add(len))
+        })?;
+
+    Ok(ImportFileOutcome {
+        store_path,
+        bytes_written,
+        changed_paths,
+        inconsistency,
+    })
+}
+
+fn preview_store_entries(classified: Option<&NativeTargetKind>) -> Vec<String> {
+    let mut entries = Vec::new();
+    match classified {
+        Some(
+            NativeTargetKind::ClaudeRootRule
+            | NativeTargetKind::ClaudeTopicRule { .. }
+            | NativeTargetKind::AgyRootRule
+            | NativeTargetKind::AgyTopicRule { .. },
+        )
+        | None => entries.push("rules".to_owned()),
+        Some(
+            NativeTargetKind::ClaudeSkill { skill_name, .. }
+            | NativeTargetKind::AgySkill { skill_name, .. },
+        ) => entries.push(format!("skills/{skill_name}")),
+        Some(NativeTargetKind::ClaudeCommand { .. }) => entries.push("commands".to_owned()),
+        Some(NativeTargetKind::ClaudeAgent { .. }) => entries.push("agents".to_owned()),
+        Some(NativeTargetKind::ClaudeMcpConfig | NativeTargetKind::AgyMcpConfig) => {
+            entries.push("mcp".to_owned());
+        }
+        Some(NativeTargetKind::ClaudeSettings) => {
+            for entry in ["policies", "hooks", "settings.toml"] {
+                entries.push(entry.to_owned());
+            }
+        }
+        Some(NativeTargetKind::AgyHooks) => entries.push("hooks".to_owned()),
+        Some(NativeTargetKind::AgySettings) => entries.push("settings.toml".to_owned()),
+    }
+    entries
+}
+
+fn copy_store_for_preview(
+    source: &Path,
+    destination: &Path,
+    entries: &[String],
+) -> Result<(), JsonRpcError> {
+    std::fs::create_dir_all(destination).map_err(|err| {
+        JsonRpcError::domain_error(format!("failed to create import preview Store: {err}"))
+    })?;
+    for entry in entries {
+        let from = source.join(entry);
+        if std::fs::symlink_metadata(&from).is_ok() {
+            copy_path_for_preview(&from, &destination.join(entry))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_path_for_preview(from: &Path, to: &Path) -> Result<(), JsonRpcError> {
+    let meta = std::fs::symlink_metadata(from).map_err(|err| {
+        JsonRpcError::domain_error(format!(
+            "failed to inspect Store path `{}` for import preview: {err}",
+            from.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(JsonRpcError::domain_error(format!(
+            "refusing to copy Store symlink `{}` into the import preview",
+            from.display()
+        )));
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(to).map_err(|err| {
+            JsonRpcError::domain_error(format!(
+                "failed to create preview directory `{}`: {err}",
+                to.display()
+            ))
+        })?;
+        let entries = std::fs::read_dir(from).map_err(|err| {
+            JsonRpcError::domain_error(format!(
+                "failed to read Store directory `{}` for import preview: {err}",
+                from.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                JsonRpcError::domain_error(format!(
+                    "failed to read Store directory `{}` for import preview: {err}",
+                    from.display()
+                ))
+            })?;
+            copy_path_for_preview(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    } else if meta.is_file() {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                JsonRpcError::domain_error(format!(
+                    "failed to create preview directory `{}`: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        std::fs::copy(from, to).map_err(|err| {
+            JsonRpcError::domain_error(format!(
+                "failed to copy `{}` into the import preview: {err}",
+                from.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn store_relative_paths(paths: &DaemonPaths, files: &[PathBuf]) -> Vec<String> {
+    files
+        .iter()
+        .filter_map(|file| file.strip_prefix(paths.store_root().as_path()).ok())
+        .map(store_rel_string)
+        .collect()
+}
+
+fn store_rel_string(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn import_error_to_jsonrpc(error: crate::import::ImportError) -> JsonRpcError {
+    match error {
+        crate::import::ImportError::MissingSourceFile { .. }
+        | crate::import::ImportError::UnsupportedSingleFile { .. }
+        | crate::import::ImportError::UnclassifiedRootRule { .. } => {
+            JsonRpcError::invalid_params(error.to_string())
+        }
+        other => JsonRpcError::domain_error(other.to_string()),
+    }
 }
 
 fn overwrite_paths(entries: &[String]) -> Result<Vec<PathBuf>, JsonRpcError> {

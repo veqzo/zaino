@@ -9,13 +9,15 @@ use std::pin::Pin;
 use thiserror::Error;
 use tokio::sync::broadcast;
 use zaino_protocol::{
-    ConfigAdoptParams, ConfigAdoptResult, ConfigChangedNotification, ConfigListParams,
-    ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
-    ConfigRegenerateResult, DaemonRestartResult, DaemonStatusResult, InitializeResult,
-    PackagesAddParams, PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
-    PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams,
-    PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, SettingsGetResult,
-    SettingsUpdateParams, SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
+    ConfigAdoptParams, ConfigAdoptResult, ConfigChangedNotification, ConfigImportFileParams,
+    ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
+    ConfigRegenerateParams, ConfigRegenerateResult, DaemonRestartResult, DaemonStatusResult,
+    DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
+    EffectiveComputeResult, InitializeResult, PackagesAddParams, PackagesAddResult,
+    PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
+    PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
+    PackagesUpdateParams, PackagesUpdateResult, SettingsGetResult, SettingsUpdateParams,
+    SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
 };
 
 pub use mock::MockDaemonClient;
@@ -142,6 +144,24 @@ pub trait DaemonClient: Send + Sync {
         &self,
         params: ConfigRegenerateParams,
     ) -> ClientFuture<'_, ConfigRegenerateResult>;
+
+    /// Imports a single native file into the Store via `config.import_file`.
+    fn config_import_file(
+        &self,
+        params: ConfigImportFileParams,
+    ) -> ClientFuture<'_, ConfigImportFileResult>;
+
+    /// Computes the Effective config for a directory, Harness, and Role via `effective.compute`.
+    fn effective_compute(
+        &self,
+        params: EffectiveComputeParams,
+    ) -> ClientFuture<'_, EffectiveComputeResult>;
+
+    /// Suggests recent and discovered workspace directories via `directories.suggest`.
+    fn directories_suggest(
+        &self,
+        params: DirectoriesSuggestParams,
+    ) -> ClientFuture<'_, DirectoriesSuggestResult>;
 
     /// Inspects Store git sync status via `sync.status`.
     fn sync_status(&self) -> ClientFuture<'_, SyncStatusResult>;

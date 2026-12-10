@@ -26,7 +26,9 @@ use crate::theme::{colors, layout};
 use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::sidebar::{SidebarFocus, render_sidebar};
 use crate::ui::sync_row::SyncPulseRing;
+use crate::ui::views::EffectiveConfigView;
 use crate::ui::views::SettingsPage;
+use crate::ui::views::effective_config::EffectiveEvent;
 use crate::ui::views::settings::SettingsEvent;
 use crate::ui::views::skill_packages::{self, SkillPackagesFocus};
 
@@ -39,6 +41,7 @@ pub struct ZainoShell {
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
     files_view: gpui::Entity<AgentConfigFiles>,
+    effective_view: gpui::Entity<EffectiveConfigView>,
     sidebar_focus: SidebarFocus,
     packages_focus: SkillPackagesFocus,
     skill_packages: SkillPackagesViewModel,
@@ -49,6 +52,7 @@ pub struct ZainoShell {
     sync_pulse: gpui::Entity<SyncPulseRing>,
     settings_page: gpui::Entity<SettingsPage>,
     settings_subscription: Option<gpui::Subscription>,
+    effective_subscription: Option<gpui::Subscription>,
     ui_toast: Option<SyncToast>,
     ui_toast_seq: u64,
     restart_pending: bool,
@@ -64,6 +68,9 @@ impl ZainoShell {
         let files_view = cx.new(|cx| {
             AgentConfigFiles::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
         });
+        let effective_view = cx.new(|cx| {
+            EffectiveConfigView::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
+        });
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -75,6 +82,7 @@ impl ZainoShell {
             client: None,
             managed_daemon: None,
             files_view,
+            effective_view,
             sidebar_focus: SidebarFocus::new(cx),
             packages_focus: SkillPackagesFocus::new(cx),
             skill_packages: SkillPackagesViewModel::new(),
@@ -85,6 +93,7 @@ impl ZainoShell {
             sync_pulse,
             settings_page,
             settings_subscription: None,
+            effective_subscription: None,
             ui_toast: None,
             ui_toast_seq: 0,
             restart_pending: false,
@@ -106,6 +115,13 @@ impl ZainoShell {
             },
         );
         shell.settings_subscription = Some(subscription);
+        let effective_subscription = cx.subscribe(
+            &shell.effective_view,
+            |shell, _view, event, cx| match event {
+                EffectiveEvent::OpenStoreFile(path) => shell.open_store_file(path, cx),
+            },
+        );
+        shell.effective_subscription = Some(effective_subscription);
         shell.start_daemon_connection(cx);
         shell
     }
@@ -136,6 +152,9 @@ impl ZainoShell {
                         shell.managed_daemon = launched.process;
                         shell
                             .files_view
+                            .update(cx, |view, cx| view.attach_client(&client, cx));
+                        shell
+                            .effective_view
                             .update(cx, |view, cx| view.attach_client(&client, cx));
                         if let Some(client) = shell.client.clone() {
                             shell.settings_page.update(cx, |page, cx| {
@@ -375,6 +394,98 @@ impl ZainoShell {
         cx.notify();
     }
 
+    fn open_store_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.state.open_store_file(path);
+        self.files_view
+            .update(cx, |view, cx| view.open_store_path(path, cx));
+        self.view_rise = Tween::settled(8.0, Duration::from_millis(180), self.state.reduce_motion);
+        self.view_rise.retarget(0.0);
+        cx.notify();
+    }
+
+    fn set_agent_config_mode(&mut self, mode: AgentConfigMode, cx: &mut Context<Self>) {
+        if self.state.route == NavRoute::AgentConfig(mode) {
+            return;
+        }
+        self.state.navigate(NavRoute::AgentConfig(mode));
+        self.view_rise = Tween::settled(8.0, Duration::from_millis(180), self.state.reduce_motion);
+        self.view_rise.retarget(0.0);
+        if mode == AgentConfigMode::Effective {
+            self.effective_view.update(cx, EffectiveConfigView::refresh);
+        }
+        cx.notify();
+    }
+
+    fn render_agent_config_page(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let mode = match self.state.route {
+            NavRoute::AgentConfig(mode) => mode,
+            _ => AgentConfigMode::Files,
+        };
+        let content: gpui::AnyElement = match mode {
+            AgentConfigMode::Files => self.files_view.clone().into_any_element(),
+            AgentConfigMode::Effective => self.effective_view.clone().into_any_element(),
+        };
+        div()
+            .flex_1()
+            .h_full()
+            .pt(px(layout::MAIN_PANEL_MARGIN))
+            .pr(px(layout::MAIN_PANEL_MARGIN))
+            .pb(px(layout::MAIN_PANEL_MARGIN))
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(layout::PANEL_RADIUS))
+                    .border_1()
+                    .border_color(colors::BORDER_FAINT.to_hsla())
+                    .bg(colors::BG_SURFACE.to_hsla())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_mode_switch(cx))
+                    .child(div().flex_1().min_h(px(0.0)).child(content)),
+            )
+    }
+
+    fn render_mode_switch(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mode = match self.state.route {
+            NavRoute::AgentConfig(mode) => mode,
+            _ => AgentConfigMode::Files,
+        };
+        div()
+            .h(px(46.0))
+            .flex_shrink_0()
+            .px(px(16.0))
+            .flex()
+            .items_center()
+            .border_b_1()
+            .border_color(colors::BORDER_FAINT.to_hsla())
+            .child(
+                div()
+                    .p(px(2.0))
+                    .rounded(px(9.0))
+                    .bg(colors::BG_RAISED.to_hsla())
+                    .flex()
+                    .items_center()
+                    .gap(px(1.0))
+                    .child(mode_switch_cell(
+                        "agent-config-files",
+                        "Files",
+                        mode == AgentConfigMode::Files,
+                        cx.listener(|shell, _, _, cx| {
+                            shell.set_agent_config_mode(AgentConfigMode::Files, cx);
+                        }),
+                    ))
+                    .child(mode_switch_cell(
+                        "agent-config-effective",
+                        "Effective",
+                        mode == AgentConfigMode::Effective,
+                        cx.listener(|shell, _, _, cx| {
+                            shell.set_agent_config_mode(AgentConfigMode::Effective, cx);
+                        }),
+                    )),
+            )
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -512,11 +623,8 @@ impl ZainoShell {
                 machine,
                 ..
             } => {
-                if matches!(
-                    self.state.route,
-                    NavRoute::AgentConfig(AgentConfigMode::Files)
-                ) {
-                    return div().size_full().child(self.files_view.clone());
+                if matches!(self.state.route, NavRoute::AgentConfig(_)) {
+                    return self.render_agent_config_page(cx);
                 }
                 if self.state.route == NavRoute::Settings {
                     return div()
@@ -740,7 +848,11 @@ impl Render for ZainoShell {
         let editor_template = self.settings_page.read(cx).editor_template();
         self.files_view.update(cx, |view, _| {
             view.set_reduce_motion(self.state.reduce_motion);
-            view.set_editor_template(editor_template);
+            view.set_editor_template(editor_template.clone());
+        });
+        self.effective_view.update(cx, |view, _| {
+            view.set_reduce_motion(self.state.reduce_motion);
+            view.set_editor_template(editor_template.clone());
         });
 
         let sidebar = render_sidebar(
@@ -813,4 +925,34 @@ impl Render for ZainoShell {
             .when_some(popover, gpui::ParentElement::child)
             .when_some(toast, gpui::ParentElement::child)
     }
+}
+
+fn mode_switch_cell(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(28.0))
+        .px(px(14.0))
+        .rounded(px(7.0))
+        .flex()
+        .items_center()
+        .bg(if active {
+            colors::BG_SEGMENT.to_hsla()
+        } else {
+            colors::TRANSPARENT.to_hsla()
+        })
+        .text_size(px(11.5))
+        .text_color(if active {
+            colors::TEXT.to_hsla()
+        } else {
+            colors::TEXT_3.to_hsla()
+        })
+        .cursor_pointer()
+        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+        .on_click(on_click)
+        .child(label)
 }

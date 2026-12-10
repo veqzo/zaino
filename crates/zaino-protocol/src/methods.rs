@@ -247,9 +247,11 @@ pub struct ConfigAdoptResult {
 pub struct ConfigImportFileParams {
     /// Absolute path to a local file to import into the Store.
     pub source_path: String,
-    /// Store-relative destination path (e.g. `"rules/imported.md"`).
-    pub store_path: String,
-    /// Whether to overwrite an existing Store file.
+    /// Optional Store-relative destination. When set it must equal the Daemon's
+    /// classified destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_path: Option<String>,
+    /// Whether an existing Store destination may be replaced.
     #[serde(default)]
     pub overwrite: bool,
 }
@@ -387,6 +389,9 @@ pub struct EffectiveComputeResult {
     pub role_name: Option<String>,
     /// Whether the Harness executable is installed on `PATH`.
     pub harness_installed: bool,
+    /// Non-fatal issue when the target directory is missing or unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_issue: Option<String>,
     /// Effective config rows.
     pub rows: Vec<EffectiveConfigRowDto>,
     /// Total `At start` approximate tokens.

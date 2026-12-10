@@ -47,6 +47,17 @@ pub struct SyncRemoteUnreachableErrorData {
     pub detail: String,
 }
 
+/// Structured error data returned by `config.import_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImportFileErrorData {
+    /// One or more Store destinations already exist with different content.
+    DestinationExists {
+        /// Store-relative paths that would change.
+        store_paths: Vec<String>,
+    },
+}
+
 /// JSON-RPC 2.0 request identifier (string or integer).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -211,6 +222,20 @@ impl JsonRpcError {
             data: Some(data),
         }
     }
+
+    /// Creates an `INVALID_PARAMS` error for an import destination that already exists.
+    #[expect(clippy::expect_used, reason = "serializing a plain enum cannot fail")]
+    pub fn import_destination_exists(store_paths: &[String]) -> Self {
+        let data = serde_json::to_value(ImportFileErrorData::DestinationExists {
+            store_paths: store_paths.to_vec(),
+        })
+        .expect("import error data: plain enum serialization cannot fail");
+        Self {
+            code: INVALID_PARAMS,
+            message: "Store destination already exists".to_owned(),
+            data: Some(data),
+        }
+    }
 }
 
 /// Outgoing server-push JSON-RPC 2.0 notification envelope.
@@ -239,8 +264,8 @@ impl JsonRpcNotification {
 #[cfg(test)]
 mod tests {
     use super::{
-        JsonRpcError, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
-        SyncRemoteUnreachableErrorData,
+        INVALID_PARAMS, ImportFileErrorData, JsonRpcError, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE,
+        SyncConflictErrorData, SyncRemoteUnreachableErrorData,
     };
 
     #[test]
@@ -256,5 +281,19 @@ mod tests {
         let data: SyncRemoteUnreachableErrorData =
             serde_json::from_value(remote.data.expect("data")).expect("remote data");
         assert_eq!(data.detail, "boom");
+    }
+
+    #[test]
+    fn import_destination_exists_carries_structured_paths() {
+        let error = JsonRpcError::import_destination_exists(&["settings.toml".to_owned()]);
+        assert_eq!(error.code, INVALID_PARAMS);
+        let data: ImportFileErrorData =
+            serde_json::from_value(error.data.expect("data")).expect("import error data");
+        assert_eq!(
+            data,
+            ImportFileErrorData::DestinationExists {
+                store_paths: vec!["settings.toml".to_owned()],
+            }
+        );
     }
 }

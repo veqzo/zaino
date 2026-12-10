@@ -413,6 +413,7 @@ fn write_single_mcp_toml(
                 path: existing_path.clone(),
                 source,
             })?;
+            report.removed_files.push(existing_path.clone());
         }
         let new_stem = allocate_unique_stem(&format!("{base_stem}-{harness_tag}"), used_stems);
         return write_mcp_doc_to_stem(

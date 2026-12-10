@@ -20,19 +20,22 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use zaino_protocol::{
     ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigChangedNotification,
-    ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
-    ConfigRegenerateResult, DaemonRestartResult, DaemonStatusResult, InitializeParams,
-    InitializeResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    MAX_FRAME_SIZE_BYTES, METHOD_CONFIG_ADOPT, METHOD_CONFIG_LIST, METHOD_CONFIG_READ,
-    METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS, METHOD_INITIALIZE,
-    METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
-    METHOD_PACKAGES_LIST, METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET,
-    METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED,
-    NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult,
-    PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
-    PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
-    PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, RequestId, SettingsGetResult,
-    SettingsUpdateParams, SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
+    ConfigImportFileParams, ConfigImportFileResult, ConfigListParams, ConfigListResult,
+    ConfigReadParams, ConfigReadResult, ConfigRegenerateParams, ConfigRegenerateResult,
+    DaemonRestartResult, DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult,
+    EffectiveComputeParams, EffectiveComputeResult, InitializeParams, InitializeResult,
+    JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
+    METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ,
+    METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS,
+    METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
+    METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
+    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
+    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
+    NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
+    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
+    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
+    ProtocolVersion, RequestId, SettingsGetResult, SettingsUpdateParams, SyncRunResult,
+    SyncStatusChangedNotification, SyncStatusResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -280,6 +283,27 @@ impl DaemonClient for WsDaemonClient {
         params: ConfigRegenerateParams,
     ) -> ClientFuture<'_, ConfigRegenerateResult> {
         Box::pin(async move { self.call(METHOD_CONFIG_REGENERATE, Some(&params)).await })
+    }
+
+    fn config_import_file(
+        &self,
+        params: ConfigImportFileParams,
+    ) -> ClientFuture<'_, ConfigImportFileResult> {
+        Box::pin(async move { self.call(METHOD_CONFIG_IMPORT_FILE, Some(&params)).await })
+    }
+
+    fn effective_compute(
+        &self,
+        params: EffectiveComputeParams,
+    ) -> ClientFuture<'_, EffectiveComputeResult> {
+        Box::pin(async move { self.call(METHOD_EFFECTIVE_COMPUTE, Some(&params)).await })
+    }
+
+    fn directories_suggest(
+        &self,
+        params: DirectoriesSuggestParams,
+    ) -> ClientFuture<'_, DirectoriesSuggestResult> {
+        Box::pin(async move { self.call(METHOD_DIRECTORIES_SUGGEST, Some(&params)).await })
     }
 
     fn sync_status(&self) -> ClientFuture<'_, SyncStatusResult> {

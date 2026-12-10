@@ -2,23 +2,25 @@
 
 Research-backed architecture and workflow baseline for Zaino's five-crate workspace (`zaino-protocol`, `zaino-config`, `zaino-harness`, `zaino-daemon`, `zaino`). Every recommendation cites its primary source and argues **why to add it** or **why to skip/defer it** for a greenfield, solo + agent-assisted project starting Phase 1.
 
+**Status:** `#57` landed on 2026-12-10. Items marked **Done (`#57`)** are in `Cargo.toml`, `rust-toolchain.toml`, `.cargo/config.toml`, `ARCHITECTURE.md`, and `crates/zaino-daemon/tests/integration/tidy.rs`. The reactive `clippy.toml` entries stay open: add them when a mistake recurs.
+
 ---
 
 ## Summary Decision Matrix
 
 | Practice | Decision | When | Main Reason |
 |---|---|---|---|
-| Flat virtual workspace (`crates/*`), `resolver = "3"`, `[workspace.dependencies]` | **Add** | `#57` | One dependency source of truth; zero version drift across 5 crates. |
-| `rust-toolchain.toml` pinned to an explicit stable version | **Add** | `#57` | Keeps `cargo clippy -- -D warnings` deterministic across Windows, macOS, and Linux VPS. |
-| `[profile.dev] debug = "line-tables-only"` | **Add** | `#57` | Faster dev/GPUI linking and smaller `target/` while keeping panic line numbers. |
-| Root `ARCHITECTURE.md` (~100 lines, invariants only) | **Add** | `#57` | Gives humans and AI agents a stable map of crate seams and data flow. |
+| Flat virtual workspace (`crates/*`), `resolver = "3"`, `[workspace.dependencies]` | **Done** | `#57` | One dependency source of truth; zero version drift across 5 crates. |
+| `rust-toolchain.toml` pinned to an explicit stable version | **Done** | `#57` | Keeps `cargo clippy -- -D warnings` deterministic across Windows, macOS, and Linux VPS. |
+| `[profile.dev] debug = "line-tables-only"` | **Done** | `#57` | Faster dev/GPUI linking and smaller `target/` while keeping panic line numbers. |
+| Root `ARCHITECTURE.md` (~100 lines, invariants only) | **Done** | `#57` | Gives humans and AI agents a stable map of crate seams and data flow. |
 | Named module files (`foo.rs` + `foo/`) over `mod.rs`, flat trees | **Add** | Day 1 | Clear editor tabs and fast file search; avoids nested Java-style folders. |
 | Deep modules: `pub(crate)` by default, curated `lib.rs` facade | **Add** | Day 1 | High leverage behind small interfaces; localizes refactors. |
 | Pure synchronous core (`zaino-config`, `zaino-harness`); async only at edges | **Add** | Day 1 | Avoids async function coloring and keeps domain tests fast and deterministic. |
 | Modular `thiserror` enums per domain seam + `anyhow` in binaries | **Add** | Day 1 | Honest error matching (e.g., per-entry `${VAR}` failures) without a mega-enum. |
 | Domain newtypes & explicit enums (selective typestate only) | **Add** | Day 1 | Stops `PathBuf`/`String`/`bool` mix-ups at compile time. |
-| Single integration test binary (`tests/integration/main.rs`) + real tempdirs/git | **Add** | `#57` | Avoids quadratic link times while testing public behavior end-to-end. |
-| Separate daemon-only lint alias for headless Linux VPS | **Add** | `#57` | Avoids GPUI Linux system-lib failures while Linux Client is deferred. |
+| Single integration test binary (`tests/integration/main.rs`) + real tempdirs/git | **Done** | `#57` | Avoids quadratic link times while testing public behavior end-to-end. |
+| Separate daemon-only lint alias for headless Linux VPS | **Done** | `#57` | Avoids GPUI Linux system-lib failures while Linux Client is deferred. |
 | `tokio_util::sync::CancellationToken` + `spawn_blocking` in Daemon | **Add** | `#65` | Cooperative shutdown and non-blocking I/O for WebSocket + watchers. |
 | `#[non_exhaustive]` / sealed traits (`C-SEALED`) on internal crates | **Do not add** | — | Breaks exhaustive `match` refactoring inside a monorepo you control. |
 | Trait-per-service / mocking `std::fs` or `git` | **Do not add** | — | Adds boilerplate and indirection; add traits only where two real adapters exist. |
@@ -32,25 +34,26 @@ Research-backed architecture and workflow baseline for Zaino's five-crate worksp
 
 ## 1. Workspace & Build Baseline
 
-### 1.1 Flat virtual workspace with `resolver = "3"` and workspace inheritance — **ADD (`#57`)**
+### 1.1 Flat virtual workspace with `resolver = "3"` and workspace inheritance — **DONE (`#57`)**
 - **Primary sources:** [The Cargo Book — Workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html), matklad's *Large Rust Workspaces* ([matklad.github.io](https://matklad.github.io/)).
 - **What it is:** A root virtual `Cargo.toml` (no `[package]`) with `resolver = "3"`, `members = ["crates/*"]`, `[workspace.package]`, `[workspace.dependencies]`, and `[workspace.lints]`. Declare heavy dependencies with `default-features = false` in `[workspace.dependencies]` and enable only needed features in each member crate.
 - **Why add:** Five crates (`zaino-protocol`, `zaino-config`, `zaino-harness`, `zaino-daemon`, `zaino`) share `serde`, `thiserror`, `toml`, etc. Centralizing versions prevents duplicate compiles and version skew. `resolver = "3"` enables MSRV-aware resolution for Edition 2024. Flat `crates/<name>/` matches `DESIGN.md` §7 and prevents deep folder nesting.
 
-### 1.2 Pinned stable `rust-toolchain.toml` — **ADD (`#57`)**
+### 1.2 Pinned stable `rust-toolchain.toml` — **DONE (`#57`)**
 - **Primary source:** [Rustup Book — The `rust-toolchain.toml` file](https://rust-lang.github.io/rustup/overrides.html#the-rust-toolchaintoml-file).
 - **What it is:** Pin an exact stable compiler version (not floating `"stable"`, and not `"nightly"` unless GPUI strictly requires one) with `components = ["rustfmt", "clippy"]`.
 - **Why add:** Zaino runs on Windows 11, macOS, and a Linux VPS with `clippy::pedantic` and `-D warnings`. If one machine upgrades Rust before another, a newly added Clippy lint breaks builds randomly. Pinning makes `cargo lint` reproducible everywhere and lets you upgrade Rust deliberately in one PR.
 
-### 1.3 `[profile.dev] debug = "line-tables-only"` — **ADD (`#57`)**; blanket `opt-level = 3` for `"*"` — **DO NOT ADD**
+### 1.3 `[profile.dev] debug = "line-tables-only"` — **DONE (`#57`)**; blanket `opt-level = 3` for `"*"` — **DO NOT ADD**
 - **Primary sources:** [The Rust Performance Book — Compile Times](https://nnethercote.github.io/perf-book/compile-times.html), [The Cargo Book — Profiles](https://doc.rust-lang.org/cargo/reference/profiles.html), [zed-industries/zed](https://github.com/zed-industries/zed).
 - **Why add `debug = "line-tables-only"`:** Linking `gpui` and Tokio with full DWARF/PDB debug symbols slows incremental links and balloons `target/`. Line tables cut link time and disk use while keeping exact `file:line` panic backtraces.
 - **Why NOT `[profile.dev.package."*"] opt-level = 3` on Day 1:** The Cargo Book notes that `opt-level >= 2` increases clean-build cost sharply and disables cross-crate generic sharing (`share-generics`). Because Zaino uses fresh git worktrees per ticket, clean-build latency matters. Only add targeted overrides (e.g., `opt-level = 1` or specific heavy rendering crates like `taffy`/`resvg`) if debug UI framerate actually lags.
 
-### 1.4 Headless Linux VPS vs Desktop GPUI build ergonomics — **ADD (`#57`)**
+### 1.4 Headless Linux VPS vs Desktop GPUI build ergonomics — **DONE (`#57`)**
 - **Primary source:** [The Cargo Book — Workspaces (`default-members`)](https://doc.rust-lang.org/cargo/reference/workspaces.html).
 - **Why this matters for Zaino:** Phase 1 defers the Linux GPUI Client (`#54`), while `zaino-daemon` runs and builds on a headless Linux VPS without X11/Wayland/Vulkan libraries. If `cargo lint` always runs `--workspace` including `crates/zaino`, headless Linux checks will fail unless GPUI builds cleanly headless.
 - **Recommendation:** In `#57`, verify whether `crates/zaino` compiles on headless Linux. If GPUI requires desktop system libraries, keep `cargo lint` for full-workspace checks on Windows/macOS/CI and add a `cargo lint-daemon` alias in `.cargo/config.toml` covering `zaino-protocol`, `zaino-config`, `zaino-harness`, and `zaino-daemon`.
+- **Outcome:** `.cargo/config.toml` has both aliases. On the Paseo Linux VPS, `cargo lint` with `crates/zaino` also passes, so `lint-daemon` is a fallback for hosts without the GPUI system libraries.
 
 ### 1.5 `cargo-hakari`, `cargo-deny`, `cargo-nextest`, `cargo-machete`, `xtask` — **DO NOT ADD / DEFER**
 - **Primary sources:** [`cargo-hakari` docs](https://docs.rs/cargo-hakari/latest/cargo_hakari/), [`cargo-deny` Book](https://embarkstudios.github.io/cargo-deny/), [`cargo-nextest`](https://nexte.st/), [`cargo-machete`](https://github.com/bnjbvr/cargo-machete).
@@ -63,7 +66,7 @@ Research-backed architecture and workflow baseline for Zaino's five-crate worksp
 
 ## 2. Navigation, Crate Boundaries & Module Design
 
-### 2.1 Root `ARCHITECTURE.md` — **ADD (`#57`)**
+### 2.1 Root `ARCHITECTURE.md` — **DONE (`#57`)**
 - **Primary source:** matklad's *ARCHITECTURE.md* ([matklad.github.io](https://matklad.github.io/)).
 - **What it is:** A short (~100 lines) bird's-eye map of the five crates, strict dependency arrows, key seams (`DaemonClient`, `McpProber`, pure `zaino-config` core), and architectural invariants.
 - **Why add:** Reading `#54` (~32 KB) every time you or an agent needs to know "where does this live?" wastes context. A short invariant-only map rarely goes stale if it avoids listing function names or file line numbers.
@@ -107,7 +110,7 @@ Research-backed architecture and workflow baseline for Zaino's five-crate worksp
 - **Why add Newtypes & Enums:** Zaino handles three kinds of paths (Store paths, native Harness paths, Project directories) and several string IDs (`MachineName`, `RoleName`, `PackageName`). Newtypes (`MachineName(String)`, `StoreRoot(PathBuf)`) and enums (`enum WritePolicy { SkipDrifted, OverwriteDrifted }` instead of `overwrite: bool`) prevent swapped arguments at compile time.
 - **Why NOT generic Typestate for runtime states:** Compile-time typestate (`Conn<Unauthed>` -> `Conn<Authed>`) works well for a one-shot handshake, but fights Rust's type system inside long-lived structs like GPUI entities (`SyncRowState` has 6 dynamic states; `DaemonClient` reconnects). Use plain `enum`s with state-specific data payloads for dynamic lifecycles.
 
-### 3.4 Single integration test binary (`tests/integration/main.rs`) — **ADD (`#57`)**
+### 3.4 Single integration test binary (`tests/integration/main.rs`) — **DONE (`#57`)**
 - **Primary source:** matklad's *Delete Cargo Integration Tests* ([matklad.github.io](https://matklad.github.io/)).
 - **Why add:** Cargo compiles and links every top-level `tests/*.rs` file as a separate binary. With 10+ Phase 1 tickets (`init`, `import`, `generate`, `drift`, `sync`, `package`, `status`, `serve`), separate `tests/*.rs` files multiply link time on every `cargo test`. Put all integration tests for a crate under one `tests/integration/main.rs` with submodules (`mod init; mod sync; ...`) so Cargo links once while still exercising strictly public crate boundaries.
 
@@ -129,14 +132,14 @@ Net-new behavioral guardrails and mechanical checks designed to stop coding agen
 
 | Guardrail | Enforcement | Decision | Main Reason |
 |---|---|---|---|
-| `allow_attributes = "deny"` + `allow_attributes_without_reason = "deny"` | Native Clippy | **Add (`#57`)** | Forces `#[expect(..., reason = "...")]`; stale suppressions fail to compile with zero scripts. |
-| `let_underscore_must_use = "deny"`, `exit = "deny"` | Native Clippy | **Add (`#57`)** | Blocks the top AI Rust shortcuts (`let _ = res;`, abrupt `exit()` skipping destructors). |
+| `allow_attributes = "deny"` + `allow_attributes_without_reason = "deny"` | Native Clippy | **Done (`#57`)** | Forces `#[expect(..., reason = "...")]`; stale suppressions fail to compile with zero scripts. |
+| `let_underscore_must_use = "deny"`, `exit = "deny"` | Native Clippy | **Done (`#57`)** | Blocks the top AI Rust shortcuts (`let _ = res;`, abrupt `exit()` skipping destructors). |
 | Reactive `clippy.toml` `disallowed-methods` / `disallowed-types` (plus `set_current_dir`) | Native Clippy | **Add (`#57` / reactive)** | Implements pstack's *encode lessons in structure* natively without custom linters. |
 | Compact pstack rules (*Laziness Protocol*, *Minimize Reader Load*, *Prove It Works*) | `AGENTS.md` (3 lines) | **Add** | High behavioral leverage against speculative abstractions and unverified "done" claims. |
 | Positive comment rule (public `///` + "why"-only `//`; no narration or `TODO`/`HACK`) | `AGENTS.md` (1 line) + `/review` | **Add (prose only)** | Stops slop comments without breaking legitimate OS/Harness-quirk explanations. |
 | Targeted anti-rationalization invariants (4 Rust/Zaino traps) | `AGENTS.md` / `/review` | **Add (lean)** | Closes test-weakening, `#[ignore]`, fallback-swallowing, and headless verification loopholes. |
-| Lean `AGENTS.md` budget (~80–100 lines; delete `#57` TOML block once landed) | Repo discipline | **Add** | Prevents context bloat and "catastrophic remembering" shown to hurt agent success. |
-| Tiny Rust `tidy` `#[test]` (ban `TODO`/`FIXME`/`HACK`, bare `#[ignore]`, crate-wide `#![allow(`) | `cargo test` (~35 lines) | **Add (`#57`)** | Cross-OS and zero extra dependencies; catches exact gaps Clippy misses with ~0 false positives. |
+| Lean `AGENTS.md` budget (~80–100 lines; `#57` TOML block deleted) | Repo discipline | **Done** | Prevents context bloat and "catastrophic remembering" shown to hurt agent success. |
+| Tiny Rust `tidy` `#[test]` (ban `TODO`/`FIXME`/`HACK`, bare `#[ignore]`, crate-wide `#![allow(`) | `cargo test` (~35 lines) | **Done (`#57`)** | Cross-OS and zero extra dependencies; catches exact gaps Clippy misses with ~0 false positives. |
 | Blanket mechanical ban on all inline `//` comments | Script | **Do not add** | High false positives on OS/Harness quirks; agents game it by stuffing slop into `///` or deleting real invariants. |
 | External bash/Node check script | Script | **Do not add** | Cross-OS friction (Windows 11 vs Linux/macOS) and an extra command agents forget; prefer Clippy or a Rust `#[test]`. |
 | Full 20-row Anti-Rationalization tables in root `AGENTS.md` | `AGENTS.md` | **Do not add** | Eats context every turn and triggers negation/over-engineering drag; keep long checklists in `/review`. |
@@ -150,7 +153,7 @@ Net-new behavioral guardrails and mechanical checks designed to stop coding agen
 
 - **Primary sources:** Lauren Tan's `pstack` (`principle-encode-lessons-in-structure`, [github.com/poteto/pstack](https://github.com/poteto/pstack)), OpenAI's *Harness Engineering* ([openai.com](https://openai.com/)), Anthropic's *Effective Harnesses for Long-Running Agents* ([anthropic.com](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents)), [Rust Clippy Lint List](https://rust-lang.github.io/rust-clippy/master/index.html), [Rust RFC 2383 (`#[expect]`)](https://rust-lang.github.io/rfcs/2383-lint-reasons.html).
 
-### 4.1 Upgrade the `#[allow]` prose rule to native Clippy lints — **ADD (`#57`)**
+### 4.1 Upgrade the `#[allow]` prose rule to native Clippy lints — **DONE (`#57`)**
 - **What to add in `[workspace.lints.clippy]`:**
   ```toml
   allow_attributes = "deny"
@@ -159,7 +162,7 @@ Net-new behavioral guardrails and mechanical checks designed to stop coding agen
 - **Why add:** Replaces the current prose rule (*"Never add `#[allow(...)]` without an inline comment"*) with a hard compiler check. Rust 1.81+ `#[expect(lint, reason = "...")]` fails compilation automatically if a refactor removes the underlying warning, so dead suppressions cannot rot in the codebase.
 - **Loophole to watch:** `clippy::allow_attributes` checks outer attributes (`#[allow(...)]`) but permits crate-level inner `#![allow(...)]`, and an agent can still write a weak reason (`reason = "needed"`). Keep reason quality as a `/review` check and block crate-wide `#![allow(` if needed (see §7).
 
-### 4.2 High-signal anti-slop Clippy restriction lints — **ADD (`#57`)**
+### 4.2 High-signal anti-slop Clippy restriction lints — **DONE (`#57`)**
 - **`let_underscore_must_use = "deny"`:** Blocks `let _ = send_result();`, the most common AI shortcut for silencing `unused_must_use` without handling errors.
 - **`exit = "deny"`:** Bans `std::process::exit()` inside library and Daemon handlers so destructors, child-process cleanup, and in-process tests always run. Return `ExitCode` or `anyhow::Result` from `main()` only.
 - *(Note: `cloned_instead_of_copied` is already enabled via `pedantic = "warn"`, so no duplicate entry is needed.)*
@@ -212,7 +215,7 @@ Net-new behavioral guardrails and mechanical checks designed to stop coding agen
 
 - **Primary sources:** ETH Zurich — *Evaluating AGENTS.md* ([arXiv:2602.11988](https://arxiv.org/abs/2602.11988)), *Configuration Smells* ([arXiv:2606.15828](https://arxiv.org/abs/2606.15828)), *Catastrophic Remembering* ([arXiv:2608.11095](https://arxiv.org/abs/2608.11095)), Matt Pocock's `writing-for-agents`.
 - **Concrete actions for Zaino — ADD:**
-  1. **Delete the temporary `[workspace.lints]` TOML block from `AGENTS.md` as soon as `#57` lands in `Cargo.toml`.** The manifest itself is the single source of truth; keeping a copy in `AGENTS.md` wastes ~35 lines every turn and risks drift.
+  1. **Done (`#57`): the temporary `[workspace.lints]` TOML block is deleted from `AGENTS.md`.** The manifest itself is the single source of truth; keeping a copy in `AGENTS.md` wastes ~35 lines every turn and risks drift.
   2. **Cap root `AGENTS.md` around ~80–100 lines.** Use it as a pointer index (`GLOSSARY.md`, `ARCHITECTURE.md`, `docs/store-format.md`, `docs/design/DESIGN.md`) plus only the few non-mechanical invariants every ticket needs.
   3. **Graduate-and-prune:** When you encode a repeated mistake into `clippy.toml`, a Rust type, or a test, delete the matching prose line from `AGENTS.md` so rules never accumulate into "sediment."
 
@@ -226,7 +229,7 @@ When a rule cannot be expressed in `rustc`/Clippy, evaluate the enforcement vehi
    - Adds cross-OS maintenance (Windows 11 Git Bash vs macOS vs Linux VPS) and creates a fourth command alongside `cargo fmt --check`, `cargo lint`, and `cargo test` that agents can forget to run.
 2. **Hard line-count / `//`-comment regex checks — DO NOT ADD.**
    - High false-positive rate and easy for agents to game into worse code (`foo_part1.rs`, `///` spam on private helpers).
-3. **Tiny Rust `tidy` `#[test]` (~35 lines, zero extra deps) — ADD (`#57`).**
+3. **Tiny Rust `tidy` `#[test]` (~35 lines, zero extra deps) — DONE (`#57`).**
    - Following `rust-analyzer` and Zed, a plain Rust integration test inside `cargo test` runs identically on Windows, macOS, and Linux with zero extra tooling. If added, restrict it strictly to **zero-false-positive** checks that Clippy misses:
      - No `// TODO`, `// FIXME`, or `// HACK` comments in `crates/` (tracked work belongs in GitHub Issues).
      - No bare `#[ignore]` without an issue link (e.g., `#[ignore = "#123"]`), closing the test-skipping loophole.

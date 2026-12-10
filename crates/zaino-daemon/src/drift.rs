@@ -349,15 +349,13 @@ pub(crate) fn one_to_one_store_path(
         kind,
         NativeTargetKind::ClaudeCommand { .. } | NativeTargetKind::ClaudeAgent { .. }
     );
-    let harnesses = document
-        .frontmatter
-        .get_string_or_list("harnesses")
-        .ok()
-        .flatten();
+    // A malformed `harnesses` value cannot round-trip, so it blocks Adopt.
     let allowed_claude_harness = claude_only
-        && harnesses
-            .as_ref()
-            .is_none_or(|values| values.len() == 1 && values[0] == "claude");
+        && match document.frontmatter.get_string_or_list("harnesses") {
+            Ok(None) => true,
+            Ok(Some(values)) => values.len() == 1 && values[0] == "claude",
+            Err(_) => false,
+        };
     let has_routing = document.frontmatter.contains_key("roles")
         || document.frontmatter.contains_key("machines")
         || (!allowed_claude_harness && document.frontmatter.contains_key("harnesses"));

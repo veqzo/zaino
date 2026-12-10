@@ -365,8 +365,11 @@ fn skills_equal(
         let c_path = c_dir.join(rel);
         let a_path = a_dir.join(rel);
         if rel == Path::new("SKILL.md") {
+            let (Some(c_raw), Some(a_raw)) = (read_utf8(&c_path)?, read_utf8(&a_path)?) else {
+                return Ok(false);
+            };
             let c_norm = convert_markdown_for_store(
-                &read_utf8(&c_path)?,
+                &c_raw,
                 MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: false,
@@ -375,7 +378,7 @@ fn skills_equal(
                 },
             )?;
             let a_norm = convert_markdown_for_store(
-                &read_utf8(&a_path)?,
+                &a_raw,
                 MarkdownImportOptions {
                     harness: Harness::Agy,
                     is_root: false,

@@ -1224,17 +1224,19 @@ fn markdown_unterminated_encrypted_pem_skips_headers_and_body() -> Result<(), Bo
 fn long_no_whitespace_token_is_scanned_in_linear_time() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
-    let mut token = String::with_capacity(MAX_FRAME_SIZE_BYTES);
-    while token.len() + 4 <= MAX_FRAME_SIZE_BYTES {
+    let prefix = "# Long\n\n";
+    let suffix = "\n";
+    let token_len = MAX_FRAME_SIZE_BYTES - prefix.len() - suffix.len();
+    let mut token = String::with_capacity(token_len);
+    while token.len() + 4 <= token_len {
         token.push_str("eyJ-");
     }
-    while token.len() < MAX_FRAME_SIZE_BYTES {
+    while token.len() < token_len {
         token.push('A');
     }
-    write_fixture(
-        &home.join(".claude/rules/long.md"),
-        &format!("# Long\n\n{token}\n"),
-    )?;
+    let content = format!("{prefix}{token}{suffix}");
+    assert_eq!(content.len(), MAX_FRAME_SIZE_BYTES);
+    write_fixture(&home.join(".claude/rules/long.md"), &content)?;
 
     let paths = test_paths(&home)?;
     let mut prompter = NonInteractiveSecretPrompter;
@@ -2158,6 +2160,38 @@ fn repeated_begin_markers_and_inline_assignments_are_scanned_in_linear_time()
             .as_path()
             .join("skills/linear-scan/scripts/begins.txt")
             .exists()
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_rule_over_max_store_file_bytes_is_skipped_with_warning() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let oversized_rule = home.join(".claude/rules/too-big.md");
+    write_fixture(&oversized_rule, &"A".repeat(MAX_FRAME_SIZE_BYTES + 1))?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    assert!(
+        !paths
+            .store_root()
+            .as_path()
+            .join("rules/too-big.md")
+            .exists(),
+        "oversized rule must not be written to Store"
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("skipped oversized file:")
+                && warning.contains("too-big.md")),
+        "warnings: {:?}",
+        report.warnings
     );
     Ok(())
 }

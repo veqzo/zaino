@@ -49,12 +49,20 @@ fn import_root_rules(
     let claude_path = home_dir.join(".claude").join("CLAUDE.md");
     let agy_path = home_dir.join(".gemini").join("config").join("AGENTS.md");
 
-    let claude_raw = read_optional_utf8(&claude_path)?
-        .map(|raw| sanitize_markdown_secrets(&claude_path, &raw, prompter, report))
-        .transpose()?;
-    let agy_raw = read_optional_utf8(&agy_path)?
-        .map(|raw| sanitize_markdown_secrets(&agy_path, &raw, prompter, report))
-        .transpose()?;
+    let claude_raw = if claude_path.is_file() {
+        read_markdown_utf8(&claude_path, report)?
+            .map(|raw| sanitize_markdown_secrets(&claude_path, &raw, prompter, report))
+            .transpose()?
+    } else {
+        None
+    };
+    let agy_raw = if agy_path.is_file() {
+        read_markdown_utf8(&agy_path, report)?
+            .map(|raw| sanitize_markdown_secrets(&agy_path, &raw, prompter, report))
+            .transpose()?
+    } else {
+        None
+    };
 
     match (claude_raw, agy_raw) {
         (None, None) => {}
@@ -183,7 +191,10 @@ fn import_topic_rules(
 
     let mut seen_claude: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (name, path) in claude_files {
-        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
+        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
+            continue;
+        };
+        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -197,7 +208,10 @@ fn import_topic_rules(
     }
 
     for (name, path) in agy_files {
-        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
+        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
+            continue;
+        };
+        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let agy_converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -290,7 +304,10 @@ fn import_claude_commands(
 ) -> Result<(), ImportError> {
     let dir = home_dir.join(".claude").join("commands");
     for (name, path) in collect_md_files(&dir)? {
-        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
+        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
+            continue;
+        };
+        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -321,7 +338,10 @@ fn import_claude_agents(
 ) -> Result<(), ImportError> {
     let dir = home_dir.join(".claude").join("agents");
     for (name, path) in collect_md_files(&dir)? {
-        let raw = sanitize_markdown_secrets(&path, &read_utf8(&path)?, prompter, report)?;
+        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
+            continue;
+        };
+        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -384,26 +404,42 @@ pub(super) fn read_optional_utf8(path: &Path) -> Result<Option<String>, ImportEr
     if !path.is_file() {
         return Ok(None);
     }
-    read_utf8(path).map(Some)
+    match read_utf8(path)? {
+        Some(text) => Ok(Some(text)),
+        None => Err(ImportError::FileTooLarge {
+            path: path.to_path_buf(),
+            max_bytes: MAX_STORE_FILE_BYTES,
+        }),
+    }
 }
 
-pub(super) fn read_utf8(path: &Path) -> Result<String, ImportError> {
-    const MAX_MARKDOWN_READ_BYTES: u64 = MAX_STORE_FILE_BYTES * 2;
-    let bytes = read_bounded_bytes(path, MAX_MARKDOWN_READ_BYTES)
-        .map_err(|source| ImportError::ReadFile {
+pub(super) fn read_markdown_utf8(
+    path: &Path,
+    report: &mut ImportReport,
+) -> Result<Option<String>, ImportError> {
+    let Some(text) = read_utf8(path)? else {
+        report
+            .warnings
+            .push(format!("skipped oversized file: {}", path.display()));
+        return Ok(None);
+    };
+    Ok(Some(text))
+}
+
+pub(super) fn read_utf8(path: &Path) -> Result<Option<String>, ImportError> {
+    let Some(bytes) =
+        read_bounded_bytes(path, MAX_STORE_FILE_BYTES).map_err(|source| ImportError::ReadFile {
             path: path.to_path_buf(),
             source,
         })?
-        .ok_or_else(|| ImportError::ReadFile {
-            path: path.to_path_buf(),
-            source: std::io::Error::other(format!(
-                "file exceeds maximum size of {MAX_MARKDOWN_READ_BYTES} bytes"
-            )),
-        })?;
-    String::from_utf8(bytes).map_err(|err| ImportError::ReadFile {
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).map_err(|err| ImportError::ReadFile {
         path: path.to_path_buf(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
-    })
+    })?;
+    Ok(Some(text))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -7,7 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use zaino_config::{
-    is_secret_value_pattern, is_valid_var_name, redact_secret_preview, suggest_var_name,
+    is_only_var_refs, is_secret_value_pattern, is_valid_var_name, redact_secret_preview,
+    suggest_var_name,
 };
 use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
 
@@ -398,23 +399,41 @@ pub(super) fn sanitize_markdown_secrets(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("MARKDOWN");
+    let lines: Vec<&str> = raw.lines().collect();
     let mut kept_lines = Vec::new();
-    let mut in_pem_private_key = false;
+    let mut index = 0usize;
 
-    for (line_idx, line) in raw.lines().enumerate() {
+    while index < lines.len() {
+        let line = lines[index];
         let trimmed = line.trim_start();
-        if in_pem_private_key {
-            if trimmed.contains("-----END") {
-                in_pem_private_key = false;
+        if trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY") {
+            let begin_line = index + 1;
+            let field_path = format!("line {begin_line}");
+            report.skipped_secrets.push(SkippedSecret {
+                source_path: src_path.to_path_buf(),
+                field_path: field_path.clone(),
+            });
+            if let Some(offset) = lines[index + 1..]
+                .iter()
+                .position(|candidate| candidate.trim_start().starts_with("-----END "))
+            {
+                let end_index = index + 1 + offset;
+                report.warnings.push(format!(
+                    "dropped PEM private key block starting at line {begin_line} in {}",
+                    src_path.display()
+                ));
+                index = end_index + 1;
+            } else {
+                report.warnings.push(format!(
+                    "dropped unterminated PEM private key marker at line {begin_line} in {}",
+                    src_path.display()
+                ));
+                index += 1;
             }
             continue;
         }
-        if trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY") {
-            in_pem_private_key = true;
-            continue;
-        }
 
-        let line_num = line_idx + 1;
+        let line_num = index + 1;
         let field_path = format!("line {line_num}");
         let mut rebuilt = String::with_capacity(line.len());
         let mut cursor = 0usize;
@@ -422,10 +441,10 @@ pub(super) fn sanitize_markdown_secrets(
         let spans = whitespace_token_spans(line);
         let auth_tokens = auth_scheme_credential_tokens(line, &spans);
 
-        for (index, &(start, end)) in spans.iter().enumerate() {
+        for (token_index, &(start, end)) in spans.iter().enumerate() {
             rebuilt.push_str(&line[cursor..start]);
             let tok = &line[start..end];
-            if is_secret_value_pattern(tok) || auth_tokens[index] {
+            if is_secret_value_pattern(tok) || auth_tokens[token_index] {
                 let candidate = SecretCandidate {
                     source_path: src_path.to_path_buf(),
                     field_path: field_path.clone(),
@@ -468,6 +487,7 @@ pub(super) fn sanitize_markdown_secrets(
             rebuilt.push_str(&line[cursor..]);
             kept_lines.push(rebuilt);
         }
+        index += 1;
     }
 
     let mut out = kept_lines.join("\n");
@@ -477,20 +497,53 @@ pub(super) fn sanitize_markdown_secrets(
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthScheme {
+    Bearer,
+    Basic,
+}
+
+fn auth_scheme_token(token: &str) -> Option<AuthScheme> {
+    let lower = token.to_ascii_lowercase();
+    for (scheme, kind) in [("bearer", AuthScheme::Bearer), ("basic", AuthScheme::Basic)] {
+        let Some(prefix) = lower.strip_suffix(scheme) else {
+            continue;
+        };
+        if prefix.is_empty() || prefix.ends_with([':', '"', '=']) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
 fn auth_scheme_credential_tokens(line: &str, spans: &[(usize, usize)]) -> Vec<bool> {
     let mut tokens = vec![false; spans.len()];
     for index in 0..spans.len().saturating_sub(1) {
-        let scheme =
-            line[spans[index].0..spans[index].1].trim_matches(|ch: char| !ch.is_ascii_alphabetic());
-        if !scheme.eq_ignore_ascii_case("bearer") && !scheme.eq_ignore_ascii_case("basic") {
+        let Some(scheme) = auth_scheme_token(&line[spans[index].0..spans[index].1]) else {
+            continue;
+        };
+        let raw = &line[spans[index + 1].0..spans[index + 1].1];
+        if is_placeholder_or_var(raw) {
             continue;
         }
-        let token = trim_auth_token(&line[spans[index + 1].0..spans[index + 1].1]);
-        if looks_like_credential(token) {
+        let token = trim_auth_token(raw);
+        let credential = match scheme {
+            AuthScheme::Bearer => looks_like_bearer_credential(token),
+            AuthScheme::Basic => looks_like_basic_credential(token),
+        };
+        if credential {
             tokens[index + 1] = true;
         }
     }
     tokens
+}
+
+fn is_placeholder_or_var(raw: &str) -> bool {
+    let candidate = raw.trim_matches(|ch| ch == '"' || ch == '\'');
+    candidate.contains('<')
+        || candidate.contains('>')
+        || candidate.starts_with('$')
+        || is_only_var_refs(candidate)
 }
 
 fn trim_auth_token(token: &str) -> &str {
@@ -499,21 +552,34 @@ fn trim_auth_token(token: &str) -> &str {
     })
 }
 
-fn looks_like_credential(token: &str) -> bool {
+fn looks_like_bearer_credential(token: &str) -> bool {
     if token.len() < 16 || token.chars().any(char::is_whitespace) {
         return false;
+    }
+    if is_jwt_shape(token) {
+        return true;
     }
     let has_lower = token.chars().any(|ch| ch.is_ascii_lowercase());
     let has_upper = token.chars().any(|ch| ch.is_ascii_uppercase());
     let has_digit = token.chars().any(|ch| ch.is_ascii_digit());
     let has_symbol = token.chars().any(|ch| !ch.is_ascii_alphanumeric());
-    let classes = [has_lower, has_upper, has_digit, has_symbol]
-        .into_iter()
-        .filter(|present| *present)
-        .count();
-    if classes >= 2 {
+    if has_digit || (has_lower && (has_upper || has_symbol)) {
         return true;
     }
+    // A single character class is credible only for a long opaque token.
+    token.len() >= 24 && !(has_upper && has_symbol)
+}
+
+fn looks_like_basic_credential(token: &str) -> bool {
+    use base64::Engine as _;
+    let engine = base64::engine::general_purpose::STANDARD;
+    let decoded = engine
+        .decode(token)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(token));
+    decoded.is_ok_and(|bytes| bytes.contains(&b':'))
+}
+
+fn is_jwt_shape(token: &str) -> bool {
     token.split('.').count() == 3 && token.split('.').all(|segment| segment.len() >= 4)
 }
 

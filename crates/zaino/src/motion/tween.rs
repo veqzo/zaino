@@ -36,22 +36,12 @@ impl Tween {
         self.from + (self.to - self.from) * eased
     }
 
-    /// Evaluates the current tween value at `Instant::now()`.
-    pub fn value(&self) -> f32 {
-        self.value_at(Instant::now())
-    }
-
     /// Returns `true` while the tween is still animating at `now`.
     pub fn active_at(&self, now: Instant) -> bool {
         if self.reduce_motion || self.dur.is_zero() {
             return false;
         }
         now.saturating_duration_since(self.start) < self.dur
-    }
-
-    /// Returns `true` while the tween is still animating at `Instant::now()`.
-    pub fn active(&self) -> bool {
-        self.active_at(Instant::now())
     }
 
     /// Applies a new Reduce motion preference immediately.
@@ -61,9 +51,23 @@ impl Tween {
         self.reduce_motion = reduce_motion;
     }
 
+    /// Returns `true` when `target` is already this tween's target.
+    #[must_use]
+    pub(crate) fn is_target(&self, target: f32) -> bool {
+        (target - self.to).abs() <= f32::EPSILON
+    }
+
+    /// Restarts the transition clock from the current value at `now`.
+    ///
+    /// The target stays unchanged. This keeps coupled tweens on one timeline.
+    pub(crate) fn restart_at(&mut self, now: Instant) {
+        self.from = self.value_at(now);
+        self.start = now;
+    }
+
     /// Retargets the tween toward `to` starting from its current value at `now`.
     pub fn retarget_at(&mut self, to: f32, now: Instant) {
-        if (to - self.to).abs() <= f32::EPSILON {
+        if self.is_target(to) {
             return;
         }
         let current = self.value_at(now);

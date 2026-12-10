@@ -1039,7 +1039,7 @@ impl EffectiveConfigView {
         let count = if self.reduce_motion {
             self.model.at_start_tokens()
         } else {
-            tokens_from_f32(self.count_tween.value())
+            tokens_from_f32(self.count_tween.value_at(now))
         };
         let totals = self.model.category_totals();
         let targets = segment_fractions(totals.map(|total| total.tokens));

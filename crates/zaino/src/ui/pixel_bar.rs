@@ -1,6 +1,6 @@
 //! Isolated Regenerate pixel-bar animation entity (`DESIGN.md` §5.4 C, §12.5).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, IntoElement, ParentElement as _, Render, Styled as _, Window, div, px};
 
@@ -51,10 +51,11 @@ impl Render for PixelBar {
         reason = "fixed small pixel-bar cell counts fit exactly in f32"
     )]
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        if self.tween.active() {
+        let now = Instant::now();
+        if self.tween.active_at(now) {
             window.request_animation_frame();
         }
-        let cells = bar_cells(self.tween.value(), COLS, ROWS, self.reduce_motion);
+        let cells = bar_cells(self.tween.value_at(now), COLS, ROWS, self.reduce_motion);
         let width = CELL.mul_add(COLS as f32, GAP * (COLS.saturating_sub(1)) as f32);
 
         let mut rows = Vec::with_capacity(ROWS);

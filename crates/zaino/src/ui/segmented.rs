@@ -144,8 +144,20 @@ impl<const N: usize> StackedBar<N> {
     }
 
     /// Moves every segment toward `targets` from its current value at `now`.
+    ///
+    /// When any target changes, every segment restarts on the shared `now` clock so the
+    /// fractions keep one timeline and their sum stays constant.
     pub(crate) fn retarget_at(&mut self, targets: [f32; N], now: Instant) {
+        if self
+            .segments
+            .iter()
+            .zip(targets)
+            .all(|(segment, target)| segment.is_target(target))
+        {
+            return;
+        }
         for (segment, target) in self.segments.iter_mut().zip(targets) {
+            segment.restart_at(now);
             segment.retarget_at(target, now);
         }
     }
@@ -272,6 +284,30 @@ mod tests {
         let shrink = bar.values_at(t0 + STACKED_BAR + STACKED_BAR / 2);
         assert_close(shrink[0], 0.015_625);
         assert_close(shrink[2], 0.015_625);
+    }
+
+    #[test]
+    fn stacked_bar_mid_tween_retarget_keeps_one_timeline() {
+        let t0 = Instant::now();
+        let mut bar = StackedBar::<4>::new(false);
+        bar.retarget_at([0.4, 0.3, 0.2, 0.1], t0);
+        let settled = t0 + STACKED_BAR;
+        assert_close(bar.values_at(settled).iter().sum(), 1.0);
+
+        let first = settled + Duration::from_millis(10);
+        bar.retarget_at([0.5, 0.3, 0.1, 0.1], first);
+        let mid = first + STACKED_BAR / 2;
+        assert_close(bar.values_at(mid).iter().sum(), 1.0);
+
+        // The last segment keeps its 0.1 target, the others change.
+        bar.retarget_at([0.2, 0.5, 0.2, 0.1], mid);
+        for offset in [0, 40, 90, 170, 260] {
+            let sum = bar
+                .values_at(mid + Duration::from_millis(offset))
+                .iter()
+                .sum();
+            assert_close(sum, 1.0);
+        }
     }
 
     #[test]

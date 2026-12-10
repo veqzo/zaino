@@ -572,7 +572,7 @@ impl ZainoShell {
         let rise_offset = if self.state.reduce_motion {
             0.0
         } else {
-            self.view_rise.value()
+            self.view_rise.value_at(now)
         };
 
         let content = match &self.connection {
@@ -865,7 +865,8 @@ impl Render for ZainoShell {
             self.mode_highlight.set_reduce_motion(reduce_motion);
         }
 
-        if !self.state.reduce_motion && self.view_rise.active() {
+        let now = Instant::now();
+        if !self.state.reduce_motion && self.view_rise.active_at(now) {
             window.request_animation_frame();
         }
 
@@ -880,7 +881,6 @@ impl Render for ZainoShell {
             view.set_editor_template(editor_template.clone());
         });
 
-        let now = Instant::now();
         let sidebar = render_sidebar(
             &self.state,
             &self.sidebar_focus,

@@ -25,9 +25,13 @@ use zaino_protocol::{
     InitializeResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     MAX_FRAME_SIZE_BYTES, METHOD_CONFIG_ADOPT, METHOD_CONFIG_LIST, METHOD_CONFIG_READ,
     METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS, METHOD_INITIALIZE,
-    METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS,
-    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED,
-    PackagesChangedNotification, ProtocolVersion, RequestId, SettingsGetResult,
+    METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
+    METHOD_PACKAGES_LIST, METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET,
+    METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED,
+    NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult,
+    PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
+    PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
+    PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, RequestId, SettingsGetResult,
     SettingsUpdateParams, SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
 };
 
@@ -292,6 +296,42 @@ impl DaemonClient for WsDaemonClient {
 
     fn settings_update(&self, params: SettingsUpdateParams) -> ClientFuture<'_, SettingsGetResult> {
         Box::pin(async move { self.call(METHOD_SETTINGS_UPDATE, Some(&params)).await })
+    }
+
+    fn packages_list(&self) -> ClientFuture<'_, PackagesListResult> {
+        Box::pin(async move { self.call::<(), _>(METHOD_PACKAGES_LIST, None).await })
+    }
+
+    fn packages_discover(
+        &self,
+        params: PackagesDiscoverParams,
+    ) -> ClientFuture<'_, PackagesDiscoverResult> {
+        Box::pin(async move { self.call(METHOD_PACKAGES_DISCOVER, Some(&params)).await })
+    }
+
+    fn packages_add(&self, params: PackagesAddParams) -> ClientFuture<'_, PackagesAddResult> {
+        Box::pin(async move { self.call(METHOD_PACKAGES_ADD, Some(&params)).await })
+    }
+
+    fn packages_check_updates(&self) -> ClientFuture<'_, PackagesCheckUpdatesResult> {
+        Box::pin(async move {
+            self.call::<(), _>(METHOD_PACKAGES_CHECK_UPDATES, None)
+                .await
+        })
+    }
+
+    fn packages_update(
+        &self,
+        params: PackagesUpdateParams,
+    ) -> ClientFuture<'_, PackagesUpdateResult> {
+        Box::pin(async move { self.call(METHOD_PACKAGES_UPDATE, Some(&params)).await })
+    }
+
+    fn packages_remove(
+        &self,
+        params: PackagesRemoveParams,
+    ) -> ClientFuture<'_, PackagesRemoveResult> {
+        Box::pin(async move { self.call(METHOD_PACKAGES_REMOVE, Some(&params)).await })
     }
 
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification> {

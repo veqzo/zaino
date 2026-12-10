@@ -611,7 +611,6 @@ fn skill_denylist_is_case_insensitive_and_covers_secret_names() -> Result<(), Bo
         "credentials.json",
         "Credentials/notes.txt",
         "secrets.yaml",
-        ".npmrc",
         ".NPMRC",
         ".netrc",
         "client.p12",

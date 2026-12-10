@@ -1,20 +1,16 @@
-//! Pure keystroke classification for text fields.
+//! Shared text-input keystroke filter for GPUI fields.
 
 use gpui::Keystroke;
 
-/// Returns `true` when `keystroke` should insert text instead of running a shortcut.
+/// Returns `true` when a keystroke should insert a character.
 ///
-/// A key with Ctrl/Cmd and no Alt is a shortcut. `AltGr` arrives as Ctrl+Alt and still has a
-/// `key_char`, so layout characters such as `@` remain typable.
+/// `Ctrl`/`Alt` combinations are accepted when they produce a character because `AltGr`
+/// arrives as `Ctrl+Alt` on Windows and `Option` characters carry `Alt` on macOS.
+/// `Command`/`Platform` shortcuts and plain `Ctrl` shortcuts are rejected.
 pub(crate) fn is_text_keystroke(keystroke: &Keystroke) -> bool {
-    let Some(text) = keystroke.key_char.as_deref() else {
-        return false;
-    };
-    if text.is_empty() || text.chars().any(char::is_control) {
-        return false;
-    }
-    let shortcut_modifier = keystroke.modifiers.control || keystroke.modifiers.platform;
-    !shortcut_modifier || keystroke.modifiers.alt
+    keystroke.key_char.is_some()
+        && !keystroke.modifiers.platform
+        && (!keystroke.modifiers.control || keystroke.modifiers.alt)
 }
 
 #[cfg(test)]
@@ -23,69 +19,74 @@ mod tests {
 
     use super::is_text_keystroke;
 
-    fn keystroke(
-        control: bool,
-        alt: bool,
-        platform: bool,
-        key: &str,
-        key_char: Option<&str>,
-    ) -> Keystroke {
+    fn key(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> Keystroke {
         Keystroke {
-            modifiers: Modifiers {
-                control,
-                alt,
-                platform,
-                ..Modifiers::default()
-            },
+            modifiers,
             key: key.to_owned(),
             key_char: key_char.map(str::to_owned),
         }
     }
 
     #[test]
-    fn plain_character_is_text() {
-        assert!(is_text_keystroke(&keystroke(
-            false,
-            false,
-            false,
+    fn plain_characters_are_text() {
+        assert!(is_text_keystroke(&key(
             "a",
-            Some("a")
+            Some("a"),
+            Modifiers::default()
         )));
     }
 
     #[test]
-    fn control_and_command_v_are_shortcuts() {
-        assert!(!is_text_keystroke(&keystroke(
-            true,
-            false,
-            false,
+    fn ctrl_v_is_a_shortcut() {
+        assert!(!is_text_keystroke(&key(
             "v",
-            Some("v")
-        )));
-        assert!(!is_text_keystroke(&keystroke(
-            false,
-            false,
-            true,
-            "v",
-            Some("v")
+            Some("v"),
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            }
         )));
     }
 
     #[test]
-    fn altgr_control_alt_character_is_text() {
-        assert!(is_text_keystroke(&keystroke(
-            true,
-            true,
-            false,
+    fn cmd_v_is_a_shortcut() {
+        assert!(!is_text_keystroke(&key(
+            "v",
+            Some("v"),
+            Modifiers {
+                platform: true,
+                ..Modifiers::default()
+            }
+        )));
+    }
+
+    #[test]
+    fn altgr_ctrl_alt_character_is_text() {
+        assert!(is_text_keystroke(&key(
             "q",
-            Some("@")
+            Some("@"),
+            Modifiers {
+                control: true,
+                alt: true,
+                ..Modifiers::default()
+            }
+        )));
+    }
+
+    #[test]
+    fn option_character_is_text() {
+        assert!(is_text_keystroke(&key(
+            "l",
+            Some("@"),
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            }
         )));
     }
 
     #[test]
     fn key_without_a_character_is_a_shortcut() {
-        assert!(!is_text_keystroke(&keystroke(
-            false, false, false, "down", None
-        )));
+        assert!(!is_text_keystroke(&key("down", None, Modifiers::default())));
     }
 }

@@ -1,0 +1,588 @@
+//! Sidebar Sync row state machine (`DESIGN.md` §15.3).
+//!
+//! The model is headless: it maps `sync.status` / `sync.status_changed` payloads and
+//! structured `sync.run` errors to one of the Sync row states. The GPUI layer only renders.
+
+use std::time::{Duration, Instant};
+
+use zaino_protocol::{
+    SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData, SyncRemoteUnreachableErrorData,
+    SyncRunResult, SyncStatusResult,
+};
+
+use crate::daemon_client::{DaemonClientError, DaemonNotification};
+use crate::model::SyncBadge;
+
+/// Maximum visible age of a fresh "Synced …" label before it falls back to "Synced".
+const CLEAN_LABEL_MAX_AGE: Duration = Duration::from_hours(24);
+
+/// User action produced by clicking the Sync row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncAction {
+    /// Run `sync.run`.
+    RunSync,
+    /// Open the Settings page because sync is not configured.
+    OpenSettings,
+    /// Toggle the conflict popover.
+    OpenConflictPopover,
+    /// The row ignores clicks while a sync is running.
+    Ignore,
+}
+
+/// Result toast text shown after a sync finishes (`DESIGN.md` §4.14, §15.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SyncToast {
+    /// Toast text.
+    pub text: String,
+    /// Whether the toast reports a failed operation.
+    pub is_error: bool,
+}
+
+/// Explicit sync failure state kept until the next sync or an explicit resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncFailure {
+    /// Git rebase stopped on conflicting Store files.
+    Conflict { files: Vec<String> },
+    /// The configured git remote could not be reached.
+    RemoteUnreachable { reason: String },
+    /// Any other sync error.
+    Other { message: String },
+}
+
+/// Pure view model behind the sidebar Sync row.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SyncViewModel {
+    status: Option<SyncStatusResult>,
+    running: bool,
+    failure: Option<SyncFailure>,
+    last_synced: Option<Instant>,
+    toast: Option<SyncToast>,
+    toast_seq: u64,
+    popover_open: bool,
+}
+
+impl SyncViewModel {
+    /// Creates an empty model that renders the "Sync not set up" state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the last known `sync.status` payload.
+    ///
+    /// A previous conflict or remote failure stays visible until the next sync or an
+    /// explicit resolve (`DESIGN.md` §15.3).
+    pub fn apply_status(&mut self, status: SyncStatusResult) {
+        self.status = Some(status);
+    }
+
+    /// Applies a `sync.status_changed` notification.
+    pub fn apply_notification(&mut self, notification: &DaemonNotification) {
+        if let DaemonNotification::SyncStatusChanged(changed) = notification {
+            self.apply_status(changed.status.clone());
+        }
+    }
+
+    /// Returns the badge rendered in the sidebar.
+    pub fn badge(&self) -> SyncBadge {
+        self.badge_at(Instant::now())
+    }
+
+    /// Returns the badge at a fixed instant for deterministic tests and label ageing.
+    pub fn badge_at(&self, now: Instant) -> SyncBadge {
+        if self.running {
+            return SyncBadge::Syncing;
+        }
+        match &self.failure {
+            Some(SyncFailure::Conflict { files }) => {
+                return SyncBadge::Conflict {
+                    label: conflict_label(files.len()),
+                };
+            }
+            Some(SyncFailure::RemoteUnreachable { reason }) => {
+                return SyncBadge::RemoteUnreachable {
+                    reason: reason.clone(),
+                };
+            }
+            Some(SyncFailure::Other { message }) => {
+                return SyncBadge::Error {
+                    message: message.clone(),
+                };
+            }
+            None => {}
+        }
+        match &self.status {
+            Some(status) if status.initialized && status.remote.is_some() => {
+                if status.dirty {
+                    SyncBadge::LocalChanges {
+                        label: "Changes to sync".to_owned(),
+                    }
+                } else {
+                    SyncBadge::Clean {
+                        label: clean_label(self.last_synced, now),
+                    }
+                }
+            }
+            _ => SyncBadge::NotSetUp,
+        }
+    }
+
+    /// Returns the action for a click on the Sync row.
+    pub fn action(&self) -> SyncAction {
+        match self.badge() {
+            SyncBadge::Syncing => SyncAction::Ignore,
+            SyncBadge::Conflict { .. } => SyncAction::OpenConflictPopover,
+            SyncBadge::NotSetUp => SyncAction::OpenSettings,
+            SyncBadge::Clean { .. }
+            | SyncBadge::LocalChanges { .. }
+            | SyncBadge::RemoteUnreachable { .. }
+            | SyncBadge::Error { .. } => SyncAction::RunSync,
+        }
+    }
+
+    /// Marks a sync as running and clears a previous failure. Returns `true` when the sync
+    /// may start.
+    pub fn begin_sync(&mut self) -> bool {
+        if !matches!(self.action(), SyncAction::RunSync) {
+            return false;
+        }
+        self.running = true;
+        self.failure = None;
+        self.popover_open = false;
+        true
+    }
+
+    /// Records a structured error outside `sync.run`, such as a failed status refresh.
+    pub fn record_failure(&mut self, error: &DaemonClientError) {
+        self.running = false;
+        self.failure = Some(classify_failure(error));
+        self.popover_open = matches!(self.failure, Some(SyncFailure::Conflict { .. }));
+        self.push_toast(failure_toast(self.failure.as_ref()));
+    }
+
+    /// Records the result of `sync.run` and produces the result toast.
+    pub fn finish_sync(&mut self, result: Result<SyncRunResult, DaemonClientError>) {
+        self.running = false;
+        match result {
+            Ok(run) => {
+                self.failure = None;
+                self.popover_open = false;
+                self.last_synced = Some(Instant::now());
+                self.push_toast(SyncToast {
+                    text: clean_toast(&run),
+                    is_error: false,
+                });
+            }
+            Err(err) => {
+                self.failure = Some(classify_failure(&err));
+                self.popover_open = matches!(self.failure, Some(SyncFailure::Conflict { .. }));
+                self.push_toast(failure_toast(self.failure.as_ref()));
+            }
+        }
+    }
+
+    /// Opens or closes the conflict popover.
+    pub fn toggle_conflict_popover(&mut self) {
+        if matches!(self.failure, Some(SyncFailure::Conflict { .. })) {
+            self.popover_open = !self.popover_open;
+        } else {
+            self.popover_open = false;
+        }
+    }
+
+    /// Closes the conflict popover without clearing the conflict.
+    pub fn close_conflict_popover(&mut self) {
+        self.popover_open = false;
+    }
+
+    /// Explicitly clears a conflict or error so the row follows `sync.status` again.
+    pub fn resolve_failure(&mut self) {
+        self.failure = None;
+        self.popover_open = false;
+    }
+
+    /// Returns the conflicting Store-relative paths.
+    pub fn conflict_files(&self) -> &[String] {
+        match &self.failure {
+            Some(SyncFailure::Conflict { files }) => files,
+            _ => &[],
+        }
+    }
+
+    /// Returns whether the conflict popover is open.
+    pub const fn is_popover_open(&self) -> bool {
+        self.popover_open
+    }
+
+    /// Returns the current toast.
+    pub fn toast(&self) -> Option<&SyncToast> {
+        self.toast.as_ref()
+    }
+
+    /// Returns a sequence number that changes each time a toast is produced.
+    pub const fn toast_id(&self) -> u64 {
+        self.toast_seq
+    }
+
+    /// Clears the current toast after the auto-hide timer.
+    pub fn clear_toast(&mut self) {
+        self.toast = None;
+    }
+
+    fn push_toast(&mut self, toast: SyncToast) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.toast = Some(toast);
+    }
+}
+
+fn clean_label(last: Option<Instant>, now: Instant) -> String {
+    let Some(last) = last else {
+        return "Synced".to_owned();
+    };
+    let elapsed = now.saturating_duration_since(last);
+    if elapsed >= CLEAN_LABEL_MAX_AGE {
+        return "Synced".to_owned();
+    }
+    if elapsed.as_secs() < 60 {
+        return "Synced just now".to_owned();
+    }
+    let minutes = elapsed.as_secs() / 60;
+    if minutes < 60 {
+        return format!("Synced {minutes} min ago");
+    }
+    format!("Synced {} h ago", minutes / 60)
+}
+
+fn clean_toast(run: &SyncRunResult) -> String {
+    if run.message.trim().is_empty() {
+        "Synced".to_owned()
+    } else {
+        format!("Synced · {}", run.message)
+    }
+}
+
+fn conflict_label(count: usize) -> String {
+    match count {
+        0 => "Sync stopped · conflict".to_owned(),
+        1 => "Sync stopped · 1 conflict".to_owned(),
+        n => format!("Sync stopped · {n} conflicts"),
+    }
+}
+
+fn failure_toast(failure: Option<&SyncFailure>) -> SyncToast {
+    match failure {
+        Some(SyncFailure::Conflict { files }) => SyncToast {
+            text: conflict_label(files.len()),
+            is_error: true,
+        },
+        Some(SyncFailure::RemoteUnreachable { reason }) => SyncToast {
+            text: format!("Remote not reachable · {reason}"),
+            is_error: true,
+        },
+        Some(SyncFailure::Other { message }) => SyncToast {
+            text: format!("Sync failed · {message}"),
+            is_error: true,
+        },
+        None => SyncToast {
+            text: "Sync failed".to_owned(),
+            is_error: true,
+        },
+    }
+}
+
+fn classify_failure(error: &DaemonClientError) -> SyncFailure {
+    let DaemonClientError::Rpc {
+        code,
+        message,
+        data,
+        ..
+    } = error
+    else {
+        return SyncFailure::Other {
+            message: error.to_string(),
+        };
+    };
+
+    if *code == SYNC_CONFLICT {
+        let files = match data
+            .as_ref()
+            .map(|data| serde_json::from_value::<SyncConflictErrorData>(data.clone()))
+        {
+            Some(Ok(parsed)) => parsed.files,
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "malformed sync conflict error data");
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        return SyncFailure::Conflict { files };
+    }
+
+    if *code == SYNC_REMOTE_UNREACHABLE {
+        let reason = match data
+            .as_ref()
+            .map(|data| serde_json::from_value::<SyncRemoteUnreachableErrorData>(data.clone()))
+        {
+            Some(Ok(parsed)) => parsed.detail,
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "malformed sync remote-unreachable error data");
+                message.clone()
+            }
+            None => message.clone(),
+        };
+        return SyncFailure::RemoteUnreachable { reason };
+    }
+
+    SyncFailure::Other {
+        message: message.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use zaino_protocol::{SyncRunResult, SyncStatusChangedNotification, SyncStatusResult};
+
+    use super::{SyncAction, SyncViewModel};
+    use crate::daemon_client::{
+        DaemonClient, DaemonClientError, DaemonNotification, MockDaemonClient,
+    };
+    use crate::model::SyncBadge;
+
+    fn status(initialized: bool, remote: Option<&str>, dirty: bool) -> SyncStatusResult {
+        SyncStatusResult {
+            initialized,
+            remote: remote.map(str::to_owned),
+            branch: remote.map(|_| "main".to_owned()),
+            dirty,
+            ahead: 0,
+            behind: 0,
+            state: if dirty { "dirty" } else { "idle" }.to_owned(),
+        }
+    }
+
+    fn run_result() -> SyncRunResult {
+        SyncRunResult {
+            committed: false,
+            rebased: false,
+            pushed: false,
+            generated_files: 0,
+            message: "2 drifted files skipped".to_owned(),
+        }
+    }
+
+    #[test]
+    fn sync_row_maps_all_six_states_and_generic_errors() {
+        let mut model = SyncViewModel::new();
+        assert_eq!(model.badge(), SyncBadge::NotSetUp);
+        assert_eq!(model.action(), SyncAction::OpenSettings);
+
+        model.apply_status(status(true, None, false));
+        assert_eq!(model.badge(), SyncBadge::NotSetUp);
+
+        model.apply_status(status(true, Some("git@example.com:zaino.git"), false));
+        assert!(matches!(model.badge(), SyncBadge::Clean { .. }));
+        assert_eq!(model.action(), SyncAction::RunSync);
+
+        model.apply_status(status(true, Some("git@example.com:zaino.git"), true));
+        assert!(matches!(model.badge(), SyncBadge::LocalChanges { .. }));
+
+        assert!(model.begin_sync());
+        assert_eq!(model.badge(), SyncBadge::Syncing);
+        assert_eq!(model.action(), SyncAction::Ignore);
+
+        model.finish_sync(Err(DaemonClientError::Rpc {
+            code: zaino_protocol::SYNC_CONFLICT,
+            message: "sync aborted due to rebase conflict".to_owned(),
+            data: Some(serde_json::json!({
+                "files": ["rules/a.md", "rules/b.md"]
+            })),
+        }));
+        assert_eq!(
+            model.badge(),
+            SyncBadge::Conflict {
+                label: "Sync stopped · 2 conflicts".to_owned()
+            }
+        );
+        assert_eq!(model.action(), SyncAction::OpenConflictPopover);
+        assert_eq!(model.conflict_files(), ["rules/a.md", "rules/b.md"]);
+        assert!(model.is_popover_open());
+
+        model.resolve_failure();
+        model.finish_sync(Err(DaemonClientError::Rpc {
+            code: zaino_protocol::SYNC_REMOTE_UNREACHABLE,
+            message: "git remote is unreachable".to_owned(),
+            data: Some(serde_json::json!({
+                "remote": "git@example.com:zaino.git",
+                "detail": "ssh: connect to host example.com port 22: Connection refused"
+            })),
+        }));
+        assert_eq!(
+            model.badge(),
+            SyncBadge::RemoteUnreachable {
+                reason: "ssh: connect to host example.com port 22: Connection refused".to_owned()
+            }
+        );
+        assert_eq!(model.action(), SyncAction::RunSync);
+
+        model.finish_sync(Err(DaemonClientError::Rpc {
+            code: zaino_protocol::DOMAIN_ERROR,
+            message: "store is not a git repository".to_owned(),
+            data: None,
+        }));
+        assert_eq!(
+            model.badge(),
+            SyncBadge::Error {
+                message: "store is not a git repository".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn failures_survive_status_notifications_until_an_explicit_resolve() {
+        let mut model = SyncViewModel::new();
+        model.finish_sync(Err(DaemonClientError::Rpc {
+            code: zaino_protocol::SYNC_REMOTE_UNREACHABLE,
+            message: "git remote is unreachable".to_owned(),
+            data: Some(serde_json::json!({ "remote": "remote", "detail": "boom" })),
+        }));
+
+        model.apply_notification(&DaemonNotification::SyncStatusChanged(
+            SyncStatusChangedNotification {
+                status: status(true, Some("remote"), false),
+            },
+        ));
+        assert!(matches!(model.badge(), SyncBadge::RemoteUnreachable { .. }));
+
+        model.resolve_failure();
+        assert!(matches!(model.badge(), SyncBadge::Clean { .. }));
+    }
+
+    #[test]
+    fn clean_label_ages_from_just_now_to_hours() {
+        let now = Instant::now();
+        let mut model = SyncViewModel::new();
+        model.apply_status(status(true, Some("remote"), false));
+        model.last_synced = Some(now.checked_sub(Duration::from_secs(10)).expect("sub"));
+        assert!(
+            matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced just now")
+        );
+
+        model.last_synced = Some(now.checked_sub(Duration::from_mins(4)).expect("sub"));
+        assert!(
+            matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced 4 min ago")
+        );
+
+        model.last_synced = Some(now.checked_sub(Duration::from_hours(3)).expect("sub"));
+        assert!(
+            matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced 3 h ago")
+        );
+
+        model.last_synced = None;
+        assert!(matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced"));
+    }
+
+    #[test]
+    fn notification_updates_the_state_machine() {
+        let mut model = SyncViewModel::new();
+        model.apply_notification(&DaemonNotification::SyncStatusChanged(
+            SyncStatusChangedNotification {
+                status: status(true, Some("remote"), true),
+            },
+        ));
+        assert!(matches!(model.badge(), SyncBadge::LocalChanges { .. }));
+    }
+
+    #[tokio::test]
+    async fn sync_run_against_mock_sets_toast_and_clears_syncing() {
+        let mock = MockDaemonClient::new();
+        mock.set_sync_status(status(true, Some("remote"), true));
+        mock.set_sync_run_ok(run_result());
+
+        let mut model = SyncViewModel::new();
+        model.apply_status(status(true, Some("remote"), true));
+        assert!(matches!(model.badge(), SyncBadge::LocalChanges { .. }));
+
+        assert!(model.begin_sync());
+        let result = mock.sync_run().await.expect("mock sync");
+        model.finish_sync(Ok(result));
+        assert!(!model.running);
+        assert_eq!(mock.sync_run_count(), 1);
+        let toast = model.toast().expect("toast");
+        assert!(!toast.is_error);
+        assert_eq!(toast.text, "Synced · 2 drifted files skipped");
+
+        model.clear_toast();
+        assert!(model.toast().is_none());
+    }
+
+    #[tokio::test]
+    async fn conflict_error_from_mock_opens_the_popover() {
+        let mock = MockDaemonClient::new();
+        mock.set_sync_status(status(true, Some("remote"), true));
+        mock.fail_sync_run_conflict(&["skills/a/SKILL.md"]);
+
+        let mut model = SyncViewModel::new();
+        model.apply_status(status(true, Some("remote"), true));
+        assert!(model.begin_sync());
+        let error = mock.sync_run().await.expect_err("conflict");
+        model.finish_sync(Err(error));
+
+        assert!(model.is_popover_open());
+        assert_eq!(model.conflict_files(), ["skills/a/SKILL.md"]);
+        assert_eq!(
+            model.badge(),
+            SyncBadge::Conflict {
+                label: "Sync stopped · 1 conflict".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_against_mock_reads_sync_status() {
+        let mock = MockDaemonClient::new();
+        mock.set_sync_status(status(true, Some("remote"), false));
+
+        let mut model = SyncViewModel::new();
+        let status = mock.sync_status().await.expect("sync status");
+        model.apply_status(status);
+        assert_eq!(mock.sync_status_count(), 1);
+        assert!(matches!(model.badge(), SyncBadge::Clean { .. }));
+    }
+
+    #[test]
+    fn malformed_conflict_data_still_opens_the_popover_and_allows_a_retry() {
+        let mut model = SyncViewModel::new();
+        model.finish_sync(Err(DaemonClientError::Rpc {
+            code: zaino_protocol::SYNC_CONFLICT,
+            message: "sync aborted due to rebase conflict".to_owned(),
+            data: Some(serde_json::json!({ "files": "not-a-list" })),
+        }));
+
+        assert_eq!(
+            model.badge(),
+            SyncBadge::Conflict {
+                label: "Sync stopped · conflict".to_owned()
+            }
+        );
+        assert!(model.is_popover_open());
+        model.toggle_conflict_popover();
+        assert!(!model.is_popover_open());
+        model.toggle_conflict_popover();
+        assert!(model.is_popover_open(), "variant keeps the popover open");
+
+        model.resolve_failure();
+        model.apply_status(status(true, Some("remote"), true));
+        assert!(model.begin_sync());
+    }
+
+    #[test]
+    fn transport_failure_is_surfaced_instead_of_swallowed() {
+        let mut model = SyncViewModel::new();
+        model.record_failure(&DaemonClientError::Transport {
+            detail: "connection refused".to_owned(),
+        });
+        assert!(matches!(model.badge(), SyncBadge::Error { .. }));
+        assert!(model.toast().is_some());
+    }
+}

@@ -285,18 +285,14 @@ impl ZainoShell {
         if !self.skill_packages.begin_editor_launch() {
             return;
         }
+        let template = self.settings_page.read(cx).editor_template();
         let fetch_file = file.clone();
         let future = async move {
             match client.daemon_status().await {
                 Ok(status) => {
                     let path = PathBuf::from(status.store_root).join(&fetch_file);
-                    let outcome =
-                        tokio::task::spawn_blocking(move || crate::editor::open_in_editor(&path))
-                            .await;
-                    match outcome {
-                        Ok(result) => result,
-                        Err(err) => Err(err.to_string()),
-                    }
+                    crate::editor::launch(&template, &path.to_string_lossy(), None, None)
+                        .map_err(|err| err.to_string())
                 }
                 Err(err) => Err(err.to_string()),
             }

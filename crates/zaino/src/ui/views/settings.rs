@@ -1,0 +1,502 @@
+//! Settings page (`DESIGN.md` §4.9, §15.4).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Context, Div, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+
+use crate::daemon_client::DaemonClient;
+use crate::editor;
+use crate::model::{
+    ClientSaveQueue, ClientSettings, EditorPreset, SaveFinish, SaveStart, SettingsField,
+    SettingsViewModel, client_settings_path,
+};
+use crate::theme::{colors, layout};
+
+mod render;
+
+/// Events sent from the Settings page to the shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SettingsEvent {
+    /// The Daemon accepted `daemon.restart`; reconnect when the transport closes.
+    RestartAccepted,
+    /// A short result toast.
+    Toast {
+        /// Toast text.
+        text: String,
+        /// Whether the toast reports an error.
+        is_error: bool,
+    },
+}
+
+impl EventEmitter<SettingsEvent> for SettingsPage {}
+
+/// Focus handles for the editable Settings text fields.
+pub(crate) struct SettingsFocus {
+    machine: FocusHandle,
+    remote: FocusHandle,
+    search_root: FocusHandle,
+    custom_template: FocusHandle,
+}
+
+impl SettingsFocus {
+    fn new(cx: &mut Context<SettingsPage>) -> Self {
+        Self {
+            machine: cx.focus_handle(),
+            remote: cx.focus_handle(),
+            search_root: cx.focus_handle(),
+            custom_template: cx.focus_handle(),
+        }
+    }
+
+    fn handle(&self, field: SettingsField) -> &FocusHandle {
+        match field {
+            SettingsField::Machine => &self.machine,
+            SettingsField::Remote => &self.remote,
+            SettingsField::SearchRoot => &self.search_root,
+            SettingsField::CustomTemplate => &self.custom_template,
+        }
+    }
+
+    fn focused(&self, window: &Window) -> Option<SettingsField> {
+        [
+            SettingsField::Machine,
+            SettingsField::Remote,
+            SettingsField::SearchRoot,
+            SettingsField::CustomTemplate,
+        ]
+        .into_iter()
+        .find(|&field| self.handle(field).is_focused(window))
+    }
+}
+
+/// GPUI entity that owns the Settings view model and its local text-field focus.
+pub(crate) struct SettingsPage {
+    rt: Arc<Runtime>,
+    model: SettingsViewModel,
+    focus: SettingsFocus,
+    client: Option<Arc<dyn DaemonClient>>,
+    settings_path: Option<PathBuf>,
+    client_settings_writable: bool,
+    busy: bool,
+    save_queue: ClientSaveQueue,
+}
+
+impl SettingsPage {
+    /// Creates the Settings page and loads per-device Client settings off the UI thread.
+    pub fn new(rt: Arc<Runtime>, cx: &mut Context<Self>) -> Self {
+        let settings_path = client_settings_path().ok();
+        let mut page = Self {
+            rt,
+            model: SettingsViewModel::new(ClientSettings::default()),
+            focus: SettingsFocus::new(cx),
+            client: None,
+            settings_path,
+            client_settings_writable: false,
+            busy: false,
+            save_queue: ClientSaveQueue::default(),
+        };
+        page.load_client_settings(cx);
+        page
+    }
+
+    /// Returns the Reduce motion preference loaded from local Client settings.
+    pub const fn reduce_motion(&self) -> bool {
+        self.model.reduce_motion()
+    }
+
+    /// Returns the configured local editor command template.
+    pub(crate) fn editor_template(&self) -> String {
+        self.model.client_settings().local_template().to_owned()
+    }
+
+    /// Connects the page to the Daemon and loads its values.
+    pub fn connect(&mut self, client: Arc<dyn DaemonClient>, cx: &mut Context<Self>) {
+        self.client = Some(client);
+        self.reload(cx);
+    }
+
+    /// Applies a `sync.status` payload to the read-only branch row.
+    pub fn apply_sync_status(&mut self, status: zaino_protocol::SyncStatusResult) {
+        self.model.apply_sync_status(status);
+    }
+
+    fn load_client_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.settings_path.clone() else {
+            self.model
+                .set_error("could not resolve the Client settings directory");
+            return;
+        };
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || ClientSettings::load_from_path(&path))
+                .await
+                .map_err(|err| format!("Client settings task failed: {err}"))
+                .and_then(|result| result.map_err(|err| err.to_string()));
+            drop(tx.send(result));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match rx.await {
+                Ok(result) => result,
+                Err(_) => Err("Client settings task stopped unexpectedly".to_owned()),
+            };
+            drop(this.update(cx, |page, cx| {
+                match result {
+                    Ok(settings) => {
+                        page.client_settings_writable = true;
+                        cx.set_reduce_motion(settings.reduce_motion);
+                        page.model.set_client_settings(settings);
+                    }
+                    Err(error) => {
+                        tracing::warn!(error, "failed to load Client settings");
+                        page.client_settings_writable = false;
+                        page.model.set_error(error.clone());
+                        Self::emit_toast(format!("Client settings: {error}"), true, cx);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn persist_client_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.client_settings_writable {
+            return;
+        }
+        let Some(path) = self.settings_path.clone() else {
+            let error = "could not resolve the Client settings directory";
+            self.model.set_error(error);
+            Self::emit_toast(error, true, cx);
+            cx.notify();
+            return;
+        };
+        match self.save_queue.request(path) {
+            SaveStart::Queued => {}
+            SaveStart::Start { generation, path } => {
+                self.start_client_save(generation, path, cx);
+            }
+        }
+    }
+
+    fn start_client_save(&mut self, generation: u64, path: PathBuf, cx: &mut Context<Self>) {
+        let settings = self.model.client_settings().clone();
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || settings.save_to_path(&path))
+                .await
+                .map_err(|err| format!("Client settings task failed: {err}"))
+                .and_then(|result| result.map_err(|err| err.to_string()));
+            drop(tx.send(result));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match rx.await {
+                Ok(result) => result,
+                Err(_) => Err("Client settings task stopped unexpectedly".to_owned()),
+            };
+            drop(this.update(cx, |page, cx| {
+                let (superseded, next) = match page.save_queue.finish(generation) {
+                    SaveFinish::Idle { superseded } => (superseded, None),
+                    SaveFinish::StartNext {
+                        generation,
+                        path,
+                        superseded,
+                    } => (superseded, Some((generation, path))),
+                };
+                if let Err(error) = result {
+                    if superseded {
+                        tracing::warn!(error, "superseded Client settings save failed");
+                    } else {
+                        tracing::warn!(error, "failed to save Client settings");
+                        page.model.set_error(error.clone());
+                        Self::emit_toast(format!("Client settings: {error}"), true, cx);
+                    }
+                }
+                if let Some((generation, path)) = next {
+                    page.start_client_save(generation, path, cx);
+                } else {
+                    cx.notify();
+                }
+            }));
+        })
+        .detach();
+    }
+
+    fn schedule_client_save(&mut self, cx: &mut Context<Self>) {
+        let generation = self.save_queue.next_debounce();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            drop(this.update(cx, |page, cx| {
+                if page.save_queue.is_current_debounce(generation) {
+                    page.persist_client_settings(cx);
+                }
+            }));
+        })
+        .detach();
+    }
+
+    fn choose_preset(&mut self, preset: EditorPreset, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.set_editor_preset(preset);
+        self.persist_client_settings(cx);
+        if preset == EditorPreset::Custom {
+            window.focus(self.focus.handle(SettingsField::CustomTemplate), cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_reduce_motion(&mut self, cx: &mut Context<Self>) {
+        let reduce = !self.model.reduce_motion();
+        self.model.set_reduce_motion(reduce);
+        cx.set_reduce_motion(reduce);
+        self.persist_client_settings(cx);
+        cx.notify();
+    }
+
+    fn add_root(&mut self, cx: &mut Context<Self>) {
+        if self.model.add_new_root() {
+            cx.notify();
+        }
+    }
+
+    fn remove_root(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.model.remove_search_root(index) {
+            cx.notify();
+        }
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let outcome = SettingsViewModel::fetch(client.as_ref()).await;
+            drop(tx.send(outcome));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                drop(this.update(cx, |page, cx| {
+                    page.busy = false;
+                    page.model
+                        .set_error("Daemon settings task stopped unexpectedly");
+                    Self::emit_toast("Daemon settings task stopped unexpectedly", true, cx);
+                    cx.notify();
+                }));
+                return;
+            };
+            drop(this.update(cx, |page, cx| {
+                page.busy = false;
+                match result {
+                    Ok(snapshot) => page.model.apply_snapshot(snapshot),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to load Daemon settings");
+                        page.model.set_error(err.to_string());
+                        Self::emit_toast(err.to_string(), true, cx);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn save_daemon(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            self.model.set_error("Daemon is not connected");
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        if !self.model.daemon_fields_dirty() {
+            self.model.set_notice("No changes to save");
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        let params = self.model.daemon_update_params();
+        let sent = self.model.draft();
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let outcome = client.settings_update(params).await;
+            drop(tx.send(outcome));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                drop(this.update(cx, |page, cx| {
+                    page.busy = false;
+                    page.model
+                        .set_error("settings.update task stopped unexpectedly");
+                    Self::emit_toast("settings.update task stopped unexpectedly", true, cx);
+                    cx.notify();
+                }));
+                return;
+            };
+            drop(this.update(cx, |page, cx| {
+                page.busy = false;
+                match result {
+                    Ok(settings) => page.model.apply_saved(&settings, &sent),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "settings.update failed");
+                        page.model.set_error(err.to_string());
+                        Self::emit_toast(err.to_string(), true, cx);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn restart_daemon(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            self.model.set_error("Daemon is not connected");
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let outcome = client.daemon_restart().await;
+            drop(tx.send(outcome));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                drop(this.update(cx, |page, cx| {
+                    page.busy = false;
+                    page.model
+                        .set_error("daemon.restart task stopped unexpectedly");
+                    Self::emit_toast("daemon.restart task stopped unexpectedly", true, cx);
+                    cx.notify();
+                }));
+                return;
+            };
+            drop(this.update(cx, |page, cx| {
+                page.busy = false;
+                match result {
+                    Ok(restart) => match page.model.apply_restart(&restart) {
+                        Ok(()) => cx.emit(SettingsEvent::RestartAccepted),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "daemon.restart was rejected");
+                            Self::emit_toast(err.to_string(), true, cx);
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(error = %err, "daemon.restart failed");
+                        page.model.set_error(err.to_string());
+                        Self::emit_toast(err.to_string(), true, cx);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    pub fn open_store_in_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.model.store_path().map(str::to_owned) else {
+            self.model.set_error("Store path is unavailable");
+            return;
+        };
+        let template = self.model.client_settings().local_template().to_owned();
+        let (tx, rx) = oneshot::channel();
+        let store_for_task = store.clone();
+        self.rt.spawn(async move {
+            let result = editor::launch(&template, &store_for_task, None, None);
+            drop(tx.send(result));
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match rx.await {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(_) => Err("editor launch task stopped unexpectedly".to_owned()),
+            };
+            drop(this.update(cx, |page, cx| {
+                match result {
+                    Ok(()) => Self::emit_toast(format!("Opened {store} in editor"), false, cx),
+                    Err(error) => {
+                        tracing::warn!(error, "failed to open Store in editor");
+                        page.model.set_error(error.clone());
+                        Self::emit_toast(error, true, cx);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn emit_toast(text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        cx.emit(SettingsEvent::Toast {
+            text: text.into(),
+            is_error,
+        });
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.focus.focused(window) else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        let changed = match key {
+            "escape" => {
+                window.blur(cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            "enter" => {
+                if field == SettingsField::SearchRoot {
+                    self.add_root(cx);
+                } else if field == SettingsField::CustomTemplate {
+                    self.persist_client_settings(cx);
+                } else {
+                    self.save_daemon(cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            "backspace" => {
+                self.model.backspace(field);
+                true
+            }
+            _ => event
+                .keystroke
+                .key_char
+                .as_deref()
+                .and_then(|text| text.chars().next())
+                .filter(|_| crate::ui::text_input::is_text_keystroke(&event.keystroke))
+                .map(|ch| {
+                    self.model.push_char(field, ch);
+                })
+                .is_some(),
+        };
+        if changed {
+            if field == SettingsField::CustomTemplate {
+                self.schedule_client_save(cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+}

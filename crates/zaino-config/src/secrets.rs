@@ -621,16 +621,17 @@ const SECRET_VALUE_PREFIXES: [&str; 33] = [
     "eyJ",
 ];
 
-fn has_known_secret_prefix(slice: &str) -> bool {
+const MAX_SECRET_TOKEN_BYTES: usize = 8 * 1024;
+
+fn has_known_secret_prefix(token: &str) -> bool {
     for prefix in SECRET_VALUE_PREFIXES {
-        if slice.starts_with(prefix) {
-            let token = extract_value_token(slice);
-            if token.len() >= 12
-                && !is_only_var_refs(&token[prefix.len()..])
-                && (prefix != "eyJ" || is_jwt_shape(token))
-            {
-                return true;
-            }
+        if token.starts_with(prefix)
+            && token.len() >= 12
+            && !is_only_var_refs(&token[prefix.len()..])
+            && (prefix != "eyJ"
+                || (token.bytes().take(256).any(|byte| byte == b'.') && is_jwt_shape(token)))
+        {
+            return true;
         }
     }
     false
@@ -645,12 +646,20 @@ pub fn is_secret_value_pattern(val: &str) -> bool {
         return true;
     }
 
+    let mut token_end = 0usize;
     for (idx, _) in val.char_indices() {
+        if idx >= token_end {
+            token_end = idx + extract_value_token(&val[idx..]).len();
+        }
         if !is_token_boundary(val, idx) {
             continue;
         }
         let slice = &val[idx..];
-        if has_known_secret_prefix(slice) {
+        let mut capped_end = token_end.min(idx + MAX_SECRET_TOKEN_BYTES);
+        while !val.is_char_boundary(capped_end) {
+            capped_end -= 1;
+        }
+        if has_known_secret_prefix(&val[idx..capped_end]) {
             return true;
         }
         if let Some(rest) = strip_auth_scheme_prefix(slice, "Bearer ")

@@ -15,7 +15,6 @@ use zaino_protocol::{ConfigCategoryKind, ConfigListParams, ConfigReadParams};
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonNotification};
-use crate::editor::EditorLauncher;
 use crate::model::agent_config::cache::{content_hash, parse_file};
 use crate::model::agent_config::frontmatter::FrontmatterView;
 use crate::model::agent_config::markdown::{InlineSpan, ListMarker, MarkdownBlock, MarkdownDoc};
@@ -31,7 +30,6 @@ pub struct AgentConfigFiles {
     model: FilesModel,
     client: Option<Arc<dyn DaemonClient>>,
     store_root: Option<PathBuf>,
-    editor: Option<EditorLauncher>,
     pixel_bar: Entity<PixelBar>,
     notify_client: Option<Arc<dyn DaemonClient>>,
     load_seq: u64,
@@ -52,7 +50,6 @@ impl AgentConfigFiles {
             model: FilesModel::new(),
             client: None,
             store_root: None,
-            editor: EditorLauncher::from_env(),
             pixel_bar: cx.new(|_| PixelBar::new(reduce_motion)),
             notify_client: None,
             load_seq: 0,
@@ -321,20 +318,12 @@ impl AgentConfigFiles {
             cx.notify();
             return;
         };
-        let editor = self.editor.clone().or_else(EditorLauncher::from_env);
-        let Some(editor) = editor else {
-            self.model
-                .fail_action("No external editor configured; set VISUAL or EDITOR");
-            cx.notify();
-            return;
-        };
-        self.editor = Some(editor.clone());
         let path = store_root.join(&row.path);
-        match editor.open(&path) {
+        match open_in_editor(&path, None) {
             Ok(()) => self
                 .model
                 .finish_action(format!("Opened {}", path.display())),
-            Err(err) => self.model.fail_action(err.to_string()),
+            Err(err) => self.model.fail_action(err),
         }
         cx.notify();
     }
@@ -973,6 +962,18 @@ fn render_inline(
 fn is_allowed_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+/// Thin seam for "Open in editor". #70 owns `crate::editor` and swaps this body at merge.
+pub(crate) fn open_in_editor(path: &std::path::Path, _line: Option<u32>) -> Result<(), String> {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .map_err(|_| "no external editor configured; set VISUAL or EDITOR".to_owned())?;
+    std::process::Command::new(editor.trim())
+        .arg(path)
+        .spawn()
+        .map(drop)
+        .map_err(|err| format!("failed to open `{}`: {err}", path.display()))
 }
 
 fn section_label(label: &'static str) -> gpui::Div {

@@ -501,7 +501,7 @@ fn import_file_into_store(
         }
     }
     let store_path = written
-        .first()
+        .last()
         .cloned()
         .or_else(|| removed.first().cloned())
         .or(expected)

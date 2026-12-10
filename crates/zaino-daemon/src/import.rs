@@ -27,6 +27,20 @@ use structured::{
 
 pub(crate) const MAX_STORE_FILE_BYTES: u64 = zaino_protocol::MAX_FRAME_SIZE_BYTES as u64;
 
+pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let file = fs::File::open(path)?;
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        Ok(None)
+    } else {
+        Ok(Some(bytes))
+    }
+}
+
 /// Candidate secret value detected in a native structured config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretCandidate {
@@ -348,10 +362,16 @@ pub fn import_path(
     if !abs_path.is_file() {
         return Err(ImportError::MissingSourceFile { path: abs_path });
     }
-    let source_bytes = fs::read(&abs_path).map_err(|source| ImportError::ReadFile {
-        path: abs_path.clone(),
-        source,
-    })?;
+    let source_bytes =
+        match read_bounded_bytes(&abs_path, MAX_STORE_FILE_BYTES).map_err(|source| {
+            ImportError::ReadFile {
+                path: abs_path.clone(),
+                source,
+            }
+        })? {
+            Some(bytes) => bytes,
+            None => vec![0u8; zaino_protocol::MAX_FRAME_SIZE_BYTES + 1],
+        };
     import_path_with_source(
         paths,
         ImportSource {

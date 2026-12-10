@@ -13,8 +13,9 @@ use zaino_config::{
 use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
 
 use super::{
-    ImportError, ImportReport, OverwriteMode, ReplacedSecret, SecretCandidate, SecretDecision,
-    SecretPrompter, SkippedSecret, write_store_file,
+    ImportError, ImportReport, MAX_STORE_FILE_BYTES, OverwriteMode, ReplacedSecret,
+    SecretCandidate, SecretDecision, SecretPrompter, SkippedSecret, read_bounded_bytes,
+    write_store_file,
 };
 pub(super) use skills::import_single_skill_file;
 use skills::import_skills;
@@ -387,9 +388,21 @@ pub(super) fn read_optional_utf8(path: &Path) -> Result<Option<String>, ImportEr
 }
 
 pub(super) fn read_utf8(path: &Path) -> Result<String, ImportError> {
-    fs::read_to_string(path).map_err(|source| ImportError::ReadFile {
+    const MAX_MARKDOWN_READ_BYTES: u64 = MAX_STORE_FILE_BYTES * 2;
+    let bytes = read_bounded_bytes(path, MAX_MARKDOWN_READ_BYTES)
+        .map_err(|source| ImportError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .ok_or_else(|| ImportError::ReadFile {
+            path: path.to_path_buf(),
+            source: std::io::Error::other(format!(
+                "file exceeds maximum size of {MAX_MARKDOWN_READ_BYTES} bytes"
+            )),
+        })?;
+    String::from_utf8(bytes).map_err(|err| ImportError::ReadFile {
         path: path.to_path_buf(),
-        source,
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
     })
 }
 

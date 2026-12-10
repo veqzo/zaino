@@ -8,7 +8,7 @@ use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_mar
 
 use super::super::{
     ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, OverwriteMode, SecretPrompter,
-    write_store_file,
+    read_bounded_bytes, write_store_file,
 };
 use super::{
     is_pem_body_line, is_pem_header_line, read_utf8, sanitize_markdown_secrets,
@@ -182,10 +182,18 @@ fn sanitize_skill_support_file(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<Option<Vec<u8>>, ImportError> {
-    let bytes = fs::read(path).map_err(|source| ImportError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let Some(bytes) =
+        read_bounded_bytes(path, MAX_STORE_FILE_BYTES).map_err(|source| ImportError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?
+    else {
+        report.warnings.push(format!(
+            "skipped oversized skill support file: {}",
+            path.display()
+        ));
+        return Ok(None);
+    };
     sanitize_skill_support_bytes(path, &bytes, prompter, report)
 }
 
@@ -292,17 +300,27 @@ fn write_skill_dir(
             ));
             continue;
         }
-        if meta.len() > MAX_STORE_FILE_BYTES {
-            report.warnings.push(format!(
-                "skipped oversized file in skill directory: {}",
-                src_file.display()
-            ));
-            continue;
-        }
         let dest_file = dest_dir.join(rel);
         if rel == Path::new("SKILL.md") {
-            let raw =
-                sanitize_markdown_secrets(&src_file, &read_utf8(&src_file)?, prompter, report)?;
+            let Some(skill_bytes) =
+                read_bounded_bytes(&src_file, MAX_STORE_FILE_BYTES).map_err(|source| {
+                    ImportError::ReadFile {
+                        path: src_file.clone(),
+                        source,
+                    }
+                })?
+            else {
+                report.warnings.push(format!(
+                    "skipped oversized file in skill directory: {}",
+                    src_file.display()
+                ));
+                continue;
+            };
+            let raw_text = String::from_utf8(skill_bytes).map_err(|err| ImportError::ReadFile {
+                path: src_file.clone(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+            })?;
+            let raw = sanitize_markdown_secrets(&src_file, &raw_text, prompter, report)?;
             let converted = convert_markdown_for_store(
                 &raw,
                 MarkdownImportOptions {

@@ -120,6 +120,8 @@ pub enum EffectiveState {
 /// Confirmation shown when an import would overwrite an existing Store file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportConfirmation {
+    /// Model generation when the import request started.
+    pub generation: u64,
     /// Native source path to import again with `overwrite: true`.
     pub source_path: String,
     /// Store-relative paths that would change.
@@ -573,20 +575,28 @@ impl EffectiveModel {
     }
 
     /// Records an import that needs overwrite confirmation.
+    ///
+    /// A reply for an older generation is ignored.
     pub fn fail_import_destination_exists(
         &mut self,
+        generation: u64,
         source_path: impl Into<String>,
         store_paths: Vec<String>,
-    ) {
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
         self.action = EffectiveActionState {
             busy: false,
             message: None,
             error: Some("Store destination already exists".to_owned()),
             pending_import: Some(ImportConfirmation {
+                generation,
                 source_path: source_path.into(),
                 store_paths,
             }),
         };
+        true
     }
 
     /// Returns the pending overwrite confirmation.
@@ -604,6 +614,9 @@ impl EffectiveModel {
     /// Takes the pending import and returns overwrite parameters for a resend.
     pub fn request_overwrite_import(&mut self) -> Option<ConfigImportFileParams> {
         let pending = self.action.pending_import.take()?;
+        if pending.generation != self.generation {
+            return None;
+        }
         self.action.error = None;
         self.action.message = None;
         Some(ConfigImportFileParams {
@@ -1179,15 +1192,19 @@ mod tests {
     #[test]
     fn destination_exists_import_requests_overwrite_and_can_be_cancelled() {
         let mut model = EffectiveModel::new();
-        model.fail_import_destination_exists(
+        model.set_dir("/home/me/site");
+        let generation = model.generation();
+        assert!(model.fail_import_destination_exists(
+            generation,
             "/home/me/site/.claude/settings.json",
             vec![
                 "settings.toml".to_owned(),
                 "policies/imported.toml".to_owned(),
             ],
-        );
+        ));
 
         let pending = model.pending_import().expect("pending import");
+        assert_eq!(pending.generation, generation);
         assert_eq!(pending.source_path, "/home/me/site/.claude/settings.json");
         assert_eq!(pending.store_paths.len(), 2);
         assert!(!model.action().busy);
@@ -1202,13 +1219,31 @@ mod tests {
     #[test]
     fn cancelling_an_overwrite_import_clears_the_prompt() {
         let mut model = EffectiveModel::new();
-        model.fail_import_destination_exists(
+        model.set_dir("/home/me/site");
+        let generation = model.generation();
+        assert!(model.fail_import_destination_exists(
+            generation,
             "/home/me/site/.claude/settings.json",
             vec!["settings.toml".to_owned()],
-        );
+        ));
         model.cancel_pending_import();
         assert!(model.pending_import().is_none());
         assert!(model.action().error.is_none());
+    }
+
+    #[test]
+    fn stale_destination_exists_replies_are_dropped() {
+        let mut model = EffectiveModel::new();
+        model.set_dir("/home/me/site");
+        let generation = model.generation();
+        model.set_harness(HarnessKind::Agy);
+
+        assert!(!model.fail_import_destination_exists(
+            generation,
+            "/home/me/site/.claude/settings.json",
+            vec!["settings.toml".to_owned()],
+        ));
+        assert!(model.pending_import().is_none());
     }
 
     #[test]

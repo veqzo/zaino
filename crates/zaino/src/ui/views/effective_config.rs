@@ -335,6 +335,7 @@ impl EffectiveConfigView {
             return;
         };
         let source_path = params.source_path.clone();
+        let generation = self.model.generation();
         self.model.begin_action();
         cx.notify();
         let task = self
@@ -345,14 +346,21 @@ impl EffectiveConfigView {
             drop(this.update(cx, |view, cx| {
                 match outcome {
                     Ok(Ok(result)) => {
-                        view.model
-                            .finish_action(format!("Imported into {}", result.store_path));
+                        let message = if result.bytes_written == 0 {
+                            "Already up to date".to_owned()
+                        } else {
+                            format!("Imported into {}", result.store_path)
+                        };
+                        view.model.finish_action(message);
                         view.compute(cx);
                     }
                     Ok(Err(err)) => {
                         if let Some(store_paths) = import_destination_exists(&err) {
-                            view.model
-                                .fail_import_destination_exists(source_path.clone(), store_paths);
+                            let _ = view.model.fail_import_destination_exists(
+                                generation,
+                                source_path.clone(),
+                                store_paths,
+                            );
                         } else {
                             view.model.fail_action(err.to_string());
                         }
@@ -889,13 +897,12 @@ impl EffectiveConfigView {
         if let Some(notice) = self.model.role_notice() {
             column = column.child(notice_card(notice.to_owned()));
         }
-        if let Some(error) = self.model.action().error.as_deref() {
+        if self.model.pending_import().is_some() {
+            column = column.child(self.render_import_confirm(cx));
+        } else if let Some(error) = self.model.action().error.as_deref() {
             column = column.child(feedback_line(error, colors::DANGER));
         } else if let Some(message) = self.model.action().message.as_deref() {
             column = column.child(feedback_line(message, colors::SUCCESS));
-        }
-        if self.model.pending_import().is_some() {
-            column = column.child(self.render_import_confirm(cx));
         }
         column = column.child(self.render_summary());
 

@@ -233,7 +233,8 @@ impl SettingsPage {
                     "settings-new-root",
                     self.model.new_root(),
                     "Add a search root…",
-                    self.focus.handle(SettingsField::SearchRoot),
+                    SettingsField::SearchRoot,
+                    &self.focus,
                     window,
                     cx,
                 ))
@@ -376,7 +377,8 @@ impl SettingsPage {
                 id,
                 value,
                 placeholder,
-                self.focus.handle(field),
+                field,
+                &self.focus,
                 window,
                 cx,
             ))
@@ -428,22 +430,22 @@ fn text_field(
     id: &'static str,
     value: &str,
     placeholder: &'static str,
-    focus: &FocusHandle,
+    field: SettingsField,
+    focus: &super::SettingsFocus,
     window: &Window,
     cx: &mut Context<SettingsPage>,
 ) -> impl IntoElement {
+    let focus = focus.handle(field);
     let focused = focus.is_focused(window);
     let handle = focus.clone();
-    let shown = if value.is_empty() {
-        placeholder.to_owned()
-    } else {
-        value.to_owned()
-    };
-    let color = if value.is_empty() {
-        colors::TEXT_MUTED
-    } else {
-        colors::TEXT
-    };
+    let content = crate::ui::text_input::field_content(
+        value,
+        placeholder,
+        focus,
+        window,
+        cx,
+        cx.listener(move |view, text: &str, _, cx| view.insert_text(field, text, cx)),
+    );
     div()
         .id(id)
         .track_focus(focus)
@@ -459,10 +461,10 @@ fn text_field(
         })
         .bg(colors::BG_INPUT.to_hsla())
         .text_size(px(12.0))
-        .text_color(color.to_hsla())
+        .cursor_text()
         .on_click(cx.listener(move |_this, _, window, cx| {
             window.focus(&handle, cx);
             cx.notify();
         }))
-        .child(shown)
+        .child(content)
 }

@@ -30,7 +30,7 @@ use crate::ui::segmented::{
     SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, StackedBar, highlight_overlay,
     segment_fractions,
 };
-use crate::ui::text_input::is_text_keystroke;
+use crate::ui::text_input::{field_content, text_from_key_down};
 
 const HARNESS_WIDTHS: [f32; 2] = [104.0, 68.0];
 
@@ -405,13 +405,7 @@ impl EffectiveConfigView {
             && key == "v"
         {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
-                if !cleaned.is_empty() {
-                    let dir = format!("{}{}", self.model.dir(), cleaned);
-                    self.model.set_dir(dir);
-                    self.model.open_suggestions();
-                    cx.notify();
-                }
+                self.insert_directory_text(&text, cx);
             }
             cx.stop_propagation();
             return;
@@ -466,20 +460,22 @@ impl EffectiveConfigView {
                 cx.notify();
             }
             _ => {
-                if let Some(text) = event
-                    .keystroke
-                    .key_char
-                    .as_deref()
-                    .filter(|_| is_text_keystroke(&event.keystroke))
-                {
-                    let dir = format!("{}{}", self.model.dir(), text);
-                    self.model.set_dir(dir);
-                    self.model.open_suggestions();
+                if let Some(text) = text_from_key_down(&event.keystroke) {
+                    self.insert_directory_text(text, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }
         }
+    }
+
+    fn insert_directory_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        self.model.set_dir(format!("{}{}", self.model.dir(), text));
+        self.model.open_suggestions();
+        cx.notify();
     }
 
     fn handle_view_key_down(
@@ -517,10 +513,14 @@ impl EffectiveConfigView {
 
     fn render_directory_field(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let focused = self.dir_focus.is_focused(window);
-        let value = self.model.dir().to_owned();
-        let empty = value.is_empty();
-        let placeholder = "Pick a directory…";
-        let shown = if empty { placeholder.to_owned() } else { value };
+        let input = field_content(
+            self.model.dir(),
+            "Pick a directory…",
+            &self.dir_focus,
+            window,
+            cx,
+            cx.listener(|view, text: &str, _, cx| view.insert_directory_text(text, cx)),
+        );
         div()
             .id("effective-directory")
             .track_focus(&self.dir_focus)
@@ -540,22 +540,14 @@ impl EffectiveConfigView {
             .bg(colors::BG_INPUT.to_hsla())
             .font_family(self.fonts.mono.clone())
             .text_size(px(12.0))
-            .text_color(if empty {
-                colors::TEXT_MUTED.to_hsla()
-            } else {
-                colors::TEXT.to_hsla()
-            })
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis_start()
-            .cursor_pointer()
+            .cursor_text()
             .on_click(cx.listener(|view, _, window, cx| {
                 window.focus(&view.dir_focus, cx);
                 view.model.open_suggestions();
                 cx.notify();
             }))
             .on_key_down(cx.listener(Self::handle_dir_key_down))
-            .child(shown)
+            .child(input)
             .into_any_element()
     }
 

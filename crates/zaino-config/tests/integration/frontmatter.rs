@@ -1,5 +1,6 @@
 use zaino_config::{
     FrontmatterError, MachineName, estimate_tokens, extract_first_h1, parse_markdown_document,
+    splice_markdown_body,
 };
 
 #[test]
@@ -110,6 +111,42 @@ fn empty_routing_list_matches_nothing_and_omits_empty_frontmatter_on_render() {
     assert!(stripped.is_empty());
     let rendered = stripped.render_markdown(&doc.body).expect("render body");
     assert_eq!(rendered, "# Nobody\n");
+}
+
+#[test]
+fn splice_markdown_body_keeps_frontmatter_bytes_and_leading_blank_lines() {
+    let raw = "\
+---
+# keep this comment
+harnesses: [claude] # flow style survives
+---
+
+# Old
+Body.
+";
+    let spliced = splice_markdown_body(raw, "# New\nBody.\n").expect("splice body");
+    assert_eq!(
+        spliced,
+        "\
+---
+# keep this comment
+harnesses: [claude] # flow style survives
+---
+
+# New
+Body.
+"
+    );
+}
+
+#[test]
+fn splice_markdown_body_keeps_crlf_and_missing_final_newline() {
+    let raw = "---\r\nharnesses: [claude]\r\n---\r\n\r\n# Old\r\nBody.";
+    let spliced = splice_markdown_body(raw, "# New\nBody.\n").expect("splice CRLF body");
+    assert_eq!(
+        spliced,
+        "---\r\nharnesses: [claude]\r\n---\r\n\r\n# New\r\nBody."
+    );
 }
 
 #[test]

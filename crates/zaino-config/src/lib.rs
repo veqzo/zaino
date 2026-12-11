@@ -19,7 +19,7 @@ pub use conditionals::{
 pub use dotenv::{DotenvError, parse_dotenv};
 pub use frontmatter::{
     Frontmatter, FrontmatterError, MarkdownDocument, ROUTING_KEYS, RoutingFilter, estimate_tokens,
-    extract_first_h1, parse_markdown_document,
+    extract_first_h1, parse_markdown_document, splice_markdown_body,
 };
 pub use machine::{
     LocalSettings, LocalSettingsError, MachineName, MachineNameError, MachineSource,

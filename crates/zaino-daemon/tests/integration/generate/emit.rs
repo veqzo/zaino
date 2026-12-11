@@ -1,7 +1,7 @@
 use std::fs;
 
 use tempfile::TempDir;
-use zaino_daemon::{ENV_MACHINE, ENV_ROLE};
+use zaino_daemon::ENV_MACHINE;
 
 use super::{daemon_cmd, stderr_text, stdout_text, write_store_file};
 

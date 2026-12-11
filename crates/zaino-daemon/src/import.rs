@@ -561,7 +561,7 @@ pub(crate) fn import_path_with_source_and_machine(
                 store_root,
                 source,
                 &store_root.join("rules").join("claude.md"),
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: true,
                     tag_claude_only: false,
@@ -580,7 +580,7 @@ pub(crate) fn import_path_with_source_and_machine(
                 store_root,
                 source,
                 &store_root.join("rules").join("agents.md"),
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Agy,
                     is_root: true,
                     tag_claude_only: false,
@@ -653,7 +653,7 @@ pub(crate) fn import_path_with_source_and_machine(
                 store_root,
                 source,
                 &store_root.join("commands").join(file_name),
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: false,
                     tag_claude_only: true,
@@ -672,7 +672,7 @@ pub(crate) fn import_path_with_source_and_machine(
                 store_root,
                 source,
                 &store_root.join("agents").join(file_name),
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: false,
                     tag_claude_only: true,
@@ -712,6 +712,10 @@ pub(crate) fn import_path_with_source_and_machine(
     Ok(report)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-file rule import needs the resolved target, Adopt state, and report state"
+)]
 fn import_topic_rule(
     paths: &DaemonPaths,
     store_root: &Path,
@@ -758,7 +762,7 @@ fn import_topic_rule(
         }
     };
     import_single_markdown(
-        store_root, source, &target, opts, true, true, adopt, prompter, report,
+        store_root, source, &target, &opts, true, true, adopt, prompter, report,
     )
 }
 
@@ -790,11 +794,11 @@ fn ensure_variant_target_allowed(
             source,
         })?
         .or_else(|| {
-        target
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(str::to_owned)
-    });
+            target
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_owned)
+        });
     if existing_name.as_deref() != Some(native_name) {
         return Err(ImportError::VariantTargetConflict {
             native_path: source.to_path_buf(),
@@ -805,6 +809,10 @@ fn ensure_variant_target_allowed(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-file skill import needs the resolved target, Adopt state, and report state"
+)]
 fn import_skill_file(
     paths: &DaemonPaths,
     source: ImportSource<'_>,
@@ -980,7 +988,7 @@ fn import_single_markdown(
     store_root: &Path,
     source: ImportSource<'_>,
     dest_path: &Path,
-    opts: MarkdownImportOptions,
+    opts: &MarkdownImportOptions,
     is_rule: bool,
     preserve_routing: bool,
     adopt: AdoptContext<'_>,
@@ -1020,12 +1028,12 @@ pub(super) fn merge_or_convert_markdown_for_store(
     store_root: &Path,
     dest_path: &Path,
     raw: &str,
-    opts: MarkdownImportOptions,
+    opts: &MarkdownImportOptions,
     is_rule: bool,
     adopt: AdoptContext<'_>,
 ) -> Result<String, ImportError> {
     let Some(tracked_sources) = adopt.tracked_sources else {
-        return convert_markdown(native_path, raw, &opts);
+        return convert_markdown(native_path, raw, opts);
     };
     let dest_rel = dest_path
         .strip_prefix(store_root)
@@ -1045,13 +1053,12 @@ pub(super) fn merge_or_convert_markdown_for_store(
     }
     match fs::read_to_string(dest_path) {
         Ok(existing_store_raw) => {
-            let existing_doc =
-                parse_markdown_document(&existing_store_raw).map_err(|source| {
-                    ImportError::Markdown {
-                        path: dest_path.to_path_buf(),
-                        source,
-                    }
-                })?;
+            let existing_doc = parse_markdown_document(&existing_store_raw).map_err(|source| {
+                ImportError::Markdown {
+                    path: dest_path.to_path_buf(),
+                    source,
+                }
+            })?;
             let edited_doc =
                 parse_markdown_document(raw).map_err(|source| ImportError::Markdown {
                     path: native_path.to_path_buf(),
@@ -1063,7 +1070,7 @@ pub(super) fn merge_or_convert_markdown_for_store(
                 machine: adopt.machine,
             };
             let expected =
-                expected_store_frontmatter(&existing_doc, dest_path, &opts, is_rule, &cond_ctx)?;
+                expected_store_frontmatter(&existing_doc, dest_path, opts, is_rule, &cond_ctx)?;
             if edited_doc.frontmatter != expected {
                 return Err(ImportError::UnmappableAdopt {
                     native_path: native_path.to_path_buf(),
@@ -1088,7 +1095,7 @@ pub(super) fn merge_or_convert_markdown_for_store(
             })
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            convert_markdown(native_path, raw, &opts)
+            convert_markdown(native_path, raw, opts)
         }
         Err(source) => Err(ImportError::ReadFile {
             path: dest_path.to_path_buf(),
@@ -1178,7 +1185,7 @@ fn import_unclassified_markdown(
         store_root,
         source,
         &store_root.join("rules").join(file_name),
-        MarkdownImportOptions {
+        &MarkdownImportOptions {
             harness: Harness::Claude,
             is_root: false,
             tag_claude_only: false,

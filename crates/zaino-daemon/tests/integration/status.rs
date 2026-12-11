@@ -858,6 +858,7 @@ fn project_skill_override_uses_the_native_directory_name() {
             dir: &proj_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,

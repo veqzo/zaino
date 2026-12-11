@@ -180,7 +180,7 @@ pub(in super::super) fn import_single_skill_file(
             store_root,
             &target,
             &raw,
-            opts,
+            &opts,
             false,
             adopt,
         )?;

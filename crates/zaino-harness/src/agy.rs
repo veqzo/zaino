@@ -123,9 +123,7 @@ pub(crate) fn plan(
         &md_store.skills,
         &cond_ctx,
         &root.join("skills"),
-        |skill| {
-            selects_skill(ctx, Harness::Agy, skill) && skill.agy_generate_included()
-        },
+        |skill| selects_skill(ctx, Harness::Agy, skill) && skill.agy_generate_included(),
     )?);
 
     // Phase 1 `agy` skips Store `commands/`, `agents/`, and global `policies/` without error.
@@ -481,8 +479,15 @@ pub(crate) fn rule_native_frontmatter(
     rule_name: &str,
     body: &str,
 ) -> Frontmatter {
-    let base_fm = frontmatter
-        .without_keys(&["harnesses", "roles", "machines", "root", "paths", "trigger", "native_name"]);
+    let base_fm = frontmatter.without_keys(&[
+        "harnesses",
+        "roles",
+        "machines",
+        "root",
+        "paths",
+        "trigger",
+        "native_name",
+    ]);
 
     match paths {
         Some(globs) if !globs.is_empty() => {

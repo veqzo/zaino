@@ -994,6 +994,7 @@ fn agy_variant_import_sets_native_name_and_generate_overwrites_without_unmanaged
                 cc.join("rules/coding-style.md"),
                 cc.join("skills/paseo-advisor/SKILL.md"),
             ],
+            role: None,
         },
     )
     .expect("generate --overwrite");
@@ -1026,6 +1027,7 @@ fn agy_variant_import_sets_native_name_and_generate_overwrites_without_unmanaged
             dir: tmp.path(),
             harness: Harness::Agy,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &NoopMcpProber,
@@ -1236,6 +1238,7 @@ fn single_file_import_prefers_the_manifest_store_source_for_a_variant() {
                 home.join(".gemini/config/rules/coding-style.md"),
                 cc.join("rules/coding-style.md"),
             ],
+            role: None,
         },
     )
     .expect("generate");
@@ -1316,6 +1319,7 @@ fn reimporting_a_generated_skill_support_file_updates_the_existing_store_file() 
         &machine,
         &GenerateOptions {
             overwrite: vec![native_skill.clone(), native_support.clone()],
+            role: None,
         },
     )
     .expect("generate");
@@ -1365,6 +1369,7 @@ fn stale_manifest_does_not_override_the_store_variant_on_single_file_import() {
         &machine,
         &GenerateOptions {
             overwrite: vec![native_claude.clone(), native_agy.clone()],
+            role: None,
         },
     )
     .expect("generate");
@@ -1523,6 +1528,7 @@ fn single_file_reimport_keeps_an_existing_item_without_a_harness_tag() {
         &machine,
         &GenerateOptions {
             overwrite: vec![claude_native.clone(), agy_native.clone()],
+            role: None,
         },
     )
     .expect("initial generate");
@@ -1553,6 +1559,7 @@ fn single_file_reimport_keeps_an_existing_item_without_a_harness_tag() {
         &machine,
         &GenerateOptions {
             overwrite: vec![claude_native.clone(), agy_native.clone()],
+            role: None,
         },
     )
     .expect("regenerate");

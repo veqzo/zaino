@@ -2855,6 +2855,7 @@ async fn config_import_file_reimports_a_generated_skill_support_file_without_nes
         &machine,
         &zaino_daemon::GenerateOptions {
             overwrite: vec![claude_skill.clone(), agy_skill.clone(), support.clone()],
+            role: None,
         },
     )
     .expect("generate");

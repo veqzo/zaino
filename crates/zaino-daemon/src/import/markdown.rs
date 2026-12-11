@@ -17,8 +17,8 @@ use super::{
     SecretCandidate, SecretDecision, SecretPrompter, SkippedSecret, convert_markdown,
     read_bounded_bytes, write_store_file,
 };
-use skills::import_skills;
 pub(super) use skills::import_single_skill_file;
+use skills::import_skills;
 
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
 const PEM_END_PREFIX: &str = "-----END ";
@@ -469,9 +469,9 @@ pub(super) fn preserve_existing_routing(
     if let Some(name) = native_name.as_deref() {
         frontmatter = frontmatter.with_string("native_name", name);
     }
-    Ok(frontmatter
+    frontmatter
         .render_markdown(&doc.body)
-        .map_err(&markdown_error)?)
+        .map_err(&markdown_error)
 }
 
 fn collect_md_files(dir: &Path) -> Result<BTreeMap<String, PathBuf>, ImportError> {

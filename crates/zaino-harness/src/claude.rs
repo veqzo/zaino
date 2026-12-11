@@ -18,6 +18,7 @@ use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_f
 use crate::mcp::{
     McpJsonFormat, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry, mcp_to_json,
 };
+use crate::plan::{selects_hook, selects_mcp, selects_rule, selects_skill};
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
     Harness, HarnessGenerationError, PatchCarryover, PlannedJsonPatch, SectionCarryover,
@@ -74,28 +75,23 @@ pub(crate) fn plan(
     let md_store = &ctx.store.markdown;
     let cond_ctx = ConditionContext {
         harness: Some(Harness::Claude.as_str()),
-        role: None,
+        role: ctx.role.map(|role| role.id.as_str()),
         machine: Some(ctx.machine.as_str()),
     };
 
     if let Some(root_file) = plan_root_rules(
         Harness::Claude,
         &md_store.rules,
-        ctx.machine,
         &cond_ctx,
         root.join("CLAUDE.md"),
+        |rule| selects_rule(ctx, Harness::Claude, rule),
     )? {
         plan.files.push(root_file);
     }
 
     let rules_dir = root.join("rules");
     for rule in &md_store.rules {
-        if rule.is_root
-            || !rule
-                .doc
-                .routing
-                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
-        {
+        if rule.is_root || !selects_rule(ctx, Harness::Claude, rule) {
             continue;
         }
         let body = evaluate_body(&rule.store_path, &rule.doc.body, &cond_ctx)?;
@@ -118,12 +114,7 @@ pub(crate) fn plan(
         &md_store.skills,
         &cond_ctx,
         &root.join("skills"),
-        |skill| {
-            skill
-                .doc
-                .routing
-                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
-        },
+        |skill| selects_skill(ctx, Harness::Claude, skill),
     )?);
 
     let commands_dir = root.join("commands");
@@ -180,11 +171,7 @@ fn plan_mcp(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
     let mut failed_servers = BTreeMap::new();
 
     for server in &ctx.store.structured.mcp_servers {
-        if !server.enabled
-            || !server
-                .routing
-                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
-        {
+        if !selects_mcp(ctx, Harness::Claude, server) {
             continue;
         }
         match expand_mcp_entry(
@@ -275,10 +262,11 @@ fn plan_settings_json(
         },
     };
 
-    if let Some(policy_id) = resolved_settings
-        .as_ref()
-        .and_then(|s| s.default_policy.as_ref())
-    {
+    if let Some(policy_id) = ctx.role.and_then(|role| role.policy.as_ref()).or_else(|| {
+        resolved_settings
+            .as_ref()
+            .and_then(|s| s.default_policy.as_ref())
+    }) {
         let policy = ctx
             .store
             .structured
@@ -479,11 +467,7 @@ fn plan_claude_hooks(
     let mut failed_hooks = BTreeMap::new();
 
     for hook in &ctx.store.structured.hooks {
-        if !hook.enabled
-            || !hook
-                .routing
-                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
-        {
+        if !selects_hook(ctx, Harness::Claude, hook) {
             continue;
         }
         if is_legacy_sync_hook(hook) {

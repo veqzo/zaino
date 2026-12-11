@@ -11,7 +11,7 @@ use zaino_config::{
 use zaino_harness::FilePermissions;
 
 use crate::generate::atomic_write::write_bytes_atomic_nofollow;
-use crate::paths::{DaemonPaths, ENV_MACHINE, create_private_dir_all};
+use crate::paths::{DaemonPaths, ENV_MACHINE, ENV_ROLE, create_private_dir_all};
 
 /// Errors produced when loading, saving, or resolving Machine identity.
 #[derive(Debug, Error)]
@@ -27,6 +27,9 @@ pub enum MachineIdentityError {
     /// `ZAINO_MACHINE` contained non-UTF-8 bytes.
     #[error("ZAINO_MACHINE contains non-UTF-8 characters")]
     NonUnicodeEnvMachine,
+    /// `ZAINO_ROLE` contained non-UTF-8 bytes.
+    #[error("ZAINO_ROLE contains non-UTF-8 characters")]
+    NonUnicodeEnvRole,
     /// Reading persisted local settings failed.
     #[error("failed to read local settings `{path}`: {source}")]
     ReadSettings {
@@ -123,6 +126,24 @@ pub fn read_env_machine() -> Result<Option<String>, MachineIdentityError> {
             .map(Some)
             .map_err(|_| MachineIdentityError::NonUnicodeEnvMachine),
     }
+}
+
+/// Resolves the active Machine Role, giving `ZAINO_ROLE` precedence over local settings.
+///
+/// An empty `ZAINO_ROLE` means unset and suppresses the persisted Role.
+pub fn resolve_machine_role(paths: &DaemonPaths) -> Result<Option<String>, MachineIdentityError> {
+    if let Some(raw) = match std::env::var_os(ENV_ROLE) {
+        None => None,
+        Some(val) => Some(
+            val.into_string()
+                .map_err(|_| MachineIdentityError::NonUnicodeEnvRole)?,
+        ),
+    } {
+        let trimmed = raw.trim();
+        return Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+    }
+
+    Ok(load_local_settings(paths)?.and_then(|settings| settings.role))
 }
 
 /// Machine-local workspace directory preferences persisted outside `~/.zaino`.

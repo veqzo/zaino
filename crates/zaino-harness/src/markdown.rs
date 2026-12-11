@@ -3,8 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use zaino_config::{
-    ConditionContext, Frontmatter, MachineName, RuleEntry, SkillEntry, estimate_tokens,
-    evaluate_conditionals,
+    ConditionContext, Frontmatter, RuleEntry, SkillEntry, estimate_tokens, evaluate_conditionals,
 };
 
 use crate::{FilePermissions, Harness, HarnessGenerationError, PlannedFile};
@@ -45,23 +44,21 @@ pub(crate) fn render_with_frontmatter(
     })
 }
 
-pub(crate) fn plan_root_rules(
+pub(crate) fn plan_root_rules<F>(
     harness: Harness,
     rules: &[RuleEntry],
-    machine: &MachineName,
     ctx: &ConditionContext<'_>,
     target_path: PathBuf,
-) -> Result<Option<PlannedFile>, HarnessGenerationError> {
+    include: F,
+) -> Result<Option<PlannedFile>, HarnessGenerationError>
+where
+    F: Fn(&RuleEntry) -> bool,
+{
     let mut chunks = Vec::new();
     let mut sources = Vec::new();
 
     for rule in rules {
-        if !rule.is_root
-            || !rule
-                .doc
-                .routing
-                .matches_default_generate(harness.as_str(), machine)
-        {
+        if !rule.is_root || !include(rule) {
             continue;
         }
         let evaluated = evaluate_body(&rule.store_path, &rule.doc.body, ctx)?;

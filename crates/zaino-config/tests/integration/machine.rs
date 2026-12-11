@@ -69,6 +69,7 @@ fn local_settings_toml_round_trips_with_and_without_remote() {
     let with_remote = LocalSettings {
         machine: MachineName::new("workstation").expect("valid machine"),
         remote: Some("git@github.com:veqzo/store.git".to_owned()),
+        role: None,
     };
     let encoded = with_remote.to_toml_string().expect("serialize settings");
     let decoded = LocalSettings::from_toml_str(&encoded).expect("deserialize settings");
@@ -77,6 +78,7 @@ fn local_settings_toml_round_trips_with_and_without_remote() {
     let without_remote = LocalSettings {
         machine: MachineName::new("vps").expect("valid machine"),
         remote: None,
+        role: None,
     };
     let encoded_minimal = without_remote
         .to_toml_string()

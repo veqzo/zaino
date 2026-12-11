@@ -15,7 +15,7 @@ use zaino_harness::Harness;
 use crate::generate::{GenerateError, GenerateOptions, GenerateReport, run_generate_with_options};
 use crate::identity::{
     MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
-    save_local_settings,
+    resolve_machine_role, save_local_settings,
 };
 use crate::import::{
     ImportError, NonInteractiveSecretPrompter, TerminalSecretPrompter, import_path,
@@ -50,6 +50,9 @@ enum Command {
         /// Optional git remote URL for Store synchronization.
         #[arg(long)]
         remote: Option<String>,
+        /// Optional Machine Role used by `generate` (overridden by `ZAINO_ROLE`).
+        #[arg(long)]
+        role: Option<String>,
     },
     /// Generate native Harness Agent config from the Store.
     Generate {
@@ -222,7 +225,11 @@ where
     };
 
     match cli.command {
-        Command::Init { machine, remote } => run_init(&machine, remote.as_deref(), out),
+        Command::Init {
+            machine,
+            remote,
+            role,
+        } => run_init(&machine, remote.as_deref(), role.as_deref(), out),
         Command::Generate { overwrite } => run_generate_command(overwrite, out, err),
         Command::Import {
             path,
@@ -255,19 +262,34 @@ where
     }
 }
 
-fn run_init(machine: &str, remote: Option<&str>, out: &mut dyn Write) -> Result<(), DaemonError> {
+fn run_init(
+    machine: &str,
+    remote: Option<&str>,
+    role: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), DaemonError> {
     let machine = MachineName::new(machine)?;
     let validated_remote = remote.map(validate_remote_url).transpose()?;
     let paths = DaemonPaths::resolve_from_env()?;
 
     let existing = load_local_settings(&paths)?;
-    let effective_remote = validated_remote.or_else(|| existing.and_then(|s| s.remote));
+    let effective_remote = validated_remote.or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|settings| settings.remote.clone())
+    });
+    let requested_role = role
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+        .map(str::to_owned);
+    let effective_role = requested_role.or_else(|| existing.and_then(|settings| settings.role));
 
     init_store(paths.store_root())?;
 
     let settings = LocalSettings {
         machine,
         remote: effective_remote,
+        role: effective_role,
     };
     save_local_settings(&paths, &settings)?;
 
@@ -288,7 +310,10 @@ fn run_generate_command(
     let paths = DaemonPaths::resolve_from_env()?;
     let env_machine = read_env_machine()?;
     let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
-    let options = GenerateOptions { overwrite };
+    let options = GenerateOptions {
+        overwrite,
+        role: resolve_machine_role(&paths)?,
+    };
     let report = run_generate_with_options(&paths, &resolved.name, &options)?;
     write_generate_report(&report, out, err)
 }
@@ -592,18 +617,23 @@ fn run_status_command(
     let paths = DaemonPaths::resolve_from_env()?;
     let env_machine = read_env_machine()?;
     let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
+    let explicit_role = role.is_some();
+    let role = role.map(str::to_owned).or(resolve_machine_role(&paths)?);
     let prober = LiveMcpProber;
-    let report = evaluate_effective_config(
+    let mut report = evaluate_effective_config(
         &paths,
         &resolved.name,
         &EffectiveConfigRequest {
             dir,
             harness,
-            role,
+            role: role.as_deref(),
             probe_project_mcp,
         },
         &prober,
     )?;
+    if !explicit_role {
+        report.role_notice = None;
+    }
     format_effective_config(&report, out)?;
     Ok(())
 }

@@ -58,7 +58,8 @@ exclude_mcp = []
 ```
 
 - **Selection precedence:** `exclude_*` always wins. `include_*` adds an item even if its `roles` frontmatter tag excluded this Role or `skills_mode = "explicit"`, provided `harnesses` and `machines` match.
-- **Phase 1 `Default` vs preview:** `generate` writes one shared global config (`Default`) to native locations, so it ignores `roles` filters and includes all items matching the current `Machine` and `Harness`. `roles` filters apply in `Effective config` Role preview (`DESIGN.md` §14) and Phase 2 per-session config directories.
+- **Machine Role:** `zaino-daemon init --role <name>` stores an optional Machine-local Role in `daemon.toml` next to the Machine name. `ZAINO_ROLE` overrides it; an empty value means unset. When a Role is set, `generate` and `sync` assemble the global native files for that Role: `roles` filters and `<!-- role: ... -->` blocks apply, and the Role `policy` overrides `default_policy`. `status` without `--role` uses the same Machine Role. An unknown Role name fails with an error that names it.
+- **Phase 1 `Default`:** without a Machine Role, `generate` writes one shared global config (`Default`) to native locations, so it ignores `roles` filters and includes all items matching the current `Machine` and `Harness`. `roles` filters apply in `Effective config` Role preview (`DESIGN.md` §14) and Phase 2 per-session config directories.
 
 ## 4. MCP Server Files (`mcp/<name>.toml`)
 

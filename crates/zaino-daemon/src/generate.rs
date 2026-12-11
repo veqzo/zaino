@@ -58,6 +58,8 @@ impl fmt::Display for GenerateWarning {
 pub struct GenerateOptions {
     /// Native target paths explicitly marked for overwrite even when drifted or unmanaged.
     pub overwrite: Vec<PathBuf>,
+    /// Optional Machine Role to generate for (`None` = `Default`).
+    pub role: Option<String>,
 }
 
 /// Summary returned by [`run_generate`] and [`run_generate_with_options`].
@@ -85,6 +87,12 @@ pub enum GenerateError {
     /// Loading Markdown or structured TOML entries from `~/.zaino` failed.
     #[error(transparent)]
     LoadStore(Box<StoreLoadError>),
+    /// The configured Machine Role has no matching `roles/<name>.toml`.
+    #[error("unknown role `{role}`; no matching file in `roles/{role}.toml`")]
+    UnknownRole {
+        /// Configured Role identifier.
+        role: String,
+    },
     /// Reading the Machine-local `.env` file failed.
     #[error("failed to read local .env file `{path}`: {source}")]
     ReadDotenv {

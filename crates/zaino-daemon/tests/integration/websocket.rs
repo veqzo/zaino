@@ -54,6 +54,7 @@ impl TestHarness {
             &LocalSettings {
                 machine: MachineName::new("ws-test")?,
                 remote: None,
+                role: None,
             },
         )?;
 

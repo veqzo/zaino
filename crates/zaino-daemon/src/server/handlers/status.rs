@@ -15,7 +15,8 @@ use zaino_protocol::{
 };
 
 use crate::identity::{
-    load_local_settings, load_preferences, save_local_settings, save_preferences,
+    load_local_settings, load_preferences, resolve_machine_role, save_local_settings,
+    save_preferences,
 };
 use crate::status::{
     ConfigCategory, EffectiveConfigReport, EffectiveConfigRequest, ItemSource, LiveMcpProber,
@@ -115,19 +116,28 @@ pub(super) async fn handle_effective_compute(
             HarnessKind::Claude => Harness::Claude,
             HarnessKind::Agy => Harness::Agy,
         };
+        let explicit_role = parsed.role.is_some();
+        let role = match parsed.role {
+            Some(role) => Some(role),
+            None => resolve_machine_role(&paths)
+                .map_err(|err| JsonRpcError::domain_error(err.to_string()))?,
+        };
         let prober = LiveMcpProber;
-        let report = evaluate_effective_config(
+        let mut report = evaluate_effective_config(
             &paths,
             &machine,
             &EffectiveConfigRequest {
                 dir: &dir,
                 harness,
-                role: parsed.role.as_deref(),
+                role: role.as_deref(),
                 probe_project_mcp: parsed.probe_project_mcp,
             },
             &prober,
         )
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        if !explicit_role {
+            report.role_notice = None;
+        }
         Ok(convert_effective_report(report))
     })
     .await?;
@@ -394,10 +404,20 @@ pub(super) async fn handle_settings_update(
                         .map_err(|err| JsonRpcError::invalid_params(err.to_string()))?,
                 ),
                 Some(None) => None,
-                None => existing_local.and_then(|s| s.remote),
+                None => existing_local
+                    .as_ref()
+                    .and_then(|settings| settings.remote.clone()),
             };
-            save_local_settings(&paths, &LocalSettings { machine, remote })
-                .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+            let role = existing_local.and_then(|settings| settings.role);
+            save_local_settings(
+                &paths,
+                &LocalSettings {
+                    machine,
+                    remote,
+                    role,
+                },
+            )
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         }
 
         if let Some(roots) = parsed.search_roots {

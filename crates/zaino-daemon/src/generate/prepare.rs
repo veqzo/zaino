@@ -29,12 +29,21 @@ pub(super) fn prepare_run(
     options: &GenerateOptions,
 ) -> Result<PreparedRun, GenerateError> {
     let store = load_store(paths.store_root())?;
+    let role = match options.role.as_deref() {
+        None | Some("Default") => None,
+        Some(role_id) => Some(store.structured.resolve_role(role_id).ok_or_else(|| {
+            GenerateError::UnknownRole {
+                role: role_id.to_owned(),
+            }
+        })?),
+    };
     let (secrets, mut warnings) = load_secrets(paths)?;
     let claude_paths = paths.claude_paths();
     let mut plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: paths.store_root(),
         machine,
+        role,
         home_dir: paths.home_dir(),
         claude_paths: &claude_paths,
         secrets: &secrets,

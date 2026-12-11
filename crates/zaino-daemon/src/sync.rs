@@ -7,12 +7,12 @@ use thiserror::Error;
 use zaino_config::{MachineName, RemoteUrlError, validate_remote_url};
 use zaino_protocol::{SyncRunResult, SyncStatusResult};
 
-use crate::generate::{GenerateError, GenerateReport, run_generate};
+use crate::generate::{GenerateError, GenerateOptions, GenerateReport, run_generate_with_options};
 use crate::git::{
     DEFAULT_GIT_TIMEOUT, GitError, is_local_repo, redact_git_arg, redact_git_text, run_git,
     run_git_raw, run_git_raw_with_protocol, run_git_with_protocol,
 };
-use crate::identity::{MachineIdentityError, load_local_settings};
+use crate::identity::{MachineIdentityError, load_local_settings, resolve_machine_role};
 use crate::paths::DaemonPaths;
 
 /// Summary returned by [`run_sync`].
@@ -436,7 +436,14 @@ fn run_sync_inner(
         false
     };
 
-    let generate = run_generate(paths, machine)?;
+    let generate = run_generate_with_options(
+        paths,
+        machine,
+        &GenerateOptions {
+            overwrite: Vec::new(),
+            role: resolve_machine_role(paths)?,
+        },
+    )?;
     let redacted_remote = remote.map_or_default(redact_git_arg);
 
     Ok(SyncOutcome {

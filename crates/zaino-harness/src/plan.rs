@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zaino_config::{
-    ConditionalError, FrontmatterError, HookTool, MachineName, McpTransport, SecretError,
-    SecretMap, StoreRoot, StoreSnapshot,
+    ConditionalError, FrontmatterError, HookEntry, HookTool, MachineName, McpServerEntry,
+    McpTransport, RoleEntry, RuleEntry, SecretError, SecretMap, SkillEntry, StoreRoot,
+    StoreSnapshot,
 };
 
 use crate::agy;
@@ -94,6 +95,8 @@ pub struct GenerationContext<'a> {
     pub store_root: &'a StoreRoot,
     /// Active Machine identity.
     pub machine: &'a MachineName,
+    /// Active Machine Role (`None` generates the shared `Default` config).
+    pub role: Option<&'a RoleEntry>,
     /// User home directory containing `.gemini/config` (and default `.claude` / `.claude.json`).
     pub home_dir: &'a Path,
     /// Resolved Claude Code native paths (`$CLAUDE_CONFIG_DIR` or `<home>/.claude`).
@@ -385,6 +388,66 @@ pub enum HarnessGenerationError {
         #[source]
         source: zaino_config::ManifestError,
     },
+}
+
+pub(crate) fn selects_rule(
+    ctx: &GenerationContext<'_>,
+    harness: Harness,
+    rule: &RuleEntry,
+) -> bool {
+    match ctx.role {
+        Some(active) => active.selects_rule(rule, harness.as_str(), ctx.machine),
+        None => rule
+            .doc
+            .routing
+            .matches_default_generate(harness.as_str(), ctx.machine),
+    }
+}
+
+pub(crate) fn selects_skill(
+    ctx: &GenerationContext<'_>,
+    harness: Harness,
+    skill: &SkillEntry,
+) -> bool {
+    match ctx.role {
+        Some(active) => active.selects_skill(skill, harness.as_str(), ctx.machine),
+        None => skill
+            .doc
+            .routing
+            .matches_default_generate(harness.as_str(), ctx.machine),
+    }
+}
+
+pub(crate) fn selects_mcp(
+    ctx: &GenerationContext<'_>,
+    harness: Harness,
+    server: &McpServerEntry,
+) -> bool {
+    match ctx.role {
+        Some(active) => active.selects_mcp(server, harness.as_str(), ctx.machine),
+        None => {
+            server.enabled
+                && server
+                    .routing
+                    .matches_default_generate(harness.as_str(), ctx.machine)
+        }
+    }
+}
+
+pub(crate) fn selects_hook(
+    ctx: &GenerationContext<'_>,
+    harness: Harness,
+    hook: &HookEntry,
+) -> bool {
+    match ctx.role {
+        Some(active) => active.selects_hook(hook, harness.as_str(), ctx.machine),
+        None => {
+            hook.enabled
+                && hook
+                    .routing
+                    .matches_default_generate(harness.as_str(), ctx.machine)
+        }
+    }
 }
 
 fn plan_harness_into(

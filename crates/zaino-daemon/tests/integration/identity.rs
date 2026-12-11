@@ -32,6 +32,7 @@ fn persisted_settings_and_env_override_resolve_in_order() {
     let settings = LocalSettings {
         machine: MachineName::new("workstation").expect("valid machine"),
         remote: Some("git@github.com:veqzo/store.git".to_owned()),
+        role: None,
     };
     save_local_settings(&paths, &settings).expect("save local settings");
 
@@ -61,6 +62,7 @@ fn empty_or_invalid_env_machine_is_rejected_even_with_saved_settings() {
         &LocalSettings {
             machine: MachineName::new("workstation").expect("valid machine"),
             remote: None,
+            role: None,
         },
     )
     .expect("save settings");

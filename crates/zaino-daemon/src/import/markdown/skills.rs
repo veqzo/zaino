@@ -106,7 +106,7 @@ pub(in super::super) fn import_single_skill_file(
     source: ImportSource<'_>,
     target_info: SkillImportTarget<'_>,
     store_root: &Path,
-    machine: Option<&str>,
+    adopt: super::super::AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -167,7 +167,7 @@ pub(in super::super) fn import_single_skill_file(
                 tag_claude_only: false,
                 force_harness_tag: None,
             },
-            machine,
+            adopt,
         )?;
         write_store_file(
             store_root,

@@ -4,7 +4,7 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zaino_config::{StateManifest, canonical_json_hash};
+use zaino_config::{StateManifest, canonical_json_hash, parse_markdown_document};
 use zaino_daemon::{
     DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
     ENV_STORE_DIR, NativeDriftState, PathOverrides, detect_drift,
@@ -876,9 +876,9 @@ Use gh CLI for GitHub operations.
     assert!(claude_rule.exists(), "claude rule must be generated");
     assert!(!agy_rule.exists(), "agy must not get claude-only rule");
 
-    let mut native = fs::read_to_string(&claude_rule).expect("read native claude rule");
-    native.push_str("Hand-appended line.\n");
-    fs::write(&claude_rule, native).expect("append to native claude rule");
+    let mut edited_native = fs::read_to_string(&claude_rule).expect("read native claude rule");
+    edited_native.push_str("Hand-appended line.\n");
+    fs::write(&claude_rule, &edited_native).expect("append to native claude rule");
 
     let import_out = daemon_cmd(&tmp)
         .arg("import")
@@ -889,9 +889,15 @@ Use gh CLI for GitHub operations.
     assert!(import_out.status.success(), "{}", stderr_text(&import_out));
 
     let adopted_store = fs::read_to_string(&store_rule).expect("read adopted store rule");
-    assert!(
-        adopted_store.contains("harnesses:") && adopted_store.contains("claude"),
-        "Store must keep harnesses frontmatter:\n{adopted_store}"
+    let adopted_doc = parse_markdown_document(&adopted_store).expect("parse adopted store rule");
+    assert_eq!(
+        adopted_doc
+            .frontmatter
+            .get_string_or_list("harnesses")
+            .expect("parse harnesses")
+            .as_deref(),
+        Some(&["claude".to_owned()][..]),
+        "Store must keep the claude harness:\n{adopted_store}"
     );
     assert!(
         adopted_store.contains("<!-- harness: claude -->")
@@ -906,11 +912,10 @@ Use gh CLI for GitHub operations.
     let regen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
     assert!(regen_out.status.success(), "{}", stderr_text(&regen_out));
     assert!(!agy_rule.exists(), "agy must still get no file after adopt");
-
-    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after adopt");
-    assert!(
-        report.drifted.is_empty(),
-        "generate must report no drift after adopt: {report:?}"
+    assert_eq!(
+        fs::read_to_string(&claude_rule).expect("read regenerated native rule"),
+        edited_native,
+        "generate must reproduce the adopted native bytes"
     );
 }
 
@@ -947,7 +952,7 @@ Shared line 2.
         "agy block must be stripped in claude output"
     );
     let edited = native.replace("Shared line 1.", "Shared line 1 edited.");
-    fs::write(&claude_rule, edited).expect("write edited claude rule");
+    fs::write(&claude_rule, &edited).expect("write edited claude rule");
 
     let import_out = daemon_cmd(&tmp)
         .arg("import")
@@ -967,11 +972,206 @@ Shared line 2.
         "Store must keep agy block unchanged:\n{adopted_store}"
     );
 
-    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after adopt");
-    assert!(
-        !report.drifted.iter().any(|d| d.path == claude_rule),
-        "claude rule must have no drift after adopt: {report:?}"
+    let regen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    assert!(regen_out.status.success(), "{}", stderr_text(&regen_out));
+    assert_eq!(
+        fs::read_to_string(&claude_rule).expect("read regenerated native rule"),
+        edited,
+        "generate must reproduce the adopted native bytes"
     );
+}
+
+#[test]
+fn adopt_rejects_native_frontmatter_edit_and_leaves_store_unchanged() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    let store_agent = store.join("agents/reviewer.md");
+    let original_store = "\
+---
+name: reviewer
+description: Reviews code
+---
+# Reviewer
+
+Review carefully.
+";
+    write_store_file(&store, "agents/reviewer.md", original_store.as_bytes());
+
+    let gen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    let native_agent = tmp.path().join(".claude/agents/reviewer.md");
+    let native = fs::read_to_string(&native_agent).expect("read native agent");
+    assert!(native.contains("description: Reviews code"), "{native}");
+    fs::write(
+        &native_agent,
+        native.replace(
+            "description: Reviews code",
+            "description: Changed code review",
+        ),
+    )
+    .expect("edit native agent frontmatter");
+
+    let import_out = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&native_agent)
+        .arg("--non-interactive")
+        .output()
+        .expect("adopt agent with frontmatter edit");
+    assert!(
+        !import_out.status.success(),
+        "frontmatter edit must fail Adopt: {}",
+        stdout_text(&import_out)
+    );
+    let stderr = stderr_text(&import_out);
+    assert!(
+        stderr.contains("reviewer.md"),
+        "error must name the file: {stderr}"
+    );
+    assert!(
+        stderr.contains("frontmatter"),
+        "error must explain the frontmatter change: {stderr}"
+    );
+
+    assert_eq!(
+        fs::read_to_string(&store_agent).expect("read store agent after failed adopt"),
+        original_store,
+        "Store file must stay unchanged"
+    );
+}
+
+#[test]
+fn adopt_keeps_store_frontmatter_bytes_and_flow_style() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    let store_rule = store.join("rules/flow.md");
+    let original_store = "\
+---
+# keep this YAML comment
+harnesses: [claude] # flow style survives
+---
+# Flow
+
+Original body.
+";
+    write_store_file(&store, "rules/flow.md", original_store.as_bytes());
+
+    let gen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    let native_rule = tmp.path().join(".claude/rules/flow.md");
+    let native = fs::read_to_string(&native_rule).expect("read native rule");
+    fs::write(
+        &native_rule,
+        native.replace("Original body.", "Edited body."),
+    )
+    .expect("edit native body");
+
+    let import_out = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&native_rule)
+        .arg("--non-interactive")
+        .output()
+        .expect("adopt rule");
+    assert!(import_out.status.success(), "{}", stderr_text(&import_out));
+
+    let adopted = fs::read_to_string(&store_rule).expect("read adopted store rule");
+    assert!(
+        adopted.contains("# keep this YAML comment\nharnesses: [claude] # flow style survives\n"),
+        "frontmatter bytes must survive:\n{adopted}"
+    );
+    assert!(adopted.contains("Edited body."), "{adopted}");
+}
+
+#[test]
+fn adopt_keeps_store_crlf_line_endings_and_missing_final_newline() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    let store_rule = store.join("rules/crlf.md");
+    let original_store = "---\r\nname: crlf\r\n---\r\n\r\n# CRLF\r\nOriginal body.";
+    write_store_file(&store, "rules/crlf.md", original_store.as_bytes());
+
+    let gen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    let native_rule = tmp.path().join(".claude/rules/crlf.md");
+    let native = fs::read_to_string(&native_rule).expect("read native rule");
+    fs::write(
+        &native_rule,
+        native.replace("Original body.", "Edited body."),
+    )
+    .expect("edit native body");
+
+    let import_out = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&native_rule)
+        .arg("--non-interactive")
+        .output()
+        .expect("adopt rule");
+    assert!(import_out.status.success(), "{}", stderr_text(&import_out));
+
+    assert_eq!(
+        fs::read_to_string(&store_rule).expect("read adopted store rule"),
+        "---\r\nname: crlf\r\n---\r\n\r\n# CRLF\r\nEdited body."
+    );
+}
+
+#[test]
+fn importing_an_unmanaged_file_keeps_its_own_frontmatter() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "rules/existing.md",
+        b"---\nname: store-name\n---\n# Store version\n",
+    );
+
+    let native_rule = tmp.path().join(".claude/rules/existing.md");
+    write_native_file(
+        &native_rule,
+        "---\nname: native-name\ndescription: From native\n---\n# Native version\n",
+    );
+
+    let import_out = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&native_rule)
+        .arg("--non-interactive")
+        .output()
+        .expect("import unmanaged rule");
+    assert!(import_out.status.success(), "{}", stderr_text(&import_out));
+
+    let adopted = fs::read_to_string(store.join("rules/existing.md")).expect("read adopted rule");
+    assert!(
+        adopted.contains("name: native-name"),
+        "unmanaged import must keep its own frontmatter:\n{adopted}"
+    );
+    assert!(adopted.contains("description: From native"), "{adopted}");
+    assert!(!adopted.contains("name: store-name"), "{adopted}");
+    assert!(adopted.contains("# Native version"), "{adopted}");
 }
 
 #[test]

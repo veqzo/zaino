@@ -339,9 +339,9 @@ pub(crate) fn one_to_one_store_path(
             });
         }
     };
-    let Ok(_document) = parse_markdown_document(&raw) else {
+    if parse_markdown_document(&raw).is_err() {
         return Ok(None);
-    };
+    }
 
     Ok(Some(expected))
 }

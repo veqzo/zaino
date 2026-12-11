@@ -293,12 +293,12 @@ fn run_sync_inner(
     remote: Option<&str>,
 ) -> Result<SyncOutcome, SyncError> {
     let store_root = paths.store_root().as_path();
-    load_store(paths.store_root()).map_err(|source| SyncError::InvalidStore(Box::new(source)))?;
     if is_rebase_in_progress(store_root)? {
         return Err(SyncError::RebaseInProgress {
             store_root: store_root.to_path_buf(),
         });
     }
+    load_store(paths.store_root()).map_err(|source| SyncError::InvalidStore(Box::new(source)))?;
 
     let pre_sync_head = rev_parse_head_opt(store_root)?;
     let mut branch = current_branch(store_root)?;

@@ -494,6 +494,13 @@ fn sync_refuses_to_start_while_a_rebase_is_in_progress() {
         .trim()
         .to_owned();
 
+    // An invalid Store file must not mask the clearer rebase-in-progress error.
+    write_store_file(
+        &store_b,
+        "mcp/b6test.toml",
+        b"type = \"stdio\"\ncommand = \"npx\"\n",
+    );
+
     let sync = daemon_cmd(&machine_b)
         .arg("sync")
         .output()
@@ -503,6 +510,10 @@ fn sync_refuses_to_start_while_a_rebase_is_in_progress() {
     assert!(
         err.contains("rebase in progress"),
         "stderr missing rebase-in-progress error: {err}"
+    );
+    assert!(
+        !err.contains("invalid Store"),
+        "rebase-in-progress error must win over Store validation: {err}"
     );
 
     // The user's rebase must still be in progress and HEAD must be unchanged.

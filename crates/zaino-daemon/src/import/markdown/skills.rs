@@ -100,11 +100,16 @@ pub(super) fn import_skills(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-file skill import needs the native identity, resolved Store target, and report state"
+)]
 pub(in super::super) fn import_single_skill_file(
     source: ImportSource<'_>,
     skill_name: &str,
     rel_path: &Path,
     harness: Harness,
+    store_dir: &Path,
     store_root: &Path,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
@@ -148,7 +153,8 @@ pub(in super::super) fn import_single_skill_file(
         ));
         return Ok(());
     }
-    let target = store_root.join("skills").join(skill_name).join(rel_path);
+    let variant = store_dir != store_root.join("skills").join(skill_name);
+    let target = store_dir.join(rel_path);
     if rel_path == Path::new("SKILL.md") {
         let raw = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?;
         let converted = convert_markdown_for_store(
@@ -157,8 +163,8 @@ pub(in super::super) fn import_single_skill_file(
                 harness,
                 is_root: false,
                 tag_claude_only: false,
-                force_harness_tag: None,
-                native_name: None,
+                force_harness_tag: variant.then_some(harness),
+                native_name: variant.then(|| skill_name.to_owned()),
             },
         )?;
         write_store_file(

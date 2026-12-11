@@ -904,7 +904,7 @@ fn find_manifest_entry<'a>(
     Ok(None)
 }
 
-fn find_manifest_key(
+pub(crate) fn find_manifest_key(
     manifest: &StateManifest,
     abs_path: &Path,
 ) -> Result<Option<PathBuf>, DriftError> {

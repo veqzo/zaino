@@ -927,3 +927,211 @@ fn agy_variant_import_sets_native_name_and_generate_overwrites_without_unmanaged
     assert_eq!(rule_rows[0].name, "coding-style.md");
     assert_eq!(rule_rows[0].path, native_agy_rule.display().to_string());
 }
+
+#[test]
+fn single_file_cli_import_routes_agy_variant_to_the_disambiguated_store_entry() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    write_fixture(
+        &home.join(".claude/rules/coding-style.md"),
+        "# Claude style\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/rules/coding-style.md"),
+        "---\ntrigger: always_on\n---\n\n# Agy style\n",
+    );
+    write_fixture(
+        &home.join(".claude/skills/paseo-advisor/SKILL.md"),
+        "---\nname: paseo-advisor\ndescription: Claude advisor\n---\n\n# Claude Advisor\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/skills/paseo-advisor/SKILL.md"),
+        "---\nname: paseo-advisor\ndescription: Agy advisor\n---\n\n# Agy Advisor\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/skills/paseo-advisor/references/guide.md"),
+        "Agy guide\n",
+    );
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    run_import(&paths, &mut prompter).expect("seed store from full import");
+
+    let store = home.join(".zaino");
+    let claude_rule_before =
+        fs::read_to_string(store.join("rules/coding-style.md")).expect("read claude rule before");
+    let claude_skill_before = fs::read_to_string(store.join("skills/paseo-advisor/SKILL.md"))
+        .expect("read claude skill before");
+
+    // Change only the native agy files, then import each one by path.
+    write_fixture(
+        &home.join(".gemini/config/rules/coding-style.md"),
+        "---\ntrigger: always_on\n---\n\n# Updated Agy style\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/skills/paseo-advisor/SKILL.md"),
+        "---\nname: paseo-advisor\ndescription: Updated Agy advisor\n---\n\n# Updated Agy Advisor\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/skills/paseo-advisor/references/guide.md"),
+        "Updated Agy guide\n",
+    );
+
+    for native in [
+        home.join(".gemini/config/rules/coding-style.md"),
+        home.join(".gemini/config/skills/paseo-advisor/SKILL.md"),
+        home.join(".gemini/config/skills/paseo-advisor/references/guide.md"),
+    ] {
+        let output = daemon_cmd(&home)
+            .args([
+                "import",
+                native.to_str().expect("utf8 path"),
+                "--non-interactive",
+            ])
+            .output()
+            .expect("run single-file import");
+        assert!(
+            output.status.success(),
+            "single-file import of {} failed: {}",
+            native.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let agy_rule =
+        fs::read_to_string(store.join("rules/coding-style-agy.md")).expect("read agy rule after");
+    assert!(agy_rule.contains("Updated Agy style"));
+    let agy_rule_doc = parse_markdown_document(&agy_rule).expect("parse agy rule");
+    assert_eq!(
+        agy_rule_doc
+            .frontmatter
+            .get_native_name()
+            .expect("native_name")
+            .as_deref(),
+        Some("coding-style")
+    );
+    assert_eq!(
+        agy_rule_doc.routing.harnesses.as_deref(),
+        Some(&["agy".to_owned()][..])
+    );
+    assert_eq!(
+        fs::read_to_string(store.join("rules/coding-style.md")).expect("read claude rule after"),
+        claude_rule_before,
+        "single-file agy import must not touch the Claude rule"
+    );
+
+    let agy_skill = fs::read_to_string(store.join("skills/paseo-advisor-agy/SKILL.md"))
+        .expect("read agy skill after");
+    assert!(agy_skill.contains("Updated Agy Advisor"));
+    let agy_skill_doc = parse_markdown_document(&agy_skill).expect("parse agy skill");
+    assert_eq!(
+        agy_skill_doc
+            .frontmatter
+            .get_native_name()
+            .expect("native_name")
+            .as_deref(),
+        Some("paseo-advisor")
+    );
+    assert_eq!(
+        fs::read_to_string(store.join("skills/paseo-advisor/SKILL.md"))
+            .expect("read claude skill after"),
+        claude_skill_before,
+        "single-file agy import must not touch the Claude skill"
+    );
+    assert_eq!(
+        fs::read_to_string(store.join("skills/paseo-advisor-agy/references/guide.md"))
+            .expect("read agy support file after"),
+        "Updated Agy guide\n"
+    );
+
+    load_store(paths.store_root()).expect("store still loads after single-file imports");
+}
+
+#[test]
+fn single_file_import_prefers_the_manifest_store_source_for_a_variant() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    write_fixture(&cc.join("rules/coding-style.md"), "# Claude style\n");
+    write_fixture(
+        &home.join(".gemini/config/rules/coding-style.md"),
+        "---\ntrigger: always_on\n---\n\n# Agy style\n",
+    );
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        claude_config_dir: Some(cc.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+    })
+    .expect("resolve paths");
+    let machine = zaino_config::MachineName::new("workstation").expect("machine");
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    run_import(&paths, &mut prompter).expect("seed store from full import");
+    run_generate_with_options(
+        &paths,
+        &machine,
+        &GenerateOptions {
+            overwrite: vec![
+                home.join(".gemini/config/rules/coding-style.md"),
+                cc.join("rules/coding-style.md"),
+            ],
+        },
+    )
+    .expect("generate");
+
+    // Drop `native_name` so only the manifest can route the native path back to the variant.
+    let variant_path = store.join("rules/coding-style-agy.md");
+    let variant = fs::read_to_string(&variant_path).expect("read variant");
+    assert!(variant.contains("native_name: coding-style"));
+    let variant_without_native_name = variant
+        .lines()
+        .filter(|line| !line.starts_with("native_name:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    write_fixture(&variant_path, &format!("{variant_without_native_name}\n"));
+
+    let claude_before =
+        fs::read_to_string(store.join("rules/coding-style.md")).expect("read claude rule before");
+    let native_agy = home.join(".gemini/config/rules/coding-style.md");
+    write_fixture(
+        &native_agy,
+        "---\ntrigger: always_on\n---\n\n# Updated Agy style\n",
+    );
+
+    import_path(&paths, &native_agy, &mut prompter).expect("single-file import");
+
+    let agy_after =
+        fs::read_to_string(&variant_path).expect("read variant after single-file import");
+    assert!(agy_after.contains("Updated Agy style"));
+    assert_eq!(
+        fs::read_to_string(store.join("rules/coding-style.md")).expect("read claude rule after"),
+        claude_before,
+        "manifest-routed agy import must not touch the Claude rule"
+    );
+    let agy_doc = parse_markdown_document(&agy_after).expect("parse variant");
+    assert_eq!(
+        agy_doc
+            .frontmatter
+            .get_native_name()
+            .expect("native_name")
+            .as_deref(),
+        Some("coding-style")
+    );
+    load_store(paths.store_root()).expect("store still loads");
+}

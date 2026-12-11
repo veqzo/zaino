@@ -9,14 +9,18 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use zaino_config::{FrontmatterError, StoreError, init_store, is_valid_var_name};
+use zaino_config::{
+    FrontmatterError, StoreError, StoreLoadError, StoreRoot, init_store, is_valid_var_name,
+    load_markdown_store,
+};
 use zaino_harness::{
     FilePermissions, Harness, MarkdownImportOptions, NativeTargetKind, classify_native_path,
     convert_markdown_for_store,
 };
 
-use crate::drift::{DriftError, record_adopted_path};
+use crate::drift::{DriftError, find_manifest_key, record_adopted_path};
 use crate::generate::atomic_write::write_bytes_atomic;
+use crate::generate::load_manifest;
 use crate::paths::DaemonPaths;
 
 use markdown::{import_all_markdown, import_single_skill_file, sanitize_markdown_secrets};
@@ -313,6 +317,12 @@ pub enum ImportError {
     /// Updating the local state manifest after Adopt failed.
     #[error(transparent)]
     Drift(#[from] DriftError),
+    /// Reading the local state manifest while resolving an import target failed.
+    #[error(transparent)]
+    Manifest(#[from] crate::generate::GenerateError),
+    /// Loading the Markdown Store while resolving an import target failed.
+    #[error(transparent)]
+    StoreLoad(#[from] StoreLoadError),
 }
 
 /// Imports all existing native Claude Code and `agy` Agent config into the Store.
@@ -470,33 +480,23 @@ pub(crate) fn import_path_with_source(
             )?;
         }
         Some(NativeTargetKind::ClaudeTopicRule { file_name }) => {
-            import_single_markdown(
+            import_topic_rule(
+                paths,
                 store_root,
                 source,
-                &store_root.join("rules").join(file_name),
-                &MarkdownImportOptions {
-                    harness: Harness::Claude,
-                    is_root: false,
-                    tag_claude_only: false,
-                    force_harness_tag: None,
-                    native_name: None,
-                },
+                Harness::Claude,
+                &file_name,
                 prompter,
                 &mut report,
             )?;
         }
         Some(NativeTargetKind::AgyTopicRule { file_name }) => {
-            import_single_markdown(
+            import_topic_rule(
+                paths,
                 store_root,
                 source,
-                &store_root.join("rules").join(file_name),
-                &MarkdownImportOptions {
-                    harness: Harness::Agy,
-                    is_root: false,
-                    tag_claude_only: false,
-                    force_harness_tag: None,
-                    native_name: None,
-                },
+                Harness::Agy,
+                &file_name,
                 prompter,
                 &mut report,
             )?;
@@ -505,12 +505,12 @@ pub(crate) fn import_path_with_source(
             skill_name,
             rel_path,
         }) => {
-            import_single_skill_file(
+            import_skill_file(
+                paths,
                 source,
+                Harness::Claude,
                 &skill_name,
                 &rel_path,
-                Harness::Claude,
-                store_root,
                 prompter,
                 &mut report,
             )?;
@@ -519,12 +519,12 @@ pub(crate) fn import_path_with_source(
             skill_name,
             rel_path,
         }) => {
-            import_single_skill_file(
+            import_skill_file(
+                paths,
                 source,
+                Harness::Agy,
                 &skill_name,
                 &rel_path,
-                Harness::Agy,
-                store_root,
                 prompter,
                 &mut report,
             )?;
@@ -585,6 +585,121 @@ pub(crate) fn import_path_with_source(
         record_adopted_path(paths, source.path, &report, source.bytes)?;
     }
     Ok(report)
+}
+
+fn import_topic_rule(
+    paths: &DaemonPaths,
+    store_root: &Path,
+    source: ImportSource<'_>,
+    harness: Harness,
+    file_name: &str,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    let default_target = store_root.join("rules").join(file_name);
+    let target = resolve_store_rule_target(paths, store_root, source.path, harness, file_name)?
+        .unwrap_or_else(|| default_target.clone());
+    let variant = target != default_target;
+    let native_stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(file_name);
+    let opts = MarkdownImportOptions {
+        harness,
+        is_root: false,
+        tag_claude_only: false,
+        force_harness_tag: variant.then_some(harness),
+        native_name: variant.then(|| native_stem.to_owned()),
+    };
+    import_single_markdown(store_root, source, &target, &opts, prompter, report)
+}
+
+fn import_skill_file(
+    paths: &DaemonPaths,
+    source: ImportSource<'_>,
+    harness: Harness,
+    skill_name: &str,
+    rel_path: &Path,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<(), ImportError> {
+    let store_root = paths.store_root().as_path();
+    let default_dir = store_root.join("skills").join(skill_name);
+    let target_dir = resolve_store_skill_dir(paths, store_root, source.path, harness, skill_name)?
+        .unwrap_or_else(|| default_dir.clone());
+    import_single_skill_file(
+        source,
+        skill_name,
+        rel_path,
+        harness,
+        &target_dir,
+        store_root,
+        prompter,
+        report,
+    )
+}
+
+/// Returns the single Store source recorded in the state manifest for `native_path`.
+fn manifest_source(paths: &DaemonPaths, native_path: &Path) -> Result<Option<String>, ImportError> {
+    let Some(manifest) = load_manifest(&paths.state_manifest_path())? else {
+        return Ok(None);
+    };
+    let Some(key) = find_manifest_key(&manifest, native_path)? else {
+        return Ok(None);
+    };
+    let Some(entry) = manifest.entries.get(&key) else {
+        return Ok(None);
+    };
+    Ok((entry.sources.len() == 1).then(|| entry.sources[0].clone()))
+}
+
+fn resolve_store_rule_target(
+    paths: &DaemonPaths,
+    store_root: &Path,
+    native_path: &Path,
+    harness: Harness,
+    file_name: &str,
+) -> Result<Option<PathBuf>, ImportError> {
+    if let Some(source) = manifest_source(paths, native_path)?
+        && source.starts_with("rules/")
+    {
+        return Ok(Some(store_root.join(source)));
+    }
+    let store = load_markdown_store(&StoreRoot::new(store_root.to_path_buf()))?;
+    Ok(store
+        .rules
+        .iter()
+        .find(|rule| {
+            !rule.is_root
+                && rule.doc.routing.matches_harness(harness.as_str())
+                && rule.native_file_name() == file_name
+        })
+        .map(|rule| store_root.join("rules").join(&rule.file_name)))
+}
+
+pub(crate) fn resolve_store_skill_dir(
+    paths: &DaemonPaths,
+    store_root: &Path,
+    native_path: &Path,
+    harness: Harness,
+    skill_name: &str,
+) -> Result<Option<PathBuf>, ImportError> {
+    if let Some(source) = manifest_source(paths, native_path)?
+        && source.starts_with("skills/")
+        && let Some(parent) = Path::new(&source).parent()
+    {
+        return Ok(Some(store_root.join(parent)));
+    }
+    let store = load_markdown_store(&StoreRoot::new(store_root.to_path_buf()))?;
+    Ok(store
+        .skills
+        .iter()
+        .find(|skill| {
+            skill.native_name() == skill_name
+                && skill.doc.routing.matches_harness(harness.as_str())
+                && (harness != Harness::Agy || skill.agy_generate_included())
+        })
+        .map(|skill| store_root.join("skills").join(&skill.name)))
 }
 
 fn import_single_markdown(

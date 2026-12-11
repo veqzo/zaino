@@ -2292,3 +2292,151 @@ async fn config_import_file_adopt_failure_notifies_written_paths() {
 
     harness.handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn config_import_file_routes_agy_variant_to_the_disambiguated_store_entry() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::create_dir_all(store.join("rules")).expect("create store rules");
+    std::fs::write(
+        store.join("rules/coding-style.md"),
+        "---\nharnesses: [claude]\n---\n\n# Claude style\n",
+    )
+    .expect("write claude rule");
+    std::fs::write(
+        store.join("rules/coding-style-agy.md"),
+        "---\nharnesses: [agy]\nnative_name: coding-style\n---\n\n# Agy style\n",
+    )
+    .expect("write agy rule");
+
+    let agy_skill_dir = store.join("skills/paseo-advisor-agy");
+    std::fs::create_dir_all(agy_skill_dir.join("references")).expect("create agy skill");
+    std::fs::create_dir_all(store.join("skills/paseo-advisor")).expect("create claude skill");
+    std::fs::write(
+        store.join("skills/paseo-advisor/SKILL.md"),
+        "---\nname: paseo-advisor\nharnesses: [claude]\n---\n\n# Claude Advisor\n",
+    )
+    .expect("write claude skill");
+    std::fs::write(
+        agy_skill_dir.join("SKILL.md"),
+        "---\nname: paseo-advisor\nharnesses: [agy]\nnative_name: paseo-advisor\n---\n\n# Agy Advisor\n",
+    )
+    .expect("write agy skill");
+    std::fs::write(agy_skill_dir.join("references/guide.md"), "Agy guide\n")
+        .expect("write agy guide");
+
+    let claude_rule_before = std::fs::read_to_string(store.join("rules/coding-style.md"))
+        .expect("read claude rule before");
+    let claude_skill_before = std::fs::read_to_string(store.join("skills/paseo-advisor/SKILL.md"))
+        .expect("read claude skill before");
+
+    let native_rule = harness
+        .tmp
+        .path()
+        .join(".gemini/config/rules/coding-style.md");
+    std::fs::create_dir_all(native_rule.parent().expect("parent")).expect("create agy rules");
+    std::fs::write(
+        &native_rule,
+        "---\ntrigger: always_on\n---\n\n# Updated Agy style\n",
+    )
+    .expect("write agy rule");
+
+    let native_skill = harness
+        .tmp
+        .path()
+        .join(".gemini/config/skills/paseo-advisor/SKILL.md");
+    std::fs::create_dir_all(native_skill.parent().expect("parent")).expect("create agy skill");
+    std::fs::write(
+        &native_skill,
+        "---\nname: paseo-advisor\ndescription: Updated Agy advisor\n---\n\n# Updated Agy Advisor\n",
+    )
+    .expect("write agy skill");
+    let native_guide = harness
+        .tmp
+        .path()
+        .join(".gemini/config/skills/paseo-advisor/references/guide.md");
+    std::fs::create_dir_all(native_guide.parent().expect("parent")).expect("create agy refs");
+    std::fs::write(&native_guide, "Updated Agy guide\n").expect("write agy guide");
+
+    let imported_rule = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": native_rule.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["rules/coding-style-agy.md"]
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        imported_rule["result"]["store_path"],
+        "rules/coding-style-agy.md"
+    );
+
+    let imported_skill = send_rpc(
+        &mut ws,
+        11,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": native_skill.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["skills/paseo-advisor-agy/SKILL.md"]
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        imported_skill["result"]["store_path"],
+        "skills/paseo-advisor-agy/SKILL.md"
+    );
+
+    let imported_guide = send_rpc(
+        &mut ws,
+        12,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": native_guide.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["skills/paseo-advisor-agy/references/guide.md"]
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        imported_guide["result"]["store_path"],
+        "skills/paseo-advisor-agy/references/guide.md"
+    );
+
+    let agy_rule = std::fs::read_to_string(store.join("rules/coding-style-agy.md"))
+        .expect("read agy rule after");
+    assert!(agy_rule.contains("Updated Agy style"));
+    assert_eq!(
+        std::fs::read_to_string(store.join("rules/coding-style.md")).expect("read claude rule"),
+        claude_rule_before,
+        "agy import must not touch the Claude rule"
+    );
+    let agy_skill = std::fs::read_to_string(store.join("skills/paseo-advisor-agy/SKILL.md"))
+        .expect("read agy skill after");
+    assert!(agy_skill.contains("Updated Agy Advisor"));
+    assert_eq!(
+        std::fs::read_to_string(store.join("skills/paseo-advisor/SKILL.md"))
+            .expect("read claude skill"),
+        claude_skill_before,
+        "agy import must not touch the Claude skill"
+    );
+    assert_eq!(
+        std::fs::read_to_string(store.join("skills/paseo-advisor-agy/references/guide.md"))
+            .expect("read agy guide"),
+        "Updated Agy guide\n"
+    );
+
+    zaino_config::load_store(harness.paths.store_root()).expect("store still loads");
+
+    harness.handle.shutdown().await;
+}

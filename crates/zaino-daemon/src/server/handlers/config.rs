@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 use zaino_config::{StoreSnapshot, estimate_tokens, load_store};
-use zaino_harness::{FilePermissions, NativeTargetKind, classify_native_path};
+use zaino_harness::{FilePermissions, Harness, NativeTargetKind, classify_native_path};
 use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind, ConfigImportFileParams,
     ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
@@ -495,7 +495,7 @@ fn preview_import(
     copy_store_for_preview(
         paths.store_root().as_path(),
         preview_paths.store_root().as_path(),
-        &preview_store_entries(classified),
+        &preview_store_entries(paths, source, classified),
     )?;
     let mut prompter = NonInteractiveSecretPrompter;
     let report = import_path_with_source(
@@ -844,7 +844,11 @@ fn import_file_into_store(
     })
 }
 
-fn preview_store_entries(classified: Option<&NativeTargetKind>) -> Vec<String> {
+fn preview_store_entries(
+    paths: &DaemonPaths,
+    source: &Path,
+    classified: Option<&NativeTargetKind>,
+) -> Vec<String> {
     let mut entries = Vec::new();
     match classified {
         Some(
@@ -854,10 +858,14 @@ fn preview_store_entries(classified: Option<&NativeTargetKind>) -> Vec<String> {
             | NativeTargetKind::AgyTopicRule { .. },
         )
         | None => entries.push("rules".to_owned()),
-        Some(
-            NativeTargetKind::ClaudeSkill { skill_name, .. }
-            | NativeTargetKind::AgySkill { skill_name, .. },
-        ) => entries.push(format!("skills/{skill_name}")),
+        Some(NativeTargetKind::ClaudeSkill { skill_name, .. }) => {
+            entries.push(format!("skills/{skill_name}"));
+            push_resolved_skill_dir(paths, source, Harness::Claude, skill_name, &mut entries);
+        }
+        Some(NativeTargetKind::AgySkill { skill_name, .. }) => {
+            entries.push(format!("skills/{skill_name}"));
+            push_resolved_skill_dir(paths, source, Harness::Agy, skill_name, &mut entries);
+        }
         Some(NativeTargetKind::ClaudeCommand { .. }) => entries.push("commands".to_owned()),
         Some(NativeTargetKind::ClaudeAgent { .. }) => entries.push("agents".to_owned()),
         Some(NativeTargetKind::ClaudeMcpConfig | NativeTargetKind::AgyMcpConfig) => {
@@ -872,6 +880,25 @@ fn preview_store_entries(classified: Option<&NativeTargetKind>) -> Vec<String> {
         Some(NativeTargetKind::AgySettings) => entries.push("settings.toml".to_owned()),
     }
     entries
+}
+
+fn push_resolved_skill_dir(
+    paths: &DaemonPaths,
+    source: &Path,
+    harness: Harness,
+    skill_name: &str,
+    entries: &mut Vec<String>,
+) {
+    let store_root = paths.store_root().as_path();
+    if let Ok(Some(target)) =
+        crate::import::resolve_store_skill_dir(paths, store_root, source, harness, skill_name)
+        && let Ok(relative) = target.strip_prefix(store_root)
+    {
+        let relative = store_rel_string(relative);
+        if !entries.contains(&relative) {
+            entries.push(relative);
+        }
+    }
 }
 
 fn copy_store_for_preview(

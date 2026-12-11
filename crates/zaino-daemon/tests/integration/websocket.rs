@@ -831,14 +831,11 @@ async fn config_import_file_classifies_converts_and_rejects_unsafe_sources() {
     )
     .await
     .expect("rpc");
-    assert_eq!(
-        secret_import["result"]["store_path"],
-        "rules/secret-rule.md"
+    assert_eq!(secret_import["error"]["code"], INVALID_PARAMS);
+    assert!(
+        !store_rules.join("secret-rule.md").exists(),
+        "skipped markdown file must not be written to Store"
     );
-    let secret_stored =
-        std::fs::read_to_string(store_rules.join("secret-rule.md")).expect("read secret rule");
-    assert!(!secret_stored.contains("sk-fake"));
-    assert!(secret_stored.contains("Keep this line."));
 
     let mismatch_src = harness.tmp.path().join(".claude/rules/mismatch.md");
     std::fs::write(&mismatch_src, "# Mismatch\n").expect("write mismatch rule");

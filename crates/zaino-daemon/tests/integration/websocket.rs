@@ -1560,7 +1560,9 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
 
     // A plain topic rule round-trips losslessly and becomes clean after Adopt.
     let native_topic = harness.tmp.path().join(".claude/rules/02-topic.md");
-    std::fs::write(&native_topic, "# Drifted Topic\nEdited.\n").expect("drift topic rule");
+    let topic_text = std::fs::read_to_string(&native_topic).expect("read topic rule");
+    std::fs::write(&native_topic, topic_text.replace("Body.", "Edited body."))
+        .expect("drift topic rule");
     let topic_list = send_rpc(
         &mut ws,
         5,
@@ -1607,7 +1609,7 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     assert!(
         std::fs::read_to_string(store.join("rules/02-topic.md"))
             .expect("read adopted topic")
-            .contains("# Drifted Topic")
+            .contains("Edited body.")
     );
 
     // In-sync targets are rejected: Adopt is only a Drift action.
@@ -1627,7 +1629,12 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
 
     // Machine-scoped rules keep their frontmatter when adopted.
     let native_machine = harness.tmp.path().join(".claude/rules/03-machine.md");
-    std::fs::write(&native_machine, "# Machine edit\n").expect("drift machine rule");
+    let machine_text = std::fs::read_to_string(&native_machine).expect("read machine rule");
+    std::fs::write(
+        &native_machine,
+        machine_text.replace("Only here.", "Only here edited."),
+    )
+    .expect("drift machine rule");
     let machine_list = send_rpc(
         &mut ws,
         9,
@@ -1665,11 +1672,24 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         machine_store.contains("machines:") && machine_store.contains("ws-test"),
         "Store must keep machines frontmatter:\n{machine_store}"
     );
-    assert!(machine_store.contains("# Machine edit"));
+    assert!(machine_store.contains("Only here edited."));
 
     // Conditional rules are 1:1 adoptable, but an edit that spans a conditional boundary fails.
     let native_conditional = harness.tmp.path().join(".claude/rules/04-conditional.md");
-    std::fs::write(&native_conditional, "# Conditional edit\n").expect("drift conditional rule");
+    let conditional_text =
+        std::fs::read_to_string(&native_conditional).expect("read conditional rule");
+    let conditional_header_end = conditional_text
+        .find("\n---\n")
+        .map(|idx| idx + "\n---\n".len())
+        .expect("conditional frontmatter");
+    std::fs::write(
+        &native_conditional,
+        format!(
+            "{}# Completely rewritten\n",
+            &conditional_text[..conditional_header_end]
+        ),
+    )
+    .expect("drift conditional rule");
     let conditional_list = send_rpc(
         &mut ws,
         11,
@@ -1712,7 +1732,9 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         .await
         .expect("regenerate paths");
     let native_paths = harness.tmp.path().join(".claude/rules/06-paths.md");
-    std::fs::write(&native_paths, "# Paths edit\n").expect("drift paths rule");
+    let paths_text = std::fs::read_to_string(&native_paths).expect("read paths rule");
+    std::fs::write(&native_paths, paths_text.replace("Scoped.", "Scoped edit."))
+        .expect("drift paths rule");
     let paths_list = send_rpc(
         &mut ws,
         19,
@@ -1747,7 +1769,7 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     let paths_store =
         std::fs::read_to_string(store.join("rules/06-paths.md")).expect("read paths store");
     assert!(paths_store.contains("paths:"));
-    assert!(paths_store.contains("# Paths edit"));
+    assert!(paths_store.contains("Scoped edit."));
 
     // Partial JSON MCP and settings targets are rejected without touching the Store.
     let native_mcp = harness.tmp.path().join(".claude.json");
@@ -1869,7 +1891,12 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         .await
         .expect("regenerate agent");
     let native_agent = harness.tmp.path().join(".claude/agents/reviewer.md");
-    std::fs::write(&native_agent, "# Review edit\n").expect("drift agent");
+    let agent_text = std::fs::read_to_string(&native_agent).expect("read agent");
+    std::fs::write(
+        &native_agent,
+        agent_text.replace("Review carefully.", "Review very carefully."),
+    )
+    .expect("drift agent");
     let agent_list = send_rpc(
         &mut ws,
         24,
@@ -2443,6 +2470,11 @@ Shared outro.
     let err_msg = adopt_bad["error"]["message"]
         .as_str()
         .expect("error message");
+    let real_store_path = mixed_rule.display().to_string();
+    assert!(
+        err_msg.contains(&real_store_path),
+        "missing real Store path: {err_msg}"
+    );
     assert!(err_msg.contains("mixed.md"), "missing file name: {err_msg}");
     assert!(
         err_msg.contains("generate --overwrite"),

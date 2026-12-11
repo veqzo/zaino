@@ -292,7 +292,7 @@ fn adopt_into_store(
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
     let canonical_claude = paths.claude_paths();
     let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
-    let preview = preview_import(paths, &source, classified.as_ref())?;
+    let preview = preview_import(paths, &source, classified.as_ref(), true)?;
     let preview_destination = preview.paths.store_root().as_path().join(&rel);
     if !preview
         .report
@@ -372,7 +372,7 @@ fn validate_adopt_target(
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     let Some(expected) = expected else {
         return Err(JsonRpcError::invalid_params(
-            "config.adopt is only available for lossless 1:1 Store files",
+            "config.adopt is only available for 1:1 Store files",
         ));
     };
     if expected != store_rel {
@@ -466,6 +466,7 @@ fn preview_import(
     paths: &DaemonPaths,
     source: &Path,
     classified: Option<&NativeTargetKind>,
+    adopt: bool,
 ) -> Result<ImportPreview, JsonRpcError> {
     let source_bytes = read_bounded_bytes(source, MAX_STORE_FILE_BYTES)
         .map_err(|err| {
@@ -498,7 +499,11 @@ fn preview_import(
         &preview_store_entries(classified),
     )?;
     let mut prompter = NonInteractiveSecretPrompter;
-    let machine = resolve_adopt_machine(paths);
+    let machine = if adopt {
+        resolve_adopt_machine(paths).map_err(import_error_to_jsonrpc)?
+    } else {
+        None
+    };
     let report = import_path_with_source_and_machine(
         &preview_paths,
         ImportSource {
@@ -506,9 +511,16 @@ fn preview_import(
             bytes: &source_bytes,
         },
         machine.as_deref(),
+        adopt,
         &mut prompter,
     )
-    .map_err(import_error_to_jsonrpc)?;
+    .map_err(|err| {
+        import_error_to_jsonrpc(reanchor_preview_error(
+            err,
+            preview_paths.store_root().as_path(),
+            paths.store_root().as_path(),
+        ))
+    })?;
     Ok(ImportPreview {
         _dir: dir,
         paths: preview_paths,
@@ -675,7 +687,7 @@ fn import_file_into_store(
     // sources, reveals the daemon-chosen destinations, and detects differing existing files
     // before the real Store is touched. The promoted preview files are the commit, so a source
     // change after the preview cannot reach the real Store.
-    let preview = preview_import(paths, &source, classified.as_ref())?;
+    let preview = preview_import(paths, &source, classified.as_ref(), false)?;
     let preview_entries: Vec<(String, PathBuf)> = preview
         .report
         .destinations
@@ -959,6 +971,31 @@ fn store_rel_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+fn reanchor_preview_error(
+    error: crate::import::ImportError,
+    preview_store_root: &Path,
+    store_root: &Path,
+) -> crate::import::ImportError {
+    match error {
+        crate::import::ImportError::UnmappableAdopt {
+            native_path,
+            store_path,
+            reason,
+        } => {
+            let relative = store_path
+                .strip_prefix(preview_store_root)
+                .map(Path::to_path_buf);
+            let store_path = relative.map_or(store_path, |relative| store_root.join(relative));
+            crate::import::ImportError::UnmappableAdopt {
+                native_path,
+                store_path,
+                reason,
+            }
+        }
+        other => other,
+    }
+}
+
 fn import_error_to_jsonrpc(error: crate::import::ImportError) -> JsonRpcError {
     match error {
         crate::import::ImportError::MissingSourceFile { .. }
@@ -1152,7 +1189,7 @@ mod tests {
             classified,
             Some(NativeTargetKind::ClaudeMcpConfig)
         ));
-        let preview = preview_import(&paths, &source, classified.as_ref())
+        let preview = preview_import(&paths, &source, classified.as_ref(), false)
             .map_err(|err| anyhow::anyhow!(err.message))?;
 
         std::fs::write(
@@ -1193,7 +1230,7 @@ mod tests {
         let canonical_claude = paths.claude_paths();
         let source = std::fs::canonicalize(&source)?;
         let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
-        let error = preview_import(&paths, &source, classified.as_ref())
+        let error = preview_import(&paths, &source, classified.as_ref(), false)
             .err()
             .ok_or_else(|| anyhow::anyhow!("oversized source must be rejected"))?;
         assert!(
@@ -1382,7 +1419,7 @@ mod tests {
             Some(NativeTargetKind::ClaudeMcpConfig)
         ));
 
-        let preview = preview_import(&paths, &source, classified.as_ref())
+        let preview = preview_import(&paths, &source, classified.as_ref(), false)
             .map_err(|err| anyhow::anyhow!(err.message))?;
         assert!(
             preview

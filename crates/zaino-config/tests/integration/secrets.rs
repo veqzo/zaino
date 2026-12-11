@@ -446,3 +446,9 @@ fn detects_nested_url_query_fragment_and_userinfo_without_false_positives() {
         "benign nested URL lookalike must not be detected"
     );
 }
+
+#[test]
+fn secret_scan_handles_multibyte_char_at_auth_scheme_length() {
+    // `·` spans bytes 6..8, so a naive split at `"Bearer ".len()` (7) would panic.
+    assert!(zaino_config::detect_secret_value("skill", None, "abcdef·ghij").is_none());
+}

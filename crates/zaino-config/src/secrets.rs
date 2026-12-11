@@ -710,10 +710,7 @@ fn is_jwt_shape(token: &str) -> bool {
 }
 
 fn strip_auth_scheme_prefix<'a>(val: &'a str, prefix: &str) -> Option<&'a str> {
-    if val.len() < prefix.len() {
-        return None;
-    }
-    let (head, tail) = val.split_at(prefix.len());
+    let (head, tail) = val.split_at_checked(prefix.len())?;
     head.eq_ignore_ascii_case(prefix).then_some(tail)
 }
 

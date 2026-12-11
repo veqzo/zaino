@@ -19,8 +19,8 @@ use crate::drift::{
 use crate::generate::{GenerateOptions, load_manifest, run_generate_with_options};
 use crate::import::{
     ImportReport, ImportSource, MAX_STORE_FILE_BYTES, NonInteractiveSecretPrompter, OverwriteMode,
-    import_path_with_source, read_bounded_bytes, refuse_store_symlinks, remove_store_file,
-    write_store_file,
+    import_path_with_source_and_machine, read_bounded_bytes, refuse_store_symlinks,
+    remove_store_file, resolve_adopt_machine, write_store_file,
 };
 use crate::paths::{DaemonPaths, paths_lexically_equal};
 
@@ -498,12 +498,14 @@ fn preview_import(
         &preview_store_entries(classified),
     )?;
     let mut prompter = NonInteractiveSecretPrompter;
-    let report = import_path_with_source(
+    let machine = resolve_adopt_machine(paths);
+    let report = import_path_with_source_and_machine(
         &preview_paths,
         ImportSource {
             path: source,
             bytes: &source_bytes,
         },
+        machine.as_deref(),
         &mut prompter,
     )
     .map_err(import_error_to_jsonrpc)?;

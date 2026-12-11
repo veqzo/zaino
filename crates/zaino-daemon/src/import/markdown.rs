@@ -17,8 +17,8 @@ use super::{
     SecretCandidate, SecretDecision, SecretPrompter, SkippedSecret, read_bounded_bytes,
     write_store_file,
 };
-pub(super) use skills::import_single_skill_file;
 use skills::import_skills;
+pub(super) use skills::{SkillImportTarget, import_single_skill_file};
 
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
 const PEM_END_PREFIX: &str = "-----END ";

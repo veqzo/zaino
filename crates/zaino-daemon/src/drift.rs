@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use zaino_config::{
     ManifestEntry, ManifestError, ManifestSubEntry, StateManifest, canonical_json_hash,
-    has_conditional_directives, parse_markdown_document, sha256_hex,
+    parse_markdown_document, sha256_hex,
 };
 use zaino_harness::{
     NativeTargetKind, allowed_partial_json_targets, classify_native_path, native_scan_dirs,
@@ -292,11 +292,9 @@ pub fn drifted_store_targets(
     Ok(targets)
 }
 
-/// Returns the Store-relative destination when `native_path` round-trips 1:1 to its Store source.
+/// Returns the Store-relative destination when `native_path` maps 1:1 to a Store source.
 ///
-/// Routing keys, `paths`, and conditional comment blocks are removed or rewritten during
-/// generation, so adopting their rendered native file would silently change scope. Such entries
-/// return `None` and Adopt stays unavailable.
+/// Root rules (N:1) and partial JSON files return `None` and Adopt stays unavailable.
 pub(crate) fn one_to_one_store_path(
     paths: &DaemonPaths,
     native_path: &Path,
@@ -341,33 +339,10 @@ pub(crate) fn one_to_one_store_path(
             });
         }
     };
-    let Ok(document) = parse_markdown_document(&raw) else {
+    let Ok(_document) = parse_markdown_document(&raw) else {
         return Ok(None);
     };
 
-    // Claude commands and agents are imported with `harnesses: [claude]`; that single routing
-    // key is a lossless round-trip for those Claude-only entries.
-    let claude_only = matches!(
-        kind,
-        NativeTargetKind::ClaudeCommand { .. } | NativeTargetKind::ClaudeAgent { .. }
-    );
-    // A malformed `harnesses` value cannot round-trip, so it blocks Adopt.
-    let allowed_claude_harness = claude_only
-        && match document.frontmatter.get_string_or_list("harnesses") {
-            Ok(None) => true,
-            Ok(Some(values)) => values.len() == 1 && values[0] == "claude",
-            Err(_) => false,
-        };
-    let has_routing = document.frontmatter.contains_key("roles")
-        || document.frontmatter.contains_key("machines")
-        || (!allowed_claude_harness && document.frontmatter.contains_key("harnesses"));
-    if has_routing
-        || document.frontmatter.contains_key("paths")
-        || document.frontmatter.contains_key("trigger")
-        || has_conditional_directives(&document.body)
-    {
-        return Ok(None);
-    }
     Ok(Some(expected))
 }
 

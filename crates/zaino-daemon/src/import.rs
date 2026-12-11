@@ -9,7 +9,10 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use zaino_config::{FrontmatterError, StoreError, init_store, is_valid_var_name};
+use zaino_config::{
+    ConditionContext, FrontmatterError, StoreError, init_store, is_valid_var_name,
+    merge_conditional_body, parse_markdown_document,
+};
 use zaino_harness::{
     FilePermissions, Harness, MarkdownImportOptions, NativeTargetKind, classify_native_path,
     convert_markdown_for_store,
@@ -17,9 +20,13 @@ use zaino_harness::{
 
 use crate::drift::{DriftError, record_adopted_path};
 use crate::generate::atomic_write::write_bytes_atomic;
+use crate::generate::load_manifest;
+use crate::identity::{read_env_machine, resolve_machine_identity};
 use crate::paths::DaemonPaths;
 
-use markdown::{import_all_markdown, import_single_skill_file, sanitize_markdown_secrets};
+use markdown::{
+    SkillImportTarget, import_all_markdown, import_single_skill_file, sanitize_markdown_secrets,
+};
 use structured::{
     import_agy_hooks_file, import_agy_mcp_file, import_agy_settings_file, import_all_structured,
     import_claude_mcp_file, import_claude_settings_file,
@@ -310,6 +317,18 @@ pub enum ImportError {
         /// Symlink path encountered inside the Store.
         path: PathBuf,
     },
+    /// Native Markdown edit could not be safely merged back into the Store file.
+    #[error(
+        "cannot safely adopt `{native_path}` into Store `{store_path}`: {reason}. Run `zaino-daemon generate --overwrite {native_path}` to restore the Store version"
+    )]
+    UnmappableAdopt {
+        /// Native file path that was edited.
+        native_path: PathBuf,
+        /// Target Store file path.
+        store_path: PathBuf,
+        /// Why the edit could not be mapped.
+        reason: String,
+    },
     /// Updating the local state manifest after Adopt failed.
     #[error(transparent)]
     Drift(#[from] DriftError),
@@ -414,19 +433,32 @@ pub fn import_path(
             max_bytes: MAX_STORE_FILE_BYTES,
         });
     };
-    import_path_with_source(
+    let machine = resolve_adopt_machine(paths);
+    import_path_with_source_and_machine(
         paths,
         ImportSource {
             path: &abs_path,
             bytes: &source_bytes,
         },
+        machine.as_deref(),
         prompter,
     )
 }
 
-pub(crate) fn import_path_with_source(
+pub(crate) fn resolve_adopt_machine(paths: &DaemonPaths) -> Option<String> {
+    if let Ok(Some(manifest)) = load_manifest(&paths.state_manifest_path()) {
+        return Some(manifest.machine.as_str().to_owned());
+    }
+    let env_machine = read_env_machine().ok().flatten();
+    resolve_machine_identity(paths, env_machine.as_deref())
+        .ok()
+        .map(|resolved| resolved.name.as_str().to_owned())
+}
+
+pub(crate) fn import_path_with_source_and_machine(
     paths: &DaemonPaths,
     source: ImportSource<'_>,
+    machine: Option<&str>,
     prompter: &mut dyn SecretPrompter,
 ) -> Result<ImportReport, ImportError> {
     init_store(paths.store_root())?;
@@ -448,6 +480,7 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: false,
                     force_harness_tag: Some(Harness::Claude),
                 },
+                machine,
                 prompter,
                 &mut report,
             )?;
@@ -463,6 +496,7 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: false,
                     force_harness_tag: Some(Harness::Agy),
                 },
+                machine,
                 prompter,
                 &mut report,
             )?;
@@ -478,6 +512,7 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: false,
                     force_harness_tag: None,
                 },
+                machine,
                 prompter,
                 &mut report,
             )?;
@@ -493,6 +528,7 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: false,
                     force_harness_tag: None,
                 },
+                machine,
                 prompter,
                 &mut report,
             )?;
@@ -503,10 +539,13 @@ pub(crate) fn import_path_with_source(
         }) => {
             import_single_skill_file(
                 source,
-                &skill_name,
-                &rel_path,
-                Harness::Claude,
+                SkillImportTarget {
+                    skill_name: &skill_name,
+                    rel_path: &rel_path,
+                    harness: Harness::Claude,
+                },
                 store_root,
+                machine,
                 prompter,
                 &mut report,
             )?;
@@ -517,10 +556,13 @@ pub(crate) fn import_path_with_source(
         }) => {
             import_single_skill_file(
                 source,
-                &skill_name,
-                &rel_path,
-                Harness::Agy,
+                SkillImportTarget {
+                    skill_name: &skill_name,
+                    rel_path: &rel_path,
+                    harness: Harness::Agy,
+                },
                 store_root,
+                machine,
                 prompter,
                 &mut report,
             )?;
@@ -536,6 +578,7 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: true,
                     force_harness_tag: None,
                 },
+                machine,
                 prompter,
                 &mut report,
             )?;
@@ -551,6 +594,7 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: true,
                     force_harness_tag: None,
                 },
+                machine,
                 prompter,
                 &mut report,
             )?;
@@ -586,11 +630,13 @@ fn import_single_markdown(
     source: ImportSource<'_>,
     dest_path: &Path,
     opts: MarkdownImportOptions,
+    machine: Option<&str>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let raw = sanitize_markdown_secrets(source.path, source.text()?, prompter, report)?;
-    let converted = convert_markdown_for_store(&raw, opts)?;
+    let converted =
+        merge_or_convert_markdown_for_store(source.path, dest_path, &raw, opts, machine)?;
     write_store_file(
         store_root,
         dest_path,
@@ -599,6 +645,42 @@ fn import_single_markdown(
         OverwriteMode::Overwrite,
         report,
     )
+}
+
+pub(super) fn merge_or_convert_markdown_for_store(
+    native_path: &Path,
+    dest_path: &Path,
+    raw: &str,
+    opts: MarkdownImportOptions,
+    machine: Option<&str>,
+) -> Result<String, ImportError> {
+    match fs::read_to_string(dest_path) {
+        Ok(existing_store_raw) => {
+            let existing_doc = parse_markdown_document(&existing_store_raw)?;
+            let edited_doc = parse_markdown_document(raw)?;
+            let cond_ctx = ConditionContext {
+                harness: Some(opts.harness.as_str()),
+                role: None,
+                machine,
+            };
+            let merged_body =
+                merge_conditional_body(&existing_doc.body, &edited_doc.body, &cond_ctx).map_err(
+                    |err| ImportError::UnmappableAdopt {
+                        native_path: native_path.to_path_buf(),
+                        store_path: dest_path.to_path_buf(),
+                        reason: err.to_string(),
+                    },
+                )?;
+            Ok(existing_doc.frontmatter.render_markdown(&merged_body)?)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(convert_markdown_for_store(raw, opts)?)
+        }
+        Err(source) => Err(ImportError::ReadFile {
+            path: dest_path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 fn import_unclassified_markdown(
@@ -635,6 +717,7 @@ fn import_unclassified_markdown(
             tag_claude_only: false,
             force_harness_tag: None,
         },
+        None,
         prompter,
         report,
     )

@@ -159,6 +159,7 @@ pub(in super::super) fn import_single_skill_file(
         let raw = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?;
         let converted = super::super::merge_or_convert_markdown_for_store(
             skill_src_file,
+            store_root,
             &target,
             &raw,
             MarkdownImportOptions {
@@ -167,6 +168,7 @@ pub(in super::super) fn import_single_skill_file(
                 tag_claude_only: false,
                 force_harness_tag: None,
             },
+            false,
             adopt,
         )?;
         write_store_file(

@@ -22,7 +22,6 @@ use zaino_harness::{
 use crate::drift::{DriftError, record_adopted_path};
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::generate::load_manifest;
-use crate::identity::{read_env_machine, resolve_machine_identity};
 use crate::paths::DaemonPaths;
 
 use markdown::{
@@ -404,13 +403,13 @@ impl<'a> ImportSource<'a> {
     }
 }
 
-/// Options controlling whether a Markdown import merges into an existing Store file.
+/// Options controlling how a Markdown import merges into an existing Store file.
 #[derive(Clone, Copy)]
 pub(super) struct AdoptContext<'a> {
     /// Active Machine name for conditional evaluation.
     pub machine: Option<&'a str>,
-    /// Whether the source is a tracked native target (Adopt) instead of a plain import.
-    pub enabled: bool,
+    /// Store-relative sources tracked for this native target; `None` for a plain import.
+    pub tracked_sources: Option<&'a [String]>,
 }
 
 /// Imports a single native file into the Store (`zaino-daemon import <path>` and Drift Adopt).
@@ -452,11 +451,10 @@ pub fn import_path(
             max_bytes: MAX_STORE_FILE_BYTES,
         });
     };
-    let adopt = is_tracked_manifest_target(paths, &abs_path)?;
-    let machine = if adopt {
-        resolve_adopt_machine(paths)?
-    } else {
-        None
+    let tracked = tracked_manifest_target(paths, &abs_path)?;
+    let (machine, sources) = match tracked {
+        Some((machine, sources)) => (Some(machine), Some(sources)),
+        None => (None, None),
     };
     import_path_with_source_and_machine(
         paths,
@@ -465,43 +463,40 @@ pub fn import_path(
             bytes: &source_bytes,
         },
         machine.as_deref(),
-        adopt,
+        sources.as_deref(),
         prompter,
     )
 }
 
-/// Returns `true` when `source` is a native target already tracked by the state manifest.
-pub(crate) fn is_tracked_manifest_target(
+/// Returns the manifest Machine and Store-relative sources when `source` is a tracked target.
+pub(crate) fn tracked_manifest_target(
     paths: &DaemonPaths,
     source: &Path,
-) -> Result<bool, ImportError> {
-    let manifest = load_manifest(&paths.state_manifest_path())?;
-    let source = dunce::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-    Ok(manifest.is_some_and(|manifest| {
-        manifest
-            .entries
-            .keys()
-            .any(|tracked| crate::paths::paths_lexically_equal(tracked, &source))
-    }))
+) -> Result<Option<(String, Vec<String>)>, ImportError> {
+    let Some(manifest) = load_manifest(&paths.state_manifest_path())? else {
+        return Ok(None);
+    };
+    let canonical = dunce::canonicalize(source).map_err(|source_err| ImportError::ReadFile {
+        path: source.to_path_buf(),
+        source: source_err,
+    })?;
+    Ok(manifest
+        .entries
+        .iter()
+        .find(|(tracked, _)| crate::paths::paths_lexically_equal(tracked, &canonical))
+        .map(|(_, entry)| (manifest.machine.as_str().to_owned(), entry.sources.clone())))
 }
 
 pub(crate) fn resolve_adopt_machine(paths: &DaemonPaths) -> Result<Option<String>, ImportError> {
-    if let Some(manifest) = load_manifest(&paths.state_manifest_path())? {
-        return Ok(Some(manifest.machine.as_str().to_owned()));
-    }
-    let env_machine = read_env_machine()?;
-    match resolve_machine_identity(paths, env_machine.as_deref()) {
-        Ok(resolved) => Ok(Some(resolved.name.as_str().to_owned())),
-        Err(crate::identity::MachineIdentityError::NotConfigured) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
+    Ok(load_manifest(&paths.state_manifest_path())?
+        .map(|manifest| manifest.machine.as_str().to_owned()))
 }
 
 pub(crate) fn import_path_with_source_and_machine(
     paths: &DaemonPaths,
     source: ImportSource<'_>,
     machine: Option<&str>,
-    adopt: bool,
+    tracked_sources: Option<&[String]>,
     prompter: &mut dyn SecretPrompter,
 ) -> Result<ImportReport, ImportError> {
     init_store(paths.store_root())?;
@@ -512,7 +507,7 @@ pub(crate) fn import_path_with_source_and_machine(
     let mut report = ImportReport::default();
     let adopt = AdoptContext {
         machine,
-        enabled: adopt,
+        tracked_sources,
     };
 
     match classify_native_path(&canonical_home, &canonical_claude, source.path) {
@@ -527,6 +522,7 @@ pub(crate) fn import_path_with_source_and_machine(
                     tag_claude_only: false,
                     force_harness_tag: Some(Harness::Claude),
                 },
+                false,
                 adopt,
                 prompter,
                 &mut report,
@@ -543,6 +539,7 @@ pub(crate) fn import_path_with_source_and_machine(
                     tag_claude_only: false,
                     force_harness_tag: Some(Harness::Agy),
                 },
+                false,
                 adopt,
                 prompter,
                 &mut report,
@@ -559,6 +556,7 @@ pub(crate) fn import_path_with_source_and_machine(
                     tag_claude_only: false,
                     force_harness_tag: None,
                 },
+                true,
                 adopt,
                 prompter,
                 &mut report,
@@ -575,6 +573,7 @@ pub(crate) fn import_path_with_source_and_machine(
                     tag_claude_only: false,
                     force_harness_tag: None,
                 },
+                true,
                 adopt,
                 prompter,
                 &mut report,
@@ -625,6 +624,7 @@ pub(crate) fn import_path_with_source_and_machine(
                     tag_claude_only: true,
                     force_harness_tag: None,
                 },
+                false,
                 adopt,
                 prompter,
                 &mut report,
@@ -641,6 +641,7 @@ pub(crate) fn import_path_with_source_and_machine(
                     tag_claude_only: true,
                     force_harness_tag: None,
                 },
+                false,
                 adopt,
                 prompter,
                 &mut report,
@@ -672,17 +673,30 @@ pub(crate) fn import_path_with_source_and_machine(
     Ok(report)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "import pipeline passes the classified destination and options explicitly"
+)]
 fn import_single_markdown(
     store_root: &Path,
     source: ImportSource<'_>,
     dest_path: &Path,
     opts: MarkdownImportOptions,
+    is_rule: bool,
     adopt: AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let raw = sanitize_markdown_secrets(source.path, source.text()?, prompter, report)?;
-    let converted = merge_or_convert_markdown_for_store(source.path, dest_path, &raw, opts, adopt)?;
+    let converted = merge_or_convert_markdown_for_store(
+        source.path,
+        store_root,
+        dest_path,
+        &raw,
+        opts,
+        is_rule,
+        adopt,
+    )?;
     write_store_file(
         store_root,
         dest_path,
@@ -695,13 +709,31 @@ fn import_single_markdown(
 
 pub(super) fn merge_or_convert_markdown_for_store(
     native_path: &Path,
+    store_root: &Path,
     dest_path: &Path,
     raw: &str,
     opts: MarkdownImportOptions,
+    is_rule: bool,
     adopt: AdoptContext<'_>,
 ) -> Result<String, ImportError> {
-    if !adopt.enabled {
+    let Some(tracked_sources) = adopt.tracked_sources else {
         return Ok(convert_markdown_for_store(raw, opts)?);
+    };
+    let dest_rel = dest_path
+        .strip_prefix(store_root)
+        .map_err(|_| ImportError::UnmappableAdopt {
+            native_path: native_path.to_path_buf(),
+            store_path: dest_path.to_path_buf(),
+            reason: "destination is outside the Store root".to_owned(),
+        })?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if tracked_sources.len() != 1 || tracked_sources[0] != dest_rel {
+        return Err(ImportError::UnmappableAdopt {
+            native_path: native_path.to_path_buf(),
+            store_path: dest_path.to_path_buf(),
+            reason: "native target does not map to exactly one Store file".to_owned(),
+        });
     }
     match fs::read_to_string(dest_path) {
         Ok(existing_store_raw) => {
@@ -712,7 +744,8 @@ pub(super) fn merge_or_convert_markdown_for_store(
                 role: None,
                 machine: adopt.machine,
             };
-            let expected = expected_store_frontmatter(&existing_doc, dest_path, opts, &cond_ctx)?;
+            let expected =
+                expected_store_frontmatter(&existing_doc, dest_path, opts, is_rule, &cond_ctx)?;
             if edited_doc.frontmatter != expected {
                 return Err(ImportError::UnmappableAdopt {
                     native_path: native_path.to_path_buf(),
@@ -746,16 +779,13 @@ fn expected_store_frontmatter(
     existing: &MarkdownDocument,
     dest_path: &Path,
     opts: MarkdownImportOptions,
+    is_rule: bool,
     ctx: &ConditionContext<'_>,
 ) -> Result<Frontmatter, ImportError> {
     if opts.is_root {
         return Ok(Frontmatter::default());
     }
-    let parent = dest_path
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str());
-    if parent != Some("rules") {
+    if !is_rule {
         return Ok(existing.frontmatter.without_routing_keys());
     }
     let paths = existing.frontmatter.get_string_or_list("paths")?;
@@ -809,9 +839,10 @@ fn import_unclassified_markdown(
             tag_claude_only: false,
             force_harness_tag: None,
         },
+        false,
         AdoptContext {
             machine: None,
-            enabled: false,
+            tracked_sources: None,
         },
         prompter,
         report,

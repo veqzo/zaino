@@ -292,7 +292,8 @@ fn adopt_into_store(
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
     let canonical_claude = paths.claude_paths();
     let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
-    let preview = preview_import(paths, &source, classified.as_ref(), true)?;
+    let tracked_sources = [store_rel_string(&rel)];
+    let preview = preview_import(paths, &source, classified.as_ref(), Some(&tracked_sources))?;
     let preview_destination = preview.paths.store_root().as_path().join(&rel);
     if !preview
         .report
@@ -466,7 +467,7 @@ fn preview_import(
     paths: &DaemonPaths,
     source: &Path,
     classified: Option<&NativeTargetKind>,
-    adopt: bool,
+    tracked_sources: Option<&[String]>,
 ) -> Result<ImportPreview, JsonRpcError> {
     let source_bytes = read_bounded_bytes(source, MAX_STORE_FILE_BYTES)
         .map_err(|err| {
@@ -499,7 +500,7 @@ fn preview_import(
         &preview_store_entries(classified),
     )?;
     let mut prompter = NonInteractiveSecretPrompter;
-    let machine = if adopt {
+    let machine = if tracked_sources.is_some() {
         resolve_adopt_machine(paths).map_err(import_error_to_jsonrpc)?
     } else {
         None
@@ -511,7 +512,7 @@ fn preview_import(
             bytes: &source_bytes,
         },
         machine.as_deref(),
-        adopt,
+        tracked_sources,
         &mut prompter,
     )
     .map_err(|err| {
@@ -687,7 +688,7 @@ fn import_file_into_store(
     // sources, reveals the daemon-chosen destinations, and detects differing existing files
     // before the real Store is touched. The promoted preview files are the commit, so a source
     // change after the preview cannot reach the real Store.
-    let preview = preview_import(paths, &source, classified.as_ref(), false)?;
+    let preview = preview_import(paths, &source, classified.as_ref(), None)?;
     let preview_entries: Vec<(String, PathBuf)> = preview
         .report
         .destinations
@@ -1241,7 +1242,7 @@ mod tests {
             classified,
             Some(NativeTargetKind::ClaudeMcpConfig)
         ));
-        let preview = preview_import(&paths, &source, classified.as_ref(), false)
+        let preview = preview_import(&paths, &source, classified.as_ref(), None)
             .map_err(|err| anyhow::anyhow!(err.message))?;
 
         std::fs::write(
@@ -1282,7 +1283,7 @@ mod tests {
         let canonical_claude = paths.claude_paths();
         let source = std::fs::canonicalize(&source)?;
         let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
-        let error = preview_import(&paths, &source, classified.as_ref(), false)
+        let error = preview_import(&paths, &source, classified.as_ref(), None)
             .err()
             .ok_or_else(|| anyhow::anyhow!("oversized source must be rejected"))?;
         assert!(
@@ -1534,7 +1535,7 @@ mod tests {
             Some(NativeTargetKind::ClaudeMcpConfig)
         ));
 
-        let preview = preview_import(&paths, &source, classified.as_ref(), false)
+        let preview = preview_import(&paths, &source, classified.as_ref(), None)
             .map_err(|err| anyhow::anyhow!(err.message))?;
         assert!(
             preview

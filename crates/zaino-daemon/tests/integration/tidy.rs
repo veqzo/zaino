@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+use toml::Value;
+
 const MARKERS: [&str; 3] = [
     concat!("TO", "DO"),
     concat!("FIX", "ME"),
@@ -8,6 +11,102 @@ const MARKERS: [&str; 3] = [
 ];
 const IGNORE_ATTR: &str = concat!("#[", "ignore");
 const CRATE_ALLOW: &str = concat!("#![", "allow(");
+const DEPENDENCY_DIRECTIONS: [(&str, &[&str]); 5] = [
+    ("zaino-protocol", &[]),
+    ("zaino-config", &[]),
+    ("zaino-harness", &["zaino-config"]),
+    ("zaino", &["zaino-protocol"]),
+    (
+        "zaino-daemon",
+        &["zaino-protocol", "zaino-config", "zaino-harness"],
+    ),
+];
+
+fn workspace_root() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+}
+
+fn read_manifest(dir: &Path) -> anyhow::Result<Value> {
+    let path = dir.join("Cargo.toml");
+    let contents = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    toml::from_str(&contents).with_context(|| format!("parse {}", path.display()))
+}
+
+#[test]
+fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
+    let root = workspace_root();
+    let workspace_manifest = read_manifest(root)?;
+    let workspace = &workspace_manifest["workspace"];
+    assert_eq!(
+        workspace["members"].as_array().expect("workspace members"),
+        &[Value::String("crates/*".to_owned())],
+        "update tidy's member discovery when the workspace layout changes"
+    );
+    assert!(
+        workspace.get("exclude").is_none(),
+        "update tidy's member discovery when workspace exclusions are added"
+    );
+    let mut members = fs::read_dir(root.join("crates"))
+        .expect("walk crates/")
+        .map(|entry| entry.expect("read crate directory entry").path())
+        .filter(|dir| dir.join("Cargo.toml").is_file())
+        .collect::<Vec<_>>();
+    members.sort();
+    let manifests = members
+        .iter()
+        .map(|dir| read_manifest(dir))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let names = manifests
+        .iter()
+        .map(|manifest| manifest["package"]["name"].as_str().expect("package name"))
+        .collect::<Vec<_>>();
+
+    for (name, manifest) in names.iter().copied().zip(&manifests) {
+        let (_, allowed) = DEPENDENCY_DIRECTIONS
+            .iter()
+            .find(|(member, _)| *member == name)
+            .with_context(|| format!("{name}: define its workspace dependency directions"))?;
+        assert_eq!(
+            manifest
+                .get("lints")
+                .and_then(|lints| lints.get("workspace")),
+            Some(&Value::Boolean(true)),
+            "{name}: inherit workspace lints"
+        );
+
+        let targets = manifest.get("target").and_then(Value::as_table);
+        for scope in std::iter::once(manifest).chain(targets.into_iter().flat_map(|t| t.values())) {
+            for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                let Some(dependencies) = scope.get(kind).and_then(Value::as_table) else {
+                    continue;
+                };
+                for (key, declaration) in dependencies {
+                    let declaration = if declaration.get("workspace") == Some(&Value::Boolean(true))
+                    {
+                        &workspace["dependencies"][key.as_str()]
+                    } else {
+                        declaration
+                    };
+                    let package = declaration
+                        .get("package")
+                        .and_then(Value::as_str)
+                        .unwrap_or(key);
+                    assert!(
+                        !names.contains(&package) || allowed.contains(&package),
+                        "{name}: {kind} may not include workspace member {package}"
+                    );
+                    assert!(
+                        !(matches!(name, "zaino-config" | "zaino-harness")
+                            && kind == "dependencies"
+                            && package == "tokio"),
+                        "{name}: normal dependencies may not include tokio"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 fn check_source(path: &Path, src: &str, violations: &mut Vec<String>) {
     for (idx, line) in src.lines().enumerate() {
@@ -83,15 +182,21 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
 
 #[test]
 fn workspace_is_tidy() {
-    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .join("crates");
+    let crates_dir = workspace_root().join("crates");
     let mut files = Vec::new();
     collect_rs_files(&crates_dir, &mut files).expect("walk crates/");
+    files.sort();
     let mut violations = Vec::new();
     for file in files {
+        let relative = file.strip_prefix(&crates_dir).expect("file under crates/");
+        if relative
+            .components()
+            .nth(1)
+            .is_some_and(|part| part.as_os_str() == "src")
+            && relative.file_name().is_some_and(|name| name == "mod.rs")
+        {
+            violations.push(format!("{}: use a named module file", relative.display()));
+        }
         let src = fs::read_to_string(&file).expect("read Rust source");
         check_source(&file, &src, &mut violations);
     }

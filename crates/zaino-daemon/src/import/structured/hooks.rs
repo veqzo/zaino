@@ -11,6 +11,7 @@ use zaino_config::{
 use zaino_harness::{FilePermissions, Harness, legacy_sync_script_name, reverse_map_hook_tool};
 
 use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
+use super::parse_json_config;
 use super::sanitize_filename_stem;
 use super::secrets::prompt_and_replace_secret;
 
@@ -128,10 +129,7 @@ pub(super) fn import_agy_hooks_str(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let parsed: Value = serde_json::from_str(raw).map_err(|source| ImportError::ParseJson {
-        path: source_path.to_path_buf(),
-        source,
-    })?;
+    let parsed = parse_json_config(source_path, raw)?;
     let Some(root_obj) = parsed.as_object() else {
         return Ok(());
     };

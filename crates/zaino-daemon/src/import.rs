@@ -207,8 +207,14 @@ pub enum ImportError {
     #[error(transparent)]
     Store(#[from] StoreError),
     /// Normalizing or rendering Markdown frontmatter failed.
-    #[error(transparent)]
-    Frontmatter(#[from] FrontmatterError),
+    #[error("failed to parse Markdown in `{path}`: {source}")]
+    Markdown {
+        /// Native source file path.
+        path: PathBuf,
+        /// Underlying frontmatter error.
+        #[source]
+        source: FrontmatterError,
+    },
     /// Reading a native directory failed.
     #[error("failed to read directory `{path}`: {source}")]
     ReadDir {
@@ -746,8 +752,18 @@ fn ensure_variant_target_allowed(
             });
         }
     };
-    let doc = parse_markdown_document(&existing_raw)?;
-    let existing_name = doc.frontmatter.get_native_name()?.or_else(|| {
+    let doc = parse_markdown_document(&existing_raw).map_err(|source| ImportError::Markdown {
+        path: target.to_path_buf(),
+        source,
+    })?;
+    let existing_name = doc
+        .frontmatter
+        .get_native_name()
+        .map_err(|source| ImportError::Markdown {
+            path: target.to_path_buf(),
+            source,
+        })?
+        .or_else(|| {
         target
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -980,7 +996,7 @@ pub(super) fn merge_or_convert_markdown_for_store(
     adopt: AdoptContext<'_>,
 ) -> Result<String, ImportError> {
     let Some(tracked_sources) = adopt.tracked_sources else {
-        return Ok(convert_markdown_for_store(raw, &opts)?);
+        return convert_markdown(native_path, raw, &opts);
     };
     let dest_rel = dest_path
         .strip_prefix(store_root)
@@ -1000,8 +1016,18 @@ pub(super) fn merge_or_convert_markdown_for_store(
     }
     match fs::read_to_string(dest_path) {
         Ok(existing_store_raw) => {
-            let existing_doc = parse_markdown_document(&existing_store_raw)?;
-            let edited_doc = parse_markdown_document(raw)?;
+            let existing_doc =
+                parse_markdown_document(&existing_store_raw).map_err(|source| {
+                    ImportError::Markdown {
+                        path: dest_path.to_path_buf(),
+                        source,
+                    }
+                })?;
+            let edited_doc =
+                parse_markdown_document(raw).map_err(|source| ImportError::Markdown {
+                    path: native_path.to_path_buf(),
+                    source,
+                })?;
             let cond_ctx = ConditionContext {
                 harness: Some(opts.harness.as_str()),
                 role: None,
@@ -1025,10 +1051,15 @@ pub(super) fn merge_or_convert_markdown_for_store(
                         reason: err.to_string(),
                     },
                 )?;
-            Ok(splice_markdown_body(&existing_store_raw, &merged_body)?)
+            splice_markdown_body(&existing_store_raw, &merged_body).map_err(|source| {
+                ImportError::Markdown {
+                    path: dest_path.to_path_buf(),
+                    source,
+                }
+            })
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Ok(convert_markdown_for_store(raw, &opts)?)
+            convert_markdown(native_path, raw, &opts)
         }
         Err(source) => Err(ImportError::ReadFile {
             path: dest_path.to_path_buf(),
@@ -1051,8 +1082,18 @@ fn expected_store_frontmatter(
     if !is_rule {
         return Ok(existing.frontmatter.without_routing_keys());
     }
-    let paths = existing.frontmatter.get_string_or_list("paths")?;
-    let description = existing.frontmatter.get_string("description")?;
+    let markdown_error = |source| ImportError::Markdown {
+        path: dest_path.to_path_buf(),
+        source,
+    };
+    let paths = existing
+        .frontmatter
+        .get_string_or_list("paths")
+        .map_err(markdown_error)?;
+    let description = existing
+        .frontmatter
+        .get_string("description")
+        .map_err(markdown_error)?;
     let rule_name = dest_path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -1066,6 +1107,18 @@ fn expected_store_frontmatter(
         rule_name,
         &body,
     ))
+}
+
+/// Converts native Markdown into Store Markdown and names the source file on parse errors.
+pub(super) fn convert_markdown(
+    path: &Path,
+    raw: &str,
+    opts: &MarkdownImportOptions,
+) -> Result<String, ImportError> {
+    convert_markdown_for_store(raw, opts).map_err(|source| ImportError::Markdown {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn import_unclassified_markdown(

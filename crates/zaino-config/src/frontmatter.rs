@@ -386,10 +386,17 @@ pub fn parse_markdown_document(raw: &str) -> Result<MarkdownDocument, Frontmatte
     };
 
     let yaml_normalized = yaml_raw.replace("\r\n", "\n");
-    let parsed: Value =
-        serde_yaml_ng::from_str(&yaml_normalized).map_err(|err| FrontmatterError::InvalidYaml {
-            source: Box::new(err),
-        })?;
+    let parsed: Value = match serde_yaml_ng::from_str(&yaml_normalized) {
+        Ok(parsed) => parsed,
+        Err(strict_error) => match parse_lenient_frontmatter(&yaml_normalized) {
+            Some(entries) => Value::Mapping(entries),
+            None => {
+                return Err(FrontmatterError::InvalidYaml {
+                    source: Box::new(strict_error),
+                });
+            }
+        },
+    };
     let entries = match parsed {
         Value::Null => Mapping::new(),
         Value::Mapping(map) => map,
@@ -450,6 +457,52 @@ fn leading_blank_lines(body: &str) -> &str {
         .find_map(|(idx, ch)| (ch != '\n' && ch != '\r').then_some(idx))
         .unwrap_or(body.len());
     &body[..end]
+}
+
+/// Retries YAML parsing for simple top-level `key: value` lines.
+///
+/// Values are parsed as YAML scalars when possible. Plain values that are not valid
+/// YAML (for example an unquoted description containing `: `) become quoted strings.
+/// Returns `None` when a line is not a simple top-level `key: value` pair.
+fn parse_lenient_frontmatter(yaml_raw: &str) -> Option<Mapping> {
+    let mut entries = Mapping::new();
+    for line in yaml_raw.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            return None;
+        }
+        let (key, value) = match trimmed.split_once(": ") {
+            Some((key, value)) => (key, value),
+            None => (trimmed.strip_suffix(':')?, ""),
+        };
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        {
+            return None;
+        }
+        let value = value.trim_start();
+        if value.is_empty() {
+            entries.insert(Value::String(key.to_owned()), Value::Null);
+            continue;
+        }
+        if value.starts_with(['|', '>']) {
+            return None;
+        }
+        let parsed_value = match serde_yaml_ng::from_str::<Value>(value) {
+            Ok(Value::Mapping(_)) if !value.starts_with('{') => Value::String(value.to_owned()),
+            Ok(parsed) => parsed,
+            Err(_) if value.starts_with(['[', '{']) => return None,
+            Err(_) => Value::String(value.to_owned()),
+        };
+        entries.insert(Value::String(key.to_owned()), parsed_value);
+    }
+    Some(entries)
 }
 
 /// Splits an optional BOM and YAML frontmatter block from `input`.

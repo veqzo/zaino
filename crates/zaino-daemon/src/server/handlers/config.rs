@@ -1082,7 +1082,7 @@ fn reanchor_preview_error(
         },
         other @ (ImportError::Store(_)
         | ImportError::StoreLoad(_)
-        | ImportError::Frontmatter(_)
+        | ImportError::Markdown { .. }
         | ImportError::PromptIo(_)
         | ImportError::InvalidVarName { .. }
         | ImportError::Conditional(_)

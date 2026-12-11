@@ -187,6 +187,45 @@ fn rejects_invalid_frontmatter_errors() {
 }
 
 #[test]
+fn leniently_parses_unquoted_colon_in_simple_value() {
+    let raw = "\
+---
+name: open-source
+description: Prepare a repo for public launch: write or update the README.
+disable-model-invocation: true
+---
+
+# Open Source
+";
+    let doc = parse_markdown_document(raw).expect("parse lenient frontmatter");
+    assert_eq!(
+        doc.frontmatter
+            .get_string("description")
+            .expect("description"),
+        Some("Prepare a repo for public launch: write or update the README.".to_owned())
+    );
+    assert_eq!(
+        doc.frontmatter
+            .get_bool("disable-model-invocation")
+            .expect("bool field"),
+        Some(true)
+    );
+
+    let rendered = doc
+        .frontmatter
+        .render_markdown(&doc.body)
+        .expect("render frontmatter");
+    let reparsed = parse_markdown_document(&rendered).expect("reparse rendered frontmatter");
+    assert_eq!(
+        reparsed
+            .frontmatter
+            .get_string("description")
+            .expect("description"),
+        Some("Prepare a repo for public launch: write or update the README.".to_owned())
+    );
+}
+
+#[test]
 fn extract_first_h1_skips_code_fences_and_h2() {
     let md = "\
 ## Subheading first

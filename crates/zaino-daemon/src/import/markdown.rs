@@ -10,12 +10,12 @@ use zaino_config::{
     is_only_var_refs, is_secret_key_name, is_secret_value_pattern, is_valid_var_name,
     parse_markdown_document, redact_secret_preview, suggest_var_name,
 };
-use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
+use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions};
 
 use super::{
     ImportError, ImportReport, MAX_STORE_FILE_BYTES, OverwriteMode, ReplacedSecret,
-    SecretCandidate, SecretDecision, SecretPrompter, SkippedSecret, read_bounded_bytes,
-    write_store_file,
+    SecretCandidate, SecretDecision, SecretPrompter, SkippedSecret, convert_markdown,
+    read_bounded_bytes, write_store_file,
 };
 use skills::import_skills;
 pub(super) use skills::import_single_skill_file;
@@ -76,7 +76,8 @@ fn import_root_rules(
     match (claude_raw, agy_raw) {
         (None, None) => {}
         (Some(raw), None) => {
-            let converted = convert_markdown_for_store(
+            let converted = convert_markdown(
+                &claude_path,
                 &raw,
                 &MarkdownImportOptions {
                     harness: Harness::Claude,
@@ -97,7 +98,8 @@ fn import_root_rules(
             )?;
         }
         (None, Some(raw)) => {
-            let converted = convert_markdown_for_store(
+            let converted = convert_markdown(
+                &agy_path,
                 &raw,
                 &MarkdownImportOptions {
                     harness: Harness::Agy,
@@ -118,7 +120,8 @@ fn import_root_rules(
             )?;
         }
         (Some(c_raw), Some(a_raw)) => {
-            let c_shared = convert_markdown_for_store(
+            let c_shared = convert_markdown(
+                &claude_path,
                 &c_raw,
                 &MarkdownImportOptions {
                     harness: Harness::Claude,
@@ -128,7 +131,8 @@ fn import_root_rules(
                     native_name: None,
                 },
             )?;
-            let a_shared = convert_markdown_for_store(
+            let a_shared = convert_markdown(
+                &agy_path,
                 &a_raw,
                 &MarkdownImportOptions {
                     harness: Harness::Agy,
@@ -149,7 +153,8 @@ fn import_root_rules(
                     report,
                 )?;
             } else {
-                let c_tagged = convert_markdown_for_store(
+                let c_tagged = convert_markdown(
+                    &claude_path,
                     &c_raw,
                     &MarkdownImportOptions {
                         harness: Harness::Claude,
@@ -159,7 +164,8 @@ fn import_root_rules(
                         native_name: None,
                     },
                 )?;
-                let a_tagged = convert_markdown_for_store(
+                let a_tagged = convert_markdown(
+                    &agy_path,
                     &a_raw,
                     &MarkdownImportOptions {
                         harness: Harness::Agy,
@@ -205,13 +211,14 @@ fn import_topic_rules(
     let claude_files = collect_md_files(&claude_dir)?;
     let agy_files = collect_md_files(&agy_dir)?;
 
-    let mut seen_claude: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut seen_claude: BTreeMap<String, (String, String, PathBuf)> = BTreeMap::new();
     for (name, path) in claude_files {
         let Some(raw_text) = read_markdown_utf8(&path, report)? else {
             continue;
         };
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
-        let converted = convert_markdown_for_store(
+        let converted = convert_markdown(
+            &path,
             &raw,
             &MarkdownImportOptions {
                 harness: Harness::Claude,
@@ -221,7 +228,7 @@ fn import_topic_rules(
                 native_name: None,
             },
         )?;
-        seen_claude.insert(name, (raw, converted));
+        seen_claude.insert(name, (raw, converted, path));
     }
 
     for (name, path) in agy_files {
@@ -229,7 +236,8 @@ fn import_topic_rules(
             continue;
         };
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
-        let agy_converted = convert_markdown_for_store(
+        let agy_converted = convert_markdown(
+            &path,
             &raw,
             &MarkdownImportOptions {
                 harness: Harness::Agy,
@@ -240,7 +248,7 @@ fn import_topic_rules(
             },
         )?;
 
-        if let Some((claude_raw, claude_converted)) = seen_claude.remove(&name) {
+        if let Some((claude_raw, claude_converted, claude_path)) = seen_claude.remove(&name) {
             if claude_converted == agy_converted {
                 write_store_file(
                     store_root,
@@ -251,7 +259,8 @@ fn import_topic_rules(
                     report,
                 )?;
             } else {
-                let c_tagged = convert_markdown_for_store(
+                let c_tagged = convert_markdown(
+                    &claude_path,
                     &claude_raw,
                     &MarkdownImportOptions {
                         harness: Harness::Claude,
@@ -262,7 +271,8 @@ fn import_topic_rules(
                     },
                 )?;
                 let native_stem = name.strip_suffix(".md").unwrap_or(&name).to_owned();
-                let a_tagged = convert_markdown_for_store(
+                let a_tagged = convert_markdown(
+                    &path,
                     &raw,
                     &variant_markdown_options(&native_stem, Harness::Agy),
                 )?;
@@ -296,7 +306,7 @@ fn import_topic_rules(
         }
     }
 
-    for (name, (_, converted)) in seen_claude {
+    for (name, (_, converted, _)) in seen_claude {
         write_store_file(
             store_root,
             &store_root.join("rules").join(&name),
@@ -323,7 +333,8 @@ fn import_claude_commands(
             continue;
         };
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
-        let converted = convert_markdown_for_store(
+        let converted = convert_markdown(
+            &path,
             &raw,
             &MarkdownImportOptions {
                 harness: Harness::Claude,
@@ -358,7 +369,8 @@ fn import_claude_agents(
             continue;
         };
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
-        let converted = convert_markdown_for_store(
+        let converted = convert_markdown(
+            &path,
             &raw,
             &MarkdownImportOptions {
                 harness: Harness::Claude,
@@ -418,10 +430,17 @@ pub(super) fn preserve_existing_routing(
             });
         }
     };
-    let existing = parse_markdown_document(&existing_raw)?;
-    let routing = existing.frontmatter.routing()?;
-    let native_name = existing.frontmatter.get_native_name()?;
-    let doc = parse_markdown_document(converted)?;
+    let markdown_error = |source| ImportError::Markdown {
+        path: target.to_path_buf(),
+        source,
+    };
+    let existing = parse_markdown_document(&existing_raw).map_err(&markdown_error)?;
+    let routing = existing.frontmatter.routing().map_err(&markdown_error)?;
+    let native_name = existing
+        .frontmatter
+        .get_native_name()
+        .map_err(&markdown_error)?;
+    let doc = parse_markdown_document(converted).map_err(&markdown_error)?;
     // Keep routing exactly as the existing item has it, including absent keys. A forced
     // Harness tag must not apply to an item that is already in the Store.
     let mut frontmatter = doc.frontmatter.without_routing_keys();
@@ -440,7 +459,9 @@ pub(super) fn preserve_existing_routing(
     if let Some(name) = native_name.as_deref() {
         frontmatter = frontmatter.with_string("native_name", name);
     }
-    Ok(frontmatter.render_markdown(&doc.body)?)
+    Ok(frontmatter
+        .render_markdown(&doc.body)
+        .map_err(&markdown_error)?)
 }
 
 fn collect_md_files(dir: &Path) -> Result<BTreeMap<String, PathBuf>, ImportError> {

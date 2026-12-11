@@ -12,6 +12,7 @@ use super::super::markdown::read_optional_utf8;
 use super::super::{
     ImportError, ImportReport, ImportSource, OverwriteMode, SecretPrompter, write_store_file,
 };
+use super::parse_json_config;
 use super::sanitize_filename_stem;
 use super::secrets::{resolve_secret_string, resolve_secret_string_map};
 
@@ -169,10 +170,7 @@ fn parse_mcp_servers_json(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<BTreeMap<String, ImportedMcp>, ImportError> {
-    let parsed: Value = serde_json::from_str(raw).map_err(|source| ImportError::ParseJson {
-        path: source_path.to_path_buf(),
-        source,
-    })?;
+    let parsed = parse_json_config(source_path, raw)?;
     let Some(servers_obj) = parsed.get("mcpServers").and_then(Value::as_object) else {
         return Ok(BTreeMap::new());
     };

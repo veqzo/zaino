@@ -674,6 +674,149 @@ fn terminal_secret_prompter_accepts_custom_var_name_without_exposing_raw_secret(
 }
 
 #[test]
+fn lenient_frontmatter_imports_open_source_skill_with_valid_store_yaml() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+
+    let description = "Prepare a repo for public launch: write or update the README, check history for secrets, offer missing community files, and set the About box.";
+    let skill_file = home.join(".claude/skills/open-source/SKILL.md");
+    write_fixture(
+        &skill_file,
+        &format!(
+            "---\nname: open-source\ndescription: {description}\ndisable-model-invocation: true\n---\n\nBody.\n"
+        ),
+    );
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    import_path(&paths, &skill_file, &mut prompter).expect("import open-source SKILL.md");
+
+    let imported = fs::read_to_string(home.join(".zaino/skills/open-source/SKILL.md"))
+        .expect("read imported SKILL.md");
+    let yaml = imported
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map(|(frontmatter, _)| frontmatter)
+        .expect("Store skill must have frontmatter");
+    let parsed: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(yaml).expect("Store frontmatter must be valid YAML");
+    assert_eq!(
+        parsed
+            .get("description")
+            .and_then(serde_yaml_ng::Value::as_str),
+        Some(description)
+    );
+    assert_eq!(
+        parsed
+            .get("disable-model-invocation")
+            .and_then(serde_yaml_ng::Value::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn empty_native_json_configs_import_as_no_entries_with_exit_zero() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path();
+
+    write_fixture(&home.join(".claude.json"), "");
+    write_fixture(&home.join(".claude/settings.json"), "");
+    write_fixture(&home.join(".gemini/config/mcp_config.json"), "  \n\t\n");
+    write_fixture(&home.join(".gemini/config/hooks.json"), "");
+    write_fixture(&home.join(".gemini/config/config.json"), "");
+
+    let output = daemon_cmd(home)
+        .args(["import", "--non-interactive"])
+        .output()
+        .expect("run import");
+    assert!(
+        output.status.success(),
+        "empty native JSON configs must not fail import: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let store = load_store(&StoreRoot::new(home.join(".zaino"))).expect("load Store");
+    assert!(
+        store.structured.mcp_servers.is_empty(),
+        "empty native JSON must yield no MCP servers"
+    );
+    let mcp_entries = fs::read_dir(home.join(".zaino/mcp"))
+        .expect("read Store MCP dir")
+        .count();
+    assert_eq!(
+        mcp_entries, 0,
+        "empty native JSON must not create Store MCP files"
+    );
+}
+
+#[test]
+fn import_error_for_invalid_frontmatter_names_source_path() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+
+    let skill_file = home.join(".claude/skills/broken/SKILL.md");
+    write_fixture(&skill_file, "---\nharnesses: [unclosed\n---\n\nBody.\n");
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    let err = import_path(&paths, &skill_file, &mut prompter)
+        .expect_err("invalid frontmatter must fail the import");
+    let message = err.to_string();
+    assert!(
+        message.contains(&skill_file.display().to_string()),
+        "frontmatter parse error must name the file path: {message}"
+    );
+    assert!(
+        matches!(err, ImportError::Markdown { .. }),
+        "unexpected error variant: {err}"
+    );
+}
+
+#[test]
+fn import_error_for_invalid_json_names_source_path() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+
+    let mcp_file = home.join(".gemini/config/mcp_config.json");
+    write_fixture(&mcp_file, "{ not json");
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    let err = import_path(&paths, &mcp_file, &mut prompter)
+        .expect_err("invalid JSON must fail the import");
+    let message = err.to_string();
+    assert!(
+        message.contains(&mcp_file.display().to_string()),
+        "JSON parse error must name the file path: {message}"
+    );
+    assert!(
+        matches!(err, ImportError::ParseJson { .. }),
+        "unexpected error variant: {err}"
+    );
+}
+
+#[test]
 fn single_file_import_rejects_non_md_unsupported_path() {
     let tmp = TempDir::new().expect("create temp dir");
     let home = tmp.path().join("home");

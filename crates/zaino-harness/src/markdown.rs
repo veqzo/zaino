@@ -9,6 +9,23 @@ use zaino_config::{
 
 use crate::{FilePermissions, Harness, HarnessGenerationError, PlannedFile};
 
+/// Returns the frontmatter `generate` writes for a Store rule on `harness`.
+pub fn rule_native_frontmatter(
+    harness: Harness,
+    frontmatter: &Frontmatter,
+    paths: Option<&[String]>,
+    description: Option<&str>,
+    rule_name: &str,
+    body: &str,
+) -> Frontmatter {
+    match harness {
+        Harness::Claude => frontmatter.without_keys(&["harnesses", "roles", "machines", "root"]),
+        Harness::Agy => {
+            crate::agy::rule_native_frontmatter(frontmatter, paths, description, rule_name, body)
+        }
+    }
+}
+
 pub(crate) fn evaluate_body(
     store_path: &str,
     body: &str,

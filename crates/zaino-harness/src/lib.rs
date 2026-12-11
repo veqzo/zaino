@@ -21,6 +21,7 @@ pub use json_merge::{
     StaleJsonCleanResult, StandaloneJsonCarryover, apply_json_patch,
     apply_standalone_json_carryover, clean_stale_json_sections,
 };
+pub use markdown::rule_native_frontmatter;
 pub use plan::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
     Harness, HarnessGenerationError, PlannedFile, TargetPlatform, allowed_partial_json_targets,

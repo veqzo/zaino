@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 use zaino_config::{
-    ConditionContext, ExpansionMode, HookEvent, HookMatcher, HookTool, McpServerConfig,
-    McpTransport, SecretMap, expand_json_value, extract_first_h1,
+    ConditionContext, ExpansionMode, Frontmatter, HookEvent, HookMatcher, HookTool,
+    McpServerConfig, McpTransport, SecretMap, expand_json_value, extract_first_h1,
 };
 
 use crate::hooks::{
@@ -91,39 +91,14 @@ pub(crate) fn plan(
         }
 
         let body = evaluate_body(&rule.store_path, &rule.doc.body, &cond_ctx)?;
-        let base_fm = rule.doc.frontmatter.without_keys(&[
-            "harnesses",
-            "roles",
-            "machines",
-            "root",
-            "paths",
-            "trigger",
-        ]);
-
-        let (native_fm, is_always_on) = match rule.paths.as_deref() {
-            Some(globs) if !globs.is_empty() => {
-                let description = rule
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map_or_else(
-                        || synthesize_model_decision_description(&rule.name, &body, globs),
-                        str::to_owned,
-                    );
-                let fm = base_fm
-                    .without_keys(&["description"])
-                    .with_prepended_strings(&[
-                        ("trigger", "model_decision"),
-                        ("description", &description),
-                    ]);
-                (fm, false)
-            }
-            _ => (
-                base_fm.with_prepended_strings(&[("trigger", "always_on")]),
-                true,
-            ),
-        };
+        let native_fm = rule_native_frontmatter(
+            &rule.doc.frontmatter,
+            rule.paths.as_deref(),
+            rule.description.as_deref(),
+            &rule.name,
+            &body,
+        );
+        let is_always_on = !matches!(rule.paths.as_deref(), Some(globs) if !globs.is_empty());
 
         let planned = render_with_frontmatter(
             Harness::Agy,
@@ -518,6 +493,36 @@ fn enforce_agy_rule_limit(
         });
     }
     Ok(())
+}
+
+pub(crate) fn rule_native_frontmatter(
+    frontmatter: &Frontmatter,
+    paths: Option<&[String]>,
+    description: Option<&str>,
+    rule_name: &str,
+    body: &str,
+) -> Frontmatter {
+    let base_fm =
+        frontmatter.without_keys(&["harnesses", "roles", "machines", "root", "paths", "trigger"]);
+
+    match paths {
+        Some(globs) if !globs.is_empty() => {
+            let description = description
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map_or_else(
+                    || synthesize_model_decision_description(rule_name, body, globs),
+                    str::to_owned,
+                );
+            base_fm
+                .without_keys(&["description"])
+                .with_prepended_strings(&[
+                    ("trigger", "model_decision"),
+                    ("description", &description),
+                ])
+        }
+        _ => base_fm.with_prepended_strings(&[("trigger", "always_on")]),
+    }
 }
 
 fn synthesize_model_decision_description(rule_name: &str, body: &str, globs: &[String]) -> String {

@@ -268,29 +268,17 @@ fn markdown_import_scans_secrets_in_rules_commands_agents_and_skills() -> Result
         "agents/sec-agent.md",
         "skills/sec-skill/SKILL.md",
     ] {
-        let content = fs::read_to_string(store_root.join(rel))?;
         assert!(
-            !content.contains("sk_live_fake00000000"),
-            "{rel}: {content}"
+            !store_root.join(rel).exists(),
+            "{rel} must not be written to Store when secret is skipped"
         );
-        assert!(
-            !content.contains("ghp_fake000000000000"),
-            "{rel}: {content}"
-        );
-        assert!(!content.contains("tvly-fake00000000"), "{rel}: {content}");
-        assert!(!content.contains("fc-fake00000000"), "{rel}: {content}");
-        assert!(!content.contains("pplx-fake00000000"), "{rel}: {content}");
     }
-    assert!(fs::read_to_string(store_root.join("rules/sec.md"))?.contains("Safe line."));
-    assert!(fs::read_to_string(store_root.join("commands/sec-cmd.md"))?.contains("Keep me."));
-    assert!(
-        fs::read_to_string(store_root.join("skills/sec-skill/SKILL.md"))?.contains("Safe body.")
-    );
+    assert_eq!(skip_report.skipped_secrets.len(), 4);
 
     let joined_warnings = skip_report.warnings.join("\n");
     assert!(
         !joined_warnings.is_empty(),
-        "expected warnings for dropped lines"
+        "expected warnings for skipped files"
     );
     for raw in [
         "sk_live_fake00000000",
@@ -546,9 +534,18 @@ fn skill_support_files_are_secret_scanned_and_non_utf8_is_skipped() -> Result<()
     let mut prompter = NonInteractiveSecretPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let store_skill = paths.store_root().as_path().join("skills/sec-support");
-    let script = fs::read_to_string(store_skill.join("scripts/deploy.sh"))?;
-    assert!(!script.contains("sk_live_fake00000000"), "script: {script}");
-    assert!(script.contains("echo safe"), "script: {script}");
+    assert!(
+        !store_skill.join("scripts/deploy.sh").exists(),
+        "skipped support file must not be imported"
+    );
+    assert!(
+        report
+            .skipped_secrets
+            .iter()
+            .any(|s| s.source_path.ends_with("scripts/deploy.sh")),
+        "skipped_secrets: {:?}",
+        report.skipped_secrets
+    );
     assert!(
         !store_skill.join("assets/logo.bin").exists(),
         "non-UTF-8 support file must not be imported"
@@ -567,13 +564,12 @@ fn skill_support_files_are_secret_scanned_and_non_utf8_is_skipped() -> Result<()
         &skill_dir.join("scripts/deploy.sh"),
         "#!/bin/sh\nGITHUB_TOKEN=ghp_fake000000000000\necho adopted\n",
     )?;
-    import_path(&paths, &skill_dir.join("scripts/deploy.sh"), &mut prompter)?;
-    let adopted = fs::read_to_string(store_skill.join("scripts/deploy.sh"))?;
+    let adopt_report = import_path(&paths, &skill_dir.join("scripts/deploy.sh"), &mut prompter)?;
     assert!(
-        !adopted.contains("ghp_fake000000000000"),
-        "adopted: {adopted}"
+        !store_skill.join("scripts/deploy.sh").exists(),
+        "skipped single-file support import must not write to Store"
     );
-    assert!(adopted.contains("echo adopted"), "adopted: {adopted}");
+    assert_eq!(adopt_report.skipped_secrets.len(), 1);
 
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
@@ -736,7 +732,7 @@ fn markdown_prose_survives_auth_scheme_detection_while_credentials_do_not()
     )?;
 
     let paths = test_paths(&home)?;
-    let mut prompter = NonInteractiveSecretPrompter;
+    let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/auth.md"))?;
 
@@ -754,17 +750,7 @@ fn markdown_prose_survives_auth_scheme_detection_while_credentials_do_not()
     );
     assert!(!stored.contains("eyJhbGciOiJIUzI1NiJ9"), "stored: {stored}");
     assert!(!stored.contains("abc123def456ghi789"), "stored: {stored}");
-    assert!(report.skipped_secrets.len() >= 2, "{report:?}");
-    assert!(
-        report
-            .warnings
-            .iter()
-            .filter(|warning| warning.contains("dropped line"))
-            .count()
-            >= 2,
-        "warnings: {:?}",
-        report.warnings
-    );
+    assert!(report.replaced_secrets.len() >= 2, "{report:?}");
     Ok(())
 }
 
@@ -831,7 +817,7 @@ fn markdown_unterminated_pem_marker_keeps_the_rest_and_reports() -> Result<(), B
     )?;
 
     let paths = test_paths(&home)?;
-    let mut prompter = NonInteractiveSecretPrompter;
+    let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/partial.md"))?;
 
@@ -967,7 +953,7 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
     )?;
 
     let paths = test_paths(&home)?;
-    let mut prompter = NonInteractiveSecretPrompter;
+    let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/auth-gaps.md"))?;
 
@@ -1023,19 +1009,9 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
         "padded Basic with trailing dot must be dropped: {stored}"
     );
     assert!(
-        report.skipped_secrets.len() >= 12,
-        "skipped secrets: {:?}",
-        report.skipped_secrets
-    );
-    assert!(
-        report
-            .warnings
-            .iter()
-            .filter(|warning| warning.contains("dropped line"))
-            .count()
-            >= 12,
-        "warnings: {:?}",
-        report.warnings
+        report.replaced_secrets.len() >= 12,
+        "replaced secrets: {:?}",
+        report.replaced_secrets
     );
     Ok(())
 }
@@ -1128,7 +1104,7 @@ fn skill_support_assignments_are_replaced_and_placeholders_kept() -> Result<(), 
 }
 
 #[test]
-fn skill_support_assignments_remove_only_the_value_when_skipped() -> Result<(), Box<dyn Error>> {
+fn skill_support_assignments_skip_entire_file_when_skipped() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     let skill_dir = home.join(".claude/skills/assignments-skip");
@@ -1144,16 +1120,14 @@ fn skill_support_assignments_remove_only_the_value_when_skipped() -> Result<(), 
     let paths = test_paths(&home)?;
     let mut prompter = NonInteractiveSecretPrompter;
     let report = run_import(&paths, &mut prompter)?;
-    let script = fs::read_to_string(
-        paths
+    assert!(
+        !paths
             .store_root()
             .as_path()
-            .join("skills/assignments-skip/scripts/deploy.sh"),
-    )?;
-
-    assert!(!script.contains("opaquevalue1"), "script: {script}");
-    assert!(script.contains("API_TOKEN="), "script: {script}");
-    assert!(script.contains("echo safe"), "script: {script}");
+            .join("skills/assignments-skip/scripts/deploy.sh")
+            .exists(),
+        "skipped support file must not be written to Store"
+    );
     assert!(
         !report.skipped_secrets.is_empty(),
         "skipped: {:?}",
@@ -1172,7 +1146,7 @@ fn markdown_basic_with_empty_user_is_caught() -> Result<(), Box<dyn Error>> {
     )?;
 
     let paths = test_paths(&home)?;
-    let mut prompter = NonInteractiveSecretPrompter;
+    let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/basic-empty.md"))?;
 
@@ -1180,11 +1154,11 @@ fn markdown_basic_with_empty_user_is_caught() -> Result<(), Box<dyn Error>> {
     assert!(!stored.contains("OnBhdA=="), "stored: {stored}");
     assert!(
         report
-            .skipped_secrets
+            .replaced_secrets
             .iter()
             .any(|secret| secret.field_path == "line 3"),
-        "skipped: {:?}",
-        report.skipped_secrets
+        "replaced: {:?}",
+        report.replaced_secrets
     );
     Ok(())
 }
@@ -1459,16 +1433,13 @@ fn long_jwt_header_is_detected() -> Result<(), Box<dyn Error>> {
     )?;
 
     let paths = test_paths(&home)?;
-    let mut prompter = NonInteractiveSecretPrompter;
+    let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/long-jwt.md"))?;
 
     assert!(!stored.contains(&header), "stored: {stored:.120}");
     assert!(!stored.contains("signature"), "stored: {stored:.120}");
-    assert!(
-        !report.warnings.is_empty(),
-        "expected a warning for the dropped JWT"
-    );
+    assert_eq!(report.replaced_secrets.len(), 1);
     Ok(())
 }
 
@@ -1940,7 +1911,7 @@ fn skill_support_spaced_and_json_lookalikes_are_kept() -> Result<(), Box<dyn Err
 }
 
 #[test]
-fn markdown_fenced_assignments_are_replaced_and_prose_kept() -> Result<(), Box<dyn Error>> {
+fn markdown_assignments_are_replaced_in_prose_and_fences() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     let rule = concat!(
@@ -1989,18 +1960,12 @@ fn markdown_fenced_assignments_are_replaced_and_prose_kept() -> Result<(), Box<d
         fs::read_to_string(paths.store_root().as_path().join("agents/fenced-agent.md"))?;
 
     assert!(
-        stored_rule.contains("export BAO_TOKEN=opaque_prose_token_one"),
-        "prose line must remain unchanged: {stored_rule}"
-    );
-    assert!(
-        stored_rule.contains("API_KEY = \"opaque_prose_key_two\""),
-        "prose line must remain unchanged: {stored_rule}"
-    );
-    assert!(
         stored_rule.contains("max_tokens = 4096"),
         "lookalike in fence must be kept: {stored_rule}"
     );
     for secret in [
+        "opaque_prose_token_one",
+        "opaque_prose_key_two",
         "opaque_fence_token_three",
         "opaque_tilde_fence_four",
         "opaque_unclosed_fence_five",
@@ -2019,7 +1984,7 @@ fn markdown_fenced_assignments_are_replaced_and_prose_kept() -> Result<(), Box<d
         !stored_agent.contains("opaque_agent_fence_eight"),
         "stored_agent: {stored_agent}"
     );
-    assert_eq!(report.replaced_secrets.len(), 6);
+    assert_eq!(report.replaced_secrets.len(), 8);
     Ok(())
 }
 
@@ -2369,14 +2334,11 @@ fn markdown_indented_fences_blockquotes_and_indented_code_are_scanned() -> Resul
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/codeblocks.md"))?;
 
-    for kept in [
-        "export BAO_TOKEN=opaque_prose_keep_one",
-        "> export BAO_TOKEN=opaque_blockquote_prose_keep_two",
-        "    max_tokens = 4096",
-    ] {
-        assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
-    }
+    let kept = "    max_tokens = 4096";
+    assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
     for secret in [
+        "opaque_prose_keep_one",
+        "opaque_blockquote_prose_keep_two",
         "opaque_indented_fence_three",
         "opaque_bq_fence_four",
         "opaque_nested_bq_fence_five",
@@ -2390,7 +2352,7 @@ fn markdown_indented_fences_blockquotes_and_indented_code_are_scanned() -> Resul
             "must replace `{secret}` in:\n{stored}"
         );
     }
-    assert_eq!(report.replaced_secrets.len(), 7, "stored:\n{stored}");
+    assert_eq!(report.replaced_secrets.len(), 9, "stored:\n{stored}");
     Ok(())
 }
 
@@ -2468,41 +2430,15 @@ fn quoted_values_with_spaces_and_escaped_quotes_are_replaced_and_skipped()
     let skip_paths = test_paths(&skip_home)?;
     let mut skip_prompter = NonInteractiveSecretPrompter;
     let skip_report = run_import(&skip_paths, &mut skip_prompter)?;
-    let skipped = fs::read_to_string(
-        skip_paths
+    assert!(
+        !skip_paths
             .store_root()
             .as_path()
-            .join("skills/spaced-quotes/scripts/config.sh"),
-    )?;
-
-    for leaked in [
-        "correct",
-        "horse",
-        "battery",
-        "staple",
-        "single quoted multi word secret",
-        "escaped",
-        "one, two",
-        "three four",
-    ] {
-        assert!(
-            !skipped.contains(leaked),
-            "skip must remove `{leaked}` in:\n{skipped}"
-        );
-    }
-    assert!(
-        skipped.contains("PASSPHRASE = \"\""),
-        "skip must leave empty quotes in:\n{skipped}"
+            .join("skills/spaced-quotes/scripts/config.sh")
+            .exists(),
+        "skipped support file must not be written to Store"
     );
-    assert!(
-        skipped.contains("API_KEY=''"),
-        "skip must leave empty single quotes in:\n{skipped}"
-    );
-    assert!(
-        skipped.contains("max_tokens = \"not a secret value\""),
-        "lookalike must stay unchanged in:\n{skipped}"
-    );
-    assert_eq!(skip_report.skipped_secrets.len(), 5, "skipped:\n{skipped}");
+    assert_eq!(skip_report.skipped_secrets.len(), 1);
     Ok(())
 }
 
@@ -2795,6 +2731,493 @@ fn closed_blockquote_shell_fence_keeps_bare_dollar_refs() -> Result<(), Box<dyn 
     assert!(
         stored.contains("export TOKEN=$TOKEN"),
         "closed blockquote shell fence lost bare ref:\n{stored}"
+    );
+    Ok(())
+}
+
+#[test]
+fn skill_support_js_identifiers_and_short_values_are_not_flagged() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/impeccable");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: impeccable\n---\n\nSafe skill.\n",
+    )?;
+    let js_src = concat!(
+        "const sessionKey = prefix + '-session';\n",
+        "const key = i;\n",
+        "let token = \"abc\";\n",
+        "const apiKey = rawKey;\n",
+        "const auth = ok;\n",
+    );
+    write_fixture(&skill_dir.join("scripts/live-browser-session.js"), js_src)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/impeccable/scripts/live-browser-session.js"),
+    )?;
+
+    assert_eq!(stored, js_src);
+    assert!(
+        report.replaced_secrets.is_empty(),
+        "JS identifiers and short values must not be flagged: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_regex_doc_patterns_are_not_flagged_while_real_sk_key_is_flagged()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let commands_dir = home.join(".claude/commands");
+    let doc_src = "Match `sk-[A-Za-z0-9]{20,}` or `AKIA[0-9A-Z]{16}` in docs.\n";
+    write_fixture(&commands_dir.join("verify.md"), doc_src)?;
+    write_fixture(
+        &commands_dir.join("real-key.md"),
+        "Use sk-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd here.\n", // secret-scan:allow
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let stored_doc = fs::read_to_string(paths.store_root().as_path().join("commands/verify.md"))?;
+    assert!(
+        stored_doc.contains("sk-[A-Za-z0-9]{20,}"),
+        "doc regex must remain intact: {stored_doc}"
+    );
+    assert!(
+        stored_doc.contains("AKIA[0-9A-Z]{16}"),
+        "doc regex must remain intact: {stored_doc}"
+    );
+    let stored_real =
+        fs::read_to_string(paths.store_root().as_path().join("commands/real-key.md"))?;
+    assert!(!stored_real.contains("sk-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd")); // secret-scan:allow
+    assert_eq!(
+        report.replaced_secrets.len(),
+        1,
+        "only the real sk- key must be flagged: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn skipping_secret_leaves_no_partial_file_in_store_and_reports_skipped_path()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/skip-test");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: skip-test\n---\n\nSafe skill.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/deploy.sh"),
+        "#!/bin/sh\nexport API_TOKEN=opaquevalue1\necho safe\n",
+    )?;
+    write_fixture(
+        &home.join(".claude/commands/sec-cmd.md"),
+        "---\ndescription: Cmd\n---\n\nRun with ghp_fake000000000000\nKeep me.\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store_root = paths.store_root().as_path();
+
+    assert!(
+        !store_root
+            .join("skills/skip-test/scripts/deploy.sh")
+            .exists(),
+        "skipped support file must not be written to Store"
+    );
+    assert!(
+        !store_root.join("commands/sec-cmd.md").exists(),
+        "skipped markdown file must not be written to Store"
+    );
+    assert!(
+        report
+            .skipped_secrets
+            .iter()
+            .any(|s| s.source_path.ends_with("scripts/deploy.sh")),
+        "skipped_secrets must name deploy.sh: {:?}",
+        report.skipped_secrets
+    );
+    assert!(
+        report
+            .skipped_secrets
+            .iter()
+            .any(|s| s.source_path.ends_with("commands/sec-cmd.md")),
+        "skipped_secrets must name sec-cmd.md: {:?}",
+        report.skipped_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn support_file_passwords_and_pins_are_flagged_while_js_expressions_are_not()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/auth-check");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: auth-check\n---\n\nSafe skill.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/env.sh"),
+        "#!/bin/sh\nexport DB_PASSWORD=correcthorse\nPASSWORD=letmein\npin=1234\nPIN=\"0000\"\n",
+    )?;
+    let js_src = "const sessionKey = prefix + '-session';\n";
+    write_fixture(&skill_dir.join("scripts/app.js"), js_src)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store_scripts = paths
+        .store_root()
+        .as_path()
+        .join("skills/auth-check/scripts");
+
+    let stored_sh = fs::read_to_string(store_scripts.join("env.sh"))?;
+    assert!(!stored_sh.contains("correcthorse"), "env.sh: {stored_sh}");
+    assert!(!stored_sh.contains("letmein"), "env.sh: {stored_sh}");
+    assert!(!stored_sh.contains("1234"), "env.sh: {stored_sh}");
+    assert!(!stored_sh.contains("0000"), "env.sh: {stored_sh}");
+    assert_eq!(
+        report.replaced_secrets.len(),
+        4,
+        "expected 4 replaced secrets: {:?}",
+        report.replaced_secrets
+    );
+    let stored_js = fs::read_to_string(store_scripts.join("app.js"))?;
+    assert_eq!(stored_js, js_src);
+    Ok(())
+}
+
+#[test]
+fn strict_files_flag_secrets_followed_by_commands_comments_and_punctuation()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/strict-trailing");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: strict-trailing\n---\n\nSafe.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/deploy.sh"),
+        concat!(
+            "#!/bin/sh\n",
+            "PASSWORD=letmein ./start.sh\n",
+            "DB_PASSWORD=correcthorse (rotate monthly)\n",
+            "BAO_TOKEN=baoopaque # rotate monthly\n",
+            "echo safe\n",
+        ),
+    )?;
+    write_fixture(&home.join(".claude/rules/prose.md"), "password: letmein.\n")?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let stored_sh = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/strict-trailing/scripts/deploy.sh"),
+    )?;
+    for leaked in ["letmein", "correcthorse", "baoopaque"] {
+        assert!(
+            !stored_sh.contains(leaked),
+            "strict shell must flag `{leaked}`:\n{stored_sh}"
+        );
+    }
+    assert!(stored_sh.contains("./start.sh"), "stored_sh: {stored_sh}");
+    assert!(
+        stored_sh.contains("(rotate monthly)"),
+        "stored_sh: {stored_sh}"
+    );
+    assert!(
+        stored_sh.contains("# rotate monthly"),
+        "stored_sh: {stored_sh}"
+    );
+
+    let stored_md = fs::read_to_string(paths.store_root().as_path().join("rules/prose.md"))?;
+    assert!(
+        !stored_md.contains("letmein"),
+        "markdown prose must flag the value:\n{stored_md}"
+    );
+    assert!(
+        report.replaced_secrets.len() >= 4,
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn strict_unquoted_prose_values_are_kept_while_quoted_literals_are_flagged()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/prose-values");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: prose-values\n---\n\nSafe.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/config.sh"),
+        concat!(
+            "password = descriptive slug\n",
+            "api_key = two words here\n",
+            "token = 'quoted two word secret'\n",
+            "echo safe\n",
+        ),
+    )?;
+    write_fixture(
+        &home.join(".claude/rules/shape.md"),
+        "key = descriptive slug\npassword: descriptive slug\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let stored_sh = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/prose-values/scripts/config.sh"),
+    )?;
+    assert!(
+        stored_sh.contains("password = descriptive slug"),
+        "unquoted prose value must stay:\n{stored_sh}"
+    );
+    assert!(
+        stored_sh.contains("api_key = two words here"),
+        "unquoted prose value must stay:\n{stored_sh}"
+    );
+    assert!(
+        !stored_sh.contains("quoted two word secret"),
+        "quoted strict literal must be flagged:\n{stored_sh}"
+    );
+    let stored_md = fs::read_to_string(paths.store_root().as_path().join("rules/shape.md"))?;
+    assert_eq!(
+        stored_md, "key = descriptive slug\npassword: descriptive slug\n",
+        "markdown prose values with trailing words must stay"
+    );
+    assert_eq!(
+        report.replaced_secrets.len(),
+        1,
+        "only the quoted strict literal is a secret: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn js_and_ts_code_values_are_not_flagged_but_string_literals_are() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/code-aware");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: code-aware\n---\n\nSafe.\n",
+    )?;
+    let js_src = concat!(
+        "const sessionKey = prefix + '-session';\n",
+        "const key = i;\n",
+        "let token = 'abc';\n",
+        "const apiKey = rawKey;\n",
+        "const auth = ok;\n",
+        "const el = session?.mountTargetEl?.firstElementChild || null;\n",
+        "parameterGenerationState = ready ? 'ready' : 'none';\n",
+        "const tokenValue = getToken();\n",
+        "const header = `Bearer ${tokenValue}`;\n",
+    );
+    write_fixture(&skill_dir.join("scripts/app.js"), js_src)?;
+    let ts_src = concat!(
+        "token: string;\n",
+        "apiKey?: string;\n",
+        "const value = config.apiKey;\n",
+    );
+    write_fixture(&skill_dir.join("scripts/types.ts"), ts_src)?;
+    write_fixture(
+        &skill_dir.join("scripts/literal.js"),
+        "const embedded = { apiKey: \"opaque_js_literal\" };\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store = paths
+        .store_root()
+        .as_path()
+        .join("skills/code-aware/scripts");
+
+    assert_eq!(
+        fs::read_to_string(store.join("app.js"))?,
+        js_src,
+        "JS identifiers, members, calls and template expressions must stay"
+    );
+    assert_eq!(
+        fs::read_to_string(store.join("types.ts"))?,
+        ts_src,
+        "TS type annotations must stay"
+    );
+    let literal = fs::read_to_string(store.join("literal.js"))?;
+    assert!(
+        !literal.contains("opaque_js_literal"),
+        "quoted JS literal with a secret key must be flagged:\n{literal}"
+    );
+    assert_eq!(
+        report.replaced_secrets.len(),
+        1,
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn pin_keys_match_only_digit_values() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/rules/pins.md"),
+        "pin: true\npin: latest\npin: 1234\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/pins.md"))?;
+
+    assert!(stored.contains("pin: true"), "stored: {stored}");
+    assert!(stored.contains("pin: latest"), "stored: {stored}");
+    assert!(!stored.contains("1234"), "stored: {stored}");
+    assert_eq!(
+        report.replaced_secrets.len(),
+        1,
+        "only the digit PIN is a secret: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn impeccable_skill_code_and_prose_shapes_are_not_flagged() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/impeccable");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: impeccable\n---\n\nSafe.\n",
+    )?;
+    let doc_src = concat!(
+        "# ...one entry per extracted color; key = descriptive slug\n",
+        "Colors: one entry per extracted color. Key = descriptive slug (`oxblood-deep`, `editorial-magenta`, not `blue-800`).\n",
+        "Value = whichever format the project treats as canonical.\n",
+    );
+    write_fixture(&skill_dir.join("reference/document.md"), doc_src)?;
+    let js_src = concat!(
+        "function getMountedSvelteComponentAnchor(session = svelteComponentSession) {\n",
+        "  const el = session?.mountTargetEl?.firstElementChild || null;\n",
+        "  if (!el || !document.body.contains(el)) return null;\n",
+        "  return rectIsUsableAnchor(el.getBoundingClientRect()) ? el : null;\n",
+        "}\n",
+        "function resolveSvelteComponentAnchor(session = svelteComponentSession) {\n",
+        "  return getMountedSvelteComponentAnchor(session)\n",
+        "    || session?.swapAnchor\n",
+        "    || null;\n",
+        "}\n",
+        "parameterGenerationState = ready ? 'ready' : 'none';\n",
+        "function removeSvelteComponentVariantStyle(session = svelteComponentSession) {\n",
+        "  const style = session?.styleEl;\n",
+        "  if (style?.parentNode) style.parentNode.removeChild(style);\n",
+        "  if (session) session.styleEl = null;\n",
+        "}\n",
+        "styleEl.id = discardStateStyleId(sessionId);\n",
+        "(document.head || document.documentElement).appendChild(styleEl);\n",
+        "styleEl.dataset.impeccableDiscardSession = sessionId;\n",
+        "const wrapper = '[data-impeccable-variants=\"' + sessionId + '\"]';\n",
+    );
+    write_fixture(&skill_dir.join("scripts/live-browser.js"), js_src)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store = paths.store_root().as_path().join("skills/impeccable");
+
+    assert_eq!(
+        fs::read_to_string(store.join("reference/document.md"))?,
+        doc_src,
+        "markdown prose must not be flagged"
+    );
+    assert_eq!(
+        fs::read_to_string(store.join("scripts/live-browser.js"))?,
+        js_src,
+        "JS code shapes must not be flagged"
+    );
+    assert!(
+        report.replaced_secrets.is_empty(),
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    assert!(
+        report.skipped_secrets.is_empty(),
+        "skipped: {:?}",
+        report.skipped_secrets
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "warnings: {:?}",
+        report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn skipping_skill_md_skips_entire_skill_directory_and_reports_it() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/secret-skill");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: secret-skill\n---\n\nUse ghp_fake000000000000\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("README.md"),
+        "Extra doc that sorts before SKILL.md.\n",
+    )?;
+    write_fixture(&skill_dir.join("scripts/helper.sh"), "#!/bin/sh\necho ok\n")?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store_skill = paths.store_root().as_path().join("skills/secret-skill");
+
+    assert!(
+        !store_skill.exists(),
+        "whole skill directory must be skipped when SKILL.md is skipped"
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("skipped skill directory") && w.contains("secret-skill")),
+        "expected skipped skill directory warning, got: {:?}",
+        report.warnings
     );
     Ok(())
 }

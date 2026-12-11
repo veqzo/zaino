@@ -415,21 +415,30 @@ fn run_import_command(
     err: &mut dyn Write,
 ) -> Result<(), DaemonError> {
     let paths = DaemonPaths::resolve_from_env()?;
-    let report = if non_interactive {
+    let (report, eof_skipped) = if non_interactive {
         let mut prompter = NonInteractiveSecretPrompter;
-        match path {
+        let report = match path {
             Some(target) => import_path(&paths, target, &mut prompter)?,
             None => run_import_with_options(&paths, force, &mut prompter)?,
-        }
+        };
+        (report, 0)
     } else {
         let stdin = std::io::stdin();
         let mut stdin_lock = stdin.lock();
         let mut prompter = TerminalSecretPrompter::new(&mut stdin_lock, err);
-        match path {
+        let report = match path {
             Some(target) => import_path(&paths, target, &mut prompter)?,
             None => run_import_with_options(&paths, force, &mut prompter)?,
-        }
+        };
+        (report, prompter.eof_skipped_count())
     };
+
+    if eof_skipped > 0 {
+        writeln!(
+            err,
+            "warning: stdin reached EOF; skipped {eof_skipped} remaining secret prompt(s)"
+        )?;
+    }
 
     for warning in &report.warnings {
         writeln!(err, "warning: {warning}")?;
@@ -441,12 +450,26 @@ fn run_import_command(
             escape_output_path(&conflict.display().to_string())
         )?;
     }
+    let mut seen_skipped_files = std::collections::HashSet::new();
+    let mut partial_skips = std::collections::BTreeMap::new();
     for skipped in &report.skipped_secrets {
+        if report.skipped_files.contains(&skipped.source_path) {
+            if seen_skipped_files.insert(&skipped.source_path) {
+                writeln!(
+                    err,
+                    "skipped file {} (contains skipped secret; never written to Store)",
+                    skipped.source_path.display()
+                )?;
+            }
+        } else {
+            *partial_skips.entry(&skipped.source_path).or_insert(0usize) += 1;
+        }
+    }
+    for (source_path, count) in partial_skips {
         writeln!(
             err,
-            "skipped secret field `{}` from {} (never written to Store)",
-            skipped.field_path,
-            skipped.source_path.display()
+            "omitted {count} secret(s) from {} (secret values not written to Store)",
+            source_path.display()
         )?;
     }
 

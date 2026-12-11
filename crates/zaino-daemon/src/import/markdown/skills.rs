@@ -159,7 +159,11 @@ pub(in super::super) fn import_single_skill_file(
     let variant = store_dir != store_root.join("skills").join(skill_name);
     let target = store_dir.join(rel_path);
     if rel_path == Path::new("SKILL.md") {
-        let raw = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?;
+        let Some(raw) =
+            sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?
+        else {
+            return Ok(());
+        };
         let opts = if variant {
             super::variant_markdown_options(skill_name, harness)
         } else {
@@ -257,7 +261,9 @@ fn sanitize_skill_support_bytes(
     }
     let replaced_before = report.replaced_secrets.len();
     let skipped_before = report.skipped_secrets.len();
-    let sanitized = sanitize_support_file_secrets(path, raw, prompter, report)?;
+    let Some(sanitized) = sanitize_support_file_secrets(path, raw, prompter, report)? else {
+        return Ok(None);
+    };
     if report.replaced_secrets.len() == replaced_before
         && report.skipped_secrets.len() == skipped_before
     {
@@ -328,7 +334,15 @@ fn write_skill_dir(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let store_root = dest_dir.parent().and_then(Path::parent).unwrap_or(dest_dir);
-    for rel in rel_files {
+    let skill_md_index = rel_files
+        .iter()
+        .position(|rel| rel == Path::new("SKILL.md"));
+    let ordered_indices = skill_md_index
+        .into_iter()
+        .chain((0..rel_files.len()).filter(move |&idx| Some(idx) != skill_md_index));
+
+    for idx in ordered_indices {
+        let rel = &rel_files[idx];
         let src_file = src_dir.join(rel);
         let meta = fs::symlink_metadata(&src_file).map_err(|source| ImportError::ReadFile {
             path: src_file.clone(),
@@ -361,7 +375,14 @@ fn write_skill_dir(
                 path: src_file.clone(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
             })?;
-            let raw = sanitize_markdown_secrets(&src_file, &raw_text, prompter, report)?;
+            let Some(raw) = sanitize_markdown_secrets(&src_file, &raw_text, prompter, report)?
+            else {
+                report.warnings.push(format!(
+                    "skipped skill directory {}: SKILL.md contains skipped secret",
+                    src_dir.display()
+                ));
+                return Ok(());
+            };
             let converted = convert_markdown(
                 &src_file,
                 &raw,

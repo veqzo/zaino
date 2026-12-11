@@ -413,6 +413,7 @@ pub(super) async fn handle_config_import_file(
             to_json(&ConfigImportFileResult {
                 store_path: result.store_path,
                 bytes_written: result.bytes_written,
+                skipped_secret_count: result.skipped_secret_count,
             })
         }
         Err(failure) => {
@@ -427,6 +428,7 @@ pub(super) async fn handle_config_import_file(
 struct ImportFileOutcome {
     store_path: String,
     bytes_written: usize,
+    skipped_secret_count: usize,
     changed_paths: Vec<String>,
 }
 
@@ -707,6 +709,12 @@ fn import_file_into_store(
         .map(|(relative, _)| relative.clone())
         .collect();
     if destinations.is_empty() {
+        if !preview.report.skipped_secrets.is_empty() {
+            return Err(JsonRpcError::invalid_params(
+                "source_path was skipped because it contains a secret (not written to Store)",
+            )
+            .into());
+        }
         return Err(JsonRpcError::invalid_params(
             "source_path contains no importable Agent config",
         )
@@ -803,6 +811,7 @@ fn import_file_into_store(
         return Err(JsonRpcError::import_destination_exists(&changed).into());
     }
 
+    let skipped_secret_count = preview.report.skipped_secrets.len();
     let real_report = match promote_import_preview(
         paths,
         &preview.paths,
@@ -856,6 +865,7 @@ fn import_file_into_store(
     Ok(ImportFileOutcome {
         store_path,
         bytes_written,
+        skipped_secret_count,
         changed_paths,
     })
 }

@@ -838,14 +838,17 @@ async fn config_import_file_classifies_converts_and_rejects_unsafe_sources() {
     )
     .await
     .expect("rpc");
-    assert_eq!(
-        secret_import["result"]["store_path"],
-        "rules/secret-rule.md"
+    assert_eq!(secret_import["error"]["code"], INVALID_PARAMS);
+    assert!(
+        secret_import["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("secret")),
+        "expected secret-skip error message, got: {secret_import}"
     );
-    let secret_stored =
-        std::fs::read_to_string(store_rules.join("secret-rule.md")).expect("read secret rule");
-    assert!(!secret_stored.contains("sk-fake"));
-    assert!(secret_stored.contains("Keep this line."));
+    assert!(
+        !store_rules.join("secret-rule.md").exists(),
+        "skipped markdown file must not be written to Store"
+    );
 
     let mismatch_src = harness.tmp.path().join(".claude/rules/mismatch.md");
     std::fs::write(&mismatch_src, "# Mismatch\n").expect("write mismatch rule");
@@ -896,6 +899,10 @@ async fn config_import_file_handles_mcp_and_settings_destinations() {
     .await
     .expect("rpc");
     assert_eq!(mcp_import["result"]["store_path"], "mcp/github.toml");
+    assert_eq!(
+        mcp_import["result"]["skipped_secret_count"], 1,
+        "partial skip must be reported in the response: {mcp_import}"
+    );
     let mcp_path = harness.paths.store_root().as_path().join("mcp/github.toml");
     let mcp = std::fs::read_to_string(&mcp_path).expect("read imported mcp");
     assert!(!mcp.contains("ghp_neverwrite000000"));

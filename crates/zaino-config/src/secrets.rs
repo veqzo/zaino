@@ -622,16 +622,50 @@ const SECRET_VALUE_PREFIXES: [&str; 33] = [
 ];
 
 const MAX_SECRET_TOKEN_BYTES: usize = 8 * 1024;
+const MIN_KNOWN_SECRET_LEN: usize = 12;
 
-// `has_dot` says whether `token` contains a `.`. Callers track it so long tokens stay linear.
-fn has_known_secret_prefix(token: &str, has_dot: bool) -> bool {
-    for prefix in SECRET_VALUE_PREFIXES {
-        if token.starts_with(prefix)
-            && token.len() >= 12
-            && !is_only_var_refs(&token[prefix.len()..])
-            && (prefix != "eyJ" || (has_dot && is_jwt_shape(token)))
-        {
-            return true;
+fn key_run_len(rest: &str, allow_dots: bool) -> usize {
+    rest.bytes()
+        .take_while(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') || (allow_dots && *b == b'.')
+        })
+        .count()
+}
+
+fn has_known_secret_prefix(slice: &str, has_dot: bool) -> bool {
+    for prefix in SECRET_VALUE_PREFIXES.iter().copied() {
+        let Some(rest) = slice.strip_prefix(prefix) else {
+            continue;
+        };
+        if prefix == "eyJ" && !has_dot {
+            continue;
+        }
+        let allow_dots = matches!(prefix, "eyJ" | "SG." | "ya29.");
+        let min_rest = MIN_KNOWN_SECRET_LEN.saturating_sub(prefix.len());
+        let run_len = if prefix == "eyJ" {
+            key_run_len(rest, true)
+        } else {
+            // Non-JWT prefixes only need to confirm the run meets the minimum length.
+            rest.bytes()
+                .take(min_rest)
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'-')
+                        || (allow_dots && *b == b'.')
+                })
+                .count()
+        };
+        if run_len >= min_rest {
+            let key_token = &slice[..prefix.len() + run_len];
+            if prefix != "eyJ" || is_jwt_shape(key_token) {
+                return true;
+            }
+        }
+        if rest[run_len..].starts_with('$') && !is_only_var_refs(rest) {
+            let token = extract_value_token(slice);
+            if token.len() >= MIN_KNOWN_SECRET_LEN && (prefix != "eyJ" || is_jwt_shape(token)) {
+                return true;
+            }
         }
     }
     false
@@ -646,12 +680,8 @@ pub fn is_secret_value_pattern(val: &str) -> bool {
         return true;
     }
 
-    let mut token_end = 0usize;
     let mut next_dot = val.find('.');
     for (idx, _) in val.char_indices() {
-        if idx >= token_end {
-            token_end = idx + extract_value_token(&val[idx..]).len();
-        }
         if next_dot.is_some_and(|dot| dot < idx) {
             next_dot = val[idx..].find('.').map(|offset| idx + offset);
         }
@@ -659,7 +689,7 @@ pub fn is_secret_value_pattern(val: &str) -> bool {
             continue;
         }
         let slice = &val[idx..];
-        let mut capped_end = token_end.min(idx + MAX_SECRET_TOKEN_BYTES);
+        let mut capped_end = (idx + MAX_SECRET_TOKEN_BYTES).min(val.len());
         while !val.is_char_boundary(capped_end) {
             capped_end -= 1;
         }
@@ -710,10 +740,7 @@ fn is_jwt_shape(token: &str) -> bool {
 }
 
 fn strip_auth_scheme_prefix<'a>(val: &'a str, prefix: &str) -> Option<&'a str> {
-    if val.len() < prefix.len() {
-        return None;
-    }
-    let (head, tail) = val.split_at(prefix.len());
+    let (head, tail) = val.split_at_checked(prefix.len())?;
     head.eq_ignore_ascii_case(prefix).then_some(tail)
 }
 

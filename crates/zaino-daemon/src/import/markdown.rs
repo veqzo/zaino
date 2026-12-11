@@ -62,6 +62,7 @@ fn import_root_rules(
         read_markdown_utf8(&claude_path, report)?
             .map(|raw| sanitize_markdown_secrets(&claude_path, &raw, prompter, report))
             .transpose()?
+            .flatten()
     } else {
         None
     };
@@ -69,6 +70,7 @@ fn import_root_rules(
         read_markdown_utf8(&agy_path, report)?
             .map(|raw| sanitize_markdown_secrets(&agy_path, &raw, prompter, report))
             .transpose()?
+            .flatten()
     } else {
         None
     };
@@ -216,7 +218,9 @@ fn import_topic_rules(
         let Some(raw_text) = read_markdown_utf8(&path, report)? else {
             continue;
         };
-        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
+        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
+            continue;
+        };
         let converted = convert_markdown(
             &path,
             &raw,
@@ -235,7 +239,9 @@ fn import_topic_rules(
         let Some(raw_text) = read_markdown_utf8(&path, report)? else {
             continue;
         };
-        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
+        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
+            continue;
+        };
         let agy_converted = convert_markdown(
             &path,
             &raw,
@@ -332,7 +338,9 @@ fn import_claude_commands(
         let Some(raw_text) = read_markdown_utf8(&path, report)? else {
             continue;
         };
-        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
+        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
+            continue;
+        };
         let converted = convert_markdown(
             &path,
             &raw,
@@ -368,7 +376,9 @@ fn import_claude_agents(
         let Some(raw_text) = read_markdown_utf8(&path, report)? else {
             continue;
         };
-        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
+        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
+            continue;
+        };
         let converted = convert_markdown(
             &path,
             &raw,
@@ -542,13 +552,39 @@ enum VarRefSyntax {
     BracedOnly,
 }
 
+/// Rules used to judge assignment values in one source line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    /// Shell, `.env` and Markdown prose: one token after a secret-like key is a secret.
+    Strict,
+    /// JS/TS and other code files: only a quoted string literal (or known secret pattern) is a secret.
+    Code,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AssignmentScope {
-    FencedCodeBlocks,
+    /// Scan every line and use fence language for fenced code. Prose stays strict.
+    Markdown,
     AllLines(VarRefSyntax),
 }
 
 fn support_file_var_ref_syntax(path: &Path) -> VarRefSyntax {
+    if is_shell_style_file(path) {
+        VarRefSyntax::ShellAndBraced
+    } else {
+        VarRefSyntax::BracedOnly
+    }
+}
+
+fn support_file_scan_mode(path: &Path) -> ScanMode {
+    if is_shell_style_file(path) || is_markdown_file(path) {
+        ScanMode::Strict
+    } else {
+        ScanMode::Code
+    }
+}
+
+fn is_shell_style_file(path: &Path) -> bool {
     if path
         .file_name()
         .and_then(|s| s.to_str())
@@ -559,10 +595,9 @@ fn support_file_var_ref_syntax(path: &Path) -> VarRefSyntax {
                 || is_shell_env_variant(name)
         })
     {
-        return VarRefSyntax::ShellAndBraced;
+        return true;
     }
-    if path
-        .extension()
+    path.extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| {
             ext.eq_ignore_ascii_case("sh")
@@ -572,10 +607,12 @@ fn support_file_var_ref_syntax(path: &Path) -> VarRefSyntax {
                 || ext.eq_ignore_ascii_case("envrc")
                 || ext.eq_ignore_ascii_case("ps1")
         })
-    {
-        return VarRefSyntax::ShellAndBraced;
-    }
-    VarRefSyntax::BracedOnly
+}
+
+fn is_markdown_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
 /// `.env.*` files are shell files unless the final extension names a structured format.
@@ -595,13 +632,14 @@ pub(super) fn sanitize_markdown_secrets(
     raw: &str,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
-) -> Result<String, ImportError> {
+) -> Result<Option<String>, ImportError> {
     sanitize_text_secrets(
         src_path,
         raw,
         prompter,
         report,
-        AssignmentScope::FencedCodeBlocks,
+        AssignmentScope::Markdown,
+        ScanMode::Strict,
         false,
     )
 }
@@ -611,13 +649,14 @@ pub(super) fn sanitize_support_file_secrets(
     raw: &str,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
-) -> Result<String, ImportError> {
+) -> Result<Option<String>, ImportError> {
     sanitize_text_secrets(
         src_path,
         raw,
         prompter,
         report,
         AssignmentScope::AllLines(support_file_var_ref_syntax(src_path)),
+        support_file_scan_mode(src_path),
         true,
     )
 }
@@ -628,19 +667,21 @@ fn sanitize_text_secrets(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
     assignment_scope: AssignmentScope,
+    scan_mode: ScanMode,
     require_pem_at_start_or_inline: bool,
-) -> Result<String, ImportError> {
+) -> Result<Option<String>, ImportError> {
     let file_stem = src_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("MARKDOWN");
     let lines: Vec<&str> = raw.lines().collect();
+    let replaced_before = report.replaced_secrets.len();
     let mut kept_lines = Vec::new();
     let mut index = 0usize;
     // A BEGIN without an END means no later BEGIN can be terminated either.
     let mut pem_end_exhausted = false;
     // Fence state with the blockquote depth at which it opened.
-    let mut open_fence: Option<(u8, usize, VarRefSyntax, usize)> = None;
+    let mut open_fence: Option<(u8, usize, VarRefSyntax, ScanMode, usize)> = None;
 
     while index < lines.len() {
         let line = lines[index];
@@ -748,28 +789,32 @@ fn sanitize_text_secrets(
             }
         }
 
-        let (in_fence, var_ref_syntax) = match assignment_scope {
-            AssignmentScope::AllLines(syntax) => (true, syntax),
-            AssignmentScope::FencedCodeBlocks => {
+        let (scan_assignments, var_ref_syntax, line_mode) = match assignment_scope {
+            AssignmentScope::AllLines(syntax) => (true, syntax, scan_mode),
+            AssignmentScope::Markdown => {
                 let stripped = strip_blockquote_prefixes(line);
                 let depth = blockquote_depth(line);
-                if let Some((fence_char, min_len, fence_syntax, fence_depth)) = open_fence
+                if let Some((fence_char, min_len, fence_syntax, fence_mode, fence_depth)) =
+                    open_fence
                     && depth >= fence_depth
                 {
                     if is_fence_close(stripped, fence_char, min_len) {
                         open_fence = None;
-                        (false, VarRefSyntax::BracedOnly)
+                        (false, VarRefSyntax::BracedOnly, ScanMode::Strict)
                     } else {
-                        (true, fence_syntax)
+                        (true, fence_syntax, fence_mode)
                     }
                 } else {
                     // A fence cannot outlive the blockquote container it opened in.
                     open_fence = None;
-                    if let Some((fence_char, min_len, fence_syntax)) = parse_fence_open(stripped) {
-                        open_fence = Some((fence_char, min_len, fence_syntax, depth));
-                        (false, VarRefSyntax::BracedOnly)
+                    if let Some((fence_char, min_len, fence_syntax, fence_mode)) =
+                        parse_fence_open(stripped)
+                    {
+                        open_fence = Some((fence_char, min_len, fence_syntax, fence_mode, depth));
+                        (false, VarRefSyntax::BracedOnly, ScanMode::Strict)
                     } else {
-                        (is_indented_code_line(stripped), VarRefSyntax::BracedOnly)
+                        // Markdown prose is strict even without a fence.
+                        (true, VarRefSyntax::BracedOnly, ScanMode::Strict)
                     }
                 }
             }
@@ -779,11 +824,10 @@ fn sanitize_text_secrets(
         let field_path = format!("line {line_num}");
         let mut rebuilt = String::with_capacity(line.len());
         let mut cursor = 0usize;
-        let mut drop_line = false;
         let spans = whitespace_token_spans(line);
         let auth_tokens = auth_scheme_credential_tokens(line, &spans, var_ref_syntax);
-        let assignment_values = if in_fence {
-            assignment_secret_values(line, &spans, var_ref_syntax)
+        let assignment_values = if scan_assignments {
+            assignment_secret_values(line, &spans, var_ref_syntax, line_mode)
         } else {
             Vec::new()
         };
@@ -837,14 +881,17 @@ fn sanitize_text_secrets(
                             });
                         }
                         SecretDecision::Skip => {
+                            report.replaced_secrets.truncate(replaced_before);
                             report.skipped_secrets.push(SkippedSecret {
                                 source_path: src_path.to_path_buf(),
                                 field_path: field_path.clone(),
                             });
+                            report.skipped_files.push(src_path.to_path_buf());
                             report.warnings.push(format!(
-                                "dropped secret-like value on line {line_num} in {}",
+                                "skipped {} (unreplaced secret-like value at line {line_num})",
                                 src_path.display()
                             ));
+                            return Ok(None);
                         }
                     }
                     tok_cursor = assignment.value_end;
@@ -876,16 +923,17 @@ fn sanitize_text_secrets(
                         });
                     }
                     SecretDecision::Skip => {
+                        report.replaced_secrets.truncate(replaced_before);
                         report.skipped_secrets.push(SkippedSecret {
                             source_path: src_path.to_path_buf(),
                             field_path: field_path.clone(),
                         });
+                        report.skipped_files.push(src_path.to_path_buf());
                         report.warnings.push(format!(
-                            "dropped line {line_num} in {} containing secret-like value",
+                            "skipped {} (unreplaced secret-like value at line {line_num})",
                             src_path.display()
                         ));
-                        drop_line = true;
-                        break;
+                        return Ok(None);
                     }
                 }
             } else {
@@ -894,10 +942,8 @@ fn sanitize_text_secrets(
             cursor = end;
         }
 
-        if !drop_line {
-            rebuilt.push_str(&line[cursor..]);
-            kept_lines.push(rebuilt);
-        }
+        rebuilt.push_str(&line[cursor..]);
+        kept_lines.push(rebuilt);
         index += 1;
     }
 
@@ -905,7 +951,7 @@ fn sanitize_text_secrets(
     if raw.ends_with('\n') && !kept_lines.is_empty() {
         out.push('\n');
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn strip_blockquote_prefixes(mut line: &str) -> &str {
@@ -933,22 +979,7 @@ fn blockquote_depth(mut line: &str) -> usize {
     }
 }
 
-fn is_indented_code_line(stripped: &str) -> bool {
-    let mut col = 0usize;
-    for byte in stripped.bytes() {
-        match byte {
-            b' ' => col += 1,
-            b'\t' => col += 4 - (col % 4),
-            _ => break,
-        }
-        if col >= 4 {
-            return true;
-        }
-    }
-    false
-}
-
-fn parse_fence_open(line: &str) -> Option<(u8, usize, VarRefSyntax)> {
+fn parse_fence_open(line: &str) -> Option<(u8, usize, VarRefSyntax, ScanMode)> {
     let rest = line.trim_start_matches([' ', '\t']);
     let first = *rest.as_bytes().first()?;
     if first != b'`' && first != b'~' {
@@ -962,7 +993,27 @@ fn parse_fence_open(line: &str) -> Option<(u8, usize, VarRefSyntax)> {
     if first == b'`' && info.as_bytes().contains(&b'`') {
         return None;
     }
-    Some((first, len, fence_var_ref_syntax(info)))
+    Some((
+        first,
+        len,
+        fence_var_ref_syntax(info),
+        fence_scan_mode(info),
+    ))
+}
+
+fn fence_scan_mode(info: &str) -> ScanMode {
+    let Some(lang) = info.split_whitespace().next() else {
+        // An unlabeled snippet keeps the strict Markdown rules.
+        return ScanMode::Strict;
+    };
+    if matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "js" | "javascript" | "mjs" | "cjs" | "ts" | "typescript" | "tsx" | "jsx"
+    ) {
+        ScanMode::Code
+    } else {
+        ScanMode::Strict
+    }
 }
 
 fn fence_var_ref_syntax(info: &str) -> VarRefSyntax {
@@ -1145,6 +1196,7 @@ fn assignment_secret_values(
     line: &str,
     spans: &[(usize, usize)],
     var_ref_syntax: VarRefSyntax,
+    scan_mode: ScanMode,
 ) -> Vec<AssignmentValue> {
     let mut values = Vec::new();
     let mut exhausted_quotes = 0u8;
@@ -1167,36 +1219,41 @@ fn assignment_secret_values(
                 && let Some(&(value_start, value_end)) = spans.get(index + 1)
                 && let Some((trimmed_start, trimmed_end)) =
                     trimmed_assignment_value(line, value_start, value_end, &mut exhausted_quotes)
-                && is_secret_assignment(
-                    &line[name_start..name_end],
-                    &line[trimmed_start..trimmed_end],
-                    line[value_start..value_end].starts_with('\''),
-                    var_ref_syntax,
-                )
             {
                 let end_token_index = token_index_for_byte(spans, index + 1, trimmed_end);
-                values.push(AssignmentValue {
-                    token_index: index + 1,
-                    end_token_index,
-                    value_start: trimmed_start,
-                    value_end: trimmed_end,
-                });
-                skip_until_token = end_token_index + 1;
-                if trimmed_end + 1 < spans[end_token_index].1 {
-                    scan_inline_assignments(
-                        line,
-                        spans,
+                if is_secret_assignment(
+                    &line[name_start..name_end],
+                    &line[trimmed_start..trimmed_end],
+                    &line[value_start..value_end],
+                    quote_kind_of(&line[value_start..value_end]),
+                    scan_mode,
+                    spans.get(end_token_index + 1).map(|&(s, e)| &line[s..e]),
+                    var_ref_syntax,
+                ) {
+                    values.push(AssignmentValue {
+                        token_index: index + 1,
                         end_token_index,
-                        trimmed_end + 1,
-                        spans[end_token_index].1,
-                        var_ref_syntax,
-                        &mut exhausted_quotes,
-                        &mut values,
-                    );
-                    if let Some(last) = values.last()
-                        && last.end_token_index >= skip_until_token
-                    {
-                        skip_until_token = last.end_token_index + 1;
+                        value_start: trimmed_start,
+                        value_end: trimmed_end,
+                    });
+                    skip_until_token = end_token_index + 1;
+                    if trimmed_end + 1 < spans[end_token_index].1 {
+                        scan_inline_assignments(
+                            line,
+                            spans,
+                            end_token_index,
+                            trimmed_end + 1,
+                            spans[end_token_index].1,
+                            var_ref_syntax,
+                            scan_mode,
+                            &mut exhausted_quotes,
+                            &mut values,
+                        );
+                        if let Some(last) = values.last()
+                            && last.end_token_index >= skip_until_token
+                        {
+                            skip_until_token = last.end_token_index + 1;
+                        }
                     }
                 }
             }
@@ -1212,36 +1269,41 @@ fn assignment_secret_values(
             if let Some(&(value_start, value_end)) = spans.get(index + 1)
                 && let Some((trimmed_start, trimmed_end)) =
                     trimmed_assignment_value(line, value_start, value_end, &mut exhausted_quotes)
-                && is_secret_assignment(
-                    name,
-                    &line[trimmed_start..trimmed_end],
-                    line[value_start..value_end].starts_with('\''),
-                    var_ref_syntax,
-                )
             {
                 let end_token_index = token_index_for_byte(spans, index + 1, trimmed_end);
-                values.push(AssignmentValue {
-                    token_index: index + 1,
-                    end_token_index,
-                    value_start: trimmed_start,
-                    value_end: trimmed_end,
-                });
-                skip_until_token = end_token_index + 1;
-                if trimmed_end + 1 < spans[end_token_index].1 {
-                    scan_inline_assignments(
-                        line,
-                        spans,
+                if is_secret_assignment(
+                    name,
+                    &line[trimmed_start..trimmed_end],
+                    &line[value_start..value_end],
+                    quote_kind_of(&line[value_start..value_end]),
+                    scan_mode,
+                    spans.get(end_token_index + 1).map(|&(s, e)| &line[s..e]),
+                    var_ref_syntax,
+                ) {
+                    values.push(AssignmentValue {
+                        token_index: index + 1,
                         end_token_index,
-                        trimmed_end + 1,
-                        spans[end_token_index].1,
-                        var_ref_syntax,
-                        &mut exhausted_quotes,
-                        &mut values,
-                    );
-                    if let Some(last) = values.last()
-                        && last.end_token_index >= skip_until_token
-                    {
-                        skip_until_token = last.end_token_index + 1;
+                        value_start: trimmed_start,
+                        value_end: trimmed_end,
+                    });
+                    skip_until_token = end_token_index + 1;
+                    if trimmed_end + 1 < spans[end_token_index].1 {
+                        scan_inline_assignments(
+                            line,
+                            spans,
+                            end_token_index,
+                            trimmed_end + 1,
+                            spans[end_token_index].1,
+                            var_ref_syntax,
+                            scan_mode,
+                            &mut exhausted_quotes,
+                            &mut values,
+                        );
+                        if let Some(last) = values.last()
+                            && last.end_token_index >= skip_until_token
+                        {
+                            skip_until_token = last.end_token_index + 1;
+                        }
                     }
                 }
             }
@@ -1254,6 +1316,7 @@ fn assignment_secret_values(
             start,
             end,
             var_ref_syntax,
+            scan_mode,
             &mut exhausted_quotes,
             &mut values,
         );
@@ -1271,6 +1334,7 @@ fn assignment_secret_values(
                     last.value_end + 1,
                     spans[tail_token].1,
                     var_ref_syntax,
+                    scan_mode,
                     &mut exhausted_quotes,
                     &mut values,
                 );
@@ -1295,6 +1359,7 @@ fn scan_inline_assignments(
     start: usize,
     end: usize,
     var_ref_syntax: VarRefSyntax,
+    scan_mode: ScanMode,
     exhausted_quotes: &mut u8,
     values: &mut Vec<AssignmentValue>,
 ) {
@@ -1358,21 +1423,26 @@ fn scan_inline_assignments(
             start + val_rel_start,
             start + raw_end,
             exhausted_quotes,
-        ) && is_secret_assignment(
-            name,
-            &line[trimmed_start..trimmed_end],
-            line[start + val_rel_start..start + raw_end].starts_with('\''),
-            var_ref_syntax,
         ) {
             let end_token_index = token_index_for_byte(spans, token_index, trimmed_end);
-            values.push(AssignmentValue {
-                token_index,
-                end_token_index,
-                value_start: trimmed_start,
-                value_end: trimmed_end,
-            });
-            if trimmed_end > end {
-                break;
+            if is_secret_assignment(
+                name,
+                &line[trimmed_start..trimmed_end],
+                &line[start + val_rel_start..start + raw_end],
+                quote_kind_of(&line[start + val_rel_start..start + raw_end]),
+                scan_mode,
+                spans.get(end_token_index + 1).map(|&(s, e)| &line[s..e]),
+                var_ref_syntax,
+            ) {
+                values.push(AssignmentValue {
+                    token_index,
+                    end_token_index,
+                    value_start: trimmed_start,
+                    value_end: trimmed_end,
+                });
+                if trimmed_end > end {
+                    break;
+                }
             }
         }
         pos = next_pos;
@@ -1448,23 +1518,57 @@ fn trimmed_assignment_value(
     Some((start + offset, start + offset + trimmed.len()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteKind {
+    Unquoted,
+    SingleQuoted,
+    DoubleQuoted,
+}
+
+fn quote_kind_of(raw_value: &str) -> QuoteKind {
+    if raw_value.starts_with('\'') {
+        QuoteKind::SingleQuoted
+    } else if raw_value.starts_with('"') {
+        QuoteKind::DoubleQuoted
+    } else {
+        QuoteKind::Unquoted
+    }
+}
+
 fn is_secret_assignment(
     name: &str,
     value: &str,
-    single_quoted: bool,
+    raw_value: &str,
+    quote_kind: QuoteKind,
+    scan_mode: ScanMode,
+    next_token: Option<&str>,
     var_ref_syntax: VarRefSyntax,
 ) -> bool {
     let name = name
         .trim_start_matches(['{', '[', '(', ',', ';', '"', '\'', '-'])
-        .trim_end_matches(['"', '\'']);
+        .trim_end_matches(['"', '\'', '?']);
     if name.is_empty() || is_lookalike_assignment_name(name) {
         return false;
     }
     if is_key_name_lookalike(name) && is_plain_identifier(value) {
         return false;
     }
-    (is_secret_key_name(name) || name.eq_ignore_ascii_case("pin"))
-        && assignment_value_is_secret(value, single_quoted, var_ref_syntax)
+    let is_pin = name.eq_ignore_ascii_case("pin");
+    if !(is_secret_key_name(name) || is_pin) {
+        return false;
+    }
+    if is_pin {
+        // A PIN key is a secret only when its value consists of digits.
+        return !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit());
+    }
+    assignment_value_is_secret(
+        value,
+        raw_value,
+        quote_kind,
+        scan_mode,
+        next_token,
+        var_ref_syntax,
+    )
 }
 
 fn is_lookalike_assignment_name(name: &str) -> bool {
@@ -1489,22 +1593,73 @@ fn is_plain_identifier(value: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    value.len() <= 64
+    value.chars().count() <= 64
         && (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn assignment_value_is_secret(
     value: &str,
-    single_quoted: bool,
+    raw_value: &str,
+    quote_kind: QuoteKind,
+    scan_mode: ScanMode,
+    next_token: Option<&str>,
     var_ref_syntax: VarRefSyntax,
 ) -> bool {
-    !value.contains(['(', '[', '{'])
-        && !is_qualified_identifier(value)
-        && !is_placeholder_or_var_inner(value, single_quoted, var_ref_syntax)
-        && !value.eq_ignore_ascii_case("Bearer")
-        && !value.eq_ignore_ascii_case("Basic")
-        && !is_placeholder_word(value)
+    let quoted = !matches!(quote_kind, QuoteKind::Unquoted);
+    let single_quoted = matches!(quote_kind, QuoteKind::SingleQuoted);
+    if value.is_empty()
+        || value.contains(['<', '>'])
+        || is_placeholder_or_var_inner(value, single_quoted, var_ref_syntax)
+        || value.eq_ignore_ascii_case("Bearer")
+        || value.eq_ignore_ascii_case("Basic")
+        || is_placeholder_word(value)
+    {
+        return false;
+    }
+    if is_secret_value_pattern(value) {
+        return true;
+    }
+    match scan_mode {
+        ScanMode::Code => {
+            // Identifiers, member access, calls, and template expressions are code, not secrets.
+            if !quoted || value.chars().any(char::is_whitespace) {
+                return false;
+            }
+        }
+        ScanMode::Strict => {
+            if !quoted {
+                if value.contains(['(', '[', '{']) || is_qualified_identifier(value) {
+                    return false;
+                }
+                // An unquoted token followed by a plain word reads as prose (`key = descriptive slug`).
+                // Trailing punctuation or a following command/comment still ends the value.
+                let ends_with_punctuation = raw_value
+                    .chars()
+                    .last()
+                    .is_some_and(is_trailing_token_punctuation);
+                if next_token.is_some_and(is_auth_scheme_word) {
+                    return false;
+                }
+                if !ends_with_punctuation && next_token.is_some_and(starts_with_prose_word) {
+                    return false;
+                }
+            }
+            // Quoted strict literals may contain spaces and remain secrets.
+        }
+    }
+    value.chars().count() >= 6
+}
+
+fn starts_with_prose_word(token: &str) -> bool {
+    token
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+}
+
+fn is_auth_scheme_word(token: &str) -> bool {
+    token.eq_ignore_ascii_case("Bearer") || token.eq_ignore_ascii_case("Basic")
 }
 
 fn is_qualified_identifier(value: &str) -> bool {
@@ -1637,7 +1792,8 @@ mod tests {
             &mut prompter,
             &mut report,
         )
-        .expect("sanitize .env.json");
+        .expect("sanitize .env.json")
+        .expect(".env.json should not be skipped");
         assert!(!json.contains("$Summer2024"), ".env.json leaked:\n{json}");
 
         let local = sanitize_support_file_secrets(
@@ -1646,7 +1802,8 @@ mod tests {
             &mut prompter,
             &mut report,
         )
-        .expect("sanitize .env.local");
+        .expect("sanitize .env.local")
+        .expect(".env.local should not be skipped");
         assert!(
             local.contains("TOKEN=$TOKEN"),
             ".env.local lost shell ref:\n{local}"

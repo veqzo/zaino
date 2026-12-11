@@ -446,3 +446,54 @@ fn detects_nested_url_query_fragment_and_userinfo_without_false_positives() {
         "benign nested URL lookalike must not be detected"
     );
 }
+
+#[test]
+fn secret_scan_handles_multibyte_char_at_auth_scheme_length() {
+    // `·` spans bytes 6..8, so a naive split at `"Bearer ".len()` (7) would panic.
+    assert!(zaino_config::detect_secret_value("skill", None, "abcdef·ghij").is_none());
+}
+
+#[test]
+fn secret_scan_ignores_regex_doc_patterns_and_keeps_real_keys() {
+    assert!(!zaino_config::is_secret_value_pattern(
+        "sk-[A-Za-z0-9]{20,}"
+    ));
+    assert!(!zaino_config::is_secret_value_pattern(
+        "Match `sk-[A-Za-z0-9]{20,}` or `AKIA[0-9A-Z]{16}` in docs."
+    ));
+    assert!(!zaino_config::is_secret_value_pattern(
+        "AKIA[0-9A-Za-z]{16}"
+    ));
+    assert!(zaino_config::is_secret_value_pattern(
+        "sk-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd" // secret-scan:allow
+    ));
+    assert!(zaino_config::is_secret_value_pattern(
+        "AKIAIOSFODNN7EXAMPLE" // secret-scan:allow
+    ));
+}
+
+#[test]
+fn secret_scan_detects_known_prefix_keys_with_trailing_chars_and_ignores_regexes() {
+    assert!(zaino_config::is_secret_value_pattern(
+        "*sk-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd*" // secret-scan:allow
+    ));
+    assert!(zaino_config::is_secret_value_pattern(
+        "Did you set sk-proj-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd?" // secret-scan:allow
+    ));
+    assert!(zaino_config::is_secret_value_pattern(
+        "**ghp_0123456789abcdef0123456789abcdef0123**" // secret-scan:allow
+    ));
+    assert!(zaino_config::is_secret_value_pattern(
+        r#"{"aws":"AKIAIOSFODNN7EXAMPLE\n"}"# // secret-scan:allow
+    ));
+    assert!(zaino_config::is_secret_value_pattern(
+        "xoxb-1234567890-1234567890*" // secret-scan:allow
+    ));
+    assert!(zaino_config::is_secret_value_pattern(
+        "sk-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd[0]" // secret-scan:allow
+    ));
+    assert!(!zaino_config::is_secret_value_pattern(
+        "sk-[A-Za-z0-9]{20,}"
+    ));
+    assert!(!zaino_config::is_secret_value_pattern("AKIA[0-9A-Z]{16}"));
+}

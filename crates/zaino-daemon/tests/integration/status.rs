@@ -647,6 +647,63 @@ fn agy_project_discovery_stops_at_git_root_and_ignores_mcp_json() {
 }
 
 #[test]
+fn agy_status_skips_policy_row_and_tokens_keeps_hooks() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    init_store(paths.store_root()).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    fs::write(
+        paths
+            .store_root()
+            .as_path()
+            .join("hooks")
+            .join("guard.toml"),
+        "event = \"PreToolUse\"\ncommand = \"echo guard\"\n",
+    )
+    .expect("write hook");
+
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).expect("create work dir");
+
+    let prober = FakeMcpProber::new(BTreeMap::new());
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &work_dir,
+            harness: Harness::Agy,
+            role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate agy");
+
+    assert!(
+        !report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name.starts_with("policy:")),
+        "agy must not list a permission policy: {:?}",
+        report
+            .at_start_rows
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(report.at_start_rows.iter().any(|r| r.name == "hook:guard"));
+
+    // at_start_tokens must equal the visible rows, so no hidden policy tokens.
+    let expected: usize = report
+        .at_start_rows
+        .iter()
+        .map(|r| r.tokens.numeric_or_zero())
+        .sum();
+    assert_eq!(report.at_start_tokens, expected);
+}
+
+#[test]
 fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
     let tmp = TempDir::new().expect("temp dir");
     let paths = test_paths(&tmp);

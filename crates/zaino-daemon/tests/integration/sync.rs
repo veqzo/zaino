@@ -790,3 +790,39 @@ fn sync_fails_clearly_when_machine_remote_or_unreachable() {
         .expect("check HEAD");
     assert!(!head_check.status.success());
 }
+
+#[test]
+fn sync_does_not_commit_stray_dotenv_in_store() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine = TempDir::new().expect("create machine");
+    let init = daemon_cmd(&machine)
+        .args(["init", "--machine", "alpha", "--remote", remote_str])
+        .output()
+        .expect("init alpha");
+    assert!(init.status.success(), "{}", stderr_text(&init));
+
+    write_store_file(
+        &machine.path().join(".zaino"),
+        ".env",
+        b"STRAY_SECRET=do-not-commit\n",
+    );
+
+    let sync = daemon_cmd(&machine).arg("sync").output().expect("sync");
+    assert!(sync.status.success(), "{}", stderr_text(&sync));
+
+    let tree_out = git_cmd(remote.as_path(), &["ls-tree", "-r", "--name-only", "main"]);
+    let tree = String::from_utf8_lossy(&tree_out.stdout).into_owned();
+    let tracked: Vec<&str> = tree.lines().collect();
+    assert!(
+        !tracked.contains(&".env"),
+        "stray .env was committed:\n{tree}"
+    );
+    assert!(
+        tracked.contains(&".gitignore"),
+        "default .gitignore was not committed:\n{tree}"
+    );
+}

@@ -2,12 +2,13 @@
 
 Decisions: #52, #53. Applies to Phase 1 (`Claude Code` and `agy`).
 
-The **Store** (`~/.zaino`) holds Agent config in Zaino's own format and syncs across Machines with `git`. Machine-local state, caches and `.env` secrets live outside `~/.zaino` in the Daemon's OS data and config directories.
+The **Store** (`~/.zaino`) holds Agent config in Zaino's own format and syncs across Machines with `git`. Machine-local state, caches and `.env` secrets live outside `~/.zaino` in the Daemon's OS data and config directories. `init` writes a default `.gitignore` (`.env*`, `*.key`, `*.pem`, `*~`, `.DS_Store`) when the Store has none and never overwrites an existing one.
 
 ## 1. Layout
 
 ```text
 ~/.zaino/
+├── .gitignore                 # Default ignores for new Stores (never overwrites an existing file)
 ├── rules/*.md                 # Root and topic rules (Markdown + YAML frontmatter)
 ├── skills/<name>/SKILL.md     # Own skills and vendored Skill package skills (+ supporting files)
 ├── mcp/<name>.toml            # One TOML file per MCP server

@@ -23,8 +23,8 @@ pub use generate::{
 };
 pub use identity::{
     DaemonPreferences, MachineIdentityError, load_local_settings, load_preferences,
-    read_env_machine, resolve_machine_identity, resolve_machine_role, save_local_settings,
-    save_preferences,
+    normalize_machine_role, read_env_machine, read_env_role, resolve_machine_identity,
+    resolve_machine_role, save_local_settings, save_preferences,
 };
 pub use import::{
     ImportError, ImportReport, NonInteractiveSecretPrompter, ReplacedSecret, SecretCandidate,

@@ -202,14 +202,6 @@ impl DaemonPaths {
         zaino_harness::ClaudePaths::new(self.claude_root.clone(), self.claude_json_path.clone())
     }
 
-    pub(crate) fn canonical_claude_paths(&self) -> zaino_harness::ClaudePaths {
-        let root_dir =
-            std::fs::canonicalize(&self.claude_root).unwrap_or_else(|_| self.claude_root.clone());
-        let mcp_config_path = std::fs::canonicalize(&self.claude_json_path)
-            .unwrap_or_else(|_| self.claude_json_path.clone());
-        zaino_harness::ClaudePaths::new(root_dir, mcp_config_path)
-    }
-
     /// Returns the plain-text Store root (`~/.zaino`).
     pub fn store_root(&self) -> &StoreRoot {
         &self.store_root

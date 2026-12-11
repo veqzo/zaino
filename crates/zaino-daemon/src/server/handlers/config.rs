@@ -290,7 +290,7 @@ fn adopt_into_store(
     })?;
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.canonical_claude_paths();
+    let canonical_claude = paths.claude_paths();
     let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
     let preview = preview_import(paths, &source, classified.as_ref())?;
     let preview_destination = preview.paths.store_root().as_path().join(&rel);
@@ -666,7 +666,7 @@ fn import_file_into_store(
     }
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.canonical_claude_paths();
+    let canonical_claude = paths.claude_paths();
     let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
 
     // Import into a throwaway copy of the relevant Store state first. This rejects unsupported
@@ -1143,7 +1143,7 @@ mod tests {
             r#"{"mcpServers":{"from-preview":{"command":"preview-bin"}}}"#,
         )?;
         let canonical_home = std::fs::canonicalize(paths.home_dir())?;
-        let canonical_claude = paths.canonical_claude_paths();
+        let canonical_claude = paths.claude_paths();
         let source = std::fs::canonicalize(&source)?;
         let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
         assert!(matches!(
@@ -1188,7 +1188,7 @@ mod tests {
         let oversized = usize::try_from(MAX_STORE_FILE_BYTES + 1)?;
         std::fs::write(&source, vec![b'A'; oversized])?;
         let canonical_home = std::fs::canonicalize(paths.home_dir())?;
-        let canonical_claude = paths.canonical_claude_paths();
+        let canonical_claude = paths.claude_paths();
         let source = std::fs::canonicalize(&source)?;
         let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
         let error = preview_import(&paths, &source, classified.as_ref())
@@ -1374,8 +1374,7 @@ mod tests {
         )?;
         let source = std::fs::canonicalize(&source)?;
         let canonical_home = std::fs::canonicalize(paths.home_dir())?;
-        let classified =
-            classify_native_path(&canonical_home, &paths.canonical_claude_paths(), &source);
+        let classified = classify_native_path(&canonical_home, &paths.claude_paths(), &source);
         assert!(matches!(
             classified,
             Some(NativeTargetKind::ClaudeMcpConfig)

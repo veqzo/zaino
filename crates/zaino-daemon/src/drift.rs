@@ -218,7 +218,7 @@ fn detect_drift_with_manifest(
         }
         let canonical_home = canonicalize_if_exists(paths.home_dir())?
             .unwrap_or_else(|| paths.home_dir().to_path_buf());
-        let canonical_claude = canonical_claude_paths(paths)?;
+        let canonical_claude = paths.claude_paths();
         let harness = classify_native_path(&canonical_home, &canonical_claude, &native_path)
             .map(|kind| harness_for_kind(&kind).to_owned());
         report.unmanaged.push(NativeFileStatus {
@@ -310,7 +310,7 @@ pub(crate) fn one_to_one_store_path(
     };
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
-    let canonical_claude = canonical_claude_paths(paths)?;
+    let canonical_claude = paths.claude_paths();
     let Some(kind) = classify_native_path(&canonical_home, &canonical_claude, native_path) else {
         return Ok(None);
     };
@@ -582,7 +582,7 @@ pub(crate) fn record_adopted_path(
     let matched_key = find_manifest_key(&manifest, abs_path)?;
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
-    let canonical_claude = canonical_claude_paths(paths)?;
+    let canonical_claude = paths.claude_paths();
     let kind = classify_native_path(&canonical_home, &canonical_claude, abs_path);
     let partial_targets = allowed_partial_json_targets(paths.home_dir(), &paths.claude_paths());
     let default_key = dunce::simplified(abs_path);
@@ -995,14 +995,6 @@ impl From<GenerateError> for DriftError {
             other => Self::Generate(Box::new(other)),
         }
     }
-}
-
-fn canonical_claude_paths(paths: &DaemonPaths) -> Result<zaino_harness::ClaudePaths, DriftError> {
-    let root_dir = canonicalize_if_exists(paths.claude_root())?
-        .unwrap_or_else(|| paths.claude_root().to_path_buf());
-    let mcp_config_path = canonicalize_if_exists(paths.claude_json_path())?
-        .unwrap_or_else(|| paths.claude_json_path().to_path_buf());
-    Ok(zaino_harness::ClaudePaths::new(root_dir, mcp_config_path))
 }
 
 fn collect_existing_native_files(paths: &DaemonPaths) -> Result<Vec<PathBuf>, DriftError> {

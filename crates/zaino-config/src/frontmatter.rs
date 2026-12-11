@@ -194,6 +194,50 @@ impl Frontmatter {
         self.without_keys(&ROUTING_KEYS)
     }
 
+    /// Returns a copy with `key` set to the given string value (replacing in place or appending).
+    #[must_use]
+    pub fn with_string(&self, key: &str, value: &str) -> Self {
+        let val = Value::String(value.to_owned());
+        let mut out = Mapping::with_capacity(self.entries.len() + 1);
+        let mut inserted = false;
+        for (k, v) in &self.entries {
+            if matches!(k, Value::String(name) if name == key) {
+                out.insert(k.clone(), val.clone());
+                inserted = true;
+            } else {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        if !inserted {
+            out.insert(Value::String(key.to_owned()), val);
+        }
+        Self { entries: out }
+    }
+
+    /// Reads and validates the optional `native_name` frontmatter override.
+    pub fn get_native_name(&self) -> Result<Option<String>, FrontmatterError> {
+        let Some(name) = self.get_string("native_name")? else {
+            return Ok(None);
+        };
+        if name.trim().is_empty() || name.trim() != name {
+            return Err(FrontmatterError::InvalidFieldValue {
+                key: "native_name",
+                reason: "must be a non-empty plain name without leading or trailing whitespace",
+            });
+        }
+        if name == "."
+            || name.contains("..")
+            || name.contains(['/', '\\', '\0'])
+            || name.chars().any(char::is_control)
+        {
+            return Err(FrontmatterError::InvalidFieldValue {
+                key: "native_name",
+                reason: "must be a plain name with no path separators or `..`",
+            });
+        }
+        Ok(Some(name))
+    }
+
     /// Returns a copy with `key` set to the given string list (replacing in place or appending).
     #[must_use]
     pub fn with_string_list(&self, key: &str, values: &[&str]) -> Self {
@@ -407,6 +451,14 @@ pub enum FrontmatterError {
     EmptyListItem {
         /// Frontmatter key name.
         key: &'static str,
+    },
+    /// A frontmatter key had an invalid string value.
+    #[error("frontmatter key `{key}` is invalid: {reason}")]
+    InvalidFieldValue {
+        /// Frontmatter key name.
+        key: &'static str,
+        /// Validation failure reason.
+        reason: &'static str,
     },
     /// Serializing native frontmatter back to YAML failed.
     #[error("failed to serialize YAML frontmatter: {source}")]

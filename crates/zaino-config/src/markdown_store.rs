@@ -1,5 +1,6 @@
 //! Store loading for Markdown entries (`rules/`, `skills/`, `commands/`, `agents/`).
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -25,8 +26,25 @@ pub struct RuleEntry {
     pub paths: Option<Vec<String>>,
     /// Optional explicit `description:` from frontmatter.
     pub description: Option<String>,
+    /// Optional `native_name:` file stem override from frontmatter.
+    pub native_name: Option<String>,
     /// Parsed Markdown document.
     pub doc: MarkdownDocument,
+}
+
+impl RuleEntry {
+    /// Returns the native file name (e.g. `"coding-style.md"`), using `native_name` when set.
+    pub fn native_file_name(&self) -> String {
+        match &self.native_name {
+            Some(name) => format!("{name}.md"),
+            None => self.file_name.clone(),
+        }
+    }
+
+    /// Returns the native file stem (without `.md`), using `native_name` when set.
+    pub fn native_stem(&self) -> &str {
+        self.native_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// Non-`SKILL.md` file inside `~/.zaino/skills/<name>/` copied unchanged to native targets.
@@ -49,10 +67,19 @@ pub struct SkillEntry {
     pub store_path: String,
     /// Whether `disable-model-invocation: true` is set in `SKILL.md`.
     pub disable_model_invocation: bool,
+    /// Optional `native_name:` directory name override from frontmatter.
+    pub native_name: Option<String>,
     /// Parsed `SKILL.md` document.
     pub doc: MarkdownDocument,
     /// Supporting files inside the skill directory, sorted by `relative_path`.
     pub supporting_files: Vec<SupportingFile>,
+}
+
+impl SkillEntry {
+    /// Returns the native skill directory name, using `native_name` when set.
+    pub fn native_name(&self) -> &str {
+        self.native_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// Parsed custom command entry from `~/.zaino/commands/*.md`.
@@ -163,6 +190,18 @@ pub enum StoreLoadError {
         #[source]
         source: StructuredStoreError,
     },
+    /// Two Store entries map to the same native target path for one Harness.
+    #[error("store entries `{first}` and `{second}` both map to `{native_path}` for {harness}")]
+    NativePathCollision {
+        /// Target Harness name.
+        harness: String,
+        /// Colliding native relative path.
+        native_path: String,
+        /// First Store-relative path.
+        first: String,
+        /// Second Store-relative path.
+        second: String,
+    },
 }
 
 /// Loads and validates all Markdown rules, skills, commands, and agents from `root`.
@@ -172,6 +211,7 @@ pub fn load_markdown_store(root: &StoreRoot) -> Result<MarkdownStore, StoreLoadE
 
     let rules = load_rules(&root_path.join("rules"))?;
     let skills = load_skills(&root_path.join("skills"))?;
+    check_native_collisions(&rules, &skills)?;
     let commands = load_markdown_dir(root_path, "commands")?
         .into_iter()
         .map(|entry| CommandEntry {
@@ -232,6 +272,7 @@ fn load_rules(dir: &Path) -> Result<Vec<RuleEntry>, StoreLoadError> {
             .frontmatter
             .get_string("description")
             .map_err(map_err)?;
+        let native_name = entry.doc.frontmatter.get_native_name().map_err(map_err)?;
 
         rules.push(RuleEntry {
             file_name: entry.file_name,
@@ -240,6 +281,7 @@ fn load_rules(dir: &Path) -> Result<Vec<RuleEntry>, StoreLoadError> {
             is_root,
             paths,
             description,
+            native_name,
             doc: entry.doc,
         });
     }
@@ -359,6 +401,12 @@ fn load_skills(dir: &Path) -> Result<Vec<SkillEntry>, StoreLoadError> {
                 source,
             })?
             .unwrap_or(false);
+        let native_name = doc.frontmatter.get_native_name().map_err(|source| {
+            StoreLoadError::ParseFrontmatter {
+                store_path: store_path.clone(),
+                source,
+            }
+        })?;
 
         let mut supporting_files = Vec::new();
         collect_supporting_files(&skill_dir, &skill_dir, &name, &mut supporting_files)?;
@@ -368,6 +416,7 @@ fn load_skills(dir: &Path) -> Result<Vec<SkillEntry>, StoreLoadError> {
             name,
             store_path,
             disable_model_invocation,
+            native_name,
             doc,
             supporting_files,
         });
@@ -507,4 +556,75 @@ pub(crate) fn path_to_posix(rel: &Path) -> Result<String, StoreLoadError> {
         parts.push(part);
     }
     Ok(parts.join("/"))
+}
+
+fn check_native_collisions(
+    rules: &[RuleEntry],
+    skills: &[SkillEntry],
+) -> Result<(), StoreLoadError> {
+    for harness in ["claude", "agy"] {
+        check_group_collisions(
+            harness,
+            rules
+                .iter()
+                .filter(|rule| !rule.is_root && rule.doc.routing.matches_harness(harness))
+                .map(|rule| {
+                    (
+                        format!("rules/{}", rule.native_file_name()),
+                        rule.store_path.as_str(),
+                        rule.doc.routing.machines.as_deref(),
+                    )
+                }),
+        )?;
+        check_group_collisions(
+            harness,
+            skills
+                .iter()
+                .filter(|skill| {
+                    skill.doc.routing.matches_harness(harness)
+                        && (harness != "agy"
+                            || !skill.disable_model_invocation
+                            || skill.doc.routing.explicitly_includes_harness("agy"))
+                })
+                .map(|skill| {
+                    (
+                        format!("skills/{}/SKILL.md", skill.native_name()),
+                        skill.store_path.as_str(),
+                        skill.doc.routing.machines.as_deref(),
+                    )
+                }),
+        )?;
+    }
+    Ok(())
+}
+
+type CollisionEntry<'a> = (&'a str, Option<&'a [String]>);
+
+fn check_group_collisions<'a>(
+    harness: &str,
+    items: impl Iterator<Item = (String, &'a str, Option<&'a [String]>)>,
+) -> Result<(), StoreLoadError> {
+    let mut seen: BTreeMap<String, Vec<CollisionEntry<'a>>> = BTreeMap::new();
+    for (native_path, store_path, machines) in items {
+        let bucket = seen.entry(native_path.clone()).or_default();
+        for &(prev_path, prev_machines) in bucket.iter() {
+            if machines_overlap(prev_machines, machines) {
+                return Err(StoreLoadError::NativePathCollision {
+                    harness: harness.to_owned(),
+                    native_path,
+                    first: prev_path.to_owned(),
+                    second: store_path.to_owned(),
+                });
+            }
+        }
+        bucket.push((store_path, machines));
+    }
+    Ok(())
+}
+
+fn machines_overlap(a: Option<&[String]>, b: Option<&[String]>) -> bool {
+    match (a, b) {
+        (None, _) | (_, None) => true,
+        (Some(list_a), Some(list_b)) => list_a.iter().any(|m| list_b.contains(m)),
+    }
 }

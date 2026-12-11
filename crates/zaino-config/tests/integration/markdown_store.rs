@@ -219,3 +219,134 @@ fn rejects_file_and_loop_symlinks_inside_markdown_store() {
         StoreLoadError::SymlinkNotAllowed { ref path } if path == &rule_link
     ));
 }
+
+#[test]
+fn invalid_native_name_is_rejected_with_file_path() {
+    let tmp = TempDir::new().expect("tempdir");
+    for (idx, bad) in ["../x", "a/b", "a\\b", ".", "..", "", "  "]
+        .iter()
+        .enumerate()
+    {
+        let root = StoreRoot::new(tmp.path().join(format!("rule-{idx}")));
+        init_store(&root).expect("init store");
+        fs::write(
+            root.as_path().join("rules").join("bad-rule.md"),
+            format!("---\nnative_name: \"{bad}\"\n---\n\n# Bad\n"),
+        )
+        .expect("write rule");
+
+        let err = load_markdown_store(&root).expect_err("invalid rule native_name must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("rules/bad-rule.md") && msg.contains("native_name"),
+            "error for `{bad}` must name the file and key: {msg}"
+        );
+
+        let skill_root = StoreRoot::new(tmp.path().join(format!("skill-{idx}")));
+        init_store(&skill_root).expect("init skill store");
+        let skill_dir = skill_root.as_path().join("skills").join("bad-skill");
+        fs::create_dir_all(&skill_dir).expect("mkdir skill");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nnative_name: \"{bad}\"\n---\n\n# Bad Skill\n"),
+        )
+        .expect("write SKILL.md");
+
+        let err =
+            load_markdown_store(&skill_root).expect_err("invalid skill native_name must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("skills/bad-skill/SKILL.md") && msg.contains("native_name"),
+            "skill error for `{bad}` must name the file and key: {msg}"
+        );
+    }
+}
+
+#[test]
+fn native_name_collision_for_same_harness_is_rejected_with_both_files() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Colliding rules: shared rule + agy variant with native_name targeting the same path.
+    let rule_root = StoreRoot::new(tmp.path().join("rule-collision"));
+    init_store(&rule_root).expect("init rule store");
+    fs::write(
+        rule_root.as_path().join("rules").join("coding-style.md"),
+        "---\n---\n\n# Shared\n",
+    )
+    .expect("write shared rule");
+    fs::write(
+        rule_root
+            .as_path()
+            .join("rules")
+            .join("coding-style-agy.md"),
+        "---\nharnesses: [agy]\nnative_name: coding-style\n---\n\n# Agy\n",
+    )
+    .expect("write agy rule");
+
+    let err = load_markdown_store(&rule_root).expect_err("colliding rules must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("rules/coding-style.md")
+            && msg.contains("rules/coding-style-agy.md")
+            && msg.contains("agy"),
+        "rule collision error must name both files and harness: {msg}"
+    );
+
+    // 2. Colliding skills: shared skill + agy variant with native_name targeting the same dir.
+    let skill_root = StoreRoot::new(tmp.path().join("skill-collision"));
+    init_store(&skill_root).expect("init skill store");
+    for (dir_name, fm) in [
+        ("paseo-advisor", "---\n---\n"),
+        (
+            "paseo-advisor-agy",
+            "---\nharnesses: [agy]\nnative_name: paseo-advisor\n---\n",
+        ),
+    ] {
+        let dir = skill_root.as_path().join("skills").join(dir_name);
+        fs::create_dir_all(&dir).expect("mkdir skill");
+        fs::write(dir.join("SKILL.md"), format!("{fm}\n# Skill\n")).expect("write SKILL.md");
+    }
+
+    let err = load_markdown_store(&skill_root).expect_err("colliding skills must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("skills/paseo-advisor/SKILL.md")
+            && msg.contains("skills/paseo-advisor-agy/SKILL.md")
+            && msg.contains("agy"),
+        "skill collision error must name both files and harness: {msg}"
+    );
+
+    // 3. Disjoint harnesses or disjoint machines do not collide.
+    let ok_root = StoreRoot::new(tmp.path().join("disjoint-ok"));
+    init_store(&ok_root).expect("init ok store");
+    fs::write(
+        ok_root.as_path().join("rules").join("coding-style.md"),
+        "---\nharnesses: [claude]\n---\n\n# Claude\n",
+    )
+    .expect("write claude rule");
+    fs::write(
+        ok_root.as_path().join("rules").join("coding-style-agy.md"),
+        "---\nharnesses: [agy]\nnative_name: coding-style\n---\n\n# Agy\n",
+    )
+    .expect("write agy rule");
+    fs::write(
+        ok_root.as_path().join("rules").join("per-machine-a.md"),
+        "---\nharnesses: [agy]\nmachines: [mac]\nnative_name: per-machine\n---\n\n# Mac\n",
+    )
+    .expect("write mac rule");
+    fs::write(
+        ok_root.as_path().join("rules").join("per-machine-b.md"),
+        "---\nharnesses: [agy]\nmachines: [vps]\nnative_name: per-machine\n---\n\n# Vps\n",
+    )
+    .expect("write vps rule");
+
+    let store = load_markdown_store(&ok_root).expect("disjoint harnesses/machines must succeed");
+    assert_eq!(store.rules.len(), 4);
+    let agy_rule = store
+        .rules
+        .iter()
+        .find(|r| r.file_name == "coding-style-agy.md")
+        .expect("agy rule");
+    assert_eq!(agy_rule.native_name.as_deref(), Some("coding-style"));
+    assert_eq!(agy_rule.native_file_name(), "coding-style.md");
+}

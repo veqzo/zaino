@@ -567,7 +567,7 @@ fn skill_support_files_are_secret_scanned_and_non_utf8_is_skipped() -> Result<()
         !store_skill.join("scripts/deploy.sh").exists(),
         "skipped single-file support import must not write to Store"
     );
-    assert!(!adopt_report.skipped_secrets.is_empty());
+    assert_eq!(adopt_report.skipped_secrets.len(), 1);
 
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");

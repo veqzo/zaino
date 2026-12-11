@@ -168,16 +168,20 @@ pub(crate) fn plan(
         )?);
     }
 
-    plan_mcp(ctx, plan);
+    plan_mcp(ctx, plan)?;
     plan_settings_json(ctx, plan)?;
 
     Ok(())
 }
 
-fn plan_mcp(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
+fn plan_mcp(
+    ctx: &GenerationContext<'_>,
+    plan: &mut GenerationPlan,
+) -> Result<(), HarnessGenerationError> {
     let mut servers = Map::new();
     let mut sources = Vec::new();
     let mut failed_servers = BTreeMap::new();
+    let mut sub_entries = BTreeMap::new();
 
     for server in &ctx.store.structured.mcp_servers {
         if !server.enabled
@@ -202,10 +206,22 @@ fn plan_mcp(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
                             var_name,
                         });
                 }
-                servers.insert(
+                let rendered = mcp_to_json(expanded, McpJsonFormat::WithRemoteTransportType);
+                let content_hash = canonical_json_hash(&rendered).map_err(|source| {
+                    HarnessGenerationError::ManifestHash {
+                        target_path: ctx.claude_paths.mcp_config_path.clone(),
+                        source,
+                    }
+                })?;
+                sub_entries.insert(
                     server.name.clone(),
-                    mcp_to_json(expanded, McpJsonFormat::WithRemoteTransportType),
+                    ManifestSubEntry {
+                        locator: Vec::new(),
+                        content_hash,
+                        store_path: server.store_path.clone(),
+                    },
                 );
+                servers.insert(server.name.clone(), rendered);
                 sources.push(server.store_path.clone());
             }
             Err(err) => {
@@ -222,6 +238,11 @@ fn plan_mcp(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
             sections.insert("mcpServers".to_owned(), Value::Object(servers));
         }
         let mut carryover = PatchCarryover::default();
+        if !sub_entries.is_empty() {
+            carryover
+                .owned_sub_entries
+                .insert("mcpServers".to_owned(), sub_entries);
+        }
         if !failed_servers.is_empty() {
             carryover.sections.insert(
                 "mcpServers".to_owned(),
@@ -240,6 +261,7 @@ fn plan_mcp(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
             carryover,
         });
     }
+    Ok(())
 }
 
 struct ClaudeSettingsBuilder {

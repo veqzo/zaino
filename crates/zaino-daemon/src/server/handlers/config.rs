@@ -976,23 +976,75 @@ fn reanchor_preview_error(
     preview_store_root: &Path,
     store_root: &Path,
 ) -> crate::import::ImportError {
+    use crate::import::ImportError;
+
+    let reanchor = |path: PathBuf| {
+        path.strip_prefix(preview_store_root)
+            .map_or(path.clone(), |relative| store_root.join(relative))
+    };
+
     match error {
-        crate::import::ImportError::UnmappableAdopt {
+        ImportError::UnmappableAdopt {
             native_path,
             store_path,
             reason,
-        } => {
-            let relative = store_path
-                .strip_prefix(preview_store_root)
-                .map(Path::to_path_buf);
-            let store_path = relative.map_or(store_path, |relative| store_root.join(relative));
-            crate::import::ImportError::UnmappableAdopt {
-                native_path,
-                store_path,
-                reason,
-            }
-        }
-        other => other,
+        } => ImportError::UnmappableAdopt {
+            native_path,
+            store_path: reanchor(store_path),
+            reason,
+        },
+        ImportError::ReadDir { path, source } => ImportError::ReadDir {
+            path: reanchor(path),
+            source,
+        },
+        ImportError::ReadFile { path, source } => ImportError::ReadFile {
+            path: reanchor(path),
+            source,
+        },
+        ImportError::FileTooLarge { path, max_bytes } => ImportError::FileTooLarge {
+            path: reanchor(path),
+            max_bytes,
+        },
+        ImportError::WriteFile { path, source } => ImportError::WriteFile {
+            path: reanchor(path),
+            source,
+        },
+        ImportError::CreateDir { path, source } => ImportError::CreateDir {
+            path: reanchor(path),
+            source,
+        },
+        ImportError::ParseJson { path, source } => ImportError::ParseJson {
+            path: reanchor(path),
+            source,
+        },
+        ImportError::ParseToml { path, source } => ImportError::ParseToml {
+            path: reanchor(path),
+            source,
+        },
+        ImportError::SerializeToml { path, source } => ImportError::SerializeToml {
+            path: reanchor(path),
+            source,
+        },
+        ImportError::MissingSourceFile { path } => ImportError::MissingSourceFile {
+            path: reanchor(path),
+        },
+        ImportError::UnsupportedSingleFile { path } => ImportError::UnsupportedSingleFile {
+            path: reanchor(path),
+        },
+        ImportError::UnclassifiedRootRule { path } => ImportError::UnclassifiedRootRule {
+            path: reanchor(path),
+        },
+        ImportError::SymlinkTarget { path } => ImportError::SymlinkTarget {
+            path: reanchor(path),
+        },
+        other @ (ImportError::Store(_)
+        | ImportError::Frontmatter(_)
+        | ImportError::PromptIo(_)
+        | ImportError::InvalidVarName { .. }
+        | ImportError::Conditional(_)
+        | ImportError::Manifest(_)
+        | ImportError::Machine(_)
+        | ImportError::Drift(_)) => other,
     }
 }
 
@@ -1154,7 +1206,7 @@ pub(super) async fn handle_config_regenerate(
 mod tests {
     use super::{
         ImportReport, MAX_STORE_FILE_BYTES, changed_paths_from, preview_import,
-        promote_import_preview,
+        promote_import_preview, reanchor_preview_error,
     };
     use crate::{DaemonPaths, PathOverrides};
     use zaino_harness::{FilePermissions, NativeTargetKind, classify_native_path};
@@ -1239,6 +1291,69 @@ mod tests {
             error.message
         );
         Ok(())
+    }
+
+    #[test]
+    fn reanchor_preview_error_maps_every_store_path() {
+        use crate::import::ImportError;
+        use std::path::PathBuf;
+
+        let preview = PathBuf::from("/tmp/preview/store");
+        let real = PathBuf::from("/home/user/.zaino");
+        let preview_file = preview.join("rules/a.md");
+        let real_file = real.join("rules/a.md");
+        let native = PathBuf::from("/home/user/.claude/rules/a.md");
+        let cases = vec![
+            ImportError::ReadDir {
+                path: preview_file.clone(),
+                source: std::io::Error::other("io"),
+            },
+            ImportError::ReadFile {
+                path: preview_file.clone(),
+                source: std::io::Error::other("io"),
+            },
+            ImportError::FileTooLarge {
+                path: preview_file.clone(),
+                max_bytes: 1,
+            },
+            ImportError::WriteFile {
+                path: preview_file.clone(),
+                source: std::io::Error::other("io"),
+            },
+            ImportError::CreateDir {
+                path: preview_file.clone(),
+                source: std::io::Error::other("io"),
+            },
+            ImportError::MissingSourceFile {
+                path: preview_file.clone(),
+            },
+            ImportError::UnsupportedSingleFile {
+                path: preview_file.clone(),
+            },
+            ImportError::UnclassifiedRootRule {
+                path: preview_file.clone(),
+            },
+            ImportError::SymlinkTarget {
+                path: preview_file.clone(),
+            },
+            ImportError::UnmappableAdopt {
+                native_path: native.clone(),
+                store_path: preview_file.clone(),
+                reason: "unmappable".to_owned(),
+            },
+        ];
+
+        for error in cases {
+            let message = reanchor_preview_error(error, &preview, &real).to_string();
+            assert!(
+                !message.contains(&preview.display().to_string()),
+                "preview path leaked to the client: {message}"
+            );
+            assert!(
+                message.contains(&real_file.display().to_string()),
+                "real Store path missing: {message}"
+            );
+        }
     }
 
     fn test_paths(root: &std::path::Path, name: &str) -> anyhow::Result<DaemonPaths> {

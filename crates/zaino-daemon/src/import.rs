@@ -202,8 +202,14 @@ pub enum ImportError {
     #[error(transparent)]
     Store(#[from] StoreError),
     /// Normalizing or rendering Markdown frontmatter failed.
-    #[error(transparent)]
-    Frontmatter(#[from] FrontmatterError),
+    #[error("failed to parse Markdown in `{path}`: {source}")]
+    Markdown {
+        /// Native source file path.
+        path: PathBuf,
+        /// Underlying frontmatter error.
+        #[source]
+        source: FrontmatterError,
+    },
     /// Reading a native directory failed.
     #[error("failed to read directory `{path}`: {source}")]
     ReadDir {
@@ -590,7 +596,7 @@ fn import_single_markdown(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let raw = sanitize_markdown_secrets(source.path, source.text()?, prompter, report)?;
-    let converted = convert_markdown_for_store(&raw, opts)?;
+    let converted = convert_markdown(source.path, &raw, opts)?;
     write_store_file(
         store_root,
         dest_path,
@@ -599,6 +605,17 @@ fn import_single_markdown(
         OverwriteMode::Overwrite,
         report,
     )
+}
+
+pub(super) fn convert_markdown(
+    path: &Path,
+    raw: &str,
+    opts: MarkdownImportOptions,
+) -> Result<String, ImportError> {
+    convert_markdown_for_store(raw, opts).map_err(|source| ImportError::Markdown {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn import_unclassified_markdown(

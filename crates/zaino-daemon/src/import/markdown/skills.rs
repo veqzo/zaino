@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
+use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions};
 
 use super::super::{
     ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, OverwriteMode, SecretPrompter,
-    read_bounded_bytes, write_store_file,
+    convert_markdown, read_bounded_bytes, write_store_file,
 };
 use super::{
     KeyArmorKind, is_pem_body_line, is_pem_header_line, read_utf8, sanitize_markdown_secrets,
@@ -146,7 +146,8 @@ pub(in super::super) fn import_single_skill_file(
     let target = store_root.join("skills").join(skill_name).join(rel_path);
     if rel_path == Path::new("SKILL.md") {
         let raw = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?;
-        let converted = convert_markdown_for_store(
+        let converted = convert_markdown(
+            skill_src_file,
             &raw,
             MarkdownImportOptions {
                 harness,
@@ -327,7 +328,8 @@ fn write_skill_dir(
                 source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
             })?;
             let raw = sanitize_markdown_secrets(&src_file, &raw_text, prompter, report)?;
-            let converted = convert_markdown_for_store(
+            let converted = convert_markdown(
+                &src_file,
                 &raw,
                 MarkdownImportOptions {
                     harness: force_harness.unwrap_or(Harness::Claude),
@@ -374,7 +376,8 @@ fn skills_equal(
             let (Some(c_raw), Some(a_raw)) = (read_utf8(&c_path)?, read_utf8(&a_path)?) else {
                 return Ok(false);
             };
-            let c_norm = convert_markdown_for_store(
+            let c_norm = convert_markdown(
+                &c_path,
                 &c_raw,
                 MarkdownImportOptions {
                     harness: Harness::Claude,
@@ -383,7 +386,8 @@ fn skills_equal(
                     force_harness_tag: None,
                 },
             )?;
-            let a_norm = convert_markdown_for_store(
+            let a_norm = convert_markdown(
+                &a_path,
                 &a_raw,
                 MarkdownImportOptions {
                     harness: Harness::Agy,

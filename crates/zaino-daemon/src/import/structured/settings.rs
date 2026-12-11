@@ -11,6 +11,7 @@ use zaino_harness::{FilePermissions, parse_claude_policy_mode};
 use super::super::markdown::read_optional_utf8;
 use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
 use super::hooks::import_claude_hooks;
+use super::parse_json_config;
 use super::secrets::{resolve_secret_string_map, resolve_string_list, sanitize_json_to_toml};
 
 #[derive(Serialize)]
@@ -45,10 +46,7 @@ pub(super) fn import_claude_settings_value(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let parsed: Value = serde_json::from_str(raw).map_err(|source| ImportError::ParseJson {
-        path: source_path.to_path_buf(),
-        source,
-    })?;
+    let parsed = parse_json_config(source_path, raw)?;
     let Some(root_obj) = parsed.as_object() else {
         return Ok(());
     };
@@ -204,10 +202,7 @@ pub(super) fn import_agy_settings_str(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let parsed: Value = serde_json::from_str(raw).map_err(|source| ImportError::ParseJson {
-        path: source_path.to_path_buf(),
-        source,
-    })?;
+    let parsed = parse_json_config(source_path, raw)?;
     let Some(root_obj) = parsed.as_object() else {
         return Ok(());
     };

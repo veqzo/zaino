@@ -1409,6 +1409,95 @@ async fn effective_compute_uses_the_server_env_role() {
 }
 
 #[tokio::test]
+async fn effective_compute_explicit_default_previews_shared_config_under_env_role() {
+    let harness = TestHarness::start_with_env_role(Some("planner".to_owned()))
+        .await
+        .expect("start harness");
+    let store = harness.paths.store_root().as_path();
+    std::fs::write(
+        store.join("roles/planner.toml"),
+        "name = \"Planner\"\ninstructions = \"Plan carefully.\"\n",
+    )
+    .expect("write planner role");
+    std::fs::write(
+        store.join("rules/planner-only.md"),
+        "---\nroles: [planner]\n---\n# Planner only\n",
+    )
+    .expect("write planner rule");
+
+    let mut ws = harness.connect().await.expect("connect ws");
+    assert!(
+        initialize_client(&mut ws, 1)
+            .await
+            .expect("init")
+            .get("result")
+            .is_some()
+    );
+
+    let computed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_EFFECTIVE_COMPUTE,
+        Some(json!({
+            "dir": harness.tmp.path().display().to_string(),
+            "harness": "claude",
+            "role": "Default"
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert!(computed.get("error").is_none(), "{computed}");
+    assert_eq!(computed["result"]["role_id"], Value::Null);
+    let rows = computed["result"]["rows"].as_array().expect("rows");
+    assert!(
+        !rows.iter().any(|row| row["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("role:planner instructions"))),
+        "Default preview leaked Machine Role instructions: {computed}"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_regenerate_uses_the_server_env_role() {
+    let harness = TestHarness::start_with_env_role(Some("planner".to_owned()))
+        .await
+        .expect("start harness");
+    let store = harness.paths.store_root().as_path();
+    std::fs::write(store.join("roles/planner.toml"), "name = \"Planner\"\n")
+        .expect("write planner role");
+    std::fs::write(
+        store.join("rules/01-root.md"),
+        "---\nroot: true\n---\nShared.\n<!-- role: planner -->\nPlanner only.\n<!-- /role -->\n<!-- role: reviewer -->\nReviewer only.\n<!-- /role -->\n",
+    )
+    .expect("write root rule");
+
+    let mut ws = harness.connect().await.expect("connect ws");
+    assert!(
+        initialize_client(&mut ws, 1)
+            .await
+            .expect("init")
+            .get("result")
+            .is_some()
+    );
+
+    let regenerate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+    assert!(regenerate.get("error").is_none(), "{regenerate}");
+
+    let claude_md = std::fs::read_to_string(harness.tmp.path().join(".claude/CLAUDE.md"))
+        .expect("read CLAUDE.md");
+    assert!(claude_md.contains("Shared."), "{claude_md}");
+    assert!(claude_md.contains("Planner only."), "{claude_md}");
+    assert!(!claude_md.contains("Reviewer only."), "{claude_md}");
+    assert!(!claude_md.contains("<!-- role:"), "{claude_md}");
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn watcher_upgrades_when_store_is_created_after_startup() {
     let tmp = TempDir::new().expect("temp dir");
     let overrides = PathOverrides {

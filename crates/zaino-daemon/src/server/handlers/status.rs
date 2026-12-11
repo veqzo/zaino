@@ -119,8 +119,6 @@ pub(super) async fn handle_effective_compute(
         };
         let machine_role = resolve_machine_role(&paths, env_role.as_deref())
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-        let role_is_machine = parsed.role.is_none() && machine_role.is_some();
-        let role = parsed.role.or_else(|| machine_role.clone());
         let prober = LiveMcpProber;
         let report = evaluate_effective_config(
             &paths,
@@ -128,9 +126,8 @@ pub(super) async fn handle_effective_compute(
             &EffectiveConfigRequest {
                 dir: &dir,
                 harness,
-                role: role.as_deref(),
-                machine_role: machine_role.as_deref(),
-                role_is_machine,
+                role: parsed.role.as_deref(),
+                machine_role: machine_role.as_ref(),
                 probe_project_mcp: parsed.probe_project_mcp,
             },
             &prober,

@@ -85,7 +85,8 @@ enum Command {
         /// Target Harness (`claude` or `agy`).
         #[arg(long, value_enum)]
         harness: HarnessArg,
-        /// Optional Role identifier for Role preview.
+        /// Optional Role to inspect. Defaults to the Machine Role; `Default` previews the shared
+        /// Default config.
         #[arg(long)]
         role: Option<String>,
         /// Probe MCP servers from untrusted Project/ancestor `.mcp.json` files.
@@ -623,8 +624,6 @@ fn run_status_command(
     let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
     let env_role = read_env_role()?;
     let machine_role = resolve_machine_role(&paths, env_role.as_deref())?;
-    let role_is_machine = role.is_none() && machine_role.is_some();
-    let role = role.map(str::to_owned).or_else(|| machine_role.clone());
     let prober = LiveMcpProber;
     let report = evaluate_effective_config(
         &paths,
@@ -632,9 +631,8 @@ fn run_status_command(
         &EffectiveConfigRequest {
             dir,
             harness,
-            role: role.as_deref(),
-            machine_role: machine_role.as_deref(),
-            role_is_machine,
+            role,
+            machine_role: machine_role.as_ref(),
             probe_project_mcp,
         },
         &prober,

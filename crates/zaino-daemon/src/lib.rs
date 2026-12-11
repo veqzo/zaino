@@ -21,9 +21,9 @@ pub use generate::{
     GenerateError, GenerateOptions, GenerateReport, GenerateWarning, run_generate_with_options,
 };
 pub use identity::{
-    DaemonPreferences, MachineIdentityError, load_local_settings, load_preferences,
-    normalize_machine_role, read_env_machine, read_env_role, resolve_machine_identity,
-    resolve_machine_role, save_local_settings, save_preferences,
+    DaemonPreferences, MachineIdentityError, ResolvedMachineRole, RoleSource, load_local_settings,
+    load_preferences, read_env_machine, resolve_machine_identity, save_local_settings,
+    save_preferences,
 };
 pub use import::{
     ImportError, ImportReport, NonInteractiveSecretPrompter, ReplacedSecret, SecretCandidate,

@@ -24,7 +24,7 @@ use zaino_protocol::{
     MAX_FRAME_SIZE_BYTES, RequestId, resolve_bind_addr as resolve_shared_bind_addr,
 };
 
-use crate::identity::read_env_role;
+use crate::identity::{MachineIdentityError, read_env_role};
 use crate::paths::DaemonPaths;
 
 use auth::AuthToken;
@@ -82,7 +82,7 @@ pub enum ServerError {
     Runtime(#[source] std::io::Error),
     /// Failed to read `ZAINO_ROLE` at startup.
     #[error("failed to read ZAINO_ROLE: {0}")]
-    EnvRole(String),
+    EnvRole(#[from] MachineIdentityError),
 }
 
 /// Configuration for [`start_server`].
@@ -244,7 +244,7 @@ pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), Server
 
     runtime.block_on(async move {
         let shutdown = CancellationToken::new();
-        let env_role = read_env_role().map_err(|err| ServerError::EnvRole(err.to_string()))?;
+        let env_role = read_env_role()?;
         let handle = start_server(ServeConfig {
             paths,
             bind_addr,

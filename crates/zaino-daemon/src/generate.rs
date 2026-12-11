@@ -20,6 +20,7 @@ use zaino_harness::{
 };
 
 use crate::drift::DriftError;
+use crate::identity::{ResolvedMachineRole, RoleSource};
 use crate::paths::{DaemonPaths, create_private_dir_all};
 
 use atomic_write::write_bytes_atomic;
@@ -58,8 +59,8 @@ impl fmt::Display for GenerateWarning {
 pub struct GenerateOptions {
     /// Native target paths explicitly marked for overwrite even when drifted or unmanaged.
     pub overwrite: Vec<PathBuf>,
-    /// Optional Machine Role to generate for (`None` = `Default`).
-    pub role: Option<String>,
+    /// Optional active Machine Role to generate for (`None` = `Default`).
+    pub role: Option<ResolvedMachineRole>,
 }
 
 /// Summary returned by [`run_generate_with_options`].
@@ -88,10 +89,12 @@ pub enum GenerateError {
     #[error(transparent)]
     LoadStore(Box<StoreLoadError>),
     /// The configured Machine Role has no matching `roles/<name>.toml`.
-    #[error("unknown role `{role}`; no matching file in `roles/{role}.toml`")]
+    #[error("unknown role `{role}` from {origin}; no matching file in `roles/{role}.toml`")]
     UnknownRole {
         /// Configured Role identifier.
         role: String,
+        /// Where the Role name came from.
+        origin: RoleSource,
     },
     /// Reading the Machine-local `.env` file failed.
     #[error("failed to read local .env file `{path}`: {source}")]

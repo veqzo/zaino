@@ -188,6 +188,11 @@ fn unknown_machine_role_fails_and_names_it() {
         "{}",
         stderr_text(&gen_out)
     );
+    assert!(
+        stderr_text(&gen_out).contains("daemon.toml"),
+        "the error must name the source: {}",
+        stderr_text(&gen_out)
+    );
 
     let status_out = daemon_cmd(&tmp)
         .args([
@@ -203,6 +208,34 @@ fn unknown_machine_role_fails_and_names_it() {
         stderr_text(&status_out).contains("missing-role"),
         "{}",
         stderr_text(&status_out)
+    );
+    assert!(
+        stderr_text(&status_out).contains("daemon.toml"),
+        "the error must name the source: {}",
+        stderr_text(&status_out)
+    );
+}
+
+#[test]
+fn unknown_env_role_names_zaino_role() {
+    let tmp = TempDir::new().expect("create temp dir");
+
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let gen_out = daemon_cmd(&tmp)
+        .env(ENV_ROLE, "missing-role")
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(!gen_out.status.success(), "unexpected generate success");
+    assert!(
+        stderr_text(&gen_out).contains("ZAINO_ROLE"),
+        "the error must name the source: {}",
+        stderr_text(&gen_out)
     );
 }
 
@@ -468,6 +501,115 @@ fn machine_role_status_matches_generate_and_preview_notice_names_machine_role() 
     assert!(
         !preview_stdout.contains("Today the Default loads"),
         "{preview_stdout}"
+    );
+}
+
+#[test]
+fn explicit_role_equal_to_machine_role_is_not_a_preview() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let store = tmp.path().join(".zaino");
+
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation", "--role", "planner"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    write_store_file(
+        &store,
+        "roles/planner.toml",
+        "name = \"Planner\"\ninstructions = \"Plan carefully.\"\n",
+    )
+    .expect("write planner role");
+    write_store_file(
+        &store,
+        "rules/01-core.md",
+        "---\nroot: true\n---\nAlways verify.\n",
+    )
+    .expect("write rule");
+
+    let gen_out = daemon_cmd(&tmp)
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
+    let mut drifted = fs::read_to_string(&claude_md).expect("read CLAUDE.md");
+    drifted.push_str("Local edit.\n");
+    fs::write(&claude_md, drifted).expect("write drifted CLAUDE.md");
+
+    let status_out = run_status(&tmp, &["--role", "planner"]);
+    assert!(status_out.status.success(), "{}", stderr_text(&status_out));
+    let stdout = stdout_text(&status_out);
+    assert!(stdout.contains("role: planner"), "{stdout}");
+    assert!(
+        !stdout.contains("role:planner instructions"),
+        "explicit Machine Role leaked the preview instructions row: {stdout}"
+    );
+    assert!(
+        stdout.contains("(drifted)"),
+        "explicit Machine Role hid Drift: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Preview."),
+        "explicit Machine Role showed a preview notice: {stdout}"
+    );
+}
+
+#[test]
+fn explicit_default_previews_shared_config_under_machine_role() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let store = tmp.path().join(".zaino");
+
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation", "--role", "planner"])
+        .output()
+        .expect("run init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    write_store_file(
+        &store,
+        "roles/planner.toml",
+        "name = \"Planner\"\ninstructions = \"Plan carefully.\"\n",
+    )
+    .expect("write planner role");
+    write_store_file(
+        &store,
+        "rules/planner-only.md",
+        "---\nroles: [planner]\n---\nPlanner rule.\n",
+    )
+    .expect("write planner rule");
+    write_store_file(
+        &store,
+        "rules/01-core.md",
+        "---\nroot: true\n---\nShared rule.\n",
+    )
+    .expect("write root rule");
+
+    let machine_status = run_status(&tmp, &[]);
+    assert!(
+        machine_status.status.success(),
+        "{}",
+        stderr_text(&machine_status)
+    );
+    assert!(
+        stdout_text(&machine_status).contains("planner-only.md"),
+        "{}",
+        stdout_text(&machine_status)
+    );
+
+    let default_status = run_status(&tmp, &["--role", "Default"]);
+    assert!(
+        default_status.status.success(),
+        "`status --role Default` failed: {}",
+        stderr_text(&default_status)
+    );
+    let stdout = stdout_text(&default_status);
+    assert!(stdout.contains("role: Default"), "{stdout}");
+    assert!(
+        !stdout.contains("role:planner instructions"),
+        "Default preview leaked Machine Role instructions: {stdout}"
     );
 }
 

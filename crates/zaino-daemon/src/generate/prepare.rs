@@ -29,11 +29,12 @@ pub(super) fn prepare_run(
     options: &GenerateOptions,
 ) -> Result<PreparedRun, GenerateError> {
     let store = load_store(paths.store_root())?;
-    let role = match options.role.as_deref() {
+    let role = match &options.role {
         None => None,
-        Some(role_id) => Some(store.structured.resolve_role(role_id).ok_or_else(|| {
+        Some(role) => Some(store.structured.resolve_role(&role.id).ok_or_else(|| {
             GenerateError::UnknownRole {
-                role: role_id.to_owned(),
+                role: role.id.clone(),
+                origin: role.source,
             }
         })?),
     };

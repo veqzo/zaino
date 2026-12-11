@@ -224,7 +224,8 @@ fn rejects_file_and_loop_symlinks_inside_markdown_store() {
 fn invalid_native_name_is_rejected_with_file_path() {
     let tmp = TempDir::new().expect("tempdir");
     for (idx, bad) in [
-        "../x", "a/b", "a\\b", ".", "..", "", "  ", "C:", "a:b", "con", "name.",
+        "../x", "a/b", "a\\b", ".", "..", "", "  ", "C:", "a:b", "con", "name.", "COM1", "LPT9",
+        "name ",
     ]
     .iter()
     .enumerate()
@@ -262,6 +263,76 @@ fn invalid_native_name_is_rejected_with_file_path() {
             "skill error for `{bad}` must name the file and key: {msg}"
         );
     }
+}
+
+#[test]
+fn native_name_rejects_shell_and_glob_characters() {
+    let tmp = TempDir::new().expect("tempdir");
+    for (idx, bad) in ["<", ">", "\"", "|", "?", "*"].iter().enumerate() {
+        let root = StoreRoot::new(tmp.path().join(format!("char-rule-{idx}")));
+        init_store(&root).expect("init store");
+        fs::write(
+            root.as_path().join("rules").join("bad-rule.md"),
+            format!("---\nnative_name: '{bad}'\n---\n\n# Bad\n"),
+        )
+        .expect("write rule");
+
+        let err = load_markdown_store(&root).expect_err("forbidden native_name must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("rules/bad-rule.md") && msg.contains("native_name"),
+            "error for `{bad}` must name the file and key: {msg}"
+        );
+    }
+}
+
+#[test]
+fn native_name_accepts_com0_but_rejects_other_windows_ports() {
+    let tmp = TempDir::new().expect("tempdir");
+    let accepted = StoreRoot::new(tmp.path().join("com0"));
+    init_store(&accepted).expect("init accepted store");
+    fs::write(
+        accepted.as_path().join("rules").join("com0.md"),
+        "---\nnative_name: COM0\n---\n\n# COM0\n",
+    )
+    .expect("write COM0 rule");
+    let store = load_markdown_store(&accepted).expect("COM0 is not a reserved port name");
+    assert_eq!(store.rules[0].native_name.as_deref(), Some("COM0"));
+
+    for (idx, bad) in ["COM1", "LPT9"].iter().enumerate() {
+        let root = StoreRoot::new(tmp.path().join(format!("port-{idx}")));
+        init_store(&root).expect("init store");
+        fs::write(
+            root.as_path().join("rules").join("bad-rule.md"),
+            format!("---\nnative_name: {bad}\n---\n\n# Bad\n"),
+        )
+        .expect("write rule");
+        let err = load_markdown_store(&root).expect_err("reserved port name must fail");
+        assert!(
+            err.to_string().contains("native_name"),
+            "error for `{bad}` must mention native_name: {err}"
+        );
+    }
+}
+
+#[test]
+fn disjoint_roles_do_not_collide_for_the_same_native_path() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = StoreRoot::new(tmp.path().join("role-collision"));
+    init_store(&root).expect("init store");
+    fs::write(
+        root.as_path().join("rules").join("per-role-a.md"),
+        "---\nharnesses: [agy]\nroles: [ops]\nnative_name: per-role\n---\n\n# Ops\n",
+    )
+    .expect("write ops rule");
+    fs::write(
+        root.as_path().join("rules").join("per-role-b.md"),
+        "---\nharnesses: [agy]\nroles: [dev]\nnative_name: per-role\n---\n\n# Dev\n",
+    )
+    .expect("write dev rule");
+
+    let store = load_markdown_store(&root).expect("disjoint roles must not collide");
+    assert_eq!(store.rules.len(), 2);
 }
 
 #[test]

@@ -227,14 +227,14 @@ impl Frontmatter {
         }
         if name == "."
             || name.contains("..")
-            || name.contains(['/', '\\', ':', '\0'])
+            || name.contains(['/', '\\', ':', '\0', '<', '>', '"', '|', '?', '*'])
             || name.ends_with('.')
             || name.chars().any(char::is_control)
             || is_windows_reserved_name(&name)
         {
             return Err(FrontmatterError::InvalidFieldValue {
                 key: "native_name",
-                reason: "must be a plain name with no path separators, `:`, `..` or Windows reserved names",
+                reason: "must be a plain name with no path separators, shell or glob metacharacters, `:`, `..` or Windows reserved names",
             });
         }
         Ok(Some(name))

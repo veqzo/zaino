@@ -14,7 +14,9 @@ use crate::hooks::{
     push_inline_hook_warnings, record_missing_hook_vars,
 };
 use crate::json_merge::{JsonMergeError, hash_value};
-use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
+use crate::markdown::{
+    evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter, rule_native_frontmatter,
+};
 use crate::mcp::{
     McpJsonFormat, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry, mcp_to_json,
 };
@@ -23,20 +25,40 @@ use crate::{
     Harness, HarnessGenerationError, PatchCarryover, PlannedJsonPatch, SectionCarryover,
 };
 
-pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {
-    home_dir.join(".claude")
+/// Resolved native filesystem paths for Claude Code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudePaths {
+    /// Claude Code config root (`$CLAUDE_CONFIG_DIR` or `~/.claude`).
+    pub root_dir: PathBuf,
+    /// Claude Code user JSON config (`$CLAUDE_CONFIG_DIR/.claude.json` or `~/.claude.json`).
+    pub mcp_config_path: PathBuf,
 }
 
-pub(crate) fn mcp_config_path(home_dir: &Path) -> PathBuf {
-    home_dir.join(".claude.json")
+impl ClaudePaths {
+    /// Builds Claude Code paths from an explicit config root and user JSON path.
+    pub fn new(root_dir: impl Into<PathBuf>, mcp_config_path: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+            mcp_config_path: mcp_config_path.into(),
+        }
+    }
+
+    /// Builds default Claude Code paths relative to `home_dir`.
+    pub fn from_home(home_dir: &Path) -> Self {
+        Self {
+            root_dir: home_dir.join(".claude"),
+            mcp_config_path: home_dir.join(".claude.json"),
+        }
+    }
+
+    /// Returns `<root_dir>/settings.json`.
+    pub fn settings_path(&self) -> PathBuf {
+        self.root_dir.join("settings.json")
+    }
 }
 
-pub(crate) fn settings_path(home_dir: &Path) -> PathBuf {
-    root_dir(home_dir).join("settings.json")
-}
-
-pub(crate) fn cleanup_boundaries(home_dir: &Path) -> Vec<PathBuf> {
-    let root = root_dir(home_dir);
+pub(crate) fn cleanup_boundaries(claude: &ClaudePaths) -> Vec<PathBuf> {
+    let root = &claude.root_dir;
     vec![
         root.clone(),
         root.join("rules"),
@@ -50,7 +72,7 @@ pub(crate) fn plan(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
 ) -> Result<(), HarnessGenerationError> {
-    let root = root_dir(ctx.home_dir);
+    let root = &ctx.claude_paths.root_dir;
     let md_store = &ctx.store.markdown;
     let cond_ctx = ConditionContext {
         harness: Some(Harness::Claude.as_str()),
@@ -79,10 +101,14 @@ pub(crate) fn plan(
             continue;
         }
         let body = evaluate_body(&rule.store_path, &rule.doc.body, &cond_ctx)?;
-        let frontmatter =
-            rule.doc
-                .frontmatter
-                .without_keys(&["harnesses", "roles", "machines", "root"]);
+        let frontmatter = rule_native_frontmatter(
+            Harness::Claude,
+            &rule.doc.frontmatter,
+            rule.paths.as_deref(),
+            rule.description.as_deref(),
+            &rule.name,
+            &body,
+        );
         plan.files.push(render_with_frontmatter(
             Harness::Claude,
             &rule.store_path,
@@ -195,7 +221,7 @@ fn plan_mcp(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
         }
     }
 
-    let target = mcp_config_path(ctx.home_dir);
+    let target = ctx.claude_paths.mcp_config_path.clone();
     if !servers.is_empty() || !failed_servers.is_empty() {
         let mut sections = BTreeMap::new();
         if !servers.is_empty() {
@@ -235,7 +261,7 @@ fn plan_settings_json(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
 ) -> Result<(), HarnessGenerationError> {
-    let target = settings_path(ctx.home_dir);
+    let target = ctx.claude_paths.settings_path();
     let resolved_settings = ctx
         .store
         .structured

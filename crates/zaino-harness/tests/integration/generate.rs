@@ -111,11 +111,13 @@ fn plan_md_all(
     };
     let store_root = StoreRoot::new(home.join(".zaino"));
     let secrets = SecretMap::new();
+    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
     let ctx = GenerationContext {
         store: &snapshot,
         store_root: &store_root,
         machine,
         home_dir: home,
+        claude_paths: &claude_paths,
         secrets: &secrets,
         platform: TargetPlatform::current(),
     };
@@ -134,11 +136,13 @@ fn plan_md_harness(
     };
     let store_root = StoreRoot::new(home.join(".zaino"));
     let secrets = SecretMap::new();
+    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
     let ctx = GenerationContext {
         store: &snapshot,
         store_root: &store_root,
         machine,
         home_dir: home,
+        claude_paths: &claude_paths,
         secrets: &secrets,
         platform: TargetPlatform::current(),
     };
@@ -370,7 +374,7 @@ fn plans_claude_and_agy_with_root_concatenation_routing_and_conditionals() {
                 || f.target_path.to_string_lossy().contains("agents"))
     }));
 
-    let boundaries = native_cleanup_boundaries(home);
+    let boundaries = native_cleanup_boundaries(home, &zaino_harness::ClaudePaths::from_home(home));
     assert!(boundaries.contains(&home.join(".claude").join("rules")));
     assert!(boundaries.contains(&home.join(".gemini").join("config").join("rules")));
 }

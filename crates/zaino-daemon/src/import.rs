@@ -9,17 +9,24 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use zaino_config::{FrontmatterError, StoreError, init_store, is_valid_var_name};
+use zaino_config::{
+    ConditionContext, ConditionalError, Frontmatter, FrontmatterError, MarkdownDocument,
+    StoreError, init_store, is_valid_var_name, merge_conditional_body, parse_markdown_document,
+    splice_markdown_body,
+};
 use zaino_harness::{
     FilePermissions, Harness, MarkdownImportOptions, NativeTargetKind, classify_native_path,
-    convert_markdown_for_store,
+    convert_markdown_for_store, rule_native_frontmatter,
 };
 
 use crate::drift::{DriftError, record_adopted_path};
 use crate::generate::atomic_write::write_bytes_atomic;
+use crate::generate::load_manifest;
 use crate::paths::DaemonPaths;
 
-use markdown::{import_all_markdown, import_single_skill_file, sanitize_markdown_secrets};
+use markdown::{
+    SkillImportTarget, import_all_markdown, import_single_skill_file, sanitize_markdown_secrets,
+};
 use structured::{
     import_agy_hooks_file, import_agy_mcp_file, import_agy_settings_file, import_all_structured,
     import_claude_mcp_file, import_claude_settings_file,
@@ -310,6 +317,27 @@ pub enum ImportError {
         /// Symlink path encountered inside the Store.
         path: PathBuf,
     },
+    /// Native Markdown edit could not be safely merged back into the Store file.
+    #[error(
+        "cannot safely adopt `{native_path}` into Store `{store_path}`: {reason}. Run `zaino-daemon generate --overwrite {native_path}` to restore the Store version"
+    )]
+    UnmappableAdopt {
+        /// Native file path that was edited.
+        native_path: PathBuf,
+        /// Target Store file path.
+        store_path: PathBuf,
+        /// Why the edit could not be mapped.
+        reason: String,
+    },
+    /// Evaluating Store conditional blocks failed while preparing an Adopt merge.
+    #[error(transparent)]
+    Conditional(#[from] ConditionalError),
+    /// Reading the state manifest failed while resolving Adopt identity.
+    #[error(transparent)]
+    Manifest(#[from] crate::generate::GenerateError),
+    /// Resolving the active Machine identity failed while preparing an Adopt merge.
+    #[error(transparent)]
+    Machine(#[from] crate::identity::MachineIdentityError),
     /// Updating the local state manifest after Adopt failed.
     #[error(transparent)]
     Drift(#[from] DriftError),
@@ -339,8 +367,23 @@ pub fn run_import_with_options(
         OverwriteMode::SkipConflicts
     };
 
-    import_all_markdown(home_dir, store_root, overwrite, prompter, &mut report)?;
-    import_all_structured(home_dir, store_root, overwrite, prompter, &mut report)?;
+    let claude_paths = paths.claude_paths();
+    import_all_markdown(
+        home_dir,
+        &claude_paths,
+        store_root,
+        overwrite,
+        prompter,
+        &mut report,
+    )?;
+    import_all_structured(
+        home_dir,
+        &claude_paths,
+        store_root,
+        overwrite,
+        prompter,
+        &mut report,
+    )?;
 
     Ok(report)
 }
@@ -358,6 +401,15 @@ impl<'a> ImportSource<'a> {
     pub(super) fn text(&self) -> Result<&'a str, ImportError> {
         source_str(self.path, self.bytes)
     }
+}
+
+/// Options controlling how a Markdown import merges into an existing Store file.
+#[derive(Clone, Copy)]
+pub(super) struct AdoptContext<'a> {
+    /// Active Machine name for conditional evaluation.
+    pub machine: Option<&'a str>,
+    /// Store-relative sources tracked for this native target; `None` for a plain import.
+    pub tracked_sources: Option<&'a [String]>,
 }
 
 /// Imports a single native file into the Store (`zaino-daemon import <path>` and Drift Adopt).
@@ -381,8 +433,9 @@ pub fn import_path(
         init_store(paths.store_root())?;
         let canonical_home =
             fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
+        let canonical_claude = paths.claude_paths();
         if matches!(
-            classify_native_path(&canonical_home, &abs_path),
+            classify_native_path(&canonical_home, &canonical_claude, &abs_path),
             Some(NativeTargetKind::ClaudeSkill { .. } | NativeTargetKind::AgySkill { .. })
         ) {
             return Ok(ImportReport {
@@ -398,28 +451,66 @@ pub fn import_path(
             max_bytes: MAX_STORE_FILE_BYTES,
         });
     };
-    import_path_with_source(
+    let tracked = tracked_manifest_target(paths, &abs_path)?;
+    let (machine, sources) = match tracked {
+        Some((machine, sources)) => (Some(machine), Some(sources)),
+        None => (None, None),
+    };
+    import_path_with_source_and_machine(
         paths,
         ImportSource {
             path: &abs_path,
             bytes: &source_bytes,
         },
+        machine.as_deref(),
+        sources.as_deref(),
         prompter,
     )
 }
 
-pub(crate) fn import_path_with_source(
+/// Returns the manifest Machine and Store-relative sources when `source` is a tracked target.
+pub(crate) fn tracked_manifest_target(
+    paths: &DaemonPaths,
+    source: &Path,
+) -> Result<Option<(String, Vec<String>)>, ImportError> {
+    let Some(manifest) = load_manifest(&paths.state_manifest_path())? else {
+        return Ok(None);
+    };
+    let canonical = dunce::canonicalize(source).map_err(|source_err| ImportError::ReadFile {
+        path: source.to_path_buf(),
+        source: source_err,
+    })?;
+    Ok(manifest
+        .entries
+        .iter()
+        .find(|(tracked, _)| crate::paths::paths_lexically_equal(tracked, &canonical))
+        .map(|(_, entry)| (manifest.machine.as_str().to_owned(), entry.sources.clone())))
+}
+
+pub(crate) fn resolve_adopt_machine(paths: &DaemonPaths) -> Result<Option<String>, ImportError> {
+    Ok(load_manifest(&paths.state_manifest_path())?
+        .map(|manifest| manifest.machine.as_str().to_owned()))
+}
+
+pub(crate) fn import_path_with_source_and_machine(
     paths: &DaemonPaths,
     source: ImportSource<'_>,
+    machine: Option<&str>,
+    tracked_sources: Option<&[String]>,
     prompter: &mut dyn SecretPrompter,
 ) -> Result<ImportReport, ImportError> {
     init_store(paths.store_root())?;
     let store_root = paths.store_root().as_path();
     let canonical_home =
         fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
+    let canonical_claude = paths.claude_paths();
     let mut report = ImportReport::default();
+    let adopt = AdoptContext {
+        machine,
+        tracked_sources,
+    };
 
-    match classify_native_path(&canonical_home, source.path) {
+    match classify_native_path(&canonical_home, &canonical_claude, source.path) {
         Some(NativeTargetKind::ClaudeRootRule) => {
             import_single_markdown(
                 store_root,
@@ -431,6 +522,8 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: false,
                     force_harness_tag: Some(Harness::Claude),
                 },
+                false,
+                adopt,
                 prompter,
                 &mut report,
             )?;
@@ -446,6 +539,8 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: false,
                     force_harness_tag: Some(Harness::Agy),
                 },
+                false,
+                adopt,
                 prompter,
                 &mut report,
             )?;
@@ -461,6 +556,8 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: false,
                     force_harness_tag: None,
                 },
+                true,
+                adopt,
                 prompter,
                 &mut report,
             )?;
@@ -476,6 +573,8 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: false,
                     force_harness_tag: None,
                 },
+                true,
+                adopt,
                 prompter,
                 &mut report,
             )?;
@@ -486,10 +585,13 @@ pub(crate) fn import_path_with_source(
         }) => {
             import_single_skill_file(
                 source,
-                &skill_name,
-                &rel_path,
-                Harness::Claude,
+                SkillImportTarget {
+                    skill_name: &skill_name,
+                    rel_path: &rel_path,
+                    harness: Harness::Claude,
+                },
                 store_root,
+                adopt,
                 prompter,
                 &mut report,
             )?;
@@ -500,10 +602,13 @@ pub(crate) fn import_path_with_source(
         }) => {
             import_single_skill_file(
                 source,
-                &skill_name,
-                &rel_path,
-                Harness::Agy,
+                SkillImportTarget {
+                    skill_name: &skill_name,
+                    rel_path: &rel_path,
+                    harness: Harness::Agy,
+                },
                 store_root,
+                adopt,
                 prompter,
                 &mut report,
             )?;
@@ -519,6 +624,8 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: true,
                     force_harness_tag: None,
                 },
+                false,
+                adopt,
                 prompter,
                 &mut report,
             )?;
@@ -534,6 +641,8 @@ pub(crate) fn import_path_with_source(
                     tag_claude_only: true,
                     force_harness_tag: None,
                 },
+                false,
+                adopt,
                 prompter,
                 &mut report,
             )?;
@@ -564,16 +673,30 @@ pub(crate) fn import_path_with_source(
     Ok(report)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "import pipeline passes the classified destination and options explicitly"
+)]
 fn import_single_markdown(
     store_root: &Path,
     source: ImportSource<'_>,
     dest_path: &Path,
     opts: MarkdownImportOptions,
+    is_rule: bool,
+    adopt: AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let raw = sanitize_markdown_secrets(source.path, source.text()?, prompter, report)?;
-    let converted = convert_markdown_for_store(&raw, opts)?;
+    let converted = merge_or_convert_markdown_for_store(
+        source.path,
+        store_root,
+        dest_path,
+        &raw,
+        opts,
+        is_rule,
+        adopt,
+    )?;
     write_store_file(
         store_root,
         dest_path,
@@ -582,6 +705,104 @@ fn import_single_markdown(
         OverwriteMode::Overwrite,
         report,
     )
+}
+
+pub(super) fn merge_or_convert_markdown_for_store(
+    native_path: &Path,
+    store_root: &Path,
+    dest_path: &Path,
+    raw: &str,
+    opts: MarkdownImportOptions,
+    is_rule: bool,
+    adopt: AdoptContext<'_>,
+) -> Result<String, ImportError> {
+    let Some(tracked_sources) = adopt.tracked_sources else {
+        return Ok(convert_markdown_for_store(raw, opts)?);
+    };
+    let dest_rel = dest_path
+        .strip_prefix(store_root)
+        .map_err(|_| ImportError::UnmappableAdopt {
+            native_path: native_path.to_path_buf(),
+            store_path: dest_path.to_path_buf(),
+            reason: "destination is outside the Store root".to_owned(),
+        })?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if tracked_sources.len() != 1 || tracked_sources[0] != dest_rel {
+        return Err(ImportError::UnmappableAdopt {
+            native_path: native_path.to_path_buf(),
+            store_path: dest_path.to_path_buf(),
+            reason: "native target does not map to exactly one Store file".to_owned(),
+        });
+    }
+    match fs::read_to_string(dest_path) {
+        Ok(existing_store_raw) => {
+            let existing_doc = parse_markdown_document(&existing_store_raw)?;
+            let edited_doc = parse_markdown_document(raw)?;
+            let cond_ctx = ConditionContext {
+                harness: Some(opts.harness.as_str()),
+                role: None,
+                machine: adopt.machine,
+            };
+            let expected =
+                expected_store_frontmatter(&existing_doc, dest_path, opts, is_rule, &cond_ctx)?;
+            if edited_doc.frontmatter != expected {
+                return Err(ImportError::UnmappableAdopt {
+                    native_path: native_path.to_path_buf(),
+                    store_path: dest_path.to_path_buf(),
+                    reason: "native frontmatter differs from the Store-generated frontmatter"
+                        .to_owned(),
+                });
+            }
+            let merged_body =
+                merge_conditional_body(&existing_doc.body, &edited_doc.body, &cond_ctx).map_err(
+                    |err| ImportError::UnmappableAdopt {
+                        native_path: native_path.to_path_buf(),
+                        store_path: dest_path.to_path_buf(),
+                        reason: err.to_string(),
+                    },
+                )?;
+            Ok(splice_markdown_body(&existing_store_raw, &merged_body)?)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(convert_markdown_for_store(raw, opts)?)
+        }
+        Err(source) => Err(ImportError::ReadFile {
+            path: dest_path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Frontmatter `generate` writes for `dest_path` from the existing Store document.
+fn expected_store_frontmatter(
+    existing: &MarkdownDocument,
+    dest_path: &Path,
+    opts: MarkdownImportOptions,
+    is_rule: bool,
+    ctx: &ConditionContext<'_>,
+) -> Result<Frontmatter, ImportError> {
+    if opts.is_root {
+        return Ok(Frontmatter::default());
+    }
+    if !is_rule {
+        return Ok(existing.frontmatter.without_routing_keys());
+    }
+    let paths = existing.frontmatter.get_string_or_list("paths")?;
+    let description = existing.frontmatter.get_string("description")?;
+    let rule_name = dest_path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let body = zaino_config::evaluate_conditionals(&existing.body, ctx)?;
+    Ok(rule_native_frontmatter(
+        opts.harness,
+        &existing.frontmatter,
+        paths.as_deref(),
+        description.as_deref(),
+        rule_name,
+        &body,
+    ))
 }
 
 fn import_unclassified_markdown(
@@ -617,6 +838,11 @@ fn import_unclassified_markdown(
             is_root: false,
             tag_claude_only: false,
             force_harness_tag: None,
+        },
+        false,
+        AdoptContext {
+            machine: None,
+            tracked_sources: None,
         },
         prompter,
         report,

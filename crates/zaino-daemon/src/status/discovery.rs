@@ -514,6 +514,7 @@ fn push_skill_rows(
 
 pub(crate) fn discover_unmanaged_items(
     home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     harness: Harness,
     manifest: Option<&StateManifest>,
     cache: &mut McpSchemaCache,
@@ -525,7 +526,7 @@ pub(crate) fn discover_unmanaged_items(
 
     match harness {
         Harness::Claude => {
-            let root = home_dir.join(".claude");
+            let root = claude.root_dir.as_path();
             let claude_md = root.join("CLAUDE.md");
             if !is_managed(&claude_md)
                 && let Some(content) = read_optional_string(&claude_md)
@@ -599,10 +600,10 @@ pub(crate) fn discover_unmanaged_items(
                 });
             }
 
-            let claude_json = home_dir.join(".claude.json");
+            let claude_json = &claude.mcp_config_path;
             collect_unmanaged_mcp_entries(
-                &claude_json,
-                managed_entry(manifest, &claude_json),
+                claude_json,
+                managed_entry(manifest, claude_json),
                 cache,
                 prober,
                 cache_dirty,

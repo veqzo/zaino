@@ -259,7 +259,7 @@ pub fn run_generate_with_options(
 ) -> Result<GenerateReport, GenerateError> {
     let manifest_path = paths.state_manifest_path();
     let previous = load_manifest(&manifest_path)?;
-    let boundaries = native_cleanup_boundaries(paths.home_dir());
+    let boundaries = native_cleanup_boundaries(paths.home_dir(), &paths.claude_paths());
     let prepared = prepare_run(paths, machine, previous.as_ref(), &boundaries, options)?;
 
     let mut committed_manifest = previous.unwrap_or_else(|| StateManifest::new(machine.clone()));

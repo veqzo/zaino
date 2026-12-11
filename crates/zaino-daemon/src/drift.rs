@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use zaino_config::{
     ManifestEntry, ManifestError, ManifestSubEntry, StateManifest, canonical_json_hash,
-    has_conditional_directives, parse_markdown_document, sha256_hex,
+    parse_markdown_document, sha256_hex,
 };
 use zaino_harness::{
     NativeTargetKind, allowed_partial_json_targets, classify_native_path, native_scan_dirs,
@@ -201,7 +201,7 @@ fn detect_drift_with_manifest(
         }
     }
 
-    let native_files = collect_existing_native_files(paths.home_dir())?;
+    let native_files = collect_existing_native_files(paths)?;
     for native_path in native_files {
         let is_tracked_lexical = manifest.is_some_and(|m| {
             m.entries
@@ -218,7 +218,8 @@ fn detect_drift_with_manifest(
         }
         let canonical_home = canonicalize_if_exists(paths.home_dir())?
             .unwrap_or_else(|| paths.home_dir().to_path_buf());
-        let harness = classify_native_path(&canonical_home, &native_path)
+        let canonical_claude = paths.claude_paths();
+        let harness = classify_native_path(&canonical_home, &canonical_claude, &native_path)
             .map(|kind| harness_for_kind(&kind).to_owned());
         report.unmanaged.push(NativeFileStatus {
             path: native_path,
@@ -291,11 +292,9 @@ pub fn drifted_store_targets(
     Ok(targets)
 }
 
-/// Returns the Store-relative destination when `native_path` round-trips 1:1 to its Store source.
+/// Returns the Store-relative destination when `native_path` maps 1:1 to a Store source.
 ///
-/// Routing keys, `paths`, and conditional comment blocks are removed or rewritten during
-/// generation, so adopting their rendered native file would silently change scope. Such entries
-/// return `None` and Adopt stays unavailable.
+/// Root rules (N:1) and partial JSON files return `None` and Adopt stays unavailable.
 pub(crate) fn one_to_one_store_path(
     paths: &DaemonPaths,
     native_path: &Path,
@@ -309,7 +308,8 @@ pub(crate) fn one_to_one_store_path(
     };
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
-    let Some(kind) = classify_native_path(&canonical_home, native_path) else {
+    let canonical_claude = paths.claude_paths();
+    let Some(kind) = classify_native_path(&canonical_home, &canonical_claude, native_path) else {
         return Ok(None);
     };
     let Some(expected) = one_to_one_destination(&kind) else {
@@ -339,33 +339,10 @@ pub(crate) fn one_to_one_store_path(
             });
         }
     };
-    let Ok(document) = parse_markdown_document(&raw) else {
-        return Ok(None);
-    };
-
-    // Claude commands and agents are imported with `harnesses: [claude]`; that single routing
-    // key is a lossless round-trip for those Claude-only entries.
-    let claude_only = matches!(
-        kind,
-        NativeTargetKind::ClaudeCommand { .. } | NativeTargetKind::ClaudeAgent { .. }
-    );
-    // A malformed `harnesses` value cannot round-trip, so it blocks Adopt.
-    let allowed_claude_harness = claude_only
-        && match document.frontmatter.get_string_or_list("harnesses") {
-            Ok(None) => true,
-            Ok(Some(values)) => values.len() == 1 && values[0] == "claude",
-            Err(_) => false,
-        };
-    let has_routing = document.frontmatter.contains_key("roles")
-        || document.frontmatter.contains_key("machines")
-        || (!allowed_claude_harness && document.frontmatter.contains_key("harnesses"));
-    if has_routing
-        || document.frontmatter.contains_key("paths")
-        || document.frontmatter.contains_key("trigger")
-        || has_conditional_directives(&document.body)
-    {
+    if parse_markdown_document(&raw).is_err() {
         return Ok(None);
     }
+
     Ok(Some(expected))
 }
 
@@ -580,8 +557,9 @@ pub(crate) fn record_adopted_path(
     let matched_key = find_manifest_key(&manifest, abs_path)?;
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
-    let kind = classify_native_path(&canonical_home, abs_path);
-    let partial_targets = allowed_partial_json_targets(paths.home_dir());
+    let canonical_claude = paths.claude_paths();
+    let kind = classify_native_path(&canonical_home, &canonical_claude, abs_path);
+    let partial_targets = allowed_partial_json_targets(paths.home_dir(), &paths.claude_paths());
     let default_key = dunce::simplified(abs_path);
     let is_partial = partial_targets.iter().any(|target| {
         paths_lexically_equal(target, abs_path)
@@ -994,14 +972,15 @@ impl From<GenerateError> for DriftError {
     }
 }
 
-fn collect_existing_native_files(home_dir: &Path) -> Result<Vec<PathBuf>, DriftError> {
+fn collect_existing_native_files(paths: &DaemonPaths) -> Result<Vec<PathBuf>, DriftError> {
+    let claude = paths.claude_paths();
     let mut out = Vec::new();
-    for candidate in native_scan_files(home_dir) {
+    for candidate in native_scan_files(paths.home_dir(), &claude) {
         if path_exists_on_disk(&candidate)? {
             out.push(candidate);
         }
     }
-    for dir in native_scan_dirs(home_dir) {
+    for dir in native_scan_dirs(paths.home_dir(), &claude) {
         collect_files_recursive(&dir, &mut out)?;
     }
     out.sort();

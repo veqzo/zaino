@@ -313,3 +313,70 @@ fn agy_20k_always_on_budget_warns_while_model_decision_does_not() {
             .exists()
     );
 }
+
+// On Windows the `directories` crate ignores `HOME` (Known Folder API), so `ZAINO_HOME`-free
+// sandboxing via `HOME` is only isolated on Unix.
+#[cfg(unix)]
+#[test]
+fn generate_honors_claude_config_dir_and_writes_nothing_to_home_claude() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    fs::create_dir_all(&home).expect("create home");
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .env_remove("ZAINO_HOME")
+            .env_remove("ZAINO_STORE_DIR")
+            .env_remove("ZAINO_CONFIG_DIR")
+            .env_remove("ZAINO_DATA_DIR")
+            .env_remove(ENV_MACHINE)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env("HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", &cc)
+            .args(args)
+            .output()
+            .expect("run zaino-daemon")
+    };
+
+    let init_out = run(&["init", "--machine", "workstation"]);
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = home.join(".zaino");
+    write_store_file(&store, "rules/root.md", b"---\nroot: true\n---\n\nRoot.\n")
+        .expect("write root rule");
+    write_store_file(&store, "rules/topic.md", b"# Topic\n").expect("write topic rule");
+    write_store_file(
+        &store,
+        "skills/my-skill/SKILL.md",
+        b"---\nname: my-skill\ndescription: Desc\n---\nBody.\n",
+    )
+    .expect("write skill");
+    write_store_file(&store, "commands/ship.md", b"# Ship\n").expect("write command");
+    write_store_file(&store, "agents/reviewer.md", b"# Reviewer\n").expect("write agent");
+    write_store_file(&store, "settings.toml", b"[claude]\ntheme = \"dark\"\n")
+        .expect("write settings");
+    write_store_file(
+        &store,
+        "mcp/context7.toml",
+        b"command = \"npx\"\nargs = [\"-y\", \"@upstash/context7-mcp\"]\n",
+    )
+    .expect("write mcp");
+
+    let gen_out = run(&["generate"]);
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    assert!(cc.join("CLAUDE.md").is_file());
+    assert!(cc.join("rules/topic.md").is_file());
+    assert!(cc.join("skills/my-skill/SKILL.md").is_file());
+    assert!(cc.join("commands/ship.md").is_file());
+    assert!(cc.join("agents/reviewer.md").is_file());
+    assert!(cc.join("settings.json").is_file());
+    let claude_json = fs::read_to_string(cc.join(".claude.json")).expect("read cc/.claude.json");
+    assert!(claude_json.contains("mcpServers"));
+    assert!(claude_json.contains("context7"));
+
+    assert!(!home.join(".claude").exists());
+    assert!(!home.join(".claude.json").exists());
+}

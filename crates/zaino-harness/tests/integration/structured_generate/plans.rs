@@ -112,11 +112,13 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
     secrets.insert_env("HTTP_TOKEN".to_owned(), "http-456".to_owned());
 
     // Windows platform plan: check PowerShell -EncodedCommand wrapping for agy hooks.
+    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
     let win_plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
         machine: &ws,
         home_dir: home,
+        claude_paths: &claude_paths,
         secrets: &secrets,
         platform: TargetPlatform::Windows,
     })
@@ -305,6 +307,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
             store_root: &store_root,
             machine: &ws,
             home_dir: home,
+            claude_paths: &claude_paths,
             secrets: &secrets,
             platform: TargetPlatform::Unix,
         },
@@ -335,6 +338,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
             store_root: &store_root,
             machine: &vps,
             home_dir: home,
+            claude_paths: &claude_paths,
             secrets: &secrets,
             platform: TargetPlatform::Unix,
         },
@@ -378,11 +382,13 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
     let mut secrets = SecretMap::new();
     secrets.insert_env("OK_VAR".to_owned(), "ok-secret".to_owned());
 
+    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
     let plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
         machine: &ws,
         home_dir: home,
+        claude_paths: &claude_paths,
         secrets: &secrets,
         platform: TargetPlatform::Unix,
     })
@@ -442,6 +448,7 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
         store_root: &store_root,
         machine: &ws,
         home_dir: home,
+        claude_paths: &claude_paths,
         secrets: &secrets,
         platform: TargetPlatform::Unix,
     })
@@ -470,6 +477,7 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
         store_root: &store_root,
         machine: &ws,
         home_dir: home,
+        claude_paths: &claude_paths,
         secrets: &secrets,
         platform: TargetPlatform::Unix,
     })

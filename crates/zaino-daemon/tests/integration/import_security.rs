@@ -42,6 +42,7 @@ fn test_paths(home: &Path) -> Result<DaemonPaths, Box<dyn Error>> {
         store_dir: Some(home.join(".zaino")),
         config_dir: Some(home.join("config")),
         data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
     })?)
 }
 
@@ -397,6 +398,7 @@ fn full_import_skips_conflicts_merges_settings_and_rejects_unclassified_root_rul
         .env("ZAINO_STORE_DIR", store_root)
         .env("ZAINO_CONFIG_DIR", home.join("config"))
         .env("ZAINO_DATA_DIR", home.join("data"))
+        .env_remove("CLAUDE_CONFIG_DIR")
         .args(["import", "--non-interactive", "--force"])
         .output()?;
     assert!(

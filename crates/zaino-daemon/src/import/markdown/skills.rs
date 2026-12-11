@@ -21,12 +21,13 @@ const PEM_PGP_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY BLOCK-----";
 
 pub(super) fn import_skills(
     home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let claude_skills = collect_skill_dirs(&home_dir.join(".claude").join("skills"))?;
+    let claude_skills = collect_skill_dirs(&claude.root_dir.join("skills"))?;
     let agy_skills = collect_skill_dirs(&home_dir.join(".gemini").join("config").join("skills"))?;
 
     for (name, c_dir) in &claude_skills {
@@ -94,15 +95,26 @@ pub(super) fn import_skills(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(in super::super) struct SkillImportTarget<'a> {
+    pub(in super::super) skill_name: &'a str,
+    pub(in super::super) rel_path: &'a Path,
+    pub(in super::super) harness: Harness,
+}
+
 pub(in super::super) fn import_single_skill_file(
     source: ImportSource<'_>,
-    skill_name: &str,
-    rel_path: &Path,
-    harness: Harness,
+    target_info: SkillImportTarget<'_>,
     store_root: &Path,
+    adopt: super::super::AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
+    let SkillImportTarget {
+        skill_name,
+        rel_path,
+        harness,
+    } = target_info;
     let skill_src_file = source.path;
     let valid_skill_name = !skill_name.is_empty()
         && skill_name != "."
@@ -145,7 +157,10 @@ pub(in super::super) fn import_single_skill_file(
     let target = store_root.join("skills").join(skill_name).join(rel_path);
     if rel_path == Path::new("SKILL.md") {
         let raw = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?;
-        let converted = convert_markdown_for_store(
+        let converted = super::super::merge_or_convert_markdown_for_store(
+            skill_src_file,
+            store_root,
+            &target,
             &raw,
             MarkdownImportOptions {
                 harness,
@@ -153,6 +168,8 @@ pub(in super::super) fn import_single_skill_file(
                 tag_claude_only: false,
                 force_harness_tag: None,
             },
+            false,
+            adopt,
         )?;
         write_store_file(
             store_root,

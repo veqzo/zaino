@@ -20,15 +20,16 @@ use super::{ImportError, ImportReport, ImportSource, OverwriteMode, SecretPrompt
 
 pub(super) fn import_all_structured(
     home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    import_all_mcp(home_dir, store_root, overwrite, prompter, report)?;
+    import_all_mcp(home_dir, claude, store_root, overwrite, prompter, report)?;
 
     let mut settings_file = load_existing_settings(store_root)?;
-    let claude_settings_path = home_dir.join(".claude").join("settings.json");
+    let claude_settings_path = claude.settings_path();
     if let Some(raw) = read_optional_utf8(&claude_settings_path)? {
         import_claude_settings_value(
             &claude_settings_path,

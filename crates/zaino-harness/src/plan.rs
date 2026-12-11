@@ -94,8 +94,10 @@ pub struct GenerationContext<'a> {
     pub store_root: &'a StoreRoot,
     /// Active Machine identity.
     pub machine: &'a MachineName,
-    /// User home directory containing `.claude`, `.claude.json`, and `.gemini/config`.
+    /// User home directory containing `.gemini/config` (and default `.claude` / `.claude.json`).
     pub home_dir: &'a Path,
+    /// Resolved Claude Code native paths (`$CLAUDE_CONFIG_DIR` or `<home>/.claude`).
+    pub claude_paths: &'a crate::ClaudePaths,
     /// Resolved environment and `.env` variables for `${VAR}` validation/substitution.
     pub secrets: &'a SecretMap,
     /// Target OS family for command formatting and `agy` Windows PowerShell wrapping.
@@ -418,11 +420,11 @@ pub fn plan_generation(
 }
 
 /// Returns native target directories above which stale empty-directory pruning must stop.
-pub fn native_cleanup_boundaries(home_dir: &Path) -> Vec<PathBuf> {
+pub fn native_cleanup_boundaries(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
     let mut boundaries = Vec::new();
     for harness in Harness::ALL {
         let mut dirs = match harness {
-            Harness::Claude => claude::cleanup_boundaries(home_dir),
+            Harness::Claude => claude::cleanup_boundaries(claude),
             Harness::Agy => agy::cleanup_boundaries(home_dir),
         };
         boundaries.append(&mut dirs);
@@ -433,28 +435,28 @@ pub fn native_cleanup_boundaries(home_dir: &Path) -> Vec<PathBuf> {
 /// Returns the shared native JSON files subject to partial-key ownership.
 ///
 /// Stale cleanup must never delete these files as a whole.
-pub fn allowed_partial_json_targets(home_dir: &Path) -> Vec<PathBuf> {
+pub fn allowed_partial_json_targets(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
     vec![
-        claude::mcp_config_path(home_dir),
-        claude::settings_path(home_dir),
+        claude.mcp_config_path.clone(),
+        claude.settings_path(),
         agy::config_path(home_dir),
     ]
 }
 
 /// Returns shared native JSON files whose Zaino-owned keys use pass-through `${VAR}` syntax
 /// rather than substituted secret values.
-pub fn passthrough_partial_json_targets(home_dir: &Path) -> Vec<PathBuf> {
-    vec![claude::mcp_config_path(home_dir)]
+pub fn passthrough_partial_json_targets(claude: &crate::ClaudePaths) -> Vec<PathBuf> {
+    vec![claude.mcp_config_path.clone()]
 }
 
 /// Returns the individually managed native Harness config files to inspect for Drift.
-pub fn native_scan_files(home_dir: &Path) -> Vec<PathBuf> {
-    let claude_root = claude::root_dir(home_dir);
+pub fn native_scan_files(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
+    let claude_root = &claude.root_dir;
     let agy_root = agy::root_dir(home_dir);
     vec![
-        claude::mcp_config_path(home_dir),
+        claude.mcp_config_path.clone(),
         claude_root.join("CLAUDE.md"),
-        claude::settings_path(home_dir),
+        claude.settings_path(),
         agy_root.join("AGENTS.md"),
         agy::mcp_config_path(home_dir),
         agy::hooks_path(home_dir),
@@ -463,8 +465,8 @@ pub fn native_scan_files(home_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Returns native Harness directories whose files are individually managed.
-pub fn native_scan_dirs(home_dir: &Path) -> Vec<PathBuf> {
-    let claude_root = claude::root_dir(home_dir);
+pub fn native_scan_dirs(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
+    let claude_root = &claude.root_dir;
     let agy_root = agy::root_dir(home_dir);
     vec![
         claude_root.join("rules"),

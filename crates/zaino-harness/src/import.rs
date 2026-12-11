@@ -7,7 +7,7 @@ use zaino_config::{
     parse_markdown_document,
 };
 
-use crate::{Harness, agy, claude};
+use crate::{Harness, agy};
 
 /// Classified native Harness file path relative to a user home directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,17 +62,21 @@ pub enum NativeTargetKind {
     AgySettings,
 }
 
-/// Classifies `path` if it matches a known Claude Code or `agy` native config location under `home_dir`.
-pub fn classify_native_path(home_dir: &Path, path: &Path) -> Option<NativeTargetKind> {
+/// Classifies `path` if it matches a known Claude Code or `agy` native config location.
+pub fn classify_native_path(
+    home_dir: &Path,
+    claude: &crate::ClaudePaths,
+    path: &Path,
+) -> Option<NativeTargetKind> {
     let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let claude_mcp = claude::mcp_config_path(home_dir);
-    let canonical_claude_mcp = std::fs::canonicalize(&claude_mcp).unwrap_or(claude_mcp);
+    let canonical_claude_mcp = std::fs::canonicalize(&claude.mcp_config_path)
+        .unwrap_or_else(|_| claude.mcp_config_path.clone());
     if canonical_path == canonical_claude_mcp {
         return Some(NativeTargetKind::ClaudeMcpConfig);
     }
 
-    let claude_root_raw = claude::root_dir(home_dir);
-    let claude_root = std::fs::canonicalize(&claude_root_raw).unwrap_or(claude_root_raw);
+    let claude_root =
+        std::fs::canonicalize(&claude.root_dir).unwrap_or_else(|_| claude.root_dir.clone());
     if let Ok(rel) = canonical_path.strip_prefix(&claude_root) {
         return classify_claude_rel(rel);
     }

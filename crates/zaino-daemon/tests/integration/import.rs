@@ -1528,3 +1528,115 @@ fn single_file_reimport_preserves_existing_roles_and_machines() {
     );
     load_store(paths.store_root()).expect("store still loads");
 }
+
+#[test]
+fn single_file_import_refuses_to_overwrite_an_unrelated_rule_variant() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+
+    let claude_rule = store.join("rules/foo.md");
+    let agy_rule = store.join("rules/foo-agy.md");
+    write_fixture(
+        &claude_rule,
+        "---\nharnesses: [claude]\n---\n\n# Claude foo\n",
+    );
+    write_fixture(
+        &agy_rule,
+        "---\nharnesses: [agy]\nnative_name: foo-agy\n---\n\n# Agy foo-agy\n",
+    );
+    let claude_before = fs::read_to_string(&claude_rule).expect("read Claude rule before");
+    let agy_before = fs::read_to_string(&agy_rule).expect("read agy rule before");
+
+    let native_rule = home.join(".gemini/config/rules/foo.md");
+    write_fixture(
+        &native_rule,
+        "---\ntrigger: always_on\n---\n\n# Native foo\n",
+    );
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    let err = import_path(&paths, &native_rule, &mut prompter)
+        .expect_err("must not overwrite an unrelated variant target");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("foo-agy.md") && msg.contains("foo.md"),
+        "error must name both paths: {msg}"
+    );
+
+    assert_eq!(
+        fs::read_to_string(&claude_rule).expect("read Claude rule after"),
+        claude_before
+    );
+    assert_eq!(
+        fs::read_to_string(&agy_rule).expect("read agy rule after"),
+        agy_before
+    );
+    load_store(paths.store_root()).expect("store still loads");
+}
+
+#[test]
+fn single_file_import_refuses_to_overwrite_an_unrelated_skill_variant() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+
+    let claude_skill = store.join("skills/foo/SKILL.md");
+    let agy_skill = store.join("skills/foo-agy/SKILL.md");
+    write_fixture(
+        &claude_skill,
+        "---\nname: foo\nharnesses: [claude]\n---\n\n# Claude foo\n",
+    );
+    write_fixture(
+        &agy_skill,
+        "---\nname: foo-agy\nharnesses: [agy]\nnative_name: foo-agy\n---\n\n# Agy foo-agy\n",
+    );
+    let claude_before = fs::read_to_string(&claude_skill).expect("read Claude skill before");
+    let agy_before = fs::read_to_string(&agy_skill).expect("read agy skill before");
+
+    let native_skill = home.join(".gemini/config/skills/foo/SKILL.md");
+    write_fixture(
+        &native_skill,
+        "---\nname: foo\ndescription: Native foo\n---\n\n# Native foo\n",
+    );
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    let err = import_path(&paths, &native_skill, &mut prompter)
+        .expect_err("must not overwrite an unrelated skill variant");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("foo-agy") && msg.contains("foo"),
+        "error must name both paths: {msg}"
+    );
+
+    assert_eq!(
+        fs::read_to_string(&claude_skill).expect("read Claude skill after"),
+        claude_before
+    );
+    assert_eq!(
+        fs::read_to_string(&agy_skill).expect("read agy skill after"),
+        agy_before
+    );
+    load_store(paths.store_root()).expect("store still loads");
+}

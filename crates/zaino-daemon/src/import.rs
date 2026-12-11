@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zaino_config::{
     FrontmatterError, StoreError, StoreLoadError, StoreRoot, init_store, is_valid_var_name,
-    load_markdown_store,
+    load_markdown_store, parse_markdown_document,
 };
 use zaino_harness::{
     FilePermissions, Harness, MarkdownImportOptions, NativeTargetKind, classify_native_path,
@@ -314,6 +314,18 @@ pub enum ImportError {
         /// Symlink path encountered inside the Store.
         path: PathBuf,
     },
+    /// Refused to overwrite an unrelated Store variant with a new import.
+    #[error(
+        "refusing to import `{native_path}`: Store target `{target}` is not a variant for native name `{native_name}`"
+    )]
+    VariantTargetConflict {
+        /// Native source path.
+        native_path: PathBuf,
+        /// Existing Store path that occupies the disambiguated variant name.
+        target: PathBuf,
+        /// Native name the new variant would use.
+        native_name: String,
+    },
     /// Updating the local state manifest after Adopt failed.
     #[error(transparent)]
     Drift(#[from] DriftError),
@@ -611,15 +623,17 @@ fn import_topic_rule(
                 let variant = target != default_target;
                 (target, variant)
             }
-            None if default_target.is_file() => (
-                store_root
-                    .join("rules")
-                    .join(markdown::disambiguate_store_name(
-                        file_name,
-                        harness.as_str(),
-                    )),
-                true,
-            ),
+            None if default_target.is_file() => {
+                let variant_target =
+                    store_root
+                        .join("rules")
+                        .join(markdown::disambiguate_store_name(
+                            file_name,
+                            harness.as_str(),
+                        ));
+                ensure_variant_target_allowed(&variant_target, native_stem, source.path)?;
+                (variant_target, true)
+            }
             None => (default_target, false),
         };
     let opts = if variant {
@@ -634,6 +648,39 @@ fn import_topic_rule(
         }
     };
     import_single_markdown(store_root, source, &target, &opts, true, prompter, report)
+}
+
+/// Rejects a disambiguated rule variant target that belongs to a different native name.
+fn ensure_variant_target_allowed(
+    target: &Path,
+    native_name: &str,
+    source: &Path,
+) -> Result<(), ImportError> {
+    let existing_raw = match fs::read_to_string(target) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source_err) => {
+            return Err(ImportError::ReadFile {
+                path: target.to_path_buf(),
+                source: source_err,
+            });
+        }
+    };
+    let doc = parse_markdown_document(&existing_raw)?;
+    let existing_name = doc.frontmatter.get_native_name()?.or_else(|| {
+        target
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_owned)
+    });
+    if existing_name.as_deref() != Some(native_name) {
+        return Err(ImportError::VariantTargetConflict {
+            native_path: source.to_path_buf(),
+            target: target.to_path_buf(),
+            native_name: native_name.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn import_skill_file(
@@ -770,16 +817,35 @@ pub(crate) fn resolve_store_skill_dir(
     {
         return Ok(dir);
     }
-    Ok(if default_dir.is_dir() {
-        store_root
+    if default_dir.is_dir() {
+        let variant_dir = store_root
             .join("skills")
             .join(markdown::disambiguate_store_name(
                 skill_name,
                 harness.as_str(),
-            ))
+            ));
+        if variant_dir.is_dir() {
+            let variant_name = variant_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let same_native = store
+                .skills
+                .iter()
+                .find(|skill| skill.name == variant_name)
+                .is_some_and(|skill| skill.native_name() == skill_name);
+            if !same_native {
+                return Err(ImportError::VariantTargetConflict {
+                    native_path: native_path.to_path_buf(),
+                    target: variant_dir,
+                    native_name: skill_name.to_owned(),
+                });
+            }
+        }
+        Ok(variant_dir)
     } else {
-        default_dir
-    })
+        Ok(default_dir)
+    }
 }
 
 fn import_single_markdown(

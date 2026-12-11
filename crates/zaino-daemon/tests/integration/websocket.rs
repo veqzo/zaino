@@ -2558,8 +2558,8 @@ async fn config_import_file_reports_store_load_errors_and_leaves_the_store_untou
         .as_str()
         .expect("error message");
     assert!(
-        message.contains("Store must load"),
-        "error must say the Store must load: {message}"
+        message.contains("Store failed to load"),
+        "error must say the Store failed to load: {message}"
     );
     assert!(
         message.contains("rules/broken.md"),

@@ -333,7 +333,7 @@ pub enum ImportError {
     #[error(transparent)]
     Manifest(#[from] crate::generate::GenerateError),
     /// Loading the Markdown Store while resolving an import target failed.
-    #[error("cannot resolve the import target because the Store must load: {0}")]
+    #[error("cannot resolve the import target: the Store failed to load: {0}")]
     StoreLoad(#[from] StoreLoadError),
 }
 

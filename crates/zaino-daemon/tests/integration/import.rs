@@ -1347,6 +1347,93 @@ fn single_file_import_creates_variants_instead_of_overwriting_other_harness_item
 }
 
 #[test]
+fn single_file_reimport_keeps_an_existing_item_without_a_harness_tag() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+
+    let store_rule = store.join("rules/style-shared.md");
+    write_fixture(
+        &store_rule,
+        "---\nnative_name: style\n---\n\n# Shared style\n",
+    );
+
+    let machine = zaino_config::MachineName::new("workstation").expect("machine");
+    let claude_native = home.join(".claude/rules/style.md");
+    let agy_native = home.join(".gemini/config/rules/style.md");
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    run_generate_with_options(
+        &paths,
+        &machine,
+        &GenerateOptions {
+            overwrite: vec![claude_native.clone(), agy_native.clone()],
+        },
+    )
+    .expect("initial generate");
+
+    write_fixture(
+        &agy_native,
+        "---\ntrigger: always_on\n---\n\n# Updated style\n",
+    );
+    import_path(&paths, &agy_native, &mut prompter).expect("single-file import");
+
+    let rule_raw = fs::read_to_string(&store_rule).expect("read Store rule");
+    let rule = parse_markdown_document(&rule_raw).expect("parse Store rule");
+    assert!(rule.body.contains("Updated style"));
+    assert_eq!(
+        rule.routing.harnesses, None,
+        "re-import must keep the existing item's absent harnesses: {rule_raw}"
+    );
+    assert_eq!(
+        rule.frontmatter
+            .get_native_name()
+            .expect("native_name")
+            .as_deref(),
+        Some("style")
+    );
+
+    run_generate_with_options(
+        &paths,
+        &machine,
+        &GenerateOptions {
+            overwrite: vec![claude_native.clone(), agy_native.clone()],
+        },
+    )
+    .expect("regenerate");
+
+    assert!(
+        claude_native.is_file(),
+        "generate must still write the Claude rule"
+    );
+    assert!(
+        agy_native.is_file(),
+        "generate must still write the agy rule"
+    );
+    assert!(
+        fs::read_to_string(&claude_native)
+            .expect("read Claude rule")
+            .contains("Updated style")
+    );
+    assert!(
+        fs::read_to_string(&agy_native)
+            .expect("read agy rule")
+            .contains("Updated style")
+    );
+    load_store(paths.store_root()).expect("store still loads");
+}
+
+#[test]
 fn single_file_reimport_preserves_existing_roles_and_machines() {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");

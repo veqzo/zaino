@@ -422,7 +422,9 @@ pub(super) fn preserve_existing_routing(
     let routing = existing.frontmatter.routing()?;
     let native_name = existing.frontmatter.get_native_name()?;
     let doc = parse_markdown_document(converted)?;
-    let mut frontmatter = doc.frontmatter;
+    // Keep routing exactly as the existing item has it, including absent keys. A forced
+    // Harness tag must not apply to an item that is already in the Store.
+    let mut frontmatter = doc.frontmatter.without_routing_keys();
     if let Some(harnesses) = routing.harnesses.as_deref() {
         let values: Vec<&str> = harnesses.iter().map(String::as_str).collect();
         frontmatter = frontmatter.with_string_list("harnesses", &values);

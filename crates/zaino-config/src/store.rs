@@ -1,6 +1,6 @@
 //! Plain-text Store root path and directory initialization.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -19,6 +19,9 @@ pub const STORE_SUBDIRS: [&str; 11] = [
     "hooks",
     "hooks/scripts",
 ];
+
+/// Default ignore rules written to a new Store `.gitignore`.
+pub const STORE_GITIGNORE: &str = ".env*\n*.key\n*.pem\n*~\n.DS_Store\n";
 
 /// Typed path wrapper for the Zaino plain-text Store (`~/.zaino`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -80,6 +83,15 @@ pub enum StoreError {
         #[source]
         source: std::io::Error,
     },
+    /// Creating the default Store `.gitignore` failed.
+    #[error("failed to create store file `{path}`: {source}")]
+    CreateFile {
+        /// File path that failed.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Ensures the Store root and all canonical subdirectories exist.
@@ -92,10 +104,27 @@ pub fn init_store(root: &StoreRoot) -> Result<StoreInitReport, StoreError> {
         ensure_dir(&dir, &mut created_dirs)?;
     }
 
+    ensure_gitignore(root.as_path())?;
+
     Ok(StoreInitReport {
         root: root.as_path().to_path_buf(),
         created_dirs,
     })
+}
+
+fn ensure_gitignore(root: &Path) -> Result<(), StoreError> {
+    let path = root.join(".gitignore");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => file
+            .write_all(STORE_GITIGNORE.as_bytes())
+            .map_err(|source| StoreError::CreateFile { path, source }),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(source) => Err(StoreError::CreateFile { path, source }),
+    }
 }
 
 fn ensure_dir(path: &Path, created_dirs: &mut Vec<PathBuf>) -> Result<(), StoreError> {

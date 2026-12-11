@@ -45,7 +45,9 @@ pub use secrets::{
     is_secret_value_pattern, is_valid_var_name, push_unique_var_names, redact_secret_preview,
     replace_secret_with_var, scan_var_names, suggest_var_name,
 };
-pub use store::{STORE_SUBDIRS, StoreError, StoreInitReport, StoreRoot, init_store};
+pub use store::{
+    STORE_GITIGNORE, STORE_SUBDIRS, StoreError, StoreInitReport, StoreRoot, init_store,
+};
 pub use structured_store::{
     HookCommand, HookEntry, HookEvent, HookMatcher, HookTool, LineupEntry, LineupRoleAssignment,
     MachineSettingsOverride, McpServerConfig, McpServerEntry, McpTransport, PolicyEntry,

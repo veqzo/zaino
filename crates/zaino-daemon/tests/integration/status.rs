@@ -812,6 +812,62 @@ fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
 }
 
 #[test]
+fn project_skill_override_uses_the_native_directory_name() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    let store_root = paths.store_root();
+    init_store(store_root).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    // Store directory name differs from the native name recorded in frontmatter.
+    let store_skill_dir = store_root.as_path().join("skills").join("shared-skill-agy");
+    fs::create_dir_all(&store_skill_dir).expect("create store skill dir");
+    fs::write(
+        store_skill_dir.join("SKILL.md"),
+        "---\nname: shared-skill\nharnesses: [claude]\nnative_name: shared-skill\n---\n\n# Variant\n",
+    )
+    .expect("write store skill");
+
+    let proj_dir = tmp.path().join("proj");
+    let project_skill_dir = proj_dir.join(".claude").join("skills").join("shared-skill");
+    fs::create_dir_all(&project_skill_dir).expect("create project skill dir");
+    fs::write(
+        project_skill_dir.join("SKILL.md"),
+        "---\ndescription: Project override.\n---\n\nProject body.\n",
+    )
+    .expect("write project skill");
+
+    let prober = FakeMcpProber::new(BTreeMap::new());
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &proj_dir,
+            harness: Harness::Claude,
+            role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate effective config");
+
+    assert!(
+        report.at_start_rows.iter().any(|row| {
+            row.name == "shared-skill"
+                && matches!(
+                    row.source,
+                    ItemSource::Zaino {
+                        overridden_by_project: true,
+                        ..
+                    }
+                )
+        }),
+        "Store skill must be marked overridden by the project skill with its native name: {:?}",
+        report.at_start_rows
+    );
+}
+
+#[test]
 fn cli_status_boundary_covers_default_role_project_leak_overrides_and_unreachable_mcp() {
     let tmp = TempDir::new().expect("temp dir");
     let init_out = daemon_cmd(&tmp)

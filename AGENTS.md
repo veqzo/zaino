@@ -26,7 +26,7 @@ Applies to all crates (`zaino-protocol`, `zaino-config`, `zaino-harness`, `zaino
 
 - **Structure & visibility:** Use named module files (`foo.rs` + `foo/`, not `mod.rs`), flat 1–2 level module trees, `pub(crate)` by default, and a curated `lib.rs` facade. Omit `#[non_exhaustive]` on internal workspace enums so `match` stays exhaustive.
 - **Sync pure core & seams:** Keep `zaino-config` and `zaino-harness` synchronous (no `tokio`); run async only in `zaino-daemon` and `zaino`. Add traits only where two real adapters exist (`DaemonClient`, `McpProber`); dispatch Harnesses via a closed `enum Harness` and test filesystem/`git` against real temp dirs and bare repos.
-- **Types, errors & ownership:** Use modular `thiserror` enums per domain seam in library crates and `anyhow::Result` at binary/app edges. Use selective newtypes/enums to prevent swapped primitives (`StoreRoot`, `MachineName`, `WritePolicy`). Prefer owned types (`String`, `PathBuf`, `Arc<T>`) over explicit lifetimes unless zero-copy is required.
+- **Types, errors & ownership:** Use modular `thiserror` enums per domain seam in library crates and `anyhow::Result` at binary/app edges. Use selective newtypes/enums to prevent swapped primitives (`StoreRoot`, `MachineName`). Prefer owned types (`String`, `PathBuf`, `Arc<T>`) over explicit lifetimes unless zero-copy is required.
 - **Comments:** Write `///` doc comments on public crate items and short `//` comments only for non-obvious invariants or OS/Harness quirks. Put architectural rationale in `ARCHITECTURE.md` or `docs/adr/`. Do not narrate obvious code or leave `TODO`/`FIXME`/`HACK` comments.
 - **Tests:** Group integration tests under one `tests/integration/main.rs` per crate with submodules to avoid redundant linking.
 

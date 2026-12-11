@@ -1093,36 +1093,46 @@ fn assignment_secret_values(
                 && let Some(&(value_start, value_end)) = spans.get(index + 1)
                 && let Some((trimmed_start, trimmed_end)) =
                     trimmed_assignment_value(line, value_start, value_end, &mut exhausted_quotes)
-                && is_secret_assignment(
+            {
+                let end_token_index = token_index_for_byte(spans, index + 1, trimmed_end);
+                let is_code_expr = is_js_declaration(
+                    prev_index
+                        .checked_sub(1)
+                        .map(|i| &line[spans[i].0..spans[i].1]),
+                ) || has_following_code_operator(
+                    &line[trimmed_end..spans[end_token_index].1],
+                    spans.get(end_token_index + 1).map(|&(s, e)| &line[s..e]),
+                );
+                if is_secret_assignment(
                     &line[name_start..name_end],
                     &line[trimmed_start..trimmed_end],
                     quote_kind_of(&line[value_start..value_end]),
+                    is_code_expr,
                     var_ref_syntax,
-                )
-            {
-                let end_token_index = token_index_for_byte(spans, index + 1, trimmed_end);
-                values.push(AssignmentValue {
-                    token_index: index + 1,
-                    end_token_index,
-                    value_start: trimmed_start,
-                    value_end: trimmed_end,
-                });
-                skip_until_token = end_token_index + 1;
-                if trimmed_end + 1 < spans[end_token_index].1 {
-                    scan_inline_assignments(
-                        line,
-                        spans,
+                ) {
+                    values.push(AssignmentValue {
+                        token_index: index + 1,
                         end_token_index,
-                        trimmed_end + 1,
-                        spans[end_token_index].1,
-                        var_ref_syntax,
-                        &mut exhausted_quotes,
-                        &mut values,
-                    );
-                    if let Some(last) = values.last()
-                        && last.end_token_index >= skip_until_token
-                    {
-                        skip_until_token = last.end_token_index + 1;
+                        value_start: trimmed_start,
+                        value_end: trimmed_end,
+                    });
+                    skip_until_token = end_token_index + 1;
+                    if trimmed_end + 1 < spans[end_token_index].1 {
+                        scan_inline_assignments(
+                            line,
+                            spans,
+                            end_token_index,
+                            trimmed_end + 1,
+                            spans[end_token_index].1,
+                            var_ref_syntax,
+                            &mut exhausted_quotes,
+                            &mut values,
+                        );
+                        if let Some(last) = values.last()
+                            && last.end_token_index >= skip_until_token
+                        {
+                            skip_until_token = last.end_token_index + 1;
+                        }
                     }
                 }
             }
@@ -1138,36 +1148,44 @@ fn assignment_secret_values(
             if let Some(&(value_start, value_end)) = spans.get(index + 1)
                 && let Some((trimmed_start, trimmed_end)) =
                     trimmed_assignment_value(line, value_start, value_end, &mut exhausted_quotes)
-                && is_secret_assignment(
+            {
+                let end_token_index = token_index_for_byte(spans, index + 1, trimmed_end);
+                let is_code_expr =
+                    is_js_declaration(index.checked_sub(1).map(|i| &line[spans[i].0..spans[i].1]))
+                        || has_following_code_operator(
+                            &line[trimmed_end..spans[end_token_index].1],
+                            spans.get(end_token_index + 1).map(|&(s, e)| &line[s..e]),
+                        );
+                if is_secret_assignment(
                     name,
                     &line[trimmed_start..trimmed_end],
                     quote_kind_of(&line[value_start..value_end]),
+                    is_code_expr,
                     var_ref_syntax,
-                )
-            {
-                let end_token_index = token_index_for_byte(spans, index + 1, trimmed_end);
-                values.push(AssignmentValue {
-                    token_index: index + 1,
-                    end_token_index,
-                    value_start: trimmed_start,
-                    value_end: trimmed_end,
-                });
-                skip_until_token = end_token_index + 1;
-                if trimmed_end + 1 < spans[end_token_index].1 {
-                    scan_inline_assignments(
-                        line,
-                        spans,
+                ) {
+                    values.push(AssignmentValue {
+                        token_index: index + 1,
                         end_token_index,
-                        trimmed_end + 1,
-                        spans[end_token_index].1,
-                        var_ref_syntax,
-                        &mut exhausted_quotes,
-                        &mut values,
-                    );
-                    if let Some(last) = values.last()
-                        && last.end_token_index >= skip_until_token
-                    {
-                        skip_until_token = last.end_token_index + 1;
+                        value_start: trimmed_start,
+                        value_end: trimmed_end,
+                    });
+                    skip_until_token = end_token_index + 1;
+                    if trimmed_end + 1 < spans[end_token_index].1 {
+                        scan_inline_assignments(
+                            line,
+                            spans,
+                            end_token_index,
+                            trimmed_end + 1,
+                            spans[end_token_index].1,
+                            var_ref_syntax,
+                            &mut exhausted_quotes,
+                            &mut values,
+                        );
+                        if let Some(last) = values.last()
+                            && last.end_token_index >= skip_until_token
+                        {
+                            skip_until_token = last.end_token_index + 1;
+                        }
                     }
                 }
             }
@@ -1284,21 +1302,28 @@ fn scan_inline_assignments(
             start + val_rel_start,
             start + raw_end,
             exhausted_quotes,
-        ) && is_secret_assignment(
-            name,
-            &line[trimmed_start..trimmed_end],
-            quote_kind_of(&line[start + val_rel_start..start + raw_end]),
-            var_ref_syntax,
         ) {
             let end_token_index = token_index_for_byte(spans, token_index, trimmed_end);
-            values.push(AssignmentValue {
-                token_index,
-                end_token_index,
-                value_start: trimmed_start,
-                value_end: trimmed_end,
-            });
-            if trimmed_end > end {
-                break;
+            let is_code_expr = has_following_code_operator(
+                &line[trimmed_end..spans[end_token_index].1],
+                spans.get(end_token_index + 1).map(|&(s, e)| &line[s..e]),
+            );
+            if is_secret_assignment(
+                name,
+                &line[trimmed_start..trimmed_end],
+                quote_kind_of(&line[start + val_rel_start..start + raw_end]),
+                is_code_expr,
+                var_ref_syntax,
+            ) {
+                values.push(AssignmentValue {
+                    token_index,
+                    end_token_index,
+                    value_start: trimmed_start,
+                    value_end: trimmed_end,
+                });
+                if trimmed_end > end {
+                    break;
+                }
             }
         }
         pos = next_pos;
@@ -1391,10 +1416,20 @@ fn quote_kind_of(raw_value: &str) -> QuoteKind {
     }
 }
 
+fn is_js_declaration(prev_token: Option<&str>) -> bool {
+    prev_token.is_some_and(|tok| matches!(tok, "const" | "let" | "var"))
+}
+
+fn has_following_code_operator(trailing: &str, next_token: Option<&str>) -> bool {
+    trailing.starts_with(['+', '(', '.'])
+        || next_token.is_some_and(|tok| tok.starts_with(['+', '(', '.']))
+}
+
 fn is_secret_assignment(
     name: &str,
     value: &str,
     quote_kind: QuoteKind,
+    is_code_expr: bool,
     var_ref_syntax: VarRefSyntax,
 ) -> bool {
     let name = name
@@ -1406,8 +1441,9 @@ fn is_secret_assignment(
     if is_key_name_lookalike(name) && is_plain_identifier(value) {
         return false;
     }
-    (is_secret_key_name(name) || name.eq_ignore_ascii_case("pin"))
-        && assignment_value_is_secret(value, quote_kind, var_ref_syntax)
+    let is_pin = name.eq_ignore_ascii_case("pin");
+    (is_secret_key_name(name) || is_pin)
+        && assignment_value_is_secret(value, quote_kind, is_pin, is_code_expr, var_ref_syntax)
 }
 
 fn is_lookalike_assignment_name(name: &str) -> bool {
@@ -1432,23 +1468,16 @@ fn is_plain_identifier(value: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    value.len() <= 64
+    value.chars().count() <= 64
         && (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-}
-
-fn is_plain_alphabetic_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_ascii_alphabetic() || ch == '_')
 }
 
 fn assignment_value_is_secret(
     value: &str,
     quote_kind: QuoteKind,
+    is_pin: bool,
+    is_code_expr: bool,
     var_ref_syntax: VarRefSyntax,
 ) -> bool {
     let single_quoted = matches!(quote_kind, QuoteKind::SingleQuoted);
@@ -1464,12 +1493,12 @@ fn assignment_value_is_secret(
     if is_secret_value_pattern(value) {
         return true;
     }
-    // Generic assignment values shorter than 6 chars or unquoted plain code identifiers
-    // (such as `const sessionKey = prefix + '-session'`) are almost always false positives.
-    value.chars().count() >= 6
-        && !(matches!(quote_kind, QuoteKind::Unquoted)
-            && is_plain_alphabetic_identifier(value)
-            && value.len() < 16)
+    // Unquoted plain identifiers in code expressions (such as `const sessionKey = prefix + '-session'`)
+    // are variable references, not hardcoded secrets.
+    if matches!(quote_kind, QuoteKind::Unquoted) && is_code_expr && is_plain_identifier(value) {
+        return false;
+    }
+    is_pin || value.chars().count() >= 6
 }
 
 fn is_qualified_identifier(value: &str) -> bool {

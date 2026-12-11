@@ -299,7 +299,15 @@ fn write_skill_dir(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let store_root = dest_dir.parent().and_then(Path::parent).unwrap_or(dest_dir);
-    for rel in rel_files {
+    let skill_md_index = rel_files
+        .iter()
+        .position(|rel| rel == Path::new("SKILL.md"));
+    let ordered_indices = skill_md_index
+        .into_iter()
+        .chain((0..rel_files.len()).filter(move |&idx| Some(idx) != skill_md_index));
+
+    for idx in ordered_indices {
+        let rel = &rel_files[idx];
         let src_file = src_dir.join(rel);
         let meta = fs::symlink_metadata(&src_file).map_err(|source| ImportError::ReadFile {
             path: src_file.clone(),
@@ -334,7 +342,11 @@ fn write_skill_dir(
             })?;
             let Some(raw) = sanitize_markdown_secrets(&src_file, &raw_text, prompter, report)?
             else {
-                continue;
+                report.warnings.push(format!(
+                    "skipped skill directory {}: SKILL.md contains skipped secret",
+                    src_dir.display()
+                ));
+                return Ok(());
             };
             let converted = convert_markdown_for_store(
                 &raw,

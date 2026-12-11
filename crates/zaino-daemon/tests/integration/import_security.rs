@@ -1102,7 +1102,7 @@ fn skill_support_assignments_are_replaced_and_placeholders_kept() -> Result<(), 
 }
 
 #[test]
-fn skill_support_assignments_remove_only_the_value_when_skipped() -> Result<(), Box<dyn Error>> {
+fn skill_support_assignments_skip_entire_file_when_skipped() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     let skill_dir = home.join(".claude/skills/assignments-skip");
@@ -2866,6 +2866,82 @@ fn skipping_secret_leaves_no_partial_file_in_store_and_reports_skipped_path()
             .any(|s| s.source_path.ends_with("commands/sec-cmd.md")),
         "skipped_secrets must name sec-cmd.md: {:?}",
         report.skipped_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn support_file_passwords_and_pins_are_flagged_while_js_expressions_are_not()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/auth-check");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: auth-check\n---\n\nSafe skill.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/env.sh"),
+        "#!/bin/sh\nexport DB_PASSWORD=correcthorse\nPASSWORD=letmein\npin=1234\nPIN=\"0000\"\n",
+    )?;
+    let js_src = "const sessionKey = prefix + '-session';\n";
+    write_fixture(&skill_dir.join("scripts/app.js"), js_src)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store_scripts = paths
+        .store_root()
+        .as_path()
+        .join("skills/auth-check/scripts");
+
+    let stored_sh = fs::read_to_string(store_scripts.join("env.sh"))?;
+    assert!(!stored_sh.contains("correcthorse"), "env.sh: {stored_sh}");
+    assert!(!stored_sh.contains("letmein"), "env.sh: {stored_sh}");
+    assert!(!stored_sh.contains("1234"), "env.sh: {stored_sh}");
+    assert!(!stored_sh.contains("0000"), "env.sh: {stored_sh}");
+    assert_eq!(
+        report.replaced_secrets.len(),
+        4,
+        "expected 4 replaced secrets: {:?}",
+        report.replaced_secrets
+    );
+    let stored_js = fs::read_to_string(store_scripts.join("app.js"))?;
+    assert_eq!(stored_js, js_src);
+    Ok(())
+}
+
+#[test]
+fn skipping_skill_md_skips_entire_skill_directory_and_reports_it() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/secret-skill");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: secret-skill\n---\n\nUse ghp_fake000000000000\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("README.md"),
+        "Extra doc that sorts before SKILL.md.\n",
+    )?;
+    write_fixture(&skill_dir.join("scripts/helper.sh"), "#!/bin/sh\necho ok\n")?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store_skill = paths.store_root().as_path().join("skills/secret-skill");
+
+    assert!(
+        !store_skill.exists(),
+        "whole skill directory must be skipped when SKILL.md is skipped"
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("skipped skill directory") && w.contains("secret-skill")),
+        "expected skipped skill directory warning, got: {:?}",
+        report.warnings
     );
     Ok(())
 }

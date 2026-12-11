@@ -304,7 +304,7 @@ fn import_with_stdin_at_eof_skips_remaining_prompts_warns_and_exits_zero() {
         "expected exactly one EOF warning line with count, got stderr:\n{err}"
     );
     assert!(
-        eof_warnings[0].contains('2'),
+        eof_warnings[0].contains("skipped 2 "),
         "EOF warning must include skipped count 2, got: {}",
         eof_warnings[0]
     );

@@ -691,6 +691,12 @@ fn import_file_into_store(
         .map(|(relative, _)| relative.clone())
         .collect();
     if destinations.is_empty() {
+        if !preview.report.skipped_secrets.is_empty() {
+            return Err(JsonRpcError::invalid_params(
+                "source_path was skipped because it contains a secret (not written to Store)",
+            )
+            .into());
+        }
         return Err(JsonRpcError::invalid_params(
             "source_path contains no importable Agent config",
         )

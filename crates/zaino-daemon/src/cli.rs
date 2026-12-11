@@ -420,13 +420,15 @@ fn run_import_command(
             escape_output_path(&conflict.display().to_string())
         )?;
     }
+    let mut seen_skipped_files = std::collections::HashSet::new();
     for skipped in &report.skipped_secrets {
-        writeln!(
-            err,
-            "skipped secret field `{}` from {} (never written to Store)",
-            skipped.field_path,
-            skipped.source_path.display()
-        )?;
+        if seen_skipped_files.insert(&skipped.source_path) {
+            writeln!(
+                err,
+                "skipped file {} (contains skipped secret; never written to Store)",
+                skipped.source_path.display()
+            )?;
+        }
     }
 
     let mut summary = vec![format!(

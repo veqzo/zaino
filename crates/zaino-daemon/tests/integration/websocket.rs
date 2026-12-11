@@ -833,6 +833,12 @@ async fn config_import_file_classifies_converts_and_rejects_unsafe_sources() {
     .expect("rpc");
     assert_eq!(secret_import["error"]["code"], INVALID_PARAMS);
     assert!(
+        secret_import["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("secret")),
+        "expected secret-skip error message, got: {secret_import}"
+    );
+    assert!(
         !store_rules.join("secret-rule.md").exists(),
         "skipped markdown file must not be written to Store"
     );

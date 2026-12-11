@@ -318,7 +318,7 @@ pub fn parse_markdown_document(raw: &str) -> Result<MarkdownDocument, Frontmatte
     let normalized = without_bom.replace("\r\n", "\n");
     let approx_tokens = estimate_tokens(&normalized);
 
-    let Some((yaml_raw, body_raw)) = split_frontmatter(&normalized)? else {
+    let Some((_, yaml_raw, body_raw)) = split_frontmatter(raw)? else {
         return Ok(MarkdownDocument {
             frontmatter: Frontmatter::default(),
             routing: RoutingFilter::default(),
@@ -327,8 +327,9 @@ pub fn parse_markdown_document(raw: &str) -> Result<MarkdownDocument, Frontmatte
         });
     };
 
+    let yaml_normalized = yaml_raw.replace("\r\n", "\n");
     let parsed: Value =
-        serde_yaml_ng::from_str(yaml_raw).map_err(|err| FrontmatterError::InvalidYaml {
+        serde_yaml_ng::from_str(&yaml_normalized).map_err(|err| FrontmatterError::InvalidYaml {
             source: Box::new(err),
         })?;
     let entries = match parsed {
@@ -339,7 +340,10 @@ pub fn parse_markdown_document(raw: &str) -> Result<MarkdownDocument, Frontmatte
 
     let frontmatter = Frontmatter { entries };
     let routing = frontmatter.routing()?;
-    let body = body_raw.trim_start_matches('\n').to_owned();
+    let body = body_raw
+        .replace("\r\n", "\n")
+        .trim_start_matches('\n')
+        .to_owned();
 
     Ok(MarkdownDocument {
         frontmatter,
@@ -351,14 +355,18 @@ pub fn parse_markdown_document(raw: &str) -> Result<MarkdownDocument, Frontmatte
 
 /// Replaces the body of a Store Markdown file while keeping its exact frontmatter bytes.
 ///
-/// `merged_body` must use `\n` line endings. The frontmatter block, leading blank lines, line
-/// endings, and final-newline presence are copied from `raw`.
+/// `merged_body` must use `\n` line endings. The BOM, frontmatter block, leading blank lines,
+/// line endings, and final-newline presence are copied from `raw`. Mixed line endings become
+/// CRLF when `raw` contains any `\r\n`.
 pub fn splice_markdown_body(raw: &str, merged_body: &str) -> Result<String, FrontmatterError> {
     let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
     let had_final_newline = raw.ends_with('\n');
-    let (prefix, leading) = match split_frontmatter_raw(raw)? {
-        Some((prefix, body)) => (prefix.to_owned(), leading_blank_lines(body).to_owned()),
-        None => (String::new(), leading_blank_lines(raw).to_owned()),
+    let (prefix, leading) = if let Some((prefix, _, body)) = split_frontmatter(raw)? {
+        (prefix.to_owned(), leading_blank_lines(body).to_owned())
+    } else {
+        let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let bom = &raw[..raw.len() - without_bom.len()];
+        (bom.to_owned(), leading_blank_lines(without_bom).to_owned())
     };
     let mut out = String::with_capacity(raw.len().max(merged_body.len()) + 2);
     out.push_str(&prefix);
@@ -386,56 +394,35 @@ fn leading_blank_lines(body: &str) -> &str {
     &body[..end]
 }
 
-fn split_frontmatter_raw(input: &str) -> Result<Option<(&str, &str)>, FrontmatterError> {
-    let Some(first_nl) = input.find('\n') else {
-        if input.trim_matches([' ', '\t']) == "---" {
+/// Splits an optional BOM and YAML frontmatter block from `input`.
+///
+/// Returns `(prefix, yaml, body)` when frontmatter is present. `prefix` keeps the BOM (if any)
+/// plus the opening delimiter line through the closing delimiter line, including its line ending.
+fn split_frontmatter(input: &str) -> Result<Option<(&str, &str, &str)>, FrontmatterError> {
+    let without_bom = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let bom_len = input.len() - without_bom.len();
+    let Some(first_nl) = without_bom.find('\n') else {
+        if without_bom.trim_matches([' ', '\t']) == "---" {
             return Err(FrontmatterError::Unterminated);
         }
         return Ok(None);
     };
 
-    let first_line = input[..first_nl].trim_end_matches('\r');
+    let first_line = without_bom[..first_nl].trim_end_matches('\r');
     if first_line.trim_matches([' ', '\t']) != "---" {
         return Ok(None);
     }
 
-    let rest = &input[first_nl + 1..];
+    let rest = &without_bom[first_nl + 1..];
     let mut offset = 0usize;
     for line_with_nl in rest.split_inclusive('\n') {
         let line = line_with_nl.strip_suffix('\n').unwrap_or(line_with_nl);
         let trimmed = line.trim_end_matches('\r').trim_matches([' ', '\t']);
         if trimmed == "---" || trimmed == "..." {
-            let prefix_len = first_nl + 1 + offset + line_with_nl.len();
-            return Ok(Some((&input[..prefix_len], &input[prefix_len..])));
-        }
-        offset += line_with_nl.len();
-    }
-
-    Err(FrontmatterError::Unterminated)
-}
-
-fn split_frontmatter(input: &str) -> Result<Option<(&str, &str)>, FrontmatterError> {
-    let Some(first_nl) = input.find('\n') else {
-        if input.trim_matches([' ', '\t']) == "---" {
-            return Err(FrontmatterError::Unterminated);
-        }
-        return Ok(None);
-    };
-
-    let first_line = &input[..first_nl];
-    if first_line.trim_matches([' ', '\t']) != "---" {
-        return Ok(None);
-    }
-
-    let rest = &input[first_nl + 1..];
-    let mut offset = 0usize;
-    for line_with_nl in rest.split_inclusive('\n') {
-        let line = line_with_nl.strip_suffix('\n').unwrap_or(line_with_nl);
-        let trimmed = line.trim_matches([' ', '\t']);
-        if trimmed == "---" || trimmed == "..." {
-            let yaml_slice = &rest[..offset];
-            let body_slice = &rest[offset + line_with_nl.len()..];
-            return Ok(Some((yaml_slice, body_slice)));
+            let prefix_end = bom_len + first_nl + 1 + offset + line_with_nl.len();
+            let yaml = &rest[..offset];
+            let body = &rest[offset + line_with_nl.len()..];
+            return Ok(Some((&input[..prefix_end], yaml, body)));
         }
         offset += line_with_nl.len();
     }

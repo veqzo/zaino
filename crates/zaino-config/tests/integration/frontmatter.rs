@@ -140,6 +140,16 @@ Body.
 }
 
 #[test]
+fn splice_markdown_body_keeps_bom_and_frontmatter_bytes() {
+    let raw = "\u{feff}---\nharnesses: [claude]\n---\n\n# Old\nBody.\n";
+    let spliced = splice_markdown_body(raw, "# New\nBody.\n").expect("splice BOM body");
+    assert_eq!(
+        spliced,
+        "\u{feff}---\nharnesses: [claude]\n---\n\n# New\nBody.\n"
+    );
+}
+
+#[test]
 fn splice_markdown_body_keeps_crlf_and_missing_final_newline() {
     let raw = "---\r\nharnesses: [claude]\r\n---\r\n\r\n# Old\r\nBody.";
     let spliced = splice_markdown_body(raw, "# New\nBody.\n").expect("splice CRLF body");

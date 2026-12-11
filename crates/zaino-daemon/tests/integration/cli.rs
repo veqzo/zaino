@@ -267,6 +267,79 @@ fn invalid_init_arguments_fail_cleanly() {
 }
 
 #[test]
+fn import_reports_partial_skips_for_structured_and_pem_sources() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let claude = tmp.path().join(".claude");
+    std::fs::create_dir_all(claude.join("rules")).expect("create rules dir");
+    std::fs::create_dir_all(claude.join("commands")).expect("create commands dir");
+    std::fs::write(
+        claude.join("settings.json"),
+        r#"{"api_token":"opaque_structured_secret","timeout":30}"#,
+    )
+    .expect("write settings");
+    std::fs::write(
+        claude.join("rules/partial-pem.md"),
+        "-----BEGIN PRIVATE KEY-----\nMIIEpartialpemmaterial\n-----END PRIVATE KEY-----\nAfter.\n",
+    )
+    .expect("write pem rule");
+    std::fs::write(
+        claude.join("commands/whole-skip.md"),
+        "Use ghp_fake000000000000 here.\n",
+    )
+    .expect("write whole-skip command");
+
+    let output = daemon_cmd(&tmp)
+        .args(["import", "--non-interactive"])
+        .output()
+        .expect("run non-interactive import");
+    let err = stderr_text(&output);
+    assert!(output.status.success(), "stderr:\n{err}");
+
+    let settings_line = err
+        .lines()
+        .find(|line| line.contains("settings.json") && line.contains("secret(s)"))
+        .expect("missing partial settings line");
+    assert!(
+        settings_line.contains("omitted"),
+        "structured partial skip must be reported as omitted: {settings_line}"
+    );
+    assert!(
+        !settings_line.contains("never written to Store"),
+        "structured file is written without the secret: {settings_line}"
+    );
+
+    let pem_line = err
+        .lines()
+        .find(|line| line.contains("partial-pem.md") && line.contains("secret(s)"))
+        .expect("missing partial PEM line");
+    assert!(
+        pem_line.contains("omitted"),
+        "PEM partial skip must be reported as omitted: {pem_line}"
+    );
+    assert!(
+        !pem_line.contains("never written to Store"),
+        "PEM file is written without the block: {pem_line}"
+    );
+    assert!(
+        tmp.path()
+            .join(".zaino")
+            .join("rules")
+            .join("partial-pem.md")
+            .is_file(),
+        "PEM partial import must still write the file"
+    );
+
+    let whole_line = err
+        .lines()
+        .find(|line| line.contains("whole-skip.md") && line.contains("skipped file"))
+        .expect("missing whole-file skip line");
+    assert!(
+        whole_line.contains("skipped file") && whole_line.contains("never written to Store"),
+        "whole-file skip must keep the existing line: {whole_line}"
+    );
+}
+
+#[test]
 fn import_with_stdin_at_eof_skips_remaining_prompts_warns_and_exits_zero() {
     let tmp = TempDir::new().expect("create temp dir");
     let commands_dir = tmp.path().join(".claude").join("commands");

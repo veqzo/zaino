@@ -892,6 +892,10 @@ async fn config_import_file_handles_mcp_and_settings_destinations() {
     .await
     .expect("rpc");
     assert_eq!(mcp_import["result"]["store_path"], "mcp/github.toml");
+    assert_eq!(
+        mcp_import["result"]["skipped_secret_count"], 1,
+        "partial skip must be reported in the response: {mcp_import}"
+    );
     let mcp_path = harness.paths.store_root().as_path().join("mcp/github.toml");
     let mcp = std::fs::read_to_string(&mcp_path).expect("read imported mcp");
     assert!(!mcp.contains("ghp_neverwrite000000"));

@@ -421,14 +421,26 @@ fn run_import_command(
         )?;
     }
     let mut seen_skipped_files = std::collections::HashSet::new();
+    let mut partial_skips = std::collections::BTreeMap::new();
     for skipped in &report.skipped_secrets {
-        if seen_skipped_files.insert(&skipped.source_path) {
-            writeln!(
-                err,
-                "skipped file {} (contains skipped secret; never written to Store)",
-                skipped.source_path.display()
-            )?;
+        if report.skipped_files.contains(&skipped.source_path) {
+            if seen_skipped_files.insert(&skipped.source_path) {
+                writeln!(
+                    err,
+                    "skipped file {} (contains skipped secret; never written to Store)",
+                    skipped.source_path.display()
+                )?;
+            }
+        } else {
+            *partial_skips.entry(&skipped.source_path).or_insert(0usize) += 1;
         }
+    }
+    for (source_path, count) in partial_skips {
+        writeln!(
+            err,
+            "omitted {count} secret(s) from {} (secret values not written to Store)",
+            source_path.display()
+        )?;
     }
 
     let mut summary = vec![format!(

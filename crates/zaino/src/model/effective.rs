@@ -1489,6 +1489,7 @@ mod tests {
         mock.set_import_result(zaino_protocol::ConfigImportFileResult {
             store_path: "rules/notes.md".to_owned(),
             bytes_written: 12,
+            skipped_secret_count: 0,
         });
         let row = unmanaged_row(
             "notes",

@@ -266,6 +266,9 @@ pub struct ConfigImportFileResult {
     pub store_path: String,
     /// Number of bytes written.
     pub bytes_written: usize,
+    /// Number of secret candidates omitted from the imported content.
+    #[serde(default)]
+    pub skipped_secret_count: usize,
 }
 
 /// Parameters for `config.regenerate`.

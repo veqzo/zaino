@@ -495,7 +495,7 @@ fn preview_import(
     copy_store_for_preview(
         paths.store_root().as_path(),
         preview_paths.store_root().as_path(),
-        &preview_store_entries(paths, source, classified),
+        &preview_store_entries(paths, source, classified)?,
     )?;
     let mut prompter = NonInteractiveSecretPrompter;
     let report = import_path_with_source(
@@ -848,7 +848,7 @@ fn preview_store_entries(
     paths: &DaemonPaths,
     source: &Path,
     classified: Option<&NativeTargetKind>,
-) -> Vec<String> {
+) -> Result<Vec<String>, JsonRpcError> {
     let mut entries = Vec::new();
     match classified {
         Some(
@@ -860,11 +860,11 @@ fn preview_store_entries(
         | None => entries.push("rules".to_owned()),
         Some(NativeTargetKind::ClaudeSkill { skill_name, .. }) => {
             entries.push(format!("skills/{skill_name}"));
-            push_resolved_skill_dir(paths, source, Harness::Claude, skill_name, &mut entries);
+            push_resolved_skill_dir(paths, source, Harness::Claude, skill_name, &mut entries)?;
         }
         Some(NativeTargetKind::AgySkill { skill_name, .. }) => {
             entries.push(format!("skills/{skill_name}"));
-            push_resolved_skill_dir(paths, source, Harness::Agy, skill_name, &mut entries);
+            push_resolved_skill_dir(paths, source, Harness::Agy, skill_name, &mut entries)?;
         }
         Some(NativeTargetKind::ClaudeCommand { .. }) => entries.push("commands".to_owned()),
         Some(NativeTargetKind::ClaudeAgent { .. }) => entries.push("agents".to_owned()),
@@ -879,7 +879,7 @@ fn preview_store_entries(
         Some(NativeTargetKind::AgyHooks) => entries.push("hooks".to_owned()),
         Some(NativeTargetKind::AgySettings) => entries.push("settings.toml".to_owned()),
     }
-    entries
+    Ok(entries)
 }
 
 fn push_resolved_skill_dir(
@@ -888,17 +888,22 @@ fn push_resolved_skill_dir(
     harness: Harness,
     skill_name: &str,
     entries: &mut Vec<String>,
-) {
+) -> Result<(), JsonRpcError> {
     let store_root = paths.store_root().as_path();
-    if let Ok(Some(target)) =
+    let target =
         crate::import::resolve_store_skill_dir(paths, store_root, source, harness, skill_name)
-        && let Ok(relative) = target.strip_prefix(store_root)
-    {
-        let relative = store_rel_string(relative);
-        if !entries.contains(&relative) {
-            entries.push(relative);
-        }
+            .map_err(import_error_to_jsonrpc)?;
+    let relative = target.strip_prefix(store_root).map_err(|_| {
+        JsonRpcError::domain_error(format!(
+            "resolved import target `{}` is outside the Store",
+            target.display()
+        ))
+    })?;
+    let relative = store_rel_string(relative);
+    if !entries.contains(&relative) {
+        entries.push(relative);
     }
+    Ok(())
 }
 
 fn copy_store_for_preview(

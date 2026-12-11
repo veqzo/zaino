@@ -321,7 +321,7 @@ pub enum ImportError {
     #[error(transparent)]
     Manifest(#[from] crate::generate::GenerateError),
     /// Loading the Markdown Store while resolving an import target failed.
-    #[error(transparent)]
+    #[error("cannot resolve the import target because the Store must load: {0}")]
     StoreLoad(#[from] StoreLoadError),
 }
 
@@ -459,6 +459,7 @@ pub(crate) fn import_path_with_source(
                     force_harness_tag: Some(Harness::Claude),
                     native_name: None,
                 },
+                false,
                 prompter,
                 &mut report,
             )?;
@@ -475,6 +476,7 @@ pub(crate) fn import_path_with_source(
                     force_harness_tag: Some(Harness::Agy),
                     native_name: None,
                 },
+                false,
                 prompter,
                 &mut report,
             )?;
@@ -541,6 +543,7 @@ pub(crate) fn import_path_with_source(
                     force_harness_tag: None,
                     native_name: None,
                 },
+                false,
                 prompter,
                 &mut report,
             )?;
@@ -557,6 +560,7 @@ pub(crate) fn import_path_with_source(
                     force_harness_tag: None,
                     native_name: None,
                 },
+                false,
                 prompter,
                 &mut report,
             )?;
@@ -597,21 +601,39 @@ fn import_topic_rule(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let default_target = store_root.join("rules").join(file_name);
-    let target = resolve_store_rule_target(paths, store_root, source.path, harness, file_name)?
-        .unwrap_or_else(|| default_target.clone());
-    let variant = target != default_target;
     let native_stem = Path::new(file_name)
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or(file_name);
-    let opts = MarkdownImportOptions {
-        harness,
-        is_root: false,
-        tag_claude_only: false,
-        force_harness_tag: variant.then_some(harness),
-        native_name: variant.then(|| native_stem.to_owned()),
+    let (target, variant) =
+        match resolve_store_rule_target(paths, store_root, source.path, harness, file_name)? {
+            Some(target) => {
+                let variant = target != default_target;
+                (target, variant)
+            }
+            None if default_target.is_file() => (
+                store_root
+                    .join("rules")
+                    .join(markdown::disambiguate_store_name(
+                        file_name,
+                        harness.as_str(),
+                    )),
+                true,
+            ),
+            None => (default_target, false),
+        };
+    let opts = if variant {
+        markdown::variant_markdown_options(native_stem, harness)
+    } else {
+        MarkdownImportOptions {
+            harness,
+            is_root: false,
+            tag_claude_only: false,
+            force_harness_tag: None,
+            native_name: None,
+        }
     };
-    import_single_markdown(store_root, source, &target, &opts, prompter, report)
+    import_single_markdown(store_root, source, &target, &opts, true, prompter, report)
 }
 
 fn import_skill_file(
@@ -624,9 +646,7 @@ fn import_skill_file(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let store_root = paths.store_root().as_path();
-    let default_dir = store_root.join("skills").join(skill_name);
-    let target_dir = resolve_store_skill_dir(paths, store_root, source.path, harness, skill_name)?
-        .unwrap_or_else(|| default_dir.clone());
+    let target_dir = resolve_store_skill_dir(paths, store_root, source.path, harness, skill_name)?;
     import_single_skill_file(
         source,
         skill_name,
@@ -660,21 +680,53 @@ fn resolve_store_rule_target(
     harness: Harness,
     file_name: &str,
 ) -> Result<Option<PathBuf>, ImportError> {
-    if let Some(source) = manifest_source(paths, native_path)?
-        && source.starts_with("rules/")
-    {
-        return Ok(Some(store_root.join(source)));
-    }
+    let manifest_source = manifest_source(paths, native_path)?;
     let store = load_markdown_store(&StoreRoot::new(store_root.to_path_buf()))?;
-    Ok(store
+    let matches: Vec<_> = store
         .rules
         .iter()
-        .find(|rule| {
+        .filter(|rule| {
             !rule.is_root
                 && rule.doc.routing.matches_harness(harness.as_str())
                 && rule.native_file_name() == file_name
         })
-        .map(|rule| store_root.join("rules").join(&rule.file_name)))
+        .collect();
+    if let Some(source) = manifest_source
+        .as_deref()
+        .filter(|source| source.starts_with("rules/"))
+        && let Some(rule) = matches
+            .iter()
+            .find(|rule| rule.store_path.as_str() == source)
+    {
+        return Ok(Some(store_root.join(rule.store_path.as_str())));
+    }
+    if let Some(rule) = matches.first() {
+        return Ok(Some(store_root.join(rule.store_path.as_str())));
+    }
+    if let Some(source) = manifest_source
+        .as_deref()
+        .filter(|source| source.starts_with("rules/"))
+        && let Some(rule) = store
+            .rules
+            .iter()
+            .find(|rule| rule.store_path.as_str() == source)
+        && !rule.is_root
+        && rule.doc.routing.matches_harness(harness.as_str())
+    {
+        return Ok(Some(store_root.join(rule.store_path.as_str())));
+    }
+    Ok(None)
+}
+
+fn store_skill_dir_from_source(store_root: &Path, source: &str) -> Option<PathBuf> {
+    let mut components = Path::new(source).components();
+    if components.next()?.as_os_str() != "skills" {
+        return None;
+    }
+    let std::path::Component::Normal(name) = components.next()? else {
+        return None;
+    };
+    Some(store_root.join("skills").join(name))
 }
 
 pub(crate) fn resolve_store_skill_dir(
@@ -683,23 +735,51 @@ pub(crate) fn resolve_store_skill_dir(
     native_path: &Path,
     harness: Harness,
     skill_name: &str,
-) -> Result<Option<PathBuf>, ImportError> {
-    if let Some(source) = manifest_source(paths, native_path)?
-        && source.starts_with("skills/")
-        && let Some(parent) = Path::new(&source).parent()
-    {
-        return Ok(Some(store_root.join(parent)));
-    }
+) -> Result<PathBuf, ImportError> {
+    let default_dir = store_root.join("skills").join(skill_name);
+    let manifest_source = manifest_source(paths, native_path)?;
     let store = load_markdown_store(&StoreRoot::new(store_root.to_path_buf()))?;
-    Ok(store
+    let matches: Vec<_> = store
         .skills
         .iter()
-        .find(|skill| {
+        .filter(|skill| {
             skill.native_name() == skill_name
                 && skill.doc.routing.matches_harness(harness.as_str())
                 && (harness != Harness::Agy || skill.agy_generate_included())
         })
-        .map(|skill| store_root.join("skills").join(&skill.name)))
+        .collect();
+    let manifest_dir = manifest_source
+        .as_deref()
+        .filter(|source| source.starts_with("skills/"))
+        .and_then(|source| store_skill_dir_from_source(store_root, source));
+    if let Some(dir) = &manifest_dir
+        && matches
+            .iter()
+            .any(|skill| store_root.join("skills").join(&skill.name) == *dir)
+    {
+        return Ok(dir.clone());
+    }
+    if let Some(skill) = matches.first() {
+        return Ok(store_root.join("skills").join(&skill.name));
+    }
+    if let Some(dir) = manifest_dir
+        && let Some(name) = dir.file_name().and_then(|name| name.to_str())
+        && let Some(skill) = store.skills.iter().find(|skill| skill.name == name)
+        && skill.doc.routing.matches_harness(harness.as_str())
+        && (harness != Harness::Agy || skill.agy_generate_included())
+    {
+        return Ok(dir);
+    }
+    Ok(if default_dir.is_dir() {
+        store_root
+            .join("skills")
+            .join(markdown::disambiguate_store_name(
+                skill_name,
+                harness.as_str(),
+            ))
+    } else {
+        default_dir
+    })
 }
 
 fn import_single_markdown(
@@ -707,11 +787,17 @@ fn import_single_markdown(
     source: ImportSource<'_>,
     dest_path: &Path,
     opts: &MarkdownImportOptions,
+    preserve_routing: bool,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let raw = sanitize_markdown_secrets(source.path, source.text()?, prompter, report)?;
     let converted = convert_markdown_for_store(&raw, opts)?;
+    let converted = if preserve_routing {
+        markdown::preserve_existing_routing(&converted, dest_path)?
+    } else {
+        converted
+    };
     write_store_file(
         store_root,
         dest_path,
@@ -757,6 +843,7 @@ fn import_unclassified_markdown(
             force_harness_tag: None,
             native_name: None,
         },
+        false,
         prompter,
         report,
     )

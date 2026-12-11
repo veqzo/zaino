@@ -2440,3 +2440,136 @@ async fn config_import_file_routes_agy_variant_to_the_disambiguated_store_entry(
 
     harness.handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn config_import_file_reimports_a_generated_skill_support_file_without_nesting() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let claude_skill = harness.tmp.path().join(".claude/skills/foo/SKILL.md");
+    let agy_skill = harness
+        .tmp
+        .path()
+        .join(".gemini/config/skills/foo/SKILL.md");
+    let support = harness
+        .tmp
+        .path()
+        .join(".gemini/config/skills/foo/scripts/run.sh");
+    std::fs::create_dir_all(claude_skill.parent().expect("parent")).expect("mkdir Claude skill");
+    std::fs::create_dir_all(agy_skill.parent().expect("parent")).expect("mkdir agy skill");
+    std::fs::create_dir_all(support.parent().expect("parent")).expect("mkdir skill dirs");
+    std::fs::write(&claude_skill, "---\nname: foo\n---\n\n# Claude Foo\n")
+        .expect("write Claude skill");
+    std::fs::write(&agy_skill, "---\nname: foo\n---\n\n# Agy Foo\n").expect("write agy skill");
+    std::fs::write(&support, "#!/bin/sh\necho original\n").expect("write support file");
+
+    let mut prompter = zaino_daemon::NonInteractiveSecretPrompter;
+    zaino_daemon::run_import(&harness.paths, &mut prompter).expect("seed store");
+    let machine = MachineName::new("ws-test").expect("machine");
+    zaino_daemon::run_generate_with_options(
+        &harness.paths,
+        &machine,
+        &zaino_daemon::GenerateOptions {
+            overwrite: vec![claude_skill.clone(), agy_skill.clone(), support.clone()],
+        },
+    )
+    .expect("generate");
+
+    std::fs::write(&support, "#!/bin/sh\necho updated\n").expect("edit support file");
+
+    let imported = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": support.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["skills/foo-agy/scripts/run.sh"]
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        imported["result"]["store_path"],
+        "skills/foo-agy/scripts/run.sh"
+    );
+
+    let store = harness.paths.store_root().as_path();
+    assert_eq!(
+        std::fs::read_to_string(store.join("skills/foo-agy/scripts/run.sh"))
+            .expect("read Store support file"),
+        "#!/bin/sh\necho updated\n"
+    );
+    assert!(
+        !store.join("skills/foo-agy/scripts/scripts/run.sh").exists(),
+        "re-import must not append the relative path twice"
+    );
+    assert!(
+        !store.join("skills/foo/scripts/run.sh").exists(),
+        "re-import must not write the agy support file into the Claude skill"
+    );
+    zaino_config::load_store(harness.paths.store_root()).expect("store still loads");
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_reports_store_load_errors_and_leaves_the_store_untouched() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::create_dir_all(store.join("rules")).expect("mkdir rules");
+    std::fs::write(
+        store.join("rules/broken.md"),
+        "---\nnative_name: \"a/b\"\n---\n\n# Broken\n",
+    )
+    .expect("write invalid rule");
+
+    let store_skill = store.join("skills/demo/SKILL.md");
+    std::fs::create_dir_all(store_skill.parent().expect("parent")).expect("mkdir store skill");
+    std::fs::write(&store_skill, "---\nname: demo\n---\n\n# Original\n")
+        .expect("write store skill");
+    let before = std::fs::read_to_string(&store_skill).expect("read store skill before");
+
+    let native_skill = harness.tmp.path().join(".claude/skills/demo/SKILL.md");
+    std::fs::create_dir_all(native_skill.parent().expect("parent")).expect("mkdir native skill");
+    std::fs::write(&native_skill, "---\nname: demo\n---\n\n# Updated\n")
+        .expect("write native skill");
+
+    let response = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": native_skill.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["skills/demo/SKILL.md"]
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(response["error"]["code"], DOMAIN_ERROR);
+    let message = response["error"]["message"]
+        .as_str()
+        .expect("error message");
+    assert!(
+        message.contains("Store must load"),
+        "error must say the Store must load: {message}"
+    );
+    assert!(
+        message.contains("rules/broken.md"),
+        "error must name the bad Store file: {message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store_skill).expect("read store skill after"),
+        before,
+        "a Store load error must leave the Claude skill untouched"
+    );
+
+    harness.handle.shutdown().await;
+}

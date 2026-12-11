@@ -13,7 +13,7 @@ use zaino_daemon::{
     ENV_MACHINE, ENV_STORE_DIR, EffectiveConfigRequest, GenerateOptions, ImportError, ItemSource,
     LoadTiming, McpProbeTarget, McpProber, PathOverrides, SecretCandidate, SecretDecision,
     SecretPrompter, TerminalSecretPrompter, evaluate_effective_config, import_path,
-    run_generate_with_options, run_import,
+    run_generate_with_options, run_import, run_import_with_options,
 };
 use zaino_harness::Harness;
 
@@ -1132,6 +1132,312 @@ fn single_file_import_prefers_the_manifest_store_source_for_a_variant() {
             .expect("native_name")
             .as_deref(),
         Some("coding-style")
+    );
+    load_store(paths.store_root()).expect("store still loads");
+}
+
+#[test]
+fn reimporting_a_generated_skill_support_file_updates_the_existing_store_file() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    let store = tmp.path().join("store");
+    let config_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&config_dir).expect("mkdir config");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let native_skill = cc.join("skills/foo/SKILL.md");
+    let native_support = cc.join("skills/foo/scripts/run.sh");
+    write_fixture(&native_skill, "---\nname: foo\n---\n\n# Foo\n");
+    write_fixture(&native_support, "#!/bin/sh\necho original\n");
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        claude_config_dir: Some(cc.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(config_dir),
+        data_dir: Some(data_dir),
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    run_import(&paths, &mut prompter).expect("seed store");
+    let machine = zaino_config::MachineName::new("workstation").expect("machine");
+    run_generate_with_options(
+        &paths,
+        &machine,
+        &GenerateOptions {
+            overwrite: vec![native_skill.clone(), native_support.clone()],
+        },
+    )
+    .expect("generate");
+
+    write_fixture(&native_support, "#!/bin/sh\necho updated\n");
+    import_path(&paths, &native_support, &mut prompter).expect("re-import support file");
+
+    assert_eq!(
+        fs::read_to_string(store.join("skills/foo/scripts/run.sh")).expect("read Store support"),
+        "#!/bin/sh\necho updated\n",
+        "re-import must update the Store support file in place"
+    );
+    assert!(
+        !store.join("skills/foo/scripts/scripts/run.sh").exists(),
+        "re-import must not append the relative path twice"
+    );
+    load_store(paths.store_root()).expect("store still loads");
+}
+
+#[test]
+fn stale_manifest_does_not_override_the_store_variant_on_single_file_import() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    write_fixture(&cc.join("rules/coding-style.md"), "# Shared style\n");
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        claude_config_dir: Some(cc.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    run_import(&paths, &mut prompter).expect("seed shared rule");
+    let machine = zaino_config::MachineName::new("workstation").expect("machine");
+    let native_claude = cc.join("rules/coding-style.md");
+    let native_agy = home.join(".gemini/config/rules/coding-style.md");
+    run_generate_with_options(
+        &paths,
+        &machine,
+        &GenerateOptions {
+            overwrite: vec![native_claude.clone(), native_agy.clone()],
+        },
+    )
+    .expect("generate");
+
+    // The native files now differ, so a full import splits the shared rule.
+    write_fixture(
+        &native_agy,
+        "---\ntrigger: always_on\n---\n\n# Agy differs\n",
+    );
+    run_import_with_options(&paths, true, &mut prompter).expect("split shared rule");
+
+    let claude_path = store.join("rules/coding-style.md");
+    let agy_path = store.join("rules/coding-style-agy.md");
+    let claude_before = fs::read_to_string(&claude_path).expect("read Claude rule before");
+    let claude_before_doc =
+        parse_markdown_document(&claude_before).expect("parse Claude rule before");
+    assert_eq!(
+        claude_before_doc.routing.harnesses.as_deref(),
+        Some(&["claude".to_owned()][..]),
+        "full import must tag the Claude side: {claude_before}"
+    );
+
+    write_fixture(
+        &native_agy,
+        "---\ntrigger: always_on\n---\n\n# Updated through stale manifest\n",
+    );
+    import_path(&paths, &native_agy, &mut prompter).expect("single-file agy import");
+
+    let agy_after = fs::read_to_string(&agy_path).expect("read agy rule after");
+    assert!(agy_after.contains("Updated through stale manifest"));
+    assert_eq!(
+        fs::read_to_string(&claude_path).expect("read Claude rule after"),
+        claude_before,
+        "a stale manifest source must not overwrite the Claude rule"
+    );
+    load_store(paths.store_root()).expect("store still loads");
+}
+
+#[test]
+fn single_file_import_creates_variants_instead_of_overwriting_other_harness_items() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+
+    let claude_rule = store.join("rules/shared.md");
+    let claude_skill = store.join("skills/shared/SKILL.md");
+    write_fixture(
+        &claude_rule,
+        "---\nharnesses: [claude]\n---\n\n# Claude rule\n",
+    );
+    write_fixture(
+        &claude_skill,
+        "---\nname: shared\nharnesses: [claude]\n---\n\n# Claude skill\n",
+    );
+    let claude_rule_before = fs::read_to_string(&claude_rule).expect("read Claude rule");
+    let claude_skill_before = fs::read_to_string(&claude_skill).expect("read Claude skill");
+
+    let native_rule = home.join(".gemini/config/rules/shared.md");
+    let native_skill = home.join(".gemini/config/skills/shared/SKILL.md");
+    write_fixture(&native_rule, "---\ntrigger: always_on\n---\n\n# Agy rule\n");
+    write_fixture(
+        &native_skill,
+        "---\nname: shared\ndescription: Agy skill\n---\n\n# Agy skill\n",
+    );
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    import_path(&paths, &native_rule, &mut prompter).expect("import agy rule");
+    import_path(&paths, &native_skill, &mut prompter).expect("import agy skill");
+
+    assert_eq!(
+        fs::read_to_string(&claude_rule).expect("read Claude rule after"),
+        claude_rule_before,
+        "agy single-file import must not overwrite the Claude-only rule"
+    );
+    let agy_rule_raw =
+        fs::read_to_string(store.join("rules/shared-agy.md")).expect("read agy rule variant");
+    let agy_rule = parse_markdown_document(&agy_rule_raw).expect("parse agy rule variant");
+    assert!(agy_rule.body.contains("Agy rule"));
+    assert_eq!(
+        agy_rule.routing.harnesses.as_deref(),
+        Some(&["agy".to_owned()][..])
+    );
+    assert_eq!(
+        agy_rule
+            .frontmatter
+            .get_native_name()
+            .expect("native_name")
+            .as_deref(),
+        Some("shared")
+    );
+
+    assert_eq!(
+        fs::read_to_string(&claude_skill).expect("read Claude skill after"),
+        claude_skill_before,
+        "agy single-file import must not overwrite the Claude-only skill"
+    );
+    let agy_skill_raw = fs::read_to_string(store.join("skills/shared-agy/SKILL.md"))
+        .expect("read agy skill variant");
+    let agy_skill = parse_markdown_document(&agy_skill_raw).expect("parse agy skill variant");
+    assert!(agy_skill.body.contains("Agy skill"));
+    assert_eq!(
+        agy_skill.routing.harnesses.as_deref(),
+        Some(&["agy".to_owned()][..])
+    );
+    assert_eq!(
+        agy_skill
+            .frontmatter
+            .get_native_name()
+            .expect("native_name")
+            .as_deref(),
+        Some("shared")
+    );
+    load_store(paths.store_root()).expect("store still loads");
+}
+
+#[test]
+fn single_file_reimport_preserves_existing_roles_and_machines() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+
+    write_fixture(
+        &store.join("rules/shared.md"),
+        "---\nharnesses: [claude]\n---\n\n# Claude rule\n",
+    );
+    write_fixture(
+        &store.join("rules/shared-agy.md"),
+        "---\nharnesses: [agy]\nroles: [ops]\nmachines: [workstation]\nnative_name: shared\n---\n\n# Old agy rule\n",
+    );
+    write_fixture(
+        &store.join("skills/shared/SKILL.md"),
+        "---\nname: shared\nharnesses: [claude]\n---\n\n# Claude skill\n",
+    );
+    write_fixture(
+        &store.join("skills/shared-agy/SKILL.md"),
+        "---\nname: shared\nharnesses: [agy]\nroles: [ops]\nmachines: [workstation]\nnative_name: shared\n---\n\n# Old agy skill\n",
+    );
+
+    let native_rule = home.join(".gemini/config/rules/shared.md");
+    let native_skill = home.join(".gemini/config/skills/shared/SKILL.md");
+    write_fixture(
+        &native_rule,
+        "---\ntrigger: always_on\n---\n\n# Updated agy rule\n",
+    );
+    write_fixture(
+        &native_skill,
+        "---\nname: shared\ndescription: Updated agy skill\n---\n\n# Updated agy skill\n",
+    );
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    import_path(&paths, &native_rule, &mut prompter).expect("re-import agy rule");
+    import_path(&paths, &native_skill, &mut prompter).expect("re-import agy skill");
+
+    let rule_raw = fs::read_to_string(store.join("rules/shared-agy.md")).expect("read agy rule");
+    let rule = parse_markdown_document(&rule_raw).expect("parse agy rule");
+    assert!(rule.body.contains("Updated agy rule"));
+    assert_eq!(
+        rule.routing.harnesses.as_deref(),
+        Some(&["agy".to_owned()][..])
+    );
+    assert_eq!(rule.routing.roles.as_deref(), Some(&["ops".to_owned()][..]));
+    assert_eq!(
+        rule.routing.machines.as_deref(),
+        Some(&["workstation".to_owned()][..])
+    );
+    assert_eq!(
+        rule.frontmatter
+            .get_native_name()
+            .expect("native_name")
+            .as_deref(),
+        Some("shared")
+    );
+
+    let skill_raw =
+        fs::read_to_string(store.join("skills/shared-agy/SKILL.md")).expect("read agy skill");
+    let skill = parse_markdown_document(&skill_raw).expect("parse agy skill");
+    assert!(skill.body.contains("Updated agy skill"));
+    assert_eq!(
+        skill.routing.harnesses.as_deref(),
+        Some(&["agy".to_owned()][..])
+    );
+    assert_eq!(
+        skill.routing.roles.as_deref(),
+        Some(&["ops".to_owned()][..])
+    );
+    assert_eq!(
+        skill.routing.machines.as_deref(),
+        Some(&["workstation".to_owned()][..])
+    );
+    assert_eq!(
+        skill
+            .frontmatter
+            .get_native_name()
+            .expect("native_name")
+            .as_deref(),
+        Some("shared")
     );
     load_store(paths.store_root()).expect("store still loads");
 }

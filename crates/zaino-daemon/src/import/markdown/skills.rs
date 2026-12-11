@@ -59,7 +59,9 @@ pub(super) fn import_skills(
                 write_skill_dir(
                     a_dir,
                     &a_files,
-                    &store_root.join("skills").join(format!("{name}-agy")),
+                    &store_root
+                        .join("skills")
+                        .join(super::disambiguate_store_name(name, "agy")),
                     Some(Harness::Agy),
                     Some(name),
                     overwrite,
@@ -157,16 +159,19 @@ pub(in super::super) fn import_single_skill_file(
     let target = store_dir.join(rel_path);
     if rel_path == Path::new("SKILL.md") {
         let raw = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?;
-        let converted = convert_markdown_for_store(
-            &raw,
-            &MarkdownImportOptions {
+        let opts = if variant {
+            super::variant_markdown_options(skill_name, harness)
+        } else {
+            MarkdownImportOptions {
                 harness,
                 is_root: false,
                 tag_claude_only: false,
-                force_harness_tag: variant.then_some(harness),
-                native_name: variant.then(|| skill_name.to_owned()),
-            },
-        )?;
+                force_harness_tag: None,
+                native_name: None,
+            }
+        };
+        let converted = convert_markdown_for_store(&raw, &opts)?;
+        let converted = super::preserve_existing_routing(&converted, &target)?;
         write_store_file(
             store_root,
             &target,

@@ -201,7 +201,7 @@ fn detect_drift_with_manifest(
         }
     }
 
-    let native_files = collect_existing_native_files(paths.home_dir())?;
+    let native_files = collect_existing_native_files(paths)?;
     for native_path in native_files {
         let is_tracked_lexical = manifest.is_some_and(|m| {
             m.entries
@@ -218,7 +218,8 @@ fn detect_drift_with_manifest(
         }
         let canonical_home = canonicalize_if_exists(paths.home_dir())?
             .unwrap_or_else(|| paths.home_dir().to_path_buf());
-        let harness = classify_native_path(&canonical_home, &native_path)
+        let canonical_claude = canonical_claude_paths(paths)?;
+        let harness = classify_native_path(&canonical_home, &canonical_claude, &native_path)
             .map(|kind| harness_for_kind(&kind).to_owned());
         report.unmanaged.push(NativeFileStatus {
             path: native_path,
@@ -309,7 +310,8 @@ pub(crate) fn one_to_one_store_path(
     };
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
-    let Some(kind) = classify_native_path(&canonical_home, native_path) else {
+    let canonical_claude = canonical_claude_paths(paths)?;
+    let Some(kind) = classify_native_path(&canonical_home, &canonical_claude, native_path) else {
         return Ok(None);
     };
     let Some(expected) = one_to_one_destination(&kind) else {
@@ -580,8 +582,9 @@ pub(crate) fn record_adopted_path(
     let matched_key = find_manifest_key(&manifest, abs_path)?;
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
-    let kind = classify_native_path(&canonical_home, abs_path);
-    let partial_targets = allowed_partial_json_targets(paths.home_dir());
+    let canonical_claude = canonical_claude_paths(paths)?;
+    let kind = classify_native_path(&canonical_home, &canonical_claude, abs_path);
+    let partial_targets = allowed_partial_json_targets(paths.home_dir(), &paths.claude_paths());
     let default_key = dunce::simplified(abs_path);
     let is_partial = partial_targets.iter().any(|target| {
         paths_lexically_equal(target, abs_path)
@@ -994,14 +997,23 @@ impl From<GenerateError> for DriftError {
     }
 }
 
-fn collect_existing_native_files(home_dir: &Path) -> Result<Vec<PathBuf>, DriftError> {
+fn canonical_claude_paths(paths: &DaemonPaths) -> Result<zaino_harness::ClaudePaths, DriftError> {
+    let root_dir = canonicalize_if_exists(paths.claude_root())?
+        .unwrap_or_else(|| paths.claude_root().to_path_buf());
+    let mcp_config_path = canonicalize_if_exists(paths.claude_json_path())?
+        .unwrap_or_else(|| paths.claude_json_path().to_path_buf());
+    Ok(zaino_harness::ClaudePaths::new(root_dir, mcp_config_path))
+}
+
+fn collect_existing_native_files(paths: &DaemonPaths) -> Result<Vec<PathBuf>, DriftError> {
+    let claude = paths.claude_paths();
     let mut out = Vec::new();
-    for candidate in native_scan_files(home_dir) {
+    for candidate in native_scan_files(paths.home_dir(), &claude) {
         if path_exists_on_disk(&candidate)? {
             out.push(candidate);
         }
     }
-    for dir in native_scan_dirs(home_dir) {
+    for dir in native_scan_dirs(paths.home_dir(), &claude) {
         collect_files_recursive(&dir, &mut out)?;
     }
     out.sort();

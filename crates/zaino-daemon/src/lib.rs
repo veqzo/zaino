@@ -38,7 +38,7 @@ pub use package::{
 };
 pub use paths::{
     DEFAULT_DAEMON_PORT, DaemonPathError, DaemonPaths, ENV_BIND, ENV_CONFIG_DIR, ENV_DATA_DIR,
-    ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, PathOverrides,
+    ENV_CLAUDE_CONFIG_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, PathOverrides,
 };
 pub use server::{
     ServeConfig, ServeHandle, ServerError, resolve_bind_addr, run_serve, start_server,

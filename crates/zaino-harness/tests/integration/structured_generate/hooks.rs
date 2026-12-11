@@ -56,6 +56,7 @@ fn claude_script_hooks_use_exec_form_without_shell_quoting_across_platforms() {
     secrets.insert_env("DANGEROUS".to_owned(), dangerous.to_owned());
 
     for platform in [TargetPlatform::Windows, TargetPlatform::Unix] {
+        let claude_paths = zaino_harness::ClaudePaths::from_home(home);
         let plan = plan_harness_generation(
             Harness::Claude,
             &GenerationContext {
@@ -63,6 +64,7 @@ fn claude_script_hooks_use_exec_form_without_shell_quoting_across_platforms() {
                 store_root: &store_root,
                 machine: &ws,
                 home_dir: home,
+                claude_paths: &claude_paths,
                 secrets: &secrets,
                 platform,
             },
@@ -142,6 +144,7 @@ fn agy_windows_script_hooks_forward_exit_code_while_inline_stays_verbatim() {
     let store = load_store(&store_root).expect("load store");
     let ws = MachineName::new("workstation").expect("valid machine");
     let secrets = SecretMap::new();
+    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
     let plan = plan_harness_generation(
         Harness::Agy,
         &GenerationContext {
@@ -149,6 +152,7 @@ fn agy_windows_script_hooks_forward_exit_code_while_inline_stays_verbatim() {
             store_root: &store_root,
             machine: &ws,
             home_dir: home,
+            claude_paths: &claude_paths,
             secrets: &secrets,
             platform: TargetPlatform::Windows,
         },
@@ -267,11 +271,13 @@ fn resolves_script_hook_interpreters_by_extension_and_rejects_unknown_without_ru
     let secrets = SecretMap::new();
 
     for platform in [TargetPlatform::Windows, TargetPlatform::Unix] {
+        let claude_paths = zaino_harness::ClaudePaths::from_home(home);
         let plan = plan_generation(&GenerationContext {
             store: &store,
             store_root: &store_root,
             machine: &ws,
             home_dir: home,
+            claude_paths: &claude_paths,
             secrets: &secrets,
             platform,
         })
@@ -360,6 +366,7 @@ fn resolves_script_hook_interpreters_by_extension_and_rejects_unknown_without_ru
         let bad_store = load_store(&store_root).expect("load store with bad hook");
         for platform in [TargetPlatform::Windows, TargetPlatform::Unix] {
             for harness in [Harness::Claude, Harness::Agy] {
+                let claude_paths = zaino_harness::ClaudePaths::from_home(home);
                 let err = plan_harness_generation(
                     harness,
                     &GenerationContext {
@@ -367,6 +374,7 @@ fn resolves_script_hook_interpreters_by_extension_and_rejects_unknown_without_ru
                         store_root: &store_root,
                         machine: &ws,
                         home_dir: home,
+                        claude_paths: &claude_paths,
                         secrets: &secrets,
                         platform,
                     },

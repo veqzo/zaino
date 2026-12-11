@@ -66,12 +66,13 @@ fn default_true() -> bool {
 
 pub(super) fn import_all_mcp(
     home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let claude_path = home_dir.join(".claude.json");
+    let claude_path = claude.mcp_config_path.clone();
     let agy_path = home_dir
         .join(".gemini")
         .join("config")

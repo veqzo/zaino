@@ -339,8 +339,9 @@ pub fn run_import_with_options(
         OverwriteMode::SkipConflicts
     };
 
-    import_all_markdown(home_dir, store_root, overwrite, prompter, &mut report)?;
-    import_all_structured(home_dir, store_root, overwrite, prompter, &mut report)?;
+    let claude_paths = paths.claude_paths();
+    import_all_markdown(home_dir, &claude_paths, store_root, overwrite, prompter, &mut report)?;
+    import_all_structured(home_dir, &claude_paths, store_root, overwrite, prompter, &mut report)?;
 
     Ok(report)
 }
@@ -381,8 +382,9 @@ pub fn import_path(
         init_store(paths.store_root())?;
         let canonical_home =
             fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
+        let canonical_claude = paths.canonical_claude_paths();
         if matches!(
-            classify_native_path(&canonical_home, &abs_path),
+            classify_native_path(&canonical_home, &canonical_claude, &abs_path),
             Some(NativeTargetKind::ClaudeSkill { .. } | NativeTargetKind::AgySkill { .. })
         ) {
             return Ok(ImportReport {
@@ -417,9 +419,10 @@ pub(crate) fn import_path_with_source(
     let store_root = paths.store_root().as_path();
     let canonical_home =
         fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
+    let canonical_claude = paths.canonical_claude_paths();
     let mut report = ImportReport::default();
 
-    match classify_native_path(&canonical_home, source.path) {
+    match classify_native_path(&canonical_home, &canonical_claude, source.path) {
         Some(NativeTargetKind::ClaudeRootRule) => {
             import_single_markdown(
                 store_root,

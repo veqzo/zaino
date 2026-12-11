@@ -237,6 +237,7 @@ pub fn evaluate_effective_config(
         Some(discover_project_items(
             request.dir,
             paths.home_dir(),
+            paths.claude_root(),
             request.harness,
             manifest.as_ref(),
             &mut cache,
@@ -289,7 +290,7 @@ pub fn evaluate_effective_config(
             LoadTiming::AtStart
         };
         let native_path = native_rule_path(
-            paths.home_dir(),
+            paths,
             request.harness,
             rule.is_root,
             &rule.file_name,
@@ -380,7 +381,7 @@ pub fn evaluate_effective_config(
         };
         let overridden =
             project_skills.contains(&skill.name) || project_skills.contains(&display_name);
-        let native_path = native_skill_path(paths.home_dir(), request.harness, &skill.name);
+        let native_path = native_skill_path(paths, request.harness, &skill.name);
         let drifted = role_entry.is_none() && is_file_drifted(manifest.as_ref(), &native_path);
         let source = ItemSource::Zaino {
             store_path: skill.store_path.clone(),
@@ -431,7 +432,7 @@ pub fn evaluate_effective_config(
         .store_path
         .unwrap_or_else(|| format!("builtin:{policy_id}"));
     let native_policy_path = match request.harness {
-        Harness::Claude => paths.home_dir().join(".claude").join("settings.json"),
+        Harness::Claude => paths.claude_root().join("settings.json"),
         Harness::Agy => paths
             .home_dir()
             .join(".gemini")
@@ -465,7 +466,7 @@ pub fn evaluate_effective_config(
             continue;
         }
         let native_hooks_path = match request.harness {
-            Harness::Claude => paths.home_dir().join(".claude").join("settings.json"),
+            Harness::Claude => paths.claude_root().join("settings.json"),
             Harness::Agy => paths
                 .home_dir()
                 .join(".gemini")
@@ -506,7 +507,7 @@ pub fn evaluate_effective_config(
         }
         let overridden = project_mcp.contains(&mcp.name);
         let native_mcp_path = match request.harness {
-            Harness::Claude => paths.home_dir().join(".claude.json"),
+            Harness::Claude => paths.claude_json_path().to_path_buf(),
             Harness::Agy => paths
                 .home_dir()
                 .join(".gemini")
@@ -547,6 +548,7 @@ pub fn evaluate_effective_config(
     // 6. Unmanaged native items
     rows.extend(discover_unmanaged_items(
         paths.home_dir(),
+        &paths.claude_paths(),
         request.harness,
         manifest.as_ref(),
         &mut cache,
@@ -804,10 +806,15 @@ fn load_optional_secrets(paths: &DaemonPaths) -> SecretMap {
     secrets
 }
 
-fn native_rule_path(home_dir: &Path, harness: Harness, is_root: bool, file_name: &str) -> PathBuf {
+fn native_rule_path(
+    paths: &DaemonPaths,
+    harness: Harness,
+    is_root: bool,
+    file_name: &str,
+) -> PathBuf {
     match harness {
         Harness::Claude => {
-            let root = home_dir.join(".claude");
+            let root = paths.claude_root();
             if is_root {
                 root.join("CLAUDE.md")
             } else {
@@ -815,7 +822,7 @@ fn native_rule_path(home_dir: &Path, harness: Harness, is_root: bool, file_name:
             }
         }
         Harness::Agy => {
-            let root = home_dir.join(".gemini").join("config");
+            let root = paths.home_dir().join(".gemini").join("config");
             if is_root {
                 root.join("AGENTS.md")
             } else {
@@ -825,14 +832,15 @@ fn native_rule_path(home_dir: &Path, harness: Harness, is_root: bool, file_name:
     }
 }
 
-fn native_skill_path(home_dir: &Path, harness: Harness, skill_name: &str) -> PathBuf {
+fn native_skill_path(paths: &DaemonPaths, harness: Harness, skill_name: &str) -> PathBuf {
     match harness {
-        Harness::Claude => home_dir
-            .join(".claude")
+        Harness::Claude => paths
+            .claude_root()
             .join("skills")
             .join(skill_name)
             .join("SKILL.md"),
-        Harness::Agy => home_dir
+        Harness::Agy => paths
+            .home_dir()
             .join(".gemini")
             .join("config")
             .join("skills")

@@ -224,6 +224,7 @@ fn circular_link_at_stale_target_propagates_canonicalize_error() {
         store_dir: Some(tmp.path().join(".zaino")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     })
     .expect("resolve paths");
     let store = paths.store_root();

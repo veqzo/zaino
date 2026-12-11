@@ -11,6 +11,7 @@ fn isolated_paths(tmp: &TempDir) -> Result<DaemonPaths, DaemonPathError> {
         store_dir: Some(tmp.path().join("store")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     })
 }
 

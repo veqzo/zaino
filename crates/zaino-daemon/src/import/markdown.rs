@@ -33,27 +33,29 @@ pub(super) enum KeyArmorKind {
 
 pub(super) fn import_all_markdown(
     home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    import_root_rules(home_dir, store_root, overwrite, prompter, report)?;
-    import_topic_rules(home_dir, store_root, overwrite, prompter, report)?;
-    import_skills(home_dir, store_root, overwrite, prompter, report)?;
-    import_claude_commands(home_dir, store_root, overwrite, prompter, report)?;
-    import_claude_agents(home_dir, store_root, overwrite, prompter, report)?;
+    import_root_rules(home_dir, claude, store_root, overwrite, prompter, report)?;
+    import_topic_rules(home_dir, claude, store_root, overwrite, prompter, report)?;
+    import_skills(home_dir, claude, store_root, overwrite, prompter, report)?;
+    import_claude_commands(claude, store_root, overwrite, prompter, report)?;
+    import_claude_agents(claude, store_root, overwrite, prompter, report)?;
     Ok(())
 }
 
 fn import_root_rules(
     home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let claude_path = home_dir.join(".claude").join("CLAUDE.md");
+    let claude_path = claude.root_dir.join("CLAUDE.md");
     let agy_path = home_dir.join(".gemini").join("config").join("AGENTS.md");
 
     let claude_raw = if claude_path.is_file() {
@@ -185,12 +187,13 @@ fn import_root_rules(
 
 fn import_topic_rules(
     home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let claude_dir = home_dir.join(".claude").join("rules");
+    let claude_dir = claude.root_dir.join("rules");
     let agy_dir = home_dir.join(".gemini").join("config").join("rules");
 
     let claude_files = collect_md_files(&claude_dir)?;
@@ -303,13 +306,13 @@ fn import_topic_rules(
 }
 
 fn import_claude_commands(
-    home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let dir = home_dir.join(".claude").join("commands");
+    let dir = claude.root_dir.join("commands");
     for (name, path) in collect_md_files(&dir)? {
         let Some(raw_text) = read_markdown_utf8(&path, report)? else {
             continue;
@@ -337,13 +340,13 @@ fn import_claude_commands(
 }
 
 fn import_claude_agents(
-    home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let dir = home_dir.join(".claude").join("agents");
+    let dir = claude.root_dir.join("agents");
     for (name, path) in collect_md_files(&dir)? {
         let Some(raw_text) = read_markdown_utf8(&path, report)? else {
             continue;

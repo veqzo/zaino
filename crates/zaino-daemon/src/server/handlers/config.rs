@@ -290,7 +290,8 @@ fn adopt_into_store(
     })?;
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let classified = classify_native_path(&canonical_home, &source);
+    let canonical_claude = paths.canonical_claude_paths();
+    let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
     let preview = preview_import(paths, &source, classified.as_ref())?;
     let preview_destination = preview.paths.store_root().as_path().join(&rel);
     if !preview
@@ -486,6 +487,8 @@ fn preview_import(
         store_dir: Some(dir.path().join("store")),
         config_dir: Some(dir.path().join("config")),
         data_dir: Some(dir.path().join("data")),
+        claude_config_dir: (paths.claude_root() != paths.home_dir().join(".claude"))
+            .then(|| paths.claude_root().to_path_buf()),
     })
     .map_err(|err| {
         JsonRpcError::domain_error(format!("failed to prepare import preview: {err}"))
@@ -664,7 +667,8 @@ fn import_file_into_store(
     }
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let classified = classify_native_path(&canonical_home, &source);
+    let canonical_claude = paths.canonical_claude_paths();
+    let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
 
     // Import into a throwaway copy of the relevant Store state first. This rejects unsupported
     // sources, reveals the daemon-chosen destinations, and detects differing existing files
@@ -1127,6 +1131,7 @@ mod tests {
             store_dir: Some(tmp.path().join("store")),
             config_dir: Some(tmp.path().join("config")),
             data_dir: Some(tmp.path().join("data")),
+            ..PathOverrides::default()
         })?;
         zaino_config::init_store(paths.store_root())?;
         let store = paths.store_root().as_path();
@@ -1139,8 +1144,9 @@ mod tests {
             r#"{"mcpServers":{"from-preview":{"command":"preview-bin"}}}"#,
         )?;
         let canonical_home = std::fs::canonicalize(paths.home_dir())?;
+        let canonical_claude = paths.canonical_claude_paths();
         let source = std::fs::canonicalize(&source)?;
-        let classified = classify_native_path(&canonical_home, &source);
+        let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
         assert!(matches!(
             classified,
             Some(NativeTargetKind::ClaudeMcpConfig)
@@ -1177,13 +1183,15 @@ mod tests {
             store_dir: Some(tmp.path().join("store")),
             config_dir: Some(tmp.path().join("config")),
             data_dir: Some(tmp.path().join("data")),
+            ..PathOverrides::default()
         })?;
         let source = tmp.path().join("oversized.sh");
         let oversized = usize::try_from(MAX_STORE_FILE_BYTES + 1)?;
         std::fs::write(&source, vec![b'A'; oversized])?;
         let canonical_home = std::fs::canonicalize(paths.home_dir())?;
+        let canonical_claude = paths.canonical_claude_paths();
         let source = std::fs::canonicalize(&source)?;
-        let classified = classify_native_path(&canonical_home, &source);
+        let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
         let error = preview_import(&paths, &source, classified.as_ref())
             .err()
             .ok_or_else(|| anyhow::anyhow!("oversized source must be rejected"))?;
@@ -1202,6 +1210,7 @@ mod tests {
             store_dir: Some(base.join("store")),
             config_dir: Some(base.join("config")),
             data_dir: Some(base.join("data")),
+            ..PathOverrides::default()
         })?)
     }
 

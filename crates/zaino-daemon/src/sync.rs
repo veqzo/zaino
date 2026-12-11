@@ -931,6 +931,7 @@ mod tests {
             store_dir: Some(store),
             config_dir: Some(tmp.path().join("config")),
             data_dir: Some(tmp.path().join("data")),
+            ..PathOverrides::default()
         })?;
         let machine = MachineName::new("workstation")?;
 

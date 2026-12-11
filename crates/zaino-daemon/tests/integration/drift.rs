@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zaino_config::{StateManifest, canonical_json_hash};
 use zaino_daemon::{
-    DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR,
-    NativeDriftState, PathOverrides, detect_drift,
+    DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
+    ENV_STORE_DIR, NativeDriftState, PathOverrides, detect_drift,
 };
 
 fn daemon_cmd(tmp: &TempDir) -> Command {
@@ -17,6 +17,7 @@ fn daemon_cmd(tmp: &TempDir) -> Command {
         .env_remove(ENV_CONFIG_DIR)
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
+        .env_remove(ENV_CLAUDE_CONFIG_DIR)
         .env(ENV_HOME, tmp.path())
         .env(ENV_CONFIG_DIR, tmp.path().join("config"))
         .env(ENV_DATA_DIR, tmp.path().join("data"));
@@ -29,6 +30,7 @@ fn daemon_paths(tmp: &TempDir) -> DaemonPaths {
         store_dir: Some(tmp.path().join(".zaino")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     });
     assert!(res.is_ok(), "resolve daemon paths: {res:?}");
     match res {

@@ -33,6 +33,7 @@ fn overrides(tmp: &TempDir, store: &Path, config: &Path, data: &Path) -> PathOve
         store_dir: Some(store.to_path_buf()),
         config_dir: Some(config.to_path_buf()),
         data_dir: Some(data.to_path_buf()),
+        ..PathOverrides::default()
     }
 }
 

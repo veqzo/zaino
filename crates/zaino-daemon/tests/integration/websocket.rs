@@ -45,6 +45,7 @@ impl TestHarness {
             store_dir: Some(tmp.path().join(".zaino")),
             config_dir: Some(tmp.path().join("config")),
             data_dir: Some(tmp.path().join("data")),
+            ..PathOverrides::default()
         };
         let paths = DaemonPaths::resolve(&overrides)?;
         init_store(paths.store_root())?;
@@ -219,6 +220,7 @@ async fn non_loopback_bind_rejects_localhost_host_header() {
         store_dir: Some(tmp.path().join(".zaino")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     };
     let paths = DaemonPaths::resolve(&overrides).expect("resolve paths");
     init_store(paths.store_root()).expect("init store");
@@ -1210,6 +1212,7 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
             store_dir: Some(tmp2.path().join(".zaino")),
             config_dir: Some(tmp2.path().join("config")),
             data_dir: Some(tmp2.path().join("data")),
+            ..PathOverrides::default()
         };
         let paths2 = DaemonPaths::resolve(&overrides).expect("resolve paths");
         std::fs::create_dir_all(paths2.data_dir()).expect("create data dir");
@@ -1323,6 +1326,7 @@ async fn watcher_upgrades_when_store_is_created_after_startup() {
         store_dir: Some(tmp.path().join(".zaino")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     };
     let paths = DaemonPaths::resolve(&overrides).expect("resolve paths");
     // Intentionally start server before store_root exists.

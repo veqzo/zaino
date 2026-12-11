@@ -127,7 +127,7 @@ pub(super) fn execute_prepared_run(
                         let permissions = stale_json_clean_permissions(
                             &path,
                             outcome.remaining_entry.as_ref(),
-                            paths.home_dir(),
+                            &paths.claude_paths(),
                         );
                         write_native_atomic(&path, &updated_bytes, permissions)?;
                         *any_disk_change = true;
@@ -149,7 +149,7 @@ pub(super) fn execute_prepared_run(
                     let permissions = stale_json_clean_permissions(
                         &path,
                         cleaned.remaining_entry.as_ref(),
-                        paths.home_dir(),
+                        &paths.claude_paths(),
                     );
                     write_native_atomic(&path, &updated_bytes, permissions)?;
                     *any_disk_change = true;
@@ -214,9 +214,9 @@ fn ensure_parent_dir(path: &Path) -> Result<(), GenerateError> {
 fn stale_json_clean_permissions(
     path: &Path,
     remaining_entry: Option<&ManifestEntry>,
-    home_dir: &Path,
+    claude_paths: &zaino_harness::ClaudePaths,
 ) -> FilePermissions {
-    let is_passthrough_mcp = passthrough_partial_json_targets(home_dir)
+    let is_passthrough_mcp = passthrough_partial_json_targets(claude_paths)
         .iter()
         .any(|allowed| paths_lexically_equal(path, allowed));
     if remaining_entry.is_some() && !is_passthrough_mcp {

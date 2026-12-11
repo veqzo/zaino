@@ -16,6 +16,8 @@ pub const ENV_CONFIG_DIR: &str = "ZAINO_CONFIG_DIR";
 pub const ENV_DATA_DIR: &str = "ZAINO_DATA_DIR";
 /// Environment variable overriding the persisted Machine name.
 pub const ENV_MACHINE: &str = "ZAINO_MACHINE";
+/// Environment variable overriding the Claude Code config directory.
+pub const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 pub use zaino_protocol::{DEFAULT_DAEMON_PORT, ENV_BIND};
 
 /// Optional directory overrides used for tests and containerized runs.
@@ -29,16 +31,27 @@ pub struct PathOverrides {
     pub config_dir: Option<PathBuf>,
     /// Override for the Daemon OS data directory (`ZAINO_DATA_DIR`).
     pub data_dir: Option<PathBuf>,
+    /// Override for the Claude Code config directory (`CLAUDE_CONFIG_DIR`).
+    pub claude_config_dir: Option<PathBuf>,
 }
 
 impl PathOverrides {
-    /// Reads directory overrides from `ZAINO_*` environment variables.
+    /// Reads directory overrides from `ZAINO_*` and `CLAUDE_CONFIG_DIR` environment variables.
     pub fn from_env() -> Result<Self, DaemonPathError> {
+        let home_dir = read_optional_path_env(ENV_HOME)?;
+        // Sandbox safety: when `ZAINO_HOME` is set, ignore `CLAUDE_CONFIG_DIR` so tests and
+        // sandboxes never touch a live Claude Code config directory.
+        let claude_config_dir = if home_dir.is_some() {
+            None
+        } else {
+            read_optional_path_env(ENV_CLAUDE_CONFIG_DIR)?
+        };
         Ok(Self {
-            home_dir: read_optional_path_env(ENV_HOME)?,
+            home_dir,
             store_dir: read_optional_path_env(ENV_STORE_DIR)?,
             config_dir: read_optional_path_env(ENV_CONFIG_DIR)?,
             data_dir: read_optional_path_env(ENV_DATA_DIR)?,
+            claude_config_dir,
         })
     }
 }
@@ -46,11 +59,19 @@ impl PathOverrides {
 /// Errors produced when resolving Store and Machine-local directories.
 #[derive(Debug, Error)]
 pub enum DaemonPathError {
-    /// A `ZAINO_*` path override environment variable was set to an empty string.
+    /// A `ZAINO_*` or `CLAUDE_CONFIG_DIR` path override environment variable was set to an empty string.
     #[error("environment variable `{name}` is set but empty")]
     EmptyEnvVar {
         /// Name of the empty environment variable.
         name: &'static str,
+    },
+    /// A path override environment variable was set to a relative path.
+    #[error("environment variable `{name}` must be an absolute path, got `{path}`")]
+    RelativeEnvVar {
+        /// Name of the relative environment variable.
+        name: &'static str,
+        /// Relative path value.
+        path: PathBuf,
     },
     /// The OS did not report a user home directory.
     #[error("could not determine user home directory from OS")]
@@ -86,6 +107,8 @@ pub struct DaemonPaths {
     store_root: StoreRoot,
     config_dir: PathBuf,
     data_dir: PathBuf,
+    claude_root: PathBuf,
+    claude_json_path: PathBuf,
 }
 
 impl DaemonPaths {
@@ -126,6 +149,19 @@ impl DaemonPaths {
         let config_dir = overrides.config_dir.clone().unwrap_or(default_config);
         let data_dir = overrides.data_dir.clone().unwrap_or(default_data);
 
+        let (claude_root, claude_json_path) = match &overrides.claude_config_dir {
+            Some(dir) => {
+                if !dir.is_absolute() {
+                    return Err(DaemonPathError::RelativeEnvVar {
+                        name: ENV_CLAUDE_CONFIG_DIR,
+                        path: dir.clone(),
+                    });
+                }
+                (dir.clone(), dir.join(".claude.json"))
+            }
+            None => (home_dir.join(".claude"), home_dir.join(".claude.json")),
+        };
+
         ensure_outside_store("config", &config_dir, store_root.as_path())?;
         ensure_outside_store("data", &data_dir, store_root.as_path())?;
 
@@ -134,12 +170,37 @@ impl DaemonPaths {
             store_root,
             config_dir,
             data_dir,
+            claude_root,
+            claude_json_path,
         })
     }
 
     /// Returns the resolved home directory.
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
+    }
+
+    /// Returns the resolved Claude Code config directory (`$CLAUDE_CONFIG_DIR` or `<home>/.claude`).
+    pub fn claude_root(&self) -> &Path {
+        &self.claude_root
+    }
+
+    /// Returns the resolved Claude Code user JSON path (`$CLAUDE_CONFIG_DIR/.claude.json` or `<home>/.claude.json`).
+    pub fn claude_json_path(&self) -> &Path {
+        &self.claude_json_path
+    }
+
+    /// Returns the resolved Claude Code paths bundle for `zaino-harness`.
+    pub fn claude_paths(&self) -> zaino_harness::ClaudePaths {
+        zaino_harness::ClaudePaths::new(self.claude_root.clone(), self.claude_json_path.clone())
+    }
+
+    pub(crate) fn canonical_claude_paths(&self) -> zaino_harness::ClaudePaths {
+        let root_dir =
+            std::fs::canonicalize(&self.claude_root).unwrap_or_else(|_| self.claude_root.clone());
+        let mcp_config_path = std::fs::canonicalize(&self.claude_json_path)
+            .unwrap_or_else(|_| self.claude_json_path.clone());
+        zaino_harness::ClaudePaths::new(root_dir, mcp_config_path)
     }
 
     /// Returns the plain-text Store root (`~/.zaino`).

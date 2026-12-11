@@ -9,9 +9,9 @@ use zaino_config::{
     HookEvent, HookTool, PolicyMode, StoreRoot, load_store, parse_markdown_document,
 };
 use zaino_daemon::{
-    DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, ImportError,
-    PathOverrides, SecretCandidate, SecretDecision, SecretPrompter, TerminalSecretPrompter,
-    import_path,
+    DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
+    ENV_STORE_DIR, ImportError, PathOverrides, SecretCandidate, SecretDecision, SecretPrompter,
+    TerminalSecretPrompter, import_path,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -46,6 +46,7 @@ fn daemon_cmd(home: &Path) -> Command {
         .env_remove(ENV_CONFIG_DIR)
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
+        .env_remove(ENV_CLAUDE_CONFIG_DIR)
         .env(ENV_HOME, home)
         .env(ENV_CONFIG_DIR, home.join("config"))
         .env(ENV_DATA_DIR, home.join("data"));
@@ -423,6 +424,7 @@ fn single_file_import_cli_and_library_api_work_for_native_files() {
         store_dir: Some(home.join(".zaino")),
         config_dir: Some(home.join("config")),
         data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
     })
     .expect("resolve paths");
 
@@ -452,6 +454,7 @@ fn single_file_import_rejects_path_traversal_and_sets_root_harness_tags() {
         store_dir: Some(home.join(".zaino")),
         config_dir: Some(home.join("config")),
         data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
     })
     .expect("resolve paths");
 
@@ -510,6 +513,7 @@ fn structured_import_preserves_other_harness_settings_handles_collisions_and_nor
         store_dir: Some(store_root.clone()),
         config_dir: Some(home.join("config")),
         data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
     })
     .expect("resolve paths");
 
@@ -669,6 +673,7 @@ fn single_file_import_rejects_non_md_unsupported_path() {
         store_dir: Some(home.join(".zaino")),
         config_dir: Some(home.join("config")),
         data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
     })
     .expect("resolve paths");
 

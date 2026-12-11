@@ -46,6 +46,7 @@ fn explicit_store_config_and_data_overrides_apply() {
         store_dir: Some(store.clone()),
         config_dir: Some(config.clone()),
         data_dir: Some(data.clone()),
+        ..PathOverrides::default()
     };
 
     let paths = DaemonPaths::resolve(&overrides).expect("resolve custom paths");
@@ -78,6 +79,7 @@ fn local_state_inside_store_is_rejected() {
         store_dir: Some(store.clone()),
         config_dir: Some(store.join("nested")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     };
     let err = DaemonPaths::resolve(&config_inside).expect_err("config inside store must fail");
     assert!(matches!(err, DaemonPathError::LocalStateInsideStore { .. }));
@@ -87,6 +89,7 @@ fn local_state_inside_store_is_rejected() {
         store_dir: Some(store.clone()),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(store.join("sub").join("..")),
+        ..PathOverrides::default()
     };
     let err = DaemonPaths::resolve(&data_equal_via_dotdot).expect_err("data == store must fail");
     assert!(matches!(err, DaemonPathError::LocalStateInsideStore { .. }));
@@ -100,6 +103,7 @@ fn local_state_inside_store_is_rejected() {
             store_dir: Some(upper_store),
             config_dir: Some(lower_config),
             data_dir: Some(tmp.path().join("data")),
+            ..PathOverrides::default()
         };
         let err = DaemonPaths::resolve(&case_conflict)
             .expect_err("case-insensitive config inside store must fail on Windows");
@@ -148,6 +152,7 @@ fn symlinked_local_state_inside_store_is_rejected() {
         store_dir: Some(store.clone()),
         config_dir: Some(config_link.clone()),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     })
     .expect_err("symlinked config dir resolving inside store must fail");
     assert!(matches!(
@@ -160,6 +165,7 @@ fn symlinked_local_state_inside_store_is_rejected() {
         store_dir: Some(store.clone()),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(config_link.join("future-child")),
+        ..PathOverrides::default()
     })
     .expect_err("non-existent data dir under symlink into store must fail");
     assert!(matches!(
@@ -176,6 +182,7 @@ fn symlinked_local_state_inside_store_is_rejected() {
         store_dir: Some(store),
         config_dir: Some(outside_link),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     })
     .expect("symlink resolving outside store must succeed");
 }
@@ -235,6 +242,7 @@ fn circular_link_in_local_state_propagates_canonicalize_error() {
         store_dir: Some(store),
         config_dir: Some(loop_first.clone()),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     });
 
     remove_loop_link_pair(&loop_first, &loop_second).expect("remove circular directory links");

@@ -21,12 +21,13 @@ const PEM_PGP_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY BLOCK-----";
 
 pub(super) fn import_skills(
     home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let claude_skills = collect_skill_dirs(&home_dir.join(".claude").join("skills"))?;
+    let claude_skills = collect_skill_dirs(&claude.root_dir.join("skills"))?;
     let agy_skills = collect_skill_dirs(&home_dir.join(".gemini").join("config").join("skills"))?;
 
     for (name, c_dir) in &claude_skills {

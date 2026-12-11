@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 use zaino_config::{MachineName, StateManifest, estimate_tokens, init_store};
 use zaino_daemon::{
-    ConfigCategory, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
-    ENV_STORE_DIR, EffectiveConfigRequest, ItemSource, LoadTiming, McpProbeTarget, McpProber,
-    PathOverrides, StatusError, TokenEstimate, evaluate_effective_config, format_effective_config,
-    run_generate,
+    ConfigCategory, DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME,
+    ENV_MACHINE, ENV_STORE_DIR, EffectiveConfigRequest, ItemSource, LoadTiming, McpProbeTarget,
+    McpProber, PathOverrides, StatusError, TokenEstimate, evaluate_effective_config,
+    format_effective_config, run_generate,
 };
 use zaino_harness::Harness;
 
@@ -48,6 +48,7 @@ fn test_paths(tmp: &TempDir) -> DaemonPaths {
         store_dir: Some(tmp.path().join(".zaino")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     })
     .expect("resolve test paths")
 }
@@ -59,6 +60,7 @@ fn daemon_cmd(tmp: &TempDir) -> Command {
         .env_remove(ENV_CONFIG_DIR)
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
+        .env_remove(ENV_CLAUDE_CONFIG_DIR)
         .env(ENV_HOME, tmp.path())
         .env(ENV_CONFIG_DIR, tmp.path().join("config"))
         .env(ENV_DATA_DIR, tmp.path().join("data"));

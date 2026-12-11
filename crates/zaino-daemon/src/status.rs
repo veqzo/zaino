@@ -402,49 +402,46 @@ pub fn evaluate_effective_config(
     }
 
     // 4. Active policy and hooks
-    let resolved_settings = store
-        .structured
-        .settings
-        .as_ref()
-        .map_or_default(|s| s.resolve_for_machine(machine));
-    let policy_id = role_entry
-        .and_then(|r| r.policy.as_deref())
-        .or(resolved_settings.default_policy.as_deref())
-        .unwrap_or("standard-dev");
-    let policy =
-        store
+    // agy skips global permission policies, so only Claude lists a policy row.
+    if request.harness == Harness::Claude {
+        let resolved_settings = store
             .structured
-            .resolve_policy(policy_id)
-            .ok_or_else(|| StatusError::UnknownPolicy {
+            .settings
+            .as_ref()
+            .map_or_default(|s| s.resolve_for_machine(machine));
+        let policy_id = role_entry
+            .and_then(|r| r.policy.as_deref())
+            .or(resolved_settings.default_policy.as_deref())
+            .unwrap_or("standard-dev");
+        let policy = store.structured.resolve_policy(policy_id).ok_or_else(|| {
+            StatusError::UnknownPolicy {
                 policy: policy_id.to_owned(),
-            })?;
-    let summary = format!(
-        "mode={:?} allow={:?} ask={:?} deny={:?}",
-        policy.mode, policy.allow, policy.ask, policy.deny
-    );
-    let store_path = policy
-        .store_path
-        .unwrap_or_else(|| format!("builtin:{policy_id}"));
-    let native_policy_path = match request.harness {
-        Harness::Claude => paths.claude_root().join("settings.json"),
-        Harness::Agy => paths
-            .home_dir()
-            .join(".gemini")
-            .join("config")
-            .join("config.json"),
-    };
-    rows.push(EffectiveConfigRow {
-        name: format!("policy:{}", policy.id),
-        path: native_policy_path.display().to_string(),
-        category: ConfigCategory::Policy,
-        timing: LoadTiming::AtStart,
-        source: ItemSource::Zaino {
-            store_path,
-            drifted: false,
-            overridden_by_project: false,
-        },
-        tokens: TokenEstimate::Exact(estimate_tokens(&summary)),
-    });
+            }
+        })?;
+        let summary = format!(
+            "mode={:?} allow={:?} ask={:?} deny={:?}",
+            policy.mode, policy.allow, policy.ask, policy.deny
+        );
+        let store_path = policy
+            .store_path
+            .unwrap_or_else(|| format!("builtin:{policy_id}"));
+        rows.push(EffectiveConfigRow {
+            name: format!("policy:{}", policy.id),
+            path: paths
+                .claude_root()
+                .join("settings.json")
+                .display()
+                .to_string(),
+            category: ConfigCategory::Policy,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Zaino {
+                store_path,
+                drifted: false,
+                overridden_by_project: false,
+            },
+            tokens: TokenEstimate::Exact(estimate_tokens(&summary)),
+        });
+    }
 
     for hook in &store.structured.hooks {
         if !hook.enabled {

@@ -263,10 +263,21 @@ pub fn merge_conditional_body(
                 merged.push(line.to_owned());
             }
         } else if hunk.base_start == rendered_lines.len() {
-            for line in &store_lines[s_cursor..] {
+            // Appending at the end of the rendered native view maps directly after the last
+            // visible Store line. Skip directive-only lines that close its block so the new text
+            // stays outside the block, and stop before any trailing hidden block.
+            let mut insert_after = rendered_lines
+                .last()
+                .map_or(0, |line| line.store_idx.saturating_add(1));
+            while insert_after < store_lines.len()
+                && store_lines[insert_after].kind == StoreLineKind::Directive
+            {
+                insert_after += 1;
+            }
+            for line in &store_lines[s_cursor..insert_after] {
                 merged.push(line.raw.clone());
             }
-            s_cursor = store_lines.len();
+            s_cursor = insert_after;
             for &line in &edited[hunk.edit_start..hunk.edit_end] {
                 merged.push(line.to_owned());
             }
@@ -304,12 +315,37 @@ pub fn merge_conditional_body(
         merged.push(line.raw.clone());
     }
 
-    if merged.is_empty() {
-        return Ok(String::new());
+    let out = if merged.is_empty() {
+        String::new()
+    } else {
+        let mut joined = merged.join("\n");
+        joined.push('\n');
+        joined
+    };
+
+    if evaluate_conditionals(&out, ctx)? != canonical_body(edited_native_body) {
+        return Err(MergeConditionalError::Unmappable);
     }
-    let mut out = merged.join("\n");
-    out.push('\n');
+
     Ok(out)
+}
+
+/// Normalizes `body` to the exact shape [`evaluate_conditionals`] returns for the same body when
+/// it contains no conditional directives.
+fn canonical_body(body: &str) -> String {
+    let normalized = body.replace("\r\n", "\n");
+    let content = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    let lines: Vec<&str> = if content.is_empty() && normalized.is_empty() {
+        Vec::new()
+    } else {
+        content.split('\n').collect()
+    };
+    if lines.iter().all(|line| line.is_empty()) {
+        return String::new();
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 #[derive(Debug, Clone, Copy)]

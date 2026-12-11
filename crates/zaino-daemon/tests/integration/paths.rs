@@ -327,6 +327,9 @@ fn relative_claude_config_dir_fails_naming_variable() {
     assert!(stderr.contains("CLAUDE_CONFIG_DIR"), "stderr: {stderr}");
 }
 
+// On Windows the `directories` crate ignores `HOME` (Known Folder API), so `ZAINO_HOME`-free
+// sandboxing via `HOME` is only isolated on Unix.
+#[cfg(unix)]
 #[test]
 fn empty_claude_config_dir_falls_back_to_home_dot_claude() {
     let tmp = TempDir::new().expect("create temp dir");

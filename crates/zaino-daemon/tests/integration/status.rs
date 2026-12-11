@@ -983,6 +983,9 @@ fn probe_fixture_command<'a>(unix: &'a str, windows: &'a str) -> (&'static str, 
     }
 }
 
+// On Windows the `directories` crate ignores `HOME` (Known Folder API), so `ZAINO_HOME`-free
+// sandboxing via `HOME` is only isolated on Unix.
+#[cfg(unix)]
 #[test]
 fn status_and_drift_honor_claude_config_dir_without_zaino_home() {
     let tmp = TempDir::new().expect("create temp dir");
@@ -1073,6 +1076,9 @@ fn status_and_drift_honor_claude_config_dir_without_zaino_home() {
     );
 }
 
+// On Windows the `directories` crate ignores `HOME` (Known Folder API), so `ZAINO_HOME`-free
+// sandboxing via `HOME` is only isolated on Unix.
+#[cfg(unix)]
 #[test]
 fn claude_home_leak_still_reported_when_separate_claude_config_dir_manages_same_file() {
     let tmp = TempDir::new().expect("create temp dir");

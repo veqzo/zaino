@@ -686,6 +686,9 @@ fn single_file_import_rejects_non_md_unsupported_path() {
     );
 }
 
+// On Windows the `directories` crate ignores `HOME` (Known Folder API), so `ZAINO_HOME`-free
+// sandboxing via `HOME` is only isolated on Unix.
+#[cfg(unix)]
 #[test]
 fn import_honors_claude_config_dir_without_zaino_home() {
     let tmp = TempDir::new().expect("create temp dir");

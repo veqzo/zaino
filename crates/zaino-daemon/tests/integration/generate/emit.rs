@@ -314,6 +314,9 @@ fn agy_20k_always_on_budget_warns_while_model_decision_does_not() {
     );
 }
 
+// On Windows the `directories` crate ignores `HOME` (Known Folder API), so `ZAINO_HOME`-free
+// sandboxing via `HOME` is only isolated on Unix.
+#[cfg(unix)]
 #[test]
 fn generate_honors_claude_config_dir_and_writes_nothing_to_home_claude() {
     let tmp = TempDir::new().expect("create temp dir");

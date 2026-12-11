@@ -265,3 +265,72 @@ fn invalid_init_arguments_fail_cleanly() {
 
     assert!(!tmp.path().join("config").join("daemon.toml").exists());
 }
+
+#[test]
+fn import_with_stdin_at_eof_skips_remaining_prompts_warns_and_exits_zero() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let commands_dir = tmp.path().join(".claude").join("commands");
+    std::fs::create_dir_all(&commands_dir).expect("create commands dir");
+    std::fs::write(
+        commands_dir.join("secret-a.md"),
+        "Use ghp_fake000000000000 here.\n",
+    )
+    .expect("write secret-a");
+    std::fs::write(
+        commands_dir.join("secret-b.md"),
+        "Use tvly-fake00000000 here.\n",
+    )
+    .expect("write secret-b");
+    std::fs::write(commands_dir.join("safe.md"), "# Safe\n\nSafe command.\n")
+        .expect("write safe");
+
+    let output = daemon_cmd(&tmp)
+        .args(["import"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run import with stdin at EOF");
+
+    let err = stderr_text(&output);
+    assert!(
+        output.status.success(),
+        "import at stdin EOF must exit 0; stderr:\n{err}"
+    );
+    let eof_warnings: Vec<_> = err
+        .lines()
+        .filter(|line| line.contains("warning:") && line.contains("EOF"))
+        .collect();
+    assert_eq!(
+        eof_warnings.len(),
+        1,
+        "expected exactly one EOF warning line with count, got stderr:\n{err}"
+    );
+    assert!(
+        eof_warnings[0].contains('2'),
+        "EOF warning must include skipped count 2, got: {}",
+        eof_warnings[0]
+    );
+    assert!(
+        tmp.path()
+            .join(".zaino")
+            .join("commands")
+            .join("safe.md")
+            .is_file(),
+        "safe command must still be imported"
+    );
+    assert!(
+        !tmp.path()
+            .join(".zaino")
+            .join("commands")
+            .join("secret-a.md")
+            .exists(),
+        "secret-a.md must not be imported"
+    );
+    assert!(
+        !tmp.path()
+            .join(".zaino")
+            .join("commands")
+            .join("secret-b.md")
+            .exists(),
+        "secret-b.md must not be imported"
+    );
+}

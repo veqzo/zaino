@@ -385,21 +385,30 @@ fn run_import_command(
     err: &mut dyn Write,
 ) -> Result<(), DaemonError> {
     let paths = DaemonPaths::resolve_from_env()?;
-    let report = if non_interactive {
+    let (report, eof_skipped) = if non_interactive {
         let mut prompter = NonInteractiveSecretPrompter;
-        match path {
+        let report = match path {
             Some(target) => import_path(&paths, target, &mut prompter)?,
             None => run_import_with_options(&paths, force, &mut prompter)?,
-        }
+        };
+        (report, 0)
     } else {
         let stdin = std::io::stdin();
         let mut stdin_lock = stdin.lock();
         let mut prompter = TerminalSecretPrompter::new(&mut stdin_lock, err);
-        match path {
+        let report = match path {
             Some(target) => import_path(&paths, target, &mut prompter)?,
             None => run_import_with_options(&paths, force, &mut prompter)?,
-        }
+        };
+        (report, prompter.eof_skipped_count())
     };
+
+    if eof_skipped > 0 {
+        writeln!(
+            err,
+            "warning: stdin reached EOF; skipped {eof_skipped} remaining secret prompt(s)"
+        )?;
+    }
 
     for warning in &report.warnings {
         writeln!(err, "warning: {warning}")?;

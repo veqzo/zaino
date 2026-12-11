@@ -89,6 +89,8 @@ impl SecretPrompter for NonInteractiveSecretPrompter {
 pub struct TerminalSecretPrompter<'a, R: ?Sized, W: ?Sized> {
     reader: &'a mut R,
     writer: &'a mut W,
+    eof_reached: bool,
+    eof_skipped_count: usize,
 }
 
 impl<'a, R, W> TerminalSecretPrompter<'a, R, W>
@@ -98,7 +100,17 @@ where
 {
     /// Creates a prompter reading answers from `reader` and writing prompts to `writer`.
     pub fn new(reader: &'a mut R, writer: &'a mut W) -> Self {
-        Self { reader, writer }
+        Self {
+            reader,
+            writer,
+            eof_reached: false,
+            eof_skipped_count: 0,
+        }
+    }
+
+    /// Returns the number of secret prompts skipped because `reader` reached EOF.
+    pub fn eof_skipped_count(&self) -> usize {
+        self.eof_skipped_count
     }
 }
 
@@ -111,6 +123,11 @@ where
         &mut self,
         candidate: &SecretCandidate,
     ) -> Result<SecretDecision, ImportError> {
+        if self.eof_reached {
+            self.eof_skipped_count += 1;
+            return Ok(SecretDecision::Skip);
+        }
+
         writeln!(
             self.writer,
             "Secret-like value detected in {} ({}): {}",
@@ -128,9 +145,16 @@ where
         self.writer.flush().map_err(ImportError::PromptIo)?;
 
         let mut line = String::new();
-        self.reader
+        let bytes_read = self
+            .reader
             .read_line(&mut line)
             .map_err(ImportError::PromptIo)?;
+        if bytes_read == 0 {
+            writeln!(self.writer).map_err(ImportError::PromptIo)?;
+            self.eof_reached = true;
+            self.eof_skipped_count += 1;
+            return Ok(SecretDecision::Skip);
+        }
         let trimmed = line.trim();
         if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
             Ok(SecretDecision::ReplaceWithVar(

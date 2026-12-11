@@ -1072,3 +1072,64 @@ fn status_and_drift_honor_claude_config_dir_without_zaino_home() {
         drifted_json
     );
 }
+
+#[test]
+fn claude_home_leak_still_reported_when_separate_claude_config_dir_manages_same_file() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    let proj = home.join("work");
+    fs::create_dir_all(home.join(".claude")).expect("create home/.claude");
+    fs::create_dir_all(&proj).expect("create proj");
+    fs::write(home.join(".claude/CLAUDE.md"), "Home leak rule.\n")
+        .expect("write unmanaged home/.claude/CLAUDE.md");
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .env_remove(ENV_HOME)
+            .env_remove(ENV_STORE_DIR)
+            .env_remove(ENV_CONFIG_DIR)
+            .env_remove(ENV_DATA_DIR)
+            .env_remove(ENV_MACHINE)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env("HOME", &home)
+            .env(ENV_CLAUDE_CONFIG_DIR, &cc)
+            .args(args)
+            .output()
+            .expect("run zaino-daemon")
+    };
+
+    let init_out = run(&["init", "--machine", "workstation"]);
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    fs::write(
+        home.join(".zaino/rules/root.md"),
+        "---\nroot: true\n---\n\nManaged.\n",
+    )
+    .expect("write root rule");
+
+    let gen_out = run(&["generate"]);
+    assert!(
+        gen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    assert!(cc.join("CLAUDE.md").is_file());
+
+    let proj_str = proj.display().to_string();
+    let status_out = run(&["status", &proj_str, "--harness", "claude"]);
+    assert!(
+        status_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let stdout = stdout_text(&status_out);
+    assert!(
+        stdout.contains("~/.claude/CLAUDE.md") && stdout.contains("[Leak]"),
+        "expected [Leak] row for unmanaged ~/.claude/CLAUDE.md:\n{stdout}"
+    );
+}

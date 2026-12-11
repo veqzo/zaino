@@ -237,7 +237,6 @@ pub fn evaluate_effective_config(
         Some(discover_project_items(
             request.dir,
             paths.home_dir(),
-            paths.claude_root(),
             request.harness,
             manifest.as_ref(),
             &mut cache,

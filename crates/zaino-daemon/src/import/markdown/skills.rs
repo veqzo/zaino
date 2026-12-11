@@ -145,7 +145,10 @@ pub(in super::super) fn import_single_skill_file(
     }
     let target = store_root.join("skills").join(skill_name).join(rel_path);
     if rel_path == Path::new("SKILL.md") {
-        let raw = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?;
+        let Some(raw) = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?
+        else {
+            return Ok(());
+        };
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -227,7 +230,9 @@ fn sanitize_skill_support_bytes(
     }
     let replaced_before = report.replaced_secrets.len();
     let skipped_before = report.skipped_secrets.len();
-    let sanitized = sanitize_support_file_secrets(path, raw, prompter, report)?;
+    let Some(sanitized) = sanitize_support_file_secrets(path, raw, prompter, report)? else {
+        return Ok(None);
+    };
     if report.replaced_secrets.len() == replaced_before
         && report.skipped_secrets.len() == skipped_before
     {
@@ -326,7 +331,10 @@ fn write_skill_dir(
                 path: src_file.clone(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
             })?;
-            let raw = sanitize_markdown_secrets(&src_file, &raw_text, prompter, report)?;
+            let Some(raw) = sanitize_markdown_secrets(&src_file, &raw_text, prompter, report)?
+            else {
+                continue;
+            };
             let converted = convert_markdown_for_store(
                 &raw,
                 MarkdownImportOptions {

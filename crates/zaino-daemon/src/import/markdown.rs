@@ -62,6 +62,7 @@ fn import_root_rules(
         read_markdown_utf8(&claude_path, report)?
             .map(|raw| sanitize_markdown_secrets(&claude_path, &raw, prompter, report))
             .transpose()?
+            .flatten()
     } else {
         None
     };
@@ -69,6 +70,7 @@ fn import_root_rules(
         read_markdown_utf8(&agy_path, report)?
             .map(|raw| sanitize_markdown_secrets(&agy_path, &raw, prompter, report))
             .transpose()?
+            .flatten()
     } else {
         None
     };
@@ -204,7 +206,9 @@ fn import_topic_rules(
         let Some(raw_text) = read_markdown_utf8(&path, report)? else {
             continue;
         };
-        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
+        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
+            continue;
+        };
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -221,7 +225,9 @@ fn import_topic_rules(
         let Some(raw_text) = read_markdown_utf8(&path, report)? else {
             continue;
         };
-        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
+        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
+            continue;
+        };
         let agy_converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -317,7 +323,9 @@ fn import_claude_commands(
         let Some(raw_text) = read_markdown_utf8(&path, report)? else {
             continue;
         };
-        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
+        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
+            continue;
+        };
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -351,7 +359,9 @@ fn import_claude_agents(
         let Some(raw_text) = read_markdown_utf8(&path, report)? else {
             continue;
         };
-        let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
+        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
+            continue;
+        };
         let converted = convert_markdown_for_store(
             &raw,
             MarkdownImportOptions {
@@ -511,7 +521,7 @@ pub(super) fn sanitize_markdown_secrets(
     raw: &str,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
-) -> Result<String, ImportError> {
+) -> Result<Option<String>, ImportError> {
     sanitize_text_secrets(
         src_path,
         raw,
@@ -527,7 +537,7 @@ pub(super) fn sanitize_support_file_secrets(
     raw: &str,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
-) -> Result<String, ImportError> {
+) -> Result<Option<String>, ImportError> {
     sanitize_text_secrets(
         src_path,
         raw,
@@ -545,12 +555,13 @@ fn sanitize_text_secrets(
     report: &mut ImportReport,
     assignment_scope: AssignmentScope,
     require_pem_at_start_or_inline: bool,
-) -> Result<String, ImportError> {
+) -> Result<Option<String>, ImportError> {
     let file_stem = src_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("MARKDOWN");
     let lines: Vec<&str> = raw.lines().collect();
+    let replaced_before = report.replaced_secrets.len();
     let mut kept_lines = Vec::new();
     let mut index = 0usize;
     // A BEGIN without an END means no later BEGIN can be terminated either.
@@ -695,7 +706,6 @@ fn sanitize_text_secrets(
         let field_path = format!("line {line_num}");
         let mut rebuilt = String::with_capacity(line.len());
         let mut cursor = 0usize;
-        let mut drop_line = false;
         let spans = whitespace_token_spans(line);
         let auth_tokens = auth_scheme_credential_tokens(line, &spans, var_ref_syntax);
         let assignment_values = if in_fence {
@@ -753,14 +763,16 @@ fn sanitize_text_secrets(
                             });
                         }
                         SecretDecision::Skip => {
+                            report.replaced_secrets.truncate(replaced_before);
                             report.skipped_secrets.push(SkippedSecret {
                                 source_path: src_path.to_path_buf(),
                                 field_path: field_path.clone(),
                             });
                             report.warnings.push(format!(
-                                "dropped secret-like value on line {line_num} in {}",
+                                "skipped {} (unreplaced secret-like value at line {line_num})",
                                 src_path.display()
                             ));
+                            return Ok(None);
                         }
                     }
                     tok_cursor = assignment.value_end;
@@ -792,16 +804,16 @@ fn sanitize_text_secrets(
                         });
                     }
                     SecretDecision::Skip => {
+                        report.replaced_secrets.truncate(replaced_before);
                         report.skipped_secrets.push(SkippedSecret {
                             source_path: src_path.to_path_buf(),
                             field_path: field_path.clone(),
                         });
                         report.warnings.push(format!(
-                            "dropped line {line_num} in {} containing secret-like value",
+                            "skipped {} (unreplaced secret-like value at line {line_num})",
                             src_path.display()
                         ));
-                        drop_line = true;
-                        break;
+                        return Ok(None);
                     }
                 }
             } else {
@@ -810,10 +822,8 @@ fn sanitize_text_secrets(
             cursor = end;
         }
 
-        if !drop_line {
-            rebuilt.push_str(&line[cursor..]);
-            kept_lines.push(rebuilt);
-        }
+        rebuilt.push_str(&line[cursor..]);
+        kept_lines.push(rebuilt);
         index += 1;
     }
 
@@ -821,7 +831,7 @@ fn sanitize_text_secrets(
     if raw.ends_with('\n') && !kept_lines.is_empty() {
         out.push('\n');
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn strip_blockquote_prefixes(mut line: &str) -> &str {
@@ -1592,7 +1602,8 @@ mod tests {
             &mut prompter,
             &mut report,
         )
-        .expect("sanitize .env.json");
+        .expect("sanitize .env.json")
+        .expect(".env.json should not be skipped");
         assert!(!json.contains("$Summer2024"), ".env.json leaked:\n{json}");
 
         let local = sanitize_support_file_secrets(
@@ -1601,7 +1612,8 @@ mod tests {
             &mut prompter,
             &mut report,
         )
-        .expect("sanitize .env.local");
+        .expect("sanitize .env.local")
+        .expect(".env.local should not be skipped");
         assert!(
             local.contains("TOKEN=$TOKEN"),
             ".env.local lost shell ref:\n{local}"

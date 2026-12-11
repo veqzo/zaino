@@ -268,29 +268,17 @@ fn markdown_import_scans_secrets_in_rules_commands_agents_and_skills() -> Result
         "agents/sec-agent.md",
         "skills/sec-skill/SKILL.md",
     ] {
-        let content = fs::read_to_string(store_root.join(rel))?;
         assert!(
-            !content.contains("sk_live_fake00000000"),
-            "{rel}: {content}"
+            !store_root.join(rel).exists(),
+            "{rel} must not be written to Store when secret is skipped"
         );
-        assert!(
-            !content.contains("ghp_fake000000000000"),
-            "{rel}: {content}"
-        );
-        assert!(!content.contains("tvly-fake00000000"), "{rel}: {content}");
-        assert!(!content.contains("fc-fake00000000"), "{rel}: {content}");
-        assert!(!content.contains("pplx-fake00000000"), "{rel}: {content}");
     }
-    assert!(fs::read_to_string(store_root.join("rules/sec.md"))?.contains("Safe line."));
-    assert!(fs::read_to_string(store_root.join("commands/sec-cmd.md"))?.contains("Keep me."));
-    assert!(
-        fs::read_to_string(store_root.join("skills/sec-skill/SKILL.md"))?.contains("Safe body.")
-    );
+    assert_eq!(skip_report.skipped_secrets.len(), 4);
 
     let joined_warnings = skip_report.warnings.join("\n");
     assert!(
         !joined_warnings.is_empty(),
-        "expected warnings for dropped lines"
+        "expected warnings for skipped files"
     );
     for raw in [
         "sk_live_fake00000000",
@@ -544,9 +532,18 @@ fn skill_support_files_are_secret_scanned_and_non_utf8_is_skipped() -> Result<()
     let mut prompter = NonInteractiveSecretPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let store_skill = paths.store_root().as_path().join("skills/sec-support");
-    let script = fs::read_to_string(store_skill.join("scripts/deploy.sh"))?;
-    assert!(!script.contains("sk_live_fake00000000"), "script: {script}");
-    assert!(script.contains("echo safe"), "script: {script}");
+    assert!(
+        !store_skill.join("scripts/deploy.sh").exists(),
+        "skipped support file must not be imported"
+    );
+    assert!(
+        report
+            .skipped_secrets
+            .iter()
+            .any(|s| s.source_path.ends_with("scripts/deploy.sh")),
+        "skipped_secrets: {:?}",
+        report.skipped_secrets
+    );
     assert!(
         !store_skill.join("assets/logo.bin").exists(),
         "non-UTF-8 support file must not be imported"
@@ -565,13 +562,12 @@ fn skill_support_files_are_secret_scanned_and_non_utf8_is_skipped() -> Result<()
         &skill_dir.join("scripts/deploy.sh"),
         "#!/bin/sh\nGITHUB_TOKEN=ghp_fake000000000000\necho adopted\n",
     )?;
-    import_path(&paths, &skill_dir.join("scripts/deploy.sh"), &mut prompter)?;
-    let adopted = fs::read_to_string(store_skill.join("scripts/deploy.sh"))?;
+    let adopt_report = import_path(&paths, &skill_dir.join("scripts/deploy.sh"), &mut prompter)?;
     assert!(
-        !adopted.contains("ghp_fake000000000000"),
-        "adopted: {adopted}"
+        !store_skill.join("scripts/deploy.sh").exists(),
+        "skipped single-file support import must not write to Store"
     );
-    assert!(adopted.contains("echo adopted"), "adopted: {adopted}");
+    assert!(!adopt_report.skipped_secrets.is_empty());
 
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
@@ -734,7 +730,7 @@ fn markdown_prose_survives_auth_scheme_detection_while_credentials_do_not()
     )?;
 
     let paths = test_paths(&home)?;
-    let mut prompter = NonInteractiveSecretPrompter;
+    let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/auth.md"))?;
 
@@ -752,17 +748,7 @@ fn markdown_prose_survives_auth_scheme_detection_while_credentials_do_not()
     );
     assert!(!stored.contains("eyJhbGciOiJIUzI1NiJ9"), "stored: {stored}");
     assert!(!stored.contains("abc123def456ghi789"), "stored: {stored}");
-    assert!(report.skipped_secrets.len() >= 2, "{report:?}");
-    assert!(
-        report
-            .warnings
-            .iter()
-            .filter(|warning| warning.contains("dropped line"))
-            .count()
-            >= 2,
-        "warnings: {:?}",
-        report.warnings
-    );
+    assert!(report.replaced_secrets.len() >= 2, "{report:?}");
     Ok(())
 }
 
@@ -829,7 +815,7 @@ fn markdown_unterminated_pem_marker_keeps_the_rest_and_reports() -> Result<(), B
     )?;
 
     let paths = test_paths(&home)?;
-    let mut prompter = NonInteractiveSecretPrompter;
+    let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/partial.md"))?;
 
@@ -965,7 +951,7 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
     )?;
 
     let paths = test_paths(&home)?;
-    let mut prompter = NonInteractiveSecretPrompter;
+    let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/auth-gaps.md"))?;
 
@@ -1021,19 +1007,9 @@ fn markdown_auth_schemes_catch_glued_and_short_credentials_without_dropping_plac
         "padded Basic with trailing dot must be dropped: {stored}"
     );
     assert!(
-        report.skipped_secrets.len() >= 12,
-        "skipped secrets: {:?}",
-        report.skipped_secrets
-    );
-    assert!(
-        report
-            .warnings
-            .iter()
-            .filter(|warning| warning.contains("dropped line"))
-            .count()
-            >= 12,
-        "warnings: {:?}",
-        report.warnings
+        report.replaced_secrets.len() >= 12,
+        "replaced secrets: {:?}",
+        report.replaced_secrets
     );
     Ok(())
 }
@@ -1142,16 +1118,14 @@ fn skill_support_assignments_remove_only_the_value_when_skipped() -> Result<(), 
     let paths = test_paths(&home)?;
     let mut prompter = NonInteractiveSecretPrompter;
     let report = run_import(&paths, &mut prompter)?;
-    let script = fs::read_to_string(
-        paths
+    assert!(
+        !paths
             .store_root()
             .as_path()
-            .join("skills/assignments-skip/scripts/deploy.sh"),
-    )?;
-
-    assert!(!script.contains("opaquevalue1"), "script: {script}");
-    assert!(script.contains("API_TOKEN="), "script: {script}");
-    assert!(script.contains("echo safe"), "script: {script}");
+            .join("skills/assignments-skip/scripts/deploy.sh")
+            .exists(),
+        "skipped support file must not be written to Store"
+    );
     assert!(
         !report.skipped_secrets.is_empty(),
         "skipped: {:?}",
@@ -1170,7 +1144,7 @@ fn markdown_basic_with_empty_user_is_caught() -> Result<(), Box<dyn Error>> {
     )?;
 
     let paths = test_paths(&home)?;
-    let mut prompter = NonInteractiveSecretPrompter;
+    let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/basic-empty.md"))?;
 
@@ -1178,11 +1152,11 @@ fn markdown_basic_with_empty_user_is_caught() -> Result<(), Box<dyn Error>> {
     assert!(!stored.contains("OnBhdA=="), "stored: {stored}");
     assert!(
         report
-            .skipped_secrets
+            .replaced_secrets
             .iter()
             .any(|secret| secret.field_path == "line 3"),
-        "skipped: {:?}",
-        report.skipped_secrets
+        "replaced: {:?}",
+        report.replaced_secrets
     );
     Ok(())
 }
@@ -1457,16 +1431,13 @@ fn long_jwt_header_is_detected() -> Result<(), Box<dyn Error>> {
     )?;
 
     let paths = test_paths(&home)?;
-    let mut prompter = NonInteractiveSecretPrompter;
+    let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/long-jwt.md"))?;
 
     assert!(!stored.contains(&header), "stored: {stored:.120}");
     assert!(!stored.contains("signature"), "stored: {stored:.120}");
-    assert!(
-        !report.warnings.is_empty(),
-        "expected a warning for the dropped JWT"
-    );
+    assert_eq!(report.replaced_secrets.len(), 1);
     Ok(())
 }
 
@@ -2466,41 +2437,15 @@ fn quoted_values_with_spaces_and_escaped_quotes_are_replaced_and_skipped()
     let skip_paths = test_paths(&skip_home)?;
     let mut skip_prompter = NonInteractiveSecretPrompter;
     let skip_report = run_import(&skip_paths, &mut skip_prompter)?;
-    let skipped = fs::read_to_string(
-        skip_paths
+    assert!(
+        !skip_paths
             .store_root()
             .as_path()
-            .join("skills/spaced-quotes/scripts/config.sh"),
-    )?;
-
-    for leaked in [
-        "correct",
-        "horse",
-        "battery",
-        "staple",
-        "single quoted multi word secret",
-        "escaped",
-        "one, two",
-        "three four",
-    ] {
-        assert!(
-            !skipped.contains(leaked),
-            "skip must remove `{leaked}` in:\n{skipped}"
-        );
-    }
-    assert!(
-        skipped.contains("PASSPHRASE = \"\""),
-        "skip must leave empty quotes in:\n{skipped}"
+            .join("skills/spaced-quotes/scripts/config.sh")
+            .exists(),
+        "skipped support file must not be written to Store"
     );
-    assert!(
-        skipped.contains("API_KEY=''"),
-        "skip must leave empty single quotes in:\n{skipped}"
-    );
-    assert!(
-        skipped.contains("max_tokens = \"not a secret value\""),
-        "lookalike must stay unchanged in:\n{skipped}"
-    );
-    assert_eq!(skip_report.skipped_secrets.len(), 5, "skipped:\n{skipped}");
+    assert_eq!(skip_report.skipped_secrets.len(), 1);
     Ok(())
 }
 
@@ -2868,6 +2813,59 @@ fn markdown_regex_doc_patterns_are_not_flagged_while_real_sk_key_is_flagged()
         1,
         "only the real sk- key must be flagged: {:?}",
         report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn skipping_secret_leaves_no_partial_file_in_store_and_reports_skipped_path()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/skip-test");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: skip-test\n---\n\nSafe skill.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/deploy.sh"),
+        "#!/bin/sh\nexport API_TOKEN=opaquevalue1\necho safe\n",
+    )?;
+    write_fixture(
+        &home.join(".claude/commands/sec-cmd.md"),
+        "---\ndescription: Cmd\n---\n\nRun with ghp_fake000000000000\nKeep me.\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = NonInteractiveSecretPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store_root = paths.store_root().as_path();
+
+    assert!(
+        !store_root
+            .join("skills/skip-test/scripts/deploy.sh")
+            .exists(),
+        "skipped support file must not be written to Store"
+    );
+    assert!(
+        !store_root.join("commands/sec-cmd.md").exists(),
+        "skipped markdown file must not be written to Store"
+    );
+    assert!(
+        report
+            .skipped_secrets
+            .iter()
+            .any(|s| s.source_path.ends_with("scripts/deploy.sh")),
+        "skipped_secrets must name deploy.sh: {:?}",
+        report.skipped_secrets
+    );
+    assert!(
+        report
+            .skipped_secrets
+            .iter()
+            .any(|s| s.source_path.ends_with("commands/sec-cmd.md")),
+        "skipped_secrets must name sec-cmd.md: {:?}",
+        report.skipped_secrets
     );
     Ok(())
 }

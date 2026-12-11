@@ -589,7 +589,10 @@ fn import_single_markdown(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let raw = sanitize_markdown_secrets(source.path, source.text()?, prompter, report)?;
+    let Some(raw) = sanitize_markdown_secrets(source.path, source.text()?, prompter, report)?
+    else {
+        return Ok(());
+    };
     let converted = convert_markdown_for_store(&raw, opts)?;
     write_store_file(
         store_root,

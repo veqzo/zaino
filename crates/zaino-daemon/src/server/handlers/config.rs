@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 use zaino_config::{StoreSnapshot, estimate_tokens, load_store};
-use zaino_harness::{FilePermissions, NativeTargetKind, classify_native_path};
+use zaino_harness::{FilePermissions, Harness, NativeTargetKind, classify_native_path};
 use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind, ConfigImportFileParams,
     ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
@@ -497,7 +497,7 @@ fn preview_import(
     copy_store_for_preview(
         paths.store_root().as_path(),
         preview_paths.store_root().as_path(),
-        &preview_store_entries(classified),
+        &preview_store_entries(paths, source, classified)?,
     )?;
     let mut prompter = NonInteractiveSecretPrompter;
     let machine = if tracked_sources.is_some() {
@@ -859,7 +859,11 @@ fn import_file_into_store(
     })
 }
 
-fn preview_store_entries(classified: Option<&NativeTargetKind>) -> Vec<String> {
+fn preview_store_entries(
+    paths: &DaemonPaths,
+    source: &Path,
+    classified: Option<&NativeTargetKind>,
+) -> Result<Vec<String>, JsonRpcError> {
     let mut entries = Vec::new();
     match classified {
         Some(
@@ -869,10 +873,14 @@ fn preview_store_entries(classified: Option<&NativeTargetKind>) -> Vec<String> {
             | NativeTargetKind::AgyTopicRule { .. },
         )
         | None => entries.push("rules".to_owned()),
-        Some(
-            NativeTargetKind::ClaudeSkill { skill_name, .. }
-            | NativeTargetKind::AgySkill { skill_name, .. },
-        ) => entries.push(format!("skills/{skill_name}")),
+        Some(NativeTargetKind::ClaudeSkill { skill_name, .. }) => {
+            entries.push(format!("skills/{skill_name}"));
+            push_resolved_skill_dir(paths, source, Harness::Claude, skill_name, &mut entries)?;
+        }
+        Some(NativeTargetKind::AgySkill { skill_name, .. }) => {
+            entries.push(format!("skills/{skill_name}"));
+            push_resolved_skill_dir(paths, source, Harness::Agy, skill_name, &mut entries)?;
+        }
         Some(NativeTargetKind::ClaudeCommand { .. }) => entries.push("commands".to_owned()),
         Some(NativeTargetKind::ClaudeAgent { .. }) => entries.push("agents".to_owned()),
         Some(NativeTargetKind::ClaudeMcpConfig | NativeTargetKind::AgyMcpConfig) => {
@@ -886,7 +894,31 @@ fn preview_store_entries(classified: Option<&NativeTargetKind>) -> Vec<String> {
         Some(NativeTargetKind::AgyHooks) => entries.push("hooks".to_owned()),
         Some(NativeTargetKind::AgySettings) => entries.push("settings.toml".to_owned()),
     }
-    entries
+    Ok(entries)
+}
+
+fn push_resolved_skill_dir(
+    paths: &DaemonPaths,
+    source: &Path,
+    harness: Harness,
+    skill_name: &str,
+    entries: &mut Vec<String>,
+) -> Result<(), JsonRpcError> {
+    let store_root = paths.store_root().as_path();
+    let target =
+        crate::import::resolve_store_skill_dir(paths, store_root, source, harness, skill_name)
+            .map_err(import_error_to_jsonrpc)?;
+    let relative = target.strip_prefix(store_root).map_err(|_| {
+        JsonRpcError::domain_error(format!(
+            "resolved import target `{}` is outside the Store",
+            target.display()
+        ))
+    })?;
+    let relative = store_rel_string(relative);
+    if !entries.contains(&relative) {
+        entries.push(relative);
+    }
+    Ok(())
 }
 
 fn copy_store_for_preview(
@@ -1038,7 +1070,17 @@ fn reanchor_preview_error(
         ImportError::SymlinkTarget { path } => ImportError::SymlinkTarget {
             path: reanchor(path),
         },
+        ImportError::VariantTargetConflict {
+            native_path,
+            target,
+            native_name,
+        } => ImportError::VariantTargetConflict {
+            native_path,
+            target: reanchor(target),
+            native_name,
+        },
         other @ (ImportError::Store(_)
+        | ImportError::StoreLoad(_)
         | ImportError::Frontmatter(_)
         | ImportError::PromptIo(_)
         | ImportError::InvalidVarName { .. }

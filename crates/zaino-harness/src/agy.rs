@@ -95,7 +95,7 @@ pub(crate) fn plan(
             &rule.doc.frontmatter,
             rule.paths.as_deref(),
             rule.description.as_deref(),
-            &rule.name,
+            rule.native_stem(),
             &body,
         );
         let is_always_on = !matches!(rule.paths.as_deref(), Some(globs) if !globs.is_empty());
@@ -103,7 +103,7 @@ pub(crate) fn plan(
         let planned = render_with_frontmatter(
             Harness::Agy,
             &rule.store_path,
-            rules_dir.join(&rule.file_name),
+            rules_dir.join(rule.native_file_name()),
             vec![rule.store_path.clone()],
             &native_fm,
             &body,
@@ -133,11 +133,7 @@ pub(crate) fn plan(
                 .doc
                 .routing
                 .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
-                && (!skill.disable_model_invocation
-                    || skill
-                        .doc
-                        .routing
-                        .explicitly_includes_harness(Harness::Agy.as_str()))
+                && skill.agy_generate_included()
         },
     )?);
 
@@ -502,8 +498,8 @@ pub(crate) fn rule_native_frontmatter(
     rule_name: &str,
     body: &str,
 ) -> Frontmatter {
-    let base_fm =
-        frontmatter.without_keys(&["harnesses", "roles", "machines", "root", "paths", "trigger"]);
+    let base_fm = frontmatter
+        .without_keys(&["harnesses", "roles", "machines", "root", "paths", "trigger", "native_name"]);
 
     match paths {
         Some(globs) if !globs.is_empty() => {

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use zaino_config::{
     is_only_var_refs, is_secret_key_name, is_secret_value_pattern, is_valid_var_name,
-    redact_secret_preview, suggest_var_name,
+    parse_markdown_document, redact_secret_preview, suggest_var_name,
 };
 use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
 
@@ -18,7 +18,7 @@ use super::{
     write_store_file,
 };
 use skills::import_skills;
-pub(super) use skills::{SkillImportTarget, import_single_skill_file};
+pub(super) use skills::import_single_skill_file;
 
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
 const PEM_END_PREFIX: &str = "-----END ";
@@ -78,11 +78,12 @@ fn import_root_rules(
         (Some(raw), None) => {
             let converted = convert_markdown_for_store(
                 &raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: true,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
             let target = store_root.join("rules").join("claude.md");
@@ -98,11 +99,12 @@ fn import_root_rules(
         (None, Some(raw)) => {
             let converted = convert_markdown_for_store(
                 &raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Agy,
                     is_root: true,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
             let target = store_root.join("rules").join("agents.md");
@@ -118,20 +120,22 @@ fn import_root_rules(
         (Some(c_raw), Some(a_raw)) => {
             let c_shared = convert_markdown_for_store(
                 &c_raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: true,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
             let a_shared = convert_markdown_for_store(
                 &a_raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Agy,
                     is_root: true,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
             if c_shared == a_shared {
@@ -147,20 +151,22 @@ fn import_root_rules(
             } else {
                 let c_tagged = convert_markdown_for_store(
                     &c_raw,
-                    MarkdownImportOptions {
+                    &MarkdownImportOptions {
                         harness: Harness::Claude,
                         is_root: true,
                         tag_claude_only: false,
                         force_harness_tag: Some(Harness::Claude),
+                        native_name: None,
                     },
                 )?;
                 let a_tagged = convert_markdown_for_store(
                     &a_raw,
-                    MarkdownImportOptions {
+                    &MarkdownImportOptions {
                         harness: Harness::Agy,
                         is_root: true,
                         tag_claude_only: false,
                         force_harness_tag: Some(Harness::Agy),
+                        native_name: None,
                     },
                 )?;
                 write_store_file(
@@ -207,11 +213,12 @@ fn import_topic_rules(
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
-            MarkdownImportOptions {
+            &MarkdownImportOptions {
                 harness: Harness::Claude,
                 is_root: false,
                 tag_claude_only: false,
                 force_harness_tag: None,
+                native_name: None,
             },
         )?;
         seen_claude.insert(name, (raw, converted));
@@ -224,11 +231,12 @@ fn import_topic_rules(
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let agy_converted = convert_markdown_for_store(
             &raw,
-            MarkdownImportOptions {
+            &MarkdownImportOptions {
                 harness: Harness::Agy,
                 is_root: false,
                 tag_claude_only: false,
                 force_harness_tag: None,
+                native_name: None,
             },
         )?;
 
@@ -245,23 +253,20 @@ fn import_topic_rules(
             } else {
                 let c_tagged = convert_markdown_for_store(
                     &claude_raw,
-                    MarkdownImportOptions {
+                    &MarkdownImportOptions {
                         harness: Harness::Claude,
                         is_root: false,
                         tag_claude_only: false,
                         force_harness_tag: Some(Harness::Claude),
+                        native_name: None,
                     },
                 )?;
+                let native_stem = name.strip_suffix(".md").unwrap_or(&name).to_owned();
                 let a_tagged = convert_markdown_for_store(
                     &raw,
-                    MarkdownImportOptions {
-                        harness: Harness::Agy,
-                        is_root: false,
-                        tag_claude_only: false,
-                        force_harness_tag: Some(Harness::Agy),
-                    },
+                    &variant_markdown_options(&native_stem, Harness::Agy),
                 )?;
-                let agy_name = disambiguate_md_name(&name, "agy");
+                let agy_name = disambiguate_store_name(&name, "agy");
                 write_store_file(
                     store_root,
                     &store_root.join("rules").join(&name),
@@ -320,11 +325,12 @@ fn import_claude_commands(
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
-            MarkdownImportOptions {
+            &MarkdownImportOptions {
                 harness: Harness::Claude,
                 is_root: false,
                 tag_claude_only: true,
                 force_harness_tag: None,
+                native_name: None,
             },
         )?;
         write_store_file(
@@ -354,11 +360,12 @@ fn import_claude_agents(
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
-            MarkdownImportOptions {
+            &MarkdownImportOptions {
                 harness: Harness::Claude,
                 is_root: false,
                 tag_claude_only: true,
                 force_harness_tag: None,
+                native_name: None,
             },
         )?;
         write_store_file(
@@ -373,11 +380,67 @@ fn import_claude_agents(
     Ok(())
 }
 
-fn disambiguate_md_name(name: &str, suffix: &str) -> String {
+pub(super) fn disambiguate_store_name(name: &str, suffix: &str) -> String {
     match name.strip_suffix(".md") {
         Some(stem) => format!("{stem}-{suffix}.md"),
         None => format!("{name}-{suffix}"),
     }
+}
+
+/// Returns the Markdown import options used for a disambiguated Harness variant.
+pub(super) fn variant_markdown_options(
+    native_name: &str,
+    harness: Harness,
+) -> MarkdownImportOptions {
+    MarkdownImportOptions {
+        harness,
+        is_root: false,
+        tag_claude_only: false,
+        force_harness_tag: Some(harness),
+        native_name: Some(native_name.to_owned()),
+    }
+}
+
+/// Keeps `harnesses`, `roles`, `machines`, and `native_name` from an existing Store item.
+pub(super) fn preserve_existing_routing(
+    converted: &str,
+    target: &Path,
+) -> Result<String, ImportError> {
+    let existing_raw = match fs::read_to_string(target) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(converted.to_owned());
+        }
+        Err(source) => {
+            return Err(ImportError::ReadFile {
+                path: target.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let existing = parse_markdown_document(&existing_raw)?;
+    let routing = existing.frontmatter.routing()?;
+    let native_name = existing.frontmatter.get_native_name()?;
+    let doc = parse_markdown_document(converted)?;
+    // Keep routing exactly as the existing item has it, including absent keys. A forced
+    // Harness tag must not apply to an item that is already in the Store.
+    let mut frontmatter = doc.frontmatter.without_routing_keys();
+    if let Some(harnesses) = routing.harnesses.as_deref() {
+        let values: Vec<&str> = harnesses.iter().map(String::as_str).collect();
+        frontmatter = frontmatter.with_string_list("harnesses", &values);
+    }
+    if let Some(roles) = routing.roles.as_deref() {
+        let values: Vec<&str> = roles.iter().map(String::as_str).collect();
+        frontmatter = frontmatter.with_string_list("roles", &values);
+    }
+    if let Some(machines) = routing.machines.as_deref() {
+        let values: Vec<&str> = machines.iter().map(String::as_str).collect();
+        frontmatter = frontmatter.with_string_list("machines", &values);
+    }
+    if let Some(name) = native_name.as_deref() {
+        frontmatter = frontmatter.with_string("native_name", name);
+    }
+    Ok(frontmatter.render_markdown(&doc.body)?)
 }
 
 fn collect_md_files(dir: &Path) -> Result<BTreeMap<String, PathBuf>, ImportError> {

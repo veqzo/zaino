@@ -106,13 +106,13 @@ pub(crate) fn plan(
             &rule.doc.frontmatter,
             rule.paths.as_deref(),
             rule.description.as_deref(),
-            &rule.name,
+            rule.native_stem(),
             &body,
         );
         plan.files.push(render_with_frontmatter(
             Harness::Claude,
             &rule.store_path,
-            rules_dir.join(&rule.file_name),
+            rules_dir.join(rule.native_file_name()),
             vec![rule.store_path.clone()],
             &frontmatter,
             &body,

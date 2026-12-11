@@ -109,6 +109,7 @@ pub(super) async fn handle_effective_compute(
 ) -> Result<Value, JsonRpcError> {
     let parsed: EffectiveComputeParams = parse_required_params(params)?;
     let paths = state.paths.clone();
+    let env_role = state.env_role.clone();
     let result = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
         let dir = PathBuf::from(&parsed.dir);
@@ -116,28 +117,25 @@ pub(super) async fn handle_effective_compute(
             HarnessKind::Claude => Harness::Claude,
             HarnessKind::Agy => Harness::Agy,
         };
-        let explicit_role = parsed.role.is_some();
-        let role = match parsed.role {
-            Some(role) => Some(role),
-            None => resolve_machine_role(&paths)
-                .map_err(|err| JsonRpcError::domain_error(err.to_string()))?,
-        };
+        let machine_role = resolve_machine_role(&paths, env_role.as_deref())
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        let role_is_machine = parsed.role.is_none() && machine_role.is_some();
+        let role = parsed.role.or_else(|| machine_role.clone());
         let prober = LiveMcpProber;
-        let mut report = evaluate_effective_config(
+        let report = evaluate_effective_config(
             &paths,
             &machine,
             &EffectiveConfigRequest {
                 dir: &dir,
                 harness,
                 role: role.as_deref(),
+                machine_role: machine_role.as_deref(),
+                role_is_machine,
                 probe_project_mcp: parsed.probe_project_mcp,
             },
             &prober,
         )
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-        if !explicit_role {
-            report.role_notice = None;
-        }
         Ok(convert_effective_report(report))
     })
     .await?;
@@ -321,9 +319,10 @@ pub(super) async fn handle_sync_run(
     reject_unexpected_params(params)?;
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
+    let env_role = state.env_role.clone();
     let (result, status) = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
-        let res = run_sync_rpc(&paths, &machine).map_err(|err| match err {
+        let res = run_sync_rpc(&paths, &machine, env_role.as_deref()).map_err(|err| match err {
             SyncError::RebaseConflict(conflict) => {
                 let files: Vec<String> = conflict
                     .files

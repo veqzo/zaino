@@ -42,6 +42,7 @@ use status::{
 #[derive(Clone)]
 pub(crate) struct ServerState {
     pub(crate) paths: DaemonPaths,
+    pub(crate) env_role: Option<String>,
     pub(crate) notifications: broadcast::Sender<JsonRpcNotification>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) mutation_lock: Arc<Mutex<()>>,

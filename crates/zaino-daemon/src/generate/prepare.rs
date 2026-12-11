@@ -30,7 +30,7 @@ pub(super) fn prepare_run(
 ) -> Result<PreparedRun, GenerateError> {
     let store = load_store(paths.store_root())?;
     let role = match options.role.as_deref() {
-        None | Some("Default") => None,
+        None => None,
         Some(role_id) => Some(store.structured.resolve_role(role_id).ok_or_else(|| {
             GenerateError::UnknownRole {
                 role: role_id.to_owned(),

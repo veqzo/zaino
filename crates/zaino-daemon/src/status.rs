@@ -31,6 +31,10 @@ pub struct EffectiveConfigRequest<'a> {
     pub harness: Harness,
     /// Optional Role identifier for Role preview (`None` = `Default`).
     pub role: Option<&'a str>,
+    /// Active Machine Role identifier, if configured.
+    pub machine_role: Option<&'a str>,
+    /// Whether `role` is the Machine Role rather than an explicit Role preview.
+    pub role_is_machine: bool,
     /// Whether to probe MCP servers discovered in untrusted Project/ancestor config.
     pub probe_project_mcp: bool,
 }
@@ -223,10 +227,16 @@ pub fn evaluate_effective_config(
             request.harness.display_name()
         )
     });
-    let role_notice = role_entry.map(|_| {
-        "Preview. Today the Default loads. From Phase 2, Sessions with this Role load this."
-            .to_owned()
+    let role_notice = role_entry.and_then(|_| {
+        (!request.role_is_machine).then(|| match request.machine_role {
+            Some(machine_role) => format!(
+                "Preview. Today the Machine Role `{machine_role}` loads. From Phase 2, Sessions with this Role load this."
+            ),
+            None => "Preview. Today the Default loads. From Phase 2, Sessions with this Role load this."
+                .to_owned(),
+        })
     });
+    let compute_drift = role_entry.is_none() || request.role_is_machine;
 
     let directory_issue = check_directory(request.dir);
     let manifest = load_optional_manifest(paths);
@@ -289,7 +299,7 @@ pub fn evaluate_effective_config(
             LoadTiming::AtStart
         };
         let native_path = native_rule_path(paths, request.harness, rule.is_root, &rule.file_name);
-        let drifted = role_entry.is_none() && is_file_drifted(manifest.as_ref(), &native_path);
+        let drifted = compute_drift && is_file_drifted(manifest.as_ref(), &native_path);
 
         rows.push(EffectiveConfigRow {
             name: rule.file_name.clone(),
@@ -305,8 +315,9 @@ pub fn evaluate_effective_config(
         });
     }
 
-    // 2. Role instructions (on Role preview)
-    if let Some(role) = role_entry
+    // 2. Role instructions (on Role preview, not for the Machine Role)
+    if !request.role_is_machine
+        && let Some(role) = role_entry
         && let Some(instructions) = &role.instructions
     {
         let evaluated = evaluate_conditionals(instructions, &cond_ctx).map_err(|source| {
@@ -376,7 +387,7 @@ pub fn evaluate_effective_config(
         let overridden =
             project_skills.contains(&skill.name) || project_skills.contains(&display_name);
         let native_path = native_skill_path(paths, request.harness, &skill.name);
-        let drifted = role_entry.is_none() && is_file_drifted(manifest.as_ref(), &native_path);
+        let drifted = compute_drift && is_file_drifted(manifest.as_ref(), &native_path);
         let source = ItemSource::Zaino {
             store_path: skill.store_path.clone(),
             drifted,

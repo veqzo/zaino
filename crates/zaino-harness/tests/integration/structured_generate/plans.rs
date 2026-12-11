@@ -460,7 +460,8 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
     .expect_err("unknown default_policy must fail");
     assert!(matches!(
         policy_err,
-        HarnessGenerationError::UnknownDefaultPolicy { ref policy } if policy == "does-not-exist"
+        HarnessGenerationError::UnknownDefaultPolicy { ref policy, ref store_path }
+            if policy == "does-not-exist" && store_path == "settings.toml"
     ));
 
     fs::write(
@@ -505,4 +506,93 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
             names: vec!["MISSING_MCP_VAR".to_owned()],
         }
     );
+}
+
+#[test]
+fn role_policy_sources_and_errors_name_the_role_file() {
+    let tmp = TempDir::new().expect("temp dir");
+    let home = tmp.path();
+    let store_root = StoreRoot::new(home.join(".zaino"));
+    init_store(&store_root).expect("init store");
+    fs::write(
+        store_root.as_path().join("roles").join("planner.toml"),
+        "name = \"Planner\"\npolicy = \"role-policy\"\n",
+    )
+    .expect("write role");
+    fs::write(
+        store_root
+            .as_path()
+            .join("policies")
+            .join("role-policy.toml"),
+        "mode = \"plan\"\n",
+    )
+    .expect("write policy");
+    fs::write(
+        store_root.as_path().join("settings.toml"),
+        "default_policy = \"standard-dev\"\n",
+    )
+    .expect("write settings");
+
+    let store = load_store(&store_root).expect("load store");
+    let role = store
+        .structured
+        .resolve_role("planner")
+        .expect("resolve planner");
+    let machine = MachineName::new("workstation").expect("valid machine");
+    let secrets = SecretMap::new();
+    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
+    let plan = plan_generation(&GenerationContext {
+        store: &store,
+        store_root: &store_root,
+        machine: &machine,
+        role: Some(role),
+        home_dir: home,
+        claude_paths: &claude_paths,
+        secrets: &secrets,
+        platform: TargetPlatform::Unix,
+    })
+    .expect("plan generation");
+    let settings_patch =
+        find_patch(&plan, &claude_paths.settings_path()).expect("settings.json patch");
+    assert!(
+        settings_patch
+            .sources
+            .iter()
+            .any(|source| source == "roles/planner.toml"),
+        "{:?}",
+        settings_patch.sources
+    );
+    assert!(
+        !settings_patch
+            .sources
+            .iter()
+            .any(|source| source == "settings.toml"),
+        "{:?}",
+        settings_patch.sources
+    );
+
+    fs::write(
+        store_root.as_path().join("roles").join("planner.toml"),
+        "name = \"Planner\"\npolicy = \"missing-policy\"\n",
+    )
+    .expect("write role with unknown policy");
+    let broken_store = load_store(&store_root).expect("load broken store");
+    let broken_role = broken_store
+        .structured
+        .resolve_role("planner")
+        .expect("resolve planner");
+    let err = plan_generation(&GenerationContext {
+        store: &broken_store,
+        store_root: &store_root,
+        machine: &machine,
+        role: Some(broken_role),
+        home_dir: home,
+        claude_paths: &claude_paths,
+        secrets: &secrets,
+        platform: TargetPlatform::Unix,
+    })
+    .expect_err("unknown Role policy must fail");
+    let message = err.to_string();
+    assert!(message.contains("roles/planner.toml"), "{message}");
+    assert!(!message.contains("settings.toml"), "{message}");
 }

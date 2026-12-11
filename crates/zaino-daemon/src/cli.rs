@@ -14,8 +14,8 @@ use zaino_harness::Harness;
 
 use crate::generate::{GenerateError, GenerateOptions, GenerateReport, run_generate_with_options};
 use crate::identity::{
-    MachineIdentityError, load_local_settings, read_env_machine, resolve_machine_identity,
-    resolve_machine_role, save_local_settings,
+    MachineIdentityError, load_local_settings, normalize_machine_role, read_env_machine,
+    read_env_role, resolve_machine_identity, resolve_machine_role, save_local_settings,
 };
 use crate::import::{
     ImportError, NonInteractiveSecretPrompter, TerminalSecretPrompter, import_path,
@@ -50,7 +50,8 @@ enum Command {
         /// Optional git remote URL for Store synchronization.
         #[arg(long)]
         remote: Option<String>,
-        /// Optional Machine Role used by `generate` (overridden by `ZAINO_ROLE`).
+        /// Optional Machine Role used by `generate`; empty or `Default` clears it
+        /// (overridden by `ZAINO_ROLE`).
         #[arg(long)]
         role: Option<String>,
     },
@@ -278,11 +279,12 @@ fn run_init(
             .as_ref()
             .and_then(|settings| settings.remote.clone())
     });
-    let requested_role = role
-        .map(str::trim)
-        .filter(|role| !role.is_empty())
-        .map(str::to_owned);
-    let effective_role = requested_role.or_else(|| existing.and_then(|settings| settings.role));
+    let effective_role = match role {
+        Some(raw) => normalize_machine_role(raw),
+        None => existing
+            .and_then(|settings| settings.role)
+            .and_then(|role| normalize_machine_role(&role)),
+    };
 
     init_store(paths.store_root())?;
 
@@ -310,9 +312,10 @@ fn run_generate_command(
     let paths = DaemonPaths::resolve_from_env()?;
     let env_machine = read_env_machine()?;
     let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
+    let env_role = read_env_role()?;
     let options = GenerateOptions {
         overwrite,
-        role: resolve_machine_role(&paths)?,
+        role: resolve_machine_role(&paths, env_role.as_deref())?,
     };
     let report = run_generate_with_options(&paths, &resolved.name, &options)?;
     write_generate_report(&report, out, err)
@@ -322,7 +325,8 @@ fn run_sync_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), Daem
     let paths = DaemonPaths::resolve_from_env()?;
     let env_machine = read_env_machine()?;
     let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
-    let report = run_sync(&paths, &resolved.name)?;
+    let env_role = read_env_role()?;
+    let report = run_sync(&paths, &resolved.name, env_role.as_deref())?;
 
     if let Some(sha) = &report.commit_sha {
         writeln!(
@@ -617,23 +621,24 @@ fn run_status_command(
     let paths = DaemonPaths::resolve_from_env()?;
     let env_machine = read_env_machine()?;
     let resolved = resolve_machine_identity(&paths, env_machine.as_deref())?;
-    let explicit_role = role.is_some();
-    let role = role.map(str::to_owned).or(resolve_machine_role(&paths)?);
+    let env_role = read_env_role()?;
+    let machine_role = resolve_machine_role(&paths, env_role.as_deref())?;
+    let role_is_machine = role.is_none() && machine_role.is_some();
+    let role = role.map(str::to_owned).or_else(|| machine_role.clone());
     let prober = LiveMcpProber;
-    let mut report = evaluate_effective_config(
+    let report = evaluate_effective_config(
         &paths,
         &resolved.name,
         &EffectiveConfigRequest {
             dir,
             harness,
             role: role.as_deref(),
+            machine_role: machine_role.as_deref(),
+            role_is_machine,
             probe_project_mcp,
         },
         &prober,
     )?;
-    if !explicit_role {
-        report.role_notice = None;
-    }
     format_effective_config(&report, out)?;
     Ok(())
 }

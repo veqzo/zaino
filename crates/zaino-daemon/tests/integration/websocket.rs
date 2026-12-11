@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use zaino_config::{LocalSettings, MachineName, init_store};
 use zaino_daemon::{
     DEFAULT_DAEMON_PORT, DaemonPaths, PathOverrides, ServeConfig, ServeHandle, ServerError,
-    resolve_bind_addr, save_local_settings, start_server,
+    load_local_settings, resolve_bind_addr, save_local_settings, start_server,
 };
 use zaino_protocol::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
@@ -39,6 +39,10 @@ struct TestHarness {
 
 impl TestHarness {
     async fn start() -> anyhow::Result<Self> {
+        Self::start_with_env_role(None).await
+    }
+
+    async fn start_with_env_role(env_role: Option<String>) -> anyhow::Result<Self> {
         let tmp = TempDir::new()?;
         let overrides = PathOverrides {
             home_dir: Some(tmp.path().to_path_buf()),
@@ -61,6 +65,7 @@ impl TestHarness {
         let handle = start_server(ServeConfig {
             paths: paths.clone(),
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            env_role,
             shutdown: CancellationToken::new(),
         })
         .await?;
@@ -230,6 +235,7 @@ async fn non_loopback_bind_rejects_localhost_host_header() {
     let handle = start_server(ServeConfig {
         paths,
         bind_addr,
+        env_role: None,
         shutdown: CancellationToken::new(),
     })
     .await
@@ -1224,6 +1230,7 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         let err = start_server(ServeConfig {
             paths: paths2,
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            env_role: None,
             shutdown: CancellationToken::new(),
         })
         .await
@@ -1242,6 +1249,7 @@ async fn stalled_handshake_does_not_block_shutdown_and_bind_failure_preserves_to
     let err = start_server(ServeConfig {
         paths: harness.paths.clone(),
         bind_addr: harness.handle.local_addr,
+        env_role: None,
         shutdown: CancellationToken::new(),
     })
     .await
@@ -1320,6 +1328,87 @@ async fn settings_update_rejects_embedded_credentials_and_serializes_mutations()
 }
 
 #[tokio::test]
+async fn settings_update_keeps_the_stored_machine_role() {
+    let harness = TestHarness::start().await.expect("start harness");
+    save_local_settings(
+        &harness.paths,
+        &LocalSettings {
+            machine: MachineName::new("ws-test").expect("valid machine"),
+            remote: None,
+            role: Some("planner".to_owned()),
+        },
+    )
+    .expect("save local settings with role");
+
+    let mut ws = harness.connect().await.expect("connect ws");
+    assert!(
+        initialize_client(&mut ws, 1)
+            .await
+            .expect("init")
+            .get("result")
+            .is_some()
+    );
+
+    let updated = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SETTINGS_UPDATE,
+        Some(json!({ "machine": "ws-test" })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(updated["result"]["machine"], "ws-test");
+
+    let settings = load_local_settings(&harness.paths)
+        .expect("load local settings")
+        .expect("local settings exist");
+    assert_eq!(settings.role.as_deref(), Some("planner"));
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn effective_compute_uses_the_server_env_role() {
+    let harness = TestHarness::start_with_env_role(Some("planner".to_owned()))
+        .await
+        .expect("start harness");
+    std::fs::write(
+        harness
+            .paths
+            .store_root()
+            .as_path()
+            .join("roles")
+            .join("planner.toml"),
+        "name = \"Planner\"\n",
+    )
+    .expect("write planner role");
+
+    let mut ws = harness.connect().await.expect("connect ws");
+    assert!(
+        initialize_client(&mut ws, 1)
+            .await
+            .expect("init")
+            .get("result")
+            .is_some()
+    );
+
+    let computed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_EFFECTIVE_COMPUTE,
+        Some(json!({
+            "dir": harness.tmp.path().display().to_string(),
+            "harness": "claude"
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(computed["result"]["role_id"], "planner");
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn watcher_upgrades_when_store_is_created_after_startup() {
     let tmp = TempDir::new().expect("temp dir");
     let overrides = PathOverrides {
@@ -1334,6 +1423,7 @@ async fn watcher_upgrades_when_store_is_created_after_startup() {
     let handle = start_server(ServeConfig {
         paths: paths.clone(),
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        env_role: None,
         shutdown: CancellationToken::new(),
     })
     .await

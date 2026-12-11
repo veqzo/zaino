@@ -10,8 +10,8 @@ use zaino_config::{
 };
 use zaino_daemon::{
     DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
-    ENV_STORE_DIR, ImportError, PathOverrides, SecretCandidate, SecretDecision, SecretPrompter,
-    TerminalSecretPrompter, import_path,
+    ENV_ROLE, ENV_STORE_DIR, ImportError, PathOverrides, SecretCandidate, SecretDecision,
+    SecretPrompter, TerminalSecretPrompter, import_path,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -46,6 +46,7 @@ fn daemon_cmd(home: &Path) -> Command {
         .env_remove(ENV_CONFIG_DIR)
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
+        .env_remove(ENV_ROLE)
         .env_remove(ENV_CLAUDE_CONFIG_DIR)
         .env(ENV_HOME, home)
         .env(ENV_CONFIG_DIR, home.join("config"))

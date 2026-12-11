@@ -128,22 +128,37 @@ pub fn read_env_machine() -> Result<Option<String>, MachineIdentityError> {
     }
 }
 
+/// Reads the optional `ZAINO_ROLE` environment override.
+pub fn read_env_role() -> Result<Option<String>, MachineIdentityError> {
+    match std::env::var_os(ENV_ROLE) {
+        None => Ok(None),
+        Some(val) => val
+            .into_string()
+            .map(Some)
+            .map_err(|_| MachineIdentityError::NonUnicodeEnvRole),
+    }
+}
+
+/// Normalizes a Machine Role value: trims it and maps empty or `Default` to unset.
+pub fn normalize_machine_role(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && trimmed != "Default").then(|| trimmed.to_owned())
+}
+
 /// Resolves the active Machine Role, giving `ZAINO_ROLE` precedence over local settings.
 ///
-/// An empty `ZAINO_ROLE` means unset and suppresses the persisted Role.
-pub fn resolve_machine_role(paths: &DaemonPaths) -> Result<Option<String>, MachineIdentityError> {
-    if let Some(raw) = match std::env::var_os(ENV_ROLE) {
-        None => None,
-        Some(val) => Some(
-            val.into_string()
-                .map_err(|_| MachineIdentityError::NonUnicodeEnvRole)?,
-        ),
-    } {
-        let trimmed = raw.trim();
-        return Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+/// An empty or `Default` value means unset and suppresses the persisted Role.
+pub fn resolve_machine_role(
+    paths: &DaemonPaths,
+    env_role: Option<&str>,
+) -> Result<Option<String>, MachineIdentityError> {
+    if let Some(raw) = env_role {
+        return Ok(normalize_machine_role(raw));
     }
 
-    Ok(load_local_settings(paths)?.and_then(|settings| settings.role))
+    Ok(load_local_settings(paths)?
+        .and_then(|settings| settings.role)
+        .and_then(|role| normalize_machine_role(&role)))
 }
 
 /// Machine-local workspace directory preferences persisted outside `~/.zaino`.

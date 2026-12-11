@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zaino_config::{
     ConditionalError, FrontmatterError, HookEntry, HookTool, MachineName, McpServerEntry,
-    McpTransport, RoleEntry, RuleEntry, SecretError, SecretMap, SkillEntry, StoreRoot,
-    StoreSnapshot,
+    McpTransport, RoleEntry, RoutingFilter, RuleEntry, SecretError, SecretMap, SkillEntry,
+    StoreRoot, StoreSnapshot,
 };
 
 use crate::agy;
@@ -346,11 +346,13 @@ pub enum HarnessGenerationError {
         /// Maximum allowed byte length (`24_576`).
         max_bytes: usize,
     },
-    /// `default_policy` in `settings.toml` did not match any Store or built-in policy.
-    #[error("unknown `default_policy` `{policy}` in `settings.toml`")]
+    /// The configured policy did not match any Store or built-in policy.
+    #[error("unknown policy `{policy}` in `{store_path}`")]
     UnknownDefaultPolicy {
         /// Configured policy identifier.
         policy: String,
+        /// Store-relative file that configured the policy.
+        store_path: String,
     },
     /// A hook entry referenced a script missing under `~/.zaino/hooks/scripts/`.
     #[error("hook `{store_path}` references missing script `hooks/scripts/{script}`")]
@@ -447,6 +449,24 @@ pub(crate) fn selects_hook(
                     .routing
                     .matches_default_generate(harness.as_str(), ctx.machine)
         }
+    }
+}
+
+pub(crate) fn selects_routing(
+    ctx: &GenerationContext<'_>,
+    harness: Harness,
+    routing: &RoutingFilter,
+) -> bool {
+    match ctx.role {
+        Some(active) => {
+            routing.matches_harness(harness.as_str())
+                && routing.matches_machine(ctx.machine)
+                && match routing.roles.as_deref() {
+                    None => true,
+                    Some(roles) => roles.iter().any(|role| role == &active.id),
+                }
+        }
+        None => routing.matches_default_generate(harness.as_str(), ctx.machine),
     }
 }
 

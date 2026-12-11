@@ -1070,13 +1070,15 @@ pub(super) async fn handle_config_regenerate(
     let parsed: ConfigRegenerateParams = parse_params(params)?;
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
-    let options = GenerateOptions {
-        overwrite: overwrite_paths(&parsed.overwrite)?,
-        role: resolve_machine_role(&paths)
-            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?,
-    };
+    let env_role = state.env_role.clone();
+    let overwrite = overwrite_paths(&parsed.overwrite)?;
     let result = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
+        let options = GenerateOptions {
+            overwrite,
+            role: resolve_machine_role(&paths, env_role.as_deref())
+                .map_err(|err| JsonRpcError::domain_error(err.to_string()))?,
+        };
         let report = run_generate_with_options(&paths, &machine, &options)
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         Ok(ConfigRegenerateResult {

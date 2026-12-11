@@ -718,6 +718,7 @@ fn import_honors_claude_config_dir_without_zaino_home() {
             .env_remove(ENV_CONFIG_DIR)
             .env_remove(ENV_DATA_DIR)
             .env_remove(ENV_MACHINE)
+            .env_remove(ENV_ROLE)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env("HOME", &home)

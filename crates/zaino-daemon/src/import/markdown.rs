@@ -1086,7 +1086,7 @@ fn assignment_secret_values(
                 && is_secret_assignment(
                     &line[name_start..name_end],
                     &line[trimmed_start..trimmed_end],
-                    line[value_start..value_end].starts_with('\''),
+                    quote_kind_of(&line[value_start..value_end]),
                     var_ref_syntax,
                 )
             {
@@ -1131,7 +1131,7 @@ fn assignment_secret_values(
                 && is_secret_assignment(
                     name,
                     &line[trimmed_start..trimmed_end],
-                    line[value_start..value_end].starts_with('\''),
+                    quote_kind_of(&line[value_start..value_end]),
                     var_ref_syntax,
                 )
             {
@@ -1277,7 +1277,7 @@ fn scan_inline_assignments(
         ) && is_secret_assignment(
             name,
             &line[trimmed_start..trimmed_end],
-            line[start + val_rel_start..start + raw_end].starts_with('\''),
+            quote_kind_of(&line[start + val_rel_start..start + raw_end]),
             var_ref_syntax,
         ) {
             let end_token_index = token_index_for_byte(spans, token_index, trimmed_end);
@@ -1364,10 +1364,27 @@ fn trimmed_assignment_value(
     Some((start + offset, start + offset + trimmed.len()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteKind {
+    Unquoted,
+    SingleQuoted,
+    DoubleQuoted,
+}
+
+fn quote_kind_of(raw_value: &str) -> QuoteKind {
+    if raw_value.starts_with('\'') {
+        QuoteKind::SingleQuoted
+    } else if raw_value.starts_with('"') {
+        QuoteKind::DoubleQuoted
+    } else {
+        QuoteKind::Unquoted
+    }
+}
+
 fn is_secret_assignment(
     name: &str,
     value: &str,
-    single_quoted: bool,
+    quote_kind: QuoteKind,
     var_ref_syntax: VarRefSyntax,
 ) -> bool {
     let name = name
@@ -1380,7 +1397,7 @@ fn is_secret_assignment(
         return false;
     }
     (is_secret_key_name(name) || name.eq_ignore_ascii_case("pin"))
-        && assignment_value_is_secret(value, single_quoted, var_ref_syntax)
+        && assignment_value_is_secret(value, quote_kind, var_ref_syntax)
 }
 
 fn is_lookalike_assignment_name(name: &str) -> bool {
@@ -1410,17 +1427,39 @@ fn is_plain_identifier(value: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
+fn is_plain_alphabetic_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphabetic() || ch == '_')
+}
+
 fn assignment_value_is_secret(
     value: &str,
-    single_quoted: bool,
+    quote_kind: QuoteKind,
     var_ref_syntax: VarRefSyntax,
 ) -> bool {
-    !value.contains(['(', '[', '{'])
-        && !is_qualified_identifier(value)
-        && !is_placeholder_or_var_inner(value, single_quoted, var_ref_syntax)
-        && !value.eq_ignore_ascii_case("Bearer")
-        && !value.eq_ignore_ascii_case("Basic")
-        && !is_placeholder_word(value)
+    let single_quoted = matches!(quote_kind, QuoteKind::SingleQuoted);
+    if value.contains(['(', '[', '{'])
+        || is_qualified_identifier(value)
+        || is_placeholder_or_var_inner(value, single_quoted, var_ref_syntax)
+        || value.eq_ignore_ascii_case("Bearer")
+        || value.eq_ignore_ascii_case("Basic")
+        || is_placeholder_word(value)
+    {
+        return false;
+    }
+    if is_secret_value_pattern(value) {
+        return true;
+    }
+    // Generic assignment values shorter than 6 chars or unquoted plain code identifiers
+    // (such as `const sessionKey = prefix + '-session'`) are almost always false positives.
+    value.chars().count() >= 6
+        && !(matches!(quote_kind, QuoteKind::Unquoted)
+            && is_plain_alphabetic_identifier(value)
+            && value.len() < 16)
 }
 
 fn is_qualified_identifier(value: &str) -> bool {

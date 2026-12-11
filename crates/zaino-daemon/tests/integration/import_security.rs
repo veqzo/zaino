@@ -2796,3 +2796,78 @@ fn closed_blockquote_shell_fence_keeps_bare_dollar_refs() -> Result<(), Box<dyn 
     );
     Ok(())
 }
+
+#[test]
+fn skill_support_js_identifiers_and_short_values_are_not_flagged() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/impeccable");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: impeccable\n---\n\nSafe skill.\n",
+    )?;
+    let js_src = concat!(
+        "const sessionKey = prefix + '-session';\n",
+        "const key = i;\n",
+        "let token = \"abc\";\n",
+        "const apiKey = rawKey;\n",
+        "const auth = ok;\n",
+    );
+    write_fixture(&skill_dir.join("scripts/live-browser-session.js"), js_src)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/impeccable/scripts/live-browser-session.js"),
+    )?;
+
+    assert_eq!(stored, js_src);
+    assert!(
+        report.replaced_secrets.is_empty(),
+        "JS identifiers and short values must not be flagged: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn markdown_regex_doc_patterns_are_not_flagged_while_real_sk_key_is_flagged()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let commands_dir = home.join(".claude/commands");
+    let doc_src = "Match `sk-[A-Za-z0-9]{20,}` or `AKIA[0-9A-Z]{16}` in docs.\n";
+    write_fixture(&commands_dir.join("verify.md"), doc_src)?;
+    write_fixture(
+        &commands_dir.join("real-key.md"),
+        "Use sk-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd here.\n", // secret-scan:allow
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let stored_doc = fs::read_to_string(paths.store_root().as_path().join("commands/verify.md"))?;
+    assert!(
+        stored_doc.contains("sk-[A-Za-z0-9]{20,}"),
+        "doc regex must remain intact: {stored_doc}"
+    );
+    assert!(
+        stored_doc.contains("AKIA[0-9A-Z]{16}"),
+        "doc regex must remain intact: {stored_doc}"
+    );
+    let stored_real =
+        fs::read_to_string(paths.store_root().as_path().join("commands/real-key.md"))?;
+    assert!(!stored_real.contains("sk-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd")); // secret-scan:allow
+    assert_eq!(
+        report.replaced_secrets.len(),
+        1,
+        "only the real sk- key must be flagged: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}

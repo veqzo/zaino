@@ -623,18 +623,34 @@ const SECRET_VALUE_PREFIXES: [&str; 33] = [
 
 const MAX_SECRET_TOKEN_BYTES: usize = 8 * 1024;
 
-// `has_dot` says whether `token` contains a `.`. Callers track it so long tokens stay linear.
-fn has_known_secret_prefix(token: &str, has_dot: bool) -> bool {
+// `has_dot` and `has_regex` are tracked by callers so long tokens stay linear.
+fn has_known_secret_prefix(token: &str, has_dot: bool, has_regex: bool) -> bool {
+    if has_regex {
+        return false;
+    }
     for prefix in SECRET_VALUE_PREFIXES {
-        if token.starts_with(prefix)
+        if let Some(rest) = token.strip_prefix(prefix)
             && token.len() >= 12
-            && !is_only_var_refs(&token[prefix.len()..])
+            && !is_only_var_refs(rest)
             && (prefix != "eyJ" || (has_dot && is_jwt_shape(token)))
         {
             return true;
         }
     }
     false
+}
+
+fn find_regex_char(slice: &str, base_offset: usize, full: &str) -> Option<usize> {
+    let full_bytes = full.as_bytes();
+    for (rel, b) in slice.bytes().enumerate() {
+        let abs = base_offset + rel;
+        if matches!(b, b'[' | b']' | b'*' | b'?' | b'\\')
+            || (b == b'{' && abs.checked_sub(1).is_none_or(|prev| full_bytes[prev] != b'$'))
+        {
+            return Some(abs);
+        }
+    }
+    None
 }
 
 /// Returns `true` if `val` contains a known secret value prefix, PEM header, auth scheme, or URL credential.
@@ -648,12 +664,16 @@ pub fn is_secret_value_pattern(val: &str) -> bool {
 
     let mut token_end = 0usize;
     let mut next_dot = val.find('.');
+    let mut next_regex = find_regex_char(val, 0, val);
     for (idx, _) in val.char_indices() {
         if idx >= token_end {
             token_end = idx + extract_value_token(&val[idx..]).len();
         }
         if next_dot.is_some_and(|dot| dot < idx) {
             next_dot = val[idx..].find('.').map(|offset| idx + offset);
+        }
+        if next_regex.is_some_and(|pos| pos < idx) {
+            next_regex = find_regex_char(&val[idx..], idx, val);
         }
         if !is_token_boundary(val, idx) {
             continue;
@@ -664,7 +684,8 @@ pub fn is_secret_value_pattern(val: &str) -> bool {
             capped_end -= 1;
         }
         let has_dot = next_dot.is_some_and(|dot| dot < capped_end);
-        if has_known_secret_prefix(&val[idx..capped_end], has_dot) {
+        let has_regex = next_regex.is_some_and(|pos| pos < capped_end);
+        if has_known_secret_prefix(&val[idx..capped_end], has_dot, has_regex) {
             return true;
         }
         if let Some(rest) = strip_auth_scheme_prefix(slice, "Bearer ")
@@ -754,7 +775,11 @@ fn has_secret_url_query_param(val: &str) -> bool {
                     continue;
                 }
                 if is_secret_key_name(param_name)
-                    || has_known_secret_prefix(trimmed_val, trimmed_val.contains('.'))
+                    || has_known_secret_prefix(
+                        trimmed_val,
+                        trimmed_val.contains('.'),
+                        find_regex_char(trimmed_val, 0, trimmed_val).is_some(),
+                    )
                 {
                     return true;
                 }

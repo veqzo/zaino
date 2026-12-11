@@ -444,6 +444,84 @@ Common
 }
 
 #[test]
+fn merge_conditional_body_appends_after_nested_hidden_block_inside_matched_frame() {
+    let store_body = "\
+# Rule
+<!-- harness: claude -->
+Visible claude text.
+<!-- machine: other -->
+Hidden machine text.
+<!-- /machine -->
+<!-- /harness -->
+";
+    let ctx = ConditionContext {
+        harness: Some("claude"),
+        role: None,
+        machine: Some("workstation"),
+    };
+    let native = evaluate_conditionals(store_body, &ctx).expect("render native");
+    let edited = format!("{native}Appended line.\n");
+
+    let merged = merge_conditional_body(store_body, &edited, &ctx).expect("merge should succeed");
+
+    let appended = merged
+        .find("Appended line.")
+        .expect("appended line must stay");
+    let harness_close = merged
+        .rfind("<!-- /harness -->")
+        .expect("closing directive must stay");
+    assert!(
+        appended > harness_close,
+        "appended text must land after the matched harness block:\n{merged}"
+    );
+    assert_eq!(
+        merged.matches("Hidden machine text.").count(),
+        1,
+        "hidden machine text must not be duplicated:\n{merged}"
+    );
+    assert_eq!(
+        evaluate_conditionals(&merged, &ctx).expect("re-evaluate"),
+        edited
+    );
+}
+
+#[test]
+fn merge_conditional_body_appends_after_combined_close_and_open_directive() {
+    let store_body = "\
+# Rule
+<!-- harness: claude -->
+C
+<!-- /harness --><!-- harness: agy -->
+A
+<!-- /harness -->
+";
+    let ctx = ConditionContext {
+        harness: Some("claude"),
+        role: None,
+        machine: Some("workstation"),
+    };
+    let native = evaluate_conditionals(store_body, &ctx).expect("render native");
+    let edited = format!("{native}Appended line.\n");
+
+    let merged = merge_conditional_body(store_body, &edited, &ctx).expect("merge should succeed");
+
+    let appended = merged
+        .find("Appended line.")
+        .expect("appended line must stay");
+    let final_close = merged
+        .rfind("<!-- /harness -->")
+        .expect("closing directive must stay");
+    assert!(
+        appended > final_close,
+        "appended text must land after the agy block:\n{merged}"
+    );
+    assert_eq!(
+        evaluate_conditionals(&merged, &ctx).expect("re-evaluate"),
+        edited
+    );
+}
+
+#[test]
 fn merge_conditional_body_rejects_unmappable_edit_across_hidden_block() {
     let store_body = "\
 # Top

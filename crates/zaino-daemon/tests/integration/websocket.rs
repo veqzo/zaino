@@ -2365,7 +2365,7 @@ Use gh CLI for GitHub operations.
     )
     .expect("write git-workflow rule");
 
-    let mixed_rule = store.join("rules/mixed.md");
+    let mixed_rule = store.join("rules").join("mixed.md");
     std::fs::write(
         &mixed_rule,
         "\

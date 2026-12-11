@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
+use zaino_harness::{
+    FilePermissions, Harness, MarkdownImportOptions, NativeTargetKind, convert_markdown_for_store,
+};
 
 use super::super::{
     ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, OverwriteMode, SecretPrompter,
@@ -100,6 +102,7 @@ pub(in super::super) struct SkillImportTarget<'a> {
     pub(in super::super) skill_name: &'a str,
     pub(in super::super) rel_path: &'a Path,
     pub(in super::super) harness: Harness,
+    pub(in super::super) kind: &'a NativeTargetKind,
 }
 
 pub(in super::super) fn import_single_skill_file(
@@ -114,6 +117,7 @@ pub(in super::super) fn import_single_skill_file(
         skill_name,
         rel_path,
         harness,
+        kind,
     } = target_info;
     let skill_src_file = source.path;
     let valid_skill_name = !skill_name.is_empty()
@@ -168,7 +172,7 @@ pub(in super::super) fn import_single_skill_file(
                 tag_claude_only: false,
                 force_harness_tag: None,
             },
-            false,
+            Some(kind),
             adopt,
         )?;
         write_store_file(

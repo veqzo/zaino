@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use zaino_config::{MachineName, RemoteUrlError, validate_remote_url};
+use zaino_config::{MachineName, RemoteUrlError, StoreLoadError, load_store, validate_remote_url};
 use zaino_protocol::{SyncRunResult, SyncStatusResult};
 
 use crate::generate::{GenerateError, GenerateOptions, GenerateReport, run_generate_with_options};
@@ -116,6 +116,9 @@ pub enum SyncError {
     /// A `git` subprocess failed or timed out.
     #[error(transparent)]
     Git(#[from] GitError),
+    /// The Store failed validation before sync could commit or push.
+    #[error("refusing to sync an invalid Store: {0}")]
+    InvalidStore(#[source] Box<StoreLoadError>),
     /// Running `generate` after sync failed.
     #[error(transparent)]
     Generate(#[from] GenerateError),
@@ -301,6 +304,7 @@ fn run_sync_inner(
             store_root: store_root.to_path_buf(),
         });
     }
+    load_store(paths.store_root()).map_err(|source| SyncError::InvalidStore(Box::new(source)))?;
 
     let pre_sync_head = rev_parse_head_opt(store_root)?;
     let mut branch = current_branch(store_root)?;

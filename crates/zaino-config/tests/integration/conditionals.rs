@@ -374,6 +374,76 @@ Claude body.
 }
 
 #[test]
+fn merge_conditional_body_appends_before_a_following_hidden_block() {
+    let store_body = "\
+# Rule
+<!-- harness: claude -->
+C
+<!-- /harness -->
+<!-- harness: agy -->
+A
+<!-- /harness -->
+";
+    let ctx = ConditionContext {
+        harness: Some("claude"),
+        role: None,
+        machine: Some("workstation"),
+    };
+    let native = evaluate_conditionals(store_body, &ctx).expect("render native");
+    let edited = format!("{native}New\n");
+
+    let merged = merge_conditional_body(store_body, &edited, &ctx).expect("merge should succeed");
+
+    let appended = merged.find("New").expect("appended line must stay");
+    let claude_close = merged
+        .find("<!-- /harness -->")
+        .expect("closing directive must stay");
+    let agy_open = merged
+        .find("<!-- harness: agy -->")
+        .expect("agy opening directive must stay");
+    assert!(
+        claude_close < appended && appended < agy_open,
+        "appended text must land outside the following agy block:\n{merged}"
+    );
+    assert_eq!(
+        evaluate_conditionals(&merged, &ctx).expect("re-evaluate"),
+        edited
+    );
+}
+
+#[test]
+fn merge_conditional_body_places_inserted_text_after_a_trailing_matched_block() {
+    let store_body = "\
+<!-- harness: claude -->
+X
+<!-- /harness -->
+Common
+";
+    let ctx = ConditionContext {
+        harness: Some("claude"),
+        role: None,
+        machine: Some("workstation"),
+    };
+    let native = evaluate_conditionals(store_body, &ctx).expect("render native");
+    let edited = native.replace("X\n", "X\nNew\n");
+
+    let merged = merge_conditional_body(store_body, &edited, &ctx).expect("merge should succeed");
+
+    let inserted = merged.find("New").expect("inserted line must stay");
+    let closing = merged
+        .find("<!-- /harness -->")
+        .expect("closing directive must stay");
+    assert!(
+        inserted > closing,
+        "inserted text must land after the matched block:\n{merged}"
+    );
+    assert_eq!(
+        evaluate_conditionals(&merged, &ctx).expect("re-evaluate"),
+        edited
+    );
+}
+
+#[test]
 fn merge_conditional_body_rejects_unmappable_edit_across_hidden_block() {
     let store_body = "\
 # Top

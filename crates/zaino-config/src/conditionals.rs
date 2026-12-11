@@ -162,6 +162,7 @@ struct OpenFrame {
 enum StoreLineKind {
     MatchedContent,
     Directive,
+    ClosingDirective,
     UnmatchedContent,
     MixedDirective,
 }
@@ -264,13 +265,13 @@ pub fn merge_conditional_body(
             }
         } else if hunk.base_start == rendered_lines.len() {
             // Appending at the end of the rendered native view maps directly after the last
-            // visible Store line. Skip directive-only lines that close its block so the new text
-            // stays outside the block, and stop before any trailing hidden block.
+            // visible Store line. Skip closing directives of its block so the new text stays
+            // outside the block, and stop before any following hidden block.
             let mut insert_after = rendered_lines
                 .last()
                 .map_or(0, |line| line.store_idx.saturating_add(1));
             while insert_after < store_lines.len()
-                && store_lines[insert_after].kind == StoreLineKind::Directive
+                && store_lines[insert_after].kind == StoreLineKind::ClosingDirective
             {
                 insert_after += 1;
             }
@@ -301,13 +302,21 @@ pub fn merge_conditional_body(
             {
                 return Err(MergeConditionalError::Unmappable);
             }
-            for line in &store_lines[s_cursor..=s_prev] {
+            // Insert after the closing directives of the preceding matched block so new text
+            // does not become conditional.
+            let mut insert_after = s_prev + 1;
+            while insert_after < s_next
+                && store_lines[insert_after].kind == StoreLineKind::ClosingDirective
+            {
+                insert_after += 1;
+            }
+            for line in &store_lines[s_cursor..insert_after] {
                 merged.push(line.raw.clone());
             }
             for &line in &edited[hunk.edit_start..hunk.edit_end] {
                 merged.push(line.to_owned());
             }
-            s_cursor = s_prev + 1;
+            s_cursor = insert_after;
         }
     }
 
@@ -517,6 +526,7 @@ fn evaluate_lines(
         let mut buf = String::new();
         let mut saw_non_ws_text = false;
         let mut dropped_non_empty_text = false;
+        let mut saw_close = false;
 
         for seg in segments {
             match seg {
@@ -538,25 +548,30 @@ fn evaluate_lines(
                         matched,
                     });
                 }
-                Segment::Close { kind } => match stack.pop() {
-                    None => {
-                        return Err(ConditionalError::UnexpectedClosing { kind, line: lineno });
+                Segment::Close { kind } => {
+                    saw_close = true;
+                    match stack.pop() {
+                        None => {
+                            return Err(ConditionalError::UnexpectedClosing { kind, line: lineno });
+                        }
+                        Some(frame) if frame.kind != kind => {
+                            return Err(ConditionalError::MismatchedClosing {
+                                expected: frame.kind,
+                                found: kind,
+                                line: lineno,
+                            });
+                        }
+                        Some(_) => {}
                     }
-                    Some(frame) if frame.kind != kind => {
-                        return Err(ConditionalError::MismatchedClosing {
-                            expected: frame.kind,
-                            found: kind,
-                            line: lineno,
-                        });
-                    }
-                    Some(_) => {}
-                },
+                }
             }
         }
 
         if !saw_non_ws_text || buf.trim().is_empty() {
             let kind = if dropped_non_empty_text {
                 StoreLineKind::UnmatchedContent
+            } else if saw_close {
+                StoreLineKind::ClosingDirective
             } else {
                 StoreLineKind::Directive
             };

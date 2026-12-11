@@ -44,7 +44,9 @@ impl PathOverrides {
         let claude_config_dir = if home_dir.is_some() {
             None
         } else {
-            read_optional_path_env(ENV_CLAUDE_CONFIG_DIR)?
+            std::env::var_os(ENV_CLAUDE_CONFIG_DIR)
+                .filter(|val| !val.is_empty())
+                .map(PathBuf::from)
         };
         Ok(Self {
             home_dir,
@@ -59,7 +61,7 @@ impl PathOverrides {
 /// Errors produced when resolving Store and Machine-local directories.
 #[derive(Debug, Error)]
 pub enum DaemonPathError {
-    /// A `ZAINO_*` or `CLAUDE_CONFIG_DIR` path override environment variable was set to an empty string.
+    /// A `ZAINO_*` path override environment variable was set to an empty string.
     #[error("environment variable `{name}` is set but empty")]
     EmptyEnvVar {
         /// Name of the empty environment variable.
@@ -150,7 +152,12 @@ impl DaemonPaths {
         let config_dir = overrides.config_dir.clone().unwrap_or(default_config);
         let data_dir = overrides.data_dir.clone().unwrap_or(default_data);
 
-        let (claude_root, claude_json_path) = match &overrides.claude_config_dir {
+        let claude_config_dir_override = overrides
+            .claude_config_dir
+            .as_deref()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let (claude_root, claude_json_path) = match &claude_config_dir_override {
             Some(dir) => {
                 if !dir.is_absolute() {
                     return Err(DaemonPathError::RelativeEnvVar {
@@ -171,7 +178,7 @@ impl DaemonPaths {
             store_root,
             config_dir,
             data_dir,
-            claude_config_dir_override: overrides.claude_config_dir.clone(),
+            claude_config_dir_override,
             claude_root,
             claude_json_path,
         })

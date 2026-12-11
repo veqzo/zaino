@@ -326,3 +326,57 @@ fn relative_claude_config_dir_fails_naming_variable() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("CLAUDE_CONFIG_DIR"), "stderr: {stderr}");
 }
+
+#[test]
+fn empty_claude_config_dir_falls_back_to_home_dot_claude() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("create home");
+
+    let resolved = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(tmp.path().join("store")),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        claude_config_dir: Some(std::path::PathBuf::from("")),
+    })
+    .expect("empty CLAUDE_CONFIG_DIR must fall back");
+    assert_eq!(resolved.claude_root(), home.join(".claude"));
+    assert_eq!(resolved.claude_json_path(), home.join(".claude.json"));
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .env_remove("ZAINO_HOME")
+            .env_remove("ZAINO_STORE_DIR")
+            .env_remove("ZAINO_CONFIG_DIR")
+            .env_remove("ZAINO_DATA_DIR")
+            .env_remove("ZAINO_MACHINE")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env("HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", "")
+            .args(args)
+            .output()
+            .expect("run zaino-daemon")
+    };
+
+    let init_out = run(&["init", "--machine", "workstation"]);
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    std::fs::write(
+        home.join(".zaino/rules/root.md"),
+        "---\nroot: true\n---\n\nHi\n",
+    )
+    .expect("write root rule");
+
+    let gen_out = run(&["generate"]);
+    assert!(
+        gen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    assert!(home.join(".claude/CLAUDE.md").is_file());
+}

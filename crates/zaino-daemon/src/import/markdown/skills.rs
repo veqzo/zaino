@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions};
+use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, NativeTargetKind};
 
 use super::super::{
     ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, OverwriteMode, SecretPrompter,
@@ -113,6 +113,7 @@ pub(in super::super) fn import_single_skill_file(
     harness: Harness,
     store_dir: &Path,
     store_root: &Path,
+    kind: Option<&NativeTargetKind>,
     adopt: super::super::AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
@@ -181,7 +182,7 @@ pub(in super::super) fn import_single_skill_file(
             &target,
             &raw,
             &opts,
-            false,
+            kind,
             adopt,
         )?;
         let converted = if adopt.tracked_sources.is_none() {

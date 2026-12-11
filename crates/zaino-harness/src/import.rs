@@ -62,6 +62,20 @@ pub enum NativeTargetKind {
     AgySettings,
 }
 
+impl NativeTargetKind {
+    /// Returns `true` for root and topic rule targets under `rules/`.
+    #[must_use]
+    pub const fn is_rule(&self) -> bool {
+        matches!(
+            self,
+            Self::ClaudeRootRule
+                | Self::ClaudeTopicRule { .. }
+                | Self::AgyRootRule
+                | Self::AgyTopicRule { .. }
+        )
+    }
+}
+
 /// Classifies `path` if it matches a known Claude Code or `agy` native config location.
 pub fn classify_native_path(
     home_dir: &Path,

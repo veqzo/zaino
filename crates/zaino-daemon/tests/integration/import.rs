@@ -776,8 +776,9 @@ fn import_error_for_invalid_frontmatter_names_source_path() {
     let err = import_path(&paths, &skill_file, &mut prompter)
         .expect_err("invalid frontmatter must fail the import");
     let message = err.to_string();
+    let canonical = fs::canonicalize(&skill_file).expect("canonical source path");
     assert!(
-        message.contains(&skill_file.display().to_string()),
+        message.contains(&canonical.display().to_string()),
         "frontmatter parse error must name the file path: {message}"
     );
     assert!(
@@ -806,8 +807,9 @@ fn import_error_for_invalid_json_names_source_path() {
     let err = import_path(&paths, &mcp_file, &mut prompter)
         .expect_err("invalid JSON must fail the import");
     let message = err.to_string();
+    let canonical = fs::canonicalize(&mcp_file).expect("canonical source path");
     assert!(
-        message.contains(&mcp_file.display().to_string()),
+        message.contains(&canonical.display().to_string()),
         "JSON parse error must name the file path: {message}"
     );
     assert!(
@@ -1053,8 +1055,8 @@ fn agy_variant_import_sets_native_name_and_generate_overwrites_without_unmanaged
     assert_eq!(skill_at_start.len(), 1, "skill should be listed once");
     assert_eq!(skill_at_start[0].name, "paseo-advisor");
     assert_eq!(
-        skill_at_start[0].path,
-        native_agy_skill.display().to_string()
+        Path::new(&skill_at_start[0].path),
+        native_agy_skill.as_path()
     );
     assert!(matches!(
         &skill_at_start[0].source,
@@ -1072,7 +1074,7 @@ fn agy_variant_import_sets_native_name_and_generate_overwrites_without_unmanaged
         .collect();
     assert_eq!(rule_rows.len(), 1);
     assert_eq!(rule_rows[0].name, "coding-style.md");
-    assert_eq!(rule_rows[0].path, native_agy_rule.display().to_string());
+    assert_eq!(Path::new(&rule_rows[0].path), native_agy_rule.as_path());
 }
 
 #[test]

@@ -555,8 +555,8 @@ pub(crate) fn import_path_with_source_and_machine(
         tracked_sources,
     };
 
-    match classify_native_path(&canonical_home, &canonical_claude, source.path) {
-        Some(NativeTargetKind::ClaudeRootRule) => {
+    match classify_native_path(&canonical_home, &canonical_claude, source.path).as_ref() {
+        Some(kind @ NativeTargetKind::ClaudeRootRule) => {
             import_single_markdown(
                 store_root,
                 source,
@@ -568,14 +568,14 @@ pub(crate) fn import_path_with_source_and_machine(
                     force_harness_tag: Some(Harness::Claude),
                     native_name: None,
                 },
-                false,
+                Some(kind),
                 false,
                 adopt,
                 prompter,
                 &mut report,
             )?;
         }
-        Some(NativeTargetKind::AgyRootRule) => {
+        Some(kind @ NativeTargetKind::AgyRootRule) => {
             import_single_markdown(
                 store_root,
                 source,
@@ -587,72 +587,80 @@ pub(crate) fn import_path_with_source_and_machine(
                     force_harness_tag: Some(Harness::Agy),
                     native_name: None,
                 },
-                false,
+                Some(kind),
                 false,
                 adopt,
                 prompter,
                 &mut report,
             )?;
         }
-        Some(NativeTargetKind::ClaudeTopicRule { file_name }) => {
+        Some(kind @ NativeTargetKind::ClaudeTopicRule { file_name }) => {
             import_topic_rule(
                 paths,
                 store_root,
                 source,
                 Harness::Claude,
-                &file_name,
+                file_name.as_str(),
+                kind,
                 adopt,
                 prompter,
                 &mut report,
             )?;
         }
-        Some(NativeTargetKind::AgyTopicRule { file_name }) => {
+        Some(kind @ NativeTargetKind::AgyTopicRule { file_name }) => {
             import_topic_rule(
                 paths,
                 store_root,
                 source,
                 Harness::Agy,
-                &file_name,
+                file_name.as_str(),
+                kind,
                 adopt,
                 prompter,
                 &mut report,
             )?;
         }
-        Some(NativeTargetKind::ClaudeSkill {
-            skill_name,
-            rel_path,
-        }) => {
+        Some(
+            kind @ NativeTargetKind::ClaudeSkill {
+                skill_name,
+                rel_path,
+            },
+        ) => {
             import_skill_file(
                 paths,
                 source,
                 Harness::Claude,
-                &skill_name,
-                &rel_path,
+                skill_name.as_str(),
+                rel_path.as_path(),
+                kind,
                 adopt,
                 prompter,
                 &mut report,
             )?;
         }
-        Some(NativeTargetKind::AgySkill {
-            skill_name,
-            rel_path,
-        }) => {
+        Some(
+            kind @ NativeTargetKind::AgySkill {
+                skill_name,
+                rel_path,
+            },
+        ) => {
             import_skill_file(
                 paths,
                 source,
                 Harness::Agy,
-                &skill_name,
-                &rel_path,
+                skill_name.as_str(),
+                rel_path.as_path(),
+                kind,
                 adopt,
                 prompter,
                 &mut report,
             )?;
         }
-        Some(NativeTargetKind::ClaudeCommand { file_name }) => {
+        Some(kind @ NativeTargetKind::ClaudeCommand { file_name }) => {
             import_single_markdown(
                 store_root,
                 source,
-                &store_root.join("commands").join(file_name),
+                &store_root.join("commands").join(file_name.as_str()),
                 &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: false,
@@ -660,18 +668,18 @@ pub(crate) fn import_path_with_source_and_machine(
                     force_harness_tag: None,
                     native_name: None,
                 },
-                false,
+                Some(kind),
                 false,
                 adopt,
                 prompter,
                 &mut report,
             )?;
         }
-        Some(NativeTargetKind::ClaudeAgent { file_name }) => {
+        Some(kind @ NativeTargetKind::ClaudeAgent { file_name }) => {
             import_single_markdown(
                 store_root,
                 source,
-                &store_root.join("agents").join(file_name),
+                &store_root.join("agents").join(file_name.as_str()),
                 &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: false,
@@ -679,7 +687,7 @@ pub(crate) fn import_path_with_source_and_machine(
                     force_harness_tag: None,
                     native_name: None,
                 },
-                false,
+                Some(kind),
                 false,
                 adopt,
                 prompter,
@@ -722,6 +730,7 @@ fn import_topic_rule(
     source: ImportSource<'_>,
     harness: Harness,
     file_name: &str,
+    kind: &NativeTargetKind,
     adopt: AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
@@ -761,8 +770,32 @@ fn import_topic_rule(
             native_name: None,
         }
     };
+    // The loaded Store target is authoritative for a single-file import. A stale manifest
+    // source must not turn a normal import into an unmappable Adopt.
+    let reconciled;
+    let adopt = match (
+        adopt.tracked_sources,
+        store_relative_string(store_root, &target),
+    ) {
+        (Some(sources), Some(rel)) if sources.len() == 1 && sources[0] != rel => {
+            reconciled = vec![rel];
+            AdoptContext {
+                machine: adopt.machine,
+                tracked_sources: Some(&reconciled),
+            }
+        }
+        _ => adopt,
+    };
     import_single_markdown(
-        store_root, source, &target, &opts, true, true, adopt, prompter, report,
+        store_root,
+        source,
+        &target,
+        &opts,
+        Some(kind),
+        true,
+        adopt,
+        prompter,
+        report,
     )
 }
 
@@ -819,12 +852,28 @@ fn import_skill_file(
     harness: Harness,
     skill_name: &str,
     rel_path: &Path,
+    kind: &NativeTargetKind,
     adopt: AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let store_root = paths.store_root().as_path();
     let target_dir = resolve_store_skill_dir(paths, store_root, source.path, harness, skill_name)?;
+    let target = target_dir.join(rel_path);
+    let reconciled;
+    let adopt = match (
+        adopt.tracked_sources,
+        store_relative_string(store_root, &target),
+    ) {
+        (Some(sources), Some(rel)) if sources.len() == 1 && sources[0] != rel => {
+            reconciled = vec![rel];
+            AdoptContext {
+                machine: adopt.machine,
+                tracked_sources: Some(&reconciled),
+            }
+        }
+        _ => adopt,
+    };
     import_single_skill_file(
         source,
         skill_name,
@@ -832,10 +881,29 @@ fn import_skill_file(
         harness,
         &target_dir,
         store_root,
+        Some(kind),
         adopt,
         prompter,
         report,
     )
+}
+
+/// Returns `path` relative to `store_root` with POSIX separators.
+fn store_relative_string(store_root: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(store_root)
+        .ok()
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+}
+
+/// Builds a Store path from a Store-relative POSIX path with native separators.
+fn store_relative_path(store_root: &Path, store_path: &str) -> PathBuf {
+    let mut path = store_root.to_path_buf();
+    path.extend(
+        store_path
+            .split(['/', '\\'])
+            .filter(|component| !component.is_empty()),
+    );
+    path
 }
 
 /// Returns the single Store source recorded in the state manifest for `native_path`.
@@ -877,10 +945,10 @@ fn resolve_store_rule_target(
             .iter()
             .find(|rule| rule.store_path.as_str() == source)
     {
-        return Ok(Some(store_root.join(rule.store_path.as_str())));
+        return Ok(Some(store_relative_path(store_root, &rule.store_path)));
     }
     if let Some(rule) = matches.first() {
-        return Ok(Some(store_root.join(rule.store_path.as_str())));
+        return Ok(Some(store_relative_path(store_root, &rule.store_path)));
     }
     if let Some(source) = manifest_source
         .as_deref()
@@ -892,7 +960,7 @@ fn resolve_store_rule_target(
         && !rule.is_root
         && rule.doc.routing.matches_harness(harness.as_str())
     {
-        return Ok(Some(store_root.join(rule.store_path.as_str())));
+        return Ok(Some(store_relative_path(store_root, &rule.store_path)));
     }
     Ok(None)
 }
@@ -989,7 +1057,7 @@ fn import_single_markdown(
     source: ImportSource<'_>,
     dest_path: &Path,
     opts: &MarkdownImportOptions,
-    is_rule: bool,
+    target: Option<&NativeTargetKind>,
     preserve_routing: bool,
     adopt: AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
@@ -1005,11 +1073,16 @@ fn import_single_markdown(
         dest_path,
         &raw,
         opts,
-        is_rule,
+        target,
         adopt,
     )?;
     let converted = if preserve_routing && adopt.tracked_sources.is_none() {
         markdown::preserve_existing_routing(&converted, dest_path)?
+    } else {
+        converted
+    };
+    let converted = if let Some(name) = opts.native_name.as_deref() {
+        markdown::ensure_native_name(&converted, name, dest_path)?
     } else {
         converted
     };
@@ -1029,7 +1102,7 @@ pub(super) fn merge_or_convert_markdown_for_store(
     dest_path: &Path,
     raw: &str,
     opts: &MarkdownImportOptions,
-    is_rule: bool,
+    target: Option<&NativeTargetKind>,
     adopt: AdoptContext<'_>,
 ) -> Result<String, ImportError> {
     let Some(tracked_sources) = adopt.tracked_sources else {
@@ -1044,11 +1117,24 @@ pub(super) fn merge_or_convert_markdown_for_store(
         })?
         .to_string_lossy()
         .replace('\\', "/");
-    if tracked_sources.len() != 1 || tracked_sources[0] != dest_rel {
+    if tracked_sources.len() != 1 {
         return Err(ImportError::UnmappableAdopt {
             native_path: native_path.to_path_buf(),
             store_path: dest_path.to_path_buf(),
-            reason: "native target does not map to exactly one Store file".to_owned(),
+            reason: format!(
+                "native target is generated from {} Store files; Adopt needs exactly one",
+                tracked_sources.len()
+            ),
+        });
+    }
+    if tracked_sources[0] != dest_rel {
+        return Err(ImportError::UnmappableAdopt {
+            native_path: native_path.to_path_buf(),
+            store_path: dest_path.to_path_buf(),
+            reason: format!(
+                "native target is generated from Store file `{}`, not `{dest_rel}`",
+                tracked_sources[0]
+            ),
         });
     }
     match fs::read_to_string(dest_path) {
@@ -1070,7 +1156,7 @@ pub(super) fn merge_or_convert_markdown_for_store(
                 machine: adopt.machine,
             };
             let expected =
-                expected_store_frontmatter(&existing_doc, dest_path, opts, is_rule, &cond_ctx)?;
+                expected_store_frontmatter(&existing_doc, dest_path, opts, target, &cond_ctx)?;
             if edited_doc.frontmatter != expected {
                 return Err(ImportError::UnmappableAdopt {
                     native_path: native_path.to_path_buf(),
@@ -1109,13 +1195,13 @@ fn expected_store_frontmatter(
     existing: &MarkdownDocument,
     dest_path: &Path,
     opts: &MarkdownImportOptions,
-    is_rule: bool,
+    target: Option<&NativeTargetKind>,
     ctx: &ConditionContext<'_>,
 ) -> Result<Frontmatter, ImportError> {
     if opts.is_root {
         return Ok(Frontmatter::default());
     }
-    if !is_rule {
+    if !target.is_some_and(NativeTargetKind::is_rule) {
         return Ok(existing.frontmatter.without_routing_keys());
     }
     let markdown_error = |source| ImportError::Markdown {
@@ -1192,7 +1278,7 @@ fn import_unclassified_markdown(
             force_harness_tag: None,
             native_name: None,
         },
-        false,
+        None,
         false,
         AdoptContext {
             machine: None,

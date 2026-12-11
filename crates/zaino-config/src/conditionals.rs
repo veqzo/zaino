@@ -171,6 +171,8 @@ enum StoreLineKind {
 struct StoreLine {
     raw: String,
     kind: StoreLineKind,
+    /// Number of conditional frames open after this line, matched or not.
+    depth: usize,
 }
 
 #[derive(Debug)]
@@ -264,16 +266,23 @@ pub fn merge_conditional_body(
                 merged.push(line.to_owned());
             }
         } else if hunk.base_start == rendered_lines.len() {
-            // Appending at the end of the rendered native view maps directly after the last
-            // visible Store line. Skip closing directives of its block so the new text stays
-            // outside the block, and stop before any following hidden block.
+            // Appending at the end of the rendered native view maps after the last visible
+            // Store line. Skip the hidden tail of a block that is still open there so the new
+            // text stays outside it, and stop before a following hidden top-level block.
             let mut insert_after = rendered_lines
                 .last()
                 .map_or(0, |line| line.store_idx.saturating_add(1));
-            while insert_after < store_lines.len()
-                && store_lines[insert_after].kind == StoreLineKind::ClosingDirective
-            {
-                insert_after += 1;
+            let open_depth = rendered_lines
+                .last()
+                .map_or(0, |line| store_lines[line.store_idx].depth);
+            if open_depth > 0 {
+                while insert_after < store_lines.len() {
+                    let depth = store_lines[insert_after].depth;
+                    insert_after += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
             }
             for line in &store_lines[s_cursor..insert_after] {
                 merged.push(line.raw.clone());
@@ -466,6 +475,7 @@ fn evaluate_lines(
                 store_lines.push(StoreLine {
                     raw: raw_line.to_owned(),
                     kind: StoreLineKind::MatchedContent,
+                    depth: stack.len(),
                 });
                 out_lines.push(RenderedLine {
                     text: raw_line.to_owned(),
@@ -478,6 +488,7 @@ fn evaluate_lines(
                 store_lines.push(StoreLine {
                     raw: raw_line.to_owned(),
                     kind: StoreLineKind::UnmatchedContent,
+                    depth: stack.len(),
                 });
                 saw_removed_boundary = true;
             }
@@ -494,6 +505,7 @@ fn evaluate_lines(
                 store_lines.push(StoreLine {
                     raw: raw_line.to_owned(),
                     kind: StoreLineKind::MatchedContent,
+                    depth: stack.len(),
                 });
                 if raw_line.trim().is_empty() {
                     if !((out_lines.is_empty() || last_was_blank) && saw_removed_boundary) {
@@ -517,6 +529,7 @@ fn evaluate_lines(
                 store_lines.push(StoreLine {
                     raw: raw_line.to_owned(),
                     kind: StoreLineKind::UnmatchedContent,
+                    depth: stack.len(),
                 });
                 saw_removed_boundary = true;
             }
@@ -526,6 +539,7 @@ fn evaluate_lines(
         let mut buf = String::new();
         let mut saw_non_ws_text = false;
         let mut dropped_non_empty_text = false;
+        let mut saw_open = false;
         let mut saw_close = false;
 
         for seg in segments {
@@ -541,6 +555,7 @@ fn evaluate_lines(
                     }
                 }
                 Segment::Open { kind, values } => {
+                    saw_open = true;
                     let matched = matches_ctx(kind, &values, ctx);
                     stack.push(OpenFrame {
                         kind,
@@ -570,7 +585,7 @@ fn evaluate_lines(
         if !saw_non_ws_text || buf.trim().is_empty() {
             let kind = if dropped_non_empty_text {
                 StoreLineKind::UnmatchedContent
-            } else if saw_close {
+            } else if saw_close && !saw_open {
                 StoreLineKind::ClosingDirective
             } else {
                 StoreLineKind::Directive
@@ -578,6 +593,7 @@ fn evaluate_lines(
             store_lines.push(StoreLine {
                 raw: raw_line.to_owned(),
                 kind,
+                depth: stack.len(),
             });
             saw_removed_boundary = true;
             continue;
@@ -586,6 +602,7 @@ fn evaluate_lines(
         store_lines.push(StoreLine {
             raw: raw_line.to_owned(),
             kind: StoreLineKind::MixedDirective,
+            depth: stack.len(),
         });
         let text = if dropped_non_empty_text {
             buf.trim_end_matches([' ', '\t']).to_owned()

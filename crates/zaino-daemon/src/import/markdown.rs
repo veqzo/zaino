@@ -474,6 +474,31 @@ pub(super) fn preserve_existing_routing(
         .map_err(&markdown_error)
 }
 
+/// Adds `native_name` when an Adopt merge into a variant would otherwise drop it.
+pub(super) fn ensure_native_name(
+    converted: &str,
+    native_name: &str,
+    target: &Path,
+) -> Result<String, ImportError> {
+    let markdown_error = |source| ImportError::Markdown {
+        path: target.to_path_buf(),
+        source,
+    };
+    let doc = parse_markdown_document(converted).map_err(&markdown_error)?;
+    if doc
+        .frontmatter
+        .get_native_name()
+        .map_err(&markdown_error)?
+        .is_some()
+    {
+        return Ok(converted.to_owned());
+    }
+    let frontmatter = doc.frontmatter.with_string("native_name", native_name);
+    frontmatter
+        .render_markdown(&doc.body)
+        .map_err(&markdown_error)
+}
+
 fn collect_md_files(dir: &Path) -> Result<BTreeMap<String, PathBuf>, ImportError> {
     let mut files = BTreeMap::new();
     if !dir.is_dir() {

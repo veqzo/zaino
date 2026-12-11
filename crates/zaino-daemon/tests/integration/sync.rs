@@ -717,6 +717,82 @@ fn sync_conflict_on_unborn_head_restores_empty_repository_state() {
 }
 
 #[test]
+fn sync_rejects_invalid_store_before_commit_and_push() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine = TempDir::new().expect("create machine");
+    assert!(
+        daemon_cmd(&machine)
+            .args(["init", "--machine", "alpha", "--remote", remote_str])
+            .output()
+            .expect("init alpha")
+            .status
+            .success()
+    );
+
+    let store = machine.path().join(".zaino");
+    write_store_file(&store, "rules/base.md", b"# Base\n");
+    assert!(
+        daemon_cmd(&machine)
+            .arg("sync")
+            .output()
+            .expect("sync alpha 1")
+            .status
+            .success()
+    );
+
+    let local_head_before =
+        String::from_utf8_lossy(&git_cmd(&store, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_owned();
+    let remote_head_before =
+        String::from_utf8_lossy(&git_cmd(&remote, &["rev-parse", "main"]).stdout)
+            .trim()
+            .to_owned();
+
+    write_store_file(
+        &store,
+        "mcp/b6test.toml",
+        b"type = \"stdio\"\ncommand = \"npx\"\n",
+    );
+
+    let sync = daemon_cmd(&machine)
+        .arg("sync")
+        .output()
+        .expect("sync alpha with invalid Store");
+    assert!(
+        !sync.status.success(),
+        "sync must fail on an invalid Store: {}",
+        stdout_text(&sync)
+    );
+    let err = stderr_text(&sync);
+    assert!(
+        err.contains("mcp/b6test.toml"),
+        "stderr must name the invalid file: {err}"
+    );
+
+    let local_head_after = String::from_utf8_lossy(&git_cmd(&store, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_owned();
+    assert_eq!(
+        local_head_after, local_head_before,
+        "local HEAD must not move"
+    );
+
+    let remote_head_after =
+        String::from_utf8_lossy(&git_cmd(&remote, &["rev-parse", "main"]).stdout)
+            .trim()
+            .to_owned();
+    assert_eq!(
+        remote_head_after, remote_head_before,
+        "remote must not receive a new commit"
+    );
+}
+
+#[test]
 fn sync_fails_clearly_when_machine_remote_or_unreachable() {
     let uninit = TempDir::new().expect("create uninit temp dir");
     let no_machine = daemon_cmd(&uninit)

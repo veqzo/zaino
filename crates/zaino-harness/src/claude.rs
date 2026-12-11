@@ -14,7 +14,9 @@ use crate::hooks::{
     push_inline_hook_warnings, record_missing_hook_vars,
 };
 use crate::json_merge::{JsonMergeError, hash_value};
-use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
+use crate::markdown::{
+    evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter, rule_native_frontmatter,
+};
 use crate::mcp::{
     McpJsonFormat, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry, mcp_to_json,
 };
@@ -99,10 +101,14 @@ pub(crate) fn plan(
             continue;
         }
         let body = evaluate_body(&rule.store_path, &rule.doc.body, &cond_ctx)?;
-        let frontmatter =
-            rule.doc
-                .frontmatter
-                .without_keys(&["harnesses", "roles", "machines", "root"]);
+        let frontmatter = rule_native_frontmatter(
+            Harness::Claude,
+            &rule.doc.frontmatter,
+            rule.paths.as_deref(),
+            rule.description.as_deref(),
+            &rule.name,
+            &body,
+        );
         plan.files.push(render_with_frontmatter(
             Harness::Claude,
             &rule.store_path,

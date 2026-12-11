@@ -62,7 +62,7 @@ pub struct GenerateOptions {
     pub role: Option<String>,
 }
 
-/// Summary returned by [`run_generate`] and [`run_generate_with_options`].
+/// Summary returned by [`run_generate_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerateReport {
     /// Active Machine identity used for generation.
@@ -247,15 +247,6 @@ struct PreparedRun {
     skipped_unmanaged: Vec<PathBuf>,
     warnings: Vec<GenerateWarning>,
     entry_errors: Vec<EntryGenerationError>,
-}
-
-/// Loads `~/.zaino` and secrets, prepares all native files, partial JSON merges, and stale-cleanup
-/// decisions before any disk write, writes outputs, and persists the state manifest.
-pub fn run_generate(
-    paths: &DaemonPaths,
-    machine: &MachineName,
-) -> Result<GenerateReport, GenerateError> {
-    run_generate_with_options(paths, machine, &GenerateOptions::default())
 }
 
 /// Loads `~/.zaino` and secrets, applies Drift/Unmanaged guards and `--overwrite` overrides,

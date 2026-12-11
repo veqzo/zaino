@@ -18,8 +18,7 @@ use zaino_protocol::ProtocolVersion;
 pub use cli::{DaemonError, run_cli};
 pub use drift::{DriftError, DriftReport, NativeDriftState, NativeFileStatus, detect_drift};
 pub use generate::{
-    GenerateError, GenerateOptions, GenerateReport, GenerateWarning, run_generate,
-    run_generate_with_options,
+    GenerateError, GenerateOptions, GenerateReport, GenerateWarning, run_generate_with_options,
 };
 pub use identity::{
     DaemonPreferences, MachineIdentityError, load_local_settings, load_preferences,

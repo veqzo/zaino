@@ -9,10 +9,21 @@ use zaino_config::{
     HookEvent, HookTool, PolicyMode, StoreRoot, load_store, parse_markdown_document,
 };
 use zaino_daemon::{
-    DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
-    ENV_STORE_DIR, ImportError, PathOverrides, SecretCandidate, SecretDecision, SecretPrompter,
-    TerminalSecretPrompter, import_path,
+    ConfigCategory, DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME,
+    ENV_MACHINE, ENV_STORE_DIR, EffectiveConfigRequest, GenerateOptions, ImportError, ItemSource,
+    LoadTiming, McpProbeTarget, McpProber, PathOverrides, SecretCandidate, SecretDecision,
+    SecretPrompter, TerminalSecretPrompter, evaluate_effective_config, import_path,
+    run_generate_with_options, run_import,
 };
+use zaino_harness::Harness;
+
+struct NoopMcpProber;
+
+impl McpProber for NoopMcpProber {
+    fn probe_tools_list(&self, _name: &str, _target: &McpProbeTarget) -> Result<usize, String> {
+        Ok(0)
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 struct ScriptedSecretPrompter {
@@ -748,4 +759,171 @@ fn import_honors_claude_config_dir_without_zaino_home() {
     assert!(store.join("agents/reviewer.md").is_file());
     assert!(store.join("settings.toml").is_file());
     assert!(store.join("mcp/context7.toml").is_file());
+}
+
+#[test]
+fn agy_variant_import_sets_native_name_and_generate_overwrites_without_unmanaged_leftover() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    let store = tmp.path().join("store");
+    let config_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&config_dir).expect("mkdir config");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    // Different Claude and agy topic rules with the same name.
+    write_fixture(&cc.join("rules/coding-style.md"), "# Claude coding style\n");
+    write_fixture(
+        &home.join(".gemini/config/rules/coding-style.md"),
+        "---\ntrigger: always_on\n---\n\n# Agy coding style\n",
+    );
+
+    // Different Claude and agy skill directories with the same name.
+    write_fixture(
+        &cc.join("skills/paseo-advisor/SKILL.md"),
+        "---\nname: paseo-advisor\ndescription: Claude advisor\n---\n\n# Claude Advisor\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/skills/paseo-advisor/SKILL.md"),
+        "---\nname: paseo-advisor\ndescription: Agy advisor\n---\n\n# Agy Advisor\n",
+    );
+    write_fixture(
+        &home.join(".gemini/config/skills/paseo-advisor/references/guide.md"),
+        "Agy guide\n",
+    );
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        claude_config_dir: Some(cc.clone()),
+        store_dir: Some(store.clone()),
+        config_dir: Some(config_dir),
+        data_dir: Some(data_dir),
+    })
+    .expect("resolve paths");
+    zaino_config::init_store(paths.store_root()).expect("init store");
+
+    let mut prompter = ScriptedSecretPrompter::new(Vec::new());
+    run_import(&paths, &mut prompter).expect("import");
+
+    // Store has both variants; -agy variant records native_name.
+    assert!(store.join("rules/coding-style.md").is_file());
+    let agy_rule_raw =
+        fs::read_to_string(store.join("rules/coding-style-agy.md")).expect("read agy rule");
+    let agy_rule_doc = parse_markdown_document(&agy_rule_raw).expect("parse agy rule");
+    assert_eq!(
+        agy_rule_doc
+            .frontmatter
+            .get_native_name()
+            .expect("native_name")
+            .as_deref(),
+        Some("coding-style")
+    );
+
+    assert!(store.join("skills/paseo-advisor/SKILL.md").is_file());
+    let agy_skill_raw = fs::read_to_string(store.join("skills/paseo-advisor-agy/SKILL.md"))
+        .expect("read agy skill");
+    let agy_skill_doc = parse_markdown_document(&agy_skill_raw).expect("parse agy skill");
+    assert_eq!(
+        agy_skill_doc
+            .frontmatter
+            .get_native_name()
+            .expect("native_name")
+            .as_deref(),
+        Some("paseo-advisor")
+    );
+
+    // Generate with --overwrite writes native paths without -agy suffix.
+    let machine = zaino_config::MachineName::new("workstation").expect("machine");
+    let native_agy_rule = home.join(".gemini/config/rules/coding-style.md");
+    let native_agy_skill = home.join(".gemini/config/skills/paseo-advisor/SKILL.md");
+    run_generate_with_options(
+        &paths,
+        &machine,
+        &GenerateOptions {
+            overwrite: vec![
+                native_agy_rule.clone(),
+                native_agy_skill.clone(),
+                home.join(".gemini/config/skills/paseo-advisor/references/guide.md"),
+                cc.join("rules/coding-style.md"),
+                cc.join("skills/paseo-advisor/SKILL.md"),
+            ],
+        },
+    )
+    .expect("generate --overwrite");
+
+    assert!(native_agy_rule.is_file());
+    let native_agy_rule_text = fs::read_to_string(&native_agy_rule).expect("read native rule");
+    assert!(!native_agy_rule_text.contains("native_name"));
+    assert!(native_agy_rule_text.contains("Agy coding style"));
+    assert!(
+        !home
+            .join(".gemini/config/rules/coding-style-agy.md")
+            .exists()
+    );
+
+    assert!(native_agy_skill.is_file());
+    let native_agy_skill_text = fs::read_to_string(&native_agy_skill).expect("read native skill");
+    assert!(!native_agy_skill_text.contains("native_name"));
+    assert!(native_agy_skill_text.contains("Agy Advisor"));
+    assert!(
+        !home
+            .join(".gemini/config/skills/paseo-advisor-agy")
+            .exists()
+    );
+
+    // Effective config (status --harness agy) lists each skill once (no Unmanaged leftover).
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: tmp.path(),
+            harness: Harness::Agy,
+            role: None,
+            probe_project_mcp: false,
+        },
+        &NoopMcpProber,
+    )
+    .expect("effective_config agy");
+
+    let all_rows: Vec<_> = report
+        .at_start_rows
+        .iter()
+        .chain(report.on_demand_rows.iter())
+        .collect();
+    assert!(
+        !all_rows
+            .iter()
+            .any(|row| matches!(row.source, ItemSource::Unmanaged)),
+        "no Unmanaged leftovers expected after generate --overwrite: {all_rows:?}"
+    );
+    let skill_at_start: Vec<_> = report
+        .at_start_rows
+        .iter()
+        .filter(|row| row.category == ConfigCategory::Skills && row.timing == LoadTiming::AtStart)
+        .collect();
+    assert_eq!(skill_at_start.len(), 1, "skill should be listed once");
+    assert_eq!(skill_at_start[0].name, "paseo-advisor");
+    assert_eq!(
+        skill_at_start[0].path,
+        native_agy_skill.display().to_string()
+    );
+    assert!(matches!(
+        &skill_at_start[0].source,
+        ItemSource::Zaino {
+            store_path,
+            drifted: false,
+            ..
+        } if store_path == "skills/paseo-advisor-agy/SKILL.md"
+    ));
+
+    let rule_rows: Vec<_> = report
+        .at_start_rows
+        .iter()
+        .filter(|row| row.category == ConfigCategory::Rules)
+        .collect();
+    assert_eq!(rule_rows.len(), 1);
+    assert_eq!(rule_rows[0].name, "coding-style.md");
+    assert_eq!(rule_rows[0].path, native_agy_rule.display().to_string());
 }

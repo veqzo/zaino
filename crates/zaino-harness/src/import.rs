@@ -172,7 +172,7 @@ fn skill_rel_parts(mut comps: std::path::Components<'_>) -> Option<(String, Path
 }
 
 /// Options controlling how a native Markdown document is normalized into Store format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkdownImportOptions {
     /// Source Harness (`Claude` or `Agy`).
     pub harness: Harness,
@@ -182,12 +182,14 @@ pub struct MarkdownImportOptions {
     pub tag_claude_only: bool,
     /// Optional explicit `harnesses` tag to set on the imported frontmatter.
     pub force_harness_tag: Option<Harness>,
+    /// Optional native file stem (rules) or directory name (skills) when disambiguated in Store.
+    pub native_name: Option<String>,
 }
 
 /// Normalizes a native Markdown file into Store format (legacy conditionals, frontmatter tags).
 pub fn convert_markdown_for_store(
     raw: &str,
-    opts: MarkdownImportOptions,
+    opts: &MarkdownImportOptions,
 ) -> Result<String, FrontmatterError> {
     let doc = parse_markdown_document(raw)?;
     let converted_body = convert_legacy_conditionals(&doc.body);
@@ -203,6 +205,9 @@ pub fn convert_markdown_for_store(
         fm = fm.with_string_list("harnesses", &[Harness::Claude.as_str()]);
     } else if let Some(harness) = opts.force_harness_tag {
         fm = fm.with_string_list("harnesses", &[harness.as_str()]);
+    }
+    if let Some(native_name) = opts.native_name.as_deref() {
+        fm = fm.with_string("native_name", native_name);
     }
 
     fm.render_markdown(&converted_body)

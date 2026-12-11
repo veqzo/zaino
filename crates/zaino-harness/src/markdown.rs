@@ -106,9 +106,13 @@ where
         if !include(skill) {
             continue;
         }
-        let skill_root = skills_dir.join(&skill.name);
+        let skill_root = skills_dir.join(skill.native_name());
         let body = evaluate_body(&skill.store_path, &skill.doc.body, ctx)?;
-        let frontmatter = skill.doc.frontmatter.without_routing_keys();
+        let frontmatter = skill
+            .doc
+            .frontmatter
+            .without_routing_keys()
+            .without_keys(&["native_name"]);
         planned.push(render_with_frontmatter(
             harness,
             &skill.store_path,

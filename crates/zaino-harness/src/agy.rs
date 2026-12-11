@@ -98,6 +98,7 @@ pub(crate) fn plan(
             "root",
             "paths",
             "trigger",
+            "native_name",
         ]);
 
         let (native_fm, is_always_on) = match rule.paths.as_deref() {
@@ -108,7 +109,7 @@ pub(crate) fn plan(
                     .map(str::trim)
                     .filter(|text| !text.is_empty())
                     .map_or_else(
-                        || synthesize_model_decision_description(&rule.name, &body, globs),
+                        || synthesize_model_decision_description(rule.native_stem(), &body, globs),
                         str::to_owned,
                     );
                 let fm = base_fm
@@ -128,7 +129,7 @@ pub(crate) fn plan(
         let planned = render_with_frontmatter(
             Harness::Agy,
             &rule.store_path,
-            rules_dir.join(&rule.file_name),
+            rules_dir.join(rule.native_file_name()),
             vec![rule.store_path.clone()],
             &native_fm,
             &body,

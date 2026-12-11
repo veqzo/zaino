@@ -385,6 +385,18 @@ pub enum HarnessGenerationError {
         #[source]
         source: zaino_config::ManifestError,
     },
+    /// Two Store entries mapped to the same native output file for one Harness.
+    #[error("store entries `{first}` and `{second}` both map to `{target_path}` for {harness}")]
+    NativePathCollision {
+        /// Target Harness.
+        harness: Harness,
+        /// Colliding native target path.
+        target_path: PathBuf,
+        /// First Store-relative source path.
+        first: String,
+        /// Second Store-relative source path.
+        second: String,
+    },
 }
 
 fn plan_harness_into(
@@ -392,10 +404,24 @@ fn plan_harness_into(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
 ) -> Result<(), HarnessGenerationError> {
+    let start_idx = plan.files.len();
     match harness {
-        Harness::Claude => claude::plan(ctx, plan),
-        Harness::Agy => agy::plan(ctx, plan),
+        Harness::Claude => claude::plan(ctx, plan)?,
+        Harness::Agy => agy::plan(ctx, plan)?,
     }
+    let mut seen: BTreeMap<&Path, &str> = BTreeMap::new();
+    for file in &plan.files[start_idx..] {
+        let source_label = file.sources.first().map_or("<unknown>", String::as_str);
+        if let Some(prev) = seen.insert(file.target_path.as_path(), source_label) {
+            return Err(HarnessGenerationError::NativePathCollision {
+                harness,
+                target_path: file.target_path.clone(),
+                first: prev.to_owned(),
+                second: source_label.to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Plans native generation for a single [`Harness`] without touching the filesystem.

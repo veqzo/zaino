@@ -99,14 +99,17 @@ pub(crate) fn plan(
             continue;
         }
         let body = evaluate_body(&rule.store_path, &rule.doc.body, &cond_ctx)?;
-        let frontmatter =
-            rule.doc
-                .frontmatter
-                .without_keys(&["harnesses", "roles", "machines", "root"]);
+        let frontmatter = rule.doc.frontmatter.without_keys(&[
+            "harnesses",
+            "roles",
+            "machines",
+            "root",
+            "native_name",
+        ]);
         plan.files.push(render_with_frontmatter(
             Harness::Claude,
             &rule.store_path,
-            rules_dir.join(&rule.file_name),
+            rules_dir.join(rule.native_file_name()),
             vec![rule.store_path.clone()],
             &frontmatter,
             &body,

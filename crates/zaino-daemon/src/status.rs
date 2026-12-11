@@ -288,11 +288,12 @@ pub fn evaluate_effective_config(
         } else {
             LoadTiming::AtStart
         };
-        let native_path = native_rule_path(paths, request.harness, rule.is_root, &rule.file_name);
+        let native_file = rule.native_file_name();
+        let native_path = native_rule_path(paths, request.harness, rule.is_root, &native_file);
         let drifted = role_entry.is_none() && is_file_drifted(manifest.as_ref(), &native_path);
 
         rows.push(EffectiveConfigRow {
-            name: rule.file_name.clone(),
+            name: native_file,
             path: native_path.display().to_string(),
             category: ConfigCategory::Rules,
             timing,
@@ -353,6 +354,7 @@ pub fn evaluate_effective_config(
                 source,
             }
         })?;
+        let native_skill = skill.native_name();
         let display_name = skill
             .doc
             .frontmatter
@@ -360,7 +362,7 @@ pub fn evaluate_effective_config(
             .ok()
             .flatten()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| skill.name.clone());
+            .unwrap_or_else(|| native_skill.to_owned());
         let description = skill
             .doc
             .frontmatter
@@ -373,9 +375,10 @@ pub fn evaluate_effective_config(
         } else {
             format!("{display_name}\n{description}")
         };
-        let overridden =
-            project_skills.contains(&skill.name) || project_skills.contains(&display_name);
-        let native_path = native_skill_path(paths, request.harness, &skill.name);
+        let overridden = project_skills.contains(&skill.name)
+            || project_skills.contains(native_skill)
+            || project_skills.contains(&display_name);
+        let native_path = native_skill_path(paths, request.harness, native_skill);
         let drifted = role_entry.is_none() && is_file_drifted(manifest.as_ref(), &native_path);
         let source = ItemSource::Zaino {
             store_path: skill.store_path.clone(),

@@ -40,6 +40,7 @@ pub(super) fn import_skills(
                     &c_files,
                     &store_root.join("skills").join(name),
                     None,
+                    None,
                     overwrite,
                     prompter,
                     report,
@@ -50,6 +51,7 @@ pub(super) fn import_skills(
                     &c_files,
                     &store_root.join("skills").join(name),
                     Some(Harness::Claude),
+                    None,
                     overwrite,
                     prompter,
                     report,
@@ -59,6 +61,7 @@ pub(super) fn import_skills(
                     &a_files,
                     &store_root.join("skills").join(format!("{name}-agy")),
                     Some(Harness::Agy),
+                    Some(name),
                     overwrite,
                     prompter,
                     report,
@@ -69,6 +72,7 @@ pub(super) fn import_skills(
                 c_dir,
                 &c_files,
                 &store_root.join("skills").join(name),
+                None,
                 None,
                 overwrite,
                 prompter,
@@ -84,6 +88,7 @@ pub(super) fn import_skills(
                 a_dir,
                 &a_files,
                 &store_root.join("skills").join(name),
+                None,
                 None,
                 overwrite,
                 prompter,
@@ -148,11 +153,12 @@ pub(in super::super) fn import_single_skill_file(
         let raw = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
-            MarkdownImportOptions {
+            &MarkdownImportOptions {
                 harness,
                 is_root: false,
                 tag_claude_only: false,
                 force_harness_tag: None,
+                native_name: None,
             },
         )?;
         write_store_file(
@@ -283,11 +289,16 @@ fn find_private_key_marker_end(line: &str) -> Option<(usize, KeyArmorKind)> {
     .min_by_key(|(end, _)| *end)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private skill directory writer passes source, target, variant metadata, and output state"
+)]
 fn write_skill_dir(
     src_dir: &Path,
     rel_files: &[PathBuf],
     dest_dir: &Path,
     force_harness: Option<Harness>,
+    native_name: Option<&str>,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
@@ -329,11 +340,12 @@ fn write_skill_dir(
             let raw = sanitize_markdown_secrets(&src_file, &raw_text, prompter, report)?;
             let converted = convert_markdown_for_store(
                 &raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: force_harness.unwrap_or(Harness::Claude),
                     is_root: false,
                     tag_claude_only: false,
                     force_harness_tag: force_harness,
+                    native_name: native_name.map(str::to_owned),
                 },
             )?;
             write_store_file(
@@ -376,20 +388,22 @@ fn skills_equal(
             };
             let c_norm = convert_markdown_for_store(
                 &c_raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: false,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
             let a_norm = convert_markdown_for_store(
                 &a_raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Agy,
                     is_root: false,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
             if c_norm != a_norm {

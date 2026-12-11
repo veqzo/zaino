@@ -22,6 +22,7 @@ fn try_rule(file_name: &str, raw: &str) -> Result<RuleEntry, FrontmatterError> {
     let is_root = doc.frontmatter.get_bool("root")?.unwrap_or(false);
     let paths = doc.frontmatter.get_string_or_list("paths")?;
     let description = doc.frontmatter.get_string("description")?;
+    let native_name = doc.frontmatter.get_native_name()?;
     let name = file_name
         .strip_suffix(".md")
         .unwrap_or(file_name)
@@ -33,6 +34,7 @@ fn try_rule(file_name: &str, raw: &str) -> Result<RuleEntry, FrontmatterError> {
         is_root,
         paths,
         description,
+        native_name,
         doc,
     })
 }
@@ -47,6 +49,7 @@ fn try_skill(
         .frontmatter
         .get_bool("disable-model-invocation")?
         .unwrap_or(false);
+    let native_name = doc.frontmatter.get_native_name()?;
     let supporting_files = supporting
         .into_iter()
         .map(|(rel, bytes)| SupportingFile {
@@ -59,6 +62,7 @@ fn try_skill(
         name: name.to_owned(),
         store_path: format!("skills/{name}/SKILL.md"),
         disable_model_invocation,
+        native_name,
         doc,
         supporting_files,
     })
@@ -535,4 +539,100 @@ fn warns_near_20k_agy_always_on_budget_and_excludes_model_decision_and_stripped_
     let clean_plan = plan_md_harness(Harness::Agy, &excluded, &ws, tmp.path())
         .expect("excluded items must not warn");
     assert_eq!(clean_plan.warnings, Vec::new());
+}
+
+#[test]
+fn native_name_routes_output_strips_key_and_rejects_collisions() {
+    let store = MarkdownStore {
+        rules: vec![
+            try_rule(
+                "coding-style.md",
+                "---\nharnesses: [claude]\n---\n\n# Claude Style\n",
+            )
+            .expect("claude rule"),
+            try_rule(
+                "coding-style-agy.md",
+                "---\nharnesses: [agy]\nnative_name: coding-style\n---\n\n# Agy Style\n",
+            )
+            .expect("agy rule"),
+        ],
+        skills: vec![
+            try_skill(
+                "paseo-advisor",
+                "---\nname: paseo-advisor\nharnesses: [claude]\n---\n\n# Claude Skill\n",
+                vec![],
+            )
+            .expect("claude skill"),
+            try_skill(
+                "paseo-advisor-agy",
+                "---\nname: paseo-advisor\nharnesses: [agy]\nnative_name: paseo-advisor\n---\n\n# Agy Skill\n",
+                vec![("references/guide.md", b"Guide".to_vec())],
+            )
+            .expect("agy skill"),
+        ],
+        commands: vec![],
+        agents: vec![],
+    };
+
+    let machine = try_machine("mac").expect("machine");
+    let home = Path::new("/home/user");
+    let plan = plan_md_all(&store, &machine, home).expect("plan");
+    let agy_rule = find_file(
+        &plan.files,
+        &home.join(".gemini/config/rules/coding-style.md"),
+    )
+    .expect("agy rule written to native_name");
+    let agy_rule_text = file_text(agy_rule).expect("utf8");
+    assert!(!agy_rule_text.contains("native_name"));
+    assert!(
+        find_file(
+            &plan.files,
+            &home.join(".gemini/config/rules/coding-style-agy.md")
+        )
+        .is_none()
+    );
+
+    let agy_skill = find_file(
+        &plan.files,
+        &home.join(".gemini/config/skills/paseo-advisor/SKILL.md"),
+    )
+    .expect("agy skill written to native_name");
+    let agy_skill_text = file_text(agy_skill).expect("utf8");
+    assert!(!agy_skill_text.contains("native_name"));
+    assert!(
+        find_file(
+            &plan.files,
+            &home.join(".gemini/config/skills/paseo-advisor/references/guide.md")
+        )
+        .is_some()
+    );
+    assert!(
+        find_file(
+            &plan.files,
+            &home.join(".gemini/config/skills/paseo-advisor-agy/SKILL.md")
+        )
+        .is_none()
+    );
+
+    // Collision in plan_harness_generation is rejected with both Store paths.
+    let colliding = MarkdownStore {
+        rules: vec![
+            try_rule("coding-style.md", "---\n---\n\n# Shared\n").expect("shared"),
+            try_rule(
+                "coding-style-agy.md",
+                "---\nharnesses: [agy]\nnative_name: coding-style\n---\n\n# Agy\n",
+            )
+            .expect("agy"),
+        ],
+        skills: vec![],
+        commands: vec![],
+        agents: vec![],
+    };
+    let err = plan_md_harness(Harness::Agy, &colliding, &machine, home)
+        .expect_err("colliding agy rules must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("rules/coding-style.md") && msg.contains("rules/coding-style-agy.md"),
+        "collision error must name both files: {msg}"
+    );
 }

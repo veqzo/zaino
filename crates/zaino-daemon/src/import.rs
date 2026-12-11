@@ -442,11 +442,12 @@ pub(crate) fn import_path_with_source(
                 store_root,
                 source,
                 &store_root.join("rules").join("claude.md"),
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: true,
                     tag_claude_only: false,
                     force_harness_tag: Some(Harness::Claude),
+                    native_name: None,
                 },
                 prompter,
                 &mut report,
@@ -457,11 +458,12 @@ pub(crate) fn import_path_with_source(
                 store_root,
                 source,
                 &store_root.join("rules").join("agents.md"),
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Agy,
                     is_root: true,
                     tag_claude_only: false,
                     force_harness_tag: Some(Harness::Agy),
+                    native_name: None,
                 },
                 prompter,
                 &mut report,
@@ -472,11 +474,12 @@ pub(crate) fn import_path_with_source(
                 store_root,
                 source,
                 &store_root.join("rules").join(file_name),
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: false,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
                 prompter,
                 &mut report,
@@ -487,11 +490,12 @@ pub(crate) fn import_path_with_source(
                 store_root,
                 source,
                 &store_root.join("rules").join(file_name),
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Agy,
                     is_root: false,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
                 prompter,
                 &mut report,
@@ -530,11 +534,12 @@ pub(crate) fn import_path_with_source(
                 store_root,
                 source,
                 &store_root.join("commands").join(file_name),
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: false,
                     tag_claude_only: true,
                     force_harness_tag: None,
+                    native_name: None,
                 },
                 prompter,
                 &mut report,
@@ -545,11 +550,12 @@ pub(crate) fn import_path_with_source(
                 store_root,
                 source,
                 &store_root.join("agents").join(file_name),
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: false,
                     tag_claude_only: true,
                     force_harness_tag: None,
+                    native_name: None,
                 },
                 prompter,
                 &mut report,
@@ -585,7 +591,7 @@ fn import_single_markdown(
     store_root: &Path,
     source: ImportSource<'_>,
     dest_path: &Path,
-    opts: MarkdownImportOptions,
+    opts: &MarkdownImportOptions,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -629,11 +635,12 @@ fn import_unclassified_markdown(
         store_root,
         source,
         &store_root.join("rules").join(file_name),
-        MarkdownImportOptions {
+        &MarkdownImportOptions {
             harness: Harness::Claude,
             is_root: false,
             tag_claude_only: false,
             force_harness_tag: None,
+            native_name: None,
         },
         prompter,
         report,

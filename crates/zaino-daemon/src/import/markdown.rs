@@ -78,11 +78,12 @@ fn import_root_rules(
         (Some(raw), None) => {
             let converted = convert_markdown_for_store(
                 &raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: true,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
             let target = store_root.join("rules").join("claude.md");
@@ -98,11 +99,12 @@ fn import_root_rules(
         (None, Some(raw)) => {
             let converted = convert_markdown_for_store(
                 &raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Agy,
                     is_root: true,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
             let target = store_root.join("rules").join("agents.md");
@@ -118,20 +120,22 @@ fn import_root_rules(
         (Some(c_raw), Some(a_raw)) => {
             let c_shared = convert_markdown_for_store(
                 &c_raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: true,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
             let a_shared = convert_markdown_for_store(
                 &a_raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Agy,
                     is_root: true,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
             if c_shared == a_shared {
@@ -147,20 +151,22 @@ fn import_root_rules(
             } else {
                 let c_tagged = convert_markdown_for_store(
                     &c_raw,
-                    MarkdownImportOptions {
+                    &MarkdownImportOptions {
                         harness: Harness::Claude,
                         is_root: true,
                         tag_claude_only: false,
                         force_harness_tag: Some(Harness::Claude),
+                        native_name: None,
                     },
                 )?;
                 let a_tagged = convert_markdown_for_store(
                     &a_raw,
-                    MarkdownImportOptions {
+                    &MarkdownImportOptions {
                         harness: Harness::Agy,
                         is_root: true,
                         tag_claude_only: false,
                         force_harness_tag: Some(Harness::Agy),
+                        native_name: None,
                     },
                 )?;
                 write_store_file(
@@ -207,11 +213,12 @@ fn import_topic_rules(
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
-            MarkdownImportOptions {
+            &MarkdownImportOptions {
                 harness: Harness::Claude,
                 is_root: false,
                 tag_claude_only: false,
                 force_harness_tag: None,
+                native_name: None,
             },
         )?;
         seen_claude.insert(name, (raw, converted));
@@ -224,11 +231,12 @@ fn import_topic_rules(
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let agy_converted = convert_markdown_for_store(
             &raw,
-            MarkdownImportOptions {
+            &MarkdownImportOptions {
                 harness: Harness::Agy,
                 is_root: false,
                 tag_claude_only: false,
                 force_harness_tag: None,
+                native_name: None,
             },
         )?;
 
@@ -245,20 +253,27 @@ fn import_topic_rules(
             } else {
                 let c_tagged = convert_markdown_for_store(
                     &claude_raw,
-                    MarkdownImportOptions {
+                    &MarkdownImportOptions {
                         harness: Harness::Claude,
                         is_root: false,
                         tag_claude_only: false,
                         force_harness_tag: Some(Harness::Claude),
+                        native_name: None,
                     },
                 )?;
+                let native_stem = Path::new(&name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&name)
+                    .to_owned();
                 let a_tagged = convert_markdown_for_store(
                     &raw,
-                    MarkdownImportOptions {
+                    &MarkdownImportOptions {
                         harness: Harness::Agy,
                         is_root: false,
                         tag_claude_only: false,
                         force_harness_tag: Some(Harness::Agy),
+                        native_name: Some(native_stem),
                     },
                 )?;
                 let agy_name = disambiguate_md_name(&name, "agy");
@@ -320,11 +335,12 @@ fn import_claude_commands(
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
-            MarkdownImportOptions {
+            &MarkdownImportOptions {
                 harness: Harness::Claude,
                 is_root: false,
                 tag_claude_only: true,
                 force_harness_tag: None,
+                native_name: None,
             },
         )?;
         write_store_file(
@@ -354,11 +370,12 @@ fn import_claude_agents(
         let raw = sanitize_markdown_secrets(&path, &raw_text, prompter, report)?;
         let converted = convert_markdown_for_store(
             &raw,
-            MarkdownImportOptions {
+            &MarkdownImportOptions {
                 harness: Harness::Claude,
                 is_root: false,
                 tag_claude_only: true,
                 force_harness_tag: None,
+                native_name: None,
             },
         )?;
         write_store_file(

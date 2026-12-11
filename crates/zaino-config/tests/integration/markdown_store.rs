@@ -316,7 +316,7 @@ fn native_name_accepts_com0_but_rejects_other_windows_ports() {
 }
 
 #[test]
-fn disjoint_roles_do_not_collide_for_the_same_native_path() {
+fn disjoint_roles_still_collide_for_the_same_native_path() {
     let tmp = TempDir::new().expect("tempdir");
     let root = StoreRoot::new(tmp.path().join("role-collision"));
     init_store(&root).expect("init store");
@@ -331,8 +331,12 @@ fn disjoint_roles_do_not_collide_for_the_same_native_path() {
     )
     .expect("write dev rule");
 
-    let store = load_markdown_store(&root).expect("disjoint roles must not collide");
-    assert_eq!(store.rules.len(), 2);
+    let err = load_markdown_store(&root)
+        .expect_err("Phase 1 generate ignores roles, so disjoint roles must still collide");
+    assert!(
+        matches!(err, StoreLoadError::NativePathCollision { .. }),
+        "disjoint roles must not exempt a native path collision: {err}"
+    );
 }
 
 #[test]

@@ -578,7 +578,6 @@ fn check_native_collisions(
                         format!("rules/{}", rule.native_file_name()),
                         rule.store_path.as_str(),
                         rule.doc.routing.machines.as_deref(),
-                        rule.doc.routing.roles.as_deref(),
                     )
                 }),
         )?;
@@ -595,7 +594,6 @@ fn check_native_collisions(
                         format!("skills/{}/SKILL.md", skill.native_name()),
                         skill.store_path.as_str(),
                         skill.doc.routing.machines.as_deref(),
-                        skill.doc.routing.roles.as_deref(),
                     )
                 }),
         )?;
@@ -603,17 +601,17 @@ fn check_native_collisions(
     Ok(())
 }
 
-type CollisionEntry<'a> = (&'a str, Option<&'a [String]>, Option<&'a [String]>);
+type CollisionEntry<'a> = (&'a str, Option<&'a [String]>);
 
 fn check_group_collisions<'a>(
     harness: &str,
-    items: impl Iterator<Item = (String, &'a str, Option<&'a [String]>, Option<&'a [String]>)>,
+    items: impl Iterator<Item = (String, &'a str, Option<&'a [String]>)>,
 ) -> Result<(), StoreLoadError> {
     let mut seen: BTreeMap<String, Vec<CollisionEntry<'a>>> = BTreeMap::new();
-    for (native_path, store_path, machines, roles) in items {
+    for (native_path, store_path, machines) in items {
         let bucket = seen.entry(native_path.to_ascii_lowercase()).or_default();
-        for &(prev_path, prev_machines, prev_roles) in bucket.iter() {
-            if machines_overlap(prev_machines, machines) && roles_overlap(prev_roles, roles) {
+        for &(prev_path, prev_machines) in bucket.iter() {
+            if machines_overlap(prev_machines, machines) {
                 return Err(StoreLoadError::NativePathCollision {
                     harness: harness.to_owned(),
                     native_path,
@@ -622,7 +620,7 @@ fn check_group_collisions<'a>(
                 });
             }
         }
-        bucket.push((store_path, machines, roles));
+        bucket.push((store_path, machines));
     }
     Ok(())
 }
@@ -631,12 +629,5 @@ fn machines_overlap(a: Option<&[String]>, b: Option<&[String]>) -> bool {
     match (a, b) {
         (None, _) | (_, None) => true,
         (Some(list_a), Some(list_b)) => list_a.iter().any(|m| list_b.contains(m)),
-    }
-}
-
-fn roles_overlap(a: Option<&[String]>, b: Option<&[String]>) -> bool {
-    match (a, b) {
-        (None, _) | (_, None) => true,
-        (Some(list_a), Some(list_b)) => list_a.iter().any(|role| list_b.contains(role)),
     }
 }

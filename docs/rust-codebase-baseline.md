@@ -1,5 +1,7 @@
 # Rust Codebase Baseline for Zaino
 
+> Historical research and advisory notes. For current review criteria, use [AGENTS.md](../AGENTS.md), accepted ADRs, and the ticket's contract.
+
 Research-backed architecture and workflow baseline for Zaino's five-crate workspace (`zaino-protocol`, `zaino-config`, `zaino-harness`, `zaino-daemon`, `zaino`). Every recommendation cites its primary source and argues **why to add it** or **why to skip/defer it** for a greenfield, solo + agent-assisted project starting Phase 1.
 
 **Status:** `#57` landed on 2026-12-10. Items marked **Done (`#57`)** are in `Cargo.toml`, `rust-toolchain.toml`, `.cargo/config.toml`, `ARCHITECTURE.md`, and `crates/zaino-daemon/tests/integration/tidy.rs`. The reactive `clippy.toml` entries stay open: add them when a mistake recurs.
@@ -107,7 +109,7 @@ Research-backed architecture and workflow baseline for Zaino's five-crate worksp
 
 ### 3.3 Make illegal states unrepresentable with Newtypes & Enums — **ADD**; generic Typestate everywhere — **DO NOT ADD**
 - **Primary sources:** [Rust API Guidelines (`C-NEWTYPE`, `C-CUSTOM-TYPE`)](https://rust-lang.github.io/api-guidelines/checklist.html), Cliff Biffle's *The Typestate Pattern in Rust* ([cliffle.com/blog/rust-typestate/](https://cliffle.com/blog/rust-typestate/)).
-- **Why add Newtypes & Enums:** Zaino handles three kinds of paths (Store paths, native Harness paths, Project directories) and several string IDs (`MachineName`, `RoleName`, `PackageName`). Newtypes (`MachineName(String)`, `StoreRoot(PathBuf)`) and enums (`enum WritePolicy { SkipDrifted, OverwriteDrifted }` instead of `overwrite: bool`) prevent swapped arguments at compile time.
+- **Why add Newtypes & Enums:** Zaino handles three kinds of paths (Store paths, native Harness paths, Project directories) and several string IDs (`MachineName`, `RoleName`, `PackageName`). Newtypes such as `MachineName` and `StoreRoot` prevent swapped arguments at compile time. Enums make valid choices explicit.
 - **Why NOT generic Typestate for runtime states:** Compile-time typestate (`Conn<Unauthed>` -> `Conn<Authed>`) works well for a one-shot handshake, but fights Rust's type system inside long-lived structs like GPUI entities (`SyncRowState` has 6 dynamic states; `DaemonClient` reconnects). Use plain `enum`s with state-specific data payloads for dynamic lifecycles.
 
 ### 3.4 Single integration test binary (`tests/integration/main.rs`) — **DONE (`#57`)**

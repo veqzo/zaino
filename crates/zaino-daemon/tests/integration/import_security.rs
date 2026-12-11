@@ -1909,7 +1909,7 @@ fn skill_support_spaced_and_json_lookalikes_are_kept() -> Result<(), Box<dyn Err
 }
 
 #[test]
-fn markdown_fenced_assignments_are_replaced_and_prose_kept() -> Result<(), Box<dyn Error>> {
+fn markdown_assignments_are_replaced_in_prose_and_fences() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     let rule = concat!(
@@ -1958,18 +1958,12 @@ fn markdown_fenced_assignments_are_replaced_and_prose_kept() -> Result<(), Box<d
         fs::read_to_string(paths.store_root().as_path().join("agents/fenced-agent.md"))?;
 
     assert!(
-        stored_rule.contains("export BAO_TOKEN=opaque_prose_token_one"),
-        "prose line must remain unchanged: {stored_rule}"
-    );
-    assert!(
-        stored_rule.contains("API_KEY = \"opaque_prose_key_two\""),
-        "prose line must remain unchanged: {stored_rule}"
-    );
-    assert!(
         stored_rule.contains("max_tokens = 4096"),
         "lookalike in fence must be kept: {stored_rule}"
     );
     for secret in [
+        "opaque_prose_token_one",
+        "opaque_prose_key_two",
         "opaque_fence_token_three",
         "opaque_tilde_fence_four",
         "opaque_unclosed_fence_five",
@@ -1988,7 +1982,7 @@ fn markdown_fenced_assignments_are_replaced_and_prose_kept() -> Result<(), Box<d
         !stored_agent.contains("opaque_agent_fence_eight"),
         "stored_agent: {stored_agent}"
     );
-    assert_eq!(report.replaced_secrets.len(), 6);
+    assert_eq!(report.replaced_secrets.len(), 8);
     Ok(())
 }
 
@@ -2338,14 +2332,11 @@ fn markdown_indented_fences_blockquotes_and_indented_code_are_scanned() -> Resul
     let report = run_import(&paths, &mut prompter)?;
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/codeblocks.md"))?;
 
-    for kept in [
-        "export BAO_TOKEN=opaque_prose_keep_one",
-        "> export BAO_TOKEN=opaque_blockquote_prose_keep_two",
-        "    max_tokens = 4096",
-    ] {
-        assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
-    }
+    let kept = "    max_tokens = 4096";
+    assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
     for secret in [
+        "opaque_prose_keep_one",
+        "opaque_blockquote_prose_keep_two",
         "opaque_indented_fence_three",
         "opaque_bq_fence_four",
         "opaque_nested_bq_fence_five",
@@ -2359,7 +2350,7 @@ fn markdown_indented_fences_blockquotes_and_indented_code_are_scanned() -> Resul
             "must replace `{secret}` in:\n{stored}"
         );
     }
-    assert_eq!(report.replaced_secrets.len(), 7, "stored:\n{stored}");
+    assert_eq!(report.replaced_secrets.len(), 9, "stored:\n{stored}");
     Ok(())
 }
 
@@ -2908,6 +2899,289 @@ fn support_file_passwords_and_pins_are_flagged_while_js_expressions_are_not()
     );
     let stored_js = fs::read_to_string(store_scripts.join("app.js"))?;
     assert_eq!(stored_js, js_src);
+    Ok(())
+}
+
+#[test]
+fn strict_files_flag_secrets_followed_by_commands_comments_and_punctuation()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/strict-trailing");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: strict-trailing\n---\n\nSafe.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/deploy.sh"),
+        concat!(
+            "#!/bin/sh\n",
+            "PASSWORD=letmein ./start.sh\n",
+            "DB_PASSWORD=correcthorse (rotate monthly)\n",
+            "BAO_TOKEN=baoopaque # rotate monthly\n",
+            "echo safe\n",
+        ),
+    )?;
+    write_fixture(&home.join(".claude/rules/prose.md"), "password: letmein.\n")?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let stored_sh = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/strict-trailing/scripts/deploy.sh"),
+    )?;
+    for leaked in ["letmein", "correcthorse", "baoopaque"] {
+        assert!(
+            !stored_sh.contains(leaked),
+            "strict shell must flag `{leaked}`:\n{stored_sh}"
+        );
+    }
+    assert!(stored_sh.contains("./start.sh"), "stored_sh: {stored_sh}");
+    assert!(
+        stored_sh.contains("(rotate monthly)"),
+        "stored_sh: {stored_sh}"
+    );
+    assert!(
+        stored_sh.contains("# rotate monthly"),
+        "stored_sh: {stored_sh}"
+    );
+
+    let stored_md = fs::read_to_string(paths.store_root().as_path().join("rules/prose.md"))?;
+    assert!(
+        !stored_md.contains("letmein"),
+        "markdown prose must flag the value:\n{stored_md}"
+    );
+    assert!(
+        report.replaced_secrets.len() >= 4,
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn strict_unquoted_prose_values_are_kept_while_quoted_literals_are_flagged()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/prose-values");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: prose-values\n---\n\nSafe.\n",
+    )?;
+    write_fixture(
+        &skill_dir.join("scripts/config.sh"),
+        concat!(
+            "password = descriptive slug\n",
+            "api_key = two words here\n",
+            "token = 'quoted two word secret'\n",
+            "echo safe\n",
+        ),
+    )?;
+    write_fixture(
+        &home.join(".claude/rules/shape.md"),
+        "key = descriptive slug\npassword: descriptive slug\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+
+    let stored_sh = fs::read_to_string(
+        paths
+            .store_root()
+            .as_path()
+            .join("skills/prose-values/scripts/config.sh"),
+    )?;
+    assert!(
+        stored_sh.contains("password = descriptive slug"),
+        "unquoted prose value must stay:\n{stored_sh}"
+    );
+    assert!(
+        stored_sh.contains("api_key = two words here"),
+        "unquoted prose value must stay:\n{stored_sh}"
+    );
+    assert!(
+        !stored_sh.contains("quoted two word secret"),
+        "quoted strict literal must be flagged:\n{stored_sh}"
+    );
+    let stored_md = fs::read_to_string(paths.store_root().as_path().join("rules/shape.md"))?;
+    assert_eq!(
+        stored_md, "key = descriptive slug\npassword: descriptive slug\n",
+        "markdown prose values with trailing words must stay"
+    );
+    assert_eq!(
+        report.replaced_secrets.len(),
+        1,
+        "only the quoted strict literal is a secret: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn js_and_ts_code_values_are_not_flagged_but_string_literals_are() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/code-aware");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: code-aware\n---\n\nSafe.\n",
+    )?;
+    let js_src = concat!(
+        "const sessionKey = prefix + '-session';\n",
+        "const key = i;\n",
+        "let token = 'abc';\n",
+        "const apiKey = rawKey;\n",
+        "const auth = ok;\n",
+        "const el = session?.mountTargetEl?.firstElementChild || null;\n",
+        "parameterGenerationState = ready ? 'ready' : 'none';\n",
+        "const tokenValue = getToken();\n",
+        "const header = `Bearer ${tokenValue}`;\n",
+    );
+    write_fixture(&skill_dir.join("scripts/app.js"), js_src)?;
+    let ts_src = concat!(
+        "token: string;\n",
+        "apiKey?: string;\n",
+        "const value = config.apiKey;\n",
+    );
+    write_fixture(&skill_dir.join("scripts/types.ts"), ts_src)?;
+    write_fixture(
+        &skill_dir.join("scripts/literal.js"),
+        "const embedded = { apiKey: \"opaque_js_literal\" };\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store = paths
+        .store_root()
+        .as_path()
+        .join("skills/code-aware/scripts");
+
+    assert_eq!(
+        fs::read_to_string(store.join("app.js"))?,
+        js_src,
+        "JS identifiers, members, calls and template expressions must stay"
+    );
+    assert_eq!(
+        fs::read_to_string(store.join("types.ts"))?,
+        ts_src,
+        "TS type annotations must stay"
+    );
+    let literal = fs::read_to_string(store.join("literal.js"))?;
+    assert!(
+        !literal.contains("opaque_js_literal"),
+        "quoted JS literal with a secret key must be flagged:\n{literal}"
+    );
+    assert_eq!(
+        report.replaced_secrets.len(),
+        1,
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn pin_keys_match_only_digit_values() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_fixture(
+        &home.join(".claude/rules/pins.md"),
+        "pin: true\npin: latest\npin: 1234\n",
+    )?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let stored = fs::read_to_string(paths.store_root().as_path().join("rules/pins.md"))?;
+
+    assert!(stored.contains("pin: true"), "stored: {stored}");
+    assert!(stored.contains("pin: latest"), "stored: {stored}");
+    assert!(!stored.contains("1234"), "stored: {stored}");
+    assert_eq!(
+        report.replaced_secrets.len(),
+        1,
+        "only the digit PIN is a secret: {:?}",
+        report.replaced_secrets
+    );
+    Ok(())
+}
+
+#[test]
+fn impeccable_skill_code_and_prose_shapes_are_not_flagged() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let skill_dir = home.join(".claude/skills/impeccable");
+    write_fixture(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: impeccable\n---\n\nSafe.\n",
+    )?;
+    let doc_src = concat!(
+        "# ...one entry per extracted color; key = descriptive slug\n",
+        "Colors: one entry per extracted color. Key = descriptive slug (`oxblood-deep`, `editorial-magenta`, not `blue-800`).\n",
+        "Value = whichever format the project treats as canonical.\n",
+    );
+    write_fixture(&skill_dir.join("reference/document.md"), doc_src)?;
+    let js_src = concat!(
+        "function getMountedSvelteComponentAnchor(session = svelteComponentSession) {\n",
+        "  const el = session?.mountTargetEl?.firstElementChild || null;\n",
+        "  if (!el || !document.body.contains(el)) return null;\n",
+        "  return rectIsUsableAnchor(el.getBoundingClientRect()) ? el : null;\n",
+        "}\n",
+        "function resolveSvelteComponentAnchor(session = svelteComponentSession) {\n",
+        "  return getMountedSvelteComponentAnchor(session)\n",
+        "    || session?.swapAnchor\n",
+        "    || null;\n",
+        "}\n",
+        "parameterGenerationState = ready ? 'ready' : 'none';\n",
+        "function removeSvelteComponentVariantStyle(session = svelteComponentSession) {\n",
+        "  const style = session?.styleEl;\n",
+        "  if (style?.parentNode) style.parentNode.removeChild(style);\n",
+        "  if (session) session.styleEl = null;\n",
+        "}\n",
+        "styleEl.id = discardStateStyleId(sessionId);\n",
+        "(document.head || document.documentElement).appendChild(styleEl);\n",
+        "styleEl.dataset.impeccableDiscardSession = sessionId;\n",
+        "const wrapper = '[data-impeccable-variants=\"' + sessionId + '\"]';\n",
+    );
+    write_fixture(&skill_dir.join("scripts/live-browser.js"), js_src)?;
+
+    let paths = test_paths(&home)?;
+    let mut prompter = AcceptAllPrompter;
+    let report = run_import(&paths, &mut prompter)?;
+    let store = paths.store_root().as_path().join("skills/impeccable");
+
+    assert_eq!(
+        fs::read_to_string(store.join("reference/document.md"))?,
+        doc_src,
+        "markdown prose must not be flagged"
+    );
+    assert_eq!(
+        fs::read_to_string(store.join("scripts/live-browser.js"))?,
+        js_src,
+        "JS code shapes must not be flagged"
+    );
+    assert!(
+        report.replaced_secrets.is_empty(),
+        "replaced: {:?}",
+        report.replaced_secrets
+    );
+    assert!(
+        report.skipped_secrets.is_empty(),
+        "skipped: {:?}",
+        report.skipped_secrets
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "warnings: {:?}",
+        report.warnings
+    );
     Ok(())
 }
 

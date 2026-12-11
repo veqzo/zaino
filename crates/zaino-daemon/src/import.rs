@@ -207,6 +207,8 @@ pub struct ImportReport {
     pub replaced_secrets: Vec<ReplacedSecret>,
     /// Secrets declined or skipped in non-interactive mode (never written to the Store).
     pub skipped_secrets: Vec<SkippedSecret>,
+    /// Native source files skipped whole because they contain skipped secrets.
+    pub skipped_files: Vec<PathBuf>,
     /// Existing Store files with differing content that were skipped during non-forced import.
     pub conflicts: Vec<PathBuf>,
     /// Non-fatal warnings encountered while importing native files.

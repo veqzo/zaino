@@ -845,3 +845,184 @@ fn import_path_creates_manifest_entry_when_manifest_is_absent() {
         "imported file must not stay Unmanaged: {report:?}"
     );
 }
+
+#[test]
+fn adopt_keeps_frontmatter_and_matching_harness_block_on_append() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store_rule = tmp.path().join(".zaino/rules/git-workflow.md");
+    let original_store = "\
+---
+harnesses: [claude]
+---
+# Git Workflow
+
+<!-- harness: claude -->
+Use gh CLI for GitHub operations.
+<!-- /harness -->
+";
+    write_native_file(&store_rule, original_store);
+
+    let gen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    let claude_rule = tmp.path().join(".claude/rules/git-workflow.md");
+    let agy_rule = tmp.path().join(".gemini/antigravity/rules/git-workflow.md");
+    assert!(claude_rule.exists(), "claude rule must be generated");
+    assert!(!agy_rule.exists(), "agy must not get claude-only rule");
+
+    let mut native = fs::read_to_string(&claude_rule).expect("read native claude rule");
+    native.push_str("Hand-appended line.\n");
+    fs::write(&claude_rule, native).expect("append to native claude rule");
+
+    let import_out = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&claude_rule)
+        .arg("--non-interactive")
+        .output()
+        .expect("adopt claude rule");
+    assert!(import_out.status.success(), "{}", stderr_text(&import_out));
+
+    let adopted_store = fs::read_to_string(&store_rule).expect("read adopted store rule");
+    assert!(
+        adopted_store.contains("harnesses:") && adopted_store.contains("claude"),
+        "Store must keep harnesses frontmatter:\n{adopted_store}"
+    );
+    assert!(
+        adopted_store.contains("<!-- harness: claude -->")
+            && adopted_store.contains("<!-- /harness -->"),
+        "Store must keep conditional block markers:\n{adopted_store}"
+    );
+    assert!(
+        adopted_store.contains("Hand-appended line."),
+        "Store must contain hand-appended line:\n{adopted_store}"
+    );
+
+    let regen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    assert!(regen_out.status.success(), "{}", stderr_text(&regen_out));
+    assert!(!agy_rule.exists(), "agy must still get no file after adopt");
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after adopt");
+    assert!(
+        report.drifted.is_empty(),
+        "generate must report no drift after adopt: {report:?}"
+    );
+}
+
+#[test]
+fn adopt_of_claude_edit_keeps_agy_conditional_block_unchanged() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store_rule = tmp.path().join(".zaino/rules/mixed.md");
+    let original_store = "\
+# Mixed Rule
+
+Shared line 1.
+
+<!-- harness: agy -->
+Agy-only instruction.
+<!-- /harness -->
+
+Shared line 2.
+";
+    write_native_file(&store_rule, original_store);
+
+    let gen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    let claude_rule = tmp.path().join(".claude/rules/mixed.md");
+    let native = fs::read_to_string(&claude_rule).expect("read native claude rule");
+    assert!(
+        !native.contains("Agy-only instruction."),
+        "agy block must be stripped in claude output"
+    );
+    let edited = native.replace("Shared line 1.", "Shared line 1 edited.");
+    fs::write(&claude_rule, edited).expect("write edited claude rule");
+
+    let import_out = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&claude_rule)
+        .arg("--non-interactive")
+        .output()
+        .expect("adopt claude edit");
+    assert!(import_out.status.success(), "{}", stderr_text(&import_out));
+
+    let adopted_store = fs::read_to_string(&store_rule).expect("read adopted store rule");
+    assert!(
+        adopted_store.contains("Shared line 1 edited."),
+        "Store must contain Claude edit:\n{adopted_store}"
+    );
+    assert!(
+        adopted_store.contains("<!-- harness: agy -->\nAgy-only instruction.\n<!-- /harness -->"),
+        "Store must keep agy block unchanged:\n{adopted_store}"
+    );
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after adopt");
+    assert!(
+        !report.drifted.iter().any(|d| d.path == claude_rule),
+        "claude rule must have no drift after adopt: {report:?}"
+    );
+}
+
+#[test]
+fn adopt_rejects_unmappable_edit_and_leaves_store_unchanged() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store_rule = tmp.path().join(".zaino/rules/unmappable.md");
+    let original_store = "\
+# Top
+
+<!-- harness: agy -->
+Agy-only section.
+<!-- /harness -->
+
+# Bottom
+";
+    write_native_file(&store_rule, original_store);
+
+    let gen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    let claude_rule = tmp.path().join(".claude/rules/unmappable.md");
+    // Replace the entire file so both anchors around the hidden agy block are gone.
+    fs::write(&claude_rule, "# Completely rewritten\n").expect("write unmappable edit");
+
+    let import_out = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&claude_rule)
+        .arg("--non-interactive")
+        .output()
+        .expect("run unmappable adopt");
+    assert!(!import_out.status.success(), "unmappable adopt must fail");
+
+    let stderr = stderr_text(&import_out);
+    assert!(
+        stderr.contains("unmappable.md"),
+        "error must name the file: {stderr}"
+    );
+    assert!(
+        stderr.contains("generate --overwrite"),
+        "error must suggest `generate --overwrite`: {stderr}"
+    );
+
+    let store_after = fs::read_to_string(&store_rule).expect("read store rule after failure");
+    assert_eq!(
+        store_after, original_store,
+        "Store file must remain unchanged on unmappable adopt"
+    );
+}

@@ -1625,7 +1625,7 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     .expect("adopt clean");
     assert_eq!(clean_adopt["error"]["code"], INVALID_PARAMS);
 
-    // Machine-scoped rules lose routing keys when rendered, so Adopt is unavailable.
+    // Machine-scoped rules keep their frontmatter when adopted.
     let native_machine = harness.tmp.path().join(".claude/rules/03-machine.md");
     std::fs::write(&native_machine, "# Machine edit\n").expect("drift machine rule");
     let machine_list = send_rpc(
@@ -1643,7 +1643,7 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         .find(|entry| entry["path"] == "rules/03-machine.md")
         .expect("machine entry");
     assert_eq!(machine_entry["drifted"], true);
-    assert_eq!(machine_entry["one_to_one"], false);
+    assert_eq!(machine_entry["one_to_one"], true);
     let machine_adopt = send_rpc(
         &mut ws,
         10,
@@ -1655,9 +1655,19 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     )
     .await
     .expect("adopt machine");
-    assert_eq!(machine_adopt["error"]["code"], INVALID_PARAMS);
+    assert!(
+        machine_adopt["error"].is_null(),
+        "machine adopt should preserve frontmatter: {machine_adopt}"
+    );
+    let machine_store =
+        std::fs::read_to_string(store.join("rules/03-machine.md")).expect("read machine store");
+    assert!(
+        machine_store.contains("machines:") && machine_store.contains("ws-test"),
+        "Store must keep machines frontmatter:\n{machine_store}"
+    );
+    assert!(machine_store.contains("# Machine edit"));
 
-    // Conditional blocks are stripped by generate, so Adopt is unavailable.
+    // Conditional rules are 1:1 adoptable, but an edit that spans a conditional boundary fails.
     let native_conditional = harness.tmp.path().join(".claude/rules/04-conditional.md");
     std::fs::write(&native_conditional, "# Conditional edit\n").expect("drift conditional rule");
     let conditional_list = send_rpc(
@@ -1675,7 +1685,7 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         .find(|entry| entry["path"] == "rules/04-conditional.md")
         .expect("conditional entry");
     assert_eq!(conditional_entry["drifted"], true);
-    assert_eq!(conditional_entry["one_to_one"], false);
+    assert_eq!(conditional_entry["one_to_one"], true);
     let conditional_adopt = send_rpc(
         &mut ws,
         12,
@@ -1687,9 +1697,12 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     )
     .await
     .expect("adopt conditional");
-    assert_eq!(conditional_adopt["error"]["code"], INVALID_PARAMS);
+    assert!(
+        !conditional_adopt["error"].is_null(),
+        "unmappable conditional adopt must fail: {conditional_adopt}"
+    );
 
-    // `paths` is rewritten into agy trigger/description, so Adopt is unavailable.
+    // `paths` frontmatter is preserved when adopting a drifted 1:1 rule.
     std::fs::write(
         store.join("rules/06-paths.md"),
         "---\nname: paths-rule\npaths: ['**/*.rs']\n---\n# Paths\nScoped.\n",
@@ -1715,7 +1728,7 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         .find(|entry| entry["path"] == "rules/06-paths.md")
         .expect("paths entry");
     assert_eq!(paths_entry["drifted"], true);
-    assert_eq!(paths_entry["one_to_one"], false);
+    assert_eq!(paths_entry["one_to_one"], true);
     let paths_adopt = send_rpc(
         &mut ws,
         20,
@@ -1727,7 +1740,14 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     )
     .await
     .expect("adopt paths");
-    assert_eq!(paths_adopt["error"]["code"], INVALID_PARAMS);
+    assert!(
+        paths_adopt["error"].is_null(),
+        "paths adopt should preserve frontmatter: {paths_adopt}"
+    );
+    let paths_store =
+        std::fs::read_to_string(store.join("rules/06-paths.md")).expect("read paths store");
+    assert!(paths_store.contains("paths:"));
+    assert!(paths_store.contains("# Paths edit"));
 
     // Partial JSON MCP and settings targets are rejected without touching the Store.
     let native_mcp = harness.tmp.path().join(".claude.json");
@@ -2288,6 +2308,149 @@ async fn config_import_file_adopt_failure_notifies_written_paths() {
     assert!(
         paths.contains(&"settings.toml"),
         "written settings path missing from notification: {paths:?}"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_adopt_keeps_frontmatter_and_conditional_blocks_and_rejects_unmappable() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    std::fs::create_dir_all(store.join("rules")).expect("create rules dir");
+
+    let claude_only_rule = store.join("rules/git-workflow.md");
+    std::fs::write(
+        &claude_only_rule,
+        "\
+---
+harnesses: [claude]
+---
+# Git Workflow
+
+<!-- harness: claude -->
+Use gh CLI for GitHub operations.
+<!-- /harness -->
+",
+    )
+    .expect("write git-workflow rule");
+
+    let mixed_rule = store.join("rules/mixed.md");
+    std::fs::write(
+        &mixed_rule,
+        "\
+# Mixed
+
+Shared intro.
+
+<!-- harness: agy -->
+Agy-only instruction.
+<!-- /harness -->
+
+Shared outro.
+",
+    )
+    .expect("write mixed rule");
+
+    let regen = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+    assert!(regen["error"].is_null(), "regen failed: {regen}");
+
+    let native_git_workflow = harness.tmp.path().join(".claude/rules/git-workflow.md");
+    let agy_git_workflow = harness
+        .tmp
+        .path()
+        .join(".gemini/antigravity/rules/git-workflow.md");
+    assert!(native_git_workflow.exists());
+    assert!(!agy_git_workflow.exists());
+
+    let mut gw_text = std::fs::read_to_string(&native_git_workflow).expect("read git-workflow");
+    gw_text.push_str("Hand-appended via ws.\n");
+    std::fs::write(&native_git_workflow, gw_text).expect("append git-workflow");
+
+    let adopt_gw = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_git_workflow.display().to_string(),
+            "store_path": "rules/git-workflow.md"
+        })),
+    )
+    .await
+    .expect("adopt git-workflow");
+    assert!(adopt_gw["error"].is_null(), "adopt failed: {adopt_gw}");
+
+    let adopted_gw = std::fs::read_to_string(&claude_only_rule).expect("read adopted git-workflow");
+    assert!(adopted_gw.contains("harnesses:") && adopted_gw.contains("claude"));
+    assert!(adopted_gw.contains("<!-- harness: claude -->"));
+    assert!(adopted_gw.contains("<!-- /harness -->"));
+    assert!(adopted_gw.contains("Hand-appended via ws."));
+
+    let regen = send_rpc(&mut ws, 3, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+    assert!(regen["error"].is_null(), "regen failed: {regen}");
+    assert!(!agy_git_workflow.exists());
+
+    // Edit mixed rule in Claude and adopt -> agy block stays intact.
+    let native_mixed = harness.tmp.path().join(".claude/rules/mixed.md");
+    let mixed_text = std::fs::read_to_string(&native_mixed).expect("read mixed");
+    std::fs::write(
+        &native_mixed,
+        mixed_text.replace("Shared intro.", "Shared intro edited."),
+    )
+    .expect("edit mixed");
+    let adopt_mixed = send_rpc(
+        &mut ws,
+        4,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_mixed.display().to_string(),
+            "store_path": "rules/mixed.md"
+        })),
+    )
+    .await
+    .expect("adopt mixed");
+    assert!(
+        adopt_mixed["error"].is_null(),
+        "mixed adopt failed: {adopt_mixed}"
+    );
+    let adopted_mixed = std::fs::read_to_string(&mixed_rule).expect("read adopted mixed");
+    assert!(adopted_mixed.contains("Shared intro edited."));
+    assert!(
+        adopted_mixed.contains("<!-- harness: agy -->\nAgy-only instruction.\n<!-- /harness -->")
+    );
+
+    // Unmappable edit via config.adopt -> fails with file name + generate --overwrite, Store unchanged.
+    let before_unmappable = adopted_mixed.clone();
+    std::fs::write(&native_mixed, "# Completely rewritten\n").expect("write unmappable edit");
+    let adopt_bad = send_rpc(
+        &mut ws,
+        5,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_mixed.display().to_string(),
+            "store_path": "rules/mixed.md"
+        })),
+    )
+    .await
+    .expect("adopt unmappable");
+    let err_msg = adopt_bad["error"]["message"]
+        .as_str()
+        .expect("error message");
+    assert!(err_msg.contains("mixed.md"), "missing file name: {err_msg}");
+    assert!(
+        err_msg.contains("generate --overwrite"),
+        "missing generate --overwrite hint: {err_msg}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mixed_rule).expect("read mixed after failure"),
+        before_unmappable
     );
 
     harness.handle.shutdown().await;

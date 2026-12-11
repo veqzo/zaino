@@ -10,9 +10,9 @@ use zaino_config::{
 };
 use zaino_daemon::{
     ConfigCategory, DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME,
-    ENV_MACHINE, ENV_STORE_DIR, EffectiveConfigRequest, GenerateOptions, ImportError, ItemSource,
-    LoadTiming, McpProbeTarget, McpProber, PathOverrides, SecretCandidate, SecretDecision,
-    SecretPrompter, TerminalSecretPrompter, evaluate_effective_config, import_path,
+    ENV_MACHINE, ENV_ROLE, ENV_STORE_DIR, EffectiveConfigRequest, GenerateOptions, ImportError,
+    ItemSource, LoadTiming, McpProbeTarget, McpProber, PathOverrides, SecretCandidate,
+    SecretDecision, SecretPrompter, TerminalSecretPrompter, evaluate_effective_config, import_path,
     run_generate_with_options, run_import, run_import_with_options,
 };
 use zaino_harness::Harness;
@@ -57,6 +57,7 @@ fn daemon_cmd(home: &Path) -> Command {
         .env_remove(ENV_CONFIG_DIR)
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
+        .env_remove(ENV_ROLE)
         .env_remove(ENV_CLAUDE_CONFIG_DIR)
         .env(ENV_HOME, home)
         .env(ENV_CONFIG_DIR, home.join("config"))
@@ -728,6 +729,7 @@ fn import_honors_claude_config_dir_without_zaino_home() {
             .env_remove(ENV_CONFIG_DIR)
             .env_remove(ENV_DATA_DIR)
             .env_remove(ENV_MACHINE)
+            .env_remove(ENV_ROLE)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env("HOME", &home)

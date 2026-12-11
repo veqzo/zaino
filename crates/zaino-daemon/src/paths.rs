@@ -16,6 +16,8 @@ pub const ENV_CONFIG_DIR: &str = "ZAINO_CONFIG_DIR";
 pub const ENV_DATA_DIR: &str = "ZAINO_DATA_DIR";
 /// Environment variable overriding the persisted Machine name.
 pub const ENV_MACHINE: &str = "ZAINO_MACHINE";
+/// Environment variable overriding the persisted Machine Role (empty means unset).
+pub const ENV_ROLE: &str = "ZAINO_ROLE";
 /// Environment variable overriding the Claude Code config directory.
 pub const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 pub use zaino_protocol::{DEFAULT_DAEMON_PORT, ENV_BIND};

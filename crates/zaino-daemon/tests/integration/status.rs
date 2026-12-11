@@ -7,9 +7,9 @@ use tempfile::TempDir;
 use zaino_config::{MachineName, StateManifest, estimate_tokens, init_store};
 use zaino_daemon::{
     ConfigCategory, DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME,
-    ENV_MACHINE, ENV_STORE_DIR, EffectiveConfigRequest, ItemSource, LoadTiming, McpProbeTarget,
-    McpProber, PathOverrides, StatusError, TokenEstimate, evaluate_effective_config,
-    format_effective_config, run_generate,
+    ENV_MACHINE, ENV_ROLE, ENV_STORE_DIR, EffectiveConfigRequest, GenerateOptions, ItemSource,
+    LoadTiming, McpProbeTarget, McpProber, PathOverrides, StatusError, TokenEstimate,
+    evaluate_effective_config, format_effective_config, run_generate_with_options,
 };
 use zaino_harness::Harness;
 
@@ -60,6 +60,7 @@ fn daemon_cmd(tmp: &TempDir) -> Command {
         .env_remove(ENV_CONFIG_DIR)
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
+        .env_remove(ENV_ROLE)
         .env_remove(ENV_CLAUDE_CONFIG_DIR)
         .env(ENV_HOME, tmp.path())
         .env(ENV_CONFIG_DIR, tmp.path().join("config"))
@@ -161,6 +162,7 @@ exclude_mcp = ["blocked-mcp"]
             dir: &work_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -202,6 +204,7 @@ exclude_mcp = ["blocked-mcp"]
             dir: &work_dir,
             harness: Harness::Claude,
             role: Some("reviewer"),
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -291,6 +294,7 @@ fn mcp_probing_caches_outside_store_and_handles_unreachable_servers() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -326,6 +330,7 @@ fn mcp_probing_caches_outside_store_and_handles_unreachable_servers() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -398,6 +403,7 @@ fn claude_project_discovery_resolves_at_imports_and_flags_home_leak() {
             dir: &sub_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -474,7 +480,8 @@ fn claude_home_leak_excludes_manifest_managed_files() {
     )
     .expect("write store skill");
 
-    run_generate(&paths, &machine).expect("generate native files");
+    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect("generate native files");
 
     let manifest_raw =
         fs::read_to_string(paths.state_manifest_path()).expect("read state manifest");
@@ -488,6 +495,7 @@ fn claude_home_leak_excludes_manifest_managed_files() {
             dir: paths.home_dir(),
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -557,6 +565,7 @@ fn unknown_policy_reports_error_naming_policy() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: Some("broken"),
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -616,6 +625,7 @@ fn agy_project_discovery_stops_at_git_root_and_ignores_mcp_json() {
             dir: &sub,
             harness: Harness::Agy,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -673,7 +683,8 @@ fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
     .expect("write store mcp");
 
     // Generate native files + manifest, then hand-edit managed.md to create Drift and add an Unmanaged rule
-    run_generate(&paths, &machine).expect("generate native files");
+    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect("generate native files");
     let native_managed = paths
         .home_dir()
         .join(".claude")
@@ -717,6 +728,7 @@ fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
             dir: &proj_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: true,
         },
         &prober,
@@ -774,6 +786,7 @@ fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
             dir: &missing_dir,
             harness: Harness::Agy,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -1058,6 +1071,7 @@ fn status_and_drift_honor_claude_config_dir_without_zaino_home() {
             .env_remove(ENV_CONFIG_DIR)
             .env_remove(ENV_DATA_DIR)
             .env_remove(ENV_MACHINE)
+            .env_remove(ENV_ROLE)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env("HOME", &home)
@@ -1153,6 +1167,7 @@ fn claude_home_leak_still_reported_when_separate_claude_config_dir_manages_same_
             .env_remove(ENV_CONFIG_DIR)
             .env_remove(ENV_DATA_DIR)
             .env_remove(ENV_MACHINE)
+            .env_remove(ENV_ROLE)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env("HOME", &home)

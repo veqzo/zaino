@@ -16,7 +16,7 @@ use crate::hooks::{
 };
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
 use crate::mcp::{McpJsonFormat, expand_mcp_entry, mcp_to_json};
-use crate::plan::serialize_json_pretty;
+use crate::plan::{selects_hook, selects_mcp, selects_rule, selects_skill, serialize_json_pretty};
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
     Harness, HarnessGenerationError, PatchCarryover, PlannedFile, PlannedJsonPatch,
@@ -61,7 +61,7 @@ pub(crate) fn plan(
     let md_store = &ctx.store.markdown;
     let cond_ctx = ConditionContext {
         harness: Some(Harness::Agy.as_str()),
-        role: None,
+        role: ctx.role.map(|role| role.id.as_str()),
         machine: Some(ctx.machine.as_str()),
     };
 
@@ -70,9 +70,9 @@ pub(crate) fn plan(
     if let Some(root_file) = plan_root_rules(
         Harness::Agy,
         &md_store.rules,
-        ctx.machine,
         &cond_ctx,
         root.join("AGENTS.md"),
+        |rule| selects_rule(ctx, Harness::Agy, rule),
     )? {
         enforce_agy_rule_limit(&root_file.sources.join(", "), &root_file)?;
         always_on_tokens += root_file.approx_tokens.unwrap_or(0);
@@ -81,12 +81,7 @@ pub(crate) fn plan(
 
     let rules_dir = root.join("rules");
     for rule in &md_store.rules {
-        if rule.is_root
-            || !rule
-                .doc
-                .routing
-                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
-        {
+        if rule.is_root || !selects_rule(ctx, Harness::Agy, rule) {
             continue;
         }
 
@@ -129,11 +124,7 @@ pub(crate) fn plan(
         &cond_ctx,
         &root.join("skills"),
         |skill| {
-            skill
-                .doc
-                .routing
-                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
-                && skill.agy_generate_included()
+            selects_skill(ctx, Harness::Agy, skill) && skill.agy_generate_included()
         },
     )?);
 
@@ -156,11 +147,7 @@ fn plan_mcp(
     let mut failed_servers = BTreeMap::new();
 
     for server in &ctx.store.structured.mcp_servers {
-        if !server.enabled
-            || !server
-                .routing
-                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
-        {
+        if !selects_mcp(ctx, Harness::Agy, server) {
             continue;
         }
         if matches!(server.config, McpServerConfig::Sse { .. }) {
@@ -233,11 +220,7 @@ fn plan_hooks(
     let mut failed_hooks = BTreeMap::new();
 
     for hook in &ctx.store.structured.hooks {
-        if !hook.enabled
-            || !hook
-                .routing
-                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
-        {
+        if !selects_hook(ctx, Harness::Agy, hook) {
             continue;
         }
         if is_legacy_sync_hook(hook) {

@@ -11,7 +11,7 @@ use zaino_config::{
 use zaino_harness::FilePermissions;
 
 use crate::generate::atomic_write::write_bytes_atomic_nofollow;
-use crate::paths::{DaemonPaths, ENV_MACHINE, create_private_dir_all};
+use crate::paths::{DaemonPaths, ENV_MACHINE, ENV_ROLE, create_private_dir_all};
 
 /// Errors produced when loading, saving, or resolving Machine identity.
 #[derive(Debug, Error)]
@@ -27,6 +27,9 @@ pub enum MachineIdentityError {
     /// `ZAINO_MACHINE` contained non-UTF-8 bytes.
     #[error("ZAINO_MACHINE contains non-UTF-8 characters")]
     NonUnicodeEnvMachine,
+    /// `ZAINO_ROLE` contained non-UTF-8 bytes.
+    #[error("ZAINO_ROLE contains non-UTF-8 characters")]
+    NonUnicodeEnvRole,
     /// Reading persisted local settings failed.
     #[error("failed to read local settings `{path}`: {source}")]
     ReadSettings {
@@ -123,6 +126,77 @@ pub fn read_env_machine() -> Result<Option<String>, MachineIdentityError> {
             .map(Some)
             .map_err(|_| MachineIdentityError::NonUnicodeEnvMachine),
     }
+}
+
+/// Reads the optional `ZAINO_ROLE` environment override.
+pub(crate) fn read_env_role() -> Result<Option<String>, MachineIdentityError> {
+    match std::env::var_os(ENV_ROLE) {
+        None => Ok(None),
+        Some(val) => val
+            .into_string()
+            .map(Some)
+            .map_err(|_| MachineIdentityError::NonUnicodeEnvRole),
+    }
+}
+
+/// Normalizes a Machine Role value: trims it and maps empty or `Default` to unset.
+pub(crate) fn normalize_machine_role(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && trimmed != "Default").then(|| trimmed.to_owned())
+}
+
+/// Where an active Machine Role value came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RoleSource {
+    /// Stored in the Machine-local `daemon.toml`.
+    #[default]
+    Settings,
+    /// Read from the `ZAINO_ROLE` environment variable.
+    Env,
+    /// Given explicitly for one request (`--role` or `effective.compute`).
+    Explicit,
+}
+
+impl std::fmt::Display for RoleSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Settings => f.write_str("daemon.toml"),
+            Self::Env => f.write_str("ZAINO_ROLE"),
+            Self::Explicit => f.write_str("--role"),
+        }
+    }
+}
+
+/// An active Machine Role identifier together with where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMachineRole {
+    /// Role identifier.
+    pub id: String,
+    /// Origin of the value.
+    pub source: RoleSource,
+}
+
+/// Resolves the active Machine Role, giving `ZAINO_ROLE` precedence over local settings.
+///
+/// An empty or `Default` value means unset and suppresses the persisted Role.
+pub(crate) fn resolve_machine_role(
+    paths: &DaemonPaths,
+    env_role: Option<&str>,
+) -> Result<Option<ResolvedMachineRole>, MachineIdentityError> {
+    if let Some(raw) = env_role {
+        return Ok(normalize_machine_role(raw).map(|id| ResolvedMachineRole {
+            id,
+            source: RoleSource::Env,
+        }));
+    }
+
+    Ok(load_local_settings(paths)?
+        .and_then(|settings| settings.role)
+        .and_then(|role| normalize_machine_role(&role))
+        .map(|id| ResolvedMachineRole {
+            id,
+            source: RoleSource::Settings,
+        }))
 }
 
 /// Machine-local workspace directory preferences persisted outside `~/.zaino`.

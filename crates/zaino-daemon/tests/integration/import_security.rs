@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use zaino_config::StoreRoot;
 use zaino_daemon::{
-    DaemonPaths, NonInteractiveSecretPrompter, PathOverrides, SecretCandidate, SecretDecision,
-    SecretPrompter, import_path, run_import,
+    DaemonPaths, ENV_MACHINE, ENV_ROLE, NonInteractiveSecretPrompter, PathOverrides,
+    SecretCandidate, SecretDecision, SecretPrompter, import_path, run_import,
 };
 use zaino_protocol::MAX_FRAME_SIZE_BYTES;
 
@@ -398,6 +398,8 @@ fn full_import_skips_conflicts_merges_settings_and_rejects_unclassified_root_rul
         .env("ZAINO_STORE_DIR", store_root)
         .env("ZAINO_CONFIG_DIR", home.join("config"))
         .env("ZAINO_DATA_DIR", home.join("data"))
+        .env_remove(ENV_MACHINE)
+        .env_remove(ENV_ROLE)
         .env_remove("CLAUDE_CONFIG_DIR")
         .args(["import", "--non-interactive", "--force"])
         .output()?;

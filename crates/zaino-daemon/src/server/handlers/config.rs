@@ -17,6 +17,7 @@ use crate::drift::{
     DriftedStoreTarget, drifted_store_targets, one_to_one_store_path, record_adopted_path,
 };
 use crate::generate::{GenerateOptions, load_manifest, run_generate_with_options};
+use crate::identity::resolve_machine_role;
 use crate::import::{
     ImportReport, ImportSource, MAX_STORE_FILE_BYTES, NonInteractiveSecretPrompter, OverwriteMode,
     import_path_with_source_and_machine, read_bounded_bytes, refuse_store_symlinks,
@@ -1203,11 +1204,15 @@ pub(super) async fn handle_config_regenerate(
     let parsed: ConfigRegenerateParams = parse_params(params)?;
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
-    let options = GenerateOptions {
-        overwrite: overwrite_paths(&parsed.overwrite)?,
-    };
+    let env_role = state.env_role.clone();
+    let overwrite = overwrite_paths(&parsed.overwrite)?;
     let result = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
+        let options = GenerateOptions {
+            overwrite,
+            role: resolve_machine_role(&paths, env_role.as_deref())
+                .map_err(|err| JsonRpcError::domain_error(err.to_string()))?,
+        };
         let report = run_generate_with_options(&paths, &machine, &options)
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         Ok(ConfigRegenerateResult {

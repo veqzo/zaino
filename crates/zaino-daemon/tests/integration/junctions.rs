@@ -9,7 +9,9 @@ use std::process::Command;
 
 use tempfile::TempDir;
 use zaino_config::{MachineName, init_store};
-use zaino_daemon::{DaemonPathError, DaemonPaths, PathOverrides, run_generate};
+use zaino_daemon::{
+    DaemonPathError, DaemonPaths, GenerateOptions, PathOverrides, run_generate_with_options,
+};
 
 fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
     let output = Command::new("cmd")
@@ -118,7 +120,8 @@ fn junction_skill_directory_in_store_fails_generate_without_copying_target() {
     create_junction(&outside, &link).expect("create junction");
 
     let machine = MachineName::new("workstation").expect("valid machine name");
-    let err = run_generate(&paths, &machine).expect_err("junction in store must fail generate");
+    let err = run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect_err("junction in store must fail generate");
     let message = err.to_string();
     assert!(
         message.contains(&link.display().to_string()),

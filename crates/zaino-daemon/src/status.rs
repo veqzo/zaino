@@ -15,6 +15,7 @@ use zaino_config::{
 };
 use zaino_harness::Harness;
 
+use crate::identity::{ResolvedMachineRole, RoleSource};
 use crate::paths::DaemonPaths;
 
 use discovery::{discover_project_items, discover_unmanaged_items, managed_entry};
@@ -29,8 +30,12 @@ pub struct EffectiveConfigRequest<'a> {
     pub dir: &'a Path,
     /// Target Harness (`claude` or `agy`).
     pub harness: Harness,
-    /// Optional Role identifier for Role preview (`None` = `Default`).
+    /// Explicit Role selection (`None` = no explicit selection).
+    ///
+    /// `Some("Default")` previews the shared Default config even under a Machine Role.
     pub role: Option<&'a str>,
+    /// Active Machine Role, if configured.
+    pub machine_role: Option<&'a ResolvedMachineRole>,
     /// Whether to probe MCP servers discovered in untrusted Project/ancestor config.
     pub probe_project_mcp: bool,
 }
@@ -172,11 +177,13 @@ pub enum StatusError {
     /// Loading the Store failed.
     #[error(transparent)]
     LoadStore(#[from] StoreLoadError),
-    /// Requested `--role` was not found in `roles/*.toml`.
-    #[error("unknown role `{role}`; no matching file in `roles/{role}.toml`")]
+    /// Requested Role was not found in `roles/*.toml`.
+    #[error("unknown role `{role}` from {origin}; no matching file in `roles/{role}.toml`")]
     UnknownRole {
         /// Requested Role identifier.
         role: String,
+        /// Where the Role name came from.
+        origin: RoleSource,
     },
     /// The active Role or settings referenced a policy that does not exist.
     #[error("unknown policy `{policy}`; no `policies/{policy}.toml` and no built-in policy")]
@@ -203,12 +210,30 @@ pub fn evaluate_effective_config(
     prober: &dyn McpProber,
 ) -> Result<EffectiveConfigReport, StatusError> {
     let store = load_store(paths.store_root())?;
+    let explicit_role = request.role;
+    let role_is_machine = explicit_role.is_none_or(|role| {
+        request
+            .machine_role
+            .is_some_and(|machine| machine.id == role)
+    });
+    let role_id = if role_is_machine {
+        request.machine_role.map(|role| role.id.as_str())
+    } else {
+        explicit_role.filter(|role| *role != "Default")
+    };
     let role_entry =
-        match request.role {
+        match role_id {
             Some(role_id) => {
                 let found = store.structured.resolve_role(role_id).ok_or_else(|| {
                     StatusError::UnknownRole {
                         role: role_id.to_owned(),
+                        origin: if role_is_machine {
+                            request
+                                .machine_role
+                                .map_or(RoleSource::Settings, |role| role.source)
+                        } else {
+                            RoleSource::Explicit
+                        },
                     }
                 })?;
                 Some(found)
@@ -223,10 +248,17 @@ pub fn evaluate_effective_config(
             request.harness.display_name()
         )
     });
-    let role_notice = role_entry.map(|_| {
-        "Preview. Today the Default loads. From Phase 2, Sessions with this Role load this."
-            .to_owned()
+    let role_notice = role_entry.and_then(|_| {
+        (!role_is_machine).then(|| match request.machine_role {
+            Some(machine_role) => format!(
+                "Preview. Today the Machine Role `{}` loads. From Phase 2, Sessions with this Role load this.",
+                machine_role.id
+            ),
+            None => "Preview. Today the Default loads. From Phase 2, Sessions with this Role load this."
+                .to_owned(),
+        })
     });
+    let compute_drift = role_entry.is_none() || role_is_machine;
 
     let directory_issue = check_directory(request.dir);
     let manifest = load_optional_manifest(paths);
@@ -290,7 +322,7 @@ pub fn evaluate_effective_config(
         };
         let native_file = rule.native_file_name();
         let native_path = native_rule_path(paths, request.harness, rule.is_root, &native_file);
-        let drifted = role_entry.is_none() && is_file_drifted(manifest.as_ref(), &native_path);
+        let drifted = compute_drift && is_file_drifted(manifest.as_ref(), &native_path);
 
         rows.push(EffectiveConfigRow {
             name: native_file,
@@ -306,8 +338,9 @@ pub fn evaluate_effective_config(
         });
     }
 
-    // 2. Role instructions (on Role preview)
-    if let Some(role) = role_entry
+    // 2. Role instructions (on Role preview, not for the Machine Role)
+    if !role_is_machine
+        && let Some(role) = role_entry
         && let Some(instructions) = &role.instructions
     {
         let evaluated = evaluate_conditionals(instructions, &cond_ctx).map_err(|source| {
@@ -377,7 +410,7 @@ pub fn evaluate_effective_config(
         };
         let overridden = project_skills.contains(native_skill);
         let native_path = native_skill_path(paths, request.harness, native_skill);
-        let drifted = role_entry.is_none() && is_file_drifted(manifest.as_ref(), &native_path);
+        let drifted = compute_drift && is_file_drifted(manifest.as_ref(), &native_path);
         let source = ItemSource::Zaino {
             store_path: skill.store_path.clone(),
             drifted,

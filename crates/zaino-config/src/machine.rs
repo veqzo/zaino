@@ -160,6 +160,9 @@ pub struct LocalSettings {
     /// Optional git remote URL for Store synchronization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+    /// Optional Machine-local Role used by `generate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 impl LocalSettings {
@@ -170,6 +173,10 @@ impl LocalSettings {
         if let Some(remote) = &settings.remote {
             settings.remote = Some(validate_remote_url(remote)?);
         }
+        settings.role = settings
+            .role
+            .map(|role| role.trim().to_owned())
+            .filter(|role| !role.is_empty());
         Ok(settings)
     }
 

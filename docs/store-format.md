@@ -35,6 +35,7 @@ Markdown files (`rules/`, `skills/*/SKILL.md`, `commands/`, `agents/`) use YAML 
   - For `agy`: rules without `paths:` emit `trigger: always_on`. Rules with `paths:` emit `trigger: model_decision` and `description:` (using frontmatter `description:` if present, else `<H1 title>. Read this rule before you read or edit files that match <globs>`). `generate` enforces agy's 24 KB per-file limit and warns near the 20,000-token always-on budget.
 - **Skills:** supporting files inside `skills/<name>/` (`references/`, `scripts/`, `LICENSE`, etc.) copy unchanged to the native skill directory. Skills with `disable-model-invocation: true` skip `agy` unless `harnesses` explicitly includes `agy`.
 - **Commands and agents:** `commands/*.md` and `agents/*.md` emit to `~/.claude/commands/` and `~/.claude/agents/` in Phase 1 (`agy` has no native target and skips them). `import` tags imported Claude commands and agents with `harnesses: [claude]`.
+- **Claude Code root override:** when `CLAUDE_CONFIG_DIR` is set (and `ZAINO_HOME` is unset), Claude Code rules, skills, commands, agents and `settings.json` resolve under `$CLAUDE_CONFIG_DIR` instead of `~/.claude`.
 - **Conditional blocks:** Markdown bodies support `<!-- harness: ... -->`, `<!-- role: ... -->` and `<!-- machine: ... -->` comment blocks (comma-separated values allowed, closed by `<!-- /harness -->`, `<!-- /role -->`, `<!-- /machine -->`). `import` converts legacy `<!-- claude-only -->` to `<!-- harness: claude -->` and `<!-- orchestrator -->` to `<!-- role: orchestrator -->`. `generate` and `Effective config` strip unmatched blocks before emitting native files or counting `≈` tokens.
 
 ## 3. Role Definition Files (`roles/<name>.toml`)
@@ -80,7 +81,7 @@ API_TOKEN = "${EXAMPLE_API_TOKEN}"
 For `http` or `sse`, use `url` and `[headers]` instead of `command`, `args` and `[env]`.
 
 - **Native targets:**
-  - **Claude Code:** `generate` merges only the `mcpServers` map into `~/.claude.json` and leaves all other runtime keys untouched. Drift detection compares only `mcpServers`.
+  - **Claude Code:** `generate` merges only the `mcpServers` map into `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json` when `CLAUDE_CONFIG_DIR` is set) and leaves all other runtime keys untouched. Drift detection compares only `mcpServers`.
   - **agy:** `generate` writes `~/.gemini/config/mcp_config.json` (`mcpServers` map).
 - **Schema token count:** the Daemon probes `tools/list` on demand (`import`, `status`) and stores the schema token count in its local unsynced cache (never in `~/.zaino`). Unreachable servers show `≈?` or `0` with a hint.
 

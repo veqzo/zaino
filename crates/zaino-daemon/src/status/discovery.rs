@@ -53,7 +53,12 @@ pub(crate) fn discover_project_items(
             let mut visited_imports = BTreeSet::new();
             for ancestor in ancestors {
                 if ancestor == canon_home {
-                    discover_claude_home_leak(&ancestor, claude_root, manifest, &mut discovery.rows);
+                    discover_claude_home_leak(
+                        &ancestor,
+                        claude_root,
+                        manifest,
+                        &mut discovery.rows,
+                    );
                     discover_claude_root_files(
                         &ancestor,
                         &mut visited_imports,
@@ -125,7 +130,8 @@ fn discover_claude_home_leak(
     if !dot_claude.is_dir() {
         return;
     }
-    let canon_dot_claude = std::fs::canonicalize(&dot_claude).unwrap_or_else(|_| dot_claude.clone());
+    let canon_dot_claude =
+        std::fs::canonicalize(&dot_claude).unwrap_or_else(|_| dot_claude.clone());
     let canon_claude_root =
         std::fs::canonicalize(claude_root).unwrap_or_else(|_| claude_root.to_path_buf());
     let is_managed = |path: &Path| {

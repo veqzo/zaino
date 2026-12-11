@@ -982,3 +982,93 @@ fn probe_fixture_command<'a>(unix: &'a str, windows: &'a str) -> (&'static str, 
         ("sh", vec!["-c", unix])
     }
 }
+
+#[test]
+fn status_and_drift_honor_claude_config_dir_without_zaino_home() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(&proj).expect("create proj");
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .env_remove(ENV_HOME)
+            .env_remove(ENV_STORE_DIR)
+            .env_remove(ENV_CONFIG_DIR)
+            .env_remove(ENV_DATA_DIR)
+            .env_remove(ENV_MACHINE)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env("HOME", &home)
+            .env(ENV_CLAUDE_CONFIG_DIR, &cc)
+            .args(args)
+            .output()
+            .expect("run zaino-daemon")
+    };
+
+    let init_out = run(&["init", "--machine", "workstation"]);
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let store = home.join(".zaino");
+    fs::write(
+        store.join("rules/root.md"),
+        "---\nroot: true\n---\n\nRoot.\n",
+    )
+    .expect("write root rule");
+    fs::write(
+        store.join("mcp/context7.toml"),
+        "command = \"npx\"\nargs = [\"-y\", \"@upstash/context7-mcp\"]\n",
+    )
+    .expect("write mcp");
+
+    let gen_out = run(&["generate"]);
+    assert!(
+        gen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+
+    let proj_str = proj.display().to_string();
+    let status_out = run(&["status", &proj_str, "--harness", "claude"]);
+    assert!(
+        status_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let stdout = stdout_text(&status_out);
+    assert!(
+        stdout.contains(&cc.join("CLAUDE.md").display().to_string()),
+        "missing cc/CLAUDE.md in status:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&cc.join(".claude.json").display().to_string()),
+        "missing cc/.claude.json in status:\n{stdout}"
+    );
+
+    // Modify <cc>/.claude.json mcpServers and confirm Drift detection works on <cc>/.claude.json.
+    let drifted_json = r#"{"mcpServers":{"context7":{"command":"drifted-bin"}}}"#;
+    fs::write(cc.join(".claude.json"), drifted_json).expect("drift cc/.claude.json");
+
+    let drifted_gen = run(&["generate"]);
+    assert!(
+        drifted_gen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&drifted_gen.stderr)
+    );
+    let drifted_gen_stdout = stdout_text(&drifted_gen);
+    assert!(
+        drifted_gen_stdout.contains("drifted")
+            && drifted_gen_stdout.contains(&cc.join(".claude.json").display().to_string()),
+        "expected cc/.claude.json drift in generate output:\n{drifted_gen_stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(cc.join(".claude.json")).expect("read drifted cc/.claude.json"),
+        drifted_json
+    );
+}

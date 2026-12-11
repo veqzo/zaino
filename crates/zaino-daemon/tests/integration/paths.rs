@@ -253,3 +253,76 @@ fn circular_link_in_local_state_propagates_canonicalize_error() {
         DaemonPathError::CanonicalizePath { ref path, .. } if path == &loop_first
     ));
 }
+
+#[test]
+fn zaino_home_ignores_claude_config_dir() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&cc).expect("create cc");
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .env_remove("ZAINO_STORE_DIR")
+            .env_remove("ZAINO_MACHINE")
+            .env("ZAINO_HOME", &home)
+            .env("ZAINO_CONFIG_DIR", tmp.path().join("config"))
+            .env("ZAINO_DATA_DIR", tmp.path().join("data"))
+            .env("CLAUDE_CONFIG_DIR", &cc)
+            .args(args)
+            .output()
+            .expect("run zaino-daemon")
+    };
+
+    let init_out = run(&["init", "--machine", "workstation"]);
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    std::fs::write(
+        home.join(".zaino/rules/root.md"),
+        "---\nroot: true\n---\n\nHi\n",
+    )
+    .expect("write root rule");
+
+    let gen_out = run(&["generate"]);
+    assert!(
+        gen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    assert!(home.join(".claude/CLAUDE.md").is_file());
+    assert!(!cc.join("CLAUDE.md").exists());
+}
+
+#[test]
+fn relative_claude_config_dir_fails_naming_variable() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let err = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(tmp.path().to_path_buf()),
+        store_dir: Some(tmp.path().join("store")),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        claude_config_dir: Some(std::path::PathBuf::from("relative/cc")),
+    })
+    .expect_err("relative CLAUDE_CONFIG_DIR must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("CLAUDE_CONFIG_DIR"), "error: {msg}");
+    assert!(msg.contains("absolute"), "error: {msg}");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+        .env_remove("ZAINO_HOME")
+        .env_remove("ZAINO_STORE_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("HOME", tmp.path())
+        .env("CLAUDE_CONFIG_DIR", "relative/cc")
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run zaino-daemon");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("CLAUDE_CONFIG_DIR"), "stderr: {stderr}");
+}

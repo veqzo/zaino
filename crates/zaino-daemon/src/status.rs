@@ -289,12 +289,7 @@ pub fn evaluate_effective_config(
         } else {
             LoadTiming::AtStart
         };
-        let native_path = native_rule_path(
-            paths,
-            request.harness,
-            rule.is_root,
-            &rule.file_name,
-        );
+        let native_path = native_rule_path(paths, request.harness, rule.is_root, &rule.file_name);
         let drifted = role_entry.is_none() && is_file_drifted(manifest.as_ref(), &native_path);
 
         rows.push(EffectiveConfigRow {

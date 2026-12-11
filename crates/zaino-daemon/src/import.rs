@@ -340,8 +340,22 @@ pub fn run_import_with_options(
     };
 
     let claude_paths = paths.claude_paths();
-    import_all_markdown(home_dir, &claude_paths, store_root, overwrite, prompter, &mut report)?;
-    import_all_structured(home_dir, &claude_paths, store_root, overwrite, prompter, &mut report)?;
+    import_all_markdown(
+        home_dir,
+        &claude_paths,
+        store_root,
+        overwrite,
+        prompter,
+        &mut report,
+    )?;
+    import_all_structured(
+        home_dir,
+        &claude_paths,
+        store_root,
+        overwrite,
+        prompter,
+        &mut report,
+    )?;
 
     Ok(report)
 }

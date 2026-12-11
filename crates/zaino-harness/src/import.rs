@@ -69,8 +69,8 @@ pub fn classify_native_path(
     path: &Path,
 ) -> Option<NativeTargetKind> {
     let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let canonical_claude_mcp =
-        std::fs::canonicalize(&claude.mcp_config_path).unwrap_or_else(|_| claude.mcp_config_path.clone());
+    let canonical_claude_mcp = std::fs::canonicalize(&claude.mcp_config_path)
+        .unwrap_or_else(|_| claude.mcp_config_path.clone());
     if canonical_path == canonical_claude_mcp {
         return Some(NativeTargetKind::ClaudeMcpConfig);
     }

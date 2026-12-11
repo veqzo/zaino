@@ -685,3 +685,64 @@ fn single_file_import_rejects_non_md_unsupported_path() {
         "unexpected error variant: {err}"
     );
 }
+
+#[test]
+fn import_honors_claude_config_dir_without_zaino_home() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    fs::create_dir_all(&home).expect("create home");
+
+    write_fixture(&cc.join("CLAUDE.md"), "# Root rule\n");
+    write_fixture(&cc.join("rules/topic.md"), "# Topic rule\n");
+    write_fixture(
+        &cc.join("skills/my-skill/SKILL.md"),
+        "---\nname: my-skill\ndescription: Skill desc\n---\nBody.\n",
+    );
+    write_fixture(&cc.join("commands/ship.md"), "# Ship command\n");
+    write_fixture(&cc.join("agents/reviewer.md"), "# Reviewer agent\n");
+    write_fixture(&cc.join("settings.json"), r#"{"theme":"dark"}"#);
+    write_fixture(
+        &cc.join(".claude.json"),
+        r#"{"mcpServers":{"context7":{"command":"npx","args":["-y","@upstash/context7-mcp"]}}}"#,
+    );
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .env_remove(ENV_HOME)
+            .env_remove(ENV_STORE_DIR)
+            .env_remove(ENV_CONFIG_DIR)
+            .env_remove(ENV_DATA_DIR)
+            .env_remove(ENV_MACHINE)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env("HOME", &home)
+            .env(ENV_CLAUDE_CONFIG_DIR, &cc)
+            .args(args)
+            .output()
+            .expect("run zaino-daemon")
+    };
+
+    let init_out = run(&["init", "--machine", "workstation"]);
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let import_out = run(&["import", "--non-interactive"]);
+    assert!(
+        import_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+
+    let store = home.join(".zaino");
+    assert!(store.join("rules/claude.md").is_file());
+    assert!(store.join("rules/topic.md").is_file());
+    assert!(store.join("skills/my-skill/SKILL.md").is_file());
+    assert!(store.join("commands/ship.md").is_file());
+    assert!(store.join("agents/reviewer.md").is_file());
+    assert!(store.join("settings.toml").is_file());
+    assert!(store.join("mcp/context7.toml").is_file());
+}

@@ -261,11 +261,7 @@ fn import_topic_rules(
                         native_name: None,
                     },
                 )?;
-                let native_stem = Path::new(&name)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&name)
-                    .to_owned();
+                let native_stem = name.strip_suffix(".md").unwrap_or(&name).to_owned();
                 let a_tagged = convert_markdown_for_store(
                     &raw,
                     &MarkdownImportOptions {

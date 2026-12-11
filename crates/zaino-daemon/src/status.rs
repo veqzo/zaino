@@ -375,9 +375,7 @@ pub fn evaluate_effective_config(
         } else {
             format!("{display_name}\n{description}")
         };
-        let overridden = project_skills.contains(&skill.name)
-            || project_skills.contains(native_skill)
-            || project_skills.contains(&display_name);
+        let overridden = project_skills.contains(native_skill);
         let native_path = native_skill_path(paths, request.harness, native_skill);
         let drifted = role_entry.is_none() && is_file_drifted(manifest.as_ref(), &native_path);
         let source = ItemSource::Zaino {

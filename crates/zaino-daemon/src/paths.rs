@@ -75,6 +75,18 @@ pub enum DaemonPathError {
         /// Relative path value.
         path: PathBuf,
     },
+    /// `CLAUDE_CONFIG_DIR` pointed to a filesystem root, `home_dir`, or an ancestor of `home_dir`.
+    #[error(
+        "environment variable `{name}` (`{path}`) must not be a filesystem root, home directory, or ancestor of `{home_dir}`"
+    )]
+    UnsafeClaudeConfigDir {
+        /// Name of the environment variable (`CLAUDE_CONFIG_DIR`).
+        name: &'static str,
+        /// Rejected override path.
+        path: PathBuf,
+        /// Resolved home directory.
+        home_dir: PathBuf,
+    },
     /// The OS did not report a user home directory.
     #[error("could not determine user home directory from OS")]
     MissingHomeDir,
@@ -165,6 +177,7 @@ impl DaemonPaths {
                         path: dir.clone(),
                     });
                 }
+                ensure_safe_claude_config_dir(dir, &home_dir)?;
                 (dir.clone(), dir.join(".claude.json"))
             }
             None => (home_dir.join(".claude"), home_dir.join(".claude.json")),
@@ -345,6 +358,23 @@ fn normalize_lexical(path: &Path) -> Vec<NormalizedComponent> {
         }
     }
     out
+}
+
+fn ensure_safe_claude_config_dir(dir: &Path, home_dir: &Path) -> Result<(), DaemonPathError> {
+    let norm_dir = normalize_lexical(dir);
+    let norm_home = normalize_lexical(home_dir);
+    let is_root = !norm_dir
+        .iter()
+        .any(|component| matches!(component, NormalizedComponent::Normal(_)));
+    let is_home_or_ancestor = !norm_dir.is_empty() && norm_home.starts_with(&norm_dir);
+    if is_root || is_home_or_ancestor {
+        return Err(DaemonPathError::UnsafeClaudeConfigDir {
+            name: ENV_CLAUDE_CONFIG_DIR,
+            path: dir.to_path_buf(),
+            home_dir: home_dir.to_path_buf(),
+        });
+    }
+    Ok(())
 }
 
 fn ensure_outside_store(

@@ -383,3 +383,33 @@ fn empty_claude_config_dir_falls_back_to_home_dot_claude() {
     );
     assert!(home.join(".claude/CLAUDE.md").is_file());
 }
+
+#[test]
+fn too_wide_claude_config_dir_is_rejected() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let fs_root = home
+        .ancestors()
+        .last()
+        .expect("filesystem root")
+        .to_path_buf();
+    let home_parent = home.parent().expect("home parent").to_path_buf();
+    let home_via_dotdot = home.join("sub").join("..");
+
+    for bad_dir in [fs_root, home.clone(), home_parent, home_via_dotdot] {
+        let err = DaemonPaths::resolve(&PathOverrides {
+            home_dir: Some(home.clone()),
+            store_dir: Some(tmp.path().join("store")),
+            config_dir: Some(tmp.path().join("config")),
+            data_dir: Some(tmp.path().join("data")),
+            claude_config_dir: Some(bad_dir.clone()),
+        })
+        .expect_err("too-wide CLAUDE_CONFIG_DIR must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CLAUDE_CONFIG_DIR"),
+            "error for {} missing CLAUDE_CONFIG_DIR: {msg}",
+            bad_dir.display()
+        );
+    }
+}

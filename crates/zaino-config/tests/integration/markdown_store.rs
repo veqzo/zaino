@@ -223,9 +223,11 @@ fn rejects_file_and_loop_symlinks_inside_markdown_store() {
 #[test]
 fn invalid_native_name_is_rejected_with_file_path() {
     let tmp = TempDir::new().expect("tempdir");
-    for (idx, bad) in ["../x", "a/b", "a\\b", ".", "..", "", "  "]
-        .iter()
-        .enumerate()
+    for (idx, bad) in [
+        "../x", "a/b", "a\\b", ".", "..", "", "  ", "C:", "a:b", "con", "name.",
+    ]
+    .iter()
+    .enumerate()
     {
         let root = StoreRoot::new(tmp.path().join(format!("rule-{idx}")));
         init_store(&root).expect("init store");
@@ -288,7 +290,7 @@ fn native_name_collision_for_same_harness_is_rejected_with_both_files() {
     assert!(
         msg.contains("rules/coding-style.md")
             && msg.contains("rules/coding-style-agy.md")
-            && msg.contains("agy"),
+            && msg.contains("for agy"),
         "rule collision error must name both files and harness: {msg}"
     );
 
@@ -312,11 +314,61 @@ fn native_name_collision_for_same_harness_is_rejected_with_both_files() {
     assert!(
         msg.contains("skills/paseo-advisor/SKILL.md")
             && msg.contains("skills/paseo-advisor-agy/SKILL.md")
-            && msg.contains("agy"),
+            && msg.contains("for agy"),
         "skill collision error must name both files and harness: {msg}"
     );
 
-    // 3. Disjoint harnesses or disjoint machines do not collide.
+    // 3. A plain harness-tagged rule colliding with an agy variant says `for agy`.
+    let tagged_root = StoreRoot::new(tmp.path().join("tagged-collision"));
+    init_store(&tagged_root).expect("init tagged store");
+    fs::write(
+        tagged_root.as_path().join("rules").join("coding-style.md"),
+        "---\nharnesses: [agy]\n---\n\n# Tags\n",
+    )
+    .expect("write tagged rule");
+    fs::write(
+        tagged_root
+            .as_path()
+            .join("rules")
+            .join("coding-style-agy.md"),
+        "---\nharnesses: [agy]\nnative_name: coding-style\n---\n\n# Variant\n",
+    )
+    .expect("write variant rule");
+    let err = load_markdown_store(&tagged_root).expect_err("tagged collision must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("rules/coding-style.md")
+            && msg.contains("rules/coding-style-agy.md")
+            && msg.contains("for agy"),
+        "tagged collision error must name both files and harness: {msg}"
+    );
+
+    // 4. Native path comparison is case-insensitive (Windows/macOS file systems).
+    let case_root = StoreRoot::new(tmp.path().join("case-collision"));
+    init_store(&case_root).expect("init case store");
+    fs::write(
+        case_root.as_path().join("rules").join("coding-style.md"),
+        "---\nharnesses: [agy]\n---\n\n# Lower\n",
+    )
+    .expect("write lower rule");
+    fs::write(
+        case_root
+            .as_path()
+            .join("rules")
+            .join("coding-style-agy.md"),
+        "---\nharnesses: [agy]\nnative_name: Coding-Style\n---\n\n# Upper\n",
+    )
+    .expect("write upper rule");
+    let err = load_markdown_store(&case_root).expect_err("case collision must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("rules/coding-style.md")
+            && msg.contains("rules/coding-style-agy.md")
+            && msg.contains("for agy"),
+        "case collision error must name both files and harness: {msg}"
+    );
+
+    // 5. Disjoint harnesses or disjoint machines do not collide.
     let ok_root = StoreRoot::new(tmp.path().join("disjoint-ok"));
     init_store(&ok_root).expect("init ok store");
     fs::write(
@@ -339,9 +391,24 @@ fn native_name_collision_for_same_harness_is_rejected_with_both_files() {
         "---\nharnesses: [agy]\nmachines: [vps]\nnative_name: per-machine\n---\n\n# Vps\n",
     )
     .expect("write vps rule");
+    for (dir_name, fm) in [
+        (
+            "paseo-advisor",
+            "---\nname: paseo-advisor\nharnesses: [claude]\n---\n",
+        ),
+        (
+            "paseo-advisor-agy",
+            "---\nname: paseo-advisor\nharnesses: [agy]\nnative_name: paseo-advisor\n---\n",
+        ),
+    ] {
+        let dir = ok_root.as_path().join("skills").join(dir_name);
+        fs::create_dir_all(&dir).expect("mkdir skill");
+        fs::write(dir.join("SKILL.md"), format!("{fm}\n# Skill\n")).expect("write SKILL.md");
+    }
 
     let store = load_markdown_store(&ok_root).expect("disjoint harnesses/machines must succeed");
     assert_eq!(store.rules.len(), 4);
+    assert_eq!(store.skills.len(), 2);
     let agy_rule = store
         .rules
         .iter()

@@ -159,11 +159,7 @@ pub(crate) fn plan(
                 .doc
                 .routing
                 .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
-                && (!skill.disable_model_invocation
-                    || skill
-                        .doc
-                        .routing
-                        .explicitly_includes_harness(Harness::Agy.as_str()))
+                && skill.agy_generate_included()
         },
     )?);
 

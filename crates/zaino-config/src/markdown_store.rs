@@ -80,6 +80,11 @@ impl SkillEntry {
     pub fn native_name(&self) -> &str {
         self.native_name.as_deref().unwrap_or(&self.name)
     }
+
+    /// Returns whether `agy` generation includes this skill despite `disable-model-invocation`.
+    pub fn agy_generate_included(&self) -> bool {
+        !self.disable_model_invocation || self.doc.routing.explicitly_includes_harness("agy")
+    }
 }
 
 /// Parsed custom command entry from `~/.zaino/commands/*.md`.
@@ -137,7 +142,7 @@ pub enum StoreLoadError {
         path: PathBuf,
     },
     /// A symbolic link was encountered inside the Store.
-    #[error("symbolic link `{path}` is not allowed inside the store")]
+    #[error("symlink `{path}` is not allowed inside the store")]
     SymlinkNotAllowed {
         /// Offending symbolic link path.
         path: PathBuf,
@@ -582,9 +587,7 @@ fn check_native_collisions(
                 .iter()
                 .filter(|skill| {
                     skill.doc.routing.matches_harness(harness)
-                        && (harness != "agy"
-                            || !skill.disable_model_invocation
-                            || skill.doc.routing.explicitly_includes_harness("agy"))
+                        && (harness != "agy" || skill.agy_generate_included())
                 })
                 .map(|skill| {
                     (
@@ -606,7 +609,7 @@ fn check_group_collisions<'a>(
 ) -> Result<(), StoreLoadError> {
     let mut seen: BTreeMap<String, Vec<CollisionEntry<'a>>> = BTreeMap::new();
     for (native_path, store_path, machines) in items {
-        let bucket = seen.entry(native_path.clone()).or_default();
+        let bucket = seen.entry(native_path.to_ascii_lowercase()).or_default();
         for &(prev_path, prev_machines) in bucket.iter() {
             if machines_overlap(prev_machines, machines) {
                 return Err(StoreLoadError::NativePathCollision {

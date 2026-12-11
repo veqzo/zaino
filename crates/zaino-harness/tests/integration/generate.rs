@@ -542,7 +542,7 @@ fn warns_near_20k_agy_always_on_budget_and_excludes_model_decision_and_stripped_
 }
 
 #[test]
-fn native_name_routes_output_strips_key_and_rejects_collisions() {
+fn native_name_routes_output_and_is_stripped_from_native_files() {
     let store = MarkdownStore {
         rules: vec![
             try_rule(
@@ -612,27 +612,5 @@ fn native_name_routes_output_strips_key_and_rejects_collisions() {
             &home.join(".gemini/config/skills/paseo-advisor-agy/SKILL.md")
         )
         .is_none()
-    );
-
-    // Collision in plan_harness_generation is rejected with both Store paths.
-    let colliding = MarkdownStore {
-        rules: vec![
-            try_rule("coding-style.md", "---\n---\n\n# Shared\n").expect("shared"),
-            try_rule(
-                "coding-style-agy.md",
-                "---\nharnesses: [agy]\nnative_name: coding-style\n---\n\n# Agy\n",
-            )
-            .expect("agy"),
-        ],
-        skills: vec![],
-        commands: vec![],
-        agents: vec![],
-    };
-    let err = plan_md_harness(Harness::Agy, &colliding, &machine, home)
-        .expect_err("colliding agy rules must fail");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("rules/coding-style.md") && msg.contains("rules/coding-style-agy.md"),
-        "collision error must name both files: {msg}"
     );
 }

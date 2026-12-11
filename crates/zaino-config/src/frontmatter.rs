@@ -227,12 +227,14 @@ impl Frontmatter {
         }
         if name == "."
             || name.contains("..")
-            || name.contains(['/', '\\', '\0'])
+            || name.contains(['/', '\\', ':', '\0'])
+            || name.ends_with('.')
             || name.chars().any(char::is_control)
+            || is_windows_reserved_name(&name)
         {
             return Err(FrontmatterError::InvalidFieldValue {
                 key: "native_name",
-                reason: "must be a plain name with no path separators or `..`",
+                reason: "must be a plain name with no path separators, `:`, `..` or Windows reserved names",
             });
         }
         Ok(Some(name))
@@ -322,6 +324,18 @@ impl Frontmatter {
             }),
         }
     }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.as_bytes()[3].is_ascii_digit()
+        && upper.as_bytes()[3] != b'0'
 }
 
 fn parse_string_sequence(

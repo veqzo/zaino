@@ -239,3 +239,64 @@ fn ignores_directives_inside_fenced_code_and_plain_comments() {
         "<!-- ordinary comment -->\nno directives\n"
     ));
 }
+
+#[test]
+fn merge_conditional_body_preserves_matching_and_unmatched_blocks() {
+    let store_body = "\
+# Rule
+
+Shared intro.
+
+<!-- harness: claude -->
+Claude instruction.
+<!-- /harness -->
+
+<!-- harness: agy -->
+Agy instruction.
+<!-- /harness -->
+";
+    let ctx = ConditionContext {
+        harness: Some("claude"),
+        role: None,
+        machine: Some("workstation"),
+    };
+    let edited_native = "\
+# Rule
+
+Shared intro updated.
+
+Claude instruction.
+
+Appended line.
+";
+    let merged = zaino_config::merge_conditional_body(store_body, edited_native, &ctx)
+        .expect("merge should succeed");
+    assert!(merged.contains("Shared intro updated."));
+    assert!(merged.contains("<!-- harness: claude -->\nClaude instruction.\n<!-- /harness -->"));
+    assert!(merged.contains("<!-- harness: agy -->\nAgy instruction.\n<!-- /harness -->"));
+    assert!(merged.contains("Appended line."));
+
+    let re_evaluated = evaluate_conditionals(&merged, &ctx).expect("re-evaluate");
+    assert_eq!(re_evaluated, edited_native);
+}
+
+#[test]
+fn merge_conditional_body_rejects_unmappable_edit_across_hidden_block() {
+    let store_body = "\
+# Top
+
+<!-- harness: agy -->
+Agy only.
+<!-- /harness -->
+
+# Bottom
+";
+    let ctx = ConditionContext {
+        harness: Some("claude"),
+        role: None,
+        machine: Some("workstation"),
+    };
+    let err = zaino_config::merge_conditional_body(store_body, "# Rewritten\n", &ctx)
+        .expect_err("rewriting across hidden block must fail");
+    assert_eq!(err, zaino_config::MergeConditionalError::Unmappable);
+}

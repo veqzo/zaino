@@ -12,8 +12,9 @@ mod store;
 mod structured_store;
 
 pub use conditionals::{
-    ConditionContext, ConditionKind, ConditionalError, convert_legacy_conditionals,
-    evaluate_conditionals, has_conditional_directives,
+    ConditionContext, ConditionKind, ConditionalError, MergeConditionalError,
+    convert_legacy_conditionals, evaluate_conditionals, has_conditional_directives,
+    merge_conditional_body,
 };
 pub use dotenv::{DotenvError, parse_dotenv};
 pub use frontmatter::{

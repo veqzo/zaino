@@ -455,11 +455,15 @@ fn secret_scan_handles_multibyte_char_at_auth_scheme_length() {
 
 #[test]
 fn secret_scan_ignores_regex_doc_patterns_and_keeps_real_keys() {
-    assert!(!zaino_config::is_secret_value_pattern("sk-[A-Za-z0-9]{20,}"));
+    assert!(!zaino_config::is_secret_value_pattern(
+        "sk-[A-Za-z0-9]{20,}"
+    ));
     assert!(!zaino_config::is_secret_value_pattern(
         "Match `sk-[A-Za-z0-9]{20,}` or `AKIA[0-9A-Z]{16}` in docs."
     ));
-    assert!(!zaino_config::is_secret_value_pattern("AKIA[0-9A-Za-z]{16}"));
+    assert!(!zaino_config::is_secret_value_pattern(
+        "AKIA[0-9A-Za-z]{16}"
+    ));
     assert!(zaino_config::is_secret_value_pattern(
         "sk-aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd" // secret-scan:allow
     ));

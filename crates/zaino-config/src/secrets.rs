@@ -645,7 +645,10 @@ fn find_regex_char(slice: &str, base_offset: usize, full: &str) -> Option<usize>
     for (rel, b) in slice.bytes().enumerate() {
         let abs = base_offset + rel;
         if matches!(b, b'[' | b']' | b'*' | b'?' | b'\\')
-            || (b == b'{' && abs.checked_sub(1).is_none_or(|prev| full_bytes[prev] != b'$'))
+            || (b == b'{'
+                && abs
+                    .checked_sub(1)
+                    .is_none_or(|prev| full_bytes[prev] != b'$'))
         {
             return Some(abs);
         }

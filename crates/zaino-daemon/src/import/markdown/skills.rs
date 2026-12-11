@@ -145,7 +145,8 @@ pub(in super::super) fn import_single_skill_file(
     }
     let target = store_root.join("skills").join(skill_name).join(rel_path);
     if rel_path == Path::new("SKILL.md") {
-        let Some(raw) = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?
+        let Some(raw) =
+            sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?
         else {
             return Ok(());
         };

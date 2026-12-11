@@ -487,8 +487,7 @@ fn preview_import(
         store_dir: Some(dir.path().join("store")),
         config_dir: Some(dir.path().join("config")),
         data_dir: Some(dir.path().join("data")),
-        claude_config_dir: (paths.claude_root() != paths.home_dir().join(".claude"))
-            .then(|| paths.claude_root().to_path_buf()),
+        claude_config_dir: paths.claude_config_dir_override().map(Path::to_path_buf),
     })
     .map_err(|err| {
         JsonRpcError::domain_error(format!("failed to prepare import preview: {err}"))
@@ -1350,6 +1349,50 @@ mod tests {
 
         assert!(real_first.is_file());
         assert!(failure.report.imported_files.contains(&real_first));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_preserves_claude_config_dir_when_equal_to_home_dot_claude() -> anyhow::Result<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().join("home");
+        let cc = home.join(".claude");
+        std::fs::create_dir_all(&cc)?;
+        let paths = DaemonPaths::resolve(&PathOverrides {
+            home_dir: Some(home),
+            store_dir: Some(tmp.path().join("store")),
+            config_dir: Some(tmp.path().join("config")),
+            data_dir: Some(tmp.path().join("data")),
+            claude_config_dir: Some(cc.clone()),
+        })?;
+        zaino_config::init_store(paths.store_root())?;
+
+        let source = cc.join(".claude.json");
+        std::fs::write(
+            &source,
+            r#"{"mcpServers":{"vps-mcp":{"command":"vps-bin"}}}"#,
+        )?;
+        let source = std::fs::canonicalize(&source)?;
+        let canonical_home = std::fs::canonicalize(paths.home_dir())?;
+        let classified =
+            classify_native_path(&canonical_home, &paths.canonical_claude_paths(), &source);
+        assert!(matches!(
+            classified,
+            Some(NativeTargetKind::ClaudeMcpConfig)
+        ));
+
+        let preview = preview_import(&paths, &source, classified.as_ref())
+            .map_err(|err| anyhow::anyhow!(err.message))?;
+        assert!(
+            preview
+                .paths
+                .store_root()
+                .as_path()
+                .join("mcp/vps-mcp.toml")
+                .is_file(),
+            "expected mcp/vps-mcp.toml in preview store, got imported_files: {:?}",
+            preview.report.imported_files
+        );
         Ok(())
     }
 }

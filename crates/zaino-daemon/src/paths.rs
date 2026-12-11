@@ -107,6 +107,7 @@ pub struct DaemonPaths {
     store_root: StoreRoot,
     config_dir: PathBuf,
     data_dir: PathBuf,
+    claude_config_dir_override: Option<PathBuf>,
     claude_root: PathBuf,
     claude_json_path: PathBuf,
 }
@@ -170,6 +171,7 @@ impl DaemonPaths {
             store_root,
             config_dir,
             data_dir,
+            claude_config_dir_override: overrides.claude_config_dir.clone(),
             claude_root,
             claude_json_path,
         })
@@ -178,6 +180,11 @@ impl DaemonPaths {
     /// Returns the resolved home directory.
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
+    }
+
+    /// Returns the explicit `CLAUDE_CONFIG_DIR` override when set.
+    pub(crate) fn claude_config_dir_override(&self) -> Option<&Path> {
+        self.claude_config_dir_override.as_deref()
     }
 
     /// Returns the resolved Claude Code config directory (`$CLAUDE_CONFIG_DIR` or `<home>/.claude`).

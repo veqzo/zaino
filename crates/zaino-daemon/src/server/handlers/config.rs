@@ -250,6 +250,7 @@ pub(super) async fn handle_config_adopt(
             to_json(&ConfigAdoptResult {
                 store_path: parsed.store_path,
                 bytes_written: outcome.bytes_written,
+                skipped_secret_count: outcome.skipped_secret_count,
             })
         }
         Err(failure) => {
@@ -263,7 +264,14 @@ pub(super) async fn handle_config_adopt(
 
 struct AdoptOutcome {
     bytes_written: usize,
+    skipped_secret_count: usize,
     changed_paths: Vec<String>,
+}
+
+fn skipped_secret_error() -> JsonRpcError {
+    JsonRpcError::invalid_params(
+        "source_path was skipped because it contains a secret (not written to Store)",
+    )
 }
 
 struct AdoptionFailure {
@@ -295,6 +303,10 @@ fn adopt_into_store(
     let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
     let tracked_sources = [store_rel_string(&rel)];
     let preview = preview_import(paths, &source, classified.as_ref(), Some(&tracked_sources))?;
+    if !preview.report.skipped_files.is_empty() {
+        return Err(skipped_secret_error().into());
+    }
+    let skipped_secret_count = preview.report.skipped_secrets.len();
     let preview_destination = preview.paths.store_root().as_path().join(&rel);
     if !preview
         .report
@@ -337,6 +349,7 @@ fn adopt_into_store(
     };
     Ok(AdoptOutcome {
         bytes_written: usize::try_from(len).unwrap_or(usize::MAX),
+        skipped_secret_count,
         changed_paths,
     })
 }
@@ -710,10 +723,7 @@ fn import_file_into_store(
         .collect();
     if destinations.is_empty() {
         if !preview.report.skipped_secrets.is_empty() {
-            return Err(JsonRpcError::invalid_params(
-                "source_path was skipped because it contains a secret (not written to Store)",
-            )
-            .into());
+            return Err(skipped_secret_error().into());
         }
         return Err(JsonRpcError::invalid_params(
             "source_path contains no importable Agent config",

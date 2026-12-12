@@ -6,10 +6,34 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use zaino_config::StoreRoot;
 use zaino_daemon::{
-    DaemonPaths, ENV_MACHINE, ENV_ROLE, NonInteractiveSecretPrompter, PathOverrides,
+    DaemonPaths, ENV_MACHINE, ENV_ROLE, ImportReport, NonInteractiveSecretPrompter, PathOverrides,
     SecretCandidate, SecretDecision, SecretPrompter, import_path, run_import,
 };
 use zaino_protocol::MAX_FRAME_SIZE_BYTES;
+
+mod audit_cases;
+mod final_review;
+
+fn assert_pem_support_skip(report: &ImportReport, path: &Path) {
+    assert!(
+        report.skipped_files.iter().any(|skipped| skipped == path),
+        "{:?}",
+        report.skipped_files
+    );
+    assert!(
+        report.skipped_secrets.iter().any(|skipped| {
+            skipped.source_path == path && skipped.field_path == "private key block"
+        }),
+        "{:?}",
+        report.skipped_secrets
+    );
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("skipped PEM private key"))
+    );
+}
 
 struct AcceptAllPrompter;
 
@@ -26,6 +50,10 @@ impl SecretPrompter for AcceptAllPrompter {
 
 fn pem_marker(kind: &str, label: &str) -> String {
     format!("-----{kind} {label}-----")
+}
+
+fn synthetic_pem_body() -> String {
+    ["MIIE", "vQIBADANBgkqhkiG9w0BAQEFAASC", "fake"].concat()
 }
 
 fn write_fixture(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
@@ -162,7 +190,7 @@ fn mcp_args_secret_flags_and_equals_forms_are_detected_and_sanitized() -> Result
     let paths = test_paths(&home)?;
     let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
-    assert_eq!(report.replaced_secrets.len(), 3);
+    assert_eq!(report.replaced_secrets.len(), 2);
 
     let store =
         zaino_config::load_store(&StoreRoot::new(paths.store_root().as_path().to_path_buf()))?;
@@ -175,7 +203,15 @@ fn mcp_args_secret_flags_and_equals_forms_are_detected_and_sanitized() -> Result
     let zaino_config::McpServerConfig::Stdio { args, .. } = &mcp.config else {
         return Err("expected stdio mcp config".into());
     };
-    assert!(!args.iter().any(|a| a.contains("opaque-arg-secret")));
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.contains("opaque-arg-secret-1") || a.contains("opaque-arg-secret-3"))
+    );
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-p", "opaque-arg-secret-2"])
+    );
     assert!(args.contains(&"--secret=${ALREADY_VAR}".to_owned()));
     assert!(args.contains(&"8080".to_owned()));
     assert!(
@@ -250,11 +286,11 @@ fn markdown_import_scans_secrets_in_rules_commands_agents_and_skills() -> Result
     )?;
     write_fixture(
         &home.join(".claude/agents/sec-agent.md"),
-        "---\ndescription: Agent\n---\n\nToken: tvly-fake00000000\n",
+        "---\ndescription: Agent\n---\n\nToken: tvly-fake00000000000\n",
     )?;
     write_fixture(
         &home.join(".claude/skills/sec-skill/SKILL.md"),
-        "---\nname: sec-skill\nnote: fc-fake00000000\n---\n\nBody pplx-fake00000000\nSafe body.\n",
+        "---\nname: sec-skill\nnote: fc-fake0000000000000\n---\n\nBody pplx-fake00000000000\nSafe body.\n",
     )?;
 
     let paths_skip = test_paths(&home)?;
@@ -275,6 +311,7 @@ fn markdown_import_scans_secrets_in_rules_commands_agents_and_skills() -> Result
     }
     assert_eq!(skip_report.skipped_secrets.len(), 4);
 
+    assert_eq!(skip_report.skipped_files.len(), 4);
     let joined_warnings = skip_report.warnings.join("\n");
     assert!(
         !joined_warnings.is_empty(),
@@ -283,9 +320,9 @@ fn markdown_import_scans_secrets_in_rules_commands_agents_and_skills() -> Result
     for raw in [
         "sk_live_fake00000000",
         "ghp_fake000000000000",
-        "tvly-fake00000000",
-        "fc-fake00000000",
-        "pplx-fake00000000",
+        "tvly-fake00000000000",
+        "fc-fake0000000000000",
+        "pplx-fake00000000000",
     ] {
         assert!(
             !joined_warnings.contains(raw),
@@ -693,14 +730,7 @@ fn skill_support_scan_skips_pem_detects_bearer_and_preserves_crlf() -> Result<()
         !store_skill.join("references/key.txt").exists(),
         "PEM private key file must not be imported"
     );
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("PEM private key")),
-        "warnings: {:?}",
-        report.warnings
-    );
+    assert_pem_support_skip(&report, &skill_dir.join("references/key.txt"));
     let cert = fs::read_to_string(store_skill.join("references/cert.txt"))?;
     assert!(cert.contains("-----BEGIN CERTIFICATE-----"), "cert: {cert}");
     assert!(cert.contains("MIIEfakecertificate"), "cert: {cert}");
@@ -805,7 +835,8 @@ fn markdown_private_key_blocks_are_skipped_whole() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
-fn markdown_unterminated_pem_marker_keeps_the_rest_and_reports() -> Result<(), Box<dyn Error>> {
+fn markdown_unterminated_pem_marker_keeps_the_rest_and_scans_bearer() -> Result<(), Box<dyn Error>>
+{
     let tmp = TempDir::new()?;
     let home = tmp.path().join("home");
     write_fixture(
@@ -826,22 +857,16 @@ fn markdown_unterminated_pem_marker_keeps_the_rest_and_reports() -> Result<(), B
         stored.contains("After unterminated marker."),
         "stored: {stored}"
     );
-    assert!(!stored.contains("BEGIN PRIVATE KEY"), "stored: {stored}");
+    assert!(stored.contains("BEGIN PRIVATE KEY"), "stored: {stored}");
     assert!(!stored.contains("abc123def456ghi789"), "stored: {stored}");
     assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("unterminated PEM private key")),
+        report.warnings.is_empty(),
         "warnings: {:?}",
         report.warnings
     );
     assert!(
-        report
-            .skipped_secrets
-            .iter()
-            .any(|secret| secret.field_path == "line 4"),
-        "skipped secrets: {:?}",
+        report.skipped_secrets.is_empty(),
+        "skipped: {:?}",
         report.skipped_secrets
     );
     Ok(())
@@ -909,14 +934,16 @@ fn markdown_unterminated_pem_keeps_a_short_word_after_the_marker() -> Result<(),
     let stored = fs::read_to_string(paths.store_root().as_path().join("rules/short.md"))?;
 
     assert!(stored.contains("Example"), "stored: {stored}");
-    assert!(!stored.contains("BEGIN PRIVATE KEY"), "stored: {stored}");
+    assert!(stored.contains("BEGIN PRIVATE KEY"), "stored: {stored}");
     assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("unterminated PEM private key")),
+        report.warnings.is_empty(),
         "warnings: {:?}",
         report.warnings
+    );
+    assert!(
+        report.skipped_secrets.is_empty(),
+        "skipped: {:?}",
+        report.skipped_secrets
     );
     Ok(())
 }
@@ -1085,7 +1112,10 @@ fn skill_support_assignments_are_replaced_and_placeholders_kept() -> Result<(), 
 
     assert!(!script.contains("discordopaquevalue1"), "script: {script}");
     assert!(!script.contains("baoopaquevalue2"), "script: {script}");
-    assert!(!script.contains("apiopaquevalue3"), "script: {script}");
+    assert!(
+        script.contains("api_key: apiopaquevalue3"),
+        "script: {script}"
+    );
     assert!(script.contains("TOKEN=${TOKEN}"), "script: {script}");
     assert!(script.contains("TOKEN=$TOKEN"), "script: {script}");
     assert!(script.contains("TOKEN=<your-token>"), "script: {script}");
@@ -1096,7 +1126,7 @@ fn skill_support_assignments_are_replaced_and_placeholders_kept() -> Result<(), 
     assert!(script.contains("echo safe"), "script: {script}");
     assert!(script.contains("${"), "script: {script}");
     assert!(
-        report.replaced_secrets.len() >= 3,
+        report.replaced_secrets.len() == 2,
         "replaced: {:?}",
         report.replaced_secrets
     );
@@ -1308,14 +1338,7 @@ fn skill_support_pem_after_certificate_is_skipped() -> Result<(), Box<dyn Error>
         .as_path()
         .join("skills/pem-after-cert/references/bundle.txt");
     assert!(!bundle.exists(), "private key file reached the Store");
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("PEM private key")),
-        "warnings: {:?}",
-        report.warnings
-    );
+    assert_pem_support_skip(&report, &skill_dir.join("references/bundle.txt"));
     Ok(())
 }
 
@@ -1378,14 +1401,7 @@ fn skill_support_one_line_json_private_key_is_not_stored() -> Result<(), Box<dyn
 
     let key = paths.store_root().as_path().join("skills/gcp/sa-key.json");
     assert!(!key.exists(), "one-line JSON private key reached the Store");
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("PEM private key")),
-        "warnings: {:?}",
-        report.warnings
-    );
+    assert_pem_support_skip(&report, &skill_dir.join("sa-key.json"));
     Ok(())
 }
 
@@ -1409,14 +1425,16 @@ fn markdown_unterminated_pem_keeps_a_prose_note_after_the_marker() -> Result<(),
         "stored: {stored}"
     );
     assert!(stored.contains("After."), "stored: {stored}");
-    assert!(!stored.contains(&begin), "stored: {stored}");
+    assert!(stored.contains(&begin), "stored: {stored}");
     assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("unterminated PEM private key")),
+        report.warnings.is_empty(),
         "warnings: {:?}",
         report.warnings
+    );
+    assert!(
+        report.skipped_secrets.is_empty(),
+        "skipped: {:?}",
+        report.skipped_secrets
     );
     Ok(())
 }
@@ -1468,14 +1486,7 @@ fn skill_support_pem_in_backtick_template_is_skipped() -> Result<(), Box<dyn Err
         .as_path()
         .join("skills/backtick-key/scripts/key.js");
     assert!(!target.exists(), "backtick private key reached the Store");
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("PEM private key")),
-        "warnings: {:?}",
-        report.warnings
-    );
+    assert_pem_support_skip(&report, &skill_dir.join("scripts/key.js"));
     Ok(())
 }
 
@@ -1504,14 +1515,7 @@ fn skill_support_pem_in_plist_key_is_skipped() -> Result<(), Box<dyn Error>> {
         .as_path()
         .join("skills/plist-key/references/config.plist");
     assert!(!target.exists(), "plist private key reached the Store");
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("PEM private key")),
-        "warnings: {:?}",
-        report.warnings
-    );
+    assert_pem_support_skip(&report, &skill_dir.join("references/config.plist"));
     Ok(())
 }
 
@@ -1540,14 +1544,7 @@ fn skill_support_pem_with_a_blank_line_after_the_marker_is_skipped() -> Result<(
         .as_path()
         .join("skills/blank-key/scripts/key.txt");
     assert!(!target.exists(), "blank-line private key reached the Store");
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("PEM private key")),
-        "warnings: {:?}",
-        report.warnings
-    );
+    assert_pem_support_skip(&report, &skill_dir.join("scripts/key.txt"));
     Ok(())
 }
 
@@ -1644,14 +1641,7 @@ fn skill_support_concatenated_js_private_key_is_not_stored() -> Result<(), Box<d
         .as_path()
         .join("skills/js-key/scripts/key.js");
     assert!(!target.exists(), "concatenated JS key reached the Store");
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("PEM private key")),
-        "warnings: {:?}",
-        report.warnings
-    );
+    assert_pem_support_skip(&report, &skill_dir.join("scripts/key.js"));
     Ok(())
 }
 
@@ -1681,14 +1671,7 @@ fn skill_support_json_array_private_key_is_not_stored() -> Result<(), Box<dyn Er
         .as_path()
         .join("skills/json-array-key/scripts/key.json");
     assert!(!target.exists(), "JSON array key reached the Store");
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("PEM private key")),
-        "warnings: {:?}",
-        report.warnings
-    );
+    assert_pem_support_skip(&report, &skill_dir.join("scripts/key.json"));
     Ok(())
 }
 
@@ -2069,14 +2052,7 @@ fn pgp_private_key_blocks_are_skipped_in_support_and_dropped_in_markdown()
             "leaked `{leaked}` in stored_unterm: {stored_unterm}"
         );
     }
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|w| w.contains("skipped PEM private key skill support file")),
-        "warnings: {:?}",
-        report.warnings
-    );
+    assert_pem_support_skip(&report, &skill_dir.join("keys/signing.asc"));
     Ok(())
 }
 
@@ -2233,16 +2209,17 @@ fn dollar_prefixed_literals_are_replaced_while_real_var_refs_are_kept() -> Resul
         "export KEEP_BARE=$DB_PASSWORD",
         "export KEEP_MULTI=\"${A}${B}\"",
         "export KEEP_QUOTED=\"$HOME\"",
+        "export SECRET_SQ_VAR='$DB_PASSWORD'",
     ] {
         assert!(stored.contains(kept), "must keep `{kept}` in:\n{stored}");
     }
-    for leaked in ["$Summer2024!", "'$DB_PASSWORD'", "'$DB_PASSWORD_123456'"] {
+    for leaked in ["$Summer2024!", "'$DB_PASSWORD_123456'"] {
         assert!(
             !stored.contains(leaked),
             "must replace `{leaked}` in:\n{stored}"
         );
     }
-    assert_eq!(report.replaced_secrets.len(), 5, "stored:\n{stored}");
+    assert_eq!(report.replaced_secrets.len(), 4, "stored:\n{stored}");
     Ok(())
 }
 
@@ -3130,7 +3107,18 @@ fn impeccable_skill_code_and_prose_shapes_are_not_flagged() -> Result<(), Box<dy
         "Value = whichever format the project treats as canonical.\n",
     );
     write_fixture(&skill_dir.join("reference/document.md"), doc_src)?;
+    let reviewer_line = "- Passwords: argon2/bcrypt, constant-time comparison for tokens, no user enumeration in login errors.";
+    let verify_line = "5. **Secrets scan**: grep the diff (`git diff HEAD` plus untracked files) for key patterns such as `AKIA[0-9A-Z]{16}`, `sk-[A-Za-z0-9]{20,}`, `ghp_[A-Za-z0-9]{30,}`, `xox[bp]-`, `-----BEGIN .*PRIVATE KEY-----`...";
+    write_fixture(
+        &home.join(".claude/agents/security-reviewer.md"),
+        &format!("---\ndescription: Review security\n---\n\n{reviewer_line}\n"),
+    )?;
+    write_fixture(
+        &home.join(".claude/commands/verify.md"),
+        &format!("---\ndescription: Verify changes\n---\n\n{verify_line}\n"),
+    )?;
     let js_src = concat!(
+        "            item[entry.item.keyField] = 'impeccable-live-' + index;\n",
         "function getMountedSvelteComponentAnchor(session = svelteComponentSession) {\n",
         "  const el = session?.mountTargetEl?.firstElementChild || null;\n",
         "  if (!el || !document.body.contains(el)) return null;\n",
@@ -3157,7 +3145,15 @@ fn impeccable_skill_code_and_prose_shapes_are_not_flagged() -> Result<(), Box<dy
     let paths = test_paths(&home)?;
     let mut prompter = AcceptAllPrompter;
     let report = run_import(&paths, &mut prompter)?;
-    let store = paths.store_root().as_path().join("skills/impeccable");
+    let root = paths.store_root().as_path();
+    let store = root.join("skills/impeccable");
+    assert!(fs::read_to_string(root.join("agents/security-reviewer.md"))?.contains(reviewer_line));
+    assert!(fs::read_to_string(root.join("commands/verify.md"))?.contains(verify_line));
+    assert!(
+        report.skipped_files.is_empty(),
+        "{:?}",
+        report.skipped_files
+    );
 
     assert_eq!(
         fs::read_to_string(store.join("reference/document.md"))?,

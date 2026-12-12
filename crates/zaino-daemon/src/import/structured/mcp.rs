@@ -471,26 +471,10 @@ fn write_mcp_doc_to_stem(
 }
 
 fn is_secret_cli_flag(flag: &str) -> bool {
-    if flag == "-p" {
-        return true;
-    }
-    if !flag.starts_with('-') {
-        return false;
-    }
-    let lower = flag.to_ascii_lowercase();
-    ["key", "token", "secret", "password", "pass", "auth"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    flag.strip_prefix("--")
+        .is_some_and(zaino_config::is_secret_key_name)
 }
 
 fn flag_secret_key_hint(flag: &str) -> &str {
-    if flag == "-p" {
-        return "PASSWORD";
-    }
-    let trimmed = flag.trim_start_matches('-');
-    if zaino_config::is_secret_key_name(trimmed) {
-        trimmed
-    } else {
-        "SECRET"
-    }
+    flag.trim_start_matches('-')
 }

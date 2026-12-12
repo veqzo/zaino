@@ -10,14 +10,7 @@ use super::super::{
     ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, OverwriteMode, SecretPrompter,
     convert_markdown, read_bounded_bytes, write_store_file,
 };
-use super::{
-    KeyArmorKind, is_pem_body_line, is_pem_header_line, read_utf8, sanitize_markdown_secrets,
-    sanitize_support_file_secrets, trim_pem_candidate,
-};
-
-const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
-const PEM_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY-----";
-const PEM_PGP_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY BLOCK-----";
+use super::{read_utf8, sanitize_markdown_secrets, sanitize_support_file_secrets};
 
 pub(super) fn import_skills(
     home_dir: &Path,
@@ -253,13 +246,6 @@ fn sanitize_skill_support_bytes(
         ));
         return Ok(None);
     };
-    if contains_pem_private_key_block(raw) {
-        report.warnings.push(format!(
-            "skipped PEM private key skill support file: {}",
-            path.display()
-        ));
-        return Ok(None);
-    }
     let replaced_before = report.replaced_secrets.len();
     let skipped_before = report.skipped_secrets.len();
     let Some(sanitized) = sanitize_support_file_secrets(path, raw, prompter, report)? else {
@@ -271,53 +257,6 @@ fn sanitize_skill_support_bytes(
         return Ok(Some(bytes.to_vec()));
     }
     Ok(Some(sanitized.into_bytes()))
-}
-
-fn contains_pem_private_key_block(raw: &str) -> bool {
-    let lines: Vec<&str> = raw.lines().collect();
-    for (index, line) in lines.iter().enumerate() {
-        let Some(begin) = line.find(PEM_BEGIN_PREFIX) else {
-            continue;
-        };
-        let Some((marker_end, armor_kind)) = find_private_key_marker_end(&line[begin..]) else {
-            continue;
-        };
-        let after_marker = &line[begin + marker_end..];
-        if let Some(escaped) = after_marker
-            .find("\\n")
-            .map(|offset| &after_marker[offset + 2..])
-            && escaped
-                .split("\\n")
-                .map(trim_pem_candidate)
-                .find(|segment| !segment.is_empty())
-                .is_some_and(|segment| {
-                    is_pem_header_line(segment, armor_kind) || is_pem_body_line(segment)
-                })
-        {
-            return true;
-        }
-        let Some(next) = lines[index + 1..]
-            .iter()
-            .map(|candidate| trim_pem_candidate(candidate))
-            .find(|candidate| !candidate.is_empty())
-        else {
-            return false;
-        };
-        if is_pem_header_line(next, armor_kind) || is_pem_body_line(next) {
-            return true;
-        }
-    }
-    false
-}
-
-fn find_private_key_marker_end(line: &str) -> Option<(usize, KeyArmorKind)> {
-    [
-        (PEM_PRIVATE_KEY_SUFFIX, KeyArmorKind::Pem),
-        (PEM_PGP_PRIVATE_KEY_SUFFIX, KeyArmorKind::Pgp),
-    ]
-    .into_iter()
-    .filter_map(|(suffix, kind)| line.find(suffix).map(|pos| (pos + suffix.len(), kind)))
-    .min_by_key(|(end, _)| *end)
 }
 
 #[expect(

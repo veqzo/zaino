@@ -366,9 +366,13 @@ impl AgentConfigFiles {
             drop(this.update(cx, |view, cx| {
                 match result {
                     Ok(Ok(report)) => {
-                        view.model.finish_action(format!(
+                        let message = format!(
                             "Adopted into {} ({} bytes)",
                             report.store_path, report.bytes_written
+                        );
+                        view.model.finish_action(crate::ui::with_omitted_secrets(
+                            message,
+                            report.skipped_secret_count,
                         ));
                     }
                     Ok(Err(err)) => view.model.fail_action(err.to_string()),

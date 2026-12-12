@@ -87,14 +87,15 @@ pub(super) fn sanitize_json_to_toml(
         Value::Null => Ok(None),
         Value::Bool(b) => Ok(Some(toml::Value::Boolean(*b))),
         Value::Number(num) => {
-            if key_hint.is_some_and(is_secret_key_name) {
-                let raw = num.to_string();
-                return Ok(resolve_secret_string(
+            let raw = num.to_string();
+            if key_hint.is_some_and(is_secret_key_name)
+                && let Some(detected) = detect_secret_value(context_prefix, key_hint, &raw)
+            {
+                return Ok(prompt_and_replace_secret(
                     source_path,
                     field_path,
-                    context_prefix,
-                    key_hint,
                     &raw,
+                    detected,
                     prompter,
                     report,
                 )?

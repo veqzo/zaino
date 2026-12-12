@@ -366,17 +366,22 @@ impl EffectiveConfigView {
                         } else {
                             format!("Imported into {}", result.store_path)
                         };
-                        view.model.finish_action(message);
+                        view.model.finish_action(crate::ui::with_omitted_secrets(
+                            message,
+                            result.skipped_secret_count,
+                        ));
                         view.compute(cx);
                     }
                     Ok(Err(err)) => {
                         if let Some((kind, store_paths)) = import_confirmation(&err) {
-                            let _ = view.model.fail_import_confirmation(
+                            if !view.model.fail_import_confirmation(
                                 generation,
                                 source_path.clone(),
                                 store_paths,
                                 kind,
-                            );
+                            ) {
+                                tracing::debug!(generation, "ignored stale import confirmation");
+                            }
                         } else {
                             view.model.fail_action(err.to_string());
                         }

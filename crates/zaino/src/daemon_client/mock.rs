@@ -71,6 +71,7 @@ pub struct MockDaemonClient {
     config_entries: Mutex<ConfigListResult>,
     config_contents: Mutex<HashMap<String, String>>,
     adopt_calls: Mutex<Vec<ConfigAdoptParams>>,
+    adopt_into_source_calls: Mutex<Vec<ConfigAdoptParams>>,
     regenerate_calls: Mutex<Vec<ConfigRegenerateParams>>,
     regenerate_result: Mutex<ConfigRegenerateResult>,
     import_calls: Mutex<Vec<ConfigImportFileParams>>,
@@ -130,6 +131,7 @@ impl MockDaemonClient {
             }),
             config_contents: Mutex::new(HashMap::new()),
             adopt_calls: Mutex::new(Vec::new()),
+            adopt_into_source_calls: Mutex::new(Vec::new()),
             regenerate_calls: Mutex::new(Vec::new()),
             regenerate_result: Mutex::new(ConfigRegenerateResult {
                 machine: "mock-machine".to_owned(),
@@ -258,6 +260,13 @@ impl MockDaemonClient {
         self.adopt_calls
             .lock()
             .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    /// Returns every write-back call received so far.
+    pub fn adopt_into_source_calls(&self) -> Vec<ConfigAdoptParams> {
+        self.adopt_into_source_calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |calls| calls.clone())
     }
 
     /// Returns every `config.regenerate` call received so far.
@@ -627,6 +636,25 @@ impl DaemonClient for MockDaemonClient {
     fn config_adopt(&self, params: ConfigAdoptParams) -> ClientFuture<'_, ConfigAdoptResult> {
         Box::pin(async move {
             self.adopt_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params.clone());
+            Ok(ConfigAdoptResult {
+                store_path: params.store_path,
+                bytes_written: 0,
+                skipped_secret_count: 0,
+            })
+        })
+    }
+
+    fn config_adopt_into_source(
+        &self,
+        params: ConfigAdoptParams,
+    ) -> ClientFuture<'_, ConfigAdoptResult> {
+        Box::pin(async move {
+            self.adopt_into_source_calls
                 .lock()
                 .map_err(|_| DaemonClientError::Transport {
                     detail: "mock lock poisoned".to_owned(),

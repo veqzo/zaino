@@ -239,6 +239,7 @@ pub struct DriftedStoreTarget {
     pub native_path: PathBuf,
     /// `true` when one Store file maps to this native file without concatenation or partial JSON.
     pub one_to_one: bool,
+    pub adopt_into_source: bool,
 }
 
 /// Maps each Store-relative path with Drift to its native target and Adopt capability.
@@ -268,12 +269,14 @@ pub fn drifted_store_targets(
             continue;
         };
         let one_to_one = one_to_one_store_path(paths, &status.path, entry)?.is_some();
+        let adopt_into_source = crate::import::can_adopt_into_source(paths, &status.path, entry);
         for source in &entry.sources {
             targets
                 .entry(source.clone())
                 .or_insert_with(|| DriftedStoreTarget {
                     native_path: status.path.clone(),
                     one_to_one,
+                    adopt_into_source,
                 });
         }
         if let Some(sub_entries) = &entry.owned_sub_entries {
@@ -284,6 +287,7 @@ pub fn drifted_store_targets(
                         .or_insert_with(|| DriftedStoreTarget {
                             native_path: status.path.clone(),
                             one_to_one,
+                            adopt_into_source,
                         });
                 }
             }

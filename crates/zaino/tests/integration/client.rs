@@ -107,6 +107,7 @@ async fn files_view_model_uses_mock_daemon_client_for_list_read_and_drift_action
                 drifted: true,
                 native_path: Some("/home/user/.claude/rules/style.md".to_owned()),
                 one_to_one: true,
+                adopt_into_source: true,
             },
             StoreEntrySummary {
                 path: "settings.toml".to_owned(),
@@ -116,6 +117,7 @@ async fn files_view_model_uses_mock_daemon_client_for_list_read_and_drift_action
                 drifted: false,
                 native_path: None,
                 one_to_one: false,
+                adopt_into_source: false,
             },
         ],
     });
@@ -145,9 +147,14 @@ async fn files_view_model_uses_mock_daemon_client_for_list_read_and_drift_action
     mock.config_regenerate(regenerate).await?;
     let adopt = model.adopt_params().context("adopt params")?;
     mock.config_adopt(adopt).await?;
+    let write_back = model
+        .adopt_into_source_params()
+        .context("write-back params")?;
+    mock.config_adopt_into_source(write_back.clone()).await?;
 
     assert_eq!(mock.regenerate_calls().len(), 1);
     assert_eq!(mock.adopt_calls().len(), 1);
+    assert_eq!(mock.adopt_into_source_calls(), [write_back]);
     Ok(())
 }
 

@@ -18,6 +18,8 @@ pub const METHOD_CONFIG_LIST: &str = "config.list";
 pub const METHOD_CONFIG_READ: &str = "config.read";
 /// Method name for adopting an external/native file into the Store.
 pub const METHOD_CONFIG_ADOPT: &str = "config.adopt";
+/// Write a drifted native file back to its recorded Store source.
+pub const METHOD_CONFIG_ADOPT_INTO_SOURCE: &str = "config.adopt_into_source";
 /// Method name for regenerating native Harness Agent config from the Store.
 pub const METHOD_CONFIG_REGENERATE: &str = "config.regenerate";
 /// Method name for importing a file into the Store.
@@ -212,6 +214,9 @@ pub struct StoreEntrySummary {
     /// Whether the native target maps 1:1 to this Store file and can be adopted.
     #[serde(default)]
     pub one_to_one: bool,
+    /// Whether Adopt into existing source is available for this native target.
+    #[serde(default)]
+    pub adopt_into_source: bool,
 }
 
 /// Result returned by `config.list`.
@@ -237,7 +242,7 @@ pub struct ConfigReadResult {
     pub content: String,
 }
 
-/// Parameters for `config.adopt`.
+/// Parameters for `config.adopt` and `config.adopt_into_source`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigAdoptParams {
     /// Absolute path to an existing native or project file to adopt into the Store.
@@ -246,7 +251,7 @@ pub struct ConfigAdoptParams {
     pub store_path: String,
 }
 
-/// Result returned by `config.adopt`.
+/// Result returned by `config.adopt` and `config.adopt_into_source`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigAdoptResult {
     /// Store-relative destination path written.

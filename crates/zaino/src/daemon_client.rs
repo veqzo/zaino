@@ -158,6 +158,12 @@ pub trait DaemonClient: Send + Sync {
     /// Adopts a native or Project file into the Store via `config.adopt`.
     fn config_adopt(&self, params: ConfigAdoptParams) -> ClientFuture<'_, ConfigAdoptResult>;
 
+    /// Writes a native edit back to the Store source recorded by generation.
+    fn config_adopt_into_source(
+        &self,
+        params: ConfigAdoptParams,
+    ) -> ClientFuture<'_, ConfigAdoptResult>;
+
     /// Regenerates native Harness Agent config via `config.regenerate`.
     fn config_regenerate(
         &self,

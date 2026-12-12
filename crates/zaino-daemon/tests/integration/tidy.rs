@@ -249,6 +249,18 @@ fn path_segments(path: &syn::Path) -> Vec<String> {
 }
 
 impl<'ast> Visit<'ast> for GpuiBlockingCalls {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        let test_only = item.attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<syn::Ident>()
+                    .is_ok_and(|arg| arg == "test")
+        });
+        if !test_only {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         self.check_import(&item.tree, &mut Vec::new());
     }
@@ -365,6 +377,25 @@ fn gpui_check_rejects_direct_work_and_accepts_off_thread_work() {
     assert_eq!(
         gpui_blocking_calls(off_thread).expect("parse off-thread fixture"),
         Vec::<String>::new()
+    );
+
+    let test_only = r#"
+        #[cfg(test)]
+        mod tests {
+            fn make_fixture() {
+                let _ = std::fs::write("fixture.json", "{}");
+            }
+        }
+    "#;
+    let production = test_only.replace("#[cfg(test)]", "#[cfg(not(test))]");
+    assert_eq!(
+        gpui_blocking_calls(&production).expect("parse production module fixture"),
+        ["std::fs::write"]
+    );
+    assert_eq!(
+        gpui_blocking_calls(test_only).expect("parse test module fixture"),
+        Vec::<String>::new(),
+        "blocking calls in test-only modules are allowed"
     );
 }
 

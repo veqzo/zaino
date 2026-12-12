@@ -658,6 +658,7 @@ fn promote_import_preview(
     }
 
     for write in &writes {
+        #[cfg(feature = "test-support")]
         crate::run_import_promotion_intercept(&write.target);
         if let Some(expected) = expected_before.and_then(|map| map.get(&write.relative)) {
             let current =
@@ -696,6 +697,7 @@ fn promote_import_preview(
         }
     }
     for (relative, target) in &removals {
+        #[cfg(feature = "test-support")]
         crate::run_import_promotion_intercept(target);
         if let Some(expected) = expected_before.and_then(|map| map.get(relative)) {
             let current = match current_preview_before_state(store_root, target, relative) {

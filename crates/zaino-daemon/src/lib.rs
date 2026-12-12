@@ -55,8 +55,7 @@ pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync, run_sync_rp
 /// Creates the same exclusively shared staging file that the atomic writer
 /// uses for user-only writes and calls `probe` while the file handle is still
 /// held.
-#[cfg(windows)]
-#[doc(hidden)]
+#[cfg(all(windows, feature = "test-support"))]
 pub fn probe_windows_staging_file<F>(parent: &std::path::Path, probe: F) -> std::io::Result<()>
 where
     F: FnOnce(&std::path::Path),
@@ -68,7 +67,7 @@ where
 ///
 /// The integration tests use this to model a second process that saves a Store destination
 /// after the import preview fingerprint was computed but before the Daemon writes it.
-#[doc(hidden)]
+#[cfg(feature = "test-support")]
 pub fn intercept_next_import_promotion(target: std::path::PathBuf, bytes: Vec<u8>) {
     let Ok(mut pending) = IMPORT_PROMOTION_INTERCEPTS.lock() else {
         return;
@@ -76,10 +75,12 @@ pub fn intercept_next_import_promotion(target: std::path::PathBuf, bytes: Vec<u8
     pending.push((target, bytes));
 }
 
+#[cfg(feature = "test-support")]
 static IMPORT_PROMOTION_INTERCEPTS: std::sync::Mutex<Vec<(std::path::PathBuf, Vec<u8>)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Applies a pending test intercept for `target`, if the test registered one.
+#[cfg(feature = "test-support")]
 pub(crate) fn run_import_promotion_intercept(target: &std::path::Path) {
     let bytes = {
         let Ok(mut pending) = IMPORT_PROMOTION_INTERCEPTS.lock() else {
@@ -103,7 +104,7 @@ pub(crate) fn run_import_promotion_intercept(target: &std::path::Path) {
 ///
 /// Reads `reader` through the same bounded reader that local Skill package
 /// files use and returns the accepted byte count.
-#[doc(hidden)]
+#[cfg(feature = "test-support")]
 pub fn probe_package_bounded_read(
     reader: impl std::io::Read,
     total: u64,

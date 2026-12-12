@@ -176,7 +176,7 @@ fn write_windows_user_only(
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "test-support"))]
 pub(crate) fn probe_windows_staging_file<F>(parent: &Path, probe: F) -> std::io::Result<()>
 where
     F: FnOnce(&Path),

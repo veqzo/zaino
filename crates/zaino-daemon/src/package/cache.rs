@@ -531,6 +531,7 @@ fn read_package_stream(
 }
 
 /// Test-only hook for the aggregate package budget regression test.
+#[cfg(feature = "test-support")]
 pub(crate) fn probe_bounded_package_read(
     reader: impl Read,
     total: u64,

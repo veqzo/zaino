@@ -140,8 +140,7 @@ pub(crate) fn paired_decisions() -> Vec<AuditCase> {
 
 #[test]
 fn cli_import_reports_paired_secret_decisions() -> Result<(), Box<dyn Error>> {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
+    use zaino_daemon::TerminalSecretPrompter;
 
     for case in paired_decisions() {
         for replace in [false, true] {
@@ -151,27 +150,39 @@ fn cli_import_reports_paired_secret_decisions() -> Result<(), Box<dyn Error>> {
             case.prepare(store)?;
             let source = home.path().join(case.source);
             write_fixture(&source, &case.input)?;
-            let mut command = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
-            command
+
+            // A piped stdin is not a TTY, so the CLI always runs non-interactively. Exercise
+            // the interactive replacement branch through the library prompter instead.
+            if replace && case.decision == AuditDecision::ReplaceOrRefuse {
+                let mut input = std::io::Cursor::new(b"AUDIT_SECRET\n".to_vec());
+                let mut prompt = Vec::new();
+                let mut prompter = TerminalSecretPrompter::new(&mut input, &mut prompt);
+                let report = import_path(&paths, &source, &mut prompter)?;
+                assert_eq!(report.replaced_secrets.len(), 1, "{}", case.name);
+                if let Some(secret) = &case.secret {
+                    let prompt = String::from_utf8(prompt)?;
+                    assert!(!prompt.contains(secret), "{}", case.name);
+                }
+                assert_eq!(
+                    fs::read(store.join(case.target))?,
+                    case.expected.as_bytes(),
+                    "{}",
+                    case.name
+                );
+                assert_eq!(fs::read(source)?, case.input.as_bytes(), "{}", case.name);
+                continue;
+            }
+
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
                 .env(zaino_daemon::ENV_HOME, home.path())
                 .env(zaino_daemon::ENV_STORE_DIR, store)
                 .env(zaino_daemon::ENV_CONFIG_DIR, paths.config_dir())
                 .env(zaino_daemon::ENV_DATA_DIR, paths.data_dir())
                 .args(["import"])
                 .arg(&source)
+                .arg("--non-interactive")
                 .env("RUST_LOG", "trace")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            if replace && case.decision == AuditDecision::ReplaceOrRefuse {
-                command.stdin(Stdio::piped());
-            } else {
-                command.arg("--non-interactive");
-            }
-            let mut child = command.spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(b"AUDIT_SECRET\n")?;
-            }
-            let output = child.wait_with_output()?;
+                .output()?;
             let stdout = String::from_utf8(output.stdout)?;
             let stderr = String::from_utf8(output.stderr)?;
             if let Some(secret) = &case.secret {
@@ -206,7 +217,7 @@ fn cli_import_reports_paired_secret_decisions() -> Result<(), Box<dyn Error>> {
             );
             assert_eq!(
                 stdout.matches("replaced 1 secret(s)").count(),
-                usize::from(replace && case.decision == AuditDecision::ReplaceOrRefuse),
+                0,
                 "{}",
                 case.name
             );

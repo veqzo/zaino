@@ -82,7 +82,7 @@ fn write_fixture(path: &Path, content: &str) {
 }
 
 #[test]
-fn cli_import_migrates_claude_and_agy_fixtures_with_conversions_and_secret_confirmation() {
+fn cli_import_migrates_claude_and_agy_fixtures_with_conversions() {
     let tmp = TempDir::new().expect("create temp dir");
     let home = tmp.path();
 
@@ -210,24 +210,12 @@ fn cli_import_migrates_claude_and_agy_fixtures_with_conversions_and_secret_confi
 }"#,
     );
 
-    let mut child = daemon_cmd(home)
-        .arg("import")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn zaino-daemon import");
-
-    {
-        let stdin = child.stdin.as_mut().expect("open stdin");
-        stdin.write_all(b"y\ny\n").expect("write confirmations");
-    }
-
-    let output = child.wait_with_output().expect("wait for import");
+    let output = daemon_cmd(home)
+        .args(["import", "--non-interactive"])
+        .output()
+        .expect("run zaino-daemon import");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "import failed: {stderr}");
-    assert!(stderr.contains("GITHUB_TOKEN"));
-    assert!(stderr.contains("OPENAI_API_KEY"));
 
     let store_root = home.join(".zaino");
     let store =
@@ -290,16 +278,16 @@ fn cli_import_migrates_claude_and_agy_fixtures_with_conversions_and_secret_confi
         Some(&["claude".to_owned()][..])
     );
 
-    // Secrets replaced with ${VAR} and raw values never written
+    // Non-interactive import omits secrets and never writes raw values.
     let github_mcp_raw =
         fs::read_to_string(store_root.join("mcp/github.toml")).expect("read github.toml");
     assert!(!github_mcp_raw.contains("ghp_fake000000000000"));
-    assert!(github_mcp_raw.contains("${GITHUB_TOKEN}"));
+    assert!(!github_mcp_raw.contains("GITHUB_TOKEN"));
 
     let settings_raw =
         fs::read_to_string(store_root.join("settings.toml")).expect("read settings.toml");
     assert!(!settings_raw.contains("sk-fake-000000000000"));
-    assert!(settings_raw.contains("${OPENAI_API_KEY}"));
+    assert!(!settings_raw.contains("OPENAI_API_KEY"));
 
     // Permissions imported
     let policy = store
@@ -332,7 +320,7 @@ fn cli_import_migrates_claude_and_agy_fixtures_with_conversions_and_secret_confi
 }
 
 #[test]
-fn declined_and_non_interactive_secrets_are_never_written_to_store() {
+fn piped_and_non_interactive_stdin_secrets_are_never_written_to_store() {
     let tmp = TempDir::new().expect("create temp dir");
     let home = tmp.path();
 
@@ -351,7 +339,7 @@ fn declined_and_non_interactive_secrets_are_never_written_to_store() {
 }"#,
     );
 
-    // 1. Declined interactively ("n\n")
+    // 1. Piped stdin is not a TTY, so it falls back to non-interactive and ignores "n\n".
     let mut child = daemon_cmd(home)
         .arg("import")
         .stdin(Stdio::piped())

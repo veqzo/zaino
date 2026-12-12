@@ -330,6 +330,149 @@ fn deleting_store_entry_preserves_drifted_native_file_and_reports_it() {
 }
 
 #[test]
+fn deleting_store_entry_preserves_drifted_partial_json_section_and_reports_it() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "mcp/demo.toml",
+        b"transport = \"stdio\"\ncommand = \"npx\"\n",
+    );
+
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let claude_json = tmp.path().join(".claude.json");
+    let mut edited: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    edited["mcpServers"]["demo"]["command"] = json!("hand-edited-cmd");
+    edited["numStartups"] = json!(3);
+    fs::write(
+        &claude_json,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&edited).expect("pretty")
+        ),
+    )
+    .expect("drift .claude.json");
+
+    fs::remove_file(store.join("mcp/demo.toml")).expect("delete Store MCP entry");
+
+    let second = daemon_cmd(&tmp).arg("generate").output().expect("second");
+    assert!(second.status.success(), "{}", stderr_text(&second));
+    let out = stdout_text(&second);
+    assert!(
+        out.contains("Skipped drifted file:") && out.contains(&claude_json.display().to_string()),
+        "deleted entry with a drifted section must be reported: {out}"
+    );
+
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert_eq!(
+        after["mcpServers"]["demo"]["command"],
+        json!("hand-edited-cmd"),
+        "drifted section must survive Store deletion"
+    );
+    assert_eq!(after["numStartups"], json!(3));
+
+    let manifest = read_state_manifest(&tmp);
+    let entry = manifest
+        .entries
+        .get(&claude_json)
+        .expect("drifted partial JSON section must stay owned");
+    assert!(
+        entry
+            .owned_sections
+            .as_ref()
+            .is_some_and(|sections| sections.contains_key("mcpServers")),
+        "drifted section ownership must remain: {entry:?}"
+    );
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after delete");
+    let status = report
+        .drifted
+        .iter()
+        .find(|status| status.path == claude_json)
+        .expect("deleted drifted section must still report drift");
+    assert_eq!(status.drifted_sections, vec!["mcpServers".to_owned()]);
+
+    let overwrite = daemon_cmd(&tmp)
+        .arg("generate")
+        .arg("--overwrite")
+        .arg(&claude_json)
+        .output()
+        .expect("generate --overwrite");
+    assert!(overwrite.status.success(), "{}", stderr_text(&overwrite));
+    let cleaned: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert!(cleaned["mcpServers"].get("demo").is_none());
+    assert_eq!(cleaned["numStartups"], json!(3));
+    assert!(
+        !read_state_manifest(&tmp).entries.contains_key(&claude_json),
+        "force clean must drop the stale partial JSON entry"
+    );
+}
+
+#[test]
+fn generate_overwrite_accepts_relative_and_parent_dir_paths() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "rules/00-core.md",
+        b"---\nroot: true\n---\n# Store Core\n",
+    );
+    let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
+    write_native_file(&claude_md, "# Hand-written existing CLAUDE.md\n");
+    fs::create_dir_all(tmp.path().join(".claude").join("rules")).expect("create native rules dir");
+
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+    assert!(stdout_text(&first).contains("Skipped unmanaged file:"));
+
+    let relative = daemon_cmd(&tmp)
+        .current_dir(tmp.path())
+        .args(["generate", "--overwrite", ".claude/CLAUDE.md"])
+        .output()
+        .expect("generate --overwrite with relative path");
+    assert!(relative.status.success(), "{}", stderr_text(&relative));
+    assert!(
+        fs::read_to_string(&claude_md)
+            .expect("read relative overwrite CLAUDE.md")
+            .contains("# Store Core")
+    );
+
+    fs::write(&claude_md, "# Hand edited again\n").expect("drift CLAUDE.md again");
+
+    let parent_dir = daemon_cmd(&tmp)
+        .current_dir(tmp.path())
+        .args(["generate", "--overwrite", ".claude/rules/../CLAUDE.md"])
+        .output()
+        .expect("generate --overwrite with .. path");
+    assert!(parent_dir.status.success(), "{}", stderr_text(&parent_dir));
+    assert!(
+        fs::read_to_string(&claude_md)
+            .expect("read parent-dir overwrite CLAUDE.md")
+            .contains("# Store Core")
+    );
+}
+
+#[test]
 fn generate_overwrite_restores_store_version_for_standalone_and_partial_json_and_clears_drift() {
     let tmp = TempDir::new().expect("temp dir");
     let init_out = daemon_cmd(&tmp)

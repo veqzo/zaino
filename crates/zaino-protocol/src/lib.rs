@@ -38,7 +38,7 @@ pub use methods::{
 };
 
 /// Current integer wire protocol version negotiated during `initialize`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// A Store-relative wire path with unambiguous, slash-separated components.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

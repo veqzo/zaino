@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Test-only seams. Enabled for integration tests; never enable it in a shipped build.
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
@@ -35,6 +39,7 @@ zaino-protocol.workspace = true
 [dev-dependencies]
 serde_yaml_ng.workspace = true
 syn = { version = "2", features = ["full", "visit"] }
+zaino-daemon = { path = ".", features = ["test-support"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["signal"] }

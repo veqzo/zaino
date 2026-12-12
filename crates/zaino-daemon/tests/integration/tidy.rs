@@ -92,8 +92,13 @@ fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
                         .get("package")
                         .and_then(Value::as_str)
                         .unwrap_or(key);
+                    // A crate may depend on itself only as a dev-dependency, to enable
+                    // test-only features for its integration tests.
+                    let is_self_dev_dependency = kind == "dev-dependencies" && package == name;
                     assert!(
-                        !names.contains(&package) || allowed.contains(&package),
+                        !names.contains(&package)
+                            || is_self_dev_dependency
+                            || allowed.contains(&package),
                         "{name}: {kind} may not include workspace member {package}"
                     );
                     assert!(

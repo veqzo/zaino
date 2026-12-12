@@ -572,7 +572,9 @@ pub(crate) fn record_adopted_path(
     disk_bytes: &[u8],
 ) -> Result<(), DriftError> {
     let manifest_path = paths.state_manifest_path();
-    let mut manifest = if let Some(manifest) = load_manifest(&manifest_path)? {
+    let existing_manifest = load_manifest(&manifest_path)?;
+    let created = existing_manifest.is_none();
+    let mut manifest = if let Some(manifest) = existing_manifest {
         manifest
     } else {
         let env_machine = read_env_machine()?;
@@ -582,6 +584,7 @@ pub(crate) fn record_adopted_path(
             Err(source) => return Err(source.into()),
         }
     };
+    let original = manifest.clone();
 
     let matched_key = find_manifest_key(&manifest, abs_path)?;
     let canonical_home =
@@ -616,7 +619,8 @@ pub(crate) fn record_adopted_path(
         if entry.owned_sections.as_ref().is_none_or(BTreeMap::is_empty) {
             manifest.entries.remove(&key);
         }
-        return Ok(save_manifest(paths, &manifest)?);
+        save_manifest_if_changed(paths, &manifest, &original, created)?;
+        return Ok(());
     }
 
     let disk_hash = sha256_hex(disk_bytes);
@@ -638,7 +642,21 @@ pub(crate) fn record_adopted_path(
         );
     }
 
-    Ok(save_manifest(paths, &manifest)?)
+    save_manifest_if_changed(paths, &manifest, &original, created)?;
+    Ok(())
+}
+
+fn save_manifest_if_changed(
+    paths: &DaemonPaths,
+    manifest: &StateManifest,
+    original: &StateManifest,
+    created: bool,
+) -> Result<(), DriftError> {
+    if !created && manifest == original {
+        return Ok(());
+    }
+    save_manifest(paths, manifest)?;
+    Ok(())
 }
 
 fn store_sources(paths: &DaemonPaths, report: &ImportReport) -> Vec<String> {

@@ -3945,6 +3945,87 @@ async fn config_import_file_adopt_failure_notifies_written_paths() {
         "written settings path missing from notification: {paths:?}"
     );
 
+    // Remove the obstruction and retry the identical request. The Store bytes are already
+    // identical, so the retry skips the writes; the manifest update must still run.
+    std::fs::remove_dir(&manifest_path).expect("remove manifest obstacle");
+    let retried = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("retry");
+    assert!(retried.get("error").is_none(), "retry failed: {retried}");
+
+    let retry_manifest = zaino_config::StateManifest::from_json_str(
+        &std::fs::read_to_string(&manifest_path).expect("retry manifest"),
+    )
+    .expect("parse retry manifest");
+    let retry_entry = retry_manifest
+        .entries
+        .values()
+        .next()
+        .cloned()
+        .expect("retry manifest entry");
+    assert_eq!(retry_manifest.entries.len(), 1, "{retry_manifest:?}");
+
+    let drift = zaino_daemon::detect_drift(&harness.paths).expect("drift after retry");
+    assert!(
+        drift.drifted.is_empty(),
+        "retry left drifted ownership: {:?}",
+        drift.drifted
+    );
+    assert!(
+        drift.in_sync.iter().any(|status| status.path == source),
+        "settings must be in sync after retry: {:?}",
+        drift.in_sync
+    );
+
+    // A clean import of the same source bytes must produce the same manifest entry.
+    let clean = TestHarness::start().await.expect("start clean harness");
+    let clean_source = clean.tmp.path().join(".claude/settings.json");
+    std::fs::create_dir_all(clean_source.parent().expect("clean settings parent"))
+        .expect("create clean settings dir");
+    std::fs::copy(&source, &clean_source).expect("copy settings source");
+    let mut clean_ws = clean.connect().await.expect("connect clean ws");
+    initialize_client(&mut clean_ws, 1)
+        .await
+        .expect("initialize clean");
+    let clean_import = send_rpc(
+        &mut clean_ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": clean_source.display().to_string(),
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("clean import");
+    assert!(
+        clean_import.get("error").is_none(),
+        "clean import failed: {clean_import}"
+    );
+    let clean_manifest = zaino_config::StateManifest::from_json_str(
+        &std::fs::read_to_string(clean.paths.state_manifest_path()).expect("clean manifest"),
+    )
+    .expect("parse clean manifest");
+    let clean_entry = clean_manifest
+        .entries
+        .values()
+        .next()
+        .cloned()
+        .expect("clean manifest entry");
+    assert_eq!(
+        retry_entry, clean_entry,
+        "retry manifest entry must match a clean run"
+    );
+    clean.handle.shutdown().await;
+
     harness.handle.shutdown().await;
 }
 

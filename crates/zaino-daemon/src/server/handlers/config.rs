@@ -712,13 +712,30 @@ fn promote_import_preview(
             return Err(promotion_failure(&mut report, import_error_to_jsonrpc(err)));
         }
     }
-    if !report.imported_files.is_empty()
-        && let Err(err) = record_adopted_path(paths, source, &report, source_bytes)
-    {
-        return Err(promotion_failure(
-            &mut report,
-            JsonRpcError::domain_error(err.to_string()),
-        ));
+    let manifest_sources = if report.imported_files.is_empty() {
+        // An idempotent retry skips every write. Fall back to the import destinations so the
+        // manifest still records ownership when a previous call wrote the Store but failed to
+        // save the manifest.
+        preview_report
+            .destinations
+            .iter()
+            .filter_map(|path| path.strip_prefix(preview_root).ok())
+            .map(|relative| store_root.join(relative))
+            .collect::<Vec<_>>()
+    } else {
+        report.imported_files.clone()
+    };
+    if !manifest_sources.is_empty() {
+        let manifest_report = ImportReport {
+            imported_files: manifest_sources,
+            ..ImportReport::default()
+        };
+        if let Err(err) = record_adopted_path(paths, source, &manifest_report, source_bytes) {
+            return Err(promotion_failure(
+                &mut report,
+                JsonRpcError::domain_error(err.to_string()),
+            ));
+        }
     }
     Ok(report)
 }

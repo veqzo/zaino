@@ -14,7 +14,7 @@ use zaino_protocol::{
     NOTIFY_SYNC_STATUS_CHANGED, PackagesChangedNotification, SyncStatusChangedNotification,
 };
 
-use crate::paths::DaemonPaths;
+use crate::paths::{DaemonPaths, strip_root_prefix};
 use crate::sync::sync_status;
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(100);
@@ -162,9 +162,36 @@ async fn emit_notifications_for_batch(
     let mut git_touched = full_refresh;
     let mut local_settings_touched = false;
     let local_settings_path = paths.local_settings_path();
+    // Some backends (macOS FSEvents) report canonical paths while the roots stay lexical.
+    let (canonical_store_root, canonical_local_settings) = {
+        let store_root = store_root.to_path_buf();
+        let config_dir = paths.config_dir().to_path_buf();
+        let local_settings_rel = local_settings_path
+            .strip_prefix(paths.config_dir())
+            .ok()
+            .map(Path::to_path_buf);
+        tokio::task::spawn_blocking(move || {
+            (
+                dunce::canonicalize(store_root).ok(),
+                dunce::canonicalize(config_dir)
+                    .ok()
+                    .zip(local_settings_rel)
+                    .map(|(dir, rel)| dir.join(rel)),
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(
+                ?err,
+                "canonical path lookup failed; matching lexical paths only"
+            );
+            (None, None)
+        })
+    };
 
     for abs_path in batch {
-        if let Ok(rel) = abs_path.strip_prefix(store_root) {
+        let store_rel = strip_root_prefix(&abs_path, store_root, canonical_store_root.as_deref());
+        if let Some(rel) = store_rel {
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
             if rel_posix.is_empty() {
                 continue;
@@ -177,7 +204,9 @@ async fn emit_notifications_for_batch(
                 packages_touched = true;
             }
             config_paths.push(rel_posix);
-        } else if abs_path == local_settings_path {
+        } else if abs_path == local_settings_path
+            || canonical_local_settings.as_deref() == Some(abs_path.as_path())
+        {
             local_settings_touched = true;
         } else if abs_path.starts_with(paths.config_dir()) {
             // Other config_dir files (e.g., preferences.json) are machine-local and have no Phase 1 notification.

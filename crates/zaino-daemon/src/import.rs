@@ -19,7 +19,7 @@ use zaino_harness::{
     convert_markdown_for_store, rule_native_frontmatter,
 };
 
-use crate::drift::{DriftError, find_manifest_key, record_adopted_path};
+use crate::drift::{DriftError, record_adopted_path, tracked_manifest_entry};
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::generate::load_manifest;
 use crate::paths::DaemonPaths;
@@ -520,6 +520,9 @@ pub fn import_path(
 }
 
 /// Returns the manifest Machine and Store-relative sources when `source` is a tracked target.
+///
+/// `source` matches by its lexical native path, never by file identity, so symlinked sibling
+/// Harness paths keep their own entries.
 pub(crate) fn tracked_manifest_target(
     paths: &DaemonPaths,
     source: &Path,
@@ -527,15 +530,8 @@ pub(crate) fn tracked_manifest_target(
     let Some(manifest) = load_manifest(&paths.state_manifest_path())? else {
         return Ok(None);
     };
-    let canonical = dunce::canonicalize(source).map_err(|source_err| ImportError::ReadFile {
-        path: source.to_path_buf(),
-        source: source_err,
-    })?;
-    Ok(manifest
-        .entries
-        .iter()
-        .find(|(tracked, _)| crate::paths::paths_lexically_equal(tracked, &canonical))
-        .map(|(_, entry)| (manifest.machine.as_str().to_owned(), entry.sources.clone())))
+    let entry = tracked_manifest_entry(paths, &manifest, source)?;
+    Ok(entry.map(|entry| (manifest.machine.as_str().to_owned(), entry.sources.clone())))
 }
 
 pub(crate) fn resolve_adopt_machine(paths: &DaemonPaths) -> Result<Option<String>, ImportError> {
@@ -921,10 +917,7 @@ fn manifest_source(paths: &DaemonPaths, native_path: &Path) -> Result<Option<Str
     let Some(manifest) = load_manifest(&paths.state_manifest_path())? else {
         return Ok(None);
     };
-    let Some(key) = find_manifest_key(&manifest, native_path)? else {
-        return Ok(None);
-    };
-    let Some(entry) = manifest.entries.get(&key) else {
+    let Some(entry) = tracked_manifest_entry(paths, &manifest, native_path)? else {
         return Ok(None);
     };
     Ok((entry.sources.len() == 1).then(|| entry.sources[0].clone()))

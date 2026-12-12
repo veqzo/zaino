@@ -52,7 +52,7 @@ pub(crate) fn discover_project_items(
             let mut visited_imports = BTreeSet::new();
             for ancestor in ancestors {
                 if ancestor == canon_home {
-                    discover_claude_home_leak(&ancestor, manifest, &mut discovery.rows);
+                    discover_claude_home_leak(home_dir, manifest, &mut discovery.rows);
                     discover_claude_root_files(
                         &ancestor,
                         &mut visited_imports,

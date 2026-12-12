@@ -2,12 +2,13 @@
 
 Decisions: #52, #53. Applies to Phase 1 (`Claude Code` and `agy`).
 
-The **Store** (`~/.zaino`) holds Agent config in Zaino's own format and syncs across Machines with `git`. Machine-local state, caches and `.env` secrets live outside `~/.zaino` in the Daemon's OS data and config directories.
+The **Store** (`~/.zaino`) holds Agent config in Zaino's own format and syncs across Machines with `git`. Machine-local state, caches and `.env` secrets live outside `~/.zaino` in the Daemon's OS data and config directories. `init` writes a default `.gitignore` (`.env*`, `*.key`, `*.pem`, `*~`, `.DS_Store`) when the Store has none and never overwrites an existing one.
 
 ## 1. Layout
 
 ```text
 ~/.zaino/
+├── .gitignore                 # Default ignores for new Stores (never overwrites an existing file)
 ├── rules/*.md                 # Root and topic rules (Markdown + YAML frontmatter)
 ├── skills/<name>/SKILL.md     # Own skills and vendored Skill package skills (+ supporting files)
 ├── mcp/<name>.toml            # One TOML file per MCP server
@@ -30,11 +31,13 @@ The **Store** (`~/.zaino`) holds Agent config in Zaino's own format and syncs ac
 Markdown files (`rules/`, `skills/*/SKILL.md`, `commands/`, `agents/`) use YAML frontmatter.
 
 - **Routing keys:** top-level `harnesses`, `roles` and `machines`, each a YAML list of strings. Omitting a key means all Harnesses, all Roles or all Machines. `generate` strips these keys before writing native files.
+- **Native name override (`native_name`):** optional top-level string in `rules/*.md` (file stem without `.md`) and `skills/*/SKILL.md` (directory name). Used when `import` disambiguates Harness variants with a suffix such as `-agy` so `generate` and `Effective config` still target the original native path. Must be a plain name (no path separators, `:`, `..`, trailing dots, or Windows reserved names); two Store items may not map to the same native path for one Harness. `generate` strips `native_name` before writing native files.
 - **Root rules:** optional `root: true` in `rules/*.md` marks core instructions. Matching `root: true` files concatenate in sorted filename order into `~/.claude/CLAUDE.md` and `~/.gemini/config/AGENTS.md`.
 - **Topic rules:** `rules/*.md` without `root: true` emit to `~/.claude/rules/<name>.md` and `~/.gemini/config/rules/<name>.md`.
   - For `agy`: rules without `paths:` emit `trigger: always_on`. Rules with `paths:` emit `trigger: model_decision` and `description:` (using frontmatter `description:` if present, else `<H1 title>. Read this rule before you read or edit files that match <globs>`). `generate` enforces agy's 24 KB per-file limit and warns near the 20,000-token always-on budget.
 - **Skills:** supporting files inside `skills/<name>/` (`references/`, `scripts/`, `LICENSE`, etc.) copy unchanged to the native skill directory. Skills with `disable-model-invocation: true` skip `agy` unless `harnesses` explicitly includes `agy`.
 - **Commands and agents:** `commands/*.md` and `agents/*.md` emit to `~/.claude/commands/` and `~/.claude/agents/` in Phase 1 (`agy` has no native target and skips them). `import` tags imported Claude commands and agents with `harnesses: [claude]`.
+- **Claude Code root override:** when `CLAUDE_CONFIG_DIR` is set (and `ZAINO_HOME` is unset), Claude Code `CLAUDE.md`, rules, skills, commands, agents and `settings.json` resolve under `$CLAUDE_CONFIG_DIR` instead of `~/.claude`.
 - **Conditional blocks:** Markdown bodies support `<!-- harness: ... -->`, `<!-- role: ... -->` and `<!-- machine: ... -->` comment blocks (comma-separated values allowed, closed by `<!-- /harness -->`, `<!-- /role -->`, `<!-- /machine -->`). `import` converts legacy `<!-- claude-only -->` to `<!-- harness: claude -->` and `<!-- orchestrator -->` to `<!-- role: orchestrator -->`. `generate` and `Effective config` strip unmatched blocks before emitting native files or counting `≈` tokens.
 
 ## 3. Role Definition Files (`roles/<name>.toml`)
@@ -57,7 +60,8 @@ exclude_mcp = []
 ```
 
 - **Selection precedence:** `exclude_*` always wins. `include_*` adds an item even if its `roles` frontmatter tag excluded this Role or `skills_mode = "explicit"`, provided `harnesses` and `machines` match.
-- **Phase 1 `Default` vs preview:** `generate` writes one shared global config (`Default`) to native locations, so it ignores `roles` filters and includes all items matching the current `Machine` and `Harness`. `roles` filters apply in `Effective config` Role preview (`DESIGN.md` §14) and Phase 2 per-session config directories.
+- **Machine Role:** `zaino-daemon init --role <name>` stores an optional Machine-local Role in `daemon.toml` next to the Machine name. `ZAINO_ROLE` overrides it; an empty value means unset. `init --role ""` or `init --role Default` clears the stored Role. When a Role is set, `generate` and `sync` assemble the global native files for that Role: `roles` filters and `<!-- role: ... -->` blocks apply, and the Role `policy` overrides `default_policy`. `status` without `--role` uses the same Machine Role; `status --role Default` previews the shared Default config. An unknown Role name fails with an error that names it and its source. `zaino-daemon serve` reads `ZAINO_ROLE` only at startup, so restart it after a change.
+- **Phase 1 `Default`:** without a Machine Role, `generate` writes one shared global config (`Default`) to native locations, so it ignores `roles` filters and includes all items matching the current `Machine` and `Harness`. `roles` filters apply in `Effective config` Role preview (`DESIGN.md` §14) and Phase 2 per-session config directories.
 
 ## 4. MCP Server Files (`mcp/<name>.toml`)
 
@@ -80,7 +84,7 @@ API_TOKEN = "${EXAMPLE_API_TOKEN}"
 For `http` or `sse`, use `url` and `[headers]` instead of `command`, `args` and `[env]`.
 
 - **Native targets:**
-  - **Claude Code:** `generate` merges only the `mcpServers` map into `~/.claude.json` and leaves all other runtime keys untouched. Drift detection compares only `mcpServers`.
+  - **Claude Code:** `generate` merges only the `mcpServers` map into `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json` when `CLAUDE_CONFIG_DIR` is set) and leaves all other runtime keys untouched. Drift detection compares only `mcpServers`.
   - **agy:** `generate` writes `~/.gemini/config/mcp_config.json` (`mcpServers` map).
 - **Schema token count:** the Daemon probes `tools/list` on demand (`import`, `status`) and stores the schema token count in its local unsynced cache (never in `~/.zaino`). Unreachable servers show `≈?` or `0` with a hint.
 
@@ -115,7 +119,7 @@ deny = ["Bash(rm -rf /)", "Read(~/.claude.json)"]
 
 - **Built-in defaults:** `standard-dev` (`mode = "auto"`) and `readonly-audit` (`mode = "plan"`).
 - **Native mapping:** Claude Code writes `permissions` (`defaultMode`, `allow`, `ask`, `deny`) in `~/.claude/settings.json`. `agy` has no native global `permissions` list in Phase 1 and skips it on `generate` (Phase 2 passes `--mode` and Guards per session).
-- **Phase 1 `Default` vs preview:** `generate` writes `default_policy` from `settings.toml`; `Effective config` Role preview loads the selected Role's `policy` under the `policy` category (`At start`).
+- **Machine Role and preview:** with a Machine Role, `generate` uses its `policy` instead of `default_policy`; `Effective config` loads the selected Role's `policy` under the `policy` category (`At start`).
 
 ## 9. Hooks (`hooks/<name>.toml` and `hooks/scripts/`)
 

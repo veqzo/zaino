@@ -16,6 +16,10 @@ pub const ENV_CONFIG_DIR: &str = "ZAINO_CONFIG_DIR";
 pub const ENV_DATA_DIR: &str = "ZAINO_DATA_DIR";
 /// Environment variable overriding the persisted Machine name.
 pub const ENV_MACHINE: &str = "ZAINO_MACHINE";
+/// Environment variable overriding the persisted Machine Role (empty means unset).
+pub const ENV_ROLE: &str = "ZAINO_ROLE";
+/// Environment variable overriding the Claude Code config directory.
+pub const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 pub use zaino_protocol::{DEFAULT_DAEMON_PORT, ENV_BIND};
 
 /// Optional directory overrides used for tests and containerized runs.
@@ -29,16 +33,29 @@ pub struct PathOverrides {
     pub config_dir: Option<PathBuf>,
     /// Override for the Daemon OS data directory (`ZAINO_DATA_DIR`).
     pub data_dir: Option<PathBuf>,
+    /// Override for the Claude Code config directory (`CLAUDE_CONFIG_DIR`).
+    pub claude_config_dir: Option<PathBuf>,
 }
 
 impl PathOverrides {
-    /// Reads directory overrides from `ZAINO_*` environment variables.
+    /// Reads directory overrides from `ZAINO_*` and `CLAUDE_CONFIG_DIR` environment variables.
     pub fn from_env() -> Result<Self, DaemonPathError> {
+        let home_dir = read_optional_path_env(ENV_HOME)?;
+        // Sandbox safety: when `ZAINO_HOME` is set, ignore `CLAUDE_CONFIG_DIR` so tests and
+        // sandboxes never touch a live Claude Code config directory.
+        let claude_config_dir = if home_dir.is_some() {
+            None
+        } else {
+            std::env::var_os(ENV_CLAUDE_CONFIG_DIR)
+                .filter(|val| !val.is_empty())
+                .map(PathBuf::from)
+        };
         Ok(Self {
-            home_dir: read_optional_path_env(ENV_HOME)?,
+            home_dir,
             store_dir: read_optional_path_env(ENV_STORE_DIR)?,
             config_dir: read_optional_path_env(ENV_CONFIG_DIR)?,
             data_dir: read_optional_path_env(ENV_DATA_DIR)?,
+            claude_config_dir,
         })
     }
 }
@@ -51,6 +68,26 @@ pub enum DaemonPathError {
     EmptyEnvVar {
         /// Name of the empty environment variable.
         name: &'static str,
+    },
+    /// A path override environment variable was set to a relative path.
+    #[error("environment variable `{name}` must be an absolute path, got `{path}`")]
+    RelativeEnvVar {
+        /// Name of the relative environment variable.
+        name: &'static str,
+        /// Relative path value.
+        path: PathBuf,
+    },
+    /// `CLAUDE_CONFIG_DIR` pointed to a filesystem root, `home_dir`, or an ancestor of `home_dir`.
+    #[error(
+        "environment variable `{name}` (`{path}`) must not be a filesystem root, home directory, or ancestor of `{home_dir}`"
+    )]
+    UnsafeClaudeConfigDir {
+        /// Name of the environment variable (`CLAUDE_CONFIG_DIR`).
+        name: &'static str,
+        /// Rejected override path.
+        path: PathBuf,
+        /// Resolved home directory.
+        home_dir: PathBuf,
     },
     /// The OS did not report a user home directory.
     #[error("could not determine user home directory from OS")]
@@ -86,6 +123,9 @@ pub struct DaemonPaths {
     store_root: StoreRoot,
     config_dir: PathBuf,
     data_dir: PathBuf,
+    claude_config_dir_override: Option<PathBuf>,
+    claude_root: PathBuf,
+    claude_json_path: PathBuf,
 }
 
 impl DaemonPaths {
@@ -126,6 +166,25 @@ impl DaemonPaths {
         let config_dir = overrides.config_dir.clone().unwrap_or(default_config);
         let data_dir = overrides.data_dir.clone().unwrap_or(default_data);
 
+        let claude_config_dir_override = overrides
+            .claude_config_dir
+            .as_deref()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let (claude_root, claude_json_path) = match &claude_config_dir_override {
+            Some(dir) => {
+                if !dir.is_absolute() {
+                    return Err(DaemonPathError::RelativeEnvVar {
+                        name: ENV_CLAUDE_CONFIG_DIR,
+                        path: dir.clone(),
+                    });
+                }
+                ensure_safe_claude_config_dir(dir, &home_dir)?;
+                (dir.clone(), dir.join(".claude.json"))
+            }
+            None => (home_dir.join(".claude"), home_dir.join(".claude.json")),
+        };
+
         ensure_outside_store("config", &config_dir, store_root.as_path())?;
         ensure_outside_store("data", &data_dir, store_root.as_path())?;
 
@@ -134,12 +193,35 @@ impl DaemonPaths {
             store_root,
             config_dir,
             data_dir,
+            claude_config_dir_override,
+            claude_root,
+            claude_json_path,
         })
     }
 
     /// Returns the resolved home directory.
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
+    }
+
+    /// Returns the explicit `CLAUDE_CONFIG_DIR` override when set.
+    pub(crate) fn claude_config_dir_override(&self) -> Option<&Path> {
+        self.claude_config_dir_override.as_deref()
+    }
+
+    /// Returns the resolved Claude Code config directory (`$CLAUDE_CONFIG_DIR` or `<home>/.claude`).
+    pub fn claude_root(&self) -> &Path {
+        &self.claude_root
+    }
+
+    /// Returns the resolved Claude Code user JSON path (`$CLAUDE_CONFIG_DIR/.claude.json` or `<home>/.claude.json`).
+    pub fn claude_json_path(&self) -> &Path {
+        &self.claude_json_path
+    }
+
+    /// Returns the resolved Claude Code paths bundle for `zaino-harness`.
+    pub fn claude_paths(&self) -> zaino_harness::ClaudePaths {
+        zaino_harness::ClaudePaths::new(self.claude_root.clone(), self.claude_json_path.clone())
     }
 
     /// Returns the plain-text Store root (`~/.zaino`).
@@ -278,6 +360,23 @@ fn normalize_lexical(path: &Path) -> Vec<NormalizedComponent> {
         }
     }
     out
+}
+
+fn ensure_safe_claude_config_dir(dir: &Path, home_dir: &Path) -> Result<(), DaemonPathError> {
+    let norm_dir = normalize_lexical(dir);
+    let norm_home = normalize_lexical(home_dir);
+    let is_root = !norm_dir
+        .iter()
+        .any(|component| matches!(component, NormalizedComponent::Normal(_)));
+    let is_home_or_ancestor = !norm_dir.is_empty() && norm_home.starts_with(&norm_dir);
+    if is_root || is_home_or_ancestor {
+        return Err(DaemonPathError::UnsafeClaudeConfigDir {
+            name: ENV_CLAUDE_CONFIG_DIR,
+            path: dir.to_path_buf(),
+            home_dir: home_dir.to_path_buf(),
+        });
+    }
+    Ok(())
 }
 
 fn ensure_outside_store(

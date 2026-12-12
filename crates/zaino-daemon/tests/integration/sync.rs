@@ -5,7 +5,8 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zaino_daemon::{
-    ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR, RebaseConflictError,
+    ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_ROLE,
+    ENV_STORE_DIR, RebaseConflictError,
 };
 
 fn daemon_cmd(tmp: &TempDir) -> Command {
@@ -15,6 +16,8 @@ fn daemon_cmd(tmp: &TempDir) -> Command {
         .env_remove(ENV_CONFIG_DIR)
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
+        .env_remove(ENV_ROLE)
+        .env_remove(ENV_CLAUDE_CONFIG_DIR)
         .env(ENV_HOME, tmp.path())
         .env(ENV_CONFIG_DIR, tmp.path().join("config"))
         .env(ENV_DATA_DIR, tmp.path().join("data"))
@@ -492,6 +495,13 @@ fn sync_refuses_to_start_while_a_rebase_is_in_progress() {
         .trim()
         .to_owned();
 
+    // An invalid Store file must not mask the clearer rebase-in-progress error.
+    write_store_file(
+        &store_b,
+        "mcp/b6test.toml",
+        b"type = \"stdio\"\ncommand = \"npx\"\n",
+    );
+
     let sync = daemon_cmd(&machine_b)
         .arg("sync")
         .output()
@@ -501,6 +511,10 @@ fn sync_refuses_to_start_while_a_rebase_is_in_progress() {
     assert!(
         err.contains("rebase in progress"),
         "stderr missing rebase-in-progress error: {err}"
+    );
+    assert!(
+        !err.contains("invalid Store"),
+        "rebase-in-progress error must win over Store validation: {err}"
     );
 
     // The user's rebase must still be in progress and HEAD must be unchanged.
@@ -715,6 +729,82 @@ fn sync_conflict_on_unborn_head_restores_empty_repository_state() {
 }
 
 #[test]
+fn sync_rejects_invalid_store_before_commit_and_push() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine = TempDir::new().expect("create machine");
+    assert!(
+        daemon_cmd(&machine)
+            .args(["init", "--machine", "alpha", "--remote", remote_str])
+            .output()
+            .expect("init alpha")
+            .status
+            .success()
+    );
+
+    let store = machine.path().join(".zaino");
+    write_store_file(&store, "rules/base.md", b"# Base\n");
+    assert!(
+        daemon_cmd(&machine)
+            .arg("sync")
+            .output()
+            .expect("sync alpha 1")
+            .status
+            .success()
+    );
+
+    let local_head_before =
+        String::from_utf8_lossy(&git_cmd(&store, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_owned();
+    let remote_head_before =
+        String::from_utf8_lossy(&git_cmd(&remote, &["rev-parse", "main"]).stdout)
+            .trim()
+            .to_owned();
+
+    write_store_file(
+        &store,
+        "mcp/b6test.toml",
+        b"type = \"stdio\"\ncommand = \"npx\"\n",
+    );
+
+    let sync = daemon_cmd(&machine)
+        .arg("sync")
+        .output()
+        .expect("sync alpha with invalid Store");
+    assert!(
+        !sync.status.success(),
+        "sync must fail on an invalid Store: {}",
+        stdout_text(&sync)
+    );
+    let err = stderr_text(&sync);
+    assert!(
+        err.contains("mcp/b6test.toml"),
+        "stderr must name the invalid file: {err}"
+    );
+
+    let local_head_after = String::from_utf8_lossy(&git_cmd(&store, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_owned();
+    assert_eq!(
+        local_head_after, local_head_before,
+        "local HEAD must not move"
+    );
+
+    let remote_head_after =
+        String::from_utf8_lossy(&git_cmd(&remote, &["rev-parse", "main"]).stdout)
+            .trim()
+            .to_owned();
+    assert_eq!(
+        remote_head_after, remote_head_before,
+        "remote must not receive a new commit"
+    );
+}
+
+#[test]
 fn sync_fails_clearly_when_machine_remote_or_unreachable() {
     let uninit = TempDir::new().expect("create uninit temp dir");
     let no_machine = daemon_cmd(&uninit)
@@ -787,4 +877,40 @@ fn sync_fails_clearly_when_machine_remote_or_unreachable() {
         .output()
         .expect("check HEAD");
     assert!(!head_check.status.success());
+}
+
+#[test]
+fn sync_does_not_commit_stray_dotenv_in_store() {
+    let root = TempDir::new().expect("create root temp dir");
+    let remote = root.path().join("remote.git");
+    init_bare_remote(&remote);
+    let remote_str = remote.to_str().expect("utf8 remote path");
+
+    let machine = TempDir::new().expect("create machine");
+    let init = daemon_cmd(&machine)
+        .args(["init", "--machine", "alpha", "--remote", remote_str])
+        .output()
+        .expect("init alpha");
+    assert!(init.status.success(), "{}", stderr_text(&init));
+
+    write_store_file(
+        &machine.path().join(".zaino"),
+        ".env",
+        b"STRAY_SECRET=do-not-commit\n",
+    );
+
+    let sync = daemon_cmd(&machine).arg("sync").output().expect("sync");
+    assert!(sync.status.success(), "{}", stderr_text(&sync));
+
+    let tree_out = git_cmd(remote.as_path(), &["ls-tree", "-r", "--name-only", "main"]);
+    let tree = String::from_utf8_lossy(&tree_out.stdout).into_owned();
+    let tracked: Vec<&str> = tree.lines().collect();
+    assert!(
+        !tracked.contains(&".env"),
+        "stray .env was committed:\n{tree}"
+    );
+    assert!(
+        tracked.contains(&".gitignore"),
+        "default .gitignore was not committed:\n{tree}"
+    );
 }

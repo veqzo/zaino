@@ -194,6 +194,52 @@ impl Frontmatter {
         self.without_keys(&ROUTING_KEYS)
     }
 
+    /// Returns a copy with `key` set to the given string value (replacing in place or appending).
+    #[must_use]
+    pub fn with_string(&self, key: &str, value: &str) -> Self {
+        let val = Value::String(value.to_owned());
+        let mut out = Mapping::with_capacity(self.entries.len() + 1);
+        let mut inserted = false;
+        for (k, v) in &self.entries {
+            if matches!(k, Value::String(name) if name == key) {
+                out.insert(k.clone(), val.clone());
+                inserted = true;
+            } else {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        if !inserted {
+            out.insert(Value::String(key.to_owned()), val);
+        }
+        Self { entries: out }
+    }
+
+    /// Reads and validates the optional `native_name` frontmatter override.
+    pub fn get_native_name(&self) -> Result<Option<String>, FrontmatterError> {
+        let Some(name) = self.get_string("native_name")? else {
+            return Ok(None);
+        };
+        if name.trim().is_empty() || name.trim() != name {
+            return Err(FrontmatterError::InvalidFieldValue {
+                key: "native_name",
+                reason: "must be a non-empty plain name without leading or trailing whitespace",
+            });
+        }
+        if name == "."
+            || name.contains("..")
+            || name.contains(['/', '\\', ':', '\0', '<', '>', '"', '|', '?', '*'])
+            || name.ends_with('.')
+            || name.chars().any(char::is_control)
+            || is_windows_reserved_name(&name)
+        {
+            return Err(FrontmatterError::InvalidFieldValue {
+                key: "native_name",
+                reason: "must be a plain name with no path separators, shell or glob metacharacters, `:`, `..` or Windows reserved names",
+            });
+        }
+        Ok(Some(name))
+    }
+
     /// Returns a copy with `key` set to the given string list (replacing in place or appending).
     #[must_use]
     pub fn with_string_list(&self, key: &str, values: &[&str]) -> Self {
@@ -280,6 +326,18 @@ impl Frontmatter {
     }
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.as_bytes()[3].is_ascii_digit()
+        && upper.as_bytes()[3] != b'0'
+}
+
 fn parse_string_sequence(
     seq: &[Value],
     key: &'static str,
@@ -318,7 +376,7 @@ pub fn parse_markdown_document(raw: &str) -> Result<MarkdownDocument, Frontmatte
     let normalized = without_bom.replace("\r\n", "\n");
     let approx_tokens = estimate_tokens(&normalized);
 
-    let Some((yaml_raw, body_raw)) = split_frontmatter(&normalized)? else {
+    let Some((_, yaml_raw, body_raw)) = split_frontmatter(raw)? else {
         return Ok(MarkdownDocument {
             frontmatter: Frontmatter::default(),
             routing: RoutingFilter::default(),
@@ -327,10 +385,18 @@ pub fn parse_markdown_document(raw: &str) -> Result<MarkdownDocument, Frontmatte
         });
     };
 
-    let parsed: Value =
-        serde_yaml_ng::from_str(yaml_raw).map_err(|err| FrontmatterError::InvalidYaml {
-            source: Box::new(err),
-        })?;
+    let yaml_normalized = yaml_raw.replace("\r\n", "\n");
+    let parsed: Value = match serde_yaml_ng::from_str(&yaml_normalized) {
+        Ok(parsed) => parsed,
+        Err(strict_error) => match parse_lenient_frontmatter(&yaml_normalized) {
+            Some(entries) => Value::Mapping(entries),
+            None => {
+                return Err(FrontmatterError::InvalidYaml {
+                    source: Box::new(strict_error),
+                });
+            }
+        },
+    };
     let entries = match parsed {
         Value::Null => Mapping::new(),
         Value::Mapping(map) => map,
@@ -339,7 +405,10 @@ pub fn parse_markdown_document(raw: &str) -> Result<MarkdownDocument, Frontmatte
 
     let frontmatter = Frontmatter { entries };
     let routing = frontmatter.routing()?;
-    let body = body_raw.trim_start_matches('\n').to_owned();
+    let body = body_raw
+        .replace("\r\n", "\n")
+        .trim_start_matches('\n')
+        .to_owned();
 
     Ok(MarkdownDocument {
         frontmatter,
@@ -349,28 +418,122 @@ pub fn parse_markdown_document(raw: &str) -> Result<MarkdownDocument, Frontmatte
     })
 }
 
-fn split_frontmatter(input: &str) -> Result<Option<(&str, &str)>, FrontmatterError> {
-    let Some(first_nl) = input.find('\n') else {
-        if input.trim_matches([' ', '\t']) == "---" {
+/// Replaces the body of a Store Markdown file while keeping its exact frontmatter bytes.
+///
+/// `merged_body` must use `\n` line endings. The BOM, frontmatter block, leading blank lines,
+/// line endings, and final-newline presence are copied from `raw`. Mixed line endings become
+/// CRLF when `raw` contains any `\r\n`.
+pub fn splice_markdown_body(raw: &str, merged_body: &str) -> Result<String, FrontmatterError> {
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_final_newline = raw.ends_with('\n');
+    let (prefix, leading) = if let Some((prefix, _, body)) = split_frontmatter(raw)? {
+        (prefix.to_owned(), leading_blank_lines(body).to_owned())
+    } else {
+        let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let bom = &raw[..raw.len() - without_bom.len()];
+        (bom.to_owned(), leading_blank_lines(without_bom).to_owned())
+    };
+    let mut out = String::with_capacity(raw.len().max(merged_body.len()) + 2);
+    out.push_str(&prefix);
+    out.push_str(&leading);
+
+    let content = merged_body.strip_suffix('\n').unwrap_or(merged_body);
+    let content = content.trim_start_matches(['\n', '\r']);
+    if !content.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(&content.replace('\n', eol));
+    }
+    if had_final_newline && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    Ok(out)
+}
+
+fn leading_blank_lines(body: &str) -> &str {
+    let end = body
+        .char_indices()
+        .find_map(|(idx, ch)| (ch != '\n' && ch != '\r').then_some(idx))
+        .unwrap_or(body.len());
+    &body[..end]
+}
+
+/// Retries YAML parsing for simple top-level `key: value` lines.
+///
+/// Values are parsed as YAML scalars when possible. Plain values that are not valid
+/// YAML (for example an unquoted description containing `: `) become quoted strings.
+/// Returns `None` when a line is not a simple top-level `key: value` pair.
+fn parse_lenient_frontmatter(yaml_raw: &str) -> Option<Mapping> {
+    let mut entries = Mapping::new();
+    for line in yaml_raw.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            return None;
+        }
+        let (key, value) = match trimmed.split_once(": ") {
+            Some((key, value)) => (key, value),
+            None => (trimmed.strip_suffix(':')?, ""),
+        };
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        {
+            return None;
+        }
+        let value = value.trim_start();
+        if value.is_empty() {
+            entries.insert(Value::String(key.to_owned()), Value::Null);
+            continue;
+        }
+        if value.starts_with(['|', '>']) {
+            return None;
+        }
+        let parsed_value = match serde_yaml_ng::from_str::<Value>(value) {
+            Ok(Value::Mapping(_)) if !value.starts_with('{') => Value::String(value.to_owned()),
+            Ok(parsed) => parsed,
+            Err(_) if value.starts_with(['[', '{']) => return None,
+            Err(_) => Value::String(value.to_owned()),
+        };
+        entries.insert(Value::String(key.to_owned()), parsed_value);
+    }
+    Some(entries)
+}
+
+/// Splits an optional BOM and YAML frontmatter block from `input`.
+///
+/// Returns `(prefix, yaml, body)` when frontmatter is present. `prefix` keeps the BOM (if any)
+/// plus the opening delimiter line through the closing delimiter line, including its line ending.
+fn split_frontmatter(input: &str) -> Result<Option<(&str, &str, &str)>, FrontmatterError> {
+    let without_bom = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let bom_len = input.len() - without_bom.len();
+    let Some(first_nl) = without_bom.find('\n') else {
+        if without_bom.trim_matches([' ', '\t']) == "---" {
             return Err(FrontmatterError::Unterminated);
         }
         return Ok(None);
     };
 
-    let first_line = &input[..first_nl];
+    let first_line = without_bom[..first_nl].trim_end_matches('\r');
     if first_line.trim_matches([' ', '\t']) != "---" {
         return Ok(None);
     }
 
-    let rest = &input[first_nl + 1..];
+    let rest = &without_bom[first_nl + 1..];
     let mut offset = 0usize;
     for line_with_nl in rest.split_inclusive('\n') {
         let line = line_with_nl.strip_suffix('\n').unwrap_or(line_with_nl);
-        let trimmed = line.trim_matches([' ', '\t']);
+        let trimmed = line.trim_end_matches('\r').trim_matches([' ', '\t']);
         if trimmed == "---" || trimmed == "..." {
-            let yaml_slice = &rest[..offset];
-            let body_slice = &rest[offset + line_with_nl.len()..];
-            return Ok(Some((yaml_slice, body_slice)));
+            let prefix_end = bom_len + first_nl + 1 + offset + line_with_nl.len();
+            let yaml = &rest[..offset];
+            let body = &rest[offset + line_with_nl.len()..];
+            return Ok(Some((&input[..prefix_end], yaml, body)));
         }
         offset += line_with_nl.len();
     }
@@ -407,6 +570,14 @@ pub enum FrontmatterError {
     EmptyListItem {
         /// Frontmatter key name.
         key: &'static str,
+    },
+    /// A frontmatter key had an invalid string value.
+    #[error("frontmatter key `{key}` is invalid: {reason}")]
+    InvalidFieldValue {
+        /// Frontmatter key name.
+        key: &'static str,
+        /// Validation failure reason.
+        reason: &'static str,
     },
     /// Serializing native frontmatter back to YAML failed.
     #[error("failed to serialize YAML frontmatter: {source}")]

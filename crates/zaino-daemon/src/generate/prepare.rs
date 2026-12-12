@@ -29,12 +29,24 @@ pub(super) fn prepare_run(
     options: &GenerateOptions,
 ) -> Result<PreparedRun, GenerateError> {
     let store = load_store(paths.store_root())?;
+    let role = match &options.role {
+        None => None,
+        Some(role) => Some(store.structured.resolve_role(&role.id).ok_or_else(|| {
+            GenerateError::UnknownRole {
+                role: role.id.clone(),
+                origin: role.source,
+            }
+        })?),
+    };
     let (secrets, mut warnings) = load_secrets(paths)?;
+    let claude_paths = paths.claude_paths();
     let mut plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: paths.store_root(),
         machine,
+        role,
         home_dir: paths.home_dir(),
+        claude_paths: &claude_paths,
         secrets: &secrets,
         platform: TargetPlatform::current(),
     })?;
@@ -59,7 +71,7 @@ pub(super) fn prepare_run(
         }
     }
 
-    let partial_targets = allowed_partial_json_targets(paths.home_dir());
+    let partial_targets = allowed_partial_json_targets(paths.home_dir(), &claude_paths);
     let planned_file_paths: BTreeSet<PathBuf> = plan
         .files
         .iter()

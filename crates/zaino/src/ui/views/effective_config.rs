@@ -366,17 +366,22 @@ impl EffectiveConfigView {
                         } else {
                             format!("Imported into {}", result.store_path)
                         };
-                        view.model.finish_action(message);
+                        view.model.finish_action(crate::ui::with_omitted_secrets(
+                            message,
+                            result.skipped_secret_count,
+                        ));
                         view.compute(cx);
                     }
                     Ok(Err(err)) => {
                         if let Some((kind, store_paths)) = import_confirmation(&err) {
-                            let _ = view.model.fail_import_confirmation(
+                            if !view.model.fail_import_confirmation(
                                 generation,
                                 source_path.clone(),
                                 store_paths,
                                 kind,
-                            );
+                            ) {
+                                tracing::debug!(generation, "ignored stale import confirmation");
+                            }
                         } else {
                             view.model.fail_action(err.to_string());
                         }
@@ -713,10 +718,7 @@ impl EffectiveConfigView {
     }
 
     fn render_role_control(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let label = self
-            .model
-            .role()
-            .map_or_else(|| "Default".to_owned(), |role| role.label().to_owned());
+        let label = self.model.role_label();
         let mut control = div().relative().flex_shrink_0().child(
             div()
                 .id("effective-role")
@@ -764,7 +766,7 @@ impl EffectiveConfigView {
                 .flex()
                 .flex_col()
                 .gap(px(1.0));
-            let default_active = self.model.role().is_none();
+            let default_active = self.model.is_default_active();
             popover = popover.child(role_item(
                 "effective-role-default",
                 "Default",
@@ -774,7 +776,7 @@ impl EffectiveConfigView {
             ));
             let roles = self.model.roles().to_vec();
             for (index, role) in roles.into_iter().enumerate() {
-                let active = self.model.role() == Some(&role);
+                let active = self.model.is_role_active(&role);
                 let label = role.name.clone();
                 let selected = role.clone();
                 popover = popover.child(role_item(
@@ -821,8 +823,8 @@ impl EffectiveConfigView {
                     .items_center()
                     .justify_center()
                     .gap(px(8.0));
-                if let Some(notice) = self.model.harness_notice() {
-                    column = column.child(notice_card(notice));
+                for notice in self.model.notices() {
+                    column = column.child(notice_card(notice.to_owned()));
                 }
                 column
                     .child(centered_message(
@@ -935,10 +937,7 @@ impl EffectiveConfigView {
             .flex()
             .flex_col()
             .gap(px(14.0));
-        if let Some(notice) = self.model.harness_notice() {
-            column = column.child(notice_card(notice));
-        }
-        if let Some(notice) = self.model.role_notice() {
+        for notice in self.model.notices() {
             column = column.child(notice_card(notice.to_owned()));
         }
         if self.model.pending_import().is_some() {

@@ -181,6 +181,7 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
 
     let init_out = Command::new(&daemon_bin)
         .args(["init", "--machine", "client-it"])
+        .env_remove("ZAINO_ROLE")
         .env("ZAINO_HOME", &home_dir)
         .env("ZAINO_STORE_DIR", &store_dir)
         .env("ZAINO_CONFIG_DIR", &config_dir)
@@ -211,6 +212,7 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
                 config_dir.display().to_string(),
             ),
             ("ZAINO_DATA_DIR".to_owned(), data_dir.display().to_string()),
+            ("ZAINO_ROLE".to_owned(), "Default".to_owned()),
         ],
     };
 

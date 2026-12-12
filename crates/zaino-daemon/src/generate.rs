@@ -20,6 +20,7 @@ use zaino_harness::{
 };
 
 use crate::drift::DriftError;
+use crate::identity::{ResolvedMachineRole, RoleSource};
 use crate::paths::{DaemonPaths, create_private_dir_all};
 
 use atomic_write::write_bytes_atomic;
@@ -58,9 +59,11 @@ impl fmt::Display for GenerateWarning {
 pub struct GenerateOptions {
     /// Native target paths explicitly marked for overwrite even when drifted or unmanaged.
     pub overwrite: Vec<PathBuf>,
+    /// Optional active Machine Role to generate for (`None` = `Default`).
+    pub role: Option<ResolvedMachineRole>,
 }
 
-/// Summary returned by [`run_generate`] and [`run_generate_with_options`].
+/// Summary returned by [`run_generate_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerateReport {
     /// Active Machine identity used for generation.
@@ -85,6 +88,14 @@ pub enum GenerateError {
     /// Loading Markdown or structured TOML entries from `~/.zaino` failed.
     #[error(transparent)]
     LoadStore(Box<StoreLoadError>),
+    /// The configured Machine Role has no matching `roles/<name>.toml`.
+    #[error("unknown role `{role}` from {origin}; no matching file in `roles/{role}.toml`")]
+    UnknownRole {
+        /// Configured Role identifier.
+        role: String,
+        /// Where the Role name came from.
+        origin: RoleSource,
+    },
     /// Reading the Machine-local `.env` file failed.
     #[error("failed to read local .env file `{path}`: {source}")]
     ReadDotenv {
@@ -241,15 +252,6 @@ struct PreparedRun {
     entry_errors: Vec<EntryGenerationError>,
 }
 
-/// Loads `~/.zaino` and secrets, prepares all native files, partial JSON merges, and stale-cleanup
-/// decisions before any disk write, writes outputs, and persists the state manifest.
-pub fn run_generate(
-    paths: &DaemonPaths,
-    machine: &MachineName,
-) -> Result<GenerateReport, GenerateError> {
-    run_generate_with_options(paths, machine, &GenerateOptions::default())
-}
-
 /// Loads `~/.zaino` and secrets, applies Drift/Unmanaged guards and `--overwrite` overrides,
 /// writes outputs, and persists the state manifest.
 pub fn run_generate_with_options(
@@ -259,7 +261,7 @@ pub fn run_generate_with_options(
 ) -> Result<GenerateReport, GenerateError> {
     let manifest_path = paths.state_manifest_path();
     let previous = load_manifest(&manifest_path)?;
-    let boundaries = native_cleanup_boundaries(paths.home_dir());
+    let boundaries = native_cleanup_boundaries(paths.home_dir(), &paths.claude_paths());
     let prepared = prepare_run(paths, machine, previous.as_ref(), &boundaries, options)?;
 
     let mut committed_manifest = previous.unwrap_or_else(|| StateManifest::new(machine.clone()));

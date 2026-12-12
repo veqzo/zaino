@@ -14,29 +14,52 @@ use crate::hooks::{
     push_inline_hook_warnings, record_missing_hook_vars,
 };
 use crate::json_merge::{JsonMergeError, hash_value};
-use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
+use crate::markdown::{
+    evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter, rule_native_frontmatter,
+};
 use crate::mcp::{
     McpJsonFormat, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry, mcp_to_json,
 };
+use crate::plan::{selects_hook, selects_mcp, selects_routing, selects_rule, selects_skill};
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
     Harness, HarnessGenerationError, PatchCarryover, PlannedJsonPatch, SectionCarryover,
 };
 
-pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {
-    home_dir.join(".claude")
+/// Resolved native filesystem paths for Claude Code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudePaths {
+    /// Claude Code config root (`$CLAUDE_CONFIG_DIR` or `~/.claude`).
+    pub root_dir: PathBuf,
+    /// Claude Code user JSON config (`$CLAUDE_CONFIG_DIR/.claude.json` or `~/.claude.json`).
+    pub mcp_config_path: PathBuf,
 }
 
-pub(crate) fn mcp_config_path(home_dir: &Path) -> PathBuf {
-    home_dir.join(".claude.json")
+impl ClaudePaths {
+    /// Builds Claude Code paths from an explicit config root and user JSON path.
+    pub fn new(root_dir: impl Into<PathBuf>, mcp_config_path: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+            mcp_config_path: mcp_config_path.into(),
+        }
+    }
+
+    /// Builds default Claude Code paths relative to `home_dir`.
+    pub fn from_home(home_dir: &Path) -> Self {
+        Self {
+            root_dir: home_dir.join(".claude"),
+            mcp_config_path: home_dir.join(".claude.json"),
+        }
+    }
+
+    /// Returns `<root_dir>/settings.json`.
+    pub fn settings_path(&self) -> PathBuf {
+        self.root_dir.join("settings.json")
+    }
 }
 
-pub(crate) fn settings_path(home_dir: &Path) -> PathBuf {
-    root_dir(home_dir).join("settings.json")
-}
-
-pub(crate) fn cleanup_boundaries(home_dir: &Path) -> Vec<PathBuf> {
-    let root = root_dir(home_dir);
+pub(crate) fn cleanup_boundaries(claude: &ClaudePaths) -> Vec<PathBuf> {
+    let root = &claude.root_dir;
     vec![
         root.clone(),
         root.join("rules"),
@@ -50,43 +73,42 @@ pub(crate) fn plan(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
 ) -> Result<(), HarnessGenerationError> {
-    let root = root_dir(ctx.home_dir);
+    let root = &ctx.claude_paths.root_dir;
     let md_store = &ctx.store.markdown;
     let cond_ctx = ConditionContext {
         harness: Some(Harness::Claude.as_str()),
-        role: None,
+        role: ctx.role.map(|role| role.id.as_str()),
         machine: Some(ctx.machine.as_str()),
     };
 
     if let Some(root_file) = plan_root_rules(
         Harness::Claude,
         &md_store.rules,
-        ctx.machine,
         &cond_ctx,
         root.join("CLAUDE.md"),
+        |rule| selects_rule(ctx, Harness::Claude, rule),
     )? {
         plan.files.push(root_file);
     }
 
     let rules_dir = root.join("rules");
     for rule in &md_store.rules {
-        if rule.is_root
-            || !rule
-                .doc
-                .routing
-                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
-        {
+        if rule.is_root || !selects_rule(ctx, Harness::Claude, rule) {
             continue;
         }
         let body = evaluate_body(&rule.store_path, &rule.doc.body, &cond_ctx)?;
-        let frontmatter =
-            rule.doc
-                .frontmatter
-                .without_keys(&["harnesses", "roles", "machines", "root"]);
+        let frontmatter = rule_native_frontmatter(
+            Harness::Claude,
+            &rule.doc.frontmatter,
+            rule.paths.as_deref(),
+            rule.description.as_deref(),
+            rule.native_stem(),
+            &body,
+        );
         plan.files.push(render_with_frontmatter(
             Harness::Claude,
             &rule.store_path,
-            rules_dir.join(&rule.file_name),
+            rules_dir.join(rule.native_file_name()),
             vec![rule.store_path.clone()],
             &frontmatter,
             &body,
@@ -98,21 +120,12 @@ pub(crate) fn plan(
         &md_store.skills,
         &cond_ctx,
         &root.join("skills"),
-        |skill| {
-            skill
-                .doc
-                .routing
-                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
-        },
+        |skill| selects_skill(ctx, Harness::Claude, skill),
     )?);
 
     let commands_dir = root.join("commands");
     for command in &md_store.commands {
-        if !command
-            .doc
-            .routing
-            .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
-        {
+        if !selects_routing(ctx, Harness::Claude, &command.doc.routing) {
             continue;
         }
         let body = evaluate_body(&command.store_path, &command.doc.body, &cond_ctx)?;
@@ -129,11 +142,7 @@ pub(crate) fn plan(
 
     let agents_dir = root.join("agents");
     for agent in &md_store.agents {
-        if !agent
-            .doc
-            .routing
-            .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
-        {
+        if !selects_routing(ctx, Harness::Claude, &agent.doc.routing) {
             continue;
         }
         let body = evaluate_body(&agent.store_path, &agent.doc.body, &cond_ctx)?;
@@ -160,11 +169,7 @@ fn plan_mcp(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
     let mut failed_servers = BTreeMap::new();
 
     for server in &ctx.store.structured.mcp_servers {
-        if !server.enabled
-            || !server
-                .routing
-                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
-        {
+        if !selects_mcp(ctx, Harness::Claude, server) {
             continue;
         }
         match expand_mcp_entry(
@@ -195,7 +200,7 @@ fn plan_mcp(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
         }
     }
 
-    let target = mcp_config_path(ctx.home_dir);
+    let target = ctx.claude_paths.mcp_config_path.clone();
     if !servers.is_empty() || !failed_servers.is_empty() {
         let mut sections = BTreeMap::new();
         if !servers.is_empty() {
@@ -235,7 +240,7 @@ fn plan_settings_json(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
 ) -> Result<(), HarnessGenerationError> {
-    let target = settings_path(ctx.home_dir);
+    let target = ctx.claude_paths.settings_path();
     let resolved_settings = ctx
         .store
         .structured
@@ -255,18 +260,29 @@ fn plan_settings_json(
         },
     };
 
-    if let Some(policy_id) = resolved_settings
-        .as_ref()
-        .and_then(|s| s.default_policy.as_ref())
-    {
+    let policy_selection = ctx
+        .role
+        .and_then(|role| {
+            role.policy
+                .as_ref()
+                .map(|policy| (policy, role.store_path.clone()))
+        })
+        .or_else(|| {
+            resolved_settings
+                .as_ref()
+                .and_then(|s| s.default_policy.as_ref())
+                .map(|policy| (policy, "settings.toml".to_owned()))
+        });
+    if let Some((policy_id, source_store_path)) = policy_selection {
         let policy = ctx
             .store
             .structured
             .resolve_policy(policy_id)
             .ok_or_else(|| HarnessGenerationError::UnknownDefaultPolicy {
                 policy: policy_id.clone(),
+                store_path: source_store_path.clone(),
             })?;
-        let mut policy_sources = vec!["settings.toml".to_owned()];
+        let mut policy_sources = vec![source_store_path];
         if let Some(path) = &policy.store_path {
             policy_sources.push(path.clone());
         }
@@ -459,11 +475,7 @@ fn plan_claude_hooks(
     let mut failed_hooks = BTreeMap::new();
 
     for hook in &ctx.store.structured.hooks {
-        if !hook.enabled
-            || !hook
-                .routing
-                .matches_default_generate(Harness::Claude.as_str(), ctx.machine)
-        {
+        if !selects_hook(ctx, Harness::Claude, hook) {
             continue;
         }
         if is_legacy_sync_hook(hook) {

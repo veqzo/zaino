@@ -15,7 +15,8 @@ use zaino_protocol::{
 };
 
 use crate::identity::{
-    load_local_settings, load_preferences, save_local_settings, save_preferences,
+    load_local_settings, load_preferences, resolve_machine_role, save_local_settings,
+    save_preferences,
 };
 use crate::status::{
     ConfigCategory, EffectiveConfigReport, EffectiveConfigRequest, ItemSource, LiveMcpProber,
@@ -108,6 +109,7 @@ pub(super) async fn handle_effective_compute(
 ) -> Result<Value, JsonRpcError> {
     let parsed: EffectiveComputeParams = parse_required_params(params)?;
     let paths = state.paths.clone();
+    let env_role = state.env_role.clone();
     let result = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
         let dir = PathBuf::from(&parsed.dir);
@@ -115,6 +117,8 @@ pub(super) async fn handle_effective_compute(
             HarnessKind::Claude => Harness::Claude,
             HarnessKind::Agy => Harness::Agy,
         };
+        let machine_role = resolve_machine_role(&paths, env_role.as_deref())
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         let prober = LiveMcpProber;
         let report = evaluate_effective_config(
             &paths,
@@ -123,6 +127,7 @@ pub(super) async fn handle_effective_compute(
                 dir: &dir,
                 harness,
                 role: parsed.role.as_deref(),
+                machine_role: machine_role.as_ref(),
                 probe_project_mcp: parsed.probe_project_mcp,
             },
             &prober,
@@ -311,9 +316,10 @@ pub(super) async fn handle_sync_run(
     reject_unexpected_params(params)?;
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
+    let env_role = state.env_role.clone();
     let (result, status) = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
-        let res = run_sync_rpc(&paths, &machine).map_err(|err| match err {
+        let res = run_sync_rpc(&paths, &machine, env_role.as_deref()).map_err(|err| match err {
             SyncError::RebaseConflict(conflict) => {
                 let files: Vec<String> = conflict
                     .files
@@ -394,10 +400,20 @@ pub(super) async fn handle_settings_update(
                         .map_err(|err| JsonRpcError::invalid_params(err.to_string()))?,
                 ),
                 Some(None) => None,
-                None => existing_local.and_then(|s| s.remote),
+                None => existing_local
+                    .as_ref()
+                    .and_then(|settings| settings.remote.clone()),
             };
-            save_local_settings(&paths, &LocalSettings { machine, remote })
-                .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+            let role = existing_local.and_then(|settings| settings.role);
+            save_local_settings(
+                &paths,
+                &LocalSettings {
+                    machine,
+                    remote,
+                    role,
+                },
+            )
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         }
 
         if let Some(roots) = parsed.search_roots {

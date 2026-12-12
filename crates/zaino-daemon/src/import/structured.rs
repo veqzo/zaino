@@ -7,6 +7,7 @@ mod settings;
 
 use std::path::Path;
 
+use serde_json::Value;
 use zaino_harness::Harness;
 
 use self::hooks::import_agy_hooks_str;
@@ -18,17 +19,29 @@ use self::settings::{
 use super::markdown::read_optional_utf8;
 use super::{ImportError, ImportReport, ImportSource, OverwriteMode, SecretPrompter};
 
+/// Parses a native JSON config file. Empty or whitespace-only input has no entries.
+pub(super) fn parse_json_config(path: &Path, raw: &str) -> Result<Value, ImportError> {
+    if raw.trim().is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    serde_json::from_str(raw).map_err(|source| ImportError::ParseJson {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 pub(super) fn import_all_structured(
     home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    import_all_mcp(home_dir, store_root, overwrite, prompter, report)?;
+    import_all_mcp(home_dir, claude, store_root, overwrite, prompter, report)?;
 
     let mut settings_file = load_existing_settings(store_root)?;
-    let claude_settings_path = home_dir.join(".claude").join("settings.json");
+    let claude_settings_path = claude.settings_path();
     if let Some(raw) = read_optional_utf8(&claude_settings_path)? {
         import_claude_settings_value(
             &claude_settings_path,

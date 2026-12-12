@@ -162,6 +162,7 @@ pub struct EffectiveModel {
     harness: HarnessKind,
     roles: Vec<RoleChoice>,
     role: Option<RoleChoice>,
+    explicit_default: bool,
     suggestions: Vec<SuggestedDirectory>,
     suggestion_index: Option<usize>,
     suggest_open: bool,
@@ -187,6 +188,7 @@ impl EffectiveModel {
             harness: HarnessKind::Claude,
             roles: Vec::new(),
             role: None,
+            explicit_default: false,
             suggestions: Vec::new(),
             suggestion_index: None,
             suggest_open: false,
@@ -233,22 +235,82 @@ impl EffectiveModel {
         true
     }
 
-    /// Changes the previewed Role (`None` = `Default`) and invalidates the previous result.
+    /// Changes the selection (`None` = explicit `Default`, not the Machine Role) and invalidates
+    /// the previous result.
     ///
     /// Returns `true` when the selection changed.
     pub fn set_role(&mut self, role: Option<RoleChoice>) -> bool {
-        if role == self.role {
+        let explicit_default = role.is_none();
+        if role == self.role && explicit_default == self.explicit_default {
             return false;
         }
         self.role = role;
+        self.explicit_default = explicit_default;
         self.invalidate();
         true
     }
 
-    /// Current previewed Role (`None` = `Default`).
+    /// Current explicitly previewed Role (`None` when no Role is selected or `Default` is selected).
+    #[cfg(test)]
     #[must_use]
     pub fn role(&self) -> Option<&RoleChoice> {
         self.role.as_ref()
+    }
+
+    /// Whether the user explicitly selected the shared `Default` config.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn explicit_default(&self) -> bool {
+        self.explicit_default
+    }
+
+    /// Label shown on the Role picker.
+    ///
+    /// With no explicit selection the label names the Machine Role that the Daemon resolved.
+    #[must_use]
+    pub fn role_label(&self) -> String {
+        if let Some(role) = &self.role {
+            return role.label().to_owned();
+        }
+        if !self.explicit_default
+            && let Some(role_id) = self
+                .result
+                .as_ref()
+                .and_then(|result| result.role_id.as_deref())
+        {
+            return format!("Machine Role: {role_id}");
+        }
+        "Default".to_owned()
+    }
+
+    /// Whether the `Default` picker row is active.
+    #[must_use]
+    pub fn is_default_active(&self) -> bool {
+        if self.explicit_default {
+            return true;
+        }
+        self.role.is_none()
+            && self
+                .result
+                .as_ref()
+                .and_then(|result| result.role_id.as_deref())
+                .is_none()
+    }
+
+    /// Whether `role` is the active picker row.
+    ///
+    /// Without an explicit selection the Machine Role row is active.
+    #[must_use]
+    pub fn is_role_active(&self, role: &RoleChoice) -> bool {
+        if let Some(selected) = &self.role {
+            return selected.id == role.id;
+        }
+        !self.explicit_default
+            && self
+                .result
+                .as_ref()
+                .and_then(|result| result.role_id.as_deref())
+                == Some(role.id.as_str())
     }
 
     /// Roles available in the dropdown, sorted by display name.
@@ -307,7 +369,11 @@ impl EffectiveModel {
         Some(EffectiveComputeParams {
             dir: dir.to_owned(),
             harness: self.harness,
-            role: self.role.as_ref().map(|role| role.id.clone()),
+            role: if self.explicit_default {
+                Some("Default".to_owned())
+            } else {
+                self.role.as_ref().map(|role| role.id.clone())
+            },
             probe_project_mcp: false,
         })
     }
@@ -367,25 +433,14 @@ impl EffectiveModel {
         }
     }
 
-    /// Notice shown when the selected Harness is not installed on this Machine.
-    #[must_use]
-    pub fn harness_notice(&self) -> Option<String> {
-        let result = self.result.as_ref()?;
-        (!result.harness_installed).then(|| {
-            format!(
-                "{} is not installed on this Machine. This is what it would load.",
-                harness_label(self.harness)
-            )
-        })
-    }
-
-    /// Notice shown while previewing a Role.
-    #[must_use]
-    pub fn role_notice(&self) -> Option<&'static str> {
-        self.result.as_ref()?;
-        self.role.as_ref().map(|_| {
-            "Preview. Today the Default loads. From Phase 2, Sessions with this Role load this."
-        })
+    /// Server notices shown above the summary.
+    ///
+    /// The Daemon owns the notice text (the Harness-not-installed notice and the Role preview
+    /// notice), so the Client never invents one.
+    pub fn notices(&self) -> impl Iterator<Item = &str> {
+        self.result
+            .iter()
+            .flat_map(|result| result.warnings.iter().map(String::as_str))
     }
 
     /// `At start` rows.
@@ -1345,6 +1400,9 @@ mod tests {
         let mut computed = result("/home/me/missing", Vec::new());
         computed.directory_issue = Some("directory does not exist".to_owned());
         computed.harness_installed = false;
+        computed.warnings = vec![
+            "Claude Code is not installed on this Machine. This is what it would load.".to_owned(),
+        ];
         assert!(model.apply_compute(generation, computed));
 
         assert_eq!(
@@ -1352,32 +1410,97 @@ mod tests {
             EffectiveState::DirectoryIssue("directory does not exist".to_owned())
         );
         assert_eq!(
-            model.harness_notice().as_deref(),
-            Some("Claude Code is not installed on this Machine. This is what it would load.")
+            model.notices().collect::<Vec<_>>(),
+            vec!["Claude Code is not installed on this Machine. This is what it would load."]
         );
     }
 
     #[test]
-    fn role_notice_appears_only_while_previewing_a_role() {
+    fn notices_come_from_the_server_result() {
         let mut model = EffectiveModel::new();
         model.set_dir("/home/me/site");
         let generation = model.generation();
         let mut computed = result("/home/me/site", Vec::new());
-        computed.role_id = Some("reviewer".to_owned());
-        computed.role_name = Some("Reviewer".to_owned());
+        computed.warnings = vec![
+            "Preview. Today the Machine Role `planner` loads. From Phase 2, Sessions with this Role load this."
+                .to_owned(),
+        ];
         assert!(model.apply_compute(generation, computed));
-        assert!(model.role_notice().is_none());
 
-        model.set_role(Some(RoleChoice {
-            id: "reviewer".to_owned(),
-            name: "Reviewer".to_owned(),
-        }));
+        assert!(
+            model
+                .notices()
+                .any(|notice| notice.contains("Machine Role `planner`"))
+        );
+        assert!(
+            !model
+                .notices()
+                .any(|notice| notice.contains("Today the Default loads")),
+            "the Client must not invent a preview notice"
+        );
+    }
+
+    #[test]
+    fn machine_role_is_labelled_from_the_result() {
+        let mut model = EffectiveModel::new();
+        model.set_dir("/home/me/site");
+        assert_eq!(model.role_label(), "Default");
+        assert!(model.is_default_active());
+
         let generation = model.generation();
         let mut computed = result("/home/me/site", Vec::new());
-        computed.role_id = Some("reviewer".to_owned());
-        computed.role_name = Some("Reviewer".to_owned());
+        computed.role_id = Some("planner".to_owned());
+        computed.role_name = Some("Planner".to_owned());
         assert!(model.apply_compute(generation, computed));
-        assert!(model.role_notice().is_some());
+
+        assert!(!model.explicit_default());
+        assert_eq!(model.role_label(), "Machine Role: planner");
+        assert!(!model.is_default_active());
+    }
+
+    #[test]
+    fn previewing_default_under_a_machine_role_sends_the_explicit_default() {
+        let mut model = EffectiveModel::new();
+        model.set_dir("/home/me/site");
+        let generation = model.generation();
+        let mut computed = result("/home/me/site", Vec::new());
+        computed.role_id = Some("planner".to_owned());
+        computed.role_name = Some("Planner".to_owned());
+        assert!(model.apply_compute(generation, computed));
+        assert_eq!(model.role_label(), "Machine Role: planner");
+
+        assert!(model.set_role(None));
+        assert!(model.explicit_default());
+        assert_eq!(model.role_label(), "Default");
+        let params = model.begin_compute().expect("params");
+        assert_eq!(params.role.as_deref(), Some("Default"));
+    }
+
+    #[test]
+    fn the_machine_role_row_is_active_without_an_explicit_selection() {
+        let mut model = EffectiveModel::new();
+        model.set_dir("/home/me/site");
+        let planner = RoleChoice {
+            id: "planner".to_owned(),
+            name: "Planner".to_owned(),
+        };
+        let reviewer = RoleChoice {
+            id: "reviewer".to_owned(),
+            name: "Reviewer".to_owned(),
+        };
+
+        let generation = model.generation();
+        let mut computed = result("/home/me/site", Vec::new());
+        computed.role_id = Some("planner".to_owned());
+        computed.role_name = Some("Planner".to_owned());
+        assert!(model.apply_compute(generation, computed));
+
+        assert!(model.is_role_active(&planner));
+        assert!(!model.is_role_active(&reviewer));
+
+        assert!(model.set_role(Some(reviewer.clone())));
+        assert!(!model.is_role_active(&planner));
+        assert!(model.is_role_active(&reviewer));
     }
 
     #[test]
@@ -1489,6 +1612,7 @@ mod tests {
         mock.set_import_result(zaino_protocol::ConfigImportFileResult {
             store_path: "rules/notes.md".to_owned(),
             bytes_written: 12,
+            skipped_secret_count: 0,
         });
         let row = unmanaged_row(
             "notes",

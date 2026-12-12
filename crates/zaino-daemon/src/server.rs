@@ -24,6 +24,7 @@ use zaino_protocol::{
     MAX_FRAME_SIZE_BYTES, RequestId, resolve_bind_addr as resolve_shared_bind_addr,
 };
 
+use crate::identity::{MachineIdentityError, read_env_role};
 use crate::paths::DaemonPaths;
 
 use auth::AuthToken;
@@ -79,6 +80,9 @@ pub enum ServerError {
     /// Failed to initialize the Tokio runtime.
     #[error("failed to start async runtime: {0}")]
     Runtime(#[source] std::io::Error),
+    /// Failed to read `ZAINO_ROLE` at startup.
+    #[error("failed to read ZAINO_ROLE: {0}")]
+    EnvRole(#[from] MachineIdentityError),
 }
 
 /// Configuration for [`start_server`].
@@ -88,6 +92,8 @@ pub struct ServeConfig {
     pub paths: DaemonPaths,
     /// Socket address to bind (`127.0.0.1:7432` by default, or `:0` in tests).
     pub bind_addr: SocketAddr,
+    /// `ZAINO_ROLE` value read once at startup.
+    pub env_role: Option<String>,
     /// Cancellation token used to trigger graceful shutdown.
     pub shutdown: CancellationToken,
 }
@@ -155,6 +161,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
     let (notif_tx, _) = broadcast::channel::<JsonRpcNotification>(NOTIFICATION_CHANNEL_CAPACITY);
     let state = ServerState {
         paths: config.paths.clone(),
+        env_role: config.env_role.clone(),
         notifications: notif_tx.clone(),
         shutdown: config.shutdown.clone(),
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -237,9 +244,11 @@ pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), Server
 
     runtime.block_on(async move {
         let shutdown = CancellationToken::new();
+        let env_role = read_env_role()?;
         let handle = start_server(ServeConfig {
             paths,
             bind_addr,
+            env_role,
             shutdown: shutdown.clone(),
         })
         .await?;

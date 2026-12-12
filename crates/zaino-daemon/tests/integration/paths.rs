@@ -46,6 +46,7 @@ fn explicit_store_config_and_data_overrides_apply() {
         store_dir: Some(store.clone()),
         config_dir: Some(config.clone()),
         data_dir: Some(data.clone()),
+        ..PathOverrides::default()
     };
 
     let paths = DaemonPaths::resolve(&overrides).expect("resolve custom paths");
@@ -78,6 +79,7 @@ fn local_state_inside_store_is_rejected() {
         store_dir: Some(store.clone()),
         config_dir: Some(store.join("nested")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     };
     let err = DaemonPaths::resolve(&config_inside).expect_err("config inside store must fail");
     assert!(matches!(err, DaemonPathError::LocalStateInsideStore { .. }));
@@ -87,6 +89,7 @@ fn local_state_inside_store_is_rejected() {
         store_dir: Some(store.clone()),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(store.join("sub").join("..")),
+        ..PathOverrides::default()
     };
     let err = DaemonPaths::resolve(&data_equal_via_dotdot).expect_err("data == store must fail");
     assert!(matches!(err, DaemonPathError::LocalStateInsideStore { .. }));
@@ -100,6 +103,7 @@ fn local_state_inside_store_is_rejected() {
             store_dir: Some(upper_store),
             config_dir: Some(lower_config),
             data_dir: Some(tmp.path().join("data")),
+            ..PathOverrides::default()
         };
         let err = DaemonPaths::resolve(&case_conflict)
             .expect_err("case-insensitive config inside store must fail on Windows");
@@ -148,6 +152,7 @@ fn symlinked_local_state_inside_store_is_rejected() {
         store_dir: Some(store.clone()),
         config_dir: Some(config_link.clone()),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     })
     .expect_err("symlinked config dir resolving inside store must fail");
     assert!(matches!(
@@ -160,6 +165,7 @@ fn symlinked_local_state_inside_store_is_rejected() {
         store_dir: Some(store.clone()),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(config_link.join("future-child")),
+        ..PathOverrides::default()
     })
     .expect_err("non-existent data dir under symlink into store must fail");
     assert!(matches!(
@@ -176,6 +182,7 @@ fn symlinked_local_state_inside_store_is_rejected() {
         store_dir: Some(store),
         config_dir: Some(outside_link),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     })
     .expect("symlink resolving outside store must succeed");
 }
@@ -235,6 +242,7 @@ fn circular_link_in_local_state_propagates_canonicalize_error() {
         store_dir: Some(store),
         config_dir: Some(loop_first.clone()),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     });
 
     remove_loop_link_pair(&loop_first, &loop_second).expect("remove circular directory links");
@@ -244,4 +252,166 @@ fn circular_link_in_local_state_propagates_canonicalize_error() {
         err,
         DaemonPathError::CanonicalizePath { ref path, .. } if path == &loop_first
     ));
+}
+
+#[test]
+fn zaino_home_ignores_claude_config_dir() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&cc).expect("create cc");
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .env_remove("ZAINO_STORE_DIR")
+            .env_remove("ZAINO_MACHINE")
+            .env_remove("ZAINO_ROLE")
+            .env("ZAINO_HOME", &home)
+            .env("ZAINO_CONFIG_DIR", tmp.path().join("config"))
+            .env("ZAINO_DATA_DIR", tmp.path().join("data"))
+            .env("CLAUDE_CONFIG_DIR", &cc)
+            .args(args)
+            .output()
+            .expect("run zaino-daemon")
+    };
+
+    let init_out = run(&["init", "--machine", "workstation"]);
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    std::fs::write(
+        home.join(".zaino/rules/root.md"),
+        "---\nroot: true\n---\n\nHi\n",
+    )
+    .expect("write root rule");
+
+    let gen_out = run(&["generate"]);
+    assert!(
+        gen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    assert!(home.join(".claude/CLAUDE.md").is_file());
+    assert!(!cc.join("CLAUDE.md").exists());
+}
+
+#[test]
+fn relative_claude_config_dir_fails_naming_variable() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let err = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(tmp.path().to_path_buf()),
+        store_dir: Some(tmp.path().join("store")),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        claude_config_dir: Some(std::path::PathBuf::from("relative/cc")),
+    })
+    .expect_err("relative CLAUDE_CONFIG_DIR must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("CLAUDE_CONFIG_DIR"), "error: {msg}");
+    assert!(msg.contains("absolute"), "error: {msg}");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+        .env_remove("ZAINO_HOME")
+        .env_remove("ZAINO_STORE_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("HOME", tmp.path())
+        .env("CLAUDE_CONFIG_DIR", "relative/cc")
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run zaino-daemon");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("CLAUDE_CONFIG_DIR"), "stderr: {stderr}");
+}
+
+// On Windows the `directories` crate ignores `HOME` (Known Folder API), so `ZAINO_HOME`-free
+// sandboxing via `HOME` is only isolated on Unix.
+#[cfg(unix)]
+#[test]
+fn empty_claude_config_dir_falls_back_to_home_dot_claude() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("create home");
+
+    let resolved = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.clone()),
+        store_dir: Some(tmp.path().join("store")),
+        config_dir: Some(tmp.path().join("config")),
+        data_dir: Some(tmp.path().join("data")),
+        claude_config_dir: Some(std::path::PathBuf::from("")),
+    })
+    .expect("empty CLAUDE_CONFIG_DIR must fall back");
+    assert_eq!(resolved.claude_root(), home.join(".claude"));
+    assert_eq!(resolved.claude_json_path(), home.join(".claude.json"));
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .env_remove("ZAINO_HOME")
+            .env_remove("ZAINO_STORE_DIR")
+            .env_remove("ZAINO_CONFIG_DIR")
+            .env_remove("ZAINO_DATA_DIR")
+            .env_remove("ZAINO_MACHINE")
+            .env_remove("ZAINO_ROLE")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env("HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", "")
+            .args(args)
+            .output()
+            .expect("run zaino-daemon")
+    };
+
+    let init_out = run(&["init", "--machine", "workstation"]);
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    std::fs::write(
+        home.join(".zaino/rules/root.md"),
+        "---\nroot: true\n---\n\nHi\n",
+    )
+    .expect("write root rule");
+
+    let gen_out = run(&["generate"]);
+    assert!(
+        gen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    assert!(home.join(".claude/CLAUDE.md").is_file());
+}
+
+#[test]
+fn too_wide_claude_config_dir_is_rejected() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let fs_root = home
+        .ancestors()
+        .last()
+        .expect("filesystem root")
+        .to_path_buf();
+    let home_parent = home.parent().expect("home parent").to_path_buf();
+    let home_via_dotdot = home.join("sub").join("..");
+
+    for bad_dir in [fs_root, home.clone(), home_parent, home_via_dotdot] {
+        let err = DaemonPaths::resolve(&PathOverrides {
+            home_dir: Some(home.clone()),
+            store_dir: Some(tmp.path().join("store")),
+            config_dir: Some(tmp.path().join("config")),
+            data_dir: Some(tmp.path().join("data")),
+            claude_config_dir: Some(bad_dir.clone()),
+        })
+        .expect_err("too-wide CLAUDE_CONFIG_DIR must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CLAUDE_CONFIG_DIR"),
+            "error for {} missing CLAUDE_CONFIG_DIR: {msg}",
+            bad_dir.display()
+        );
+    }
 }

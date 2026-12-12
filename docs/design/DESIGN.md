@@ -678,7 +678,7 @@ Column 600, cards as in §4.9, in this order:
 | Editor | preset VS Code / Cursor / Zed / Custom, local template (§10.6) | Client settings for each device |
 | Motion | "Reduce motion" switch (§5.1) | Client settings for each device |
 
-Daemon local settings are never synced. `zaino-daemon init --machine <name> --remote <url>` sets the same values without a Client.
+Daemon local settings are never synced. `zaino-daemon init --machine <name> --remote <url>` sets the same values without a Client. The Machine Role is CLI-only: `init --role <name>` sets it, and the Client settings have no Role field.
 
 ### 15.5 Structure
 `src/ui/views/{skill_packages.rs, settings.rs}`, `src/ui/shell/sync_row.rs`, `src/model/{packages.rs, sync.rs}`. Done means: every state of 15.2 and 15.3 is reproducible with mock data.

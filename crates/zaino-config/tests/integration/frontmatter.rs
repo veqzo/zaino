@@ -1,5 +1,6 @@
 use zaino_config::{
     FrontmatterError, MachineName, estimate_tokens, extract_first_h1, parse_markdown_document,
+    splice_markdown_body,
 };
 
 #[test]
@@ -113,6 +114,52 @@ fn empty_routing_list_matches_nothing_and_omits_empty_frontmatter_on_render() {
 }
 
 #[test]
+fn splice_markdown_body_keeps_frontmatter_bytes_and_leading_blank_lines() {
+    let raw = "\
+---
+# keep this comment
+harnesses: [claude] # flow style survives
+---
+
+# Old
+Body.
+";
+    let spliced = splice_markdown_body(raw, "# New\nBody.\n").expect("splice body");
+    assert_eq!(
+        spliced,
+        "\
+---
+# keep this comment
+harnesses: [claude] # flow style survives
+---
+
+# New
+Body.
+"
+    );
+}
+
+#[test]
+fn splice_markdown_body_keeps_bom_and_frontmatter_bytes() {
+    let raw = "\u{feff}---\nharnesses: [claude]\n---\n\n# Old\nBody.\n";
+    let spliced = splice_markdown_body(raw, "# New\nBody.\n").expect("splice BOM body");
+    assert_eq!(
+        spliced,
+        "\u{feff}---\nharnesses: [claude]\n---\n\n# New\nBody.\n"
+    );
+}
+
+#[test]
+fn splice_markdown_body_keeps_crlf_and_missing_final_newline() {
+    let raw = "---\r\nharnesses: [claude]\r\n---\r\n\r\n# Old\r\nBody.";
+    let spliced = splice_markdown_body(raw, "# New\nBody.\n").expect("splice CRLF body");
+    assert_eq!(
+        spliced,
+        "---\r\nharnesses: [claude]\r\n---\r\n\r\n# New\r\nBody."
+    );
+}
+
+#[test]
 fn rejects_invalid_frontmatter_errors() {
     assert!(matches!(
         parse_markdown_document("---\nname: test\n# missing close"),
@@ -137,6 +184,45 @@ fn rejects_invalid_frontmatter_errors() {
         parse_markdown_document("---\nmachines: [\"  \"]\n---\n"),
         Err(FrontmatterError::EmptyListItem { key: "machines" })
     ));
+}
+
+#[test]
+fn leniently_parses_unquoted_colon_in_simple_value() {
+    let raw = "\
+---
+name: open-source
+description: Prepare a repo for public launch: write or update the README.
+disable-model-invocation: true
+---
+
+# Open Source
+";
+    let doc = parse_markdown_document(raw).expect("parse lenient frontmatter");
+    assert_eq!(
+        doc.frontmatter
+            .get_string("description")
+            .expect("description"),
+        Some("Prepare a repo for public launch: write or update the README.".to_owned())
+    );
+    assert_eq!(
+        doc.frontmatter
+            .get_bool("disable-model-invocation")
+            .expect("bool field"),
+        Some(true)
+    );
+
+    let rendered = doc
+        .frontmatter
+        .render_markdown(&doc.body)
+        .expect("render frontmatter");
+    let reparsed = parse_markdown_document(&rendered).expect("reparse rendered frontmatter");
+    assert_eq!(
+        reparsed
+            .frontmatter
+            .get_string("description")
+            .expect("description"),
+        Some("Prepare a repo for public launch: write or update the README.".to_owned())
+    );
 }
 
 #[test]

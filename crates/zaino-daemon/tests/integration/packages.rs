@@ -4,7 +4,10 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 use zaino_config::PackageManifest;
-use zaino_daemon::{ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_STORE_DIR};
+use zaino_daemon::{
+    ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_ROLE,
+    ENV_STORE_DIR,
+};
 
 fn daemon_cmd(home: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
@@ -13,6 +16,8 @@ fn daemon_cmd(home: &TempDir) -> Command {
         .env_remove(ENV_CONFIG_DIR)
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
+        .env_remove(ENV_ROLE)
+        .env_remove(ENV_CLAUDE_CONFIG_DIR)
         .env(ENV_HOME, home.path())
         .env(ENV_CONFIG_DIR, home.path().join("config"))
         .env(ENV_DATA_DIR, home.path().join("data"));

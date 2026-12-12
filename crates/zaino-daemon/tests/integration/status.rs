@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 use zaino_config::{MachineName, StateManifest, estimate_tokens, init_store};
 use zaino_daemon::{
-    ConfigCategory, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
-    ENV_STORE_DIR, EffectiveConfigRequest, ItemSource, LoadTiming, McpProbeTarget, McpProber,
-    PathOverrides, StatusError, TokenEstimate, evaluate_effective_config, format_effective_config,
-    run_generate,
+    ConfigCategory, DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME,
+    ENV_MACHINE, ENV_ROLE, ENV_STORE_DIR, EffectiveConfigRequest, GenerateOptions, ItemSource,
+    LoadTiming, McpProbeTarget, McpProber, PathOverrides, StatusError, TokenEstimate,
+    evaluate_effective_config, format_effective_config, run_generate_with_options,
 };
 use zaino_harness::Harness;
 
@@ -48,6 +48,7 @@ fn test_paths(tmp: &TempDir) -> DaemonPaths {
         store_dir: Some(tmp.path().join(".zaino")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     })
     .expect("resolve test paths")
 }
@@ -59,6 +60,8 @@ fn daemon_cmd(tmp: &TempDir) -> Command {
         .env_remove(ENV_CONFIG_DIR)
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
+        .env_remove(ENV_ROLE)
+        .env_remove(ENV_CLAUDE_CONFIG_DIR)
         .env(ENV_HOME, tmp.path())
         .env(ENV_CONFIG_DIR, tmp.path().join("config"))
         .env(ENV_DATA_DIR, tmp.path().join("data"));
@@ -159,6 +162,7 @@ exclude_mcp = ["blocked-mcp"]
             dir: &work_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -200,6 +204,7 @@ exclude_mcp = ["blocked-mcp"]
             dir: &work_dir,
             harness: Harness::Claude,
             role: Some("reviewer"),
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -289,6 +294,7 @@ fn mcp_probing_caches_outside_store_and_handles_unreachable_servers() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -324,6 +330,7 @@ fn mcp_probing_caches_outside_store_and_handles_unreachable_servers() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -396,6 +403,7 @@ fn claude_project_discovery_resolves_at_imports_and_flags_home_leak() {
             dir: &sub_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -472,7 +480,8 @@ fn claude_home_leak_excludes_manifest_managed_files() {
     )
     .expect("write store skill");
 
-    run_generate(&paths, &machine).expect("generate native files");
+    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect("generate native files");
 
     let manifest_raw =
         fs::read_to_string(paths.state_manifest_path()).expect("read state manifest");
@@ -486,6 +495,7 @@ fn claude_home_leak_excludes_manifest_managed_files() {
             dir: paths.home_dir(),
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -555,6 +565,7 @@ fn unknown_policy_reports_error_naming_policy() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: Some("broken"),
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -614,6 +625,7 @@ fn agy_project_discovery_stops_at_git_root_and_ignores_mcp_json() {
             dir: &sub,
             harness: Harness::Agy,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -671,7 +683,8 @@ fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
     .expect("write store mcp");
 
     // Generate native files + manifest, then hand-edit managed.md to create Drift and add an Unmanaged rule
-    run_generate(&paths, &machine).expect("generate native files");
+    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect("generate native files");
     let native_managed = paths
         .home_dir()
         .join(".claude")
@@ -715,6 +728,7 @@ fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
             dir: &proj_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: true,
         },
         &prober,
@@ -772,6 +786,7 @@ fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
             dir: &missing_dir,
             harness: Harness::Agy,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -807,6 +822,63 @@ fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
     assert!(text.contains("Directory unavailable:"));
     assert!(text.contains("AT START"));
     assert!(text.contains("ON DEMAND"));
+}
+
+#[test]
+fn project_skill_override_uses_the_native_directory_name() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    let store_root = paths.store_root();
+    init_store(store_root).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    // Store directory name differs from the native name recorded in frontmatter.
+    let store_skill_dir = store_root.as_path().join("skills").join("shared-skill-agy");
+    fs::create_dir_all(&store_skill_dir).expect("create store skill dir");
+    fs::write(
+        store_skill_dir.join("SKILL.md"),
+        "---\nname: shared-skill\nharnesses: [claude]\nnative_name: shared-skill\n---\n\n# Variant\n",
+    )
+    .expect("write store skill");
+
+    let proj_dir = tmp.path().join("proj");
+    let project_skill_dir = proj_dir.join(".claude").join("skills").join("shared-skill");
+    fs::create_dir_all(&project_skill_dir).expect("create project skill dir");
+    fs::write(
+        project_skill_dir.join("SKILL.md"),
+        "---\ndescription: Project override.\n---\n\nProject body.\n",
+    )
+    .expect("write project skill");
+
+    let prober = FakeMcpProber::new(BTreeMap::new());
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &proj_dir,
+            harness: Harness::Claude,
+            role: None,
+            machine_role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate effective config");
+
+    assert!(
+        report.at_start_rows.iter().any(|row| {
+            row.name == "shared-skill"
+                && matches!(
+                    row.source,
+                    ItemSource::Zaino {
+                        overridden_by_project: true,
+                        ..
+                    }
+                )
+        }),
+        "Store skill must be marked overridden by the project skill with its native name: {:?}",
+        report.at_start_rows
+    );
 }
 
 #[test]
@@ -979,4 +1051,163 @@ fn probe_fixture_command<'a>(unix: &'a str, windows: &'a str) -> (&'static str, 
     } else {
         ("sh", vec!["-c", unix])
     }
+}
+
+// On Windows the `directories` crate ignores `HOME` (Known Folder API), so `ZAINO_HOME`-free
+// sandboxing via `HOME` is only isolated on Unix.
+#[cfg(unix)]
+#[test]
+fn status_and_drift_honor_claude_config_dir_without_zaino_home() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(&proj).expect("create proj");
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .env_remove(ENV_HOME)
+            .env_remove(ENV_STORE_DIR)
+            .env_remove(ENV_CONFIG_DIR)
+            .env_remove(ENV_DATA_DIR)
+            .env_remove(ENV_MACHINE)
+            .env_remove(ENV_ROLE)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env("HOME", &home)
+            .env(ENV_CLAUDE_CONFIG_DIR, &cc)
+            .args(args)
+            .output()
+            .expect("run zaino-daemon")
+    };
+
+    let init_out = run(&["init", "--machine", "workstation"]);
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let store = home.join(".zaino");
+    fs::write(
+        store.join("rules/root.md"),
+        "---\nroot: true\n---\n\nRoot.\n",
+    )
+    .expect("write root rule");
+    fs::write(
+        store.join("mcp/context7.toml"),
+        "command = \"npx\"\nargs = [\"-y\", \"@upstash/context7-mcp\"]\n",
+    )
+    .expect("write mcp");
+
+    let gen_out = run(&["generate"]);
+    assert!(
+        gen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+
+    let proj_str = proj.display().to_string();
+    let status_out = run(&["status", &proj_str, "--harness", "claude"]);
+    assert!(
+        status_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let stdout = stdout_text(&status_out);
+    assert!(
+        stdout.contains(&cc.join("CLAUDE.md").display().to_string()),
+        "missing cc/CLAUDE.md in status:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&cc.join(".claude.json").display().to_string()),
+        "missing cc/.claude.json in status:\n{stdout}"
+    );
+
+    // Modify <cc>/.claude.json mcpServers and confirm Drift detection works on <cc>/.claude.json.
+    let drifted_json = r#"{"mcpServers":{"context7":{"command":"drifted-bin"}}}"#;
+    fs::write(cc.join(".claude.json"), drifted_json).expect("drift cc/.claude.json");
+
+    let drifted_gen = run(&["generate"]);
+    assert!(
+        drifted_gen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&drifted_gen.stderr)
+    );
+    let drifted_gen_stdout = stdout_text(&drifted_gen);
+    assert!(
+        drifted_gen_stdout.contains("drifted")
+            && drifted_gen_stdout.contains(&cc.join(".claude.json").display().to_string()),
+        "expected cc/.claude.json drift in generate output:\n{drifted_gen_stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(cc.join(".claude.json")).expect("read drifted cc/.claude.json"),
+        drifted_json
+    );
+}
+
+// On Windows the `directories` crate ignores `HOME` (Known Folder API), so `ZAINO_HOME`-free
+// sandboxing via `HOME` is only isolated on Unix.
+#[cfg(unix)]
+#[test]
+fn claude_home_leak_still_reported_when_separate_claude_config_dir_manages_same_file() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path().join("home");
+    let cc = tmp.path().join("cc");
+    let proj = home.join("work");
+    fs::create_dir_all(home.join(".claude")).expect("create home/.claude");
+    fs::create_dir_all(&proj).expect("create proj");
+    fs::write(home.join(".claude/CLAUDE.md"), "Home leak rule.\n")
+        .expect("write unmanaged home/.claude/CLAUDE.md");
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+            .env_remove(ENV_HOME)
+            .env_remove(ENV_STORE_DIR)
+            .env_remove(ENV_CONFIG_DIR)
+            .env_remove(ENV_DATA_DIR)
+            .env_remove(ENV_MACHINE)
+            .env_remove(ENV_ROLE)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env("HOME", &home)
+            .env(ENV_CLAUDE_CONFIG_DIR, &cc)
+            .args(args)
+            .output()
+            .expect("run zaino-daemon")
+    };
+
+    let init_out = run(&["init", "--machine", "workstation"]);
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    fs::write(
+        home.join(".zaino/rules/root.md"),
+        "---\nroot: true\n---\n\nManaged.\n",
+    )
+    .expect("write root rule");
+
+    let gen_out = run(&["generate"]);
+    assert!(
+        gen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    assert!(cc.join("CLAUDE.md").is_file());
+
+    let proj_str = proj.display().to_string();
+    let status_out = run(&["status", &proj_str, "--harness", "claude"]);
+    assert!(
+        status_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let stdout = stdout_text(&status_out);
+    assert!(
+        stdout.contains("~/.claude/CLAUDE.md") && stdout.contains("[Leak]"),
+        "expected [Leak] row for unmanaged ~/.claude/CLAUDE.md:\n{stdout}"
+    );
 }

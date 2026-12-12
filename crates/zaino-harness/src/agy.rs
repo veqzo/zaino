@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 use zaino_config::{
-    ConditionContext, ExpansionMode, HookEvent, HookMatcher, HookTool, McpServerConfig,
-    McpTransport, SecretMap, expand_json_value, extract_first_h1,
+    ConditionContext, ExpansionMode, Frontmatter, HookEvent, HookMatcher, HookTool,
+    McpServerConfig, McpTransport, SecretMap, expand_json_value, extract_first_h1,
 };
 
 use crate::hooks::{
@@ -16,7 +16,7 @@ use crate::hooks::{
 };
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
 use crate::mcp::{McpJsonFormat, expand_mcp_entry, mcp_to_json};
-use crate::plan::serialize_json_pretty;
+use crate::plan::{selects_hook, selects_mcp, selects_rule, selects_skill, serialize_json_pretty};
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
     Harness, HarnessGenerationError, PatchCarryover, PlannedFile, PlannedJsonPatch,
@@ -61,7 +61,7 @@ pub(crate) fn plan(
     let md_store = &ctx.store.markdown;
     let cond_ctx = ConditionContext {
         harness: Some(Harness::Agy.as_str()),
-        role: None,
+        role: ctx.role.map(|role| role.id.as_str()),
         machine: Some(ctx.machine.as_str()),
     };
 
@@ -70,9 +70,9 @@ pub(crate) fn plan(
     if let Some(root_file) = plan_root_rules(
         Harness::Agy,
         &md_store.rules,
-        ctx.machine,
         &cond_ctx,
         root.join("AGENTS.md"),
+        |rule| selects_rule(ctx, Harness::Agy, rule),
     )? {
         enforce_agy_rule_limit(&root_file.sources.join(", "), &root_file)?;
         always_on_tokens += root_file.approx_tokens.unwrap_or(0);
@@ -81,54 +81,24 @@ pub(crate) fn plan(
 
     let rules_dir = root.join("rules");
     for rule in &md_store.rules {
-        if rule.is_root
-            || !rule
-                .doc
-                .routing
-                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
-        {
+        if rule.is_root || !selects_rule(ctx, Harness::Agy, rule) {
             continue;
         }
 
         let body = evaluate_body(&rule.store_path, &rule.doc.body, &cond_ctx)?;
-        let base_fm = rule.doc.frontmatter.without_keys(&[
-            "harnesses",
-            "roles",
-            "machines",
-            "root",
-            "paths",
-            "trigger",
-        ]);
-
-        let (native_fm, is_always_on) = match rule.paths.as_deref() {
-            Some(globs) if !globs.is_empty() => {
-                let description = rule
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map_or_else(
-                        || synthesize_model_decision_description(&rule.name, &body, globs),
-                        str::to_owned,
-                    );
-                let fm = base_fm
-                    .without_keys(&["description"])
-                    .with_prepended_strings(&[
-                        ("trigger", "model_decision"),
-                        ("description", &description),
-                    ]);
-                (fm, false)
-            }
-            _ => (
-                base_fm.with_prepended_strings(&[("trigger", "always_on")]),
-                true,
-            ),
-        };
+        let native_fm = rule_native_frontmatter(
+            &rule.doc.frontmatter,
+            rule.paths.as_deref(),
+            rule.description.as_deref(),
+            rule.native_stem(),
+            &body,
+        );
+        let is_always_on = !matches!(rule.paths.as_deref(), Some(globs) if !globs.is_empty());
 
         let planned = render_with_frontmatter(
             Harness::Agy,
             &rule.store_path,
-            rules_dir.join(&rule.file_name),
+            rules_dir.join(rule.native_file_name()),
             vec![rule.store_path.clone()],
             &native_fm,
             &body,
@@ -153,17 +123,7 @@ pub(crate) fn plan(
         &md_store.skills,
         &cond_ctx,
         &root.join("skills"),
-        |skill| {
-            skill
-                .doc
-                .routing
-                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
-                && (!skill.disable_model_invocation
-                    || skill
-                        .doc
-                        .routing
-                        .explicitly_includes_harness(Harness::Agy.as_str()))
-        },
+        |skill| selects_skill(ctx, Harness::Agy, skill) && skill.agy_generate_included(),
     )?);
 
     // Phase 1 `agy` skips Store `commands/`, `agents/`, and global `policies/` without error.
@@ -185,11 +145,7 @@ fn plan_mcp(
     let mut failed_servers = BTreeMap::new();
 
     for server in &ctx.store.structured.mcp_servers {
-        if !server.enabled
-            || !server
-                .routing
-                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
-        {
+        if !selects_mcp(ctx, Harness::Agy, server) {
             continue;
         }
         if matches!(server.config, McpServerConfig::Sse { .. }) {
@@ -262,11 +218,7 @@ fn plan_hooks(
     let mut failed_hooks = BTreeMap::new();
 
     for hook in &ctx.store.structured.hooks {
-        if !hook.enabled
-            || !hook
-                .routing
-                .matches_default_generate(Harness::Agy.as_str(), ctx.machine)
-        {
+        if !selects_hook(ctx, Harness::Agy, hook) {
             continue;
         }
         if is_legacy_sync_hook(hook) {
@@ -518,6 +470,43 @@ fn enforce_agy_rule_limit(
         });
     }
     Ok(())
+}
+
+pub(crate) fn rule_native_frontmatter(
+    frontmatter: &Frontmatter,
+    paths: Option<&[String]>,
+    description: Option<&str>,
+    rule_name: &str,
+    body: &str,
+) -> Frontmatter {
+    let base_fm = frontmatter.without_keys(&[
+        "harnesses",
+        "roles",
+        "machines",
+        "root",
+        "paths",
+        "trigger",
+        "native_name",
+    ]);
+
+    match paths {
+        Some(globs) if !globs.is_empty() => {
+            let description = description
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map_or_else(
+                    || synthesize_model_decision_description(rule_name, body, globs),
+                    str::to_owned,
+                );
+            base_fm
+                .without_keys(&["description"])
+                .with_prepended_strings(&[
+                    ("trigger", "model_decision"),
+                    ("description", &description),
+                ])
+        }
+        _ => base_fm.with_prepended_strings(&[("trigger", "always_on")]),
+    }
 }
 
 fn synthesize_model_decision_description(rule_name: &str, body: &str, globs: &[String]) -> String {

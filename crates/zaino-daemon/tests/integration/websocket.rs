@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use zaino_config::{LocalSettings, MachineName, init_store};
 use zaino_daemon::{
     DEFAULT_DAEMON_PORT, DaemonPaths, PathOverrides, ServeConfig, ServeHandle, ServerError,
-    resolve_bind_addr, save_local_settings, start_server,
+    load_local_settings, resolve_bind_addr, save_local_settings, start_server,
 };
 use zaino_protocol::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
@@ -39,12 +39,17 @@ struct TestHarness {
 
 impl TestHarness {
     async fn start() -> anyhow::Result<Self> {
+        Self::start_with_env_role(None).await
+    }
+
+    async fn start_with_env_role(env_role: Option<String>) -> anyhow::Result<Self> {
         let tmp = TempDir::new()?;
         let overrides = PathOverrides {
             home_dir: Some(tmp.path().to_path_buf()),
             store_dir: Some(tmp.path().join(".zaino")),
             config_dir: Some(tmp.path().join("config")),
             data_dir: Some(tmp.path().join("data")),
+            ..PathOverrides::default()
         };
         let paths = DaemonPaths::resolve(&overrides)?;
         init_store(paths.store_root())?;
@@ -53,12 +58,14 @@ impl TestHarness {
             &LocalSettings {
                 machine: MachineName::new("ws-test")?,
                 remote: None,
+                role: None,
             },
         )?;
 
         let handle = start_server(ServeConfig {
             paths: paths.clone(),
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            env_role,
             shutdown: CancellationToken::new(),
         })
         .await?;
@@ -219,6 +226,7 @@ async fn non_loopback_bind_rejects_localhost_host_header() {
         store_dir: Some(tmp.path().join(".zaino")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     };
     let paths = DaemonPaths::resolve(&overrides).expect("resolve paths");
     init_store(paths.store_root()).expect("init store");
@@ -227,6 +235,7 @@ async fn non_loopback_bind_rejects_localhost_host_header() {
     let handle = start_server(ServeConfig {
         paths,
         bind_addr,
+        env_role: None,
         shutdown: CancellationToken::new(),
     })
     .await
@@ -829,14 +838,17 @@ async fn config_import_file_classifies_converts_and_rejects_unsafe_sources() {
     )
     .await
     .expect("rpc");
-    assert_eq!(
-        secret_import["result"]["store_path"],
-        "rules/secret-rule.md"
+    assert_eq!(secret_import["error"]["code"], INVALID_PARAMS);
+    assert!(
+        secret_import["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("secret")),
+        "expected secret-skip error message, got: {secret_import}"
     );
-    let secret_stored =
-        std::fs::read_to_string(store_rules.join("secret-rule.md")).expect("read secret rule");
-    assert!(!secret_stored.contains("sk-fake"));
-    assert!(secret_stored.contains("Keep this line."));
+    assert!(
+        !store_rules.join("secret-rule.md").exists(),
+        "skipped markdown file must not be written to Store"
+    );
 
     let mismatch_src = harness.tmp.path().join(".claude/rules/mismatch.md");
     std::fs::write(&mismatch_src, "# Mismatch\n").expect("write mismatch rule");
@@ -887,6 +899,10 @@ async fn config_import_file_handles_mcp_and_settings_destinations() {
     .await
     .expect("rpc");
     assert_eq!(mcp_import["result"]["store_path"], "mcp/github.toml");
+    assert_eq!(
+        mcp_import["result"]["skipped_secret_count"], 1,
+        "partial skip must be reported in the response: {mcp_import}"
+    );
     let mcp_path = harness.paths.store_root().as_path().join("mcp/github.toml");
     let mcp = std::fs::read_to_string(&mcp_path).expect("read imported mcp");
     assert!(!mcp.contains("ghp_neverwrite000000"));
@@ -1210,6 +1226,7 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
             store_dir: Some(tmp2.path().join(".zaino")),
             config_dir: Some(tmp2.path().join("config")),
             data_dir: Some(tmp2.path().join("data")),
+            ..PathOverrides::default()
         };
         let paths2 = DaemonPaths::resolve(&overrides).expect("resolve paths");
         std::fs::create_dir_all(paths2.data_dir()).expect("create data dir");
@@ -1220,6 +1237,7 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         let err = start_server(ServeConfig {
             paths: paths2,
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            env_role: None,
             shutdown: CancellationToken::new(),
         })
         .await
@@ -1238,6 +1256,7 @@ async fn stalled_handshake_does_not_block_shutdown_and_bind_failure_preserves_to
     let err = start_server(ServeConfig {
         paths: harness.paths.clone(),
         bind_addr: harness.handle.local_addr,
+        env_role: None,
         shutdown: CancellationToken::new(),
     })
     .await
@@ -1316,6 +1335,176 @@ async fn settings_update_rejects_embedded_credentials_and_serializes_mutations()
 }
 
 #[tokio::test]
+async fn settings_update_keeps_the_stored_machine_role() {
+    let harness = TestHarness::start().await.expect("start harness");
+    save_local_settings(
+        &harness.paths,
+        &LocalSettings {
+            machine: MachineName::new("ws-test").expect("valid machine"),
+            remote: None,
+            role: Some("planner".to_owned()),
+        },
+    )
+    .expect("save local settings with role");
+
+    let mut ws = harness.connect().await.expect("connect ws");
+    assert!(
+        initialize_client(&mut ws, 1)
+            .await
+            .expect("init")
+            .get("result")
+            .is_some()
+    );
+
+    let updated = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SETTINGS_UPDATE,
+        Some(json!({ "machine": "ws-test" })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(updated["result"]["machine"], "ws-test");
+
+    let settings = load_local_settings(&harness.paths)
+        .expect("load local settings")
+        .expect("local settings exist");
+    assert_eq!(settings.role.as_deref(), Some("planner"));
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn effective_compute_uses_the_server_env_role() {
+    let harness = TestHarness::start_with_env_role(Some("planner".to_owned()))
+        .await
+        .expect("start harness");
+    std::fs::write(
+        harness
+            .paths
+            .store_root()
+            .as_path()
+            .join("roles")
+            .join("planner.toml"),
+        "name = \"Planner\"\n",
+    )
+    .expect("write planner role");
+
+    let mut ws = harness.connect().await.expect("connect ws");
+    assert!(
+        initialize_client(&mut ws, 1)
+            .await
+            .expect("init")
+            .get("result")
+            .is_some()
+    );
+
+    let computed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_EFFECTIVE_COMPUTE,
+        Some(json!({
+            "dir": harness.tmp.path().display().to_string(),
+            "harness": "claude"
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(computed["result"]["role_id"], "planner");
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn effective_compute_explicit_default_previews_shared_config_under_env_role() {
+    let harness = TestHarness::start_with_env_role(Some("planner".to_owned()))
+        .await
+        .expect("start harness");
+    let store = harness.paths.store_root().as_path();
+    std::fs::write(
+        store.join("roles/planner.toml"),
+        "name = \"Planner\"\ninstructions = \"Plan carefully.\"\n",
+    )
+    .expect("write planner role");
+    std::fs::write(
+        store.join("rules/planner-only.md"),
+        "---\nroles: [planner]\n---\n# Planner only\n",
+    )
+    .expect("write planner rule");
+
+    let mut ws = harness.connect().await.expect("connect ws");
+    assert!(
+        initialize_client(&mut ws, 1)
+            .await
+            .expect("init")
+            .get("result")
+            .is_some()
+    );
+
+    let computed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_EFFECTIVE_COMPUTE,
+        Some(json!({
+            "dir": harness.tmp.path().display().to_string(),
+            "harness": "claude",
+            "role": "Default"
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert!(computed.get("error").is_none(), "{computed}");
+    assert_eq!(computed["result"]["role_id"], Value::Null);
+    let rows = computed["result"]["rows"].as_array().expect("rows");
+    assert!(
+        !rows.iter().any(|row| row["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("role:planner instructions"))),
+        "Default preview leaked Machine Role instructions: {computed}"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_regenerate_uses_the_server_env_role() {
+    let harness = TestHarness::start_with_env_role(Some("planner".to_owned()))
+        .await
+        .expect("start harness");
+    let store = harness.paths.store_root().as_path();
+    std::fs::write(store.join("roles/planner.toml"), "name = \"Planner\"\n")
+        .expect("write planner role");
+    std::fs::write(
+        store.join("rules/01-root.md"),
+        "---\nroot: true\n---\nShared.\n<!-- role: planner -->\nPlanner only.\n<!-- /role -->\n<!-- role: reviewer -->\nReviewer only.\n<!-- /role -->\n",
+    )
+    .expect("write root rule");
+
+    let mut ws = harness.connect().await.expect("connect ws");
+    assert!(
+        initialize_client(&mut ws, 1)
+            .await
+            .expect("init")
+            .get("result")
+            .is_some()
+    );
+
+    let regenerate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+    assert!(regenerate.get("error").is_none(), "{regenerate}");
+
+    let claude_md = std::fs::read_to_string(harness.tmp.path().join(".claude/CLAUDE.md"))
+        .expect("read CLAUDE.md");
+    assert!(claude_md.contains("Shared."), "{claude_md}");
+    assert!(claude_md.contains("Planner only."), "{claude_md}");
+    assert!(!claude_md.contains("Reviewer only."), "{claude_md}");
+    assert!(!claude_md.contains("<!-- role:"), "{claude_md}");
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn watcher_upgrades_when_store_is_created_after_startup() {
     let tmp = TempDir::new().expect("temp dir");
     let overrides = PathOverrides {
@@ -1323,12 +1512,14 @@ async fn watcher_upgrades_when_store_is_created_after_startup() {
         store_dir: Some(tmp.path().join(".zaino")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     };
     let paths = DaemonPaths::resolve(&overrides).expect("resolve paths");
     // Intentionally start server before store_root exists.
     let handle = start_server(ServeConfig {
         paths: paths.clone(),
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        env_role: None,
         shutdown: CancellationToken::new(),
     })
     .await
@@ -1556,7 +1747,9 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
 
     // A plain topic rule round-trips losslessly and becomes clean after Adopt.
     let native_topic = harness.tmp.path().join(".claude/rules/02-topic.md");
-    std::fs::write(&native_topic, "# Drifted Topic\nEdited.\n").expect("drift topic rule");
+    let topic_text = std::fs::read_to_string(&native_topic).expect("read topic rule");
+    std::fs::write(&native_topic, topic_text.replace("Body.", "Edited body."))
+        .expect("drift topic rule");
     let topic_list = send_rpc(
         &mut ws,
         5,
@@ -1603,7 +1796,7 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     assert!(
         std::fs::read_to_string(store.join("rules/02-topic.md"))
             .expect("read adopted topic")
-            .contains("# Drifted Topic")
+            .contains("Edited body.")
     );
 
     // In-sync targets are rejected: Adopt is only a Drift action.
@@ -1621,9 +1814,14 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     .expect("adopt clean");
     assert_eq!(clean_adopt["error"]["code"], INVALID_PARAMS);
 
-    // Machine-scoped rules lose routing keys when rendered, so Adopt is unavailable.
+    // Machine-scoped rules keep their frontmatter when adopted.
     let native_machine = harness.tmp.path().join(".claude/rules/03-machine.md");
-    std::fs::write(&native_machine, "# Machine edit\n").expect("drift machine rule");
+    let machine_text = std::fs::read_to_string(&native_machine).expect("read machine rule");
+    std::fs::write(
+        &native_machine,
+        machine_text.replace("Only here.", "Only here edited."),
+    )
+    .expect("drift machine rule");
     let machine_list = send_rpc(
         &mut ws,
         9,
@@ -1639,7 +1837,7 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         .find(|entry| entry["path"] == "rules/03-machine.md")
         .expect("machine entry");
     assert_eq!(machine_entry["drifted"], true);
-    assert_eq!(machine_entry["one_to_one"], false);
+    assert_eq!(machine_entry["one_to_one"], true);
     let machine_adopt = send_rpc(
         &mut ws,
         10,
@@ -1651,11 +1849,34 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     )
     .await
     .expect("adopt machine");
-    assert_eq!(machine_adopt["error"]["code"], INVALID_PARAMS);
+    assert!(
+        machine_adopt["error"].is_null(),
+        "machine adopt should preserve frontmatter: {machine_adopt}"
+    );
+    let machine_store =
+        std::fs::read_to_string(store.join("rules/03-machine.md")).expect("read machine store");
+    assert!(
+        machine_store.contains("machines:") && machine_store.contains("ws-test"),
+        "Store must keep machines frontmatter:\n{machine_store}"
+    );
+    assert!(machine_store.contains("Only here edited."));
 
-    // Conditional blocks are stripped by generate, so Adopt is unavailable.
+    // Conditional rules are 1:1 adoptable, but an edit that spans a conditional boundary fails.
     let native_conditional = harness.tmp.path().join(".claude/rules/04-conditional.md");
-    std::fs::write(&native_conditional, "# Conditional edit\n").expect("drift conditional rule");
+    let conditional_text =
+        std::fs::read_to_string(&native_conditional).expect("read conditional rule");
+    let conditional_header_end = conditional_text
+        .find("\n---\n")
+        .map(|idx| idx + "\n---\n".len())
+        .expect("conditional frontmatter");
+    std::fs::write(
+        &native_conditional,
+        format!(
+            "{}# Completely rewritten\n",
+            &conditional_text[..conditional_header_end]
+        ),
+    )
+    .expect("drift conditional rule");
     let conditional_list = send_rpc(
         &mut ws,
         11,
@@ -1671,7 +1892,7 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         .find(|entry| entry["path"] == "rules/04-conditional.md")
         .expect("conditional entry");
     assert_eq!(conditional_entry["drifted"], true);
-    assert_eq!(conditional_entry["one_to_one"], false);
+    assert_eq!(conditional_entry["one_to_one"], true);
     let conditional_adopt = send_rpc(
         &mut ws,
         12,
@@ -1683,9 +1904,12 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     )
     .await
     .expect("adopt conditional");
-    assert_eq!(conditional_adopt["error"]["code"], INVALID_PARAMS);
+    assert!(
+        !conditional_adopt["error"].is_null(),
+        "unmappable conditional adopt must fail: {conditional_adopt}"
+    );
 
-    // `paths` is rewritten into agy trigger/description, so Adopt is unavailable.
+    // `paths` frontmatter is preserved when adopting a drifted 1:1 rule.
     std::fs::write(
         store.join("rules/06-paths.md"),
         "---\nname: paths-rule\npaths: ['**/*.rs']\n---\n# Paths\nScoped.\n",
@@ -1695,7 +1919,9 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         .await
         .expect("regenerate paths");
     let native_paths = harness.tmp.path().join(".claude/rules/06-paths.md");
-    std::fs::write(&native_paths, "# Paths edit\n").expect("drift paths rule");
+    let paths_text = std::fs::read_to_string(&native_paths).expect("read paths rule");
+    std::fs::write(&native_paths, paths_text.replace("Scoped.", "Scoped edit."))
+        .expect("drift paths rule");
     let paths_list = send_rpc(
         &mut ws,
         19,
@@ -1711,7 +1937,7 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         .find(|entry| entry["path"] == "rules/06-paths.md")
         .expect("paths entry");
     assert_eq!(paths_entry["drifted"], true);
-    assert_eq!(paths_entry["one_to_one"], false);
+    assert_eq!(paths_entry["one_to_one"], true);
     let paths_adopt = send_rpc(
         &mut ws,
         20,
@@ -1723,7 +1949,14 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     )
     .await
     .expect("adopt paths");
-    assert_eq!(paths_adopt["error"]["code"], INVALID_PARAMS);
+    assert!(
+        paths_adopt["error"].is_null(),
+        "paths adopt should preserve frontmatter: {paths_adopt}"
+    );
+    let paths_store =
+        std::fs::read_to_string(store.join("rules/06-paths.md")).expect("read paths store");
+    assert!(paths_store.contains("paths:"));
+    assert!(paths_store.contains("Scoped edit."));
 
     // Partial JSON MCP and settings targets are rejected without touching the Store.
     let native_mcp = harness.tmp.path().join(".claude.json");
@@ -1845,7 +2078,12 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
         .await
         .expect("regenerate agent");
     let native_agent = harness.tmp.path().join(".claude/agents/reviewer.md");
-    std::fs::write(&native_agent, "# Review edit\n").expect("drift agent");
+    let agent_text = std::fs::read_to_string(&native_agent).expect("read agent");
+    std::fs::write(
+        &native_agent,
+        agent_text.replace("Review carefully.", "Review very carefully."),
+    )
+    .expect("drift agent");
     let agent_list = send_rpc(
         &mut ws,
         24,
@@ -1940,6 +2178,65 @@ async fn failed_config_adopt_leaves_the_store_unchanged() {
         std::fs::read_to_string(&store_file).expect("read support file"),
         store_content,
         "failed Adopt must not change the Store"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_adopt_reports_partial_and_whole_secret_skips() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path().join("rules/audit.md");
+    std::fs::create_dir_all(store.parent().expect("rule directory"))
+        .expect("create rule directory");
+    std::fs::write(&store, "# Audit\n\nOriginal text.\n").expect("write Store rule");
+    let generate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+    assert!(
+        generate.get("result").is_some(),
+        "generate failed: {generate}"
+    );
+
+    let native = harness.tmp.path().join(".claude/rules/audit.md");
+    let params = json!({
+        "source_path": native.display().to_string(),
+        "store_path": "rules/audit.md",
+    });
+    let begin = format!("-----{} {}-----", "BEGIN", "PRIVATE KEY");
+    let end = format!("-----{} {}-----", "END", "PRIVATE KEY");
+    let body = ["MIIE", "fakekeymaterial1234"].concat();
+    std::fs::write(
+        &native,
+        format!("# Audit\n\nEdited text.\n\n{begin}\n{body}\n{end}\n"),
+    )
+    .expect("write partial secret fixture");
+    let partial = send_rpc(&mut ws, 3, METHOD_CONFIG_ADOPT, Some(params.clone()))
+        .await
+        .expect("adopt with partial skip");
+    assert_eq!(partial["result"]["skipped_secret_count"], 1, "{partial}");
+    let adopted = std::fs::read_to_string(&store).expect("read adopted rule");
+    assert!(adopted.contains("Edited text."));
+    assert!(!adopted.contains(&body));
+
+    std::fs::write(&native, "# Audit\n\npassword: hunter22\n").expect("write whole skip fixture");
+    let whole = send_rpc(&mut ws, 4, METHOD_CONFIG_ADOPT, Some(params))
+        .await
+        .expect("adopt with whole-file skip");
+    assert_eq!(whole["error"]["code"], INVALID_PARAMS, "{whole}");
+    assert!(
+        whole["error"]["message"]
+            .as_str()
+            .is_some_and(|message| { message.contains("skipped because it contains a secret") }),
+        "{whole}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store).expect("read Store rule"),
+        adopted
     );
 
     harness.handle.shutdown().await;
@@ -2284,6 +2581,436 @@ async fn config_import_file_adopt_failure_notifies_written_paths() {
     assert!(
         paths.contains(&"settings.toml"),
         "written settings path missing from notification: {paths:?}"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_adopt_keeps_frontmatter_and_conditional_blocks_and_rejects_unmappable() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    std::fs::create_dir_all(store.join("rules")).expect("create rules dir");
+
+    let claude_only_rule = store.join("rules/git-workflow.md");
+    std::fs::write(
+        &claude_only_rule,
+        "\
+---
+harnesses: [claude]
+---
+# Git Workflow
+
+<!-- harness: claude -->
+Use gh CLI for GitHub operations.
+<!-- /harness -->
+",
+    )
+    .expect("write git-workflow rule");
+
+    let mixed_rule = store.join("rules").join("mixed.md");
+    std::fs::write(
+        &mixed_rule,
+        "\
+# Mixed
+
+Shared intro.
+
+<!-- harness: agy -->
+Agy-only instruction.
+<!-- /harness -->
+
+Shared outro.
+",
+    )
+    .expect("write mixed rule");
+
+    let regen = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+    assert!(regen["error"].is_null(), "regen failed: {regen}");
+
+    let native_git_workflow = harness.tmp.path().join(".claude/rules/git-workflow.md");
+    let agy_git_workflow = harness
+        .tmp
+        .path()
+        .join(".gemini/antigravity/rules/git-workflow.md");
+    assert!(native_git_workflow.exists());
+    assert!(!agy_git_workflow.exists());
+
+    let mut gw_text = std::fs::read_to_string(&native_git_workflow).expect("read git-workflow");
+    gw_text.push_str("Hand-appended via ws.\n");
+    std::fs::write(&native_git_workflow, gw_text).expect("append git-workflow");
+
+    let adopt_gw = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_git_workflow.display().to_string(),
+            "store_path": "rules/git-workflow.md"
+        })),
+    )
+    .await
+    .expect("adopt git-workflow");
+    assert!(adopt_gw["error"].is_null(), "adopt failed: {adopt_gw}");
+
+    let adopted_gw = std::fs::read_to_string(&claude_only_rule).expect("read adopted git-workflow");
+    assert!(adopted_gw.contains("harnesses:") && adopted_gw.contains("claude"));
+    assert!(adopted_gw.contains("<!-- harness: claude -->"));
+    assert!(adopted_gw.contains("<!-- /harness -->"));
+    assert!(adopted_gw.contains("Hand-appended via ws."));
+
+    let regen = send_rpc(&mut ws, 3, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+    assert!(regen["error"].is_null(), "regen failed: {regen}");
+    assert!(!agy_git_workflow.exists());
+
+    // Edit mixed rule in Claude and adopt -> agy block stays intact.
+    let native_mixed = harness.tmp.path().join(".claude/rules/mixed.md");
+    let mixed_text = std::fs::read_to_string(&native_mixed).expect("read mixed");
+    std::fs::write(
+        &native_mixed,
+        mixed_text.replace("Shared intro.", "Shared intro edited."),
+    )
+    .expect("edit mixed");
+    let adopt_mixed = send_rpc(
+        &mut ws,
+        4,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_mixed.display().to_string(),
+            "store_path": "rules/mixed.md"
+        })),
+    )
+    .await
+    .expect("adopt mixed");
+    assert!(
+        adopt_mixed["error"].is_null(),
+        "mixed adopt failed: {adopt_mixed}"
+    );
+    let adopted_mixed = std::fs::read_to_string(&mixed_rule).expect("read adopted mixed");
+    assert!(adopted_mixed.contains("Shared intro edited."));
+    assert!(
+        adopted_mixed.contains("<!-- harness: agy -->\nAgy-only instruction.\n<!-- /harness -->")
+    );
+
+    // Unmappable edit via config.adopt -> fails with file name + generate --overwrite, Store unchanged.
+    let before_unmappable = adopted_mixed.clone();
+    std::fs::write(&native_mixed, "# Completely rewritten\n").expect("write unmappable edit");
+    let adopt_bad = send_rpc(
+        &mut ws,
+        5,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_mixed.display().to_string(),
+            "store_path": "rules/mixed.md"
+        })),
+    )
+    .await
+    .expect("adopt unmappable");
+    let err_msg = adopt_bad["error"]["message"]
+        .as_str()
+        .expect("error message");
+    let real_store_path = mixed_rule.display().to_string();
+    assert!(
+        err_msg.contains(&real_store_path),
+        "missing real Store path: {err_msg}"
+    );
+    assert!(err_msg.contains("mixed.md"), "missing file name: {err_msg}");
+    assert!(
+        err_msg.contains("generate --overwrite"),
+        "missing generate --overwrite hint: {err_msg}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mixed_rule).expect("read mixed after failure"),
+        before_unmappable
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_routes_agy_variant_to_the_disambiguated_store_entry() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::create_dir_all(store.join("rules")).expect("create store rules");
+    std::fs::write(
+        store.join("rules/coding-style.md"),
+        "---\nharnesses: [claude]\n---\n\n# Claude style\n",
+    )
+    .expect("write claude rule");
+    std::fs::write(
+        store.join("rules/coding-style-agy.md"),
+        "---\nharnesses: [agy]\nnative_name: coding-style\n---\n\n# Agy style\n",
+    )
+    .expect("write agy rule");
+
+    let agy_skill_dir = store.join("skills/paseo-advisor-agy");
+    std::fs::create_dir_all(agy_skill_dir.join("references")).expect("create agy skill");
+    std::fs::create_dir_all(store.join("skills/paseo-advisor")).expect("create claude skill");
+    std::fs::write(
+        store.join("skills/paseo-advisor/SKILL.md"),
+        "---\nname: paseo-advisor\nharnesses: [claude]\n---\n\n# Claude Advisor\n",
+    )
+    .expect("write claude skill");
+    std::fs::write(
+        agy_skill_dir.join("SKILL.md"),
+        "---\nname: paseo-advisor\nharnesses: [agy]\nnative_name: paseo-advisor\n---\n\n# Agy Advisor\n",
+    )
+    .expect("write agy skill");
+    std::fs::write(agy_skill_dir.join("references/guide.md"), "Agy guide\n")
+        .expect("write agy guide");
+
+    let claude_rule_before = std::fs::read_to_string(store.join("rules/coding-style.md"))
+        .expect("read claude rule before");
+    let claude_skill_before = std::fs::read_to_string(store.join("skills/paseo-advisor/SKILL.md"))
+        .expect("read claude skill before");
+
+    let native_rule = harness
+        .tmp
+        .path()
+        .join(".gemini/config/rules/coding-style.md");
+    std::fs::create_dir_all(native_rule.parent().expect("parent")).expect("create agy rules");
+    std::fs::write(
+        &native_rule,
+        "---\ntrigger: always_on\n---\n\n# Updated Agy style\n",
+    )
+    .expect("write agy rule");
+
+    let native_skill = harness
+        .tmp
+        .path()
+        .join(".gemini/config/skills/paseo-advisor/SKILL.md");
+    std::fs::create_dir_all(native_skill.parent().expect("parent")).expect("create agy skill");
+    std::fs::write(
+        &native_skill,
+        "---\nname: paseo-advisor\ndescription: Updated Agy advisor\n---\n\n# Updated Agy Advisor\n",
+    )
+    .expect("write agy skill");
+    let native_guide = harness
+        .tmp
+        .path()
+        .join(".gemini/config/skills/paseo-advisor/references/guide.md");
+    std::fs::create_dir_all(native_guide.parent().expect("parent")).expect("create agy refs");
+    std::fs::write(&native_guide, "Updated Agy guide\n").expect("write agy guide");
+
+    let imported_rule = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": native_rule.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["rules/coding-style-agy.md"]
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        imported_rule["result"]["store_path"],
+        "rules/coding-style-agy.md"
+    );
+
+    let imported_skill = send_rpc(
+        &mut ws,
+        11,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": native_skill.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["skills/paseo-advisor-agy/SKILL.md"]
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        imported_skill["result"]["store_path"],
+        "skills/paseo-advisor-agy/SKILL.md"
+    );
+
+    let imported_guide = send_rpc(
+        &mut ws,
+        12,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": native_guide.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["skills/paseo-advisor-agy/references/guide.md"]
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        imported_guide["result"]["store_path"],
+        "skills/paseo-advisor-agy/references/guide.md"
+    );
+
+    let agy_rule = std::fs::read_to_string(store.join("rules/coding-style-agy.md"))
+        .expect("read agy rule after");
+    assert!(agy_rule.contains("Updated Agy style"));
+    assert_eq!(
+        std::fs::read_to_string(store.join("rules/coding-style.md")).expect("read claude rule"),
+        claude_rule_before,
+        "agy import must not touch the Claude rule"
+    );
+    let agy_skill = std::fs::read_to_string(store.join("skills/paseo-advisor-agy/SKILL.md"))
+        .expect("read agy skill after");
+    assert!(agy_skill.contains("Updated Agy Advisor"));
+    assert_eq!(
+        std::fs::read_to_string(store.join("skills/paseo-advisor/SKILL.md"))
+            .expect("read claude skill"),
+        claude_skill_before,
+        "agy import must not touch the Claude skill"
+    );
+    assert_eq!(
+        std::fs::read_to_string(store.join("skills/paseo-advisor-agy/references/guide.md"))
+            .expect("read agy guide"),
+        "Updated Agy guide\n"
+    );
+
+    zaino_config::load_store(harness.paths.store_root()).expect("store still loads");
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_reimports_a_generated_skill_support_file_without_nesting() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let claude_skill = harness.tmp.path().join(".claude/skills/foo/SKILL.md");
+    let agy_skill = harness
+        .tmp
+        .path()
+        .join(".gemini/config/skills/foo/SKILL.md");
+    let support = harness
+        .tmp
+        .path()
+        .join(".gemini/config/skills/foo/scripts/run.sh");
+    std::fs::create_dir_all(claude_skill.parent().expect("parent")).expect("mkdir Claude skill");
+    std::fs::create_dir_all(agy_skill.parent().expect("parent")).expect("mkdir agy skill");
+    std::fs::create_dir_all(support.parent().expect("parent")).expect("mkdir skill dirs");
+    std::fs::write(&claude_skill, "---\nname: foo\n---\n\n# Claude Foo\n")
+        .expect("write Claude skill");
+    std::fs::write(&agy_skill, "---\nname: foo\n---\n\n# Agy Foo\n").expect("write agy skill");
+    std::fs::write(&support, "#!/bin/sh\necho original\n").expect("write support file");
+
+    let mut prompter = zaino_daemon::NonInteractiveSecretPrompter;
+    zaino_daemon::run_import(&harness.paths, &mut prompter).expect("seed store");
+    let machine = MachineName::new("ws-test").expect("machine");
+    zaino_daemon::run_generate_with_options(
+        &harness.paths,
+        &machine,
+        &zaino_daemon::GenerateOptions {
+            overwrite: vec![claude_skill.clone(), agy_skill.clone(), support.clone()],
+            role: None,
+        },
+    )
+    .expect("generate");
+
+    std::fs::write(&support, "#!/bin/sh\necho updated\n").expect("edit support file");
+
+    let imported = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": support.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["skills/foo-agy/scripts/run.sh"]
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(
+        imported["result"]["store_path"],
+        "skills/foo-agy/scripts/run.sh"
+    );
+
+    let store = harness.paths.store_root().as_path();
+    assert_eq!(
+        std::fs::read_to_string(store.join("skills/foo-agy/scripts/run.sh"))
+            .expect("read Store support file"),
+        "#!/bin/sh\necho updated\n"
+    );
+    assert!(
+        !store.join("skills/foo-agy/scripts/scripts/run.sh").exists(),
+        "re-import must not append the relative path twice"
+    );
+    assert!(
+        !store.join("skills/foo/scripts/run.sh").exists(),
+        "re-import must not write the agy support file into the Claude skill"
+    );
+    zaino_config::load_store(harness.paths.store_root()).expect("store still loads");
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_reports_store_load_errors_and_leaves_the_store_untouched() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some());
+
+    let store = harness.paths.store_root().as_path();
+    std::fs::create_dir_all(store.join("rules")).expect("mkdir rules");
+    std::fs::write(
+        store.join("rules/broken.md"),
+        "---\nnative_name: \"a/b\"\n---\n\n# Broken\n",
+    )
+    .expect("write invalid rule");
+
+    let store_skill = store.join("skills/demo/SKILL.md");
+    std::fs::create_dir_all(store_skill.parent().expect("parent")).expect("mkdir store skill");
+    std::fs::write(&store_skill, "---\nname: demo\n---\n\n# Original\n")
+        .expect("write store skill");
+    let before = std::fs::read_to_string(&store_skill).expect("read store skill before");
+
+    let native_skill = harness.tmp.path().join(".claude/skills/demo/SKILL.md");
+    std::fs::create_dir_all(native_skill.parent().expect("parent")).expect("mkdir native skill");
+    std::fs::write(&native_skill, "---\nname: demo\n---\n\n# Updated\n")
+        .expect("write native skill");
+
+    let response = send_rpc(
+        &mut ws,
+        10,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": native_skill.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["skills/demo/SKILL.md"]
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(response["error"]["code"], DOMAIN_ERROR);
+    let message = response["error"]["message"]
+        .as_str()
+        .expect("error message");
+    assert!(
+        message.contains("Store failed to load"),
+        "error must say the Store failed to load: {message}"
+    );
+    assert!(
+        message.contains("rules/broken.md"),
+        "error must name the bad Store file: {message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store_skill).expect("read store skill after"),
+        before,
+        "a Store load error must leave the Claude skill untouched"
     );
 
     harness.handle.shutdown().await;

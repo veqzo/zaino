@@ -12,6 +12,7 @@ use super::super::markdown::read_optional_utf8;
 use super::super::{
     ImportError, ImportReport, ImportSource, OverwriteMode, SecretPrompter, write_store_file,
 };
+use super::parse_json_config;
 use super::sanitize_filename_stem;
 use super::secrets::{resolve_secret_string, resolve_secret_string_map};
 
@@ -66,12 +67,13 @@ fn default_true() -> bool {
 
 pub(super) fn import_all_mcp(
     home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let claude_path = home_dir.join(".claude.json");
+    let claude_path = claude.mcp_config_path.clone();
     let agy_path = home_dir
         .join(".gemini")
         .join("config")
@@ -168,10 +170,7 @@ fn parse_mcp_servers_json(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<BTreeMap<String, ImportedMcp>, ImportError> {
-    let parsed: Value = serde_json::from_str(raw).map_err(|source| ImportError::ParseJson {
-        path: source_path.to_path_buf(),
-        source,
-    })?;
+    let parsed = parse_json_config(source_path, raw)?;
     let Some(servers_obj) = parsed.get("mcpServers").and_then(Value::as_object) else {
         return Ok(BTreeMap::new());
     };
@@ -472,26 +471,10 @@ fn write_mcp_doc_to_stem(
 }
 
 fn is_secret_cli_flag(flag: &str) -> bool {
-    if flag == "-p" {
-        return true;
-    }
-    if !flag.starts_with('-') {
-        return false;
-    }
-    let lower = flag.to_ascii_lowercase();
-    ["key", "token", "secret", "password", "pass", "auth"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    flag.strip_prefix("--")
+        .is_some_and(zaino_config::is_secret_key_name)
 }
 
 fn flag_secret_key_hint(flag: &str) -> &str {
-    if flag == "-p" {
-        return "PASSWORD";
-    }
-    let trimmed = flag.trim_start_matches('-');
-    if zaino_config::is_secret_key_name(trimmed) {
-        trimmed
-    } else {
-        "SECRET"
-    }
+    flag.trim_start_matches('-')
 }

@@ -113,6 +113,7 @@ impl MockDaemonClient {
             import_result: Mutex::new(ConfigImportFileResult {
                 store_path: "rules/imported.md".to_owned(),
                 bytes_written: 0,
+                skipped_secret_count: 0,
             }),
             effective_result: Mutex::new(EffectiveComputeResult {
                 dir: "/tmp/project".to_owned(),
@@ -583,6 +584,7 @@ impl DaemonClient for MockDaemonClient {
             Ok(ConfigAdoptResult {
                 store_path: params.store_path,
                 bytes_written: 0,
+                skipped_secret_count: 0,
             })
         })
     }

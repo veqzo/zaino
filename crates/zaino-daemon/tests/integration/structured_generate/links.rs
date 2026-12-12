@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zaino_config::{MachineName, init_store};
-use zaino_daemon::{DaemonPaths, GenerateError, PathOverrides, run_generate};
+use zaino_daemon::{
+    DaemonPaths, GenerateError, GenerateOptions, PathOverrides, run_generate_with_options,
+};
 
 use super::atomic_write::collect_temp_artifacts;
 use super::{daemon_cmd, stderr_text, write_file};
@@ -224,6 +226,7 @@ fn circular_link_at_stale_target_propagates_canonicalize_error() {
         store_dir: Some(tmp.path().join(".zaino")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        ..PathOverrides::default()
     })
     .expect("resolve paths");
     let store = paths.store_root();
@@ -233,7 +236,8 @@ fn circular_link_at_stale_target_propagates_canonicalize_error() {
     write_file(store.as_path(), "rules/keep.md", b"# Keep rule\n").expect("write keep rule");
     write_file(store.as_path(), "rules/stale.md", b"# Stale rule\n").expect("write stale rule");
 
-    let initial = run_generate(&paths, &machine).expect("initial generate succeeds");
+    let initial = run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect("initial generate succeeds");
     assert_eq!(initial.entry_errors, Vec::new());
 
     fs::remove_file(store.as_path().join("rules").join("stale.md")).expect("remove stale source");
@@ -244,7 +248,7 @@ fn circular_link_at_stale_target_propagates_canonicalize_error() {
     create_loop_dir_link_pair(&stale_claude, &loop_peer)
         .expect("create circular link at stale path");
 
-    let result = run_generate(&paths, &machine);
+    let result = run_generate_with_options(&paths, &machine, &GenerateOptions::default());
     remove_loop_dir_link_pair(&stale_claude, &loop_peer).expect("remove circular links");
 
     let err = result.expect_err("circular link at stale target must return canonicalize error");

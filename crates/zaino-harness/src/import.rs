@@ -7,7 +7,7 @@ use zaino_config::{
     parse_markdown_document,
 };
 
-use crate::{Harness, agy, claude};
+use crate::{Harness, agy};
 
 /// Classified native Harness file path relative to a user home directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,17 +62,35 @@ pub enum NativeTargetKind {
     AgySettings,
 }
 
-/// Classifies `path` if it matches a known Claude Code or `agy` native config location under `home_dir`.
-pub fn classify_native_path(home_dir: &Path, path: &Path) -> Option<NativeTargetKind> {
+impl NativeTargetKind {
+    /// Returns `true` for root and topic rule targets under `rules/`.
+    #[must_use]
+    pub const fn is_rule(&self) -> bool {
+        matches!(
+            self,
+            Self::ClaudeRootRule
+                | Self::ClaudeTopicRule { .. }
+                | Self::AgyRootRule
+                | Self::AgyTopicRule { .. }
+        )
+    }
+}
+
+/// Classifies `path` if it matches a known Claude Code or `agy` native config location.
+pub fn classify_native_path(
+    home_dir: &Path,
+    claude: &crate::ClaudePaths,
+    path: &Path,
+) -> Option<NativeTargetKind> {
     let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let claude_mcp = claude::mcp_config_path(home_dir);
-    let canonical_claude_mcp = std::fs::canonicalize(&claude_mcp).unwrap_or(claude_mcp);
+    let canonical_claude_mcp = std::fs::canonicalize(&claude.mcp_config_path)
+        .unwrap_or_else(|_| claude.mcp_config_path.clone());
     if canonical_path == canonical_claude_mcp {
         return Some(NativeTargetKind::ClaudeMcpConfig);
     }
 
-    let claude_root_raw = claude::root_dir(home_dir);
-    let claude_root = std::fs::canonicalize(&claude_root_raw).unwrap_or(claude_root_raw);
+    let claude_root =
+        std::fs::canonicalize(&claude.root_dir).unwrap_or_else(|_| claude.root_dir.clone());
     if let Ok(rel) = canonical_path.strip_prefix(&claude_root) {
         return classify_claude_rel(rel);
     }
@@ -168,7 +186,7 @@ fn skill_rel_parts(mut comps: std::path::Components<'_>) -> Option<(String, Path
 }
 
 /// Options controlling how a native Markdown document is normalized into Store format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkdownImportOptions {
     /// Source Harness (`Claude` or `Agy`).
     pub harness: Harness,
@@ -178,12 +196,14 @@ pub struct MarkdownImportOptions {
     pub tag_claude_only: bool,
     /// Optional explicit `harnesses` tag to set on the imported frontmatter.
     pub force_harness_tag: Option<Harness>,
+    /// Optional native file stem (rules) or directory name (skills) when disambiguated in Store.
+    pub native_name: Option<String>,
 }
 
 /// Normalizes a native Markdown file into Store format (legacy conditionals, frontmatter tags).
 pub fn convert_markdown_for_store(
     raw: &str,
-    opts: MarkdownImportOptions,
+    opts: &MarkdownImportOptions,
 ) -> Result<String, FrontmatterError> {
     let doc = parse_markdown_document(raw)?;
     let converted_body = convert_legacy_conditionals(&doc.body);
@@ -199,6 +219,9 @@ pub fn convert_markdown_for_store(
         fm = fm.with_string_list("harnesses", &[Harness::Claude.as_str()]);
     } else if let Some(harness) = opts.force_harness_tag {
         fm = fm.with_string_list("harnesses", &[harness.as_str()]);
+    }
+    if let Some(native_name) = opts.native_name.as_deref() {
+        fm = fm.with_string("native_name", native_name);
     }
 
     fm.render_markdown(&converted_body)

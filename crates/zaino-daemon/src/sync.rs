@@ -4,15 +4,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use zaino_config::{MachineName, RemoteUrlError, validate_remote_url};
+use zaino_config::{MachineName, RemoteUrlError, StoreLoadError, load_store, validate_remote_url};
 use zaino_protocol::{SyncRunResult, SyncStatusResult};
 
-use crate::generate::{GenerateError, GenerateReport, run_generate};
+use crate::generate::{GenerateError, GenerateOptions, GenerateReport, run_generate_with_options};
 use crate::git::{
     DEFAULT_GIT_TIMEOUT, GitError, is_local_repo, redact_git_arg, redact_git_text, run_git,
     run_git_raw, run_git_raw_with_protocol, run_git_with_protocol,
 };
-use crate::identity::{MachineIdentityError, load_local_settings};
+use crate::identity::{MachineIdentityError, load_local_settings, resolve_machine_role};
 use crate::paths::DaemonPaths;
 
 /// Summary returned by [`run_sync`].
@@ -116,6 +116,9 @@ pub enum SyncError {
     /// A `git` subprocess failed or timed out.
     #[error(transparent)]
     Git(#[from] GitError),
+    /// The Store failed validation before sync could commit or push.
+    #[error("refusing to sync an invalid Store: {0}")]
+    InvalidStore(#[source] Box<StoreLoadError>),
     /// Running `generate` after sync failed.
     #[error(transparent)]
     Generate(#[from] GenerateError),
@@ -216,7 +219,11 @@ pub fn sync_status(paths: &DaemonPaths) -> Result<SyncStatusResult, SyncError> {
 }
 
 /// Runs Store git sync (`commit`, `pull --rebase`, `push`, and `generate`) for `machine`.
-pub fn run_sync(paths: &DaemonPaths, machine: &MachineName) -> Result<SyncReport, SyncError> {
+pub fn run_sync(
+    paths: &DaemonPaths,
+    machine: &MachineName,
+    env_role: Option<&str>,
+) -> Result<SyncReport, SyncError> {
     let store_root = paths.store_root().as_path();
     if !store_root.is_dir() {
         return Err(SyncError::MissingStore {
@@ -231,7 +238,7 @@ pub fn run_sync(paths: &DaemonPaths, machine: &MachineName) -> Result<SyncReport
         })?;
 
     ensure_store_git_repo(store_root, &remote)?;
-    let outcome = run_sync_inner(paths, machine, Some(&remote))?;
+    let outcome = run_sync_inner(paths, machine, Some(&remote), env_role)?;
     Ok(outcome.report)
 }
 
@@ -242,6 +249,7 @@ pub fn run_sync(paths: &DaemonPaths, machine: &MachineName) -> Result<SyncReport
 pub fn run_sync_rpc(
     paths: &DaemonPaths,
     machine: &MachineName,
+    env_role: Option<&str>,
 ) -> Result<SyncRunResult, SyncError> {
     let store_root = paths.store_root().as_path();
     if !store_root.is_dir() {
@@ -266,7 +274,7 @@ pub fn run_sync_rpc(
             .transpose()?
     };
 
-    let outcome = run_sync_inner(paths, machine, remote.as_deref())?;
+    let outcome = run_sync_inner(paths, machine, remote.as_deref(), env_role)?;
     let committed = outcome.report.commit_sha.is_some();
     let rebased = outcome.head_moved;
     let pushed = outcome.report.pushed;
@@ -288,6 +296,7 @@ fn run_sync_inner(
     paths: &DaemonPaths,
     machine: &MachineName,
     remote: Option<&str>,
+    env_role: Option<&str>,
 ) -> Result<SyncOutcome, SyncError> {
     let store_root = paths.store_root().as_path();
     if is_rebase_in_progress(store_root)? {
@@ -295,6 +304,7 @@ fn run_sync_inner(
             store_root: store_root.to_path_buf(),
         });
     }
+    load_store(paths.store_root()).map_err(|source| SyncError::InvalidStore(Box::new(source)))?;
 
     let pre_sync_head = rev_parse_head_opt(store_root)?;
     let mut branch = current_branch(store_root)?;
@@ -436,7 +446,14 @@ fn run_sync_inner(
         false
     };
 
-    let generate = run_generate(paths, machine)?;
+    let generate = run_generate_with_options(
+        paths,
+        machine,
+        &GenerateOptions {
+            overwrite: Vec::new(),
+            role: resolve_machine_role(paths, env_role)?,
+        },
+    )?;
     let redacted_remote = remote.map_or_default(redact_git_arg);
 
     Ok(SyncOutcome {
@@ -931,10 +948,11 @@ mod tests {
             store_dir: Some(store),
             config_dir: Some(tmp.path().join("config")),
             data_dir: Some(tmp.path().join("data")),
+            ..PathOverrides::default()
         })?;
         let machine = MachineName::new("workstation")?;
 
-        let result = run_sync_rpc(&paths, &machine);
+        let result = run_sync_rpc(&paths, &machine, None);
         assert!(matches!(
             result,
             Err(SyncError::InvalidRemote(RemoteUrlError::GitProtocol))

@@ -29,6 +29,39 @@ fn init_store_creates_expected_subdirectories_and_is_idempotent() {
 }
 
 #[test]
+fn init_store_writes_default_gitignore() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let root = StoreRoot::new(tmp.path().join(".zaino"));
+
+    init_store(&root).expect("initialize store");
+
+    let gitignore = std::fs::read_to_string(root.as_path().join(".gitignore"))
+        .expect("read default .gitignore");
+    for entry in [".env*", "*.key", "*.pem", "*~", ".DS_Store"] {
+        assert!(
+            gitignore.lines().any(|line| line == entry),
+            "missing .gitignore entry `{entry}` in:\n{gitignore}"
+        );
+    }
+}
+
+#[test]
+fn init_store_preserves_existing_gitignore() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let root = StoreRoot::new(tmp.path().join(".zaino"));
+    std::fs::create_dir_all(root.as_path()).expect("create store root");
+    let gitignore = root.as_path().join(".gitignore");
+    std::fs::write(&gitignore, "# custom\n").expect("write custom .gitignore");
+
+    init_store(&root).expect("initialize store");
+
+    assert_eq!(
+        std::fs::read_to_string(&gitignore).expect("read custom .gitignore"),
+        "# custom\n"
+    );
+}
+
+#[test]
 fn init_store_fails_when_root_is_existing_file() {
     let tmp = TempDir::new().expect("create temp dir");
     let file_path = tmp.path().join("not-a-dir");

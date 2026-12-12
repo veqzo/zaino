@@ -6,6 +6,7 @@ mod import;
 mod import_security;
 #[cfg(windows)]
 mod junctions;
+mod machine_role;
 mod packages;
 mod paths;
 mod status;

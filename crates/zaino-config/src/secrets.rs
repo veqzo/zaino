@@ -1,5 +1,11 @@
 //! `${VAR}` scanning, `$${VAR}` escaping, and value substitution for structured Store fields.
 
+mod keys;
+mod patterns;
+
+pub use keys::{is_exempt_secret_value, is_secret_key_name, secret_key_value};
+pub use patterns::{is_secret_value_pattern, private_key_marker, secret_pattern_spans};
+
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -391,13 +397,12 @@ pub fn detect_secret_value(
     value: &str,
 ) -> Option<DetectedSecret> {
     let trimmed = value.trim();
-    if trimmed.is_empty() || is_entirely_var_reference(trimmed) {
-        return None;
-    }
-
-    let key_is_secret = key.is_some_and(is_secret_key_name);
-    let value_is_secret = is_secret_value_pattern(trimmed);
-    if !key_is_secret && !value_is_secret {
+    if !is_secret_value_pattern(trimmed)
+        && !trimmed
+            .match_indices("-----BEGIN ")
+            .any(|(start, _)| private_key_marker(&trimmed[start..]).is_some())
+        && !key.is_some_and(|key| secret_key_value(key, trimmed, false, false))
+    {
         return None;
     }
 
@@ -476,13 +481,6 @@ pub fn suggest_var_name(context_prefix: &str, key: Option<&str>) -> String {
     }
 }
 
-fn is_single_var_ref(text: &str) -> bool {
-    matches!(
-        next_braced_token(text),
-        Some((BracedToken::VarRef(_), len)) if len == text.len()
-    )
-}
-
 /// Returns `true` if `text` is non-empty and consists solely of `${VAR}` references.
 pub fn is_only_var_refs(text: &str) -> bool {
     if text.is_empty() {
@@ -497,92 +495,6 @@ pub fn is_only_var_refs(text: &str) -> bool {
         }
     }
     true
-}
-
-fn is_entirely_var_reference(text: &str) -> bool {
-    if is_single_var_ref(text) {
-        return true;
-    }
-    if let Some(rest) = strip_auth_scheme_prefix(text, "Bearer ")
-        .or_else(|| strip_auth_scheme_prefix(text, "Basic "))
-    {
-        return is_single_var_ref(rest.trim());
-    }
-    false
-}
-
-/// Returns `true` if `key` looks like a secret-bearing field, header, or env var name.
-pub fn is_secret_key_name(key: &str) -> bool {
-    const SINGLE_TOKENS: [&str; 20] = [
-        "TOKEN",
-        "TOKENS",
-        "SECRET",
-        "SECRETS",
-        "PASSWORD",
-        "PASSWORDS",
-        "PASSWD",
-        "PASS",
-        "APIKEY",
-        "AUTH",
-        "AUTHORIZATION",
-        "CREDENTIAL",
-        "CREDENTIALS",
-        "BEARER",
-        "PAT",
-        "PWD",
-        "COOKIE",
-        "SESSION",
-        "PASSPHRASE",
-        "DSN",
-    ];
-    const PAIR_TOKENS: [(&str, &str); 3] = [("API", "KEY"), ("PRIVATE", "KEY"), ("ACCESS", "KEY")];
-
-    let tokens = split_key_tokens(key);
-    if tokens.iter().any(|tok| {
-        SINGLE_TOKENS.contains(&tok.as_str())
-            || tok.ends_with("PASSWORD")
-            || tok.ends_with("TOKEN")
-            || tok.ends_with("SECRET")
-            || tok.ends_with("KEY")
-    }) {
-        return true;
-    }
-    tokens
-        .windows(2)
-        .any(|pair| PAIR_TOKENS.contains(&(pair[0].as_str(), pair[1].as_str())))
-}
-
-fn split_key_tokens(key: &str) -> Vec<String> {
-    let chars: Vec<char> = key.chars().collect();
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-
-    for (idx, &ch) in chars.iter().enumerate() {
-        if !ch.is_ascii_alphanumeric() {
-            if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-
-        let prev = idx.checked_sub(1).and_then(|i| chars.get(i).copied());
-        let next = chars.get(idx + 1).copied();
-        let camel_boundary = !current.is_empty()
-            && ch.is_ascii_uppercase()
-            && (prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
-                || (prev.is_some_and(|p| p.is_ascii_uppercase())
-                    && next.is_some_and(|n| n.is_ascii_lowercase())));
-
-        if camel_boundary {
-            tokens.push(std::mem::take(&mut current));
-        }
-        current.push(ch.to_ascii_uppercase());
-    }
-
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
 }
 
 const SECRET_VALUE_PREFIXES: [&str; 33] = [
@@ -621,151 +533,9 @@ const SECRET_VALUE_PREFIXES: [&str; 33] = [
     "eyJ",
 ];
 
-const MAX_SECRET_TOKEN_BYTES: usize = 8 * 1024;
-
-// `has_dot` says whether `token` contains a `.`. Callers track it so long tokens stay linear.
-fn has_known_secret_prefix(token: &str, has_dot: bool) -> bool {
-    for prefix in SECRET_VALUE_PREFIXES {
-        if token.starts_with(prefix)
-            && token.len() >= 12
-            && !is_only_var_refs(&token[prefix.len()..])
-            && (prefix != "eyJ" || (has_dot && is_jwt_shape(token)))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Returns `true` if `val` contains a known secret value prefix, PEM header, auth scheme, or URL credential.
-pub fn is_secret_value_pattern(val: &str) -> bool {
-    if val.contains("-----BEGIN ") {
-        return true;
-    }
-    if has_url_userinfo(val) || has_secret_url_query_param(val) {
-        return true;
-    }
-
-    let mut token_end = 0usize;
-    let mut next_dot = val.find('.');
-    for (idx, _) in val.char_indices() {
-        if idx >= token_end {
-            token_end = idx + extract_value_token(&val[idx..]).len();
-        }
-        if next_dot.is_some_and(|dot| dot < idx) {
-            next_dot = val[idx..].find('.').map(|offset| idx + offset);
-        }
-        if !is_token_boundary(val, idx) {
-            continue;
-        }
-        let slice = &val[idx..];
-        let mut capped_end = token_end.min(idx + MAX_SECRET_TOKEN_BYTES);
-        while !val.is_char_boundary(capped_end) {
-            capped_end -= 1;
-        }
-        let has_dot = next_dot.is_some_and(|dot| dot < capped_end);
-        if has_known_secret_prefix(&val[idx..capped_end], has_dot) {
-            return true;
-        }
-        if let Some(rest) = strip_auth_scheme_prefix(slice, "Bearer ")
-            .or_else(|| strip_auth_scheme_prefix(slice, "Basic "))
-        {
-            let rest_trimmed = rest.trim_start();
-            let token = extract_value_token(rest_trimmed);
-            if !token.is_empty() && !is_only_var_refs(token) && token.len() + "Bearer ".len() >= 12
-            {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-fn is_token_boundary(val: &str, idx: usize) -> bool {
-    if idx == 0 {
-        return true;
-    }
-    val[..idx]
-        .chars()
-        .next_back()
-        .is_some_and(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
-}
-
-fn extract_value_token(slice: &str) -> &str {
-    let end = slice
-        .find(|ch: char| {
-            ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | ')' | ']' | '<' | '>')
-        })
-        .unwrap_or(slice.len());
-    &slice[..end]
-}
-
-fn is_jwt_shape(token: &str) -> bool {
-    let mut parts = token.split('.');
-    let (Some(h), Some(p)) = (parts.next(), parts.next()) else {
-        return false;
-    };
-    !h.is_empty() && !p.is_empty()
-}
-
 fn strip_auth_scheme_prefix<'a>(val: &'a str, prefix: &str) -> Option<&'a str> {
-    if val.len() < prefix.len() {
-        return None;
-    }
-    let (head, tail) = val.split_at(prefix.len());
+    let (head, tail) = val.split_at_checked(prefix.len())?;
     head.eq_ignore_ascii_case(prefix).then_some(tail)
-}
-
-fn has_url_userinfo(val: &str) -> bool {
-    let mut cursor = 0usize;
-    while let Some(rel) = val[cursor..].find("://") {
-        let after_scheme = &val[cursor + rel + 3..];
-        let authority = after_scheme
-            .split(['/', '?', '#', ' ', '\t', '"', '\''])
-            .next()
-            .unwrap_or(after_scheme);
-        if let Some((userinfo, _host)) = authority.split_once('@')
-            && !userinfo.is_empty()
-        {
-            let secret_part = userinfo
-                .split_once(':')
-                .map_or(userinfo, |(_user, pass)| pass)
-                .trim();
-            if !secret_part.is_empty() && !is_only_var_refs(secret_part) {
-                return true;
-            }
-        }
-        cursor += rel + 3 + authority.len();
-    }
-    false
-}
-
-fn has_secret_url_query_param(val: &str) -> bool {
-    let mut cursor = 0usize;
-    while let Some(rel) = val[cursor..].find("://") {
-        let after_scheme = &val[cursor + rel + 3..];
-        let url_rest = extract_value_token(after_scheme);
-        if let Some(params_start) = url_rest.find(['?', '#']) {
-            let params = &url_rest[params_start + 1..];
-            for pair in params.split(['&', '?', ';', '#']) {
-                let Some((param_name, param_val)) = pair.split_once('=') else {
-                    continue;
-                };
-                let trimmed_val = param_val.trim();
-                if trimmed_val.is_empty() || is_only_var_refs(trimmed_val) {
-                    continue;
-                }
-                if is_secret_key_name(param_name)
-                    || has_known_secret_prefix(trimmed_val, trimmed_val.contains('.'))
-                {
-                    return true;
-                }
-            }
-        }
-        cursor += rel + 3 + url_rest.len();
-    }
-    false
 }
 
 fn sanitize_var_segment(raw: &str) -> String {

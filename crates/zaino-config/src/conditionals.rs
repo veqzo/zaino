@@ -77,6 +77,20 @@ pub enum ConditionalError {
     },
 }
 
+/// Errors produced when merging an edited native Markdown body back into a Store body.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MergeConditionalError {
+    /// The existing Store body has malformed or unbalanced conditional blocks.
+    #[error(transparent)]
+    Conditional(#[from] ConditionalError),
+    /// The edited native body contains Zaino conditional directives.
+    #[error("edited native file contains conditional directives")]
+    NativeContainsDirectives,
+    /// The native edit spans or obscures a conditional block boundary.
+    #[error("edit cannot be mapped safely around conditional blocks")]
+    Unmappable,
+}
+
 /// Tracks `CommonMark` fenced code blocks (`` ``` `` or `~~~`) across lines.
 #[derive(Debug, Default)]
 pub(crate) struct FenceTracker {
@@ -144,6 +158,30 @@ struct OpenFrame {
     matched: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreLineKind {
+    MatchedContent,
+    Directive,
+    ClosingDirective,
+    UnmatchedContent,
+    MixedDirective,
+}
+
+#[derive(Debug)]
+struct StoreLine {
+    raw: String,
+    kind: StoreLineKind,
+    /// Number of conditional frames open after this line, matched or not.
+    depth: usize,
+}
+
+#[derive(Debug)]
+struct RenderedLine {
+    text: String,
+    store_idx: usize,
+    is_mixed: bool,
+}
+
 /// Evaluates `<!-- harness: ... -->`, `<!-- role: ... -->`, and `<!-- machine: ... -->` blocks.
 ///
 /// Unmatched blocks and all directive tags are stripped. Regular HTML comments and fenced code
@@ -152,25 +190,306 @@ pub fn evaluate_conditionals(
     body: &str,
     ctx: &ConditionContext<'_>,
 ) -> Result<String, ConditionalError> {
+    let (_, out_lines) = evaluate_lines(body, ctx)?;
+
+    if out_lines.iter().all(|line| line.text.is_empty()) {
+        return Ok(String::new());
+    }
+
+    let mut rendered = out_lines
+        .into_iter()
+        .map(|line| line.text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+/// Merges an edited native Markdown body back into the existing Store body, preserving
+/// conditional blocks (`<!-- harness: ... -->`, `<!-- role: ... -->`, `<!-- machine: ... -->`).
+pub fn merge_conditional_body(
+    store_body: &str,
+    edited_native_body: &str,
+    ctx: &ConditionContext<'_>,
+) -> Result<String, MergeConditionalError> {
+    if has_conditional_directives(edited_native_body) {
+        return Err(MergeConditionalError::NativeContainsDirectives);
+    }
+
+    let (store_lines, rendered_lines) = evaluate_lines(store_body, ctx)?;
+    let base: Vec<&str> = rendered_lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect();
+    let normalized_edit = edited_native_body.replace("\r\n", "\n");
+    let edit_content = normalized_edit
+        .strip_suffix('\n')
+        .unwrap_or(&normalized_edit);
+    let edited: Vec<&str> = if edit_content.is_empty() && normalized_edit.is_empty() {
+        Vec::new()
+    } else {
+        edit_content.split('\n').collect()
+    };
+
+    let hunks = diff_hunks(&base, &edited);
+    let mut merged: Vec<String> = Vec::with_capacity(store_lines.len());
+    let mut s_cursor = 0usize;
+
+    for hunk in hunks {
+        if hunk.base_start < hunk.base_end {
+            let s_first = rendered_lines[hunk.base_start].store_idx;
+            let s_last = rendered_lines[hunk.base_end - 1].store_idx;
+            if rendered_lines[hunk.base_start..hunk.base_end]
+                .iter()
+                .any(|line| line.is_mixed)
+                || store_lines[s_first..=s_last]
+                    .iter()
+                    .any(|line| line.kind != StoreLineKind::MatchedContent)
+            {
+                return Err(MergeConditionalError::Unmappable);
+            }
+            for line in &store_lines[s_cursor..s_first] {
+                merged.push(line.raw.clone());
+            }
+            for &line in &edited[hunk.edit_start..hunk.edit_end] {
+                merged.push(line.to_owned());
+            }
+            s_cursor = s_last + 1;
+        } else if rendered_lines.is_empty() {
+            if store_lines
+                .iter()
+                .any(|line| line.kind != StoreLineKind::MatchedContent)
+            {
+                return Err(MergeConditionalError::Unmappable);
+            }
+            for &line in &edited[hunk.edit_start..hunk.edit_end] {
+                merged.push(line.to_owned());
+            }
+        } else if hunk.base_start == rendered_lines.len() {
+            // Appending at the end of the rendered native view maps after the last visible
+            // Store line. Skip the hidden tail of a block that is still open there so the new
+            // text stays outside it, and stop before a following hidden top-level block.
+            let mut insert_after = rendered_lines
+                .last()
+                .map_or(0, |line| line.store_idx.saturating_add(1));
+            let open_depth = rendered_lines
+                .last()
+                .map_or(0, |line| store_lines[line.store_idx].depth);
+            if open_depth > 0 {
+                while insert_after < store_lines.len() {
+                    let depth = store_lines[insert_after].depth;
+                    insert_after += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            for line in &store_lines[s_cursor..insert_after] {
+                merged.push(line.raw.clone());
+            }
+            s_cursor = insert_after;
+            for &line in &edited[hunk.edit_start..hunk.edit_end] {
+                merged.push(line.to_owned());
+            }
+        } else if hunk.base_start == 0 {
+            let s_next = rendered_lines[0].store_idx;
+            if store_lines[0..s_next]
+                .iter()
+                .any(|line| line.kind == StoreLineKind::UnmatchedContent)
+            {
+                return Err(MergeConditionalError::Unmappable);
+            }
+            for &line in &edited[hunk.edit_start..hunk.edit_end] {
+                merged.push(line.to_owned());
+            }
+        } else {
+            let s_prev = rendered_lines[hunk.base_start - 1].store_idx;
+            let s_next = rendered_lines[hunk.base_start].store_idx;
+            if store_lines[s_prev + 1..s_next]
+                .iter()
+                .any(|line| line.kind == StoreLineKind::UnmatchedContent)
+            {
+                return Err(MergeConditionalError::Unmappable);
+            }
+            // Insert after the closing directives of the preceding matched block so new text
+            // does not become conditional.
+            let mut insert_after = s_prev + 1;
+            while insert_after < s_next
+                && store_lines[insert_after].kind == StoreLineKind::ClosingDirective
+            {
+                insert_after += 1;
+            }
+            for line in &store_lines[s_cursor..insert_after] {
+                merged.push(line.raw.clone());
+            }
+            for &line in &edited[hunk.edit_start..hunk.edit_end] {
+                merged.push(line.to_owned());
+            }
+            s_cursor = insert_after;
+        }
+    }
+
+    for line in &store_lines[s_cursor..] {
+        merged.push(line.raw.clone());
+    }
+
+    let out = if merged.is_empty() {
+        String::new()
+    } else {
+        let mut joined = merged.join("\n");
+        joined.push('\n');
+        joined
+    };
+
+    if evaluate_conditionals(&out, ctx)? != canonical_body(edited_native_body) {
+        return Err(MergeConditionalError::Unmappable);
+    }
+
+    Ok(out)
+}
+
+/// Normalizes `body` to the exact shape [`evaluate_conditionals`] returns for the same body when
+/// it contains no conditional directives.
+fn canonical_body(body: &str) -> String {
+    let normalized = body.replace("\r\n", "\n");
+    let content = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    let lines: Vec<&str> = if content.is_empty() && normalized.is_empty() {
+        Vec::new()
+    } else {
+        content.split('\n').collect()
+    };
+    if lines.iter().all(|line| line.is_empty()) {
+        return String::new();
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiffHunk {
+    base_start: usize,
+    base_end: usize,
+    edit_start: usize,
+    edit_end: usize,
+}
+
+fn diff_hunks(base: &[&str], edited: &[&str]) -> Vec<DiffHunk> {
+    let mut prefix = 0usize;
+    while prefix < base.len() && prefix < edited.len() && base[prefix] == edited[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while prefix + suffix < base.len()
+        && prefix + suffix < edited.len()
+        && base[base.len() - 1 - suffix] == edited[edited.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mid_base = &base[prefix..base.len() - suffix];
+    let mid_edit = &edited[prefix..edited.len() - suffix];
+
+    if mid_base.is_empty() && mid_edit.is_empty() {
+        return Vec::new();
+    }
+
+    if mid_base.len().saturating_mul(mid_edit.len()) > 4_000_000 {
+        return vec![DiffHunk {
+            base_start: prefix,
+            base_end: base.len() - suffix,
+            edit_start: prefix,
+            edit_end: edited.len() - suffix,
+        }];
+    }
+
+    let m = mid_base.len();
+    let n = mid_edit.len();
+    let cols = n + 1;
+    let mut dp = vec![0usize; (m + 1) * cols];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * cols + j] = if mid_base[i] == mid_edit[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+
+    let mut hunks = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < m || j < n {
+        if i < m && j < n && mid_base[i] == mid_edit[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let b_start = prefix + i;
+        let e_start = prefix + j;
+        while (i < m || j < n) && !(i < m && j < n && mid_base[i] == mid_edit[j]) {
+            if i < m && (j == n || dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        hunks.push(DiffHunk {
+            base_start: b_start,
+            base_end: prefix + i,
+            edit_start: e_start,
+            edit_end: prefix + j,
+        });
+    }
+    hunks
+}
+
+fn evaluate_lines(
+    body: &str,
+    ctx: &ConditionContext<'_>,
+) -> Result<(Vec<StoreLine>, Vec<RenderedLine>), ConditionalError> {
     let normalized = body.replace("\r\n", "\n");
     let content = normalized.strip_suffix('\n').unwrap_or(&normalized);
     let mut fence = FenceTracker::default();
     let mut stack: Vec<OpenFrame> = Vec::new();
-    let mut out_lines: Vec<String> = Vec::new();
+    let mut store_lines: Vec<StoreLine> = Vec::new();
+    let mut out_lines: Vec<RenderedLine> = Vec::new();
     let mut last_was_blank = false;
     let mut saw_removed_boundary = false;
 
-    for (idx, raw_line) in content.split('\n').enumerate() {
+    let raw_lines: Vec<&str> = if content.is_empty() && normalized.is_empty() {
+        Vec::new()
+    } else {
+        content.split('\n').collect()
+    };
+
+    for (idx, raw_line) in raw_lines.into_iter().enumerate() {
         let lineno = idx + 1;
 
         let stack_matches = stack.iter().all(|frame| frame.matched);
 
         if fence.step(raw_line) {
             if stack_matches {
-                out_lines.push(raw_line.to_owned());
+                store_lines.push(StoreLine {
+                    raw: raw_line.to_owned(),
+                    kind: StoreLineKind::MatchedContent,
+                    depth: stack.len(),
+                });
+                out_lines.push(RenderedLine {
+                    text: raw_line.to_owned(),
+                    store_idx: idx,
+                    is_mixed: false,
+                });
                 last_was_blank = false;
                 saw_removed_boundary = false;
             } else {
+                store_lines.push(StoreLine {
+                    raw: raw_line.to_owned(),
+                    kind: StoreLineKind::UnmatchedContent,
+                    depth: stack.len(),
+                });
                 saw_removed_boundary = true;
             }
             continue;
@@ -183,17 +502,35 @@ pub fn evaluate_conditionals(
 
         if !has_directives {
             if stack_matches {
+                store_lines.push(StoreLine {
+                    raw: raw_line.to_owned(),
+                    kind: StoreLineKind::MatchedContent,
+                    depth: stack.len(),
+                });
                 if raw_line.trim().is_empty() {
                     if !((out_lines.is_empty() || last_was_blank) && saw_removed_boundary) {
-                        out_lines.push(String::new());
+                        out_lines.push(RenderedLine {
+                            text: String::new(),
+                            store_idx: idx,
+                            is_mixed: false,
+                        });
                         last_was_blank = true;
                     }
                 } else {
-                    out_lines.push(raw_line.to_owned());
+                    out_lines.push(RenderedLine {
+                        text: raw_line.to_owned(),
+                        store_idx: idx,
+                        is_mixed: false,
+                    });
                     last_was_blank = false;
                     saw_removed_boundary = false;
                 }
             } else {
+                store_lines.push(StoreLine {
+                    raw: raw_line.to_owned(),
+                    kind: StoreLineKind::UnmatchedContent,
+                    depth: stack.len(),
+                });
                 saw_removed_boundary = true;
             }
             continue;
@@ -202,6 +539,8 @@ pub fn evaluate_conditionals(
         let mut buf = String::new();
         let mut saw_non_ws_text = false;
         let mut dropped_non_empty_text = false;
+        let mut saw_open = false;
+        let mut saw_close = false;
 
         for seg in segments {
             match seg {
@@ -216,6 +555,7 @@ pub fn evaluate_conditionals(
                     }
                 }
                 Segment::Open { kind, values } => {
+                    saw_open = true;
                     let matched = matches_ctx(kind, &values, ctx);
                     stack.push(OpenFrame {
                         kind,
@@ -223,33 +563,57 @@ pub fn evaluate_conditionals(
                         matched,
                     });
                 }
-                Segment::Close { kind } => match stack.pop() {
-                    None => {
-                        return Err(ConditionalError::UnexpectedClosing { kind, line: lineno });
+                Segment::Close { kind } => {
+                    saw_close = true;
+                    match stack.pop() {
+                        None => {
+                            return Err(ConditionalError::UnexpectedClosing { kind, line: lineno });
+                        }
+                        Some(frame) if frame.kind != kind => {
+                            return Err(ConditionalError::MismatchedClosing {
+                                expected: frame.kind,
+                                found: kind,
+                                line: lineno,
+                            });
+                        }
+                        Some(_) => {}
                     }
-                    Some(frame) if frame.kind != kind => {
-                        return Err(ConditionalError::MismatchedClosing {
-                            expected: frame.kind,
-                            found: kind,
-                            line: lineno,
-                        });
-                    }
-                    Some(_) => {}
-                },
+                }
             }
         }
 
         if !saw_non_ws_text || buf.trim().is_empty() {
+            let kind = if dropped_non_empty_text {
+                StoreLineKind::UnmatchedContent
+            } else if saw_close && !saw_open {
+                StoreLineKind::ClosingDirective
+            } else {
+                StoreLineKind::Directive
+            };
+            store_lines.push(StoreLine {
+                raw: raw_line.to_owned(),
+                kind,
+                depth: stack.len(),
+            });
             saw_removed_boundary = true;
             continue;
         }
 
-        if dropped_non_empty_text {
-            let trimmed_end = buf.trim_end_matches([' ', '\t']).to_owned();
-            out_lines.push(trimmed_end);
+        store_lines.push(StoreLine {
+            raw: raw_line.to_owned(),
+            kind: StoreLineKind::MixedDirective,
+            depth: stack.len(),
+        });
+        let text = if dropped_non_empty_text {
+            buf.trim_end_matches([' ', '\t']).to_owned()
         } else {
-            out_lines.push(buf);
-        }
+            buf
+        };
+        out_lines.push(RenderedLine {
+            text,
+            store_idx: idx,
+            is_mixed: true,
+        });
         last_was_blank = false;
         saw_removed_boundary = false;
     }
@@ -262,18 +626,12 @@ pub fn evaluate_conditionals(
     }
 
     if saw_removed_boundary {
-        while out_lines.last().is_some_and(String::is_empty) {
+        while out_lines.last().is_some_and(|line| line.text.is_empty()) {
             out_lines.pop();
         }
     }
 
-    if out_lines.iter().all(String::is_empty) {
-        return Ok(String::new());
-    }
-
-    let mut rendered = out_lines.join("\n");
-    rendered.push('\n');
-    Ok(rendered)
+    Ok((store_lines, out_lines))
 }
 
 fn matches_ctx(kind: ConditionKind, values: &[String], ctx: &ConditionContext<'_>) -> bool {

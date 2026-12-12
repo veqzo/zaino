@@ -4,29 +4,23 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, convert_markdown_for_store};
+use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, NativeTargetKind};
 
 use super::super::{
     ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, OverwriteMode, SecretPrompter,
-    read_bounded_bytes, write_store_file,
+    convert_markdown, read_bounded_bytes, write_store_file,
 };
-use super::{
-    KeyArmorKind, is_pem_body_line, is_pem_header_line, read_utf8, sanitize_markdown_secrets,
-    sanitize_support_file_secrets, trim_pem_candidate,
-};
-
-const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
-const PEM_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY-----";
-const PEM_PGP_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY BLOCK-----";
+use super::{read_utf8, sanitize_markdown_secrets, sanitize_support_file_secrets};
 
 pub(super) fn import_skills(
     home_dir: &Path,
+    claude: &zaino_harness::ClaudePaths,
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let claude_skills = collect_skill_dirs(&home_dir.join(".claude").join("skills"))?;
+    let claude_skills = collect_skill_dirs(&claude.root_dir.join("skills"))?;
     let agy_skills = collect_skill_dirs(&home_dir.join(".gemini").join("config").join("skills"))?;
 
     for (name, c_dir) in &claude_skills {
@@ -39,6 +33,7 @@ pub(super) fn import_skills(
                     &c_files,
                     &store_root.join("skills").join(name),
                     None,
+                    None,
                     overwrite,
                     prompter,
                     report,
@@ -49,6 +44,7 @@ pub(super) fn import_skills(
                     &c_files,
                     &store_root.join("skills").join(name),
                     Some(Harness::Claude),
+                    None,
                     overwrite,
                     prompter,
                     report,
@@ -56,8 +52,11 @@ pub(super) fn import_skills(
                 write_skill_dir(
                     a_dir,
                     &a_files,
-                    &store_root.join("skills").join(format!("{name}-agy")),
+                    &store_root
+                        .join("skills")
+                        .join(super::disambiguate_store_name(name, "agy")),
                     Some(Harness::Agy),
+                    Some(name),
                     overwrite,
                     prompter,
                     report,
@@ -68,6 +67,7 @@ pub(super) fn import_skills(
                 c_dir,
                 &c_files,
                 &store_root.join("skills").join(name),
+                None,
                 None,
                 overwrite,
                 prompter,
@@ -84,6 +84,7 @@ pub(super) fn import_skills(
                 &a_files,
                 &store_root.join("skills").join(name),
                 None,
+                None,
                 overwrite,
                 prompter,
                 report,
@@ -94,12 +95,19 @@ pub(super) fn import_skills(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-file skill import needs the native identity, resolved Store target, Adopt state, and report state"
+)]
 pub(in super::super) fn import_single_skill_file(
     source: ImportSource<'_>,
     skill_name: &str,
     rel_path: &Path,
     harness: Harness,
+    store_dir: &Path,
     store_root: &Path,
+    kind: Option<&NativeTargetKind>,
+    adopt: super::super::AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -142,18 +150,39 @@ pub(in super::super) fn import_single_skill_file(
         ));
         return Ok(());
     }
-    let target = store_root.join("skills").join(skill_name).join(rel_path);
+    let variant = store_dir != store_root.join("skills").join(skill_name);
+    let target = store_dir.join(rel_path);
     if rel_path == Path::new("SKILL.md") {
-        let raw = sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?;
-        let converted = convert_markdown_for_store(
-            &raw,
+        let Some(raw) =
+            sanitize_markdown_secrets(skill_src_file, source.text()?, prompter, report)?
+        else {
+            return Ok(());
+        };
+        let opts = if variant {
+            super::variant_markdown_options(skill_name, harness)
+        } else {
             MarkdownImportOptions {
                 harness,
                 is_root: false,
                 tag_claude_only: false,
                 force_harness_tag: None,
-            },
+                native_name: None,
+            }
+        };
+        let converted = super::super::merge_or_convert_markdown_for_store(
+            skill_src_file,
+            store_root,
+            &target,
+            &raw,
+            &opts,
+            kind,
+            adopt,
         )?;
+        let converted = if adopt.tracked_sources.is_none() {
+            super::preserve_existing_routing(&converted, &target)?
+        } else {
+            converted
+        };
         write_store_file(
             store_root,
             &target,
@@ -217,16 +246,11 @@ fn sanitize_skill_support_bytes(
         ));
         return Ok(None);
     };
-    if contains_pem_private_key_block(raw) {
-        report.warnings.push(format!(
-            "skipped PEM private key skill support file: {}",
-            path.display()
-        ));
-        return Ok(None);
-    }
     let replaced_before = report.replaced_secrets.len();
     let skipped_before = report.skipped_secrets.len();
-    let sanitized = sanitize_support_file_secrets(path, raw, prompter, report)?;
+    let Some(sanitized) = sanitize_support_file_secrets(path, raw, prompter, report)? else {
+        return Ok(None);
+    };
     if report.replaced_secrets.len() == replaced_before
         && report.skipped_secrets.len() == skipped_before
     {
@@ -235,64 +259,30 @@ fn sanitize_skill_support_bytes(
     Ok(Some(sanitized.into_bytes()))
 }
 
-fn contains_pem_private_key_block(raw: &str) -> bool {
-    let lines: Vec<&str> = raw.lines().collect();
-    for (index, line) in lines.iter().enumerate() {
-        let Some(begin) = line.find(PEM_BEGIN_PREFIX) else {
-            continue;
-        };
-        let Some((marker_end, armor_kind)) = find_private_key_marker_end(&line[begin..]) else {
-            continue;
-        };
-        let after_marker = &line[begin + marker_end..];
-        if let Some(escaped) = after_marker
-            .find("\\n")
-            .map(|offset| &after_marker[offset + 2..])
-            && escaped
-                .split("\\n")
-                .map(trim_pem_candidate)
-                .find(|segment| !segment.is_empty())
-                .is_some_and(|segment| {
-                    is_pem_header_line(segment, armor_kind) || is_pem_body_line(segment)
-                })
-        {
-            return true;
-        }
-        let Some(next) = lines[index + 1..]
-            .iter()
-            .map(|candidate| trim_pem_candidate(candidate))
-            .find(|candidate| !candidate.is_empty())
-        else {
-            return false;
-        };
-        if is_pem_header_line(next, armor_kind) || is_pem_body_line(next) {
-            return true;
-        }
-    }
-    false
-}
-
-fn find_private_key_marker_end(line: &str) -> Option<(usize, KeyArmorKind)> {
-    [
-        (PEM_PRIVATE_KEY_SUFFIX, KeyArmorKind::Pem),
-        (PEM_PGP_PRIVATE_KEY_SUFFIX, KeyArmorKind::Pgp),
-    ]
-    .into_iter()
-    .filter_map(|(suffix, kind)| line.find(suffix).map(|pos| (pos + suffix.len(), kind)))
-    .min_by_key(|(end, _)| *end)
-}
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private skill directory writer passes source, target, variant metadata, and output state"
+)]
 fn write_skill_dir(
     src_dir: &Path,
     rel_files: &[PathBuf],
     dest_dir: &Path,
     force_harness: Option<Harness>,
+    native_name: Option<&str>,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let store_root = dest_dir.parent().and_then(Path::parent).unwrap_or(dest_dir);
-    for rel in rel_files {
+    let skill_md_index = rel_files
+        .iter()
+        .position(|rel| rel == Path::new("SKILL.md"));
+    let ordered_indices = skill_md_index
+        .into_iter()
+        .chain((0..rel_files.len()).filter(move |&idx| Some(idx) != skill_md_index));
+
+    for idx in ordered_indices {
+        let rel = &rel_files[idx];
         let src_file = src_dir.join(rel);
         let meta = fs::symlink_metadata(&src_file).map_err(|source| ImportError::ReadFile {
             path: src_file.clone(),
@@ -325,14 +315,23 @@ fn write_skill_dir(
                 path: src_file.clone(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
             })?;
-            let raw = sanitize_markdown_secrets(&src_file, &raw_text, prompter, report)?;
-            let converted = convert_markdown_for_store(
+            let Some(raw) = sanitize_markdown_secrets(&src_file, &raw_text, prompter, report)?
+            else {
+                report.warnings.push(format!(
+                    "skipped skill directory {}: SKILL.md contains skipped secret",
+                    src_dir.display()
+                ));
+                return Ok(());
+            };
+            let converted = convert_markdown(
+                &src_file,
                 &raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: force_harness.unwrap_or(Harness::Claude),
                     is_root: false,
                     tag_claude_only: false,
                     force_harness_tag: force_harness,
+                    native_name: native_name.map(str::to_owned),
                 },
             )?;
             write_store_file(
@@ -373,22 +372,26 @@ fn skills_equal(
             let (Some(c_raw), Some(a_raw)) = (read_utf8(&c_path)?, read_utf8(&a_path)?) else {
                 return Ok(false);
             };
-            let c_norm = convert_markdown_for_store(
+            let c_norm = convert_markdown(
+                &c_path,
                 &c_raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Claude,
                     is_root: false,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
-            let a_norm = convert_markdown_for_store(
+            let a_norm = convert_markdown(
+                &a_path,
                 &a_raw,
-                MarkdownImportOptions {
+                &MarkdownImportOptions {
                     harness: Harness::Agy,
                     is_root: false,
                     tag_claude_only: false,
                     force_harness_tag: None,
+                    native_name: None,
                 },
             )?;
             if c_norm != a_norm {

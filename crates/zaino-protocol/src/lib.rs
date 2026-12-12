@@ -48,7 +48,7 @@ impl<'a> StoreRelativePath<'a> {
     /// Validates portable Store path syntax. Callers must also check filesystem links.
     #[must_use]
     pub fn parse(raw: &'a str) -> Option<Self> {
-        if raw.starts_with('-') || raw.split('/').any(disallowed_store_component) {
+        if raw.starts_with('-') || !raw.split('/').all(|part| is_safe_component(part, true)) {
             return None;
         }
         Some(Self(raw))
@@ -61,27 +61,35 @@ impl<'a> StoreRelativePath<'a> {
     }
 }
 
-fn disallowed_store_component(component: &str) -> bool {
+/// Checks a Git tree path component for Git aliases and Windows device names.
+#[must_use]
+pub fn is_safe_tree_component(component: &str) -> bool {
+    is_safe_component(component, false)
+}
+
+// Keep the established Store wire policy for zero-numbered ports. Package files
+// also use Windows names that the filesystem accepts, including COM0 and LPT0.
+fn is_safe_component(component: &str, reserve_zero_ports: bool) -> bool {
     if component.is_empty()
         || component.ends_with(['.', ' '])
-        || component.contains(['\\', ':', '\0'])
+        || component.contains(['/', '\\', ':', '\0'])
         || is_git_alias_component(component)
     {
-        return true;
+        return false;
     }
     let stem = component.split('.').next().unwrap_or_default().trim_end();
     let stem = stem.to_ascii_uppercase();
-    matches!(
+    !(matches!(
         stem.as_str(),
         "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
     ) || ["COM", "LPT"].into_iter().any(|prefix| {
         stem.strip_prefix(prefix).is_some_and(|suffix| {
             matches!(
                 suffix,
-                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            ) || (reserve_zero_ports && suffix == "0")
         })
-    })
+    }))
 }
 
 /// Returns true when `component` spells the Git metadata directory through a

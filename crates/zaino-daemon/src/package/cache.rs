@@ -5,13 +5,13 @@ use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use zaino_config::{detect_license_name, has_embedded_repo_credentials, read_bounded};
-use zaino_protocol::is_git_alias_component;
+use zaino_config::{has_embedded_repo_credentials, read_bounded};
+use zaino_protocol::is_safe_tree_component;
 
 use super::PackageError;
 use crate::git::{
-    DEFAULT_GIT_TIMEOUT, GitError, GitOutput, format_git_args, is_local_repo, run_git,
-    run_git_raw_with_protocol, run_git_with_protocol,
+    DEFAULT_GIT_TIMEOUT, GitError, GitOutput, is_local_repo, require_git_success, run_git,
+    run_git_bounded, run_git_raw, run_git_transfer,
 };
 
 /// Largest single file accepted from an upstream package.
@@ -20,6 +20,18 @@ pub(crate) const MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
 pub(crate) const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
 /// Largest number of files accepted for one package read.
 const MAX_FILE_COUNT: usize = 2000;
+const MAX_TREE_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CACHE_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
+const TRANSFER_CONFIG: [&str; 8] = [
+    "-c",
+    "transfer.fsckObjects=true",
+    "-c",
+    "fetch.unpackLimit=1",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "maintenance.auto=false",
+];
 
 /// Read limits applied to one package tree.
 #[derive(Debug, Clone, Copy)]
@@ -44,11 +56,11 @@ impl Default for PackageLimits {
 enum TreeScope {
     /// Every blob below the given upstream path.
     Subtree,
-    /// Only top-level files whose names are license candidates.
-    RootLicenses,
+    /// Only direct children whose names are license candidates.
+    Licenses,
 }
 
-const LICENSE_CANDIDATES: [&str; 9] = [
+pub(super) const LICENSE_CANDIDATES: [&str; 9] = [
     "LICENSE",
     "LICENSE.md",
     "LICENSE.txt",
@@ -59,6 +71,24 @@ const LICENSE_CANDIDATES: [&str; 9] = [
     "COPYING.md",
     "COPYING.txt",
 ];
+
+/// A shared budget for upstream files, skipped links, and inherited license copies.
+#[derive(Debug, Default)]
+pub(super) struct PackageReadBudget {
+    limits: PackageLimits,
+    bytes: u64,
+    files: usize,
+}
+
+impl PackageReadBudget {
+    pub(super) fn charge(&mut self, path: &str, size: u64) -> Result<(), PackageError> {
+        check_blob_size(path, size, self.limits)?;
+        check_file_count(self.files, self.limits)?;
+        self.bytes = check_total_size(self.bytes, size, self.limits)?;
+        self.files += 1;
+        Ok(())
+    }
+}
 
 /// Discovered skill directory inside an upstream repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +130,14 @@ pub(super) fn reject_option_like(field: &'static str, value: &str) -> Result<(),
 
 /// Ensures the upstream cache repository exists and is fetched from `repo`.
 pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), PackageError> {
+    sync_cache_repo_with_limit(cache_dir, repo, MAX_CACHE_OBJECT_BYTES)
+}
+
+fn sync_cache_repo_with_limit(
+    cache_dir: &Path,
+    repo: &str,
+    limit: u64,
+) -> Result<(), PackageError> {
     reject_option_like("repo", repo)?;
     if has_embedded_repo_credentials(repo) {
         return Err(PackageError::EmbeddedRepoCredentials);
@@ -107,53 +145,62 @@ pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), Packag
     let allow_file = is_local_repo(repo);
     if cache_dir.join(".git").is_dir() {
         run_git(Some(cache_dir), ["remote", "set-url", "origin", "--", repo])?;
-        run_git_with_protocol(
-            Some(cache_dir),
-            [
-                "-c",
-                "transfer.fsckObjects=true",
-                "fetch",
-                "--prune",
-                "--tags",
-                "origin",
-            ],
-            allow_file,
+        let args = ["fetch", "--prune", "--tags", "origin"];
+        require_git_success(
+            cache_transfer(Some(cache_dir), &args, allow_file, cache_dir, limit)?,
+            &args,
         )?;
         return Ok(());
     }
 
-    if cache_dir.exists() {
-        std::fs::remove_dir_all(cache_dir).map_err(|source| PackageError::Io {
-            path: cache_dir.to_path_buf(),
-            source,
-        })?;
-    }
-    if let Some(parent) = cache_dir.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| PackageError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
+    let parent = cache_dir.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|source| PackageError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let staging = tempfile::tempdir_in(parent).map_err(|source| PackageError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let staged_repo = staging.path().join("repo");
+    let dest = staged_repo.to_string_lossy();
+    let args = ["clone", "--no-local", "--no-checkout", "--", repo, &dest];
+    let output = cache_transfer(None, &args, allow_file, &staged_repo, limit)?;
+    require_git_success(output, &args)?;
+    std::fs::rename(&staged_repo, cache_dir).map_err(|source| PackageError::Io {
+        path: cache_dir.to_path_buf(),
+        source,
+    })
+}
 
-    if let Err(err) = run_git_with_protocol(
-        None,
-        [
-            "-c",
-            "transfer.fsckObjects=true",
-            "clone",
-            "--no-checkout",
-            "--",
-            repo,
-            &cache_dir.to_string_lossy(),
-        ],
+fn cache_transfer(
+    cwd: Option<&Path>,
+    args: &[&str],
+    allow_file: bool,
+    repo_dir: &Path,
+    limit: u64,
+) -> Result<GitOutput, GitError> {
+    let transfer_args: Vec<_> = TRANSFER_CONFIG
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect();
+    run_git_transfer(
+        cwd,
+        &transfer_args,
         allow_file,
-    ) {
-        if let Err(rm_err) = std::fs::remove_dir_all(cache_dir) {
-            tracing::debug!(?rm_err, path = %cache_dir.display(), "failed to clean partial cache clone");
-        }
-        return Err(err.into());
-    }
-    Ok(())
+        &repo_dir.join(".git").join("objects"),
+        limit,
+    )
+}
+
+fn fetch_cache(cache_dir: &Path, args: &[&str], allow_file: bool) -> Result<GitOutput, GitError> {
+    cache_transfer(
+        Some(cache_dir),
+        args,
+        allow_file,
+        cache_dir,
+        MAX_CACHE_OBJECT_BYTES,
+    )
 }
 
 /// Runs a git lookup in `cache_dir`; only a clean "not found" exit yields `None`.
@@ -163,10 +210,17 @@ pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), Packag
 fn lookup(
     cache_dir: &Path,
     args: &[&str],
-    allow_file: bool,
     not_found: impl Fn(Option<i32>, &str) -> bool,
 ) -> Result<Option<GitOutput>, PackageError> {
-    let output = run_git_raw_with_protocol(Some(cache_dir), args, DEFAULT_GIT_TIMEOUT, allow_file)?;
+    let output = run_git_raw(Some(cache_dir), args, DEFAULT_GIT_TIMEOUT)?;
+    lookup_result(output, args, not_found)
+}
+
+fn lookup_result(
+    output: GitOutput,
+    args: &[&str],
+    not_found: impl Fn(Option<i32>, &str) -> bool,
+) -> Result<Option<GitOutput>, PackageError> {
     if output.status.success() {
         return Ok(Some(output));
     }
@@ -174,15 +228,7 @@ fn lookup(
     if not_found(output.status.code(), &stderr) {
         return Ok(None);
     }
-    Err(GitError::CommandFailed {
-        args: format_git_args(args),
-        code: output
-            .status
-            .code()
-            .map_or_else(|| "signal".to_owned(), |c| c.to_string()),
-        stderr,
-    }
-    .into())
+    Ok(Some(require_git_success(output, args)?))
 }
 
 /// Silent exit 1 is how `--quiet` git plumbing reports a missing object or ref.
@@ -202,7 +248,6 @@ fn rev_parse_commit(cache_dir: &Path, rev: &str) -> Result<Option<String>, Packa
             "--end-of-options",
             &spec,
         ],
-        false,
         quiet_miss,
     )?;
     Ok(found.map(|out| out.stdout_lossy().trim().to_owned()))
@@ -224,17 +269,10 @@ pub(super) fn resolve_target_commit(
         reject_option_like("ref", trimmed)?;
 
         // Try fetching the explicit ref in case it is not in the default refspec.
-        let fetched = lookup(
-            cache_dir,
-            &[
-                "-c",
-                "transfer.fsckObjects=true",
-                "fetch",
-                "--",
-                "origin",
-                trimmed,
-            ],
-            allow_file,
+        let args = ["fetch", "--", "origin", trimmed];
+        let fetched = lookup_result(
+            fetch_cache(cache_dir, &args, allow_file)?,
+            &args,
             |_, stderr| {
                 stderr.contains("couldn't find remote ref")
                     || stderr.contains("not our ref")
@@ -270,7 +308,6 @@ pub(super) fn resolve_target_commit(
             "--quiet",
             "refs/remotes/origin/HEAD",
         ],
-        false,
         quiet_miss,
     )?;
     if let Some(out) = symbolic {
@@ -300,31 +337,11 @@ pub(super) fn resolve_target_commit(
     Err(PackageError::NoDefaultCommit)
 }
 
-/// Checks out `commit` detached in the upstream cache repository.
-pub(super) fn checkout_cache_commit(cache_dir: &Path, commit: &str) -> Result<(), PackageError> {
-    reject_option_like("commit", commit)?;
-    run_git(Some(cache_dir), ["checkout", "--detach", "--force", commit])?;
-    run_git(Some(cache_dir), ["clean", "-fd"])?;
-    Ok(())
-}
-
 fn validate_tree_path(path: &str) -> Result<(), PackageError> {
-    if path.is_empty() {
+    if !path.split('/').all(is_safe_tree_component) {
         return Err(PackageError::UnsafeTreePath {
             path: path.to_owned(),
         });
-    }
-    for part in path.split('/') {
-        if part.is_empty()
-            || part == "."
-            || part == ".."
-            || is_git_alias_component(part)
-            || part.contains(['\\', ':', '\0'])
-        {
-            return Err(PackageError::UnsafeTreePath {
-                path: path.to_owned(),
-            });
-        }
     }
     Ok(())
 }
@@ -334,27 +351,30 @@ pub(super) fn read_tree_files(
     cache_dir: &Path,
     commit: &str,
     upstream_path: &str,
+    budget: &mut PackageReadBudget,
 ) -> Result<ReadFiles, PackageError> {
     read_tree(
         cache_dir,
         commit,
         Some(upstream_path),
         TreeScope::Subtree,
-        PackageLimits::default(),
+        budget,
     )
 }
 
-/// Reads only top-level license candidates at `commit` without walking subdirectories.
-pub(super) fn read_root_license_files(
+/// Reads only direct license candidates at the given upstream path.
+pub(super) fn read_license_files(
     cache_dir: &Path,
     commit: &str,
+    upstream_path: &str,
+    budget: &mut PackageReadBudget,
 ) -> Result<ReadFiles, PackageError> {
     read_tree(
         cache_dir,
         commit,
-        None,
-        TreeScope::RootLicenses,
-        PackageLimits::default(),
+        Some(upstream_path),
+        TreeScope::Licenses,
+        budget,
     )
 }
 
@@ -363,10 +383,14 @@ fn read_tree(
     commit: &str,
     upstream_path: Option<&str>,
     scope: TreeScope,
-    limits: PackageLimits,
+    budget: &mut PackageReadBudget,
 ) -> Result<ReadFiles, PackageError> {
+    let subtree = upstream_path.filter(|path| *path != ".");
+    if let Some(path) = subtree {
+        validate_tree_path(path)?;
+    }
     let mut args = vec!["ls-tree"];
-    if scope == TreeScope::Subtree {
+    if scope == TreeScope::Subtree || subtree.is_some() {
         args.push("-r");
     }
     args.extend(["-l", "-z", "--full-tree", "--end-of-options", commit]);
@@ -375,13 +399,12 @@ fn read_tree(
         args.push(path);
     }
 
-    let output = run_git(Some(cache_dir), args)?;
+    let output = run_git_bounded(Some(cache_dir), args, MAX_TREE_OUTPUT_BYTES)?;
     let prefix = upstream_path
         .filter(|path| *path != ".")
         .map_or_default(|path| format!("{}/", path.trim_matches('/')));
 
     let mut read = ReadFiles::default();
-    let mut total_bytes = 0_u64;
     for record in output.stdout.split(|b| *b == 0) {
         if record.is_empty() {
             continue;
@@ -410,13 +433,19 @@ fn read_tree(
         if rel_str.is_empty() {
             continue;
         }
-        if scope == TreeScope::RootLicenses
-            && (raw_path.contains('/') || !is_license_candidate(raw_path))
+        if scope == TreeScope::Licenses && (rel_str.contains('/') || !is_license_candidate(rel_str))
         {
             continue;
         }
 
+        if std::str::from_utf8(record).is_err() {
+            return Err(PackageError::UnsafeTreePath {
+                path: raw_path.to_owned(),
+            });
+        }
+        validate_tree_path(raw_path)?;
         if mode == "120000" {
+            budget.charge(rel_str, 0)?;
             read.skipped_symlinks.push(rel_str.to_owned());
             continue;
         }
@@ -424,23 +453,14 @@ fn read_tree(
             continue;
         }
 
-        validate_tree_path(raw_path)?;
-        validate_tree_path(rel_str)?;
-
         let Some(size) = size else {
             return Err(PackageError::MissingTreeSize {
                 path: rel_str.to_owned(),
             });
         };
-        check_blob_size(rel_str, size, limits)?;
-        check_total_size(total_bytes, size, limits)?;
-        check_file_count(read.files.len(), limits)?;
-
-        let blob = run_git(Some(cache_dir), ["cat-file", "blob", blob_sha])?;
+        budget.charge(rel_str, size)?;
         // The size in ls-tree belongs to the same immutable Git object.
-        let actual = blob.stdout.len() as u64;
-        check_blob_size(rel_str, actual, limits)?;
-        total_bytes = check_total_size(total_bytes, actual, limits)?;
+        let blob = run_git_bounded(Some(cache_dir), ["cat-file", "blob", blob_sha], size)?;
         read.files.insert(PathBuf::from(rel_str), blob.stdout);
     }
 
@@ -547,85 +567,60 @@ pub(crate) fn probe_bounded_package_read(
         .map(|bytes| bytes.len())
 }
 
-/// Discovers all directories containing `SKILL.md` inside `repo_dir`.
+/// Discovers regular `SKILL.md` markers from a commit, with no working tree.
 pub(super) fn discover_skills(
     repo_dir: &Path,
+    commit: &str,
     package_name: &str,
 ) -> Result<Vec<DiscoveredSkill>, PackageError> {
+    let output = run_git_bounded(
+        Some(repo_dir),
+        [
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            "--end-of-options",
+            commit,
+        ],
+        MAX_TREE_OUTPUT_BYTES,
+    )?;
     let mut found = Vec::new();
-    collect_skill_dirs(repo_dir, repo_dir, package_name, &mut found)?;
-    found.sort_by(|a, b| a.upstream_path.cmp(&b.upstream_path));
-    Ok(found)
-}
-
-fn collect_skill_dirs(
-    root: &Path,
-    current: &Path,
-    package_name: &str,
-    out: &mut Vec<DiscoveredSkill>,
-) -> Result<(), PackageError> {
-    let entries = std::fs::read_dir(current).map_err(|source| PackageError::Io {
-        path: current.to_path_buf(),
-        source,
-    })?;
-
-    let mut has_skill_md = false;
-    let mut subdirs = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| PackageError::Io {
-            path: current.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        let name = entry.file_name();
-        if name == ".git" {
+    for record in output.stdout.split(|byte| *byte == 0) {
+        let line = String::from_utf8_lossy(record);
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let (upstream_path, name) = path.rsplit_once('/').unwrap_or((".", path));
+        if name != "SKILL.md"
+            || !matches!(meta.split_whitespace().next(), Some("100644" | "100755"))
+        {
             continue;
         }
-        let file_type = entry.file_type().map_err(|source| PackageError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if file_type.is_file() && name == "SKILL.md" {
-            has_skill_md = true;
-        } else if file_type.is_dir() {
-            subdirs.push(path);
+        if std::str::from_utf8(record).is_err() {
+            return Err(PackageError::UnsafeTreePath {
+                path: path.to_owned(),
+            });
         }
-    }
-
-    if has_skill_md {
-        let rel = current.strip_prefix(root).unwrap_or(Path::new(""));
-        let upstream_path = if rel.as_os_str().is_empty() {
-            ".".to_owned()
-        } else {
-            rel.components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/")
-        };
+        validate_tree_path(path)?;
         if upstream_path.chars().any(|c| c.is_control() || c == '`') {
             return Err(PackageError::UnsafeUpstreamPath {
-                path: upstream_path,
+                path: upstream_path.to_owned(),
             });
         }
         let local_name = if upstream_path == "." {
-            package_name.to_owned()
+            package_name
         } else {
-            current.file_name().map_or_else(
-                || package_name.to_owned(),
-                |n| n.to_string_lossy().into_owned(),
-            )
+            upstream_path.rsplit('/').next().unwrap_or(upstream_path)
         };
-        out.push(DiscoveredSkill {
-            local_name,
-            upstream_path,
+        check_file_count(found.len(), PackageLimits::default())?;
+        found.push(DiscoveredSkill {
+            local_name: local_name.to_owned(),
+            upstream_path: upstream_path.to_owned(),
         });
     }
-
-    subdirs.sort();
-    for subdir in subdirs {
-        collect_skill_dirs(root, &subdir, package_name, out)?;
-    }
-    Ok(())
+    found.sort_by(|a, b| a.upstream_path.cmp(&b.upstream_path));
+    Ok(found)
 }
 
 /// Selects skills matching `--skill` arguments, or all discovered skills when `requested` is empty.
@@ -682,56 +677,6 @@ pub(super) fn select_skills(
         }
     }
     Ok(selected)
-}
-
-/// Finds a license file in `skill_dir` first, falling back to `repo_root`.
-pub(super) fn resolve_skill_license(
-    skill_dir: &Path,
-    repo_root: &Path,
-) -> Result<Option<String>, PackageError> {
-    if let Some((file_name, bytes)) = find_license_in_dir(skill_dir)? {
-        let text = String::from_utf8_lossy(&bytes);
-        return Ok(Some(detect_license_name(&text, &file_name)));
-    }
-    if skill_dir != repo_root
-        && let Some((file_name, bytes)) = find_license_in_dir(repo_root)?
-    {
-        let text = String::from_utf8_lossy(&bytes);
-        return Ok(Some(detect_license_name(&text, &file_name)));
-    }
-    Ok(None)
-}
-
-fn find_license_in_dir(dir: &Path) -> Result<Option<(String, Vec<u8>)>, PackageError> {
-    let entries = std::fs::read_dir(dir).map_err(|source| PackageError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-
-    let mut files = BTreeMap::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| PackageError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(|source| PackageError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if file_type.is_file() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            files.insert(name.to_ascii_lowercase(), (name, path));
-        }
-    }
-
-    for candidate in LICENSE_CANDIDATES {
-        if let Some((actual_name, path)) = files.get(&candidate.to_ascii_lowercase()) {
-            let bytes = read_package_file(path, actual_name, 0, PackageLimits::default())?;
-            return Ok(Some((actual_name.clone(), bytes)));
-        }
-    }
-    Ok(None)
 }
 
 /// Returns `Ok(true)` if `path` exists and is not a symlink, `Ok(false)` if missing,
@@ -862,7 +807,7 @@ pub(super) fn write_tree_files(
                 Component::Normal(part) => {
                     has_parts = true;
                     let part_str = part.to_string_lossy();
-                    if is_git_alias_component(&part_str) || part_str.contains(['\\', ':', '\0']) {
+                    if !is_safe_tree_component(&part_str) {
                         return Err(PackageError::UnsafeTreePath {
                             path: rel.display().to_string(),
                         });
@@ -1045,11 +990,14 @@ mod tests {
         run(&["rev-parse", "HEAD"])
     }
 
-    fn small_limits(blob_bytes: u64, total_bytes: u64, file_count: usize) -> PackageLimits {
-        PackageLimits {
-            blob_bytes,
-            total_bytes,
-            file_count,
+    fn small_budget(blob_bytes: u64, total_bytes: u64, file_count: usize) -> PackageReadBudget {
+        PackageReadBudget {
+            limits: PackageLimits {
+                blob_bytes,
+                total_bytes,
+                file_count,
+            },
+            ..PackageReadBudget::default()
         }
     }
 
@@ -1072,7 +1020,7 @@ mod tests {
                 &commit,
                 Some("skills/alpha"),
                 TreeScope::Subtree,
-                small_limits(4, 1000, 100),
+                &mut small_budget(4, 1000, 100),
             ),
             Err(PackageError::BlobTooLarge { limit: 4, .. })
         ));
@@ -1082,7 +1030,7 @@ mod tests {
                 &commit,
                 Some("skills/alpha"),
                 TreeScope::Subtree,
-                small_limits(100, 8, 100),
+                &mut small_budget(100, 8, 100),
             ),
             Err(PackageError::PackageTooLarge { limit: 8, .. })
         ));
@@ -1092,7 +1040,7 @@ mod tests {
                 &commit,
                 Some("skills/alpha"),
                 TreeScope::Subtree,
-                small_limits(100, 1000, 2),
+                &mut small_budget(100, 1000, 2),
             ),
             Err(PackageError::TooManyFiles { count: 3, limit: 2 })
         ));
@@ -1101,7 +1049,7 @@ mod tests {
             &commit,
             Some("skills/alpha"),
             TreeScope::Subtree,
-            PackageLimits::default(),
+            &mut PackageReadBudget::default(),
         )
         .expect("read subtree");
         assert_eq!(read.files.len(), 3);
@@ -1125,8 +1073,8 @@ mod tests {
             dir,
             &commit,
             None,
-            TreeScope::RootLicenses,
-            small_limits(100, 1000, 1),
+            TreeScope::Licenses,
+            &mut small_budget(100, 1000, 1),
         )
         .expect("read root licenses");
         assert_eq!(read.files.len(), 1);
@@ -1137,14 +1085,97 @@ mod tests {
     }
 
     #[test]
+    fn package_budget_spans_root_license_and_multiple_skills() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path();
+        let commit = commit_fixture(
+            dir,
+            &[
+                ("LICENSE", b"MIT"),
+                ("a/SKILL.md", b"abc"),
+                ("b/SKILL.md", b"def"),
+            ],
+        );
+        let mut budget = small_budget(9, 8, 10);
+        read_license_files(dir, &commit, ".", &mut budget).expect("root license fits");
+        read_tree_files(dir, &commit, "a", &mut budget).expect("first skill fits");
+        assert!(matches!(
+            read_tree_files(dir, &commit, "b", &mut budget),
+            Err(PackageError::PackageTooLarge { size: 9, limit: 8 })
+        ));
+    }
+
+    #[test]
+    fn package_transfer_limits_clone_and_fetch_from_a_bare_repo() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let upstream = temp.path().join("upstream.git");
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).expect("source");
+        let commit = commit_fixture(&source, &[("SKILL.md", b"fixture")]);
+        let repo = upstream.to_str().expect("UTF-8 upstream path");
+        crate::git::run_git_with_protocol(
+            Some(&source),
+            ["clone", "--bare", "--", ".", repo],
+            true,
+        )
+        .expect("bare fixture");
+
+        let cache = temp.path().join("cache");
+        assert!(matches!(
+            sync_cache_repo_with_limit(&cache, repo, 1),
+            Err(PackageError::Git(GitError::TransferTooLarge {
+                limit: 1,
+                ..
+            }))
+        ));
+        assert!(!cache.exists());
+
+        sync_cache_repo(&cache, repo).expect("clone within budget");
+        assert!(!cache.join("SKILL.md").exists());
+        let packs = std::fs::read_dir(cache.join(".git/objects/pack")).expect("pack directory");
+        let clone_bytes: u64 = packs
+            .map(|entry| {
+                entry
+                    .expect("pack entry")
+                    .metadata()
+                    .expect("pack size")
+                    .len()
+            })
+            .sum();
+        std::fs::write(source.join("SKILL.md"), b"new revision of the fixture").expect("new blob");
+        run_git(Some(&source), ["add", "SKILL.md"]).expect("add blob");
+        run_git(
+            Some(&source),
+            [
+                "-c",
+                "user.name=Zaino Test",
+                "-c",
+                "user.email=test@zaino.local",
+                "commit",
+                "-m",
+                "update",
+            ],
+        )
+        .expect("new commit");
+        crate::git::run_git_with_protocol(Some(&source), ["push", "--", repo, "main"], true)
+            .expect("advance bare upstream");
+        assert!(matches!(
+            sync_cache_repo_with_limit(&cache, repo, clone_bytes + 1),
+            Err(PackageError::Git(GitError::TransferTooLarge { limit, .. })) if limit == clone_bytes + 1
+        ));
+        assert_eq!(
+            rev_parse_commit(&cache, "HEAD").expect("old commit"),
+            Some(commit)
+        );
+    }
+
+    #[test]
     fn discover_skills_rejects_backticks_in_upstream_paths() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let skill_dir = temp.path().join("skills").join("bad`name");
-        std::fs::create_dir_all(&skill_dir).expect("skill dir");
-        std::fs::write(skill_dir.join("SKILL.md"), "body").expect("skill file");
+        let commit = commit_fixture(temp.path(), &[("skills/bad`name/SKILL.md", b"body")]);
 
         assert!(matches!(
-            discover_skills(temp.path(), "pkg"),
+            discover_skills(temp.path(), &commit, "pkg"),
             Err(PackageError::UnsafeUpstreamPath { .. })
         ));
     }
@@ -1153,12 +1184,10 @@ mod tests {
     #[test]
     fn discover_skills_rejects_control_characters_in_upstream_paths() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let skill_dir = temp.path().join("skills").join("bad\nname");
-        std::fs::create_dir_all(&skill_dir).expect("skill dir");
-        std::fs::write(skill_dir.join("SKILL.md"), "body").expect("skill file");
+        let commit = commit_fixture(temp.path(), &[("skills/bad\nname/SKILL.md", b"body")]);
 
         assert!(matches!(
-            discover_skills(temp.path(), "pkg"),
+            discover_skills(temp.path(), &commit, "pkg"),
             Err(PackageError::UnsafeUpstreamPath { .. })
         ));
     }

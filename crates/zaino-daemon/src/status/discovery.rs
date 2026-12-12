@@ -702,11 +702,21 @@ pub(super) fn managed_entry<'a>(
     path: &Path,
 ) -> Option<&'a ManifestEntry> {
     let entries = &manifest?.entries;
-    entries.get(dunce::simplified(path)).or_else(|| {
-        entries
-            .iter()
-            .find_map(|(key, entry)| paths_lexically_equal(key, path).then_some(entry))
-    })
+    entries
+        .get(dunce::simplified(path))
+        .or_else(|| {
+            entries
+                .iter()
+                .find_map(|(key, entry)| paths_lexically_equal(key, path).then_some(entry))
+        })
+        .or_else(|| {
+            // A symlinked ancestor (macOS `/var`) makes discovered paths canonical while
+            // manifest keys stay lexical.
+            let canonical = std::fs::canonicalize(path).ok()?;
+            entries.iter().find_map(|(key, entry)| {
+                (std::fs::canonicalize(key).ok()? == canonical).then_some(entry)
+            })
+        })
 }
 
 fn collect_unmanaged_mcp_entries(

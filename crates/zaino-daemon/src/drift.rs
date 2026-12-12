@@ -592,16 +592,16 @@ pub(crate) fn record_adopted_path(
     let canonical_claude = paths.claude_paths();
     let kind = classify_native_path(&canonical_home, &canonical_claude, abs_path);
     let partial_targets = allowed_partial_json_targets(paths.home_dir(), &paths.claude_paths());
-    let default_key = dunce::simplified(abs_path);
+    let default_key = lexical_native_path(paths, abs_path)?;
     let is_partial = partial_targets.iter().any(|target| {
-        paths_lexically_equal(target, abs_path)
+        paths_lexically_equal(target, &default_key)
             || matched_key
                 .as_ref()
                 .is_some_and(|key| paths_lexically_equal(target, key))
     });
 
     if is_partial {
-        let key = matched_key.unwrap_or_else(|| default_key.to_path_buf());
+        let key = matched_key.unwrap_or_else(|| default_key.clone());
         let disk_obj = parse_json_object(abs_path, disk_bytes)?;
         let entry = manifest
             .entries
@@ -631,7 +631,7 @@ pub(crate) fn record_adopted_path(
         }
     } else if let Some(kind) = kind {
         manifest.entries.insert(
-            default_key.to_path_buf(),
+            default_key,
             ManifestEntry {
                 harness: harness_for_kind(&kind).to_owned(),
                 sources: store_sources(paths, report),
@@ -644,6 +644,27 @@ pub(crate) fn record_adopted_path(
 
     save_manifest_if_changed(paths, &manifest, &original, created)?;
     Ok(())
+}
+
+/// Maps a canonical import path back to the lexical native path that `generate` records.
+///
+/// A symlinked ancestor such as macOS `/var` makes the canonical form differ from the
+/// native roots, so manifest keys must keep the lexical form.
+fn lexical_native_path(paths: &DaemonPaths, abs_path: &Path) -> Result<PathBuf, DriftError> {
+    let claude = paths.claude_paths();
+    for file in native_scan_files(paths.home_dir(), &claude) {
+        if canonicalize_if_exists(&file)?.is_some_and(|canonical| canonical == abs_path) {
+            return Ok(file);
+        }
+    }
+    for dir in native_scan_dirs(paths.home_dir(), &claude) {
+        if let Some(canonical) = canonicalize_if_exists(&dir)?
+            && let Ok(rel) = abs_path.strip_prefix(&canonical)
+        {
+            return Ok(dir.join(rel));
+        }
+    }
+    Ok(dunce::simplified(abs_path).to_path_buf())
 }
 
 fn save_manifest_if_changed(

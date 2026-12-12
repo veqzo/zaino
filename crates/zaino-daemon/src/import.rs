@@ -527,15 +527,13 @@ pub(crate) fn tracked_manifest_target(
     let Some(manifest) = load_manifest(&paths.state_manifest_path())? else {
         return Ok(None);
     };
-    let canonical = dunce::canonicalize(source).map_err(|source_err| ImportError::ReadFile {
-        path: source.to_path_buf(),
-        source: source_err,
-    })?;
+    let Some(key) = find_manifest_key(&manifest, source)? else {
+        return Ok(None);
+    };
     Ok(manifest
         .entries
-        .iter()
-        .find(|(tracked, _)| crate::paths::paths_lexically_equal(tracked, &canonical))
-        .map(|(_, entry)| (manifest.machine.as_str().to_owned(), entry.sources.clone())))
+        .get(&key)
+        .map(|entry| (manifest.machine.as_str().to_owned(), entry.sources.clone())))
 }
 
 pub(crate) fn resolve_adopt_machine(paths: &DaemonPaths) -> Result<Option<String>, ImportError> {

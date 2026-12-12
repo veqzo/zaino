@@ -720,8 +720,19 @@ pub(crate) fn import_path_with_source_and_machine(
         }
     }
 
-    if !report.imported_files.is_empty() {
-        record_adopted_path(paths, source.path, &report, source.bytes)?;
+    let manifest_sources = if report.imported_files.is_empty() {
+        // An idempotent retry writes no bytes. Keep the manifest update so ownership records
+        // the Store files that a previous call wrote before its manifest save failed.
+        report.destinations.clone()
+    } else {
+        report.imported_files.clone()
+    };
+    if !manifest_sources.is_empty() {
+        let manifest_report = ImportReport {
+            imported_files: manifest_sources,
+            ..ImportReport::default()
+        };
+        record_adopted_path(paths, source.path, &manifest_report, source.bytes)?;
     }
     Ok(report)
 }

@@ -15,9 +15,9 @@ use crate::git::{
 use crate::import::read_bounded_bytes;
 
 /// Largest single file accepted from an upstream package.
-const MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
+pub(crate) const MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
 /// Largest total tree accepted for one package read.
-const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
 /// Largest number of files accepted for one package read.
 const MAX_FILE_COUNT: usize = 2000;
 

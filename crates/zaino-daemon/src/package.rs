@@ -21,6 +21,8 @@ use self::cache::{
     resolve_skill_license, resolve_target_commit, select_skills, store_skills_root,
     sync_cache_repo, write_tree_files,
 };
+
+pub(crate) use self::cache::{MAX_BLOB_BYTES, MAX_PACKAGE_BYTES};
 use self::merge::{StagedSkillMerge, apply_staged_skill_trees, stage_package_merge};
 use self::patches::{read_existing_patch_summaries, sync_package_patches};
 use crate::generate::atomic_write::write_bytes_atomic;

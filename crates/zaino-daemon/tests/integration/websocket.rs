@@ -3812,6 +3812,70 @@ async fn config_import_confirmation_refuses_changed_owned_bytes_at_the_same_path
 }
 
 #[tokio::test]
+async fn config_import_confirmation_refuses_a_destination_changed_before_promotion() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+
+    let store = harness.paths.store_root().as_path();
+    let target = store.join("mcp/demo.toml");
+    std::fs::write(
+        &target,
+        b"transport = \"stdio\"\ncommand = \"original\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("seed Store");
+
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(&source, r#"{"mcpServers":{"demo":{"command":"preview"}}}"#)
+        .expect("write source");
+    let preview = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source,
+            "overwrite": false
+        })),
+    )
+    .await
+    .expect("preview");
+    let data = &preview["error"]["data"];
+    assert_eq!(data["store_paths"], json!(["mcp/demo.toml"]), "{preview}");
+
+    // Model a CLI or editor process that saves the destination after the fingerprint check.
+    let newer = b"transport = \"stdio\"\ncommand = \"newer\"\nharnesses = [\"claude\"]\n";
+    zaino_daemon::intercept_next_import_promotion(target.clone(), newer.to_vec());
+
+    let refused = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source,
+            "overwrite": true,
+            "confirmed_paths": data["store_paths"],
+            "confirmed_preview": data["preview"]
+        })),
+    )
+    .await
+    .expect("confirmed import");
+    assert_eq!(refused["error"]["code"], INVALID_PARAMS, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("changed after the import preview")),
+        "stale promotion must name the changed destination: {refused}"
+    );
+    assert_eq!(
+        std::fs::read(&target).expect("Store after refusal"),
+        newer,
+        "the newer destination bytes must survive"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn config_import_file_adopt_failure_notifies_written_paths() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");
@@ -3885,6 +3949,87 @@ async fn config_import_file_adopt_failure_notifies_written_paths() {
         paths.contains(&"settings.toml"),
         "written settings path missing from notification: {paths:?}"
     );
+
+    // Remove the obstruction and retry the identical request. The Store bytes are already
+    // identical, so the retry skips the writes; the manifest update must still run.
+    std::fs::remove_dir(&manifest_path).expect("remove manifest obstacle");
+    let retried = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("retry");
+    assert!(retried.get("error").is_none(), "retry failed: {retried}");
+
+    let retry_manifest = zaino_config::StateManifest::from_json_str(
+        &std::fs::read_to_string(&manifest_path).expect("retry manifest"),
+    )
+    .expect("parse retry manifest");
+    let retry_entry = retry_manifest
+        .entries
+        .values()
+        .next()
+        .cloned()
+        .expect("retry manifest entry");
+    assert_eq!(retry_manifest.entries.len(), 1, "{retry_manifest:?}");
+
+    let drift = zaino_daemon::detect_drift(&harness.paths).expect("drift after retry");
+    assert!(
+        drift.drifted.is_empty(),
+        "retry left drifted ownership: {:?}",
+        drift.drifted
+    );
+    assert!(
+        drift.in_sync.iter().any(|status| status.path == source),
+        "settings must be in sync after retry: {:?}",
+        drift.in_sync
+    );
+
+    // A clean import of the same source bytes must produce the same manifest entry.
+    let clean = TestHarness::start().await.expect("start clean harness");
+    let clean_source = clean.tmp.path().join(".claude/settings.json");
+    std::fs::create_dir_all(clean_source.parent().expect("clean settings parent"))
+        .expect("create clean settings dir");
+    std::fs::copy(&source, &clean_source).expect("copy settings source");
+    let mut clean_ws = clean.connect().await.expect("connect clean ws");
+    initialize_client(&mut clean_ws, 1)
+        .await
+        .expect("initialize clean");
+    let clean_import = send_rpc(
+        &mut clean_ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": clean_source.display().to_string(),
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("clean import");
+    assert!(
+        clean_import.get("error").is_none(),
+        "clean import failed: {clean_import}"
+    );
+    let clean_manifest = zaino_config::StateManifest::from_json_str(
+        &std::fs::read_to_string(clean.paths.state_manifest_path()).expect("clean manifest"),
+    )
+    .expect("parse clean manifest");
+    let clean_entry = clean_manifest
+        .entries
+        .values()
+        .next()
+        .cloned()
+        .expect("clean manifest entry");
+    assert_eq!(
+        retry_entry, clean_entry,
+        "retry manifest entry must match a clean run"
+    );
+    clean.handle.shutdown().await;
 
     harness.handle.shutdown().await;
 }
@@ -4231,6 +4376,151 @@ async fn config_import_file_reimports_a_generated_skill_support_file_without_nes
     );
     zaino_config::load_store(harness.paths.store_root()).expect("store still loads");
 
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_adopt_accepts_a_skill_support_file_over_the_store_file_limit() {
+    fn write_skill(store: &Path, name: &str, files: &[(&str, &[u8])]) {
+        let dir = store.join("skills").join(name);
+        for (relative, bytes) in files {
+            let path = dir.join(relative);
+            std::fs::create_dir_all(path.parent().expect("skill file parent"))
+                .expect("create skill directory");
+            std::fs::write(path, bytes).expect("write skill file");
+        }
+    }
+
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    let big_support = vec![b'A'; 2 * 1024 * 1024];
+    let foo_skill = b"---\nname: foo\n---\n\n# Foo\n";
+    let bar_skill = b"---\nname: bar\n---\n\n# Bar\n";
+    write_skill(
+        &store,
+        "foo",
+        &[
+            ("SKILL.md", foo_skill),
+            ("references/big.bin", &big_support),
+        ],
+    );
+    write_skill(
+        &store,
+        "bar",
+        &[("SKILL.md", bar_skill), ("references/small.bin", b"small")],
+    );
+
+    let machine = MachineName::new("ws-test").expect("machine");
+    zaino_daemon::run_generate_with_options(
+        &harness.paths,
+        &machine,
+        &zaino_daemon::GenerateOptions {
+            overwrite: Vec::new(),
+            role: None,
+        },
+    )
+    .expect("generate skills");
+
+    let native_foo = harness.tmp.path().join(".claude/skills/foo/SKILL.md");
+    let mut edited_foo = std::fs::read_to_string(&native_foo).expect("read native foo");
+    edited_foo.push_str("\nAdopted through RPC.\n");
+    std::fs::write(&native_foo, edited_foo).expect("edit native foo");
+
+    let adopted = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_foo.display().to_string(),
+            "store_path": "skills/foo/SKILL.md"
+        })),
+    )
+    .await
+    .expect("adopt foo");
+    assert!(adopted.get("error").is_none(), "adopt failed: {adopted}");
+    let store_foo =
+        std::fs::read_to_string(store.join("skills/foo/SKILL.md")).expect("read Store foo");
+    assert!(
+        store_foo.contains("Adopted through RPC."),
+        "adopted body missing: {store_foo}"
+    );
+    assert_eq!(
+        std::fs::read(store.join("skills/foo/references/big.bin")).expect("read support"),
+        big_support,
+        "adopt must not rewrite an unchanged support file"
+    );
+
+    // The CLI single-file path does not copy the skill directory; the RPC result must match it.
+    let clean = TestHarness::start().await.expect("start clean harness");
+    let clean_store = clean.paths.store_root().as_path().to_path_buf();
+    write_skill(
+        &clean_store,
+        "foo",
+        &[
+            ("SKILL.md", foo_skill),
+            ("references/big.bin", &big_support),
+        ],
+    );
+    zaino_daemon::run_generate_with_options(
+        &clean.paths,
+        &machine,
+        &zaino_daemon::GenerateOptions {
+            overwrite: Vec::new(),
+            role: None,
+        },
+    )
+    .expect("generate clean skill");
+    let clean_native = clean.tmp.path().join(".claude/skills/foo/SKILL.md");
+    let mut clean_edit = std::fs::read_to_string(&clean_native).expect("read clean native");
+    clean_edit.push_str("\nAdopted through RPC.\n");
+    std::fs::write(&clean_native, clean_edit).expect("edit clean native");
+    let mut prompter = zaino_daemon::NonInteractiveSecretPrompter;
+    zaino_daemon::import_path(&clean.paths, &clean_native, &mut prompter).expect("CLI import");
+    let clean_foo = std::fs::read_to_string(clean_store.join("skills/foo/SKILL.md"))
+        .expect("read clean Store foo");
+    assert_eq!(
+        store_foo, clean_foo,
+        "RPC adopt must produce the same Store bytes as the CLI path"
+    );
+
+    // A support file above the package per-file limit is still refused.
+    let bar_support = store.join("skills/bar/references/small.bin");
+    let oversized = vec![b'B'; 5 * 1024 * 1024 + 1];
+    std::fs::write(&bar_support, &oversized).expect("write oversized support");
+    let store_bar_before =
+        std::fs::read_to_string(store.join("skills/bar/SKILL.md")).expect("read Store bar");
+    let native_bar = harness.tmp.path().join(".claude/skills/bar/SKILL.md");
+    let mut edited_bar = std::fs::read_to_string(&native_bar).expect("read native bar");
+    edited_bar.push_str("\nAdopted through RPC.\n");
+    std::fs::write(&native_bar, edited_bar).expect("edit native bar");
+    let refused = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_bar.display().to_string(),
+            "store_path": "skills/bar/SKILL.md"
+        })),
+    )
+    .await
+    .expect("adopt bar");
+    assert!(
+        refused.get("error").is_some(),
+        "oversized support file must be refused: {refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(store.join("skills/bar/SKILL.md")).expect("Store bar after"),
+        store_bar_before
+    );
+    assert_eq!(
+        std::fs::read(&bar_support).expect("oversized support after"),
+        oversized
+    );
+
+    clean.handle.shutdown().await;
     harness.handle.shutdown().await;
 }
 

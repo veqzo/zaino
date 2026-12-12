@@ -22,10 +22,11 @@ use zaino_daemon::{
 };
 use zaino_protocol::{
     DOMAIN_ERROR, DaemonAuth, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST,
-    MAX_FRAME_SIZE_BYTES, METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST,
-    METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN,
-    METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE,
-    METHOD_NOT_FOUND, METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
+    MAX_FRAME_SIZE_BYTES, METHOD_CONFIG_ADOPT, METHOD_CONFIG_ADOPT_INTO_SOURCE,
+    METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
+    METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
+    METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_NOT_FOUND,
+    METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
     METHOD_PACKAGES_LIST, METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET,
     METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOT_INITIALIZED,
     NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PARSE_ERROR,
@@ -3366,6 +3367,87 @@ async fn sync_run_with_remote_commits_pushes_and_pulls_peer_changes() -> anyhow:
 
     harness.handle.shutdown().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn config_adopt_into_source_round_trips_a_role_selected_root_rule() {
+    let harness = TestHarness::start_with_env_role(Some("planner".to_owned()))
+        .await
+        .expect("start harness");
+    let mut ws = harness.connect().await.expect("connect");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+    let store = harness.paths.store_root().as_path();
+    let source = store.join("rules/01-core.md");
+    let initial = "---\nroot: true\nharnesses: [claude]\n---\n# Core\n<!-- role: planner -->\nPlan first.\n<!-- /role -->\n<!-- role: implementer -->\nImplement first.\n<!-- /role -->\n";
+    std::fs::write(&source, initial).expect("write Store source");
+    std::fs::write(store.join("roles/planner.toml"), "name = \"Planner\"\n").expect("write Role");
+    let generated = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("generate");
+    assert!(generated.get("result").is_some(), "{generated}");
+    let native = harness.tmp.path().join(".claude/CLAUDE.md");
+    let edited = std::fs::read_to_string(&native)
+        .expect("read native file")
+        .replace("Plan first.", "Plan carefully.");
+    assert!(edited.contains("Plan carefully."));
+    std::fs::write(&native, &edited).expect("write native edit");
+    let list = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category":"rules"})),
+    )
+    .await
+    .expect("list");
+    let entry = &list["result"]["entries"][0];
+    assert_eq!(entry["one_to_one"], false);
+    assert_eq!(entry["adopt_into_source"], true);
+
+    let refused = send_rpc(
+        &mut ws,
+        4,
+        METHOD_CONFIG_ADOPT_INTO_SOURCE,
+        Some(json!({
+            "source_path": native, "store_path": "rules/claude.md",
+        })),
+    )
+    .await
+    .expect("refused");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("does not match")),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&source).expect("source after refusal"),
+        initial
+    );
+
+    let adopted = send_rpc(
+        &mut ws,
+        5,
+        METHOD_CONFIG_ADOPT_INTO_SOURCE,
+        Some(json!({
+            "source_path": native, "store_path": "rules/01-core.md",
+        })),
+    )
+    .await
+    .expect("adopt");
+    assert_eq!(
+        adopted["result"]["store_path"], "rules/01-core.md",
+        "{adopted}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&source).expect("adopted Store rule"),
+        initial.replace("Plan first.", "Plan carefully.")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&native).expect("native rule"),
+        edited
+    );
+    assert!(!store.join("rules/claude.md").exists());
+    harness.handle.shutdown().await;
 }
 
 #[tokio::test]

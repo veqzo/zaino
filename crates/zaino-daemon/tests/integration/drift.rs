@@ -1537,6 +1537,269 @@ fn import_adopts_root_rule_with_single_store_source() {
     assert!(adopted.contains("Appended line."), "{adopted}");
 }
 
+fn init_source_adopt_store(tmp: &TempDir) -> std::io::Result<std::path::PathBuf> {
+    let output = daemon_cmd(tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    Ok(tmp.path().join(".zaino"))
+}
+
+fn generate_source_adopt_fixture(tmp: &TempDir) -> std::io::Result<()> {
+    let output = daemon_cmd(tmp).arg("generate").output()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    Ok(())
+}
+
+fn adopt_source(tmp: &TempDir, native: &Path) -> std::io::Result<Output> {
+    daemon_cmd(tmp)
+        .current_dir(tmp.path())
+        .args(["import", "--into-source"])
+        .arg(native)
+        .output()
+}
+
+#[test]
+fn adopt_into_source_replaces_only_the_recorded_root_rule() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    let core = b"---\nroot: true\nharnesses: [claude]\n---\n# Original\n";
+    write_store_file(&store, "rules/01-core.md", core);
+    generate_source_adopt_fixture(&tmp)?;
+    let native = Path::new(".claude/CLAUDE.md");
+    let edited = "# Edited\n";
+    write_native_file(&tmp.path().join(native), edited);
+
+    let output = adopt_source(&tmp, native)?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    assert!(stdout_text(&output).contains("rules/01-core.md"));
+    assert_eq!(detect_drift(&daemon_paths(&tmp))?.drifted, []);
+    generate_source_adopt_fixture(&tmp)?;
+    assert_eq!(fs::read(tmp.path().join(native))?, edited.as_bytes());
+    assert_eq!(
+        fs::read(store.join("rules/01-core.md"))?,
+        b"---\nroot: true\nharnesses: [claude]\n---\n# Edited\n"
+    );
+    assert_eq!(fs::read_dir(store.join("rules"))?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn adopt_into_source_refuses_old_manifest_without_sources() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    write_store_file(
+        &store,
+        "rules/01-core.md",
+        b"---\nroot: true\n---\n# Original\n",
+    );
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    let manifest = daemon_paths(&tmp).state_manifest_path();
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    for entry in legacy["entries"]
+        .as_object_mut()
+        .expect("manifest entries")
+        .values_mut()
+    {
+        entry.as_object_mut().expect("entry").remove("sources");
+    }
+    fs::write(&manifest, serde_json::to_vec(&legacy)?)?;
+    assert_eq!(detect_drift(&daemon_paths(&tmp))?.drifted.len(), 0);
+    write_native_file(&native, "# Edited\n");
+    assert_adopt_refuses_without_writes(
+        &tmp,
+        &native,
+        &[&store.join("rules/01-core.md")],
+        "no Store source is recorded",
+    )
+}
+
+#[test]
+fn adopt_into_source_updates_agy_root_rule() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    write_store_file(
+        &store,
+        "rules/01-core.md",
+        b"---\nroot: true\nharnesses: [agy]\n---\n# Original\n",
+    );
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".gemini/config/AGENTS.md");
+    write_native_file(&native, "# Edited\n");
+    let output = adopt_source(&tmp, &native)?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    assert_eq!(
+        fs::read(store.join("rules/01-core.md"))?,
+        b"---\nroot: true\nharnesses: [agy]\n---\n# Edited\n"
+    );
+    assert_eq!(fs::read(native)?, b"# Edited\n");
+    Ok(())
+}
+
+#[test]
+fn adopt_into_source_refuses_edited_native_frontmatter_that_cannot_round_trip() -> anyhow::Result<()>
+{
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    let source = "rules/01-core.md";
+    write_store_file(&store, source, b"---\nroot: true\n---\n# Original\n");
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    write_native_file(&native, "---\nname: native edit\n---\n# Edited\n");
+    assert_adopt_refuses_without_writes(
+        &tmp,
+        &native,
+        &[&store.join(source)],
+        "cannot reproduce the edited native file losslessly",
+    )
+}
+
+#[test]
+fn adopt_into_source_refuses_concatenated_root_rule() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    for (name, bytes) in [
+        (
+            "rules/01-core.md",
+            b"---\nroot: true\n---\n# First\n".as_slice(),
+        ),
+        (
+            "rules/02-core.md",
+            b"---\nroot: true\n---\n# Second\n".as_slice(),
+        ),
+    ] {
+        write_store_file(&store, name, bytes);
+    }
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    write_native_file(&native, "# Edited concatenation\n");
+    assert_adopt_refuses_without_writes(
+        &tmp,
+        &native,
+        &[
+            &store.join("rules/01-core.md"),
+            &store.join("rules/02-core.md"),
+        ],
+        "multiple Store sources",
+    )
+}
+
+#[test]
+fn adopt_into_source_preserves_hidden_mixed_line_endings_by_refusing() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    let source = "rules/01-core.md";
+    write_store_file(&store, source,
+        b"---\r\nroot: true\r\n---\r\n# Original\r\n<!-- harness: agy -->\nHidden body.\n<!-- /harness -->\n");
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    write_native_file(&native, "# Edited\n");
+    assert_adopt_refuses_without_writes(&tmp, &native, &[&store.join(source)], "mixed line endings")
+}
+
+#[test]
+fn adopt_into_source_refuses_partial_json_with_foreign_bytes() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    write_store_file(&store, "mcp/demo.toml", b"command = \"demo\"\n");
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude.json");
+    write_native_file(
+        &native,
+        "{ \"foreign\" : [1, 2], \"mcpServers\": {\"demo\": {\"command\": \"edited\"}} }\n",
+    );
+    assert_adopt_refuses_without_writes(
+        &tmp,
+        &native,
+        &[&store.join("mcp/demo.toml")],
+        "partially owned JSON sections",
+    )
+}
+
+#[test]
+fn import_without_into_source_still_creates_a_new_root_rule() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    let core = b"---\nroot: true\n---\n# Original\n";
+    write_store_file(&store, "rules/01-core.md", core);
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    write_native_file(&native, "# Native rule\n");
+    let output = daemon_cmd(&tmp).arg("import").arg(&native).output()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    assert_eq!(fs::read(store.join("rules/01-core.md"))?, core);
+    assert!(fs::read_to_string(store.join("rules/claude.md"))?.contains("# Native rule"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn adopt_into_source_retries_after_manifest_replacement_is_blocked() -> anyhow::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    let source = store.join("rules/01-core.md");
+    write_store_file(
+        &store,
+        "rules/01-core.md",
+        b"---\nroot: true\n---\n# Original\n",
+    );
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    write_native_file(&native, "# Edited\n");
+    let manifest = daemon_paths(&tmp).state_manifest_path();
+    let before = fs::read(&manifest)?;
+    // Allow readers and writers to open the existing manifest, but deny replacement.
+    let locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x3)
+        .open(&manifest)?;
+    let failure = adopt_source(&tmp, &native)?;
+    assert!(!failure.status.success());
+    assert!(
+        stderr_text(&failure).contains("contains the adopted edit, but Drift was not cleared"),
+        "{}",
+        stderr_text(&failure)
+    );
+    assert_eq!(fs::read(&manifest)?, before);
+    assert_eq!(fs::read(&source)?, b"---\nroot: true\n---\n# Edited\n");
+    assert_eq!(fs::read(&native)?, b"# Edited\n");
+    drop(locked);
+
+    let retry = adopt_source(&tmp, &native)?;
+    assert!(retry.status.success(), "{}", stderr_text(&retry));
+    assert!(stdout_text(&retry).contains("(0 bytes)"));
+    assert_eq!(detect_drift(&daemon_paths(&tmp))?.drifted, []);
+    Ok(())
+}
+
+fn assert_adopt_refuses_without_writes(
+    tmp: &TempDir,
+    native: &Path,
+    sources: &[&Path],
+    reason: &str,
+) -> anyhow::Result<()> {
+    let manifest = daemon_paths(tmp).state_manifest_path();
+    let before: Vec<_> = sources
+        .iter()
+        .copied()
+        .chain([native, manifest.as_path()])
+        .map(|path| fs::read(path).map(|bytes| (path, bytes)))
+        .collect::<std::io::Result<_>>()?;
+    let output = adopt_source(tmp, native)?;
+    assert!(!output.status.success());
+    assert!(
+        stderr_text(&output).contains(reason),
+        "{}",
+        stderr_text(&output)
+    );
+    for (path, bytes) in before {
+        assert_eq!(fs::read(path)?, bytes, "{}", path.display());
+    }
+    Ok(())
+}
+
 #[test]
 fn import_adopts_agy_skill_named_rules() {
     let tmp = TempDir::new().expect("temp dir");

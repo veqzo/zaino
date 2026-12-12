@@ -24,6 +24,8 @@ use crate::generate::atomic_write::write_bytes_atomic;
 use crate::generate::load_manifest;
 use crate::paths::DaemonPaths;
 
+mod into_source;
+pub(crate) use into_source::{adopt_into_source, can_adopt_into_source};
 use markdown::{import_all_markdown, import_single_skill_file, sanitize_markdown_secrets};
 use structured::{
     import_agy_hooks_file, import_agy_mcp_file, import_agy_settings_file, import_all_structured,
@@ -392,6 +394,19 @@ pub enum ImportError {
     /// Loading the Markdown Store while resolving an import target failed.
     #[error("cannot resolve the import target: the Store failed to load: {0}")]
     StoreLoad(#[from] StoreLoadError),
+    /// The native edit could not be written back to its recorded source.
+    #[error("cannot adopt into existing source: {0}")]
+    IntoSource(String),
+    /// The Store write succeeded, but the Drift baseline could not be updated.
+    #[error(
+        "Store source `{store_path}` contains the adopted edit, but Drift was not cleared: {source}. Retry Adopt into existing source"
+    )]
+    IntoSourceManifest {
+        /// Store-relative path containing the adopted edit.
+        store_path: String,
+        /// Error writing the manifest.
+        source: Box<crate::generate::GenerateError>,
+    },
 }
 
 /// Imports all existing native Claude Code and `agy` Agent config into the Store.

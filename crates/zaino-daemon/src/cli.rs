@@ -22,8 +22,8 @@ use crate::identity::{
     read_env_role, resolve_machine_identity, resolve_machine_role, save_local_settings,
 };
 use crate::import::{
-    ImportError, NonInteractiveSecretPrompter, TerminalSecretPrompter, import_path,
-    run_import_with_options,
+    ImportError, NonInteractiveSecretPrompter, TerminalSecretPrompter, adopt_into_source,
+    import_path, run_import_with_options,
 };
 use crate::package::{
     PackageAddOptions, PackageError, PackageUpdateOptions, UpstreamStatus, add_package,
@@ -84,6 +84,9 @@ enum Command {
         /// Overwrite existing Store files that differ from imported native configs.
         #[arg(long)]
         force: bool,
+        /// Write a drifted native file back to its sole recorded Store source.
+        #[arg(long, requires = "path", conflicts_with = "force")]
+        into_source: bool,
     },
     /// Manage vendored Skill packages in the Store.
     Package {
@@ -260,9 +263,26 @@ where
             Ok(())
         }
         Command::Import {
+            path: Some(path),
+            into_source: true,
+            ..
+        } => {
+            let paths = DaemonPaths::resolve_from_env()?;
+            let role = read_env_role()?;
+            let (store_path, bytes) =
+                adopt_into_source(&paths, &path, None, role.as_deref(), || false)?;
+            writeln!(
+                out,
+                "Adopted into {} ({bytes} bytes)",
+                escape_output_path(&store_path)
+            )?;
+            Ok(())
+        }
+        Command::Import {
             path,
             non_interactive,
             force,
+            ..
         } => run_import_command(path.as_deref(), non_interactive, force, out, err),
         Command::Package { command } => run_package_command(command, out),
         Command::Status {

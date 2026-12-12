@@ -25,17 +25,18 @@ use zaino_protocol::{
     DaemonRestartResult, DaemonShutdownResult, DaemonStatusResult, DirectoriesSuggestParams,
     DirectoriesSuggestResult, EffectiveComputeParams, EffectiveComputeResult, InitializeParams,
     InitializeResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    MAX_FRAME_SIZE_BYTES, METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST,
-    METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN,
-    METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE,
-    METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
-    METHOD_PACKAGES_LIST, METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET,
-    METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED,
-    NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult,
-    PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
-    PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
-    PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, RequestId, SettingsGetResult,
-    SettingsUpdateParams, SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
+    MAX_FRAME_SIZE_BYTES, METHOD_CONFIG_ADOPT, METHOD_CONFIG_ADOPT_INTO_SOURCE,
+    METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
+    METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
+    METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
+    METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
+    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
+    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
+    NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
+    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
+    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
+    ProtocolVersion, RequestId, SettingsGetResult, SettingsUpdateParams, SyncRunResult,
+    SyncStatusChangedNotification, SyncStatusResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -306,6 +307,16 @@ impl DaemonClient for WsDaemonClient {
 
     fn config_adopt(&self, params: ConfigAdoptParams) -> ClientFuture<'_, ConfigAdoptResult> {
         Box::pin(async move { self.call(METHOD_CONFIG_ADOPT, Some(&params)).await })
+    }
+
+    fn config_adopt_into_source(
+        &self,
+        params: ConfigAdoptParams,
+    ) -> ClientFuture<'_, ConfigAdoptResult> {
+        Box::pin(async move {
+            self.call(METHOD_CONFIG_ADOPT_INTO_SOURCE, Some(&params))
+                .await
+        })
     }
 
     fn config_regenerate(

@@ -649,19 +649,16 @@ pub(crate) fn record_adopted_path(
 /// Maps a canonical import path back to the lexical native path that `generate` records.
 ///
 /// A symlinked ancestor such as macOS `/var` makes the canonical form differ from the
-/// native roots, so manifest keys must keep the lexical form.
+/// native roots, so manifest keys must keep the lexical form. Only the canonical prefix of a
+/// native root is swapped back. Matching by file identity would merge sibling Harness paths
+/// that are symlinks to one file.
 fn lexical_native_path(paths: &DaemonPaths, abs_path: &Path) -> Result<PathBuf, DriftError> {
     let claude = paths.claude_paths();
-    for file in native_scan_files(paths.home_dir(), &claude) {
-        if canonicalize_if_exists(&file)?.is_some_and(|canonical| canonical == abs_path) {
-            return Ok(file);
-        }
-    }
-    for dir in native_scan_dirs(paths.home_dir(), &claude) {
-        if let Some(canonical) = canonicalize_if_exists(&dir)?
+    for root in [claude.root_dir.as_path(), paths.home_dir()] {
+        if let Some(canonical) = canonicalize_if_exists(root)?
             && let Ok(rel) = abs_path.strip_prefix(&canonical)
         {
-            return Ok(dir.join(rel));
+            return Ok(root.join(rel));
         }
     }
     Ok(dunce::simplified(abs_path).to_path_buf())

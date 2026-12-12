@@ -163,11 +163,31 @@ async fn emit_notifications_for_batch(
     let mut local_settings_touched = false;
     let local_settings_path = paths.local_settings_path();
     // Some backends (macOS FSEvents) report canonical paths while the roots stay lexical.
-    let canonical_store_root = std::fs::canonicalize(store_root).ok();
-    let canonical_local_settings = std::fs::canonicalize(paths.config_dir())
-        .ok()
-        .zip(local_settings_path.strip_prefix(paths.config_dir()).ok())
-        .map(|(config_dir, rel)| config_dir.join(rel));
+    let (canonical_store_root, canonical_local_settings) = {
+        let store_root = store_root.to_path_buf();
+        let config_dir = paths.config_dir().to_path_buf();
+        let local_settings_rel = local_settings_path
+            .strip_prefix(paths.config_dir())
+            .ok()
+            .map(Path::to_path_buf);
+        tokio::task::spawn_blocking(move || {
+            (
+                dunce::canonicalize(store_root).ok(),
+                dunce::canonicalize(config_dir)
+                    .ok()
+                    .zip(local_settings_rel)
+                    .map(|(dir, rel)| dir.join(rel)),
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(
+                ?err,
+                "canonical path lookup failed; matching lexical paths only"
+            );
+            (None, None)
+        })
+    };
 
     for abs_path in batch {
         let store_rel = abs_path.strip_prefix(store_root).ok().or_else(|| {

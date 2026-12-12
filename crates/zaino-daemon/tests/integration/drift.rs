@@ -813,6 +813,45 @@ fn generate_recognizes_an_imported_native_rule() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn import_records_the_imported_harness_path_when_sibling_paths_are_symlinked() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let agy_rule = tmp.path().join(".gemini/config/AGENTS.md");
+    write_native_file(&agy_rule, "# Shared rule\n");
+    let claude_dir = tmp.path().join(".claude");
+    fs::create_dir_all(&claude_dir).expect("claude dir");
+    let claude_rule = claude_dir.join("CLAUDE.md");
+    std::os::unix::fs::symlink(&agy_rule, &claude_rule).expect("symlink claude rule");
+
+    let import = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&agy_rule)
+        .arg("--non-interactive")
+        .output()
+        .expect("import agy rule");
+    assert!(import.status.success(), "{}", stderr_text(&import));
+
+    let manifest_raw =
+        fs::read_to_string(daemon_paths(&tmp).state_manifest_path()).expect("read manifest");
+    let manifest = StateManifest::from_json_str(&manifest_raw).expect("parse manifest");
+    let entry = manifest
+        .entries
+        .get(&agy_rule)
+        .expect("manifest must key the imported agy path");
+    assert_eq!(entry.harness, "agy");
+    assert!(
+        !manifest.entries.contains_key(&claude_rule),
+        "symlinked Claude path must not take over the entry: {manifest_raw}"
+    );
+}
+
 #[test]
 fn import_path_creates_manifest_entry_when_manifest_is_absent() {
     let tmp = TempDir::new().expect("temp dir");

@@ -1,7 +1,7 @@
 //! CLI argument parsing and command dispatch for `zaino-daemon`.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -415,7 +415,10 @@ fn run_import_command(
     err: &mut dyn Write,
 ) -> Result<(), DaemonError> {
     let paths = DaemonPaths::resolve_from_env()?;
-    let (report, eof_skipped) = if non_interactive {
+    // Only a TTY can answer secret prompts. A piped or redirected stdin must never turn a
+    // scripted `y` into a credential replacement, so it uses the same safe default as
+    // `--non-interactive`.
+    let (report, eof_skipped) = if non_interactive || !std::io::stdin().is_terminal() {
         let mut prompter = NonInteractiveSecretPrompter;
         let report = match path {
             Some(target) => import_path(&paths, target, &mut prompter)?,

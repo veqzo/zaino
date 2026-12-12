@@ -64,6 +64,41 @@ where
     generate::atomic_write::probe_windows_staging_file(parent, probe)
 }
 
+/// Test-only seam: writes `bytes` to `target` the next time an import promotion reaches it.
+///
+/// The integration tests use this to model a second process that saves a Store destination
+/// after the import preview fingerprint was computed but before the Daemon writes it.
+#[doc(hidden)]
+pub fn intercept_next_import_promotion(target: std::path::PathBuf, bytes: Vec<u8>) {
+    let Ok(mut pending) = IMPORT_PROMOTION_INTERCEPTS.lock() else {
+        return;
+    };
+    pending.push((target, bytes));
+}
+
+static IMPORT_PROMOTION_INTERCEPTS: std::sync::Mutex<Vec<(std::path::PathBuf, Vec<u8>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Applies a pending test intercept for `target`, if the test registered one.
+pub(crate) fn run_import_promotion_intercept(target: &std::path::Path) {
+    let bytes = {
+        let Ok(mut pending) = IMPORT_PROMOTION_INTERCEPTS.lock() else {
+            return;
+        };
+        let Some(index) = pending.iter().position(|(path, _)| path == target) else {
+            return;
+        };
+        pending.remove(index).1
+    };
+    if let Err(err) = std::fs::write(target, bytes) {
+        tracing::warn!(
+            path = %target.display(),
+            error = %err,
+            "failed to write the import promotion test intercept"
+        );
+    }
+}
+
 /// Returns the wire protocol version spoken by the Daemon.
 pub const fn protocol_version() -> ProtocolVersion {
     ProtocolVersion::CURRENT

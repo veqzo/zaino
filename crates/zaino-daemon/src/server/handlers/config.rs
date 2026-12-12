@@ -359,6 +359,7 @@ fn adopt_into_store(
         &preview.report,
         &source,
         &preview.source_bytes,
+        None,
     ) {
         Ok(report) => report,
         Err(failure) => {
@@ -581,6 +582,7 @@ fn preview_import(
 struct PreviewWrite {
     preview_path: PathBuf,
     target: PathBuf,
+    relative: String,
     permissions: FilePermissions,
 }
 
@@ -606,6 +608,7 @@ fn promote_import_preview(
     preview_report: &ImportReport,
     source: &Path,
     source_bytes: &[u8],
+    expected_before: Option<&BTreeMap<String, PreviewBeforeState>>,
 ) -> Result<ImportReport, PromotionFailure> {
     let preview_root = preview_paths.store_root().as_path();
     let store_root = paths.store_root().as_path();
@@ -630,6 +633,7 @@ fn promote_import_preview(
         writes.push(PreviewWrite {
             preview_path: preview_file.clone(),
             target: store_root.join(relative),
+            relative: store_rel_string(relative),
             permissions,
         });
     }
@@ -637,7 +641,7 @@ fn promote_import_preview(
     for preview_file in &preview_report.removed_files {
         let relative = preview_relative(preview_file, preview_root, &mut report)?;
         if !preview_root.join(relative).exists() {
-            removals.push(store_root.join(relative));
+            removals.push((store_rel_string(relative), store_root.join(relative)));
         }
     }
 
@@ -646,13 +650,27 @@ fn promote_import_preview(
             return Err(promotion_failure(&mut report, import_error_to_jsonrpc(err)));
         }
     }
-    for target in &removals {
+    for (_, target) in &removals {
         if let Err(err) = refuse_store_symlinks(store_root, target) {
             return Err(promotion_failure(&mut report, import_error_to_jsonrpc(err)));
         }
     }
 
     for write in &writes {
+        crate::run_import_promotion_intercept(&write.target);
+        if let Some(expected) = expected_before.and_then(|map| map.get(&write.relative)) {
+            let current =
+                match current_preview_before_state(store_root, &write.target, &write.relative) {
+                    Ok(current) => current,
+                    Err(err) => return Err(promotion_failure(&mut report, err)),
+                };
+            if &current != expected {
+                return Err(promotion_failure(
+                    &mut report,
+                    preview_changed_error(&write.relative),
+                ));
+            }
+        }
         let bytes = match read_preview_bytes(&write.preview_path) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -676,7 +694,20 @@ fn promote_import_preview(
             return Err(promotion_failure(&mut report, import_error_to_jsonrpc(err)));
         }
     }
-    for target in &removals {
+    for (relative, target) in &removals {
+        crate::run_import_promotion_intercept(target);
+        if let Some(expected) = expected_before.and_then(|map| map.get(relative)) {
+            let current = match current_preview_before_state(store_root, target, relative) {
+                Ok(current) => current,
+                Err(err) => return Err(promotion_failure(&mut report, err)),
+            };
+            if &current != expected {
+                return Err(promotion_failure(
+                    &mut report,
+                    preview_changed_error(relative),
+                ));
+            }
+        }
         if let Err(err) = remove_store_file(store_root, target, &mut report) {
             return Err(promotion_failure(&mut report, import_error_to_jsonrpc(err)));
         }
@@ -700,6 +731,39 @@ fn changed_paths_from(paths: &DaemonPaths, report: &ImportReport) -> Vec<String>
         }
     }
     changed
+}
+
+fn preview_changed_error(relative: &str) -> JsonRpcError {
+    JsonRpcError::invalid_params(format!(
+        "Store destination `{relative}` changed after the import preview; run the import again"
+    ))
+}
+
+/// Reads the current before-state of a promotion destination for the stale-preview check.
+fn current_preview_before_state(
+    store_root: &Path,
+    target: &Path,
+    relative: &str,
+) -> Result<PreviewBeforeState, JsonRpcError> {
+    refuse_store_symlinks(store_root, target).map_err(import_error_to_jsonrpc)?;
+    let meta = match std::fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(PreviewBeforeState::Missing),
+        Err(err) => {
+            return Err(JsonRpcError::domain_error(format!(
+                "failed to re-check Store destination `{relative}`: {err}"
+            )));
+        }
+    };
+    if !meta.is_file() {
+        return Err(preview_changed_error(relative));
+    }
+    let existing = read_bounded_bytes(target, MAX_STORE_FILE_BYTES).map_err(|err| {
+        JsonRpcError::domain_error(format!(
+            "failed to re-check Store destination `{relative}`: {err}"
+        ))
+    })?;
+    Ok(preview_before_state(meta.len(), existing.as_deref()))
 }
 
 /// Before-state of a Store destination in an import preview fingerprint.
@@ -902,6 +966,10 @@ fn import_file_into_store(
             }
         }
     }
+    let expected_before: BTreeMap<String, PreviewBeforeState> = changes
+        .iter()
+        .map(|(relative, (before, _))| (relative.clone(), before.clone()))
+        .collect();
     if !overwrites.is_empty() || (params.confirmed_preview.is_some() && !changes.is_empty()) {
         // Bind confirmation to the actual Store changes, including additions paired with
         // replacements. Native bytes outside the imported sections never reach the identifier.
@@ -915,7 +983,7 @@ fn import_file_into_store(
                 .any(|path| !params.confirmed_paths.contains(path))
         {
             if overwrites.is_empty() {
-                overwrites.extend(changes.into_keys());
+                overwrites.extend(changes.keys().cloned());
             }
             return Err(JsonRpcError::import_unconfirmed_changes(&overwrites, fingerprint).into());
         }
@@ -928,6 +996,7 @@ fn import_file_into_store(
         &preview.report,
         &source,
         &preview.source_bytes,
+        Some(&expected_before),
     ) {
         Ok(report) => report,
         Err(failure) => {
@@ -1422,6 +1491,7 @@ mod tests {
             &preview.report,
             &source,
             &preview.source_bytes,
+            None,
         )
         .map_err(|err| anyhow::anyhow!(err.error.message))?;
 
@@ -1585,7 +1655,7 @@ mod tests {
         report.removed_files.push(preview_target);
         let source = tmp.path().join("source.json");
         std::fs::write(&source, b"{}")?;
-        promote_import_preview(&real, &preview, &report, &source, b"{}")
+        promote_import_preview(&real, &preview, &report, &source, b"{}", None)
             .map_err(|err| anyhow::anyhow!(err.error.message))?;
 
         assert_eq!(std::fs::read_to_string(&real_target)?, "new");
@@ -1621,7 +1691,7 @@ mod tests {
         }
         let source = tmp.path().join("source.json");
         std::fs::write(&source, b"{}")?;
-        let failure = promote_import_preview(&real, &preview, &report, &source, b"{}")
+        let failure = promote_import_preview(&real, &preview, &report, &source, b"{}", None)
             .expect_err("second target is a symlink");
 
         assert!(!real_first.exists(), "first target must not be written");
@@ -1658,7 +1728,7 @@ mod tests {
         }
         let source = tmp.path().join("source.json");
         std::fs::write(&source, b"{}")?;
-        let failure = promote_import_preview(&real, &preview, &report, &source, b"{}")
+        let failure = promote_import_preview(&real, &preview, &report, &source, b"{}", None)
             .expect_err("second target is a directory");
 
         assert_eq!(std::fs::read_to_string(&real_first)?, "first");
@@ -1696,7 +1766,7 @@ mod tests {
         }
         let source = tmp.path().join("source.json");
         std::fs::write(&source, b"{}")?;
-        let failure = promote_import_preview(&real, &preview, &report, &source, b"{}")
+        let failure = promote_import_preview(&real, &preview, &report, &source, b"{}", None)
             .expect_err("second preview file is missing");
 
         assert!(real_first.is_file());

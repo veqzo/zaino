@@ -3807,6 +3807,70 @@ async fn config_import_confirmation_refuses_changed_owned_bytes_at_the_same_path
 }
 
 #[tokio::test]
+async fn config_import_confirmation_refuses_a_destination_changed_before_promotion() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+
+    let store = harness.paths.store_root().as_path();
+    let target = store.join("mcp/demo.toml");
+    std::fs::write(
+        &target,
+        b"transport = \"stdio\"\ncommand = \"original\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("seed Store");
+
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(&source, r#"{"mcpServers":{"demo":{"command":"preview"}}}"#)
+        .expect("write source");
+    let preview = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source,
+            "overwrite": false
+        })),
+    )
+    .await
+    .expect("preview");
+    let data = &preview["error"]["data"];
+    assert_eq!(data["store_paths"], json!(["mcp/demo.toml"]), "{preview}");
+
+    // Model a CLI or editor process that saves the destination after the fingerprint check.
+    let newer = b"transport = \"stdio\"\ncommand = \"newer\"\nharnesses = [\"claude\"]\n";
+    zaino_daemon::intercept_next_import_promotion(target.clone(), newer.to_vec());
+
+    let refused = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source,
+            "overwrite": true,
+            "confirmed_paths": data["store_paths"],
+            "confirmed_preview": data["preview"]
+        })),
+    )
+    .await
+    .expect("confirmed import");
+    assert_eq!(refused["error"]["code"], INVALID_PARAMS, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("changed after the import preview")),
+        "stale promotion must name the changed destination: {refused}"
+    );
+    assert_eq!(
+        std::fs::read(&target).expect("Store after refusal"),
+        newer,
+        "the newer destination bytes must survive"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn config_import_file_adopt_failure_notifies_written_paths() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");

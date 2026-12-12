@@ -11,7 +11,7 @@ fn protocol_version_round_trips_as_integer() {
     assert_eq!(version.as_u32(), PROTOCOL_VERSION);
 
     let encoded = serde_json::to_string(&version).expect("serialize ProtocolVersion");
-    assert_eq!(encoded, "1");
+    assert_eq!(encoded, PROTOCOL_VERSION.to_string());
 
     let decoded: ProtocolVersion =
         serde_json::from_str(&encoded).expect("deserialize ProtocolVersion");

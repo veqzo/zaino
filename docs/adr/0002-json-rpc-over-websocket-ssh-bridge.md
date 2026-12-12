@@ -13,6 +13,7 @@ The Daemon is written in Rust and shares the `zaino-protocol` crate with the GPU
 
 - Every connection sends a random token from a user-only file in the handshake, and the Daemon checks the Host and Origin headers. This protects against other local users and against web pages that call `localhost`.
 - The `initialize` handshake carries an integer protocol version and capability flags, because a remote Daemon is often older than the Client.
+- Since protocol version 2, overwrite confirmation for `config.import_file` requires the preview identifier from the refusal, so an older Client fails the handshake instead of failing later at confirmation.
 - The Daemon owns the Agent config store from Phase 1. From Phase 2, the Bridge makes a remote Machine's config visible from any Client.
 
 ## Amendment: Daemon in Docker

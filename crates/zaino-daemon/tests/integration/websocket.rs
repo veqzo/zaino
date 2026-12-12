@@ -561,6 +561,29 @@ async fn jsonrpc_validation_and_initialize_handshake() {
     .expect("rpc");
     assert_eq!(bad_ver["error"]["code"], INCOMPATIBLE_VERSION);
 
+    // A stale protocol version 1 from an old Client is rejected before any RPC runs.
+    let stale_ver = send_rpc(
+        &mut ws,
+        30,
+        METHOD_INITIALIZE,
+        Some(json!({
+            "protocol_version": 1,
+            "client_name": "zaino-test",
+            "client_version": "0.1.0"
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(stale_ver["error"]["code"], INCOMPATIBLE_VERSION);
+    let message = stale_ver["error"]["message"]
+        .as_str()
+        .expect("version mismatch message");
+    assert!(message.contains("client=1"), "{message}");
+    assert!(
+        message.contains(&format!("daemon={PROTOCOL_VERSION}")),
+        "{message}"
+    );
+
     // Valid initialize
     let init = initialize_client(&mut ws, 4).await.expect("init");
     assert_eq!(init["result"]["protocol_version"], PROTOCOL_VERSION);

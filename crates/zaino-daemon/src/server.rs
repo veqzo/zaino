@@ -167,7 +167,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
-    let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone());
+    let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone()).await;
     let shutdown = config.shutdown.clone();
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 

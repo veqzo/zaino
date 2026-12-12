@@ -1332,7 +1332,22 @@ async fn project_probe_reaps_pipe_waiters_after_cancellation_and_failure() -> an
                 "timed out"
             };
             match stop {
-                ProbeStop::Disconnect => ws.send(Message::Close(None)).await?,
+                ProbeStop::Disconnect => {
+                    // A ping and a second pipelined request arrive while the probe
+                    // runs. Neither may hide the following disconnect from the
+                    // server's read loop.
+                    ws.send(Message::Ping(b"probe-prefetch".to_vec().into()))
+                        .await?;
+                    ws.send(Message::Text(
+                        json!({
+                            "jsonrpc": "2.0", "id": 3, "method": METHOD_DAEMON_STATUS
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await?;
+                    ws.send(Message::Close(None)).await?;
+                }
                 ProbeStop::Shutdown => handle.take().expect("server handle").shutdown().await,
                 ProbeStop::Deadline | ProbeStop::StartupFailure => loop {
                     let message = ws
@@ -1359,10 +1374,31 @@ async fn project_probe_reaps_pipe_waiters_after_cancellation_and_failure() -> an
                 },
             }
             if matches!(stop, ProbeStop::Disconnect | ProbeStop::Shutdown) {
-                assert!(matches!(
-                    ws.next().await,
-                    None | Some(Ok(Message::Close(_)))
-                ));
+                let drained = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        match ws.next().await {
+                            None | Some(Ok(Message::Close(_))) => break Ok(()),
+                            Some(Ok(Message::Pong(_))) if stop == ProbeStop::Disconnect => {}
+                            Some(Ok(message)) => {
+                                break Err(anyhow::anyhow!(
+                                    "{stop:?}: expected connection close before {message:?}"
+                                ));
+                            }
+                            Some(Err(err)) => {
+                                break Err(anyhow::anyhow!("{stop:?}: read error: {err}"));
+                            }
+                        }
+                    }
+                })
+                .await;
+                match drained {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(anyhow::anyhow!(
+                            "{stop:?}: server did not close the connection after the prefetched frame"
+                        ));
+                    }
+                }
             }
             for (_, stream) in &mut waiters {
                 match stream.read(&mut [0]).await {

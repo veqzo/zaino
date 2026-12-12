@@ -346,16 +346,51 @@ async fn handle_connection(
                                     break 'connection;
                                 }
                                 resp = &mut request => break resp,
-                                next = ws_rx.next(), if pending.is_none() => match next {
-                                    // Keep the response order for pipelined requests. Only
-                                    // prefetch one frame while the current request runs.
-                                    Some(Ok(msg)) if !msg.is_close() => pending = Some(msg),
-                                    closed => {
+                                next = ws_rx.next() => match next {
+                                    Some(Ok(Message::Close(_))) => {
                                         cancellation.cancel();
-                                        if matches!(closed, Some(Ok(Message::Close(_)))) {
-                                            drop(ws_tx.flush().await);
-                                        }
+                                        drop(ws_tx.flush().await);
                                         // A disconnected client cannot interrupt Store mutations.
+                                        tokio::select! {
+                                            () = shutdown.cancelled() => {}
+                                            _ = &mut request => {}
+                                        }
+                                        break 'connection;
+                                    }
+                                    Some(Ok(Message::Ping(payload))) => {
+                                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                                            cancellation.cancel();
+                                            tokio::select! {
+                                                () = shutdown.cancelled() => {}
+                                                _ = &mut request => {}
+                                            }
+                                            break 'connection;
+                                        }
+                                    }
+                                    Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
+                                    Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+                                        // Keep the response order for pipelined requests. Only
+                                        // buffer one extra frame while the current request runs,
+                                        // but keep reading so a close or EOF still cancels it.
+                                        if pending.is_none() {
+                                            pending = Some(msg);
+                                        } else {
+                                            tracing::debug!(
+                                                "dropping pipelined frame beyond the one-frame buffer"
+                                            );
+                                        }
+                                    }
+                                    Some(Err(err)) => {
+                                        tracing::debug!(?err, "WebSocket read error");
+                                        cancellation.cancel();
+                                        tokio::select! {
+                                            () = shutdown.cancelled() => {}
+                                            _ = &mut request => {}
+                                        }
+                                        break 'connection;
+                                    }
+                                    None => {
+                                        cancellation.cancel();
                                         tokio::select! {
                                             () = shutdown.cancelled() => {}
                                             _ = &mut request => {}

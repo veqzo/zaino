@@ -331,7 +331,7 @@ fn generate_honors_claude_config_dir_and_writes_nothing_to_home_claude() {
             .env_remove("ZAINO_CONFIG_DIR")
             .env_remove("ZAINO_DATA_DIR")
             .env_remove(ENV_MACHINE)
-            .env_remove(ENV_ROLE)
+            .env_remove(zaino_daemon::ENV_ROLE)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env("HOME", &home)

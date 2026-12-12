@@ -535,3 +535,28 @@ fn secret_scan_detects_known_prefix_keys_with_trailing_chars_and_ignores_regexes
     ));
     assert!(!zaino_config::is_secret_value_pattern("AKIA[0-9A-Z]{16}"));
 }
+#[test]
+fn repeated_markers_have_monotone_and_linear_scan_work() {
+    for copies in [256, 512] {
+        let repeated = format!(
+            "{}\n{}\n{}",
+            "a://".repeat(copies),
+            "Bearer ${EXAMPLE_TOKEN} ".repeat(copies),
+            "Basic example ".repeat(copies),
+        );
+        let mut last = None;
+        let mut inspected = 0;
+        let spans = zaino_config::scan_secret_patterns(&repeated, true, |cursor, bytes| {
+            assert!(last.is_none_or(|previous| previous < cursor));
+            last = Some(cursor);
+            inspected += bytes;
+        });
+        assert_eq!(spans, [] as [std::ops::Range<usize>; 0]);
+        assert_eq!(last, Some(repeated.len() - 1));
+        assert!(
+            inspected <= 3 * repeated.len(),
+            "inspected {inspected} bytes for a {}-byte input",
+            repeated.len()
+        );
+    }
+}

@@ -12,6 +12,7 @@ use crate::git::{
     DEFAULT_GIT_TIMEOUT, GitError, GitOutput, format_git_args, is_local_repo, run_git,
     run_git_raw_with_protocol, run_git_with_protocol,
 };
+use crate::import::read_bounded_bytes;
 
 /// Largest single file accepted from an upstream package.
 const MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
@@ -453,10 +454,14 @@ fn read_tree(
             });
         };
         check_blob_size(rel_str, size, limits)?;
-        total_bytes = check_total_size(total_bytes, size, limits)?;
+        check_total_size(total_bytes, size, limits)?;
         check_file_count(read.files.len(), limits)?;
 
         let blob = run_git(Some(cache_dir), ["cat-file", "blob", blob_sha])?;
+        // The size in ls-tree belongs to the same immutable Git object.
+        let actual = blob.stdout.len() as u64;
+        check_blob_size(rel_str, actual, limits)?;
+        total_bytes = check_total_size(total_bytes, actual, limits)?;
         read.files.insert(PathBuf::from(rel_str), blob.stdout);
     }
 
@@ -499,6 +504,37 @@ fn check_file_count(count: usize, limits: PackageLimits) -> Result<(), PackageEr
         });
     }
     Ok(())
+}
+
+fn read_package_file(
+    path: &Path,
+    relative: &str,
+    total: u64,
+    limits: PackageLimits,
+) -> Result<Vec<u8>, PackageError> {
+    let remaining = limits.total_bytes - total;
+    let limit = limits.blob_bytes.min(remaining);
+    read_bounded_bytes(path, limit)
+        .map_err(|source| PackageError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .ok_or_else(|| {
+            // A mutable file can differ from its metadata. Report the first byte
+            // that crossed the active limit without reading the rest.
+            if remaining < limits.blob_bytes {
+                PackageError::PackageTooLarge {
+                    size: limits.total_bytes + 1,
+                    limit: limits.total_bytes,
+                }
+            } else {
+                PackageError::BlobTooLarge {
+                    path: relative.to_owned(),
+                    size: limits.blob_bytes + 1,
+                    limit: limits.blob_bytes,
+                }
+            }
+        })
 }
 
 /// Discovers all directories containing `SKILL.md` inside `repo_dir`.
@@ -681,17 +717,7 @@ fn find_license_in_dir(dir: &Path) -> Result<Option<(String, Vec<u8>)>, PackageE
 
     for candidate in LICENSE_CANDIDATES {
         if let Some((actual_name, path)) = files.get(&candidate.to_ascii_lowercase()) {
-            let size = std::fs::metadata(path)
-                .map_err(|source| PackageError::Io {
-                    path: path.clone(),
-                    source,
-                })?
-                .len();
-            check_blob_size(actual_name.as_str(), size, PackageLimits::default())?;
-            let bytes = std::fs::read(path).map_err(|source| PackageError::Io {
-                path: path.clone(),
-                source,
-            })?;
+            let bytes = read_package_file(path, actual_name, 0, PackageLimits::default())?;
             return Ok(Some((actual_name.clone(), bytes)));
         }
     }
@@ -790,21 +816,11 @@ fn collect_dir_files(
             }
             collect_dir_files(root, &canon_path, allowed_roots, read, total_bytes)?;
         } else if file_type.is_file() {
-            let size = entry
-                .metadata()
-                .map_err(|source| PackageError::Io {
-                    path: path.clone(),
-                    source,
-                })?
-                .len();
             let rel_str = rel.to_string_lossy();
-            check_blob_size(&rel_str, size, PackageLimits::default())?;
-            *total_bytes = check_total_size(*total_bytes, size, PackageLimits::default())?;
-            check_file_count(read.files.len(), PackageLimits::default())?;
-            let bytes = std::fs::read(&path).map_err(|source| PackageError::Io {
-                path: path.clone(),
-                source,
-            })?;
+            let limits = PackageLimits::default();
+            check_file_count(read.files.len(), limits)?;
+            let bytes = read_package_file(&path, &rel_str, *total_bytes, limits)?;
+            *total_bytes += bytes.len() as u64;
             read.files.insert(rel, bytes);
         }
     }

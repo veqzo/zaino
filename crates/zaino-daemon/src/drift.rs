@@ -329,17 +329,23 @@ pub(crate) fn one_to_one_store_path(
     }
 
     let store_file = paths.store_root().as_path().join(source);
-    let raw = match fs::read_to_string(&store_file) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(DriftError::ReadFile {
-                path: store_file,
-                source,
-            });
-        }
-    };
-    if parse_markdown_document(&raw).is_err() {
+    let raw =
+        match crate::import::read_bounded_bytes(&store_file, crate::import::MAX_STORE_FILE_BYTES) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Ok(None),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(DriftError::ReadFile {
+                    path: store_file,
+                    source,
+                });
+            }
+        };
+    let raw = std::str::from_utf8(&raw).map_err(|err| DriftError::ReadFile {
+        path: store_file,
+        source: std::io::Error::new(ErrorKind::InvalidData, err),
+    })?;
+    if parse_markdown_document(raw).is_err() {
         return Ok(None);
     }
 

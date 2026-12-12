@@ -32,6 +32,7 @@ const ENV_ALLOWLIST: [&str; 7] = [
 ];
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
+const MAX_ERROR_MESSAGE_CHARS: usize = 200;
 
 /// Transport target for an on-demand MCP `tools/list` probe.
 #[derive(Clone, PartialEq, Eq)]
@@ -269,7 +270,7 @@ fn probe_stdio_tools_list_with_limits(
                 };
                 if parsed.get("id").and_then(Value::as_i64) == Some(2) {
                     if let Some(err_obj) = parsed.get("error") {
-                        return Err(format!("MCP `tools/list` error: {err_obj}"));
+                        return Err(describe_tools_list_error(err_obj));
                     }
                     let result = parsed.get("result").unwrap_or(&Value::Null);
                     let encoded = serde_json::to_string(result)
@@ -283,6 +284,30 @@ fn probe_stdio_tools_list_with_limits(
                 return Err("MCP server exited before answering `tools/list`".to_owned());
             }
         }
+    }
+}
+
+/// Formats a child `tools/list` error without forwarding unrequested fields.
+///
+/// The probe passes secrets to the child environment, so a server that echoes its environment
+/// in `error.data` must not send those bytes to the Client. Only the numeric code and the
+/// message, truncated to [`MAX_ERROR_MESSAGE_CHARS`] characters, leave this module.
+fn describe_tools_list_error(error: &Value) -> String {
+    let code = error
+        .get("code")
+        .and_then(Value::as_i64)
+        .map_or_else(|| "unknown".to_owned(), |code| code.to_string());
+    let message: String = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .take(MAX_ERROR_MESSAGE_CHARS)
+        .collect();
+    if message.is_empty() {
+        format!("MCP `tools/list` error: code {code}")
+    } else {
+        format!("MCP `tools/list` error: code {code}: {message}")
     }
 }
 
@@ -446,6 +471,62 @@ mod tests {
             assert!(!debug.contains(leaked), "Debug leaked `{leaked}`: {debug}");
         }
         assert!(debug.contains("args_len"), "missing args_len: {debug}");
+    }
+
+    #[test]
+    fn probe_tools_list_error_keeps_only_code_and_truncated_message() {
+        use serde_json::json;
+
+        let long_message = format!("start-{}-end", "é".repeat(250));
+        let error = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": {
+                "code": -32603,
+                "message": long_message.clone(),
+                "data": { "env": "SYNTHETIC_SECRET_VALUE" },
+                "stack": "SYNTHETIC_STACK_VALUE"
+            }
+        });
+        let script = format!(
+            "read init; read initialized; read list; printf '%s\\n' '{}'",
+            serde_json::to_string(&error).expect("encode child error")
+        );
+        let args = vec!["-c".to_owned(), script];
+        let result = probe_stdio_tools_list_with_limits(
+            "sh",
+            &args,
+            &BTreeMap::new(),
+            Duration::from_secs(5),
+            (
+                super::DEFAULT_MAX_OUTPUT_BYTES,
+                super::DEFAULT_MAX_LINE_BYTES,
+            ),
+            None,
+        )
+        .expect_err("child error must fail the probe");
+
+        let expected_message: String = long_message.chars().take(200).collect();
+        assert!(
+            result.contains("code -32603"),
+            "missing error code: {result}"
+        );
+        assert!(
+            result.contains(&expected_message),
+            "missing truncated message: {result}"
+        );
+        assert!(
+            !result.contains(&long_message),
+            "message was not truncated: {result}"
+        );
+        assert!(
+            !result.contains("SYNTHETIC_SECRET_VALUE"),
+            "extra error field leaked: {result}"
+        );
+        assert!(
+            !result.contains("SYNTHETIC_STACK_VALUE"),
+            "extra error field leaked: {result}"
+        );
     }
 
     #[test]

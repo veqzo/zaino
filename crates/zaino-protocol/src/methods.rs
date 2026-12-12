@@ -298,6 +298,9 @@ pub struct ConfigRegenerateParams {
     pub overwrite: Vec<String>,
 }
 
+/// Method name for listing pending commands or granting Machine-local approval.
+pub const METHOD_CONFIG_APPROVE: &str = "config.approve";
+
 /// Result returned by `config.regenerate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigRegenerateResult {
@@ -313,6 +316,42 @@ pub struct ConfigRegenerateResult {
     pub warnings: Vec<String>,
     /// Per-entry generation errors.
     pub entry_errors: Vec<String>,
+    /// Commands withheld until approved on this Machine.
+    #[serde(default)]
+    pub pending_approvals: Vec<PendingApproval>,
+}
+
+/// A withheld command and its redacted native command previews.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    /// Stable identifier for this normalized command entry.
+    pub id: String,
+    /// Harness that would receive the command.
+    pub harness: String,
+    /// Store-relative source of the command.
+    pub store_path: String,
+    /// Previous native command, when identifiable.
+    pub old: Option<String>,
+    /// Proposed native command.
+    pub new: String,
+}
+
+/// Parameters for `config.approve`. An empty list requests pending commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigApproveParams {
+    /// Pending IDs the caller has reviewed.
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// Result returned by `config.approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigApproveResult {
+    /// Number of approvals recorded.
+    pub approved: usize,
+    /// Commands still pending.
+    pub pending_approvals: Vec<PendingApproval>,
 }
 
 /// Parameters for `effective.compute`.
@@ -713,6 +752,9 @@ pub struct SyncRunResult {
     pub pushed: bool,
     /// Number of native files written by post-sync `generate`.
     pub generated_files: usize,
+    /// Commands withheld until approved on this Machine.
+    #[serde(default)]
+    pub pending_approvals: Vec<PendingApproval>,
     /// Human-readable summary message.
     pub message: String,
 }

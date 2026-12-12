@@ -138,6 +138,7 @@ impl MockDaemonClient {
                 skipped_drifted: Vec::new(),
                 warnings: Vec::new(),
                 entry_errors: Vec::new(),
+                pending_approvals: Vec::new(),
             }),
             import_calls: Mutex::new(Vec::new()),
             import_result: Mutex::new(ConfigImportFileResult {
@@ -176,6 +177,7 @@ impl MockDaemonClient {
                 rebased: false,
                 pushed: false,
                 generated_files: 0,
+                pending_approvals: Vec::new(),
                 message: "mock sync complete".to_owned(),
             })),
             settings: Mutex::new(SettingsGetResult {

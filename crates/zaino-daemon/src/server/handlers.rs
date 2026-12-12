@@ -14,8 +14,8 @@ use zaino_config::MachineName;
 use zaino_protocol::{
     ConfigChangedNotification, DaemonAuth, DaemonShutdownResult, JSONRPC_VERSION, JsonRpcError,
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_CONFIG_ADOPT,
-    METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
-    METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
+    METHOD_CONFIG_APPROVE, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ,
+    METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
     METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
@@ -28,8 +28,8 @@ use crate::identity::{read_env_machine, resolve_machine_identity};
 use crate::paths::DaemonPaths;
 
 use config::{
-    handle_config_adopt, handle_config_import_file, handle_config_list, handle_config_read,
-    handle_config_regenerate,
+    handle_config_adopt, handle_config_approve, handle_config_import_file, handle_config_list,
+    handle_config_read, handle_config_regenerate,
 };
 use packages::{
     handle_packages_add, handle_packages_check_updates, handle_packages_discover,
@@ -87,6 +87,7 @@ pub(crate) async fn dispatch_request(
         METHOD_CONFIG_READ => handle_config_read(state, req.params).await,
         METHOD_CONFIG_ADOPT => handle_config_adopt(state, req.params).await,
         METHOD_CONFIG_REGENERATE => handle_config_regenerate(state, req.params).await,
+        METHOD_CONFIG_APPROVE => handle_config_approve(state, req.params).await,
         METHOD_CONFIG_IMPORT_FILE => handle_config_import_file(state, req.params).await,
         METHOD_EFFECTIVE_COMPUTE => handle_effective_compute(state, req.params, cancellation).await,
         METHOD_DIRECTORIES_SUGGEST => handle_directories_suggest(state, req.params).await,

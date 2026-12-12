@@ -9,10 +9,10 @@ use serde_json::Value;
 use zaino_config::{StoreSnapshot, estimate_tokens, load_store, sha256_hex};
 use zaino_harness::{FilePermissions, Harness, NativeTargetKind, classify_native_path};
 use zaino_protocol::{
-    ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind, ConfigImportFileParams,
-    ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
-    ConfigRegenerateParams, ConfigRegenerateResult, JsonRpcError, StoreEntrySummary,
-    StoreRelativePath,
+    ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams, ConfigCategoryKind,
+    ConfigImportFileParams, ConfigImportFileResult, ConfigListParams, ConfigListResult,
+    ConfigReadParams, ConfigReadResult, ConfigRegenerateParams, ConfigRegenerateResult,
+    JsonRpcError, StoreEntrySummary, StoreRelativePath,
 };
 
 use crate::drift::{
@@ -1410,6 +1410,20 @@ fn validate_store_rel_path(raw: &str) -> Result<StoreRelativePath<'_>, JsonRpcEr
         .ok_or_else(|| JsonRpcError::invalid_params("invalid Store-relative path"))
 }
 
+pub(super) async fn handle_config_approve(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: ConfigApproveParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let result = run_blocking(move || {
+        crate::generate::approval::approve(&paths, &parsed.ids, false)
+            .map_err(|error| JsonRpcError::domain_error(error.to_string()))
+    })
+    .await?;
+    to_json(&result)
+}
+
 pub(super) async fn handle_config_regenerate(
     state: &ServerState,
     params: Option<Value>,
@@ -1477,6 +1491,7 @@ pub(super) async fn handle_config_regenerate(
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            pending_approvals: report.pending_approvals,
         })
     })
     .await?;

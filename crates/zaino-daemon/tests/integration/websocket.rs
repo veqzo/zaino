@@ -1374,11 +1374,13 @@ async fn assert_native_hook_parity(home: &Path, store: &Path) -> anyhow::Result<
     // so it remains foreign to the Store when generate merges the hook.
     let foreign = json!({"rates": [0.123_456_789_012_345_68, 30, null], "enabled": true});
     std::fs::write(&settings, serde_json::to_vec(&json!({"foreign": foreign}))?)?;
-    let output = super::import::daemon_cmd(home)
-        .args(["generate", "--overwrite"])
-        .arg(&settings)
-        .env("ZAINO_TEST_OPERAND", operand)
-        .output()?;
+    let output = super::with_fixture_approval(
+        super::import::daemon_cmd(home)
+            .args(["generate", "--overwrite"])
+            .arg(&settings)
+            .env("ZAINO_TEST_OPERAND", operand),
+        super::import::daemon_cmd(home),
+    )?;
     assert!(
         output.status.success(),
         "{}",
@@ -1436,7 +1438,14 @@ async fn assert_native_hook_parity(home: &Path, store: &Path) -> anyhow::Result<
 }
 
 fn run_parity_cli(home: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let output = super::import::daemon_cmd(home).args(args).output()?;
+    let output = if args.first() == Some(&"generate") {
+        super::with_fixture_approval(
+            super::import::daemon_cmd(home).args(args),
+            super::import::daemon_cmd(home),
+        )?
+    } else {
+        super::import::daemon_cmd(home).args(args).output()?
+    };
     anyhow::ensure!(
         output.status.success(),
         "{args:?}: {}",
@@ -2901,6 +2910,91 @@ async fn config_regenerate_uses_the_server_env_role() {
 }
 
 #[tokio::test]
+async fn config_approve_lists_and_records_the_exact_reviewed_mcp_url() -> anyhow::Result<()> {
+    let harness = TestHarness::start().await?;
+    let store = harness.paths.store_root().as_path();
+    let source = store.join("mcp/remote.toml");
+    let native = harness.tmp.path().join(".gemini/config/mcp_config.json");
+    let secret = ["synthetic", "query", "marker"].join("-");
+    let write = |path| {
+        std::fs::write(
+            &source,
+            format!(
+                "harnesses = [\"agy\"]\ntransport = \"http\"\nurl = \"https://example.invalid/{path}?fixture={secret}\"\n",
+            ),
+        )
+    };
+    write("first")?;
+    let mut ws = harness.connect().await?;
+    assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+
+    let first = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None).await?;
+    let entry = &first["result"]["pending_approvals"][0];
+    let id = entry["id"].as_str().expect("pending ID");
+    assert!(entry["new"].as_str().expect("preview").contains("/first"));
+    assert!(!first.to_string().contains(&secret));
+    assert!(!native.exists());
+
+    let pending = send_rpc(&mut ws, 3, zaino_protocol::METHOD_CONFIG_APPROVE, None).await?;
+    assert_eq!(pending["result"]["pending_approvals"][0], *entry);
+    write("second")?;
+    let approved = send_rpc(
+        &mut ws,
+        4,
+        zaino_protocol::METHOD_CONFIG_APPROVE,
+        Some(json!({"ids": [id]})),
+    )
+    .await?;
+    assert_eq!(approved["result"]["approved"], 1);
+    let second = send_rpc(&mut ws, 5, METHOD_CONFIG_REGENERATE, None).await?;
+    let next_id = second["result"]["pending_approvals"][0]["id"]
+        .as_str()
+        .expect("new ID");
+    assert_ne!(id, next_id);
+    assert!(!native.exists());
+
+    let approved = send_rpc(
+        &mut ws,
+        6,
+        zaino_protocol::METHOD_CONFIG_APPROVE,
+        Some(json!({"ids": [next_id]})),
+    )
+    .await?;
+    assert_eq!(approved["result"]["approved"], 1);
+    let applied = send_rpc(&mut ws, 7, METHOD_CONFIG_REGENERATE, None).await?;
+    assert_eq!(applied["result"]["pending_approvals"], json!([]));
+    assert!(std::fs::read_to_string(native)?.contains("/second"));
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+async fn generate_approved_rpc_fixture(ws: &mut WsClient, id: i64) -> anyhow::Result<Value> {
+    let first = send_rpc(ws, id, METHOD_CONFIG_REGENERATE, None).await?;
+    let ids: Vec<_> = first["result"]["pending_approvals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| &entry["id"])
+        .collect();
+    anyhow::ensure!(
+        !ids.is_empty(),
+        "expected pending command fixtures: {first}"
+    );
+    let result = send_rpc(
+        ws,
+        id + 100,
+        zaino_protocol::METHOD_CONFIG_APPROVE,
+        Some(json!({ "ids": ids })),
+    )
+    .await?;
+    anyhow::ensure!(
+        result["result"]["approved"] == ids.len(),
+        "could not approve fixtures: {result}"
+    );
+    send_rpc(ws, id + 101, METHOD_CONFIG_REGENERATE, None).await
+}
+
+#[tokio::test]
 async fn config_regenerate_reports_entry_errors_while_cli_generate_fails() -> anyhow::Result<()> {
     let harness = TestHarness::start().await?;
     std::fs::write(
@@ -3242,6 +3336,11 @@ async fn sync_run_with_remote_commits_pushes_and_pulls_peer_changes() -> anyhow:
     git_cmd(&peer, &["config", "user.name", "Peer"])?;
     git_cmd(&peer, &["config", "user.email", "peer@zaino.local"])?;
     std::fs::write(peer.join("rules/from-peer.md"), "# From Peer\n")?;
+    std::fs::create_dir_all(peer.join("mcp"))?;
+    std::fs::write(
+        peer.join("mcp/peer.toml"),
+        "harnesses = [\"claude\"]\ncommand = \"peer-fixture\"\n",
+    )?;
     git_cmd(&peer, &["add", "-A"])?;
     git_cmd(&peer, &["commit", "-m", "peer change"])?;
     git_cmd(&peer, &["push", "origin", "main"])?;
@@ -3251,6 +3350,11 @@ async fn sync_run_with_remote_commits_pushes_and_pulls_peer_changes() -> anyhow:
         .context("second sync.run")?;
     assert!(second.get("error").is_none(), "{second}");
     assert_eq!(second["result"]["rebased"], true);
+    assert_eq!(
+        second["result"]["pending_approvals"][0]["store_path"],
+        "mcp/peer.toml"
+    );
+    assert!(!harness.paths.claude_json_path().exists());
     assert_eq!(
         std::fs::read_to_string(store.join("rules/from-peer.md"))?,
         "# From Peer\n"
@@ -3306,9 +3410,9 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     )
     .expect("write settings");
 
-    send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+    generate_approved_rpc_fixture(&mut ws, 2)
         .await
-        .expect("regenerate");
+        .expect("generate baseline");
 
     // Root rule concatenation is never 1:1, even with a single source.
     let native_root = harness.tmp.path().join(".claude/CLAUDE.md");
@@ -4301,7 +4405,7 @@ async fn config_import_confirmation_refuses_changed_owned_bytes_at_the_same_path
         b"transport = \"stdio\"\ncommand = \"original\"\nharnesses = [\"claude\"]\n",
     )
     .expect("seed Store");
-    let generated = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+    let generated = generate_approved_rpc_fixture(&mut ws, 2)
         .await
         .expect("generate baseline");
     assert!(generated["error"].is_null(), "{generated}");

@@ -470,14 +470,33 @@ pub(crate) fn selects_routing(
     }
 }
 
+/// A rendered command entry before it is added to a native generation plan.
+pub struct PlannedCommand<'a> {
+    /// Harness that will interpret the command.
+    pub harness: Harness,
+    /// Store-relative source path.
+    pub store_path: &'a str,
+    /// Native entry name for MCP and agy, or Store name for Claude hooks.
+    pub name: &'a str,
+    /// Native hook event and matcher, or no location for MCP servers.
+    pub hook: Option<(&'a str, Option<&'a str>)>,
+    /// Rendered command handler or MCP server, including any substitutions.
+    pub value: &'a serde_json::Value,
+    /// Whether rendering substituted Machine-local values into command preview fields.
+    pub substituted: bool,
+}
+
+pub(crate) type CommandFilter<'a> = dyn FnMut(PlannedCommand<'_>) -> bool + 'a;
+
 fn plan_harness_into(
     harness: Harness,
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
     match harness {
-        Harness::Claude => claude::plan(ctx, plan),
-        Harness::Agy => agy::plan(ctx, plan),
+        Harness::Claude => claude::plan(ctx, plan, allow),
+        Harness::Agy => agy::plan(ctx, plan, allow),
     }
 }
 
@@ -487,7 +506,7 @@ pub fn plan_harness_generation(
     ctx: &GenerationContext<'_>,
 ) -> Result<GenerationPlan, HarnessGenerationError> {
     let mut plan = GenerationPlan::default();
-    plan_harness_into(harness, ctx, &mut plan)?;
+    plan_harness_into(harness, ctx, &mut plan, &mut |_| true)?;
     Ok(plan)
 }
 
@@ -495,9 +514,18 @@ pub fn plan_harness_generation(
 pub fn plan_generation(
     ctx: &GenerationContext<'_>,
 ) -> Result<GenerationPlan, HarnessGenerationError> {
+    plan_generation_with_command_filter(ctx, &mut |_| true)
+}
+
+/// Plans generation with an entry filter. Rejected entries use the same native
+/// carryover rules as entries with missing variables.
+pub fn plan_generation_with_command_filter(
+    ctx: &GenerationContext<'_>,
+    allow: &mut dyn FnMut(PlannedCommand<'_>) -> bool,
+) -> Result<GenerationPlan, HarnessGenerationError> {
     let mut combined = GenerationPlan::default();
     for harness in Harness::ALL {
-        plan_harness_into(harness, ctx, &mut combined)?;
+        plan_harness_into(harness, ctx, &mut combined, allow)?;
     }
     Ok(combined)
 }

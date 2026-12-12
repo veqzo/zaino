@@ -186,9 +186,7 @@ sound = true
     )
     .expect("write settings.toml");
 
-    let ws_out = daemon_cmd(&tmp)
-        .arg("generate")
-        .output()
+    let ws_out = crate::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
         .expect("run generate workstation");
     assert!(ws_out.status.success(), "{}", stderr_text(&ws_out));
     let ws_err = stderr_text(&ws_out);
@@ -342,11 +340,11 @@ sound = true
     assert!(agy_config.get("permissions").is_none());
 
     // Machine override via ZAINO_MACHINE=vps switches policy and deep-merges settings.
-    let vps_out = daemon_cmd(&tmp)
-        .env(ENV_MACHINE, "vps")
-        .arg("generate")
-        .output()
-        .expect("run generate vps");
+    let vps_out = crate::with_fixture_approval(
+        daemon_cmd(&tmp).env(ENV_MACHINE, "vps").arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run generate vps");
     assert!(vps_out.status.success(), "{}", stderr_text(&vps_out));
 
     let vps_claude_json: Value = serde_json::from_str(
@@ -428,9 +426,7 @@ fn partial_json_ownership_preserves_unrelated_keys_and_never_deletes_shared_file
     )
     .expect("write settings without [agy]");
 
-    let first = daemon_cmd(&tmp)
-        .arg("generate")
-        .output()
+    let first = crate::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
         .expect("run first generate");
     assert!(first.status.success(), "{}", stderr_text(&first));
 

@@ -65,14 +65,7 @@ fn disallowed_store_component(component: &str) -> bool {
     if component.is_empty()
         || component.ends_with(['.', ' '])
         || component.contains(['\\', ':', '\0'])
-        || component.eq_ignore_ascii_case(".git")
-    {
-        return true;
-    }
-    if let Some((prefix, suffix)) = component.split_at_checked(4)
-        && prefix.eq_ignore_ascii_case("git~")
-        && !suffix.is_empty()
-        && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        || is_git_alias_component(component)
     {
         return true;
     }
@@ -89,6 +82,40 @@ fn disallowed_store_component(component: &str) -> bool {
             )
         })
     })
+}
+
+/// Returns true when `component` spells the Git metadata directory through a
+/// case, trailing dot or space, or Unicode alias recognised by NTFS or HFS+.
+///
+/// `.git` variants such as `.g\u{200c}it` and `git~1` must never become Store
+/// paths because the filesystem can resolve them to the repository directory.
+#[must_use]
+pub fn is_git_alias_component(component: &str) -> bool {
+    let stripped: String = component
+        .chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{200C}'
+                    | '\u{200D}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{206A}'..='\u{206F}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect();
+    let trimmed = stripped.trim_end_matches([' ', '.']);
+    if trimmed.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    let Some((prefix, suffix)) = trimmed.split_at_checked(4) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case("git~")
+        && !suffix.is_empty()
+        && suffix.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Integer protocol version wrapper exchanged between the Client and Daemon.

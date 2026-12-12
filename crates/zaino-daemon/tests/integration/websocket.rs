@@ -1987,6 +1987,7 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         ".git/config",
         "sub/.GIT/HEAD",
         "sub/.git. /config",
+        "sub/.g\u{200c}it/config",
         "sub/GIT~1/config",
         "rules/foo:bar.md",
     ] {

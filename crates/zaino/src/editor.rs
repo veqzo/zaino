@@ -285,12 +285,18 @@ mod tests {
         let valid = root.join("skills/alpha/SKILL.md");
         std::fs::create_dir_all(valid.parent().expect("skill parent")).expect("skill directory");
         std::fs::write(&valid, b"# Skill\n").expect("skill file");
+        // HFS+ ignores U+200C, so this spelling can resolve to the Git
+        // metadata directory even though the file exists under the literal name.
+        let alias_dir = root.join(".g\u{200c}it");
+        std::fs::create_dir_all(&alias_dir).expect("alias directory");
+        std::fs::write(alias_dir.join("config"), b"[core]\n").expect("alias file");
         assert_eq!(store_file_path(root, "skills/alpha/SKILL.md"), Some(valid));
         assert!(store_file_path(root, "/etc/passwd").is_none());
         assert!(store_file_path(root, "../escape.md").is_none());
         assert!(store_file_path(root, "skills/../../escape.md").is_none());
         assert!(store_file_path(root, "-rf").is_none());
         assert!(store_file_path(root, "").is_none());
+        assert!(store_file_path(root, ".g\u{200c}it/config").is_none());
         assert!(store_file_path(Path::new("relative-store"), "skills/alpha/SKILL.md").is_none());
     }
 
@@ -338,6 +344,7 @@ mod tests {
             "-keep.md",
             "linked/keep.md",
             ".GIT/config",
+            ".g\u{200c}it/config",
             "skills/./demo package/SKILL.md",
             "rules/keep.md.",
         ] {

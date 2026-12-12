@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use zaino_config::{detect_license_name, has_embedded_repo_credentials};
+use zaino_protocol::is_git_alias_component;
 
 use super::PackageError;
 use crate::git::{
@@ -327,27 +328,6 @@ fn validate_tree_path(path: &str) -> Result<(), PackageError> {
         }
     }
     Ok(())
-}
-
-/// Rejects `.git` spellings that NTFS and HFS+ alias to the repository directory.
-fn is_git_alias_component(part: &str) -> bool {
-    let stripped: String = part
-        .chars()
-        .filter(|c| {
-            !matches!(
-                *c,
-                '\u{200C}'
-                    | '\u{200D}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{206A}'..='\u{206F}'
-                    | '\u{FEFF}'
-            )
-        })
-        .collect();
-    let trimmed = stripped.trim_end_matches([' ', '.']);
-    trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case("git~1")
 }
 
 /// Reads all files inside `upstream_path` at `commit` from the cache git object database.

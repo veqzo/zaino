@@ -1510,6 +1510,7 @@ async fn sync_reports_failed_git_exit_and_failed_rollback_at_both_boundaries() -
     let upstream = setup_sync_machine(remote_home.path(), "upstream", &remote)?;
     let expected_remote_head = git_head(&upstream);
 
+    let mut pull_code = None;
     for rpc in [false, true] {
         let harness = TestHarness::start().await?;
         let home = harness.tmp.path();
@@ -1562,11 +1563,14 @@ async fn sync_reports_failed_git_exit_and_failed_rollback_at_both_boundaries() -
                 diagnostic.contains("fixture refused rebase"),
                 "{diagnostic}"
             );
-            assert_sync_git_trace(&trace, &pre_sync_head, pending)?;
+            pull_code = Some(assert_sync_git_trace(&trace, &pre_sync_head, pending)?);
             diagnostic
         };
+        let pull_code = pull_code.expect("the CLI run records the pull exit code first");
         assert!(
-            diagnostic.contains("pull --rebase origin -- refs/heads/main` failed (1)"),
+            diagnostic.contains(&format!(
+                "pull --rebase origin -- refs/heads/main` failed ({pull_code})"
+            )),
             "{diagnostic}"
         );
         assert!(
@@ -1636,7 +1640,10 @@ fn git_head(dir: &Path) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-fn assert_sync_git_trace(trace: &Path, pre_sync_head: &str, pending: &str) -> anyhow::Result<()> {
+/// Checks the git trace of a failed sync and returns the exit code of `git pull`.
+///
+/// Git reports a refused `pre-rebase` hook as 1 or 128 depending on its version.
+fn assert_sync_git_trace(trace: &Path, pre_sync_head: &str, pending: &str) -> anyhow::Result<i64> {
     let raw = std::fs::read_to_string(trace)?;
     let events = raw
         .lines()
@@ -1681,11 +1688,10 @@ fn assert_sync_git_trace(trace: &Path, pre_sync_head: &str, pending: &str) -> an
     let exit = events
         .iter()
         .find(|event| event["event"] == "exit" && event["sid"] == pull["sid"]);
-    assert_eq!(
-        exit.map(|event| &event["code"]),
-        Some(&json!(1)),
-        "{exit:?}"
-    );
+    let pull_code = exit
+        .and_then(|event| event["code"].as_i64())
+        .filter(|code| *code != 0)
+        .ok_or_else(|| anyhow::anyhow!("expected a failed pull exit, got {exit:?}"))?;
     assert!(
         events
             .iter()
@@ -1709,7 +1715,7 @@ fn assert_sync_git_trace(trace: &Path, pre_sync_head: &str, pending: &str) -> an
         )),
         "commit message must stay in two arguments"
     );
-    Ok(())
+    Ok(pull_code)
 }
 
 #[tokio::test]

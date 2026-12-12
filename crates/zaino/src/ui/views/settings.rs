@@ -541,6 +541,7 @@ mod tests {
 
     #[gpui::test]
     async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppContext) {
+        tokio::task::yield_now().await;
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_time()
@@ -569,7 +570,7 @@ mod tests {
                 page.model
                     .append_text(SettingsField::CustomTemplate, "first");
                 page.persist_client_settings(cx);
-            })
+            });
         });
 
         // The second request is queued while the first write is in flight. Only
@@ -579,7 +580,7 @@ mod tests {
                 page.model
                     .append_text(SettingsField::CustomTemplate, "-queued");
                 page.persist_client_settings(cx);
-            })
+            });
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);

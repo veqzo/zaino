@@ -2,7 +2,7 @@
 //!
 //! The view model owns package cards, update checks, the Add package dialog, and conflict
 //! state. It talks only to [`DaemonClient`], so every state is reproducible headless against
-//! [`MockDaemonClient`](crate::daemon_client::MockDaemonClient).
+//! the mock `DaemonClient`.
 
 use std::collections::HashMap;
 

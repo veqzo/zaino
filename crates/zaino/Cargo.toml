@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Test-only seams. Enabled for tests; never enable it in a shipped build.
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 directories.workspace = true
@@ -29,9 +33,15 @@ zaino-protocol.workspace = true
 # GPUI needs font-kit to render text on macOS.
 gpui-platform = { workspace = true, features = ["font-kit"] }
 
+[target.'cfg(windows)'.dependencies]
+# Kill-on-close Job Object so an auto-started Daemon dies with a crashed Client.
+process-wrap = { version = "11.1", default-features = false, features = ["std", "creation-flags"] }
+win32job = "2.1"
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+zaino = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true

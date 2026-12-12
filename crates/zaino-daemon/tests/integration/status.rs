@@ -785,6 +785,7 @@ fn agy_status_skips_policy_row_and_tokens_keeps_hooks() {
             dir: &work_dir,
             harness: Harness::Agy,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -1408,7 +1409,8 @@ fn generated_claude_mcp_server_listed_once_as_zaino() {
     let tmp = TempDir::new().expect("temp dir");
     let (paths, machine) = mcp_status_paths(&tmp);
     write_store_mcp(&paths, "echo");
-    run_generate(&paths, &machine).expect("generate native files");
+    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect("generate native files");
 
     let work_dir = tmp.path().join("work");
     fs::create_dir_all(&work_dir).expect("create work dir");
@@ -1420,6 +1422,7 @@ fn generated_claude_mcp_server_listed_once_as_zaino() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -1440,7 +1443,8 @@ fn hand_added_claude_mcp_server_stays_unmanaged() {
     let tmp = TempDir::new().expect("temp dir");
     let (paths, machine) = mcp_status_paths(&tmp);
     write_store_mcp(&paths, "echo");
-    run_generate(&paths, &machine).expect("generate native files");
+    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect("generate native files");
 
     let claude_json = paths.claude_json_path().to_path_buf();
     let mut cfg: Value = serde_json::from_str(
@@ -1467,6 +1471,7 @@ fn hand_added_claude_mcp_server_stays_unmanaged() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: None,
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,
@@ -1498,7 +1503,8 @@ fn role_preview_exclude_mcp_hides_generated_claude_mcp_server() {
         "name = \"Reviewer\"\nexclude_mcp = [\"excluded-mcp\"]\n",
     )
     .expect("write reviewer role");
-    run_generate(&paths, &machine).expect("generate native files");
+    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect("generate native files");
 
     let work_dir = tmp.path().join("work");
     fs::create_dir_all(&work_dir).expect("create work dir");
@@ -1513,6 +1519,7 @@ fn role_preview_exclude_mcp_hides_generated_claude_mcp_server() {
             dir: &work_dir,
             harness: Harness::Claude,
             role: Some("reviewer"),
+            machine_role: None,
             probe_project_mcp: false,
         },
         &prober,

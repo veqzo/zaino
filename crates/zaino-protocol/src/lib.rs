@@ -40,6 +40,57 @@ pub use methods::{
 /// Current integer wire protocol version negotiated during `initialize`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// A Store-relative wire path with unambiguous, slash-separated components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreRelativePath<'a>(&'a str);
+
+impl<'a> StoreRelativePath<'a> {
+    /// Validates portable Store path syntax. Callers must also check filesystem links.
+    #[must_use]
+    pub fn parse(raw: &'a str) -> Option<Self> {
+        if raw.starts_with('-') || raw.split('/').any(disallowed_store_component) {
+            return None;
+        }
+        Some(Self(raw))
+    }
+
+    /// Returns the validated path in wire format.
+    #[must_use]
+    pub const fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+fn disallowed_store_component(component: &str) -> bool {
+    if component.is_empty()
+        || component.ends_with(['.', ' '])
+        || component.contains(['\\', ':', '\0'])
+        || component.eq_ignore_ascii_case(".git")
+    {
+        return true;
+    }
+    if let Some((prefix, suffix)) = component.split_at_checked(4)
+        && prefix.eq_ignore_ascii_case("git~")
+        && !suffix.is_empty()
+        && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    let stem = component.split('.').next().unwrap_or_default().trim_end();
+    let stem = stem.to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].into_iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    })
+}
+
 /// Integer protocol version wrapper exchanged between the Client and Daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

@@ -13,7 +13,7 @@ use zaino_daemon::{
     DaemonPathError, DaemonPaths, GenerateOptions, PathOverrides, run_generate_with_options,
 };
 
-fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
+pub(super) fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
     let output = Command::new("cmd")
         .args(["/C", "mklink", "/J"])
         .arg(link)
@@ -111,11 +111,10 @@ fn junction_skill_directory_in_store_fails_generate_without_copying_target() {
 
     let outside = tmp.path().join("outside-skill");
     fs::create_dir_all(&outside).expect("create outside skill");
-    fs::write(
-        outside.join("SKILL.md"),
-        "---\nname: evil\n---\n\n# Evil\n\nSECRET-PRIVATE-KEY\n",
-    )
-    .expect("write outside SKILL.md");
+    let sentinel = ["outside", "skill", "sentinel"].join("-");
+    let contents = format!("---\nname: evil\n---\n\n# Evil\n\n{sentinel}\n");
+    let outside_file = outside.join("SKILL.md");
+    fs::write(&outside_file, contents.as_bytes()).expect("write outside SKILL.md");
     let link = paths.store_root().as_path().join("skills").join("evil");
     create_junction(&outside, &link).expect("create junction");
 
@@ -127,7 +126,11 @@ fn junction_skill_directory_in_store_fails_generate_without_copying_target() {
         message.contains(&link.display().to_string()),
         "error missing junction path: {message}"
     );
-    assert!(!message.contains("SECRET-PRIVATE-KEY"));
+    assert!(!message.contains(&sentinel));
+    assert_eq!(
+        fs::read(outside_file).expect("outside skill"),
+        contents.as_bytes()
+    );
     assert!(
         !tmp.path()
             .join(".claude")

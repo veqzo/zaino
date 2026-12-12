@@ -101,12 +101,13 @@ fn write_bytes_atomic_inner(
         use std::os::unix::fs::PermissionsExt as _;
         builder.permissions(std::fs::Permissions::from_mode(create_mode));
     }
-    #[cfg(not(unix))]
-    match permissions {
-        FilePermissions::Default | FilePermissions::UserOnly => {}
-    }
-
     let mut tmp = builder.tempfile_in(parent)?;
+    #[cfg(windows)]
+    if permissions == FilePermissions::UserOnly {
+        restrict_windows_acl(tmp.path())?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = permissions;
     tmp.as_file_mut().write_all(contents)?;
     tmp.as_file().sync_all()?;
     #[cfg(unix)]
@@ -117,4 +118,98 @@ fn write_bytes_atomic_inner(
     }
     tmp.persist(target).map_err(|err| err.error)?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn restrict_windows_acl(path: &Path) -> std::io::Result<()> {
+    use std::sync::OnceLock;
+
+    static USER_GRANT: OnceLock<String> = OnceLock::new();
+    if USER_GRANT.get().is_none() {
+        let output = run_windows_acl_tool("whoami.exe", ["/user", "/fo", "csv", "/nh"])?;
+        // The last field is the SID. The account name may contain non-UTF-8 bytes.
+        let sid = output
+            .rsplit(|byte| *byte == b',')
+            .next()
+            .unwrap_or_default();
+        let sid = std::str::from_utf8(sid).map_err(std::io::Error::other)?;
+        let sid = sid.trim().trim_matches('"');
+        let valid = sid.strip_prefix("S-1-").is_some_and(|suffix| {
+            suffix.split('-').all(|segment| {
+                !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        });
+        if !valid {
+            return Err(std::io::Error::other(
+                "could not identify the Windows user SID",
+            ));
+        }
+        let _already_initialized = USER_GRANT.set(format!("*{sid}:F"));
+    }
+    let grant = USER_GRANT
+        .get()
+        .ok_or_else(|| std::io::Error::other("missing Windows user SID"))?;
+
+    // Apply permissions while the staging file is empty. Reset clears any explicit
+    // entries from the default process DACL. Then remove all inherited ACEs.
+    run_windows_acl_tool(
+        "icacls.exe",
+        [path.as_os_str(), "/reset".as_ref(), "/q".as_ref()],
+    )?;
+    run_windows_acl_tool(
+        "icacls.exe",
+        [
+            path.as_os_str(),
+            "/grant:r".as_ref(),
+            grant.as_ref(),
+            "/inheritance:r".as_ref(),
+            "/q".as_ref(),
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_windows_acl_tool(
+    program: &str,
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> std::io::Result<Vec<u8>> {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let root = std::env::var_os("SystemRoot")
+        .ok_or_else(|| std::io::Error::other("missing SystemRoot"))?;
+    let executable = PathBuf::from(root).join("System32").join(program);
+    let mut child = Command::new(executable)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(child.wait_with_output()?.stdout),
+            Ok(Some(status)) => {
+                return Err(std::io::Error::other(format!(
+                    "{program} failed ({status})"
+                )));
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                break std::io::Error::new(ErrorKind::TimedOut, format!("{program} timed out"));
+            }
+            Err(error) => break error,
+        }
+    };
+    if let Err(kill_error) = child.kill() {
+        tracing::debug!(%kill_error, program, "failed to stop Windows ACL tool");
+    }
+    if let Err(wait_error) = child.wait() {
+        tracing::debug!(%wait_error, program, "failed to reap Windows ACL tool");
+    }
+    Err(error)
 }

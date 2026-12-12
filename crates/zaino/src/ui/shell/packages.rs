@@ -1,7 +1,6 @@
 //! Skill packages shell actions and async plumbing (`DESIGN.md` §15.2).
 
 use std::future::Future;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -370,13 +369,12 @@ impl ZainoShell {
         let future = async move {
             match client.daemon_status().await {
                 Ok(status) => {
-                    match crate::ui::store_file_path(Path::new(&status.store_root), &fetch_file) {
-                        Some(path) => {
-                            crate::editor::launch(&template, &path.to_string_lossy(), None, None)
-                                .map_err(|err| err.to_string())
-                        }
-                        None => Err("package file is not a Store-relative path".to_owned()),
-                    }
+                    crate::editor::launch_store_file(
+                        &template,
+                        status.store_root.into(),
+                        fetch_file,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             }

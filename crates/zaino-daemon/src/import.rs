@@ -1399,32 +1399,42 @@ pub(super) fn remove_store_file(
 }
 
 pub(super) fn refuse_store_symlinks(store_root: &Path, target: &Path) -> Result<(), ImportError> {
-    if fs::symlink_metadata(store_root).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(ImportError::SymlinkTarget {
-            path: store_root.to_path_buf(),
-        });
-    }
+    check_store_component(store_root)?;
     if let Ok(rel) = target.strip_prefix(store_root) {
         let mut cur = store_root.to_path_buf();
         for comp in rel.components() {
             cur.push(comp);
-            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(ImportError::SymlinkTarget { path: cur });
-            }
+            check_store_component(&cur)?;
         }
         return Ok(());
     }
-    if fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(ImportError::SymlinkTarget {
-            path: target.to_path_buf(),
-        });
+    if let Some(parent) = target.parent() {
+        check_store_component(parent)?;
     }
-    if let Some(parent) = target.parent()
-        && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+    check_store_component(target)
+}
+
+fn check_store_component(path: &Path) -> Result<(), ImportError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_store_link(&meta) => Err(ImportError::SymlinkTarget {
+            path: path.to_path_buf(),
+        }),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ImportError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+pub(crate) fn is_store_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
     {
-        return Err(ImportError::SymlinkTarget {
-            path: parent.to_path_buf(),
-        });
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
-    Ok(())
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
 }

@@ -3,6 +3,7 @@
 //! Tokens are split before placeholders are substituted so a path with spaces stays one
 //! argument. File opens pass a line; directory opens pass `None`.
 
+use std::path::PathBuf;
 use std::process::Stdio;
 
 use thiserror::Error;
@@ -141,6 +142,19 @@ pub(crate) fn launch(
     });
 
     Ok(())
+}
+
+/// Resolves a Store file on a blocking worker, then passes its absolute path to the editor.
+pub(crate) async fn launch_store_file(
+    template: &str,
+    store: PathBuf,
+    relative: String,
+) -> Result<(), String> {
+    let path = tokio::task::spawn_blocking(move || crate::ui::store_file_path(&store, &relative))
+        .await
+        .map_err(|err| format!("Could not resolve Store file: {err}"))?
+        .ok_or_else(|| "Store file is missing or its path is invalid".to_owned())?;
+    launch(template, &path.to_string_lossy(), None, None).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

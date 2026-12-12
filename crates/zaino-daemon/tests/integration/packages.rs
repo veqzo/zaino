@@ -711,7 +711,7 @@ fn package_bounded_read_stops_at_the_aggregate_budget_for_a_growing_local_file()
         .open(&path)
         .expect("open append handle");
     append
-        .write_all(&vec![b'x'; 95])
+        .write_all(&[b'x'; 95])
         .expect("grow file past the budget");
     drop(append);
 

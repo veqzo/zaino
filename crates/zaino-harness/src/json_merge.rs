@@ -249,6 +249,16 @@ impl PatchMergeState {
                             .entry(entry_key.clone())
                             .or_insert_with(|| existing_val.clone());
                         self.effective_sources.insert(source_path.clone());
+                        if let Some(prev_sub) = previous_entry
+                            .and_then(|entry| entry.owned_sub_entries.as_ref())
+                            .and_then(|map| map.get(section_key))
+                            .and_then(|subs| subs.get(entry_key))
+                        {
+                            self.effective_sub_entries
+                                .entry(section_key.clone())
+                                .or_default()
+                                .insert(entry_key.clone(), prev_sub.clone());
+                        }
                         if *requires_user_only {
                             self.effective_permissions = FilePermissions::UserOnly;
                         }

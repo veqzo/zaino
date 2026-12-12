@@ -3,6 +3,7 @@ use std::fs;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use zaino_config::{MachineName, StateManifest, estimate_tokens, init_store};
 use zaino_daemon::{
@@ -757,6 +758,64 @@ fn agy_project_discovery_stops_at_git_root_and_ignores_mcp_json() {
 }
 
 #[test]
+fn agy_status_skips_policy_row_and_tokens_keeps_hooks() {
+    let tmp = TempDir::new().expect("temp dir");
+    let paths = test_paths(&tmp);
+    init_store(paths.store_root()).expect("init store");
+    let machine = MachineName::new("workstation").expect("machine");
+
+    fs::write(
+        paths
+            .store_root()
+            .as_path()
+            .join("hooks")
+            .join("guard.toml"),
+        "event = \"PreToolUse\"\ncommand = \"echo guard\"\n",
+    )
+    .expect("write hook");
+
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).expect("create work dir");
+
+    let prober = FakeMcpProber::new(BTreeMap::new());
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &work_dir,
+            harness: Harness::Agy,
+            role: None,
+            machine_role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate agy");
+
+    assert!(
+        !report
+            .at_start_rows
+            .iter()
+            .any(|r| r.name.starts_with("policy:")),
+        "agy must not list a permission policy: {:?}",
+        report
+            .at_start_rows
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(report.at_start_rows.iter().any(|r| r.name == "hook:guard"));
+
+    // at_start_tokens must equal the visible rows, so no hidden policy tokens.
+    let expected: usize = report
+        .at_start_rows
+        .iter()
+        .map(|r| r.tokens.numeric_or_zero())
+        .sum();
+    assert_eq!(report.at_start_tokens, expected);
+}
+
+#[test]
 fn overrides_unmanaged_drift_and_missing_dir_states_reported_clearly() {
     let tmp = TempDir::new().expect("temp dir");
     let paths = test_paths(&tmp);
@@ -1311,4 +1370,167 @@ fn claude_home_leak_still_reported_when_separate_claude_config_dir_manages_same_
         stdout.contains("~/.claude/CLAUDE.md") && stdout.contains("[Leak]"),
         "expected [Leak] row for unmanaged ~/.claude/CLAUDE.md:\n{stdout}"
     );
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn mcp_status_paths(tmp: &TempDir) -> (DaemonPaths, MachineName) {
+    let paths = test_paths(tmp);
+    init_store(paths.store_root()).expect("init store");
+    (paths, MachineName::new("workstation").expect("machine"))
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
+fn write_store_mcp(paths: &DaemonPaths, name: &str) {
+    fs::write(
+        paths
+            .store_root()
+            .as_path()
+            .join("mcp")
+            .join(format!("{name}.toml")),
+        format!("command = \"{name}-command\"\n"),
+    )
+    .expect("write store mcp");
+}
+
+fn claude_mcp_rows<'a>(
+    report: &'a zaino_daemon::EffectiveConfigReport,
+    name: &str,
+) -> Vec<&'a zaino_daemon::EffectiveConfigRow> {
+    report
+        .at_start_rows
+        .iter()
+        .chain(report.on_demand_rows.iter())
+        .filter(|row| row.name == name)
+        .collect()
+}
+
+#[test]
+fn generated_claude_mcp_server_listed_once_as_zaino() {
+    let tmp = TempDir::new().expect("temp dir");
+    let (paths, machine) = mcp_status_paths(&tmp);
+    write_store_mcp(&paths, "echo");
+    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect("generate native files");
+
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).expect("create work dir");
+    let prober = FakeMcpProber::new(BTreeMap::from([("echo".to_owned(), Ok(42))]));
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &work_dir,
+            harness: Harness::Claude,
+            role: None,
+            machine_role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate status");
+
+    let rows = claude_mcp_rows(&report, "echo");
+    assert_eq!(rows.len(), 1, "generated MCP server rows: {rows:?}");
+    assert!(
+        matches!(rows[0].source, ItemSource::Zaino { .. }),
+        "generated MCP server must be Zaino, got {:?}",
+        rows[0].source
+    );
+}
+
+#[test]
+fn hand_added_claude_mcp_server_stays_unmanaged() {
+    let tmp = TempDir::new().expect("temp dir");
+    let (paths, machine) = mcp_status_paths(&tmp);
+    write_store_mcp(&paths, "echo");
+    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect("generate native files");
+
+    let claude_json = paths.claude_json_path().to_path_buf();
+    let mut cfg: Value = serde_json::from_str(
+        &fs::read_to_string(&claude_json).expect("read generated .claude.json"),
+    )
+    .expect("parse .claude.json");
+    cfg["mcpServers"]["hand-added"] = json!({ "command": "manual-command" });
+    fs::write(
+        &claude_json,
+        serde_json::to_string_pretty(&cfg).expect("serialize .claude.json"),
+    )
+    .expect("write hand-added server");
+
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).expect("create work dir");
+    let prober = FakeMcpProber::new(BTreeMap::from([
+        ("echo".to_owned(), Ok(42)),
+        ("hand-added".to_owned(), Ok(7)),
+    ]));
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &work_dir,
+            harness: Harness::Claude,
+            role: None,
+            machine_role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate status");
+
+    assert_eq!(
+        claude_mcp_rows(&report, "echo").len(),
+        1,
+        "generated MCP server must not be duplicated"
+    );
+    let hand_added = claude_mcp_rows(&report, "hand-added");
+    assert_eq!(hand_added.len(), 1, "hand-added rows: {hand_added:?}");
+    assert_eq!(hand_added[0].source, ItemSource::Unmanaged);
+}
+
+#[test]
+fn role_preview_exclude_mcp_hides_generated_claude_mcp_server() {
+    let tmp = TempDir::new().expect("temp dir");
+    let (paths, machine) = mcp_status_paths(&tmp);
+    write_store_mcp(&paths, "excluded-mcp");
+    write_store_mcp(&paths, "kept-mcp");
+    fs::write(
+        paths
+            .store_root()
+            .as_path()
+            .join("roles")
+            .join("reviewer.toml"),
+        "name = \"Reviewer\"\nexclude_mcp = [\"excluded-mcp\"]\n",
+    )
+    .expect("write reviewer role");
+    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
+        .expect("generate native files");
+
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).expect("create work dir");
+    let prober = FakeMcpProber::new(BTreeMap::from([
+        ("excluded-mcp".to_owned(), Ok(11)),
+        ("kept-mcp".to_owned(), Ok(12)),
+    ]));
+    let report = evaluate_effective_config(
+        &paths,
+        &machine,
+        &EffectiveConfigRequest {
+            dir: &work_dir,
+            harness: Harness::Claude,
+            role: Some("reviewer"),
+            machine_role: None,
+            probe_project_mcp: false,
+        },
+        &prober,
+    )
+    .expect("evaluate role preview");
+
+    assert!(
+        claude_mcp_rows(&report, "excluded-mcp").is_empty(),
+        "excluded MCP server must have no row"
+    );
+    let kept = claude_mcp_rows(&report, "kept-mcp");
+    assert_eq!(kept.len(), 1, "kept MCP server rows: {kept:?}");
+    assert!(matches!(kept[0].source, ItemSource::Zaino { .. }));
 }

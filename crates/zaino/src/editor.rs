@@ -15,6 +15,9 @@ pub(crate) enum EditorError {
     /// The template contained no command tokens.
     #[error("editor command template is empty")]
     EmptyTemplate,
+    /// The whitespace-separated template cannot express a quoted program.
+    #[error("editor command templates do not support quoted executable paths")]
+    QuotedProgram,
     /// Spawning the editor failed.
     #[error("failed to launch editor `{program}`: {source}")]
     Spawn {
@@ -108,6 +111,9 @@ fn substitute_once(
 
 /// Spawns the editor and reaps the child in the background.
 ///
+/// Templates use whitespace-separated tokens. A quoted executable path is rejected
+/// before spawning, while an expanded path operand can contain whitespace.
+///
 /// `tokio::process::Command::spawn` is synchronous and returns immediately; it does not
 /// wait for the editor process. The child is reaped by a detached task, so call this from
 /// a Tokio runtime context.
@@ -117,6 +123,9 @@ pub(crate) fn launch(
     line: Option<u32>,
     host: Option<&str>,
 ) -> Result<(), EditorError> {
+    if template.trim_start().starts_with(['"', '\'']) {
+        return Err(EditorError::QuotedProgram);
+    }
     let argv = build_argv(template, path, line, host);
     let Some((program, rest)) = argv.split_first() else {
         return Err(EditorError::EmptyTemplate);
@@ -213,5 +222,27 @@ mod tests {
     fn empty_template_is_reported_instead_of_silently_ignored() {
         let result = launch("", "/tmp/a.md", Some(1), None);
         assert!(matches!(result, Err(EditorError::EmptyTemplate)));
+    }
+
+    #[tokio::test]
+    async fn quoted_editor_program_with_spaces_is_rejected_before_spawn() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let program = tmp.path().join(if cfg!(windows) {
+            "test editor.exe"
+        } else {
+            "test editor"
+        });
+        std::fs::copy(std::env::current_exe()?, &program)?;
+        let target = "--option-like file.md";
+        let template = format!("\"{}\" -- {{path}}", program.display());
+        assert!(matches!(
+            launch(&template, target, None, None),
+            Err(EditorError::QuotedProgram)
+        ));
+        assert_eq!(
+            build_argv("editor -- {path}", target, None, None),
+            ["editor", "--", target]
+        );
+        Ok(())
     }
 }

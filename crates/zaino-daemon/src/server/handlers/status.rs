@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use zaino_config::{LocalSettings, MachineName, validate_remote_url};
 use zaino_harness::Harness;
 use zaino_protocol::{
@@ -19,8 +20,8 @@ use crate::identity::{
     save_preferences,
 };
 use crate::status::{
-    ConfigCategory, EffectiveConfigReport, EffectiveConfigRequest, ItemSource, LiveMcpProber,
-    LoadTiming, TokenEstimate, evaluate_effective_config,
+    ConfigCategory, EffectiveConfigReport, EffectiveConfigRequest, ItemSource, LoadTiming,
+    RequestMcpProber, TokenEstimate, evaluate_effective_config,
 };
 use crate::sync::{SyncError, run_sync_rpc, sync_status};
 
@@ -106,6 +107,7 @@ pub(super) fn handle_daemon_restart(
 pub(super) async fn handle_effective_compute(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     let parsed: EffectiveComputeParams = parse_required_params(params)?;
     let paths = state.paths.clone();
@@ -119,7 +121,7 @@ pub(super) async fn handle_effective_compute(
         };
         let machine_role = resolve_machine_role(&paths, env_role.as_deref())
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-        let prober = LiveMcpProber;
+        let prober = RequestMcpProber(Some(&cancellation));
         let report = evaluate_effective_config(
             &paths,
             &machine,

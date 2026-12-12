@@ -18,6 +18,46 @@ struct FakeMcpProber {
     responses: BTreeMap<String, Result<usize, String>>,
 }
 
+// Invoked as an MCP executable by the WebSocket lifecycle test. The parent
+// keeps its child's stdin open and waits for it. The child blocks on that pipe.
+#[test]
+#[ignore = "#122 subprocess fixture for probe lifecycle"]
+fn pipe_wait_fixture() -> anyhow::Result<()> {
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+
+    let address = std::env::var("ZAINO_TEST_PIPE_MONITOR")?;
+    let mut monitor = std::net::TcpStream::connect(&address)?;
+    if std::env::var_os("ZAINO_TEST_PIPE_CHILD").is_some() {
+        writeln!(monitor, "child {}", std::process::id())?;
+        std::io::stdin().read_exact(&mut [0])?;
+    } else {
+        let mut initialize = String::new();
+        std::io::stdin().read_line(&mut initialize)?;
+        assert!(initialize.contains("initialize"));
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", "status::pipe_wait_fixture"])
+            .env("ZAINO_TEST_PIPE_CHILD", "1")
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let input = child.stdin.take();
+        writeln!(monitor, "parent {}", std::process::id())?;
+        if std::env::var("ZAINO_TEST_PIPE_STOP").as_deref() == Ok("StartupFailure") {
+            monitor.read_exact(&mut [0])?;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(
+                stdout,
+                r#"{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"fixture startup failed"}}}}"#
+            )?;
+            stdout.flush()?;
+        }
+        let status = child.wait()?;
+        drop(input);
+        anyhow::ensure!(status.success(), "fixture child: {status}");
+    }
+    Ok(())
+}
+
 impl FakeMcpProber {
     fn new(responses: BTreeMap<String, Result<usize, String>>) -> Self {
         Self {
@@ -937,8 +977,8 @@ fn cli_status_boundary_covers_default_role_project_leak_overrides_and_unreachabl
     assert!(role_stdout.contains("role:explorer instructions"));
 }
 
-#[test]
-fn project_mcp_servers_are_not_spawned_without_probe_flag() {
+#[tokio::test]
+async fn project_mcp_servers_are_not_spawned_without_probe_flag() -> anyhow::Result<()> {
     let tmp = TempDir::new().expect("temp dir");
     let init_out = daemon_cmd(&tmp)
         .args(["init", "--machine", "workstation"])
@@ -950,8 +990,8 @@ fn project_mcp_servers_are_not_spawned_without_probe_flag() {
     fs::create_dir_all(&proj).expect("create workspace");
     let marker = tmp.path().join("project-mcp-ran");
     let (command, args) = probe_fixture_command(
-        r#"printf ran > "$ZAINO_TEST_MCP_OUTPUT""#,
-        "[IO.File]::WriteAllText($env:ZAINO_TEST_MCP_OUTPUT, 'ran')",
+        r#"printf 'ran\n' >> "$ZAINO_TEST_MCP_OUTPUT""#,
+        "[IO.File]::AppendAllText($env:ZAINO_TEST_MCP_OUTPUT, \"ran`n\")",
     );
     let mcp = serde_json::json!({
         "mcpServers": {
@@ -988,10 +1028,11 @@ fn project_mcp_servers_are_not_spawned_without_probe_flag() {
         .output()
         .expect("run status with flag");
     assert!(with_flag.status.success());
-    assert!(
-        marker.exists(),
-        "Project MCP command did not run with --probe-project-mcp"
-    );
+    assert_eq!(fs::read_to_string(&marker)?, "ran\n", "CLI launch count");
+    fs::remove_file(&marker)?;
+
+    super::websocket::assert_project_probe_opt_in(&proj, &marker).await?;
+    Ok(())
 }
 
 #[test]

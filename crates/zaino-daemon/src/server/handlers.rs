@@ -52,6 +52,7 @@ pub(crate) async fn dispatch_request(
     state: &ServerState,
     initialized: &mut bool,
     req: JsonRpcRequest,
+    cancellation: CancellationToken,
 ) -> Option<JsonRpcResponse> {
     if req.jsonrpc != JSONRPC_VERSION || req.method.trim().is_empty() {
         return Some(JsonRpcResponse::err(
@@ -79,7 +80,7 @@ pub(crate) async fn dispatch_request(
         METHOD_CONFIG_ADOPT => handle_config_adopt(state, req.params).await,
         METHOD_CONFIG_REGENERATE => handle_config_regenerate(state, req.params).await,
         METHOD_CONFIG_IMPORT_FILE => handle_config_import_file(state, req.params).await,
-        METHOD_EFFECTIVE_COMPUTE => handle_effective_compute(state, req.params).await,
+        METHOD_EFFECTIVE_COMPUTE => handle_effective_compute(state, req.params, cancellation).await,
         METHOD_DIRECTORIES_SUGGEST => handle_directories_suggest(state, req.params).await,
         METHOD_PACKAGES_LIST => handle_packages_list(state, req.params).await,
         METHOD_PACKAGES_DISCOVER => handle_packages_discover(state, req.params).await,

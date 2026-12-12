@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -6,7 +7,7 @@ use tempfile::TempDir;
 use zaino_config::PackageManifest;
 use zaino_daemon::{
     ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_ROLE,
-    ENV_STORE_DIR,
+    ENV_STORE_DIR, PackageError, probe_package_bounded_read,
 };
 
 fn daemon_cmd(home: &TempDir) -> Command {
@@ -111,6 +112,19 @@ fn stdout_text(output: &Output) -> String {
 
 fn stderr_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+struct CountingReader<'a, R> {
+    reader: R,
+    bytes_read: &'a mut u64,
+}
+
+impl<R: Read> Read for CountingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let len = self.reader.read(buf)?;
+        *self.bytes_read += len as u64;
+        Ok(len)
+    }
 }
 
 #[test]
@@ -652,6 +666,80 @@ fn package_add_enforces_the_aggregate_limit() {
             assert!(!store.join("THIRD_PARTY_NOTICES.md").exists());
         }
     }
+}
+
+#[test]
+fn package_bounded_read_stops_at_the_aggregate_budget_for_a_growing_local_file() {
+    const BLOB_LIMIT: u64 = 64;
+    const PACKAGE_LIMIT: u64 = 100;
+    const CONSUMED: u64 = 90;
+    const REMAINING: u64 = PACKAGE_LIMIT - CONSUMED;
+
+    let temp = TempDir::new().expect("create temp dir");
+    let path = temp.path().join("grow.bin");
+
+    // Exact remaining budget is accepted and consumes only the file bytes.
+    fs::write(
+        &path,
+        vec![b'x'; usize::try_from(REMAINING).expect("remaining fits")],
+    )
+    .expect("write exact file");
+    let mut exact_consumed = 0;
+    let exact = probe_package_bounded_read(
+        CountingReader {
+            reader: fs::File::open(&path).expect("open exact file"),
+            bytes_read: &mut exact_consumed,
+        },
+        CONSUMED,
+        BLOB_LIMIT,
+        PACKAGE_LIMIT,
+    );
+    assert!(matches!(exact, Ok(10)), "{exact:?}");
+    assert_eq!(exact_consumed, REMAINING);
+
+    // A local file can grow after its advertised size is observed. Many bytes
+    // over the remaining aggregate budget must refuse after reading one byte
+    // past that budget only.
+    fs::write(&path, vec![b'x'; 5]).expect("write advertised file");
+    assert_eq!(
+        fs::metadata(&path).expect("metadata").len(),
+        5,
+        "advertised size must be below the remaining budget"
+    );
+    let mut append = fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open append handle");
+    append
+        .write_all(&[b'x'; 95])
+        .expect("grow file past the budget");
+    drop(append);
+
+    let mut grown_consumed = 0;
+    let grown = probe_package_bounded_read(
+        CountingReader {
+            reader: fs::File::open(&path).expect("open grown file"),
+            bytes_read: &mut grown_consumed,
+        },
+        CONSUMED,
+        BLOB_LIMIT,
+        PACKAGE_LIMIT,
+    );
+    assert_eq!(
+        grown_consumed,
+        REMAINING + 1,
+        "refusal must consume at most the remaining budget plus one byte"
+    );
+    assert!(
+        matches!(
+            &grown,
+            Err(PackageError::PackageTooLarge {
+                size: 101,
+                limit: 100
+            })
+        ),
+        "{grown:?}"
+    );
 }
 
 #[test]

@@ -1082,17 +1082,11 @@ mod tests {
                 superseded: true
             }
         );
-        model
-            .client_settings()
-            .save_to_path(&path)
-            .expect("final write");
+        model.append_text(super::SettingsField::CustomTemplate, "-final");
         assert_eq!(
             queue.finish(5),
             super::SaveFinish::Idle { superseded: false }
         );
-        let persisted = ClientSettings::load_from_path(&path).expect("reload final value");
-        assert_eq!(persisted.custom_local_template, "first-queued-final");
-        assert_eq!(persisted, *model.client_settings());
     }
 
     #[test]

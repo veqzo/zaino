@@ -1,10 +1,10 @@
 //! In-memory mock [`DaemonClient`] for headless Client tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigImportFileParams, ConfigImportFileResult,
     ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
@@ -35,6 +35,34 @@ enum MockSyncRun {
     },
 }
 
+type MockResponse<T> = Result<T, DaemonClientError>;
+
+#[derive(Debug)]
+struct ControlledResponses<T>(Mutex<VecDeque<oneshot::Receiver<MockResponse<T>>>>);
+
+impl<T> ControlledResponses<T> {
+    fn new() -> Self {
+        Self(Mutex::new(VecDeque::new()))
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn hold(&self) -> oneshot::Sender<MockResponse<T>> {
+        let (release, response) = oneshot::channel();
+        self.0.lock().expect("mock lock").push_back(response);
+        release
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    async fn next(&self) -> Option<MockResponse<T>> {
+        let response = self.0.lock().expect("mock lock").pop_front()?;
+        Some(response.await.unwrap_or_else(|_| {
+            Err(DaemonClientError::Transport {
+                detail: "controlled mock response dropped".to_owned(),
+            })
+        }))
+    }
+}
+
 /// Deterministic in-memory mock implementing [`DaemonClient`].
 #[derive(Debug)]
 pub struct MockDaemonClient {
@@ -57,7 +85,9 @@ pub struct MockDaemonClient {
     last_settings_update: Mutex<Option<SettingsUpdateParams>>,
     fail_initialize: Mutex<Option<String>>,
     packages: Mutex<PackagesListResult>,
+    package_responses: ControlledResponses<PackagesListResult>,
     discover_result: Mutex<Result<PackagesDiscoverResult, String>>,
+    discover_responses: ControlledResponses<PackagesDiscoverResult>,
     add_result: Mutex<PackagesAddResult>,
     check_updates_result: Mutex<Result<PackagesCheckUpdatesResult, MockRpcError>>,
     update_result: Mutex<Result<PackagesUpdateResult, MockRpcError>>,
@@ -159,11 +189,13 @@ impl MockDaemonClient {
             packages: Mutex::new(PackagesListResult {
                 packages: Vec::new(),
             }),
+            package_responses: ControlledResponses::new(),
             discover_result: Mutex::new(Ok(PackagesDiscoverResult {
                 repo: String::new(),
                 commit: String::new(),
                 skills: Vec::new(),
             })),
+            discover_responses: ControlledResponses::new(),
             add_result: Mutex::new(PackagesAddResult {
                 name: String::new(),
                 commit: String::new(),
@@ -396,6 +428,20 @@ impl MockDaemonClient {
         if let Ok(mut guard) = self.config_entries.lock() {
             guard.entries = entries;
         }
+    }
+
+    /// Holds the next polled `packages.list` call until its response is sent.
+    pub fn hold_packages_list(
+        &self,
+    ) -> oneshot::Sender<Result<PackagesListResult, DaemonClientError>> {
+        self.package_responses.hold()
+    }
+
+    /// Holds the next polled `packages.discover` call until its response is sent.
+    pub fn hold_packages_discover(
+        &self,
+    ) -> oneshot::Sender<Result<PackagesDiscoverResult, DaemonClientError>> {
+        self.discover_responses.hold()
     }
 
     /// Sets the next `packages.discover` result.
@@ -747,6 +793,9 @@ impl DaemonClient for MockDaemonClient {
 
     fn packages_list(&self) -> ClientFuture<'_, PackagesListResult> {
         Box::pin(async move {
+            if let Some(response) = self.package_responses.next().await {
+                return response;
+            }
             let guard = self
                 .packages
                 .lock()
@@ -762,6 +811,9 @@ impl DaemonClient for MockDaemonClient {
         _params: PackagesDiscoverParams,
     ) -> ClientFuture<'_, PackagesDiscoverResult> {
         Box::pin(async move {
+            if let Some(response) = self.discover_responses.next().await {
+                return response;
+            }
             let guard = self
                 .discover_result
                 .lock()

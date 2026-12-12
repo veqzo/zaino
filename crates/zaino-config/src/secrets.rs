@@ -4,7 +4,9 @@ mod keys;
 mod patterns;
 
 pub use keys::{is_exempt_secret_value, is_secret_key_name, secret_key_value};
-pub use patterns::{is_secret_value_pattern, private_key_marker, secret_pattern_spans};
+pub use patterns::{
+    is_secret_value_pattern, private_key_marker, scan_secret_patterns, secret_pattern_spans,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;

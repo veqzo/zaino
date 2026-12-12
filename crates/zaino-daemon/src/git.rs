@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+#[cfg(windows)]
+mod windows_job;
+
 /// Default timeout for a single `git` subprocess invocation.
 pub(crate) const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -75,7 +78,7 @@ pub enum GitError {
     },
 }
 
-struct ChildGuard {
+pub(crate) struct ChildGuard {
     child: Child,
     #[cfg(windows)]
     job: Option<win32job::Job>,
@@ -83,16 +86,50 @@ struct ChildGuard {
 }
 
 impl ChildGuard {
-    fn new(child: Child, #[cfg(windows)] job: Option<win32job::Job>) -> Self {
-        Self {
-            child,
-            #[cfg(windows)]
-            job,
-            armed: true,
+    pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            Self::spawn_in_windows_job(cmd)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                child: cmd.spawn()?,
+                armed: true,
+            })
         }
     }
 
-    fn child_mut(&mut self) -> &mut Child {
+    #[cfg(windows)]
+    fn spawn_in_windows_job(cmd: &mut Command) -> std::io::Result<Self> {
+        use std::io;
+        use std::os::windows::io::AsRawHandle as _;
+
+        let mut info = win32job::ExtendedLimitInfo::new();
+        info.limit_kill_on_job_close();
+        let job = win32job::Job::create_with_limit_info(&info).map_err(|err| {
+            io::Error::other(format!(
+                "failed to create Windows Job Object: {}",
+                io::Error::from(err)
+            ))
+        })?;
+
+        let (child, job) = windows_job::spawn(cmd, job, |job, child| {
+            job.assign_process(child.as_raw_handle() as isize)
+        })?;
+        Ok(Self {
+            child,
+            job: Some(job),
+            armed: true,
+        })
+    }
+
+    pub(crate) fn child_mut(&mut self) -> &mut Child {
         &mut self.child
     }
 
@@ -116,53 +153,23 @@ impl Drop for ChildGuard {
                 .is_ok()
             });
             if !killed_pg && let Err(err) = self.child.kill() {
-                tracing::debug!(?err, "failed to kill git child process on drop");
+                tracing::debug!(?err, "failed to kill child process on drop");
             }
         }
         #[cfg(windows)]
         {
-            if self.job.take().is_none()
-                && let Err(err) = self.child.kill()
-            {
-                tracing::debug!(?err, "failed to kill git child process on drop");
-            }
+            drop(self.job.take());
         }
         #[cfg(not(any(unix, windows)))]
         {
             if let Err(err) = self.child.kill() {
-                tracing::debug!(?err, "failed to kill git child process on drop");
+                tracing::debug!(?err, "failed to kill child process on drop");
             }
         }
         if let Err(err) = self.child.wait() {
-            tracing::debug!(?err, "failed to reap git child process on drop");
+            tracing::debug!(?err, "failed to reap child process on drop");
         }
     }
-}
-
-#[cfg(windows)]
-fn attach_kill_on_close_job(child: &Child) -> Option<win32job::Job> {
-    use std::os::windows::io::AsRawHandle as _;
-
-    let mut info = win32job::ExtendedLimitInfo::new();
-    info.limit_kill_on_job_close();
-    let job = match win32job::Job::create_with_limit_info(&info) {
-        Ok(job) => job,
-        Err(err) => {
-            tracing::debug!(
-                ?err,
-                "failed to create Windows Job Object; falling back to leader-only kill"
-            );
-            return None;
-        }
-    };
-    if let Err(err) = job.assign_process(child.as_raw_handle() as isize) {
-        tracing::debug!(
-            ?err,
-            "failed to assign git child to Windows Job Object; falling back to leader-only kill"
-        );
-        return None;
-    }
-    Some(job)
 }
 
 const GIT_ENV_OVERRIDES_TO_REMOVE: &[&str] = &[
@@ -286,21 +293,13 @@ fn spawn_and_capture(
     args_display: String,
     timeout: Duration,
 ) -> Result<GitOutput, GitError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
-
-    let mut child = cmd.spawn().map_err(|source| GitError::Spawn {
+    let mut guard = ChildGuard::spawn(&mut cmd).map_err(|source| GitError::Spawn {
         args: args_display.clone(),
         source,
     })?;
-    #[cfg(windows)]
-    let job = attach_kill_on_close_job(&child);
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let stdout_pipe = guard.child_mut().stdout.take();
+    let stderr_pipe = guard.child_mut().stderr.take();
     let stdout_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
         let mut buf = Vec::new();
         if let Some(mut pipe) = stdout_pipe {
@@ -316,10 +315,6 @@ fn spawn_and_capture(
         Ok(buf)
     });
 
-    #[cfg(windows)]
-    let mut guard = ChildGuard::new(child, job);
-    #[cfg(not(windows))]
-    let mut guard = ChildGuard::new(child);
     let deadline = Instant::now() + timeout;
     let status = loop {
         match guard.child_mut().try_wait() {

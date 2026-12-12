@@ -2,7 +2,7 @@ use serde_json::json;
 use zaino_protocol::{
     ClientCapabilities, EffectiveComputeParams, HarnessKind, InitializeParams, JsonRpcError,
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_INITIALIZE, NOTIFY_CONFIG_CHANGED,
-    PROTOCOL_VERSION, ProtocolVersion, RequestId,
+    PROTOCOL_VERSION, ProtocolVersion, RequestId, StoreRelativePath,
 };
 
 #[test]
@@ -11,7 +11,7 @@ fn protocol_version_round_trips_as_integer() {
     assert_eq!(version.as_u32(), PROTOCOL_VERSION);
 
     let encoded = serde_json::to_string(&version).expect("serialize ProtocolVersion");
-    assert_eq!(encoded, "1");
+    assert_eq!(encoded, PROTOCOL_VERSION.to_string());
 
     let decoded: ProtocolVersion =
         serde_json::from_str(&encoded).expect("deserialize ProtocolVersion");
@@ -61,4 +61,34 @@ fn jsonrpc_envelopes_and_phase1_schemas_round_trip() {
     };
     let eff_val = serde_json::to_value(&eff).expect("serialize effective params");
     assert_eq!(eff_val["harness"], "claude");
+}
+
+#[test]
+fn store_relative_paths_reject_ntfs_and_hfs_git_aliases() {
+    for bad in [
+        ".git/config",
+        ".GIT/config",
+        ".git./config",
+        ".git /config",
+        ".g\u{200c}it/config",
+        ".g\u{200d}it/config",
+        "git~1/config",
+        "GIT~12/config",
+    ] {
+        assert!(
+            StoreRelativePath::parse(bad).is_none(),
+            "`{bad}` must be rejected"
+        );
+    }
+    for ok in [
+        ".gitignore",
+        ".github/workflows/ci.yml",
+        "git~x/config",
+        "rules/a.md",
+    ] {
+        assert!(
+            StoreRelativePath::parse(ok).is_some(),
+            "`{ok}` must be accepted"
+        );
+    }
 }

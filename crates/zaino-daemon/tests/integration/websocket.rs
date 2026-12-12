@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use futures_util::{SinkExt, StreamExt};
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -18,14 +19,15 @@ use zaino_daemon::{
     load_local_settings, resolve_bind_addr, save_local_settings, start_server,
 };
 use zaino_protocol::{
-    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
-    METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
-    METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
-    METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_NOT_FOUND, METHOD_PACKAGES_ADD,
-    METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
-    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOT_INITIALIZED, NOTIFY_CONFIG_CHANGED,
-    NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PARSE_ERROR, PROTOCOL_VERSION,
+    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_SIZE_BYTES,
+    METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ,
+    METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS,
+    METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_NOT_FOUND,
+    METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
+    METHOD_PACKAGES_LIST, METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET,
+    METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOT_INITIALIZED,
+    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PARSE_ERROR,
+    PROTOCOL_VERSION,
 };
 
 type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -84,14 +86,18 @@ impl TestHarness {
     }
 
     async fn connect(&self) -> anyhow::Result<WsClient> {
-        let mut req = self.ws_url().into_client_request()?;
-        req.headers_mut().insert(
-            http::header::AUTHORIZATION,
-            format!("Bearer {}", self.token).parse()?,
-        );
-        let (ws, _) = connect_async(req).await?;
-        Ok(ws)
+        connect_with_token(&self.ws_url(), &self.token).await
     }
+}
+
+async fn connect_with_token(url: &str, token: &str) -> anyhow::Result<WsClient> {
+    let mut req = url.into_client_request()?;
+    req.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {token}").parse()?,
+    );
+    let (ws, _) = connect_async(req).await?;
+    Ok(ws)
 }
 
 async fn send_rpc(
@@ -136,6 +142,64 @@ async fn initialize_client(ws: &mut WsClient, id: i64) -> anyhow::Result<Value> 
         })),
     )
     .await
+}
+
+async fn confirm_import(
+    ws: &mut WsClient,
+    id: i64,
+    source: &Path,
+    expected: &str,
+) -> anyhow::Result<Value> {
+    let preview = send_rpc(
+        ws,
+        id,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": source })),
+    )
+    .await?;
+    let data = &preview["error"]["data"];
+    assert_eq!(data["store_paths"], json!([expected]), "{preview}");
+    send_rpc(
+        ws,
+        id,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source,
+            "overwrite": true,
+            "confirmed_paths": data["store_paths"],
+            "confirmed_preview": data["preview"],
+        })),
+    )
+    .await
+}
+
+pub(super) async fn assert_project_probe_opt_in(
+    project: &Path,
+    marker: &Path,
+) -> anyhow::Result<()> {
+    let harness = TestHarness::start().await?;
+    let mut ws = harness.connect().await?;
+    let init = initialize_client(&mut ws, 1).await?;
+    assert!(init.get("result").is_some(), "{init}");
+
+    let mut params = json!({ "dir": project, "harness": "claude" });
+    let default = send_rpc(&mut ws, 2, METHOD_EFFECTIVE_COMPUTE, Some(params.clone())).await?;
+    assert!(default.get("result").is_some(), "{default}");
+    assert!(
+        !marker.exists(),
+        "Project MCP command ran without RPC opt-in"
+    );
+
+    params["probe_project_mcp"] = json!(true);
+    let opted_in = send_rpc(&mut ws, 3, METHOD_EFFECTIVE_COMPUTE, Some(params)).await?;
+    assert!(opted_in.get("result").is_some(), "{opted_in}");
+    assert_eq!(
+        std::fs::read_to_string(marker)?,
+        "ran\n",
+        "RPC launch count"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
 }
 
 async fn recv_notification(ws: &mut WsClient, expected_method: &str) -> anyhow::Result<Value> {
@@ -264,11 +328,62 @@ async fn non_loopback_bind_rejects_localhost_host_header() {
 }
 
 #[tokio::test]
+async fn cli_serve_requires_tokens_on_default_and_explicit_remote_binds() -> anyhow::Result<()> {
+    for (args, ip) in [
+        (&[][..], Ipv4Addr::LOCALHOST),
+        (
+            &["--bind", "0.0.0.0:0", "--allow-remote-bind"][..],
+            Ipv4Addr::UNSPECIFIED,
+        ),
+    ] {
+        let home = TempDir::new()?;
+        let logs = tempfile::NamedTempFile::new()?;
+        let (mut child, addr) = start_cli_daemon(home.path(), &logs, args).await?;
+        assert_eq!(addr.ip(), IpAddr::V4(ip));
+        if ip.is_loopback() {
+            assert_eq!(addr.port(), DEFAULT_DAEMON_PORT);
+        }
+
+        let url = format!("ws://127.0.0.1:{}", addr.port());
+        let mut req = url.as_str().into_client_request()?;
+        req.headers_mut()
+            .insert(http::header::HOST, addr.to_string().parse()?);
+        let err = connect_async(req.clone())
+            .await
+            .expect_err("missing token accepted");
+        assert_http_status(err, StatusCode::UNAUTHORIZED);
+        req.headers_mut()
+            .insert(http::header::AUTHORIZATION, "Bearer wrong".parse()?);
+        let err = connect_async(req.clone())
+            .await
+            .expect_err("wrong token accepted");
+        assert_http_status(err, StatusCode::UNAUTHORIZED);
+
+        let token = std::fs::read_to_string(home.path().join("data/auth-token"))?;
+        req.headers_mut().insert(
+            http::header::AUTHORIZATION,
+            format!("Bearer {}", token.trim()).parse()?,
+        );
+        let (mut ws, _) = connect_async(req).await?;
+        let init = initialize_client(&mut ws, 1).await?;
+        assert_eq!(init["result"]["machine"], "audit");
+        let shutdown = send_rpc(&mut ws, 2, METHOD_DAEMON_RESTART, None).await?;
+        assert_eq!(shutdown["result"]["accepted"], true);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
+        assert!(status.success(), "Daemon shutdown returned {status}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn token_file_permissions_and_upgrade_security_rejections() {
     let harness = TestHarness::start().await.expect("start harness");
 
     assert_eq!(harness.token.len(), 64);
     assert!(harness.token.chars().all(|c| c.is_ascii_hexdigit()));
+
+    #[cfg(windows)]
+    super::structured_generate::permissions::assert_windows_user_only(&harness.handle.token_path);
 
     #[cfg(unix)]
     {
@@ -329,7 +444,44 @@ async fn token_file_permissions_and_upgrade_security_rejections() {
         .expect_err("non-loopback host must be rejected");
     assert_http_status(err, StatusCode::FORBIDDEN);
 
+    let token_path = harness.handle.token_path.clone();
     harness.handle.shutdown().await;
+    std::fs::remove_file(&token_path).expect("remove old token");
+    let placeholder = ["old", "token", "fixture"].join("-");
+    std::fs::write(&token_path, &placeholder).expect("seed replacement with inherited permissions");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644))
+            .expect("seed group-readable token fixture");
+    }
+    let restarted = start_server(ServeConfig {
+        paths: harness.paths,
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        env_role: None,
+        shutdown: CancellationToken::new(),
+    })
+    .await
+    .expect("restart with existing token file");
+    assert_eq!(restarted.token_path, token_path);
+    let replaced = std::fs::read_to_string(&token_path).expect("read replacement token");
+    assert_eq!(replaced.len(), 64);
+    assert!(replaced != harness.token, "restart must rotate the token");
+    #[cfg(windows)]
+    super::structured_generate::permissions::assert_windows_user_only(&token_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(token_path)
+                .expect("stat replacement token")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    restarted.shutdown().await;
 }
 
 #[tokio::test]
@@ -408,6 +560,29 @@ async fn jsonrpc_validation_and_initialize_handshake() {
     .await
     .expect("rpc");
     assert_eq!(bad_ver["error"]["code"], INCOMPATIBLE_VERSION);
+
+    // A stale protocol version 1 from an old Client is rejected before any RPC runs.
+    let stale_ver = send_rpc(
+        &mut ws,
+        30,
+        METHOD_INITIALIZE,
+        Some(json!({
+            "protocol_version": 1,
+            "client_name": "zaino-test",
+            "client_version": "0.1.0"
+        })),
+    )
+    .await
+    .expect("rpc");
+    assert_eq!(stale_ver["error"]["code"], INCOMPATIBLE_VERSION);
+    let message = stale_ver["error"]["message"]
+        .as_str()
+        .expect("version mismatch message");
+    assert!(message.contains("client=1"), "{message}");
+    assert!(
+        message.contains(&format!("daemon={PROTOCOL_VERSION}")),
+        "{message}"
+    );
 
     // Valid initialize
     let init = initialize_client(&mut ws, 4).await.expect("init");
@@ -751,18 +926,12 @@ async fn phase1_rpc_parity_and_live_notifications() {
         .await
         .expect("rpc");
     assert_eq!(s_run["result"]["committed"], true);
-    // The watcher may emit an earlier `sync.status_changed` (`dirty: true`) from `git init`.
-    let mut clean_seen = false;
-    for _ in 0..4 {
-        let sync_notif = recv_notification(&mut ws, NOTIFY_SYNC_STATUS_CHANGED)
-            .await
-            .expect("notif");
-        if sync_notif["params"]["status"]["dirty"] == false {
-            clean_seen = true;
-            break;
-        }
-    }
-    assert!(clean_seen, "expected sync.status_changed with dirty=false");
+    // The watcher can emit multiple dirty notifications while Git initializes the Store.
+    recv_notification_matching(&mut ws, NOTIFY_SYNC_STATUS_CHANGED, |params| {
+        params["status"]["dirty"] == false
+    })
+    .await
+    .expect("sync.status_changed with dirty=false");
 
     // daemon.restart triggers clean shutdown
     let restart = send_rpc(&mut ws, 20, METHOD_DAEMON_RESTART, None)
@@ -771,6 +940,776 @@ async fn phase1_rpc_parity_and_live_notifications() {
     assert_eq!(restart["result"]["accepted"], true);
 
     harness.handle.shutdown().await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ParityImport {
+    Bulk,
+    Single,
+    Adopt,
+}
+
+#[tokio::test]
+async fn native_rule_identity_and_effective_role_agree_after_all_import_paths() -> anyhow::Result<()>
+{
+    let mut baseline = None;
+    for mode in [
+        ParityImport::Bulk,
+        ParityImport::Single,
+        ParityImport::Adopt,
+    ] {
+        let harness = TestHarness::start().await?;
+        let home = harness.tmp.path();
+        let store = harness.paths.store_root().as_path();
+        let mut ws = harness.connect().await?;
+        let init = initialize_client(&mut ws, 1).await?;
+        assert!(init.get("result").is_some(), "{init}");
+
+        run_parity_cli(
+            home,
+            &["init", "--machine", "ws-test", "--role", "implementer"],
+        )?;
+        std::fs::write(
+            store.join("roles/implementer.toml"),
+            "name = \"Implementer\"\n",
+        )?;
+        std::fs::write(store.join("roles/reviewer.toml"), "name = \"Reviewer\"\n")?;
+        std::fs::write(
+            store.join("rules/review.md"),
+            "---\nroles: [reviewer]\n---\n\n# Review only\n",
+        )?;
+        let sources = [
+            (
+                "claude",
+                "rules/coding-style.md",
+                ".claude/rules/coding-style.md",
+                "",
+            ),
+            (
+                "agy",
+                "rules/coding-style-agy.md",
+                ".gemini/config/rules/coding-style.md",
+                "native_name: coding-style\n",
+            ),
+        ];
+        for (harness_name, source, _, native_name) in sources {
+            std::fs::write(
+                store.join(source),
+                format!("---\nharnesses: [{harness_name}]\n{native_name}---\n\n# Before\n"),
+            )?;
+        }
+        run_parity_cli(home, &["generate"])?;
+
+        for (harness_name, _, native_path, _) in sources {
+            let path = home.join(native_path);
+            let prior = std::fs::read_to_string(&path)?;
+            assert!(prior.contains("# Before"), "{prior}");
+            std::fs::write(
+                &path,
+                prior.replace("# Before", &format!("# Edited {harness_name}")),
+            )?;
+        }
+        if matches!(mode, ParityImport::Bulk) {
+            run_parity_cli(home, &["import", "--force", "--non-interactive"])?;
+        }
+
+        let project = home.join("workspace");
+        std::fs::create_dir(&project)?;
+        let mut normalized = Vec::new();
+        for (index, (harness_name, source, native_path, _)) in sources.into_iter().enumerate() {
+            let path = home.join(native_path);
+            let path_arg = path.to_str().expect("UTF-8 test path");
+            let id = 10 + i64::try_from(index)? * 10;
+            match mode {
+                ParityImport::Bulk => {}
+                ParityImport::Single => {
+                    run_parity_cli(home, &["import", "--non-interactive", path_arg])?;
+                }
+                ParityImport::Adopt => {
+                    let adopted = send_rpc(
+                        &mut ws,
+                        id,
+                        METHOD_CONFIG_ADOPT,
+                        Some(json!({"source_path": path, "store_path": source})),
+                    )
+                    .await?;
+                    assert_eq!(adopted["result"]["store_path"], source, "{adopted}");
+                }
+            }
+            let store_rule = std::fs::read_to_string(store.join(source))?;
+            assert!(
+                store_rule.contains(&format!("# Edited {harness_name}")),
+                "{mode:?}: {store_rule}"
+            );
+            let document = zaino_config::parse_markdown_document(&store_rule)?;
+            let native_name = document.frontmatter.get_native_name()?;
+            assert_eq!(
+                native_name.as_deref(),
+                (harness_name == "agy").then_some("coding-style")
+            );
+
+            run_parity_cli(home, &["generate", "--overwrite", path_arg])?;
+            let generated = std::fs::read_to_string(&path)?;
+            assert!(
+                generated.contains(&format!("# Edited {harness_name}")),
+                "{mode:?}: {generated}"
+            );
+            assert!(!path.with_file_name("coding-style-agy.md").exists());
+            normalized.push((native_name, generated));
+
+            let mut params = json!({"dir": project, "harness": harness_name});
+            let effective = send_rpc(
+                &mut ws,
+                id + 1,
+                METHOD_EFFECTIVE_COMPUTE,
+                Some(params.clone()),
+            )
+            .await?;
+            assert_eq!(effective["result"]["role_id"], "implementer", "{effective}");
+            assert_effective_rule(&effective, native_path)?;
+            let rows = effective["result"]["rows"]
+                .as_array()
+                .expect("Effective config rows");
+            assert!(!rows.iter().any(|row| row["name"] == "review.md"));
+
+            params["role"] = json!("reviewer");
+            let explicit =
+                send_rpc(&mut ws, id + 2, METHOD_EFFECTIVE_COMPUTE, Some(params)).await?;
+            assert_eq!(explicit["result"]["role_id"], "reviewer", "{explicit}");
+            assert_effective_rule(&explicit, native_path)?;
+            let rows = explicit["result"]["rows"]
+                .as_array()
+                .expect("Effective config rows");
+            assert!(
+                rows.iter().any(|row| row["name"] == "review.md"),
+                "{explicit}"
+            );
+        }
+        let review = home.join(".claude/rules/review.md");
+        assert!(!review.exists(), "Machine Role excludes reviewer rule");
+        let override_role = super::import::daemon_cmd(home)
+            .arg("generate")
+            .env(zaino_daemon::ENV_ROLE, "reviewer")
+            .output()?;
+        assert!(
+            override_role.status.success(),
+            "{}",
+            String::from_utf8_lossy(&override_role.stderr)
+        );
+        assert!(std::fs::read_to_string(&review)?.contains("# Review only"));
+        assert_native_hook_parity(home, store).await?;
+        assert!(!review.exists(), "generate returned to the Machine Role");
+        if let Some(expected) = &baseline {
+            assert_eq!(&normalized, expected, "{mode:?}");
+        } else {
+            baseline = Some(normalized);
+        }
+        harness.handle.shutdown().await;
+    }
+    Ok(())
+}
+
+async fn assert_native_hook_parity(home: &Path, store: &Path) -> anyhow::Result<()> {
+    let (script, body) = if cfg!(windows) {
+        (
+            "check argv.ps1",
+            "foreach ($arg in $args) { [Console]::WriteLine($arg) }; exit 17",
+        )
+    } else {
+        ("check argv.sh", "printf '%s\n' \"$@\"\nexit 17\n")
+    };
+    let source_args = ["--agent={harness}", "${ZAINO_TEST_OPERAND}", "it's literal"];
+    let config = format!(
+        "event = \"PreToolUse\"\ntool = \"shell\"\n[command]\nscript = {script:?}\nargs = {source_args:?}\n"
+    );
+    std::fs::create_dir_all(store.join("hooks/scripts"))?;
+    std::fs::write(store.join("hooks/scripts").join(script), body)?;
+    let hook_path = store.join("hooks/parity.toml");
+    std::fs::write(&hook_path, config)?;
+    let loaded = zaino_config::load_store(&zaino_config::StoreRoot::new(store.to_path_buf()))?;
+    let hook = loaded
+        .structured
+        .hooks
+        .iter()
+        .find(|hook| hook.name == "parity")
+        .context("Store hook")?;
+    let zaino_config::HookCommand::Script(spec) = &hook.command else {
+        anyhow::bail!("expected a script hook");
+    };
+    assert_eq!(spec.args, source_args);
+    let operand = "--label=two words";
+    let settings = home.join(".claude/settings.json");
+    // Bulk import adopts settings keys. Install this unrelated native key after import
+    // so it remains foreign to the Store when generate merges the hook.
+    let foreign = json!({"rates": [0.123_456_789_012_345_68, 30, null], "enabled": true});
+    std::fs::write(&settings, serde_json::to_vec(&json!({"foreign": foreign}))?)?;
+    let output = super::import::daemon_cmd(home)
+        .args(["generate", "--overwrite"])
+        .arg(&settings)
+        .env("ZAINO_TEST_OPERAND", operand)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let claude: Value = serde_json::from_slice(&std::fs::read(settings)?)?;
+    assert_eq!(claude["foreign"], foreign);
+    let agy: Value =
+        serde_json::from_slice(&std::fs::read(home.join(".gemini/config/hooks.json"))?)?;
+    let claude_hook = &claude["hooks"]["PreToolUse"][0]["hooks"][0];
+    assert!(
+        claude_hook.is_object(),
+        "settings: {claude}; stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let agy_hook = agy["parity"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .context("agy command")?;
+    let mut claude_cmd =
+        tokio::process::Command::new(claude_hook["command"].as_str().context("Claude program")?);
+    claude_cmd.args(serde_json::from_value::<Vec<String>>(
+        claude_hook["args"].clone(),
+    )?);
+    let mut agy_cmd = if cfg!(windows) {
+        let mut tokens = agy_hook.split_whitespace();
+        let mut cmd = tokio::process::Command::new(tokens.next().context("PowerShell program")?);
+        cmd.args(tokens);
+        cmd
+    } else {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", agy_hook]);
+        cmd
+    };
+    for (name, cmd) in [("claude", &mut claude_cmd), ("agy", &mut agy_cmd)] {
+        cmd.kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await??;
+        assert_eq!(
+            output.status.code(),
+            Some(17),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let captured = String::from_utf8(output.stdout)?;
+        assert_eq!(
+            captured.lines().collect::<Vec<_>>(),
+            [
+                format!("--agent={name}"),
+                operand.to_owned(),
+                source_args[2].to_owned()
+            ]
+        );
+    }
+    Ok(())
+}
+
+fn run_parity_cli(home: &Path, args: &[&str]) -> anyhow::Result<()> {
+    let output = super::import::daemon_cmd(home).args(args).output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn assert_effective_rule(response: &Value, suffix: &str) -> anyhow::Result<()> {
+    let rows = response["result"]["rows"]
+        .as_array()
+        .context("Effective config rows")?;
+    assert!(
+        rows.iter().any(|row| row["name"] == "coding-style.md"
+            && row["path"]
+                .as_str()
+                .is_some_and(|path| path.replace('\\', "/").ends_with(suffix))),
+        "{response}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn generate_read_failure_reports_path_and_cause_without_writes() -> anyhow::Result<()> {
+    let harness = TestHarness::start().await?;
+    let home = harness.tmp.path();
+    let store = harness.paths.store_root().as_path();
+    let mut ws = harness.connect().await?;
+    assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+
+    let store_rule = store.join("rules/read-error.md");
+    let native_rule = home.join(".claude").join("rules").join("read-error.md");
+    std::fs::write(&store_rule, "---\nharnesses: [claude]\n---\n\n# Original\n")?;
+    let generated = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None).await?;
+    assert_eq!(generated["result"]["written_files"], json!([native_rule]));
+    let written = recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["reason"] == "regenerate"
+    })
+    .await?;
+    assert_eq!(written["params"]["paths"], json!([native_rule]));
+    let before = std::fs::read(&native_rule)?;
+
+    std::fs::write(&store_rule, "---\nharnesses: [claude]\n---\n\n# Pending\n")?;
+    let manifest = harness.paths.state_manifest_path();
+    let manifest_bytes = std::fs::read(&manifest)?;
+    std::fs::remove_file(&manifest)?;
+    std::fs::create_dir(&manifest)?;
+    let cause = std::fs::read_to_string(&manifest).expect_err("cannot read a directory");
+    let output = super::import::daemon_cmd(home).arg("generate").output()?;
+    assert!(!output.status.success(), "CLI reported successful generate");
+    assert!(output.stdout.is_empty(), "CLI reported writes");
+    assert_manifest_read_error(&String::from_utf8_lossy(&output.stderr), &manifest, &cause);
+
+    let failed = send_rpc(&mut ws, 3, METHOD_CONFIG_REGENERATE, None).await?;
+    assert_eq!(failed["error"]["code"], DOMAIN_ERROR, "{failed}");
+    assert_manifest_read_error(
+        failed["error"]["message"].as_str().expect("RPC diagnostic"),
+        &manifest,
+        &cause,
+    );
+    assert_eq!(std::fs::read(&native_rule)?, before);
+    assert!(manifest.is_dir());
+    assert_no_change_notification(&mut ws, "regenerate").await?;
+    std::fs::remove_dir(&manifest)?;
+    std::fs::write(&manifest, manifest_bytes)?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+fn assert_manifest_read_error(message: &str, path: &Path, cause: &std::io::Error) {
+    assert!(
+        message.contains("failed to read state manifest"),
+        "{message}"
+    );
+    assert!(message.contains(&path.display().to_string()), "{message}");
+    assert!(message.contains(&cause.to_string()), "{message}");
+}
+
+async fn assert_no_change_notification(ws: &mut WsClient, reason: &str) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while let Ok(message) = tokio::time::timeout_at(deadline, ws.next()).await {
+        if let Message::Text(text) = message.ok_or_else(|| anyhow::anyhow!("socket closed"))?? {
+            let value: Value = serde_json::from_str(&text)?;
+            assert!(
+                value["method"] != NOTIFY_CONFIG_CHANGED || value["params"]["reason"] != reason,
+                "false success notification: {value}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeStop {
+    Disconnect,
+    Shutdown,
+    Deadline,
+    StartupFailure,
+}
+
+#[tokio::test]
+async fn project_probe_reaps_pipe_waiters_after_cancellation_and_failure() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    for stop in [
+        ProbeStop::Disconnect,
+        ProbeStop::Shutdown,
+        ProbeStop::Deadline,
+        ProbeStop::StartupFailure,
+    ] {
+        let harness = TestHarness::start().await?;
+        let project = harness.tmp.path().join("workspace");
+        std::fs::create_dir(&project)?;
+        let monitor = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        std::fs::write(
+            project.join(".mcp.json"),
+            serde_json::to_vec(&json!({
+                "mcpServers": {"pipe-wait": {
+                    "command": std::env::current_exe()?,
+                    "args": ["--ignored", "--exact", "status::pipe_wait_fixture"],
+                    "env": {
+                        "ZAINO_TEST_PIPE_MONITOR": monitor.local_addr()?.to_string(),
+                        "ZAINO_TEST_PIPE_STOP": format!("{stop:?}")
+                    }
+                }}
+            }))?,
+        )?;
+        let mut ws = harness.connect().await?;
+        assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+        ws.send(Message::Text(
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": METHOD_EFFECTIVE_COMPUTE,
+                "params": {"dir": project, "harness": "claude", "probe_project_mcp": true}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+        let mut waiters =
+            tokio::time::timeout(Duration::from_secs(3), accept_pipe_waiters(&monitor)).await??;
+        let mut handle = Some(harness.handle);
+        let cleanup = async {
+            let expected_hint = if stop == ProbeStop::StartupFailure {
+                waiters[0].1.get_mut().write_all(b"!").await?;
+                "fixture startup failed"
+            } else {
+                "timed out"
+            };
+            match stop {
+                ProbeStop::Disconnect => {
+                    // A ping and a second pipelined request arrive while the probe
+                    // runs. Neither may hide the following disconnect from the
+                    // server's read loop.
+                    ws.send(Message::Ping(b"probe-prefetch".to_vec().into()))
+                        .await?;
+                    ws.send(Message::Text(
+                        json!({
+                            "jsonrpc": "2.0", "id": 3, "method": METHOD_DAEMON_STATUS
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await?;
+                    ws.send(Message::Close(None)).await?;
+                }
+                ProbeStop::Shutdown => handle.take().expect("server handle").shutdown().await,
+                ProbeStop::Deadline | ProbeStop::StartupFailure => loop {
+                    let message = ws
+                        .next()
+                        .await
+                        .ok_or_else(|| anyhow::anyhow!("no deadline response"))??;
+                    if let Message::Text(text) = message {
+                        let response: Value = serde_json::from_str(&text)?;
+                        if response["id"] == 2 {
+                            assert!(
+                                response["result"]["rows"]
+                                    .as_array()
+                                    .expect("Effective config rows")
+                                    .iter()
+                                    .any(|row| row["name"] == "pipe-wait"
+                                        && row["tokens"]["hint"]
+                                            .as_str()
+                                            .is_some_and(|hint| hint.contains(expected_hint))),
+                                "{response}"
+                            );
+                            break;
+                        }
+                    }
+                },
+            }
+            if matches!(stop, ProbeStop::Disconnect | ProbeStop::Shutdown) {
+                let drained = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        match ws.next().await {
+                            None | Some(Ok(Message::Close(_))) => break Ok(()),
+                            Some(Ok(Message::Pong(_))) if stop == ProbeStop::Disconnect => {}
+                            Some(Ok(message)) => {
+                                break Err(anyhow::anyhow!(
+                                    "{stop:?}: expected connection close before {message:?}"
+                                ));
+                            }
+                            Some(Err(err)) => {
+                                break Err(anyhow::anyhow!("{stop:?}: read error: {err}"));
+                            }
+                        }
+                    }
+                })
+                .await;
+                match drained {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(anyhow::anyhow!(
+                            "{stop:?}: server did not close the connection after the prefetched frame"
+                        ));
+                    }
+                }
+            }
+            for (label, (pid, stream)) in ["parent", "child"].into_iter().zip(&mut waiters) {
+                let closed = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut [0]))
+                    .await
+                    .with_context(|| {
+                        format!("{stop:?}: readiness socket stayed open for {label} {pid}")
+                    })?;
+                match closed {
+                    Ok(count) => assert_eq!(count, 0, "waiter readiness socket must close"),
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            assert_pipe_waiters_exited(&waiters).await
+        };
+        let budget = if stop == ProbeStop::Deadline { 8 } else { 3 };
+        tokio::time::timeout(Duration::from_secs(budget), cleanup)
+            .await
+            .map_err(|_| anyhow::anyhow!("{stop:?}: caller or process cleanup timed out"))??;
+        if let Some(handle) = handle {
+            handle.shutdown().await;
+        }
+    }
+    Ok(())
+}
+
+async fn accept_pipe_waiters(
+    monitor: &tokio::net::TcpListener,
+) -> anyhow::Result<Vec<(u32, tokio::io::BufReader<TcpStream>)>> {
+    use tokio::io::AsyncBufReadExt as _;
+
+    let mut waiters = Vec::new();
+    for expected in ["parent", "child"] {
+        let (stream, _) = monitor.accept().await?;
+        let mut stream = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await?;
+        let (label, pid) = line
+            .trim_end()
+            .split_once(' ')
+            .context("waiter readiness")?;
+        assert_eq!(label, expected);
+        waiters.push((pid.parse()?, stream));
+    }
+    assert_ne!(waiters[0].0, waiters[1].0);
+    Ok(waiters)
+}
+
+async fn assert_pipe_waiters_exited(
+    waiters: &[(u32, tokio::io::BufReader<TcpStream>)],
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::kill;
+        use nix::{errno::Errno, unistd::Pid};
+
+        for (pid, _) in waiters {
+            let pid = Pid::from_raw(i32::try_from(*pid)?);
+            while kill(pid, None) != Err(Errno::ESRCH) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "if (Get-Process -Id {},{} -ErrorAction SilentlyContinue) {{ exit 1 }}",
+            waiters[0].0, waiters[1].0
+        );
+        let status = tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        assert!(status.success(), "waiter PIDs still present: {waiters:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_reports_failed_git_exit_and_failed_rollback_at_both_boundaries() -> anyhow::Result<()>
+{
+    let remote_home = TempDir::new()?;
+    let remote = remote_home.path().join("remote.git");
+    super::sync::init_bare_remote(&remote);
+    let upstream = setup_sync_machine(remote_home.path(), "upstream", &remote)?;
+    let expected_remote_head = git_head(&upstream);
+
+    for rpc in [false, true] {
+        let harness = TestHarness::start().await?;
+        let home = harness.tmp.path();
+        let store = setup_sync_machine(home, "ws-test", &remote)?;
+        let pre_sync_head = git_head(&store);
+        let pending = "rules/--pending note.md";
+        let local = store.join(pending);
+        let native = home.join(".claude").join(pending);
+        let upstream_rule = upstream.join("rules/upstream.md");
+        std::fs::write(&upstream_rule, format!("# Upstream change {rpc}\n"))?;
+        run_parity_cli(remote_home.path(), &["sync"])?;
+        let remote_head = git_head(&upstream);
+        assert_ne!(remote_head, expected_remote_head);
+        std::fs::write(&local, "# Pending work\n")?;
+
+        let hook = store.join(".git/hooks/pre-rebase");
+        super::sync::git_cmd(&store, &["config", "core.hooksPath", ".git/hooks"]);
+        let body =
+            "#!/bin/sh\nprintf 'fixture refused rebase\\n' >&2\n: > .git/index.lock\nexit 17\n";
+        std::fs::write(&hook, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))?;
+        }
+
+        let diagnostic = if rpc {
+            let mut ws = harness.connect().await?;
+            assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+            let failed = send_rpc(&mut ws, 2, METHOD_SYNC_RUN, None).await?;
+            assert_eq!(failed["error"]["code"], DOMAIN_ERROR, "{failed}");
+            assert_no_change_notification(&mut ws, "sync").await?;
+            failed["error"]["message"]
+                .as_str()
+                .expect("RPC diagnostic")
+                .to_owned()
+        } else {
+            let trace = home.join("git-trace.json");
+            let output = super::import::daemon_cmd(home)
+                .arg("sync")
+                .env("GIT_TRACE2_EVENT", &trace)
+                .output()?;
+            assert!(!output.status.success(), "CLI reported successful sync");
+            assert!(
+                output.stdout.is_empty(),
+                "CLI reported generate or sync success"
+            );
+            let diagnostic = String::from_utf8(output.stderr)?;
+            assert!(
+                diagnostic.contains("fixture refused rebase"),
+                "{diagnostic}"
+            );
+            assert_sync_git_trace(&trace, &pre_sync_head, pending)?;
+            diagnostic
+        };
+        assert!(
+            diagnostic.contains("pull --rebase origin -- refs/heads/main` failed (1)"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("fixture refused rebase"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("rollback could not restore Store"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains(&store.display().to_string()),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("index.lock"), "{diagnostic}");
+        assert!(
+            diagnostic.contains(&format!("reset --mixed {pre_sync_head} --")),
+            "{diagnostic}"
+        );
+        assert_eq!(std::fs::read_to_string(local)?, "# Pending work\n");
+        let committed = super::sync::git_cmd(&store, &["show", &format!("HEAD:{pending}")]);
+        assert_eq!(committed.stdout, b"# Pending work\n");
+        assert_ne!(
+            git_head(&store),
+            pre_sync_head,
+            "local commit survives failed rollback"
+        );
+        assert_eq!(git_head(&remote), remote_head, "failed sync must not push");
+        assert!(!native.exists(), "failed sync must not generate");
+        assert!(store.join(".git/index.lock").is_file());
+        harness.handle.shutdown().await;
+    }
+    Ok(())
+}
+
+fn setup_sync_machine(
+    home: &Path,
+    machine: &str,
+    remote: &Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    run_parity_cli(
+        home,
+        &[
+            "init",
+            "--machine",
+            machine,
+            "--remote",
+            remote.to_str().context("UTF-8 remote")?,
+        ],
+    )?;
+    let store = home.join(".zaino");
+    super::sync::git_cmd(&store, &["init", "-b", "main"]);
+    super::sync::git_cmd(&store, &["config", "user.name", "Integration Test"]);
+    super::sync::git_cmd(
+        &store,
+        &["config", "user.email", "integration@example.test"],
+    );
+    if machine == "upstream" {
+        std::fs::write(store.join("rules/base.md"), "# Base\n")?;
+    }
+    run_parity_cli(home, &["sync"])?;
+    Ok(store)
+}
+
+fn git_head(dir: &Path) -> String {
+    let output = super::sync::git_cmd(dir, &["rev-parse", "HEAD"]);
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn assert_sync_git_trace(trace: &Path, pre_sync_head: &str, pending: &str) -> anyhow::Result<()> {
+    let raw = std::fs::read_to_string(trace)?;
+    let events = raw
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let started: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "start")
+        .collect();
+    let args_match = |event: &&Value, expected: &[&str]| {
+        event["argv"]
+            .as_array()
+            .and_then(|argv| argv.get(1..))
+            .is_some_and(|args| args == expected)
+    };
+    let pull = started
+        .iter()
+        .copied()
+        .find(|event| {
+            args_match(
+                event,
+                &[
+                    "-c",
+                    "core.autocrlf=false",
+                    "pull",
+                    "--rebase",
+                    "origin",
+                    "--",
+                    "refs/heads/main",
+                ],
+            )
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "expected exact pull arguments in {:?}",
+                started
+                    .iter()
+                    .map(|event| &event["argv"])
+                    .collect::<Vec<_>>()
+            )
+        })?;
+    let exit = events
+        .iter()
+        .find(|event| event["event"] == "exit" && event["sid"] == pull["sid"]);
+    assert_eq!(
+        exit.map(|event| &event["code"]),
+        Some(&json!(1)),
+        "{exit:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "child_exit" && event["code"] == 17)
+    );
+    assert!(
+        started
+            .iter()
+            .any(|event| args_match(event, &["reset", "--mixed", pre_sync_head, "--"]))
+    );
+    assert!(
+        started.iter().any(|event| args_match(
+            event,
+            &[
+                "commit",
+                "-m",
+                &format!("sync(ws-test): update {pending}"),
+                "-m",
+                &format!("Machine: ws-test\nChanged paths:\n- {pending}"),
+            ]
+        )),
+        "commit message must stay in two arguments"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1016,18 +1955,9 @@ async fn config_import_file_reports_real_mcp_renames_and_removals() {
     )
     .expect("write mcp source");
 
-    let imported = send_rpc(
-        &mut ws,
-        10,
-        METHOD_CONFIG_IMPORT_FILE,
-        Some(json!({
-            "source_path": source.display().to_string(),
-            "overwrite": true,
-            "confirmed_paths": ["mcp/github.toml"]
-        })),
-    )
-    .await
-    .expect("rpc");
+    let imported = confirm_import(&mut ws, 10, &source, "mcp/github.toml")
+        .await
+        .expect("confirm import");
     let store_path = imported["result"]["store_path"]
         .as_str()
         .expect("store_path");
@@ -1071,13 +2001,21 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
     let init = initialize_client(&mut ws, 1).await.expect("init");
     assert!(init.get("result").is_some());
 
-    // 1. Disallowed .git / git~N / colon components at any depth -> INVALID_PARAMS
+    // 1. Invalid paths are rejected before resolving the Store destination.
     let source_ok = harness.tmp.path().join("ok.md");
     std::fs::write(&source_ok, "# ok\n").expect("write source");
+    let sentinel = harness.tmp.path().join("outside.md");
+    std::fs::write(&sentinel, b"outside sentinel").expect("seed outside sentinel");
     for bad_path in [
+        sentinel.to_str().expect("absolute sentinel"),
+        "../outside.md",
+        "-option.md",
+        "rules/./ok.md",
+        "rules/ok.md.",
         ".git/config",
         "sub/.GIT/HEAD",
         "sub/.git. /config",
+        "sub/.g\u{200c}it/config",
         "sub/GIT~1/config",
         "rules/foo:bar.md",
     ] {
@@ -1110,19 +2048,38 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
             read_resp["error"]["code"], INVALID_PARAMS,
             "expected INVALID_PARAMS for config.read {bad_path}"
         );
+
+        let adopt_resp = send_rpc(
+            &mut ws,
+            12,
+            METHOD_CONFIG_ADOPT,
+            Some(json!({ "source_path": source_ok, "store_path": bad_path })),
+        )
+        .await
+        .expect("rpc");
+        assert_eq!(adopt_resp["error"]["code"], INVALID_PARAMS);
+        assert_eq!(
+            adopt_resp["error"]["message"],
+            "invalid Store-relative path"
+        );
     }
+    assert_eq!(
+        std::fs::read(&sentinel).expect("outside sentinel"),
+        b"outside sentinel"
+    );
 
     // 2. Symlink at intermediate or leaf component below Store root is rejected on read and write
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let outside_dir = harness.tmp.path().join("outside_dir");
         std::fs::create_dir_all(&outside_dir).expect("create outside_dir");
-        let outside_file = outside_dir.join("secret.md");
-        std::fs::write(&outside_file, "secret").expect("write outside");
+        let outside_file = outside_dir.join("keep.md");
+        std::fs::write(&outside_file, "keep outside").expect("write outside");
 
         let rules_dir = harness.paths.store_root().as_path().join("rules");
-        std::os::unix::fs::symlink(&outside_dir, rules_dir.join("linked_dir"))
-            .expect("symlink dir");
+        link_test_directory(&outside_dir, &rules_dir.join("linked_dir"))
+            .expect("link rules directory");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside_file, rules_dir.join("linked_file.md"))
             .expect("symlink file");
 
@@ -1130,11 +2087,17 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
             &mut ws,
             20,
             METHOD_CONFIG_READ,
-            Some(json!({ "path": "rules/linked_dir/secret.md" })),
+            Some(json!({ "path": "rules/linked_dir/keep.md" })),
         )
         .await
         .expect("rpc");
-        assert!(read_dir_link.get("error").is_some());
+        assert_eq!(read_dir_link["error"]["code"], DOMAIN_ERROR);
+        assert!(
+            read_dir_link["error"]["message"]
+                .as_str()
+                .expect("diagnostic")
+                .contains("linked_dir")
+        );
 
         let skill_src = harness
             .tmp
@@ -1146,7 +2109,7 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         if skills_dir.exists() {
             std::fs::remove_dir_all(&skills_dir).expect("remove skills dir");
         }
-        std::os::unix::fs::symlink(&outside_dir, &skills_dir).expect("symlink skills dir");
+        link_test_directory(&outside_dir, &skills_dir).expect("link skills directory");
 
         let write_dir_link = send_rpc(
             &mut ws,
@@ -1162,23 +2125,26 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         assert!(write_dir_link.get("error").is_some());
         assert!(!outside_dir.join("escaped.md").exists());
 
-        let linked_src = harness.tmp.path().join("linked_file.md");
-        std::fs::write(&linked_src, "# Linked\n").expect("write linked source");
-        let write_file_link = send_rpc(
-            &mut ws,
-            22,
-            METHOD_CONFIG_IMPORT_FILE,
-            Some(json!({
-                "source_path": linked_src.display().to_string(),
-                "overwrite": true
-            })),
-        )
-        .await
-        .expect("rpc");
-        assert!(write_file_link.get("error").is_some());
+        #[cfg(unix)]
+        {
+            let linked_src = harness.tmp.path().join("linked_file.md");
+            std::fs::write(&linked_src, "# Linked\n").expect("write linked source");
+            let write_file_link = send_rpc(
+                &mut ws,
+                22,
+                METHOD_CONFIG_IMPORT_FILE,
+                Some(json!({
+                    "source_path": linked_src.display().to_string(),
+                    "overwrite": true
+                })),
+            )
+            .await
+            .expect("rpc");
+            assert!(write_file_link.get("error").is_some());
+        }
         assert_eq!(
             std::fs::read_to_string(&outside_file).expect("read outside"),
-            "secret"
+            "keep outside"
         );
     }
 
@@ -1246,6 +2212,14 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         assert!(matches!(err, ServerError::WriteToken { .. }));
         assert_eq!(std::fs::read_to_string(&decoy).expect("read decoy"), "keep");
     }
+}
+
+#[cfg(any(unix, windows))]
+fn link_test_directory(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    super::junctions::create_junction(target, link)
 }
 
 #[tokio::test]
@@ -1463,6 +2437,100 @@ async fn effective_compute_explicit_default_previews_shared_config_under_env_rol
         "Default preview leaked Machine Role instructions: {computed}"
     );
 
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn regenerate_reports_only_completed_writes_and_allows_retry() {
+    let harness = TestHarness::start().await.expect("start");
+    let mut ws = harness.connect().await.expect("connect");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+    let rules = harness.paths.store_root().as_path().join("rules");
+    let first_bytes = b"# First\n";
+    let second_bytes = b"# Second\n";
+    for (name, body) in [("01.md", first_bytes.as_slice()), ("02.md", second_bytes)] {
+        let contents = [b"---\nharnesses: [claude]\n---\n".as_slice(), body].concat();
+        std::fs::write(rules.join(name), contents).expect("write Store rule");
+    }
+    let first = harness
+        .tmp
+        .path()
+        .join(".claude")
+        .join("rules")
+        .join("01.md");
+    let second = harness
+        .tmp
+        .path()
+        .join(".claude")
+        .join("rules")
+        .join("02.md");
+    let blocker = second.join("sentinel");
+    std::fs::create_dir_all(&second).expect("obstruct second write");
+    std::fs::write(&blocker, b"keep").expect("write sentinel");
+
+    let failed = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate with blocker");
+    assert_eq!(
+        failed["error"]["data"]["written_files"],
+        json!([first]),
+        "{failed}"
+    );
+    assert_eq!(failed["error"]["data"]["removed_files"], json!([]));
+    let event = recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["reason"] == "regenerate"
+    })
+    .await
+    .expect("partial write notification");
+    assert_eq!(event["params"]["paths"], json!([first]));
+    assert_eq!(std::fs::read(&first).expect("first write"), first_bytes);
+    assert_eq!(std::fs::read(&blocker).expect("unchanged blocker"), b"keep");
+    let manifest = || {
+        let contents =
+            std::fs::read_to_string(harness.paths.state_manifest_path()).expect("read manifest");
+        zaino_config::StateManifest::from_json_str(&contents).expect("parse manifest")
+    };
+    let partial = manifest();
+    assert_eq!(partial.entries.len(), 1);
+    assert_eq!(
+        partial.entries[&first].content_hash,
+        zaino_config::sha256_hex(first_bytes)
+    );
+    assert_eq!(partial.entries[&first].sources, ["rules/01.md"]);
+
+    std::fs::remove_file(&blocker).expect("unblock file");
+    std::fs::remove_dir(&second).expect("unblock target");
+    let retried = send_rpc(&mut ws, 3, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("retry");
+    assert!(retried["error"].is_null(), "{retried}");
+    assert_eq!(retried["result"]["written_files"], json!([first, second]));
+    assert_eq!(retried["result"]["removed_files"], json!([]));
+    let retry_event = recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["reason"] == "regenerate"
+    })
+    .await
+    .expect("retry notification");
+    assert_eq!(retry_event["params"]["paths"], json!([first, second]));
+    assert_eq!(
+        std::fs::read(&first).expect("first after retry"),
+        first_bytes
+    );
+    assert_eq!(
+        std::fs::read(&second).expect("second after retry"),
+        second_bytes
+    );
+    let retried_manifest = manifest();
+    std::fs::remove_file(&first).expect("reset first");
+    std::fs::remove_file(&second).expect("reset second");
+    std::fs::remove_file(harness.paths.state_manifest_path()).expect("reset manifest");
+    let clean = send_rpc(&mut ws, 4, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("clean generation");
+    assert_eq!(clean["result"], retried["result"]);
+    assert_eq!(manifest(), retried_manifest);
+    assert_eq!(std::fs::read(&first).expect("clean first"), first_bytes);
+    assert_eq!(std::fs::read(&second).expect("clean second"), second_bytes);
     harness.handle.shutdown().await;
 }
 
@@ -2185,61 +3253,160 @@ async fn failed_config_adopt_leaves_the_store_unchanged() {
 
 #[tokio::test]
 async fn config_adopt_reports_partial_and_whole_secret_skips() {
-    let harness = TestHarness::start().await.expect("start harness");
-    let mut ws = harness.connect().await.expect("connect ws");
-    let init = initialize_client(&mut ws, 1).await.expect("init");
-    assert!(init.get("result").is_some(), "init failed: {init}");
+    use crate::import_security::audit_cases::{AuditDecision, paired_decisions};
 
-    let store = harness.paths.store_root().as_path().join("rules/audit.md");
-    std::fs::create_dir_all(store.parent().expect("rule directory"))
-        .expect("create rule directory");
-    std::fs::write(&store, "# Audit\n\nOriginal text.\n").expect("write Store rule");
-    let generate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+    for case in paired_decisions() {
+        let logs = tempfile::NamedTempFile::new().expect("create log capture");
+        let home = TempDir::new().expect("create audit home");
+        let store = home.path().join(".zaino");
+        init_store(&zaino_config::StoreRoot::new(store.clone())).expect("initialize Store");
+        case.prepare(&store).expect("prepare Store");
+        let (mut child, mut ws) = start_adopt_audit_daemon(home.path(), &logs)
+            .await
+            .expect("start audit Daemon");
+        assert!(
+            initialize_client(&mut ws, 1)
+                .await
+                .expect("init")
+                .get("result")
+                .is_some()
+        );
+        let regenerate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+            .await
+            .expect("regenerate");
+        assert!(regenerate.get("result").is_some(), "{}", case.name);
+
+        let native = home.path().join(case.source);
+        std::fs::write(&native, &case.input).expect("write audit fixture");
+        let response = send_rpc(
+            &mut ws,
+            3,
+            METHOD_CONFIG_ADOPT,
+            Some(json!({"source_path": native, "store_path": case.target})),
+        )
         .await
-        .expect("regenerate");
-    assert!(
-        generate.get("result").is_some(),
-        "generate failed: {generate}"
-    );
+        .expect("Adopt");
+        child.kill().await.expect("stop audit Daemon");
+        let logs = std::fs::read_to_string(logs.path()).expect("captured logs");
+        if let Some(secret) = &case.secret {
+            assert!(
+                !response.to_string().contains(secret) && !logs.contains(secret),
+                "{}",
+                case.name
+            );
+        }
+        let refused = matches!(
+            case.decision,
+            AuditDecision::ReplaceOrRefuse | AuditDecision::RefuseFile
+        );
+        if refused {
+            assert_eq!(response["error"]["code"], INVALID_PARAMS, "{}", case.name);
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| {
+                        message.contains("skipped because it contains a secret")
+                    }),
+                "{}",
+                case.name
+            );
+        } else {
+            assert!(
+                logs.lines().any(|line| {
+                    line.contains("processed Adopt")
+                        && line.contains(if case.decision == AuditDecision::OmitBlock {
+                            "warning_count=1"
+                        } else {
+                            "warning_count=0"
+                        })
+                }),
+                "{}",
+                case.name
+            );
+            let bytes_written = if case.seed() == case.expected {
+                0
+            } else {
+                case.expected.len()
+            };
+            assert_eq!(
+                response["result"],
+                json!({
+                    "store_path": case.target,
+                    "bytes_written": bytes_written,
+                    "skipped_secret_count": usize::from(case.decision == AuditDecision::OmitBlock),
+                }),
+                "{}",
+                case.name
+            );
+        }
+        let expected = if refused { case.seed() } else { &case.expected };
+        assert_eq!(
+            std::fs::read(store.join(case.target)).expect("Store bytes"),
+            expected.as_bytes(),
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            std::fs::read(native).expect("native bytes"),
+            case.input.as_bytes(),
+            "{}",
+            case.name
+        );
+    }
+}
 
-    let native = harness.tmp.path().join(".claude/rules/audit.md");
-    let params = json!({
-        "source_path": native.display().to_string(),
-        "store_path": "rules/audit.md",
-    });
-    let begin = format!("-----{} {}-----", "BEGIN", "PRIVATE KEY");
-    let end = format!("-----{} {}-----", "END", "PRIVATE KEY");
-    let body = ["MIIE", "fakekeymaterial1234"].concat();
-    std::fs::write(
-        &native,
-        format!("# Audit\n\nEdited text.\n\n{begin}\n{body}\n{end}\n"),
-    )
-    .expect("write partial secret fixture");
-    let partial = send_rpc(&mut ws, 3, METHOD_CONFIG_ADOPT, Some(params.clone()))
-        .await
-        .expect("adopt with partial skip");
-    assert_eq!(partial["result"]["skipped_secret_count"], 1, "{partial}");
-    let adopted = std::fs::read_to_string(&store).expect("read adopted rule");
-    assert!(adopted.contains("Edited text."));
-    assert!(!adopted.contains(&body));
+async fn start_adopt_audit_daemon(
+    home: &Path,
+    logs: &tempfile::NamedTempFile,
+) -> anyhow::Result<(tokio::process::Child, WsClient)> {
+    let (child, addr) = start_cli_daemon(home, logs, &["--bind", "127.0.0.1:0"]).await?;
+    let token = std::fs::read_to_string(home.join("data/auth-token"))?;
+    let ws = connect_with_token(&format!("ws://{addr}"), token.trim()).await?;
+    Ok((child, ws))
+}
 
-    std::fs::write(&native, "# Audit\n\npassword: hunter22\n").expect("write whole skip fixture");
-    let whole = send_rpc(&mut ws, 4, METHOD_CONFIG_ADOPT, Some(params))
-        .await
-        .expect("adopt with whole-file skip");
-    assert_eq!(whole["error"]["code"], INVALID_PARAMS, "{whole}");
-    assert!(
-        whole["error"]["message"]
-            .as_str()
-            .is_some_and(|message| { message.contains("skipped because it contains a secret") }),
-        "{whole}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&store).expect("read Store rule"),
-        adopted
-    );
-
-    harness.handle.shutdown().await;
+async fn start_cli_daemon(
+    home: &Path,
+    logs: &tempfile::NamedTempFile,
+    args: &[&str],
+) -> anyhow::Result<(tokio::process::Child, SocketAddr)> {
+    let data = home.join("data");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    let mut child = child
+        .arg("serve")
+        .args(args)
+        .env_remove("ZAINO_BIND")
+        .env(zaino_daemon::ENV_HOME, home)
+        .env(zaino_daemon::ENV_STORE_DIR, home.join(".zaino"))
+        .env(zaino_daemon::ENV_CONFIG_DIR, home.join("config"))
+        .env(zaino_daemon::ENV_DATA_DIR, &data)
+        .env(zaino_daemon::ENV_MACHINE, "audit")
+        .env_remove(zaino_daemon::ENV_ROLE)
+        .env_remove(zaino_daemon::ENV_CLAUDE_CONFIG_DIR)
+        .env("RUST_LOG", "zaino_daemon=debug")
+        .env("NO_COLOR", "1")
+        .stderr(logs.reopen()?)
+        .kill_on_drop(true)
+        .spawn()?;
+    let addr = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("audit Daemon exited with {status}");
+            }
+            let output = std::fs::read_to_string(logs.path())?;
+            if let Some(addr) = output
+                .lines()
+                .find(|line| line.contains("WebSocket server listening"))
+                .and_then(|line| line.split_once("addr="))
+                .and_then(|(_, addr)| addr.trim().parse::<SocketAddr>().ok())
+            {
+                return Ok(addr);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    Ok((child, addr))
 }
 
 #[tokio::test]
@@ -2320,6 +3487,75 @@ async fn config_import_file_rejects_unconfirmed_overwrite_paths() {
 }
 
 #[tokio::test]
+async fn config_import_file_distinguishes_oversized_existing_file_from_missing_file() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(&source, r#"{"mcpServers":{"demo":{"command":"new-demo"}}}"#)
+        .expect("write source");
+
+    let missing = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_preview": "stale"
+        })),
+    )
+    .await
+    .expect("missing preview");
+    assert_eq!(missing["error"]["code"], INVALID_PARAMS, "{missing}");
+    assert_eq!(missing["error"]["data"]["kind"], "unconfirmed_changes");
+    assert_eq!(
+        missing["error"]["data"]["store_paths"],
+        json!(["mcp/demo.toml"])
+    );
+    let missing_preview = missing["error"]["data"]["preview"]
+        .as_str()
+        .expect("missing preview id")
+        .to_owned();
+
+    let target = harness.paths.store_root().as_path().join("mcp/demo.toml");
+    std::fs::create_dir_all(target.parent().expect("target parent")).expect("create mcp dir");
+    let oversized = vec![b'A'; MAX_FRAME_SIZE_BYTES + 1];
+    std::fs::write(&target, &oversized).expect("write oversized target");
+
+    let stale = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["mcp/demo.toml"],
+            "confirmed_preview": missing_preview
+        })),
+    )
+    .await
+    .expect("stale confirmation");
+    assert_eq!(stale["error"]["code"], INVALID_PARAMS, "{stale}");
+    assert_eq!(
+        stale["error"]["data"]["kind"], "unconfirmed_changes",
+        "{stale}"
+    );
+    let oversized_preview = stale["error"]["data"]["preview"]
+        .as_str()
+        .expect("oversized preview id");
+    assert_ne!(oversized_preview, missing_preview.as_str());
+    assert_eq!(
+        std::fs::read(&target).expect("read oversized target"),
+        oversized
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn config_import_file_confirms_two_changed_paths_in_one_step() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");
@@ -2392,7 +3628,8 @@ async fn config_import_file_confirms_two_changed_paths_in_one_step() {
         Some(json!({
             "source_path": source.display().to_string(),
             "overwrite": true,
-            "confirmed_paths": confirmed
+            "confirmed_paths": confirmed,
+            "confirmed_preview": unconfirmed["error"]["data"]["preview"]
         })),
     )
     .await
@@ -2509,6 +3746,196 @@ async fn config_import_file_rejects_a_changed_path_that_was_never_confirmed() {
 }
 
 #[tokio::test]
+async fn config_import_confirmation_refuses_changed_owned_bytes_at_the_same_path() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+    let target = harness.paths.store_root().as_path().join("mcp/demo.toml");
+    std::fs::write(
+        &target,
+        b"transport = \"stdio\"\ncommand = \"original\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("seed Store");
+    let generated = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("generate baseline");
+    assert!(generated["error"].is_null(), "{generated}");
+    let source = harness.tmp.path().join(".claude.json");
+    let manifest = harness.paths.state_manifest_path();
+    let before = std::fs::read(&target).expect("Store baseline");
+    let baseline_manifest = std::fs::read(&manifest).expect("manifest baseline");
+    let source_permissions = || {
+        std::fs::metadata(&source)
+            .expect("source metadata")
+            .permissions()
+    };
+    let mode = source_permissions();
+    let preview_bytes =
+        b"{\"mcpServers\":{\"demo\":{\"command\":\"preview\"}},\"foreign\":\"first\"}";
+    std::fs::write(&source, preview_bytes).expect("edit shared source");
+    let preview = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source, "overwrite": false
+        })),
+    )
+    .await
+    .expect("preview");
+    let data = &preview["error"]["data"];
+    assert_eq!(data["store_paths"], json!(["mcp/demo.toml"]), "{preview}");
+    assert_eq!(std::fs::read(&target).expect("preview Store"), before);
+    assert_eq!(
+        std::fs::read(&manifest).expect("preview manifest"),
+        baseline_manifest
+    );
+    assert_eq!(
+        std::fs::read(&source).expect("preview source"),
+        preview_bytes
+    );
+    assert_eq!(source_permissions(), mode);
+
+    let latest = b"{\"mcpServers\":{\"demo\":{\"command\":\"latest\"}},\"foreign\":\"second\"}";
+    std::fs::write(&source, latest).expect("edit again");
+    let confirm = |data: &Value| {
+        json!({
+            "source_path": source, "overwrite": true,
+            "confirmed_paths": data["store_paths"],
+            "confirmed_preview": data["preview"]
+        })
+    };
+    let rejected = send_rpc(&mut ws, 4, METHOD_CONFIG_IMPORT_FILE, Some(confirm(data)))
+        .await
+        .expect("stale confirmation");
+    let refreshed = &rejected["error"]["data"];
+    assert_eq!(refreshed["kind"], "unconfirmed_changes", "{rejected}");
+    assert_eq!(refreshed["store_paths"], json!(["mcp/demo.toml"]));
+    assert_eq!(std::fs::read(&target).expect("refused Store"), before);
+    assert_eq!(
+        std::fs::read(&manifest).expect("refused manifest"),
+        baseline_manifest
+    );
+    assert_eq!(std::fs::read(&source).expect("refused source"), latest);
+    assert_eq!(source_permissions(), mode);
+    let notification = tokio::time::timeout(
+        Duration::from_millis(200),
+        recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+            params["reason"] == "import_file"
+        }),
+    )
+    .await;
+    assert!(
+        notification.is_err(),
+        "preview and refusal must not report a write"
+    );
+
+    let result = send_rpc(
+        &mut ws,
+        5,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(confirm(refreshed)),
+    )
+    .await
+    .expect("fresh confirmation");
+    assert_eq!(result["result"]["store_path"], "mcp/demo.toml", "{result}");
+    let stored = std::fs::read_to_string(&target).expect("confirmed Store");
+    assert!(stored.contains("command = \"latest\""), "{stored}");
+    assert!(!stored.contains("foreign"), "{stored}");
+    assert_eq!(std::fs::read(&source).expect("confirmed source"), latest);
+    assert_eq!(source_permissions(), mode);
+    let manifest_after = std::fs::read(&manifest).expect("confirmed manifest");
+    assert_ne!(manifest_after, baseline_manifest);
+    let parsed = zaino_config::StateManifest::from_json_str(
+        std::str::from_utf8(&manifest_after).expect("manifest UTF-8"),
+    )
+    .expect("parse manifest");
+    let entry = &parsed.entries[&source];
+    assert_eq!(entry.sources, ["mcp/demo.toml"]);
+    assert_eq!(
+        entry.content_hash,
+        zaino_config::sha256_hex(br#"{"mcpServers":{"demo":{"command":"latest"}}}"#)
+    );
+    let sections = entry.owned_sections.as_ref().expect("owned sections");
+    assert_eq!(sections.len(), 1);
+    assert_eq!(
+        sections["mcpServers"],
+        zaino_config::sha256_hex(br#"{"demo":{"command":"latest"}}"#)
+    );
+    let event = recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["reason"] == "import_file"
+    })
+    .await
+    .expect("import notification");
+    assert_eq!(event["params"]["paths"], json!(["mcp/demo.toml"]));
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_confirmation_refuses_a_destination_changed_before_promotion() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+
+    let store = harness.paths.store_root().as_path();
+    let target = store.join("mcp/demo.toml");
+    std::fs::write(
+        &target,
+        b"transport = \"stdio\"\ncommand = \"original\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("seed Store");
+
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(&source, r#"{"mcpServers":{"demo":{"command":"preview"}}}"#)
+        .expect("write source");
+    let preview = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source,
+            "overwrite": false
+        })),
+    )
+    .await
+    .expect("preview");
+    let data = &preview["error"]["data"];
+    assert_eq!(data["store_paths"], json!(["mcp/demo.toml"]), "{preview}");
+
+    // Model a CLI or editor process that saves the destination after the fingerprint check.
+    let newer = b"transport = \"stdio\"\ncommand = \"newer\"\nharnesses = [\"claude\"]\n";
+    zaino_daemon::intercept_next_import_promotion(target.clone(), newer.to_vec());
+
+    let refused = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source,
+            "overwrite": true,
+            "confirmed_paths": data["store_paths"],
+            "confirmed_preview": data["preview"]
+        })),
+    )
+    .await
+    .expect("confirmed import");
+    assert_eq!(refused["error"]["code"], INVALID_PARAMS, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("changed after the import preview")),
+        "stale promotion must name the changed destination: {refused}"
+    );
+    assert_eq!(
+        std::fs::read(&target).expect("Store after refusal"),
+        newer,
+        "the newer destination bytes must survive"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn config_import_file_adopt_failure_notifies_written_paths() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");
@@ -2582,6 +4009,87 @@ async fn config_import_file_adopt_failure_notifies_written_paths() {
         paths.contains(&"settings.toml"),
         "written settings path missing from notification: {paths:?}"
     );
+
+    // Remove the obstruction and retry the identical request. The Store bytes are already
+    // identical, so the retry skips the writes; the manifest update must still run.
+    std::fs::remove_dir(&manifest_path).expect("remove manifest obstacle");
+    let retried = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("retry");
+    assert!(retried.get("error").is_none(), "retry failed: {retried}");
+
+    let retry_manifest = zaino_config::StateManifest::from_json_str(
+        &std::fs::read_to_string(&manifest_path).expect("retry manifest"),
+    )
+    .expect("parse retry manifest");
+    let retry_entry = retry_manifest
+        .entries
+        .values()
+        .next()
+        .cloned()
+        .expect("retry manifest entry");
+    assert_eq!(retry_manifest.entries.len(), 1, "{retry_manifest:?}");
+
+    let drift = zaino_daemon::detect_drift(&harness.paths).expect("drift after retry");
+    assert!(
+        drift.drifted.is_empty(),
+        "retry left drifted ownership: {:?}",
+        drift.drifted
+    );
+    assert!(
+        drift.in_sync.iter().any(|status| status.path == source),
+        "settings must be in sync after retry: {:?}",
+        drift.in_sync
+    );
+
+    // A clean import of the same source bytes must produce the same manifest entry.
+    let clean = TestHarness::start().await.expect("start clean harness");
+    let clean_source = clean.tmp.path().join(".claude/settings.json");
+    std::fs::create_dir_all(clean_source.parent().expect("clean settings parent"))
+        .expect("create clean settings dir");
+    std::fs::copy(&source, &clean_source).expect("copy settings source");
+    let mut clean_ws = clean.connect().await.expect("connect clean ws");
+    initialize_client(&mut clean_ws, 1)
+        .await
+        .expect("initialize clean");
+    let clean_import = send_rpc(
+        &mut clean_ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": clean_source.display().to_string(),
+            "overwrite": true
+        })),
+    )
+    .await
+    .expect("clean import");
+    assert!(
+        clean_import.get("error").is_none(),
+        "clean import failed: {clean_import}"
+    );
+    let clean_manifest = zaino_config::StateManifest::from_json_str(
+        &std::fs::read_to_string(clean.paths.state_manifest_path()).expect("clean manifest"),
+    )
+    .expect("parse clean manifest");
+    let clean_entry = clean_manifest
+        .entries
+        .values()
+        .next()
+        .cloned()
+        .expect("clean manifest entry");
+    assert_eq!(
+        retry_entry, clean_entry,
+        "retry manifest entry must match a clean run"
+    );
+    clean.handle.shutdown().await;
 
     harness.handle.shutdown().await;
 }
@@ -2803,52 +4311,35 @@ async fn config_import_file_routes_agy_variant_to_the_disambiguated_store_entry(
     std::fs::create_dir_all(native_guide.parent().expect("parent")).expect("create agy refs");
     std::fs::write(&native_guide, "Updated Agy guide\n").expect("write agy guide");
 
-    let imported_rule = send_rpc(
-        &mut ws,
-        10,
-        METHOD_CONFIG_IMPORT_FILE,
-        Some(json!({
-            "source_path": native_rule.display().to_string(),
-            "overwrite": true,
-            "confirmed_paths": ["rules/coding-style-agy.md"]
-        })),
-    )
-    .await
-    .expect("rpc");
+    let imported_rule = confirm_import(&mut ws, 10, &native_rule, "rules/coding-style-agy.md")
+        .await
+        .expect("confirm rule import");
     assert_eq!(
         imported_rule["result"]["store_path"],
         "rules/coding-style-agy.md"
     );
 
-    let imported_skill = send_rpc(
+    let imported_skill = confirm_import(
         &mut ws,
         11,
-        METHOD_CONFIG_IMPORT_FILE,
-        Some(json!({
-            "source_path": native_skill.display().to_string(),
-            "overwrite": true,
-            "confirmed_paths": ["skills/paseo-advisor-agy/SKILL.md"]
-        })),
+        &native_skill,
+        "skills/paseo-advisor-agy/SKILL.md",
     )
     .await
-    .expect("rpc");
+    .expect("confirm skill import");
     assert_eq!(
         imported_skill["result"]["store_path"],
         "skills/paseo-advisor-agy/SKILL.md"
     );
 
-    let imported_guide = send_rpc(
+    let imported_guide = confirm_import(
         &mut ws,
         12,
-        METHOD_CONFIG_IMPORT_FILE,
-        Some(json!({
-            "source_path": native_guide.display().to_string(),
-            "overwrite": true,
-            "confirmed_paths": ["skills/paseo-advisor-agy/references/guide.md"]
-        })),
+        &native_guide,
+        "skills/paseo-advisor-agy/references/guide.md",
     )
     .await
-    .expect("rpc");
+    .expect("confirm guide import");
     assert_eq!(
         imported_guide["result"]["store_path"],
         "skills/paseo-advisor-agy/references/guide.md"
@@ -2921,18 +4412,9 @@ async fn config_import_file_reimports_a_generated_skill_support_file_without_nes
 
     std::fs::write(&support, "#!/bin/sh\necho updated\n").expect("edit support file");
 
-    let imported = send_rpc(
-        &mut ws,
-        10,
-        METHOD_CONFIG_IMPORT_FILE,
-        Some(json!({
-            "source_path": support.display().to_string(),
-            "overwrite": true,
-            "confirmed_paths": ["skills/foo-agy/scripts/run.sh"]
-        })),
-    )
-    .await
-    .expect("rpc");
+    let imported = confirm_import(&mut ws, 10, &support, "skills/foo-agy/scripts/run.sh")
+        .await
+        .expect("confirm support file import");
     assert_eq!(
         imported["result"]["store_path"],
         "skills/foo-agy/scripts/run.sh"
@@ -2954,6 +4436,151 @@ async fn config_import_file_reimports_a_generated_skill_support_file_without_nes
     );
     zaino_config::load_store(harness.paths.store_root()).expect("store still loads");
 
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_adopt_accepts_a_skill_support_file_over_the_store_file_limit() {
+    fn write_skill(store: &Path, name: &str, files: &[(&str, &[u8])]) {
+        let dir = store.join("skills").join(name);
+        for (relative, bytes) in files {
+            let path = dir.join(relative);
+            std::fs::create_dir_all(path.parent().expect("skill file parent"))
+                .expect("create skill directory");
+            std::fs::write(path, bytes).expect("write skill file");
+        }
+    }
+
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    let big_support = vec![b'A'; 2 * 1024 * 1024];
+    let foo_skill = b"---\nname: foo\n---\n\n# Foo\n";
+    let bar_skill = b"---\nname: bar\n---\n\n# Bar\n";
+    write_skill(
+        &store,
+        "foo",
+        &[
+            ("SKILL.md", foo_skill),
+            ("references/big.bin", &big_support),
+        ],
+    );
+    write_skill(
+        &store,
+        "bar",
+        &[("SKILL.md", bar_skill), ("references/small.bin", b"small")],
+    );
+
+    let machine = MachineName::new("ws-test").expect("machine");
+    zaino_daemon::run_generate_with_options(
+        &harness.paths,
+        &machine,
+        &zaino_daemon::GenerateOptions {
+            overwrite: Vec::new(),
+            role: None,
+        },
+    )
+    .expect("generate skills");
+
+    let native_foo = harness.tmp.path().join(".claude/skills/foo/SKILL.md");
+    let mut edited_foo = std::fs::read_to_string(&native_foo).expect("read native foo");
+    edited_foo.push_str("\nAdopted through RPC.\n");
+    std::fs::write(&native_foo, edited_foo).expect("edit native foo");
+
+    let adopted = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_foo.display().to_string(),
+            "store_path": "skills/foo/SKILL.md"
+        })),
+    )
+    .await
+    .expect("adopt foo");
+    assert!(adopted.get("error").is_none(), "adopt failed: {adopted}");
+    let store_foo =
+        std::fs::read_to_string(store.join("skills/foo/SKILL.md")).expect("read Store foo");
+    assert!(
+        store_foo.contains("Adopted through RPC."),
+        "adopted body missing: {store_foo}"
+    );
+    assert_eq!(
+        std::fs::read(store.join("skills/foo/references/big.bin")).expect("read support"),
+        big_support,
+        "adopt must not rewrite an unchanged support file"
+    );
+
+    // The CLI single-file path does not copy the skill directory; the RPC result must match it.
+    let clean = TestHarness::start().await.expect("start clean harness");
+    let clean_store = clean.paths.store_root().as_path().to_path_buf();
+    write_skill(
+        &clean_store,
+        "foo",
+        &[
+            ("SKILL.md", foo_skill),
+            ("references/big.bin", &big_support),
+        ],
+    );
+    zaino_daemon::run_generate_with_options(
+        &clean.paths,
+        &machine,
+        &zaino_daemon::GenerateOptions {
+            overwrite: Vec::new(),
+            role: None,
+        },
+    )
+    .expect("generate clean skill");
+    let clean_native = clean.tmp.path().join(".claude/skills/foo/SKILL.md");
+    let mut clean_edit = std::fs::read_to_string(&clean_native).expect("read clean native");
+    clean_edit.push_str("\nAdopted through RPC.\n");
+    std::fs::write(&clean_native, clean_edit).expect("edit clean native");
+    let mut prompter = zaino_daemon::NonInteractiveSecretPrompter;
+    zaino_daemon::import_path(&clean.paths, &clean_native, &mut prompter).expect("CLI import");
+    let clean_foo = std::fs::read_to_string(clean_store.join("skills/foo/SKILL.md"))
+        .expect("read clean Store foo");
+    assert_eq!(
+        store_foo, clean_foo,
+        "RPC adopt must produce the same Store bytes as the CLI path"
+    );
+
+    // A support file above the package per-file limit is still refused.
+    let bar_support = store.join("skills/bar/references/small.bin");
+    let oversized = vec![b'B'; 5 * 1024 * 1024 + 1];
+    std::fs::write(&bar_support, &oversized).expect("write oversized support");
+    let store_bar_before =
+        std::fs::read_to_string(store.join("skills/bar/SKILL.md")).expect("read Store bar");
+    let native_bar = harness.tmp.path().join(".claude/skills/bar/SKILL.md");
+    let mut edited_bar = std::fs::read_to_string(&native_bar).expect("read native bar");
+    edited_bar.push_str("\nAdopted through RPC.\n");
+    std::fs::write(&native_bar, edited_bar).expect("edit native bar");
+    let refused = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_bar.display().to_string(),
+            "store_path": "skills/bar/SKILL.md"
+        })),
+    )
+    .await
+    .expect("adopt bar");
+    assert!(
+        refused.get("error").is_some(),
+        "oversized support file must be refused: {refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(store.join("skills/bar/SKILL.md")).expect("Store bar after"),
+        store_bar_before
+    );
+    assert_eq!(
+        std::fs::read(&bar_support).expect("oversized support after"),
+        oversized
+    );
+
+    clean.handle.shutdown().await;
     harness.handle.shutdown().await;
 }
 

@@ -138,6 +138,9 @@ fn mid_run_write_failure_saves_partial_manifest_for_written_files() {
         .output()
         .expect("run generate with blocked path");
     assert!(!out.status.success(), "blocked path must fail generate");
+    let diagnostic = stderr_text(&out);
+    assert!(diagnostic.contains("written files: ["), "{diagnostic}");
+    assert!(diagnostic.contains("01-ok.md"), "{diagnostic}");
     assert_eq!(
         fs::read_to_string(&claude_ok).expect("01-ok written"),
         "# OK\n"
@@ -159,6 +162,10 @@ fn mid_run_write_failure_saves_partial_manifest_for_written_files() {
         Some(sha256_hex(b"# OK\n").as_str())
     );
     assert!(!manifest.entries.contains_key(&claude_blocked));
+    assert_eq!(
+        fs::read(claude_blocked.join("blocker.txt")).expect("read obstruction"),
+        b"keep"
+    );
 }
 
 pub(super) fn collect_temp_artifacts(dir: &Path, found: &mut Vec<std::path::PathBuf>) {

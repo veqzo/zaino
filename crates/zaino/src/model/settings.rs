@@ -282,6 +282,8 @@ pub(crate) enum SaveStart {
 /// Result of finishing a per-device Client settings save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SaveFinish {
+    /// This completion does not belong to the active write.
+    Stale,
     /// Start the queued save next.
     StartNext {
         /// Generation of the queued save.
@@ -303,7 +305,7 @@ pub(crate) enum SaveFinish {
 pub(crate) struct ClientSaveQueue {
     debounce: u64,
     sequence: u64,
-    in_flight: bool,
+    in_flight: Option<u64>,
     queued_path: Option<PathBuf>,
 }
 
@@ -322,11 +324,11 @@ impl ClientSaveQueue {
     /// Requests a save, queueing it when another save is in flight.
     pub fn request(&mut self, path: PathBuf) -> SaveStart {
         self.sequence = self.sequence.wrapping_add(1);
-        if self.in_flight {
+        if self.in_flight.is_some() {
             self.queued_path = Some(path);
             return SaveStart::Queued;
         }
-        self.in_flight = true;
+        self.in_flight = Some(self.sequence);
         SaveStart::Start {
             generation: self.sequence,
             path,
@@ -335,11 +337,14 @@ impl ClientSaveQueue {
 
     /// Marks a save finished and reports whether the queued save should start.
     pub fn finish(&mut self, generation: u64) -> SaveFinish {
-        self.in_flight = false;
+        if self.in_flight != Some(generation) {
+            return SaveFinish::Stale;
+        }
+        self.in_flight = None;
         let superseded = generation != self.sequence;
         if let Some(path) = self.queued_path.take() {
             self.sequence = self.sequence.wrapping_add(1);
-            self.in_flight = true;
+            self.in_flight = Some(self.sequence);
             SaveFinish::StartNext {
                 generation: self.sequence,
                 path,
@@ -1027,12 +1032,18 @@ mod tests {
     #[test]
     fn client_save_queue_serializes_in_flight_queued_and_debounced_saves() {
         let mut queue = super::ClientSaveQueue::default();
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        model.set_editor_preset(EditorPreset::Custom);
+        model.clear_text(super::SettingsField::CustomTemplate);
+        model.append_text(super::SettingsField::CustomTemplate, "first");
+        let first = model.client_settings().clone();
         let first_debounce = queue.next_debounce();
         let second_debounce = queue.next_debounce();
         assert!(!queue.is_current_debounce(first_debounce));
         assert!(queue.is_current_debounce(second_debounce));
 
-        let path = std::path::PathBuf::from("/tmp/client-settings.json");
         assert_eq!(
             queue.request(path.clone()),
             super::SaveStart::Start {
@@ -1040,7 +1051,9 @@ mod tests {
                 path: path.clone()
             }
         );
+        model.append_text(super::SettingsField::CustomTemplate, "-queued");
         assert_eq!(queue.request(path.clone()), super::SaveStart::Queued);
+        first.save_to_path(&path).expect("first write");
 
         assert_eq!(
             queue.finish(1),
@@ -1050,8 +1063,28 @@ mod tests {
                 superseded: true
             }
         );
+        let second = model.client_settings().clone();
+        model.append_text(super::SettingsField::CustomTemplate, "-final");
+        let final_debounce = queue.next_debounce();
+        assert!(queue.is_current_debounce(final_debounce));
+        assert_eq!(queue.finish(1), super::SaveFinish::Stale);
+        assert_eq!(
+            queue.request(path.clone()),
+            super::SaveStart::Queued,
+            "stale completion released the active writer"
+        );
+        second.save_to_path(&path).expect("second write");
         assert_eq!(
             queue.finish(3),
+            super::SaveFinish::StartNext {
+                generation: 5,
+                path: path.clone(),
+                superseded: true
+            }
+        );
+        model.append_text(super::SettingsField::CustomTemplate, "-final");
+        assert_eq!(
+            queue.finish(5),
             super::SaveFinish::Idle { superseded: false }
         );
     }

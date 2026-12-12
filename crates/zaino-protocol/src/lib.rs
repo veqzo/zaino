@@ -38,7 +38,85 @@ pub use methods::{
 };
 
 /// Current integer wire protocol version negotiated during `initialize`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// A Store-relative wire path with unambiguous, slash-separated components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreRelativePath<'a>(&'a str);
+
+impl<'a> StoreRelativePath<'a> {
+    /// Validates portable Store path syntax. Callers must also check filesystem links.
+    #[must_use]
+    pub fn parse(raw: &'a str) -> Option<Self> {
+        if raw.starts_with('-') || raw.split('/').any(disallowed_store_component) {
+            return None;
+        }
+        Some(Self(raw))
+    }
+
+    /// Returns the validated path in wire format.
+    #[must_use]
+    pub const fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+fn disallowed_store_component(component: &str) -> bool {
+    if component.is_empty()
+        || component.ends_with(['.', ' '])
+        || component.contains(['\\', ':', '\0'])
+        || is_git_alias_component(component)
+    {
+        return true;
+    }
+    let stem = component.split('.').next().unwrap_or_default().trim_end();
+    let stem = stem.to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].into_iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    })
+}
+
+/// Returns true when `component` spells the Git metadata directory through a
+/// case, trailing dot or space, or Unicode alias recognised by NTFS or HFS+.
+///
+/// `.git` variants such as `.g\u{200c}it` and `git~1` must never become Store
+/// paths because the filesystem can resolve them to the repository directory.
+#[must_use]
+pub fn is_git_alias_component(component: &str) -> bool {
+    let stripped: String = component
+        .chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{200C}'
+                    | '\u{200D}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{206A}'..='\u{206F}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect();
+    let trimmed = stripped.trim_end_matches([' ', '.']);
+    if trimmed.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    let Some((prefix, suffix)) = trimmed.split_at_checked(4) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case("git~")
+        && !suffix.is_empty()
+        && suffix.bytes().all(|byte| byte.is_ascii_digit())
+}
 
 /// Integer protocol version wrapper exchanged between the Client and Daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

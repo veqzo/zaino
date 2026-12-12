@@ -335,6 +335,7 @@ impl EffectiveConfigView {
                 store_path: None,
                 overwrite: false,
                 confirmed_paths: Vec::new(),
+                confirmed_preview: None,
             },
             cx,
         );
@@ -373,12 +374,13 @@ impl EffectiveConfigView {
                         view.compute(cx);
                     }
                     Ok(Err(err)) => {
-                        if let Some((kind, store_paths)) = import_confirmation(&err) {
+                        if let Some((kind, store_paths, preview)) = import_confirmation(&err) {
                             if !view.model.fail_import_confirmation(
                                 generation,
                                 source_path.clone(),
                                 store_paths,
                                 kind,
+                                preview,
                             ) {
                                 tracing::debug!(generation, "ignored stale import confirmation");
                             }
@@ -1362,7 +1364,9 @@ fn harness_icon(harness: HarnessKind) -> IconName {
     }
 }
 
-fn import_confirmation(error: &DaemonClientError) -> Option<(ImportConfirmationKind, Vec<String>)> {
+fn import_confirmation(
+    error: &DaemonClientError,
+) -> Option<(ImportConfirmationKind, Vec<String>, String)> {
     let DaemonClientError::Rpc {
         data: Some(data), ..
     } = error
@@ -1370,12 +1374,22 @@ fn import_confirmation(error: &DaemonClientError) -> Option<(ImportConfirmationK
         return None;
     };
     match serde_json::from_value::<ImportFileErrorData>(data.clone()) {
-        Ok(ImportFileErrorData::DestinationExists { store_paths }) => {
-            Some((ImportConfirmationKind::DestinationExists, store_paths))
-        }
-        Ok(ImportFileErrorData::UnconfirmedChanges { store_paths }) => {
-            Some((ImportConfirmationKind::UnconfirmedChanges, store_paths))
-        }
+        Ok(ImportFileErrorData::DestinationExists {
+            store_paths,
+            preview,
+        }) => Some((
+            ImportConfirmationKind::DestinationExists,
+            store_paths,
+            preview,
+        )),
+        Ok(ImportFileErrorData::UnconfirmedChanges {
+            store_paths,
+            preview,
+        }) => Some((
+            ImportConfirmationKind::UnconfirmedChanges,
+            store_paths,
+            preview,
+        )),
         Err(err) => {
             tracing::warn!(error = %err, "unrecognized import error data");
             None
@@ -1552,6 +1566,7 @@ mod tests {
     fn unconfirmed_changes_reopens_the_inline_confirmation() {
         let data = serde_json::to_value(ImportFileErrorData::UnconfirmedChanges {
             store_paths: vec!["mcp/second.toml".to_owned()],
+            preview: "preview-id".to_owned(),
         })
         .expect("serialize import error");
         let error = DaemonClientError::Rpc {
@@ -1563,7 +1578,8 @@ mod tests {
             import_confirmation(&error),
             Some((
                 ImportConfirmationKind::UnconfirmedChanges,
-                vec!["mcp/second.toml".to_owned()]
+                vec!["mcp/second.toml".to_owned()],
+                "preview-id".to_owned(),
             ))
         );
     }
@@ -1572,6 +1588,7 @@ mod tests {
     fn destination_exists_uses_the_overwrite_confirmation() {
         let data = serde_json::to_value(ImportFileErrorData::DestinationExists {
             store_paths: vec!["settings.toml".to_owned()],
+            preview: "preview-id".to_owned(),
         })
         .expect("serialize import error");
         let error = DaemonClientError::Rpc {
@@ -1583,7 +1600,8 @@ mod tests {
             import_confirmation(&error),
             Some((
                 ImportConfirmationKind::DestinationExists,
-                vec!["settings.toml".to_owned()]
+                vec!["settings.toml".to_owned()],
+                "preview-id".to_owned(),
             ))
         );
     }

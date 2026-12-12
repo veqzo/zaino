@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use syn::visit::{self, Visit};
 use toml::Value;
 
 const MARKERS: [&str; 3] = [
@@ -91,8 +92,13 @@ fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
                         .get("package")
                         .and_then(Value::as_str)
                         .unwrap_or(key);
+                    // A crate may depend on itself only as a dev-dependency, to enable
+                    // test-only features for its integration tests.
+                    let is_self_dev_dependency = kind == "dev-dependencies" && package == name;
                     assert!(
-                        !names.contains(&package) || allowed.contains(&package),
+                        !names.contains(&package)
+                            || is_self_dev_dependency
+                            || allowed.contains(&package),
                         "{name}: {kind} may not include workspace member {package}"
                     );
                     assert!(
@@ -178,6 +184,224 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+// Scan the GPUI modules for direct calls and imports. Callback targets in other modules
+// and macro expansions are outside this syntax check.
+#[derive(Default)]
+struct GpuiBlockingCalls {
+    violations: Vec<String>,
+}
+
+impl GpuiBlockingCalls {
+    fn check(&mut self, segments: &[String]) {
+        let names = segments.iter().map(String::as_str).collect::<Vec<_>>();
+        if matches!(
+            names.as_slice(),
+            ["std", "fs", ..]
+                | ["std", "process"]
+                | ["std", "process", "Command" | "Child" | "*", ..]
+                | ["std", "thread", "sleep"]
+                | ["pulldown_cmark" | "serde_yaml" | "serde_yaml_ng"]
+                | ["pulldown_cmark", "Parser" | "*", ..]
+                | [
+                    "serde_yaml" | "serde_yaml_ng",
+                    "from_str" | "from_slice" | "from_reader" | "Deserializer" | "*",
+                    ..
+                ]
+        ) {
+            self.violations.push(segments.join("::"));
+        }
+    }
+
+    fn check_import(&mut self, tree: &syn::UseTree, segments: &mut Vec<String>) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                segments.push(path.ident.to_string());
+                self.check_import(&path.tree, segments);
+                segments.pop();
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.check_import(item, segments);
+                }
+            }
+            leaf => {
+                let name = match leaf {
+                    syn::UseTree::Name(name) => name.ident.to_string(),
+                    syn::UseTree::Rename(rename) => rename.ident.to_string(),
+                    syn::UseTree::Glob(_) => "*".to_owned(),
+                    _ => unreachable!("path and group handled above"),
+                };
+                let adds_segment = name != "self";
+                if adds_segment {
+                    segments.push(name);
+                }
+                self.check(segments);
+                if adds_segment {
+                    segments.pop();
+                }
+            }
+        }
+    }
+}
+
+fn path_segments(path: &syn::Path) -> Vec<String> {
+    path.segments
+        .iter()
+        .map(|part| part.ident.to_string())
+        .collect()
+}
+
+impl<'ast> Visit<'ast> for GpuiBlockingCalls {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        let test_only = item.attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<syn::Ident>()
+                    .is_ok_and(|arg| arg == "test")
+        });
+        if !test_only {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        self.check_import(&item.tree, &mut Vec::new());
+    }
+
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        self.check(&path_segments(&expr.path));
+        visit::visit_expr_path(self, expr);
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(function) = call.func.as_ref()
+            && path_segments(&function.path) == ["tokio", "task", "spawn_blocking"]
+            && matches!(call.args.first(), Some(syn::Expr::Closure(_)))
+        {
+            return;
+        }
+        visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if call.method == "background_spawn"
+            && matches!(call.args.first(), Some(syn::Expr::Async(_)))
+        {
+            self.visit_expr(&call.receiver);
+            return;
+        }
+        if matches!(
+            call.method.to_string().as_str(),
+            "canonicalize"
+                | "metadata"
+                | "read_dir"
+                | "read_link"
+                | "symlink_metadata"
+                | "try_exists"
+                | "exists"
+                | "is_file"
+                | "is_dir"
+        ) {
+            self.violations.push(format!(".{}()", call.method));
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+}
+
+fn gpui_blocking_calls(src: &str) -> syn::Result<Vec<String>> {
+    let mut check = GpuiBlockingCalls::default();
+    check.visit_file(&syn::parse_file(src)?);
+    Ok(check.violations)
+}
+
+#[test]
+fn gpui_modules_dispatch_blocking_work_off_thread() -> anyhow::Result<()> {
+    let ui = workspace_root().join("crates/zaino/src/ui");
+    let mut files = vec![ui.with_extension("rs")];
+    collect_rs_files(&ui, &mut files).expect("walk GPUI modules");
+    files.sort();
+    let mut violations = Vec::new();
+    for path in files {
+        let src = fs::read_to_string(&path).expect("read GPUI module");
+        let calls = gpui_blocking_calls(&src)
+            .map_err(|err| anyhow::anyhow!("parse {}: {err}", path.display()))?;
+        violations.extend(
+            calls
+                .into_iter()
+                .map(|call| format!("{}: {call}", path.display())),
+        );
+    }
+    assert!(
+        violations.is_empty(),
+        "blocking GPUI calls:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn gpui_check_rejects_direct_work_and_accepts_off_thread_work() {
+    let direct = r#"
+        use std::{process::Command as LocalCommand, path::Path};
+        fn update() {
+            let _ = std::fs
+                ::read("settings.json");
+            let _ = LocalCommand::new("editor");
+            let _ = pulldown_cmark::Parser::new("notes");
+            let _ = serde_yaml_ng::from_str::<String>("yaml");
+            let _ = Path::new("settings.json").exists();
+            cx.spawn(async move { std::fs::read("also on GPUI") });
+            tokio::task::spawn_blocking(build_task(std::fs::read("eager")));
+        }
+    "#;
+    assert_eq!(
+        gpui_blocking_calls(direct).expect("parse blocking fixture"),
+        [
+            "std::process::Command",
+            "std::fs::read",
+            "pulldown_cmark::Parser::new",
+            "serde_yaml_ng::from_str",
+            ".exists()",
+            "std::fs::read",
+            "std::fs::read",
+        ]
+    );
+    let off_thread = r#"
+        fn update() {
+            // std::fs::read("comment only");
+            let _ = "std::fs::read";
+            tokio::task::spawn_blocking(move || std::fs::read("settings.json"));
+            cx.background_spawn(async move {
+                use std::process::Command;
+                Command::new("editor").output()
+            });
+        }
+    "#;
+    assert_eq!(
+        gpui_blocking_calls(off_thread).expect("parse off-thread fixture"),
+        Vec::<String>::new()
+    );
+
+    let test_only = r#"
+        #[cfg(test)]
+        mod tests {
+            fn make_fixture() {
+                let _ = std::fs::write("fixture.json", "{}");
+            }
+        }
+    "#;
+    let production = test_only.replace("#[cfg(test)]", "#[cfg(not(test))]");
+    assert_eq!(
+        gpui_blocking_calls(&production).expect("parse production module fixture"),
+        ["std::fs::write"]
+    );
+    assert_eq!(
+        gpui_blocking_calls(test_only).expect("parse test module fixture"),
+        Vec::<String>::new(),
+        "blocking calls in test-only modules are allowed"
+    );
 }
 
 #[test]

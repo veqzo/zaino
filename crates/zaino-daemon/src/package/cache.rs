@@ -1,11 +1,12 @@
 //! Upstream git cache, skill discovery, and license resolution for Skill packages.
 
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use zaino_config::{detect_license_name, has_embedded_repo_credentials};
+use zaino_config::{detect_license_name, has_embedded_repo_credentials, read_bounded};
+use zaino_protocol::is_git_alias_component;
 
 use super::PackageError;
 use crate::git::{
@@ -14,9 +15,9 @@ use crate::git::{
 };
 
 /// Largest single file accepted from an upstream package.
-const MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
+pub(crate) const MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
 /// Largest total tree accepted for one package read.
-const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
 /// Largest number of files accepted for one package read.
 const MAX_FILE_COUNT: usize = 2000;
 
@@ -328,27 +329,6 @@ fn validate_tree_path(path: &str) -> Result<(), PackageError> {
     Ok(())
 }
 
-/// Rejects `.git` spellings that NTFS and HFS+ alias to the repository directory.
-fn is_git_alias_component(part: &str) -> bool {
-    let stripped: String = part
-        .chars()
-        .filter(|c| {
-            !matches!(
-                *c,
-                '\u{200C}'
-                    | '\u{200D}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{206A}'..='\u{206F}'
-                    | '\u{FEFF}'
-            )
-        })
-        .collect();
-    let trimmed = stripped.trim_end_matches([' ', '.']);
-    trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case("git~1")
-}
-
 /// Reads all files inside `upstream_path` at `commit` from the cache git object database.
 pub(super) fn read_tree_files(
     cache_dir: &Path,
@@ -453,10 +433,14 @@ fn read_tree(
             });
         };
         check_blob_size(rel_str, size, limits)?;
-        total_bytes = check_total_size(total_bytes, size, limits)?;
+        check_total_size(total_bytes, size, limits)?;
         check_file_count(read.files.len(), limits)?;
 
         let blob = run_git(Some(cache_dir), ["cat-file", "blob", blob_sha])?;
+        // The size in ls-tree belongs to the same immutable Git object.
+        let actual = blob.stdout.len() as u64;
+        check_blob_size(rel_str, actual, limits)?;
+        total_bytes = check_total_size(total_bytes, actual, limits)?;
         read.files.insert(PathBuf::from(rel_str), blob.stdout);
     }
 
@@ -499,6 +483,68 @@ fn check_file_count(count: usize, limits: PackageLimits) -> Result<(), PackageEr
         });
     }
     Ok(())
+}
+
+fn read_package_file(
+    path: &Path,
+    relative: &str,
+    total: u64,
+    limits: PackageLimits,
+) -> Result<Vec<u8>, PackageError> {
+    let file = std::fs::File::open(path).map_err(|source| PackageError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    read_package_stream(path, file, relative, total, limits)
+}
+
+fn read_package_stream(
+    path: &Path,
+    reader: impl Read,
+    relative: &str,
+    total: u64,
+    limits: PackageLimits,
+) -> Result<Vec<u8>, PackageError> {
+    let remaining = limits.total_bytes - total;
+    let limit = limits.blob_bytes.min(remaining);
+    read_bounded(reader, limit)
+        .map_err(|source| PackageError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .ok_or_else(|| {
+            // A mutable file can differ from its metadata. Report the first byte
+            // that crossed the active limit without reading the rest.
+            if remaining < limits.blob_bytes {
+                PackageError::PackageTooLarge {
+                    size: limits.total_bytes + 1,
+                    limit: limits.total_bytes,
+                }
+            } else {
+                PackageError::BlobTooLarge {
+                    path: relative.to_owned(),
+                    size: limits.blob_bytes + 1,
+                    limit: limits.blob_bytes,
+                }
+            }
+        })
+}
+
+/// Test-only hook for the aggregate package budget regression test.
+#[cfg(feature = "test-support")]
+pub(crate) fn probe_bounded_package_read(
+    reader: impl Read,
+    total: u64,
+    blob_bytes: u64,
+    total_bytes: u64,
+) -> Result<usize, PackageError> {
+    let limits = PackageLimits {
+        blob_bytes,
+        total_bytes,
+        file_count: usize::MAX,
+    };
+    read_package_stream(Path::new("<probe>"), reader, "probe.bin", total, limits)
+        .map(|bytes| bytes.len())
 }
 
 /// Discovers all directories containing `SKILL.md` inside `repo_dir`.
@@ -681,17 +727,7 @@ fn find_license_in_dir(dir: &Path) -> Result<Option<(String, Vec<u8>)>, PackageE
 
     for candidate in LICENSE_CANDIDATES {
         if let Some((actual_name, path)) = files.get(&candidate.to_ascii_lowercase()) {
-            let size = std::fs::metadata(path)
-                .map_err(|source| PackageError::Io {
-                    path: path.clone(),
-                    source,
-                })?
-                .len();
-            check_blob_size(actual_name.as_str(), size, PackageLimits::default())?;
-            let bytes = std::fs::read(path).map_err(|source| PackageError::Io {
-                path: path.clone(),
-                source,
-            })?;
+            let bytes = read_package_file(path, actual_name, 0, PackageLimits::default())?;
             return Ok(Some((actual_name.clone(), bytes)));
         }
     }
@@ -790,21 +826,11 @@ fn collect_dir_files(
             }
             collect_dir_files(root, &canon_path, allowed_roots, read, total_bytes)?;
         } else if file_type.is_file() {
-            let size = entry
-                .metadata()
-                .map_err(|source| PackageError::Io {
-                    path: path.clone(),
-                    source,
-                })?
-                .len();
             let rel_str = rel.to_string_lossy();
-            check_blob_size(&rel_str, size, PackageLimits::default())?;
-            *total_bytes = check_total_size(*total_bytes, size, PackageLimits::default())?;
-            check_file_count(read.files.len(), PackageLimits::default())?;
-            let bytes = std::fs::read(&path).map_err(|source| PackageError::Io {
-                path: path.clone(),
-                source,
-            })?;
+            let limits = PackageLimits::default();
+            check_file_count(read.files.len(), limits)?;
+            let bytes = read_package_file(&path, &rel_str, *total_bytes, limits)?;
+            *total_bytes += bytes.len() as u64;
             read.files.insert(rel, bytes);
         }
     }

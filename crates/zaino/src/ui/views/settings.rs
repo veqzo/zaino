@@ -16,7 +16,7 @@ use crate::daemon_client::DaemonClient;
 use crate::editor;
 use crate::model::{
     ClientSaveQueue, ClientSettings, EditorPreset, SaveFinish, SaveStart, SettingsField,
-    SettingsViewModel, client_settings_path,
+    SettingsViewModel,
 };
 use crate::theme::{colors, layout};
 use crate::ui::text_input::{select_all, take_selection, text_from_key_down};
@@ -92,8 +92,7 @@ pub(crate) struct SettingsPage {
 
 impl SettingsPage {
     /// Creates the Settings page and loads per-device Client settings off the UI thread.
-    pub fn new(rt: Arc<Runtime>, cx: &mut Context<Self>) -> Self {
-        let settings_path = client_settings_path().ok();
+    pub fn new(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut page = Self {
             rt,
             model: SettingsViewModel::new(ClientSettings::default()),
@@ -204,6 +203,7 @@ impl SettingsPage {
             };
             drop(this.update(cx, |page, cx| {
                 let (superseded, next) = match page.save_queue.finish(generation) {
+                    SaveFinish::Stale => return,
                     SaveFinish::Idle { superseded } => (superseded, None),
                     SaveFinish::StartNext {
                         generation,
@@ -526,5 +526,78 @@ impl SettingsPage {
             self.schedule_client_save(cx);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use gpui::{AppContext as _, TestAppContext};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::model::settings::CLIENT_SETTINGS_FILE;
+
+    #[gpui::test]
+    async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppContext) {
+        tokio::task::yield_now().await;
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime"),
+        );
+        let tmp = TempDir::new().expect("temp dir");
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        let page = app.update(|cx| {
+            cx.new(|cx| SettingsPage {
+                rt: rt.clone(),
+                model: SettingsViewModel::new(ClientSettings::default()),
+                focus: SettingsFocus::new(cx),
+                client: None,
+                settings_path: Some(path.clone()),
+                client_settings_writable: true,
+                busy: false,
+                save_queue: ClientSaveQueue::default(),
+            })
+        });
+
+        app.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.model.set_editor_preset(EditorPreset::Custom);
+                page.model.clear_text(SettingsField::CustomTemplate);
+                page.model
+                    .append_text(SettingsField::CustomTemplate, "first");
+                page.persist_client_settings(cx);
+            });
+        });
+
+        // The second request is queued while the first write is in flight. Only
+        // the real save completion callback can start it.
+        app.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.model
+                    .append_text(SettingsField::CustomTemplate, "-queued");
+                page.persist_client_settings(cx);
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            });
+            app.run_until_parked();
+            if ClientSettings::load_from_path(&path)
+                .is_ok_and(|settings| settings.custom_local_template == "first-queued")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the queued Client settings write never ran"
+            );
+        }
     }
 }

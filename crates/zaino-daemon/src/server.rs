@@ -102,7 +102,7 @@ pub struct ServeConfig {
 pub struct ServeHandle {
     /// Actual bound socket address (useful when binding to port `0`).
     pub local_addr: SocketAddr,
-    /// Path to the `0600` authentication token file.
+    /// Path to the user-only authentication token file.
     pub token_path: PathBuf,
     /// Cancellation token that stops the server when cancelled.
     pub shutdown: CancellationToken,
@@ -311,14 +311,20 @@ async fn handle_connection(
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut notif_rx = state.notifications.subscribe();
     let mut initialized = false;
+    let mut pending = None;
 
-    loop {
+    'connection: loop {
         tokio::select! {
             () = shutdown.cancelled() => {
                 drop(ws_tx.send(Message::Close(None)).await);
                 break;
             }
-            maybe_msg = ws_rx.next() => {
+            maybe_msg = async {
+                match pending.take() {
+                    Some(msg) => Some(Ok(msg)),
+                    None => ws_rx.next().await,
+                }
+            } => {
                 let Some(msg_res) = maybe_msg else { break };
                 let msg = match msg_res {
                     Ok(m) => m,
@@ -330,12 +336,69 @@ async fn handle_connection(
 
                 match msg {
                     Message::Text(text) => {
-                        let resp_opt = tokio::select! {
-                            () = shutdown.cancelled() => {
-                                drop(ws_tx.send(Message::Close(None)).await);
-                                break;
+                        let cancellation = shutdown.child_token();
+                        let request = process_text_frame(&state, &mut initialized, text.as_ref(), cancellation.clone());
+                        tokio::pin!(request);
+                        let resp_opt = loop {
+                            tokio::select! {
+                                () = shutdown.cancelled() => {
+                                    drop(ws_tx.send(Message::Close(None)).await);
+                                    break 'connection;
+                                }
+                                resp = &mut request => break resp,
+                                next = ws_rx.next() => match next {
+                                    Some(Ok(Message::Close(_))) => {
+                                        cancellation.cancel();
+                                        drop(ws_tx.flush().await);
+                                        // A disconnected client cannot interrupt Store mutations.
+                                        tokio::select! {
+                                            () = shutdown.cancelled() => {}
+                                            _ = &mut request => {}
+                                        }
+                                        break 'connection;
+                                    }
+                                    Some(Ok(Message::Ping(payload))) => {
+                                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                                            cancellation.cancel();
+                                            tokio::select! {
+                                                () = shutdown.cancelled() => {}
+                                                _ = &mut request => {}
+                                            }
+                                            break 'connection;
+                                        }
+                                    }
+                                    Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
+                                    Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+                                        // Keep the response order for pipelined requests. Only
+                                        // buffer one extra frame while the current request runs,
+                                        // but keep reading so a close or EOF still cancels it.
+                                        if pending.is_none() {
+                                            pending = Some(msg);
+                                        } else {
+                                            tracing::debug!(
+                                                "dropping pipelined frame beyond the one-frame buffer"
+                                            );
+                                        }
+                                    }
+                                    Some(Err(err)) => {
+                                        tracing::debug!(?err, "WebSocket read error");
+                                        cancellation.cancel();
+                                        tokio::select! {
+                                            () = shutdown.cancelled() => {}
+                                            _ = &mut request => {}
+                                        }
+                                        break 'connection;
+                                    }
+                                    None => {
+                                        cancellation.cancel();
+                                        tokio::select! {
+                                            () = shutdown.cancelled() => {}
+                                            _ = &mut request => {}
+                                        }
+                                        break 'connection;
+                                    }
+                                },
                             }
-                            resp = process_text_frame(&state, &mut initialized, text.as_ref()) => resp,
                         };
                         if let Some(resp) = resp_opt
                             && let Ok(encoded) = serde_json::to_string(&resp)
@@ -391,6 +454,7 @@ async fn process_text_frame(
     state: &ServerState,
     initialized: &mut bool,
     raw: &str,
+    cancellation: CancellationToken,
 ) -> Option<JsonRpcResponse> {
     if raw.len() > MAX_FRAME_SIZE_BYTES {
         return Some(JsonRpcResponse::err(
@@ -437,5 +501,5 @@ async fn process_text_frame(
         }
     };
 
-    dispatch_request(state, initialized, req).await
+    dispatch_request(state, initialized, req, cancellation).await
 }

@@ -13,9 +13,109 @@ use zaino_daemon::{
 };
 use zaino_harness::Harness;
 
+// Exercise the Daemon's real Windows spawn path with a failing assignment
+// without adding a test option to the Daemon's runtime configuration.
+#[cfg(windows)]
+#[path = "../../src/git/windows_job.rs"]
+mod windows_job;
+
 struct FakeMcpProber {
     calls: AtomicUsize,
     responses: BTreeMap<String, Result<usize, String>>,
+}
+
+// Invoked as an MCP executable by the WebSocket lifecycle test. The parent
+// keeps its child's stdin open and waits for it. The child blocks on that pipe.
+#[test]
+#[ignore = "#122 subprocess fixture for probe lifecycle"]
+fn pipe_wait_fixture() -> anyhow::Result<()> {
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+
+    let address = std::env::var("ZAINO_TEST_PIPE_MONITOR")?;
+    let mut monitor = std::net::TcpStream::connect(&address)?;
+    if std::env::var_os("ZAINO_TEST_PIPE_CHILD").is_some() {
+        writeln!(monitor, "child {}", std::process::id())?;
+        if let Err(err) = std::io::stdin().read_exact(&mut [0]) {
+            if err.kind() != std::io::ErrorKind::UnexpectedEof {
+                return Err(err.into());
+            }
+            // A leader-only kill closes stdin. Keep waiting for the test so
+            // that EOF cannot hide a descendant that escaped containment.
+            drop(monitor.read_exact(&mut [0]));
+        }
+    } else {
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", "status::pipe_wait_fixture"])
+            .env("ZAINO_TEST_PIPE_CHILD", "1")
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let input = child.stdin.take();
+        writeln!(monitor, "parent {}", std::process::id())?;
+        if std::env::var("ZAINO_TEST_PIPE_STOP").as_deref() == Ok("StartupFailure") {
+            monitor.read_exact(&mut [0])?;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(
+                stdout,
+                r#"{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"fixture startup failed"}}}}"#
+            )?;
+            stdout.flush()?;
+        }
+        let status = child.wait()?;
+        drop(input);
+        anyhow::ensure!(status.success(), "fixture child: {status}");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn project_probe_fails_when_windows_job_assignment_is_denied() -> anyhow::Result<()> {
+    let monitor = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["--ignored", "--exact", "status::pipe_wait_fixture"])
+        .env("ZAINO_TEST_PIPE_MONITOR", monitor.local_addr()?.to_string());
+    let mut info = win32job::ExtendedLimitInfo::new();
+    info.limit_kill_on_job_close();
+    let job = win32job::Job::create_with_limit_info(&info)?;
+
+    let mut pid = None;
+    let result = windows_job::spawn(&mut cmd, job, |job, child| {
+        pid = Some(child.id());
+        // Ask Windows to assign an invalid process handle. The real child
+        // remains suspended and outside the job.
+        job.assign_process(0)
+    });
+    let err = result.expect_err("failed assignment must fail the spawn");
+    // win32job can return ERROR_INVALID_HANDLE in its HRESULT form.
+    let cause = std::io::Error::from_raw_os_error(6).to_string();
+    let (message, _) = cause.rsplit_once(" (os error ").expect("Win32 error text");
+    assert!(err.to_string().contains("failed to assign child"), "{err}");
+    assert!(err.to_string().contains(message), "{err}");
+
+    let pid = pid.expect("a suspended probe was created");
+    monitor.set_nonblocking(true)?;
+    assert_eq!(
+        monitor
+            .accept()
+            .expect_err("suspended probe must never announce readiness")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let script = format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}");
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await??;
+    assert!(
+        status.success(),
+        "suspended probe {pid} survived failed assignment"
+    );
+    Ok(())
 }
 
 impl FakeMcpProber {
@@ -937,8 +1037,8 @@ fn cli_status_boundary_covers_default_role_project_leak_overrides_and_unreachabl
     assert!(role_stdout.contains("role:explorer instructions"));
 }
 
-#[test]
-fn project_mcp_servers_are_not_spawned_without_probe_flag() {
+#[tokio::test]
+async fn project_mcp_servers_are_not_spawned_without_probe_flag() -> anyhow::Result<()> {
     let tmp = TempDir::new().expect("temp dir");
     let init_out = daemon_cmd(&tmp)
         .args(["init", "--machine", "workstation"])
@@ -950,8 +1050,8 @@ fn project_mcp_servers_are_not_spawned_without_probe_flag() {
     fs::create_dir_all(&proj).expect("create workspace");
     let marker = tmp.path().join("project-mcp-ran");
     let (command, args) = probe_fixture_command(
-        r#"printf ran > "$ZAINO_TEST_MCP_OUTPUT""#,
-        "[IO.File]::WriteAllText($env:ZAINO_TEST_MCP_OUTPUT, 'ran')",
+        r#"printf 'ran\n' >> "$ZAINO_TEST_MCP_OUTPUT""#,
+        "[IO.File]::AppendAllText($env:ZAINO_TEST_MCP_OUTPUT, \"ran`n\")",
     );
     let mcp = serde_json::json!({
         "mcpServers": {
@@ -988,10 +1088,11 @@ fn project_mcp_servers_are_not_spawned_without_probe_flag() {
         .output()
         .expect("run status with flag");
     assert!(with_flag.status.success());
-    assert!(
-        marker.exists(),
-        "Project MCP command did not run with --probe-project-mcp"
-    );
+    assert_eq!(fs::read_to_string(&marker)?, "ran\n", "CLI launch count");
+    fs::remove_file(&marker)?;
+
+    super::websocket::assert_project_probe_opt_in(&proj, &marker).await?;
+    Ok(())
 }
 
 #[test]

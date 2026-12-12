@@ -29,7 +29,7 @@ fn daemon_cmd(tmp: &TempDir) -> Command {
 }
 
 #[expect(clippy::expect_used, reason = "integration test helper")]
-fn git_cmd(cwd: &Path, args: &[&str]) -> Output {
+pub(super) fn git_cmd(cwd: &Path, args: &[&str]) -> Output {
     let output = Command::new("git")
         .current_dir(cwd)
         .args(args)
@@ -50,7 +50,7 @@ fn git_cmd(cwd: &Path, args: &[&str]) -> Output {
 }
 
 #[expect(clippy::expect_used, reason = "integration test helper")]
-fn init_bare_remote(dir: &Path) {
+pub(super) fn init_bare_remote(dir: &Path) {
     let output = Command::new("git")
         .args(["init", "--bare", "-b", "main"])
         .arg(dir)

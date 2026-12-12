@@ -21,6 +21,7 @@ use crate::paths::DaemonPaths;
 use discovery::{discover_project_items, discover_unmanaged_items, managed_entry};
 use mcp_probe::McpSchemaCache;
 
+pub(crate) use mcp_probe::RequestMcpProber;
 pub use mcp_probe::{LiveMcpProber, McpProbeTarget, McpProber};
 
 /// Request parameters for evaluating Effective config.

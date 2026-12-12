@@ -1,7 +1,6 @@
 //! Skill packages shell actions and async plumbing (`DESIGN.md` §15.2).
 
 use std::future::Future;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +27,7 @@ impl ZainoShell {
             move |view_model, result| {
                 view_model.apply_load_result(generation, result);
             },
-            SkillPackagesViewModel::fail_load,
+            move |view_model| view_model.fail_load(generation),
         );
     }
 
@@ -370,13 +369,12 @@ impl ZainoShell {
         let future = async move {
             match client.daemon_status().await {
                 Ok(status) => {
-                    match crate::ui::store_file_path(Path::new(&status.store_root), &fetch_file) {
-                        Some(path) => {
-                            crate::editor::launch(&template, &path.to_string_lossy(), None, None)
-                                .map_err(|err| err.to_string())
-                        }
-                        None => Err("package file is not a Store-relative path".to_owned()),
-                    }
+                    crate::editor::launch_store_file(
+                        &template,
+                        status.store_root.into(),
+                        fetch_file,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             }
@@ -390,5 +388,176 @@ impl ZainoShell {
             SkillPackagesViewModel::fail_editor_launch,
         );
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext as _, TestAppContext};
+    use zaino_protocol::{DiscoveredSkillDto, PackagesChangedNotification, PackagesDiscoverResult};
+
+    use crate::assets::FontFamilies;
+    use crate::daemon_client::{
+        DaemonClient, DaemonClientError, DaemonNotification, MockDaemonClient,
+    };
+    use crate::model::NavRoute;
+    use crate::ui::views::SettingsPage;
+
+    #[gpui::test]
+    async fn package_rpc_completions_keep_the_edited_field_focused(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime"),
+        );
+        let mock = Arc::new(MockDaemonClient::new());
+        let init = mock.initialize().await.expect("mock initialization");
+        let window = app.add_window(|_, cx| {
+            let settings = cx.new(|cx| SettingsPage::new(rt.clone(), None, cx));
+            let fonts = FontFamilies {
+                ui: ".SystemUIFont".into(),
+                mono: ".SystemUIFont".into(),
+            };
+            let mut shell = ZainoShell::build(rt.clone(), fonts, settings, cx);
+            shell.state.route = NavRoute::SkillPackages;
+            shell.connection.mark_connected(init);
+            shell.client = Some(mock.clone());
+            shell.listen_for_daemon_notifications(cx);
+            shell
+        });
+        let update =
+            |app: &TestAppContext,
+             action: fn(&mut ZainoShell, &mut gpui::Window, &mut Context<ZainoShell>)| {
+                app.update(|cx| window.update(cx, action))
+                    .expect("update package window");
+            };
+        let assert_state = |app: &TestAppContext, discovering, loading, git_ref: &str| {
+            app.update(|cx| {
+                window.update(cx, |shell, window, _| {
+                    assert!(
+                        shell.packages_focus.dialog_ref.is_focused(window),
+                        "ref field lost focus"
+                    );
+                    assert!(!shell.packages_focus.dialog_repo.is_focused(window));
+                    let model = &shell.skill_packages;
+                    let dialog = model.add_dialog.as_ref().expect("dialog is open");
+                    assert_eq!(dialog.repo, "https://github.com/acme/plugins.git");
+                    assert_eq!(dialog.git_ref, git_ref);
+                    assert_eq!(
+                        matches!(dialog.phase, AddDialogPhase::Discovering),
+                        discovering
+                    );
+                    assert_eq!(model.is_loading(), loading);
+                    assert_eq!(model.is_busy(), discovering);
+                    assert!(!model.checking && !model.installing && !model.editor_launching);
+                    assert!(dialog.error.is_none());
+                })
+            })
+            .expect("inspect package window");
+        };
+        let run_rpc_tasks = |remaining| {
+            rt.block_on(async {
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                    if rt.metrics().num_alive_tasks() == remaining {
+                        return;
+                    }
+                }
+                assert_eq!(
+                    rt.metrics().num_alive_tasks(),
+                    remaining,
+                    "pending RPC tasks"
+                );
+            });
+        };
+
+        update(app, |shell, window, cx| {
+            shell.packages_open_dialog(window, cx);
+            shell.packages_insert_text(
+                DialogField::Repo,
+                "https://github.com/acme/plugins.git",
+                cx,
+            );
+        });
+        app.run_until_parked();
+        app.simulate_keystrokes(window.into(), "tab");
+        assert_state(app, false, false, "");
+
+        let old = mock.hold_packages_discover();
+        update(app, |shell, _, cx| shell.packages_discover(cx));
+        run_rpc_tasks(1);
+        assert_state(app, true, false, "");
+
+        let load = mock.hold_packages_list();
+        mock.emit_notification(DaemonNotification::PackagesChanged(
+            PackagesChangedNotification {
+                reason: "add".to_owned(),
+            },
+        ));
+        app.run_until_parked();
+        run_rpc_tasks(2);
+        assert_state(app, true, true, "");
+
+        update(app, |shell, _, cx| {
+            shell.packages_insert_text(DialogField::GitRef, "main", cx);
+        });
+        assert_state(app, false, true, "main");
+        let current = mock.hold_packages_discover();
+        update(app, |shell, _, cx| shell.packages_discover(cx));
+        run_rpc_tasks(3);
+        assert_state(app, true, true, "main");
+
+        current
+            .send(Ok(PackagesDiscoverResult {
+                repo: "https://github.com/acme/plugins.git".to_owned(),
+                commit: "current-commit".to_owned(),
+                skills: vec![DiscoveredSkillDto {
+                    name: "current-skill".to_owned(),
+                    rel_path: "skills/current-skill".to_owned(),
+                    license: None,
+                }],
+            }))
+            .expect("release replacement discovery");
+        run_rpc_tasks(2);
+        app.run_until_parked();
+        assert_state(app, false, true, "main");
+        update(app, |shell, _, _| {
+            assert!(matches!(
+                shell.skill_packages.add_dialog.as_ref().map(|dialog| &dialog.phase),
+                Some(AddDialogPhase::Discovered { commit, .. }) if commit == "current-commit"
+            ));
+        });
+
+        update(app, |shell, _, cx| {
+            shell.packages_insert_text(DialogField::GitRef, "-", cx);
+        });
+        app.run_until_parked();
+        app.simulate_input(window.into(), "final");
+        assert_state(app, false, true, "main-final");
+        load.send(Err(DaemonClientError::Transport {
+            detail: "reload failed".to_owned(),
+        }))
+        .expect("release list");
+        run_rpc_tasks(1);
+        app.run_until_parked();
+        assert_state(app, false, false, "main-final");
+
+        old.send(Err(DaemonClientError::Transport {
+            detail: "stale discovery failed".to_owned(),
+        }))
+        .expect("release stale discovery");
+        run_rpc_tasks(0);
+        app.run_until_parked();
+        assert_state(app, false, false, "main-final");
+        update(app, |shell, _, _| {
+            assert!(
+                shell
+                    .skill_packages
+                    .load_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("reload failed"))
+            );
+        });
     }
 }

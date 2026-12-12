@@ -165,6 +165,14 @@ pub enum StoreLoadError {
         #[source]
         source: std::io::Error,
     },
+    /// A Store routing document exceeds the import limit.
+    #[error("store file `{path}` exceeds maximum size of {max_bytes} bytes")]
+    FileTooLarge {
+        /// File path that failed.
+        path: PathBuf,
+        /// Maximum accepted number of bytes.
+        max_bytes: u64,
+    },
     /// A file or directory name inside the Store is not valid UTF-8.
     #[error("store entry path `{path}` contains non-UTF-8 characters")]
     InvalidUtf8FileName {
@@ -214,10 +222,10 @@ pub fn load_markdown_store(root: &StoreRoot) -> Result<MarkdownStore, StoreLoadE
     let root_path = root.as_path();
     ensure_store_root_exists(root_path)?;
 
-    let rules = load_rules(&root_path.join("rules"))?;
-    let skills = load_skills(&root_path.join("skills"))?;
+    let rules = load_rules(&root_path.join("rules"), None)?;
+    let skills = load_skills(&root_path.join("skills"), None)?;
     check_native_collisions(&rules, &skills)?;
-    let commands = load_markdown_dir(root_path, "commands")?
+    let commands = load_markdown_dir(root_path, "commands", None)?
         .into_iter()
         .map(|entry| CommandEntry {
             file_name: entry.file_name,
@@ -226,7 +234,7 @@ pub fn load_markdown_store(root: &StoreRoot) -> Result<MarkdownStore, StoreLoadE
             doc: entry.doc,
         })
         .collect();
-    let agents = load_markdown_dir(root_path, "agents")?
+    let agents = load_markdown_dir(root_path, "agents", None)?
         .into_iter()
         .map(|entry| AgentEntry {
             file_name: entry.file_name,
@@ -244,6 +252,38 @@ pub fn load_markdown_store(root: &StoreRoot) -> Result<MarkdownStore, StoreLoadE
     })
 }
 
+/// Loads bounded rule and Skill routing documents for import without reading Skill support files.
+pub fn load_markdown_routing(
+    root: &StoreRoot,
+    max_bytes: u64,
+) -> Result<(Vec<RuleEntry>, Vec<SkillEntry>), StoreLoadError> {
+    let root = root.as_path();
+    ensure_store_root_exists(root)?;
+    let rules = load_rules(&root.join("rules"), Some(max_bytes))?;
+    let skills = load_skills(&root.join("skills"), Some(max_bytes))?;
+    check_native_collisions(&rules, &skills)?;
+    Ok((rules, skills))
+}
+
+fn read_markdown(path: &Path, max_bytes: Option<u64>) -> Result<String, StoreLoadError> {
+    let read_error = |source| StoreLoadError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    };
+    let Some(max_bytes) = max_bytes else {
+        return std::fs::read_to_string(path).map_err(read_error);
+    };
+    let file = std::fs::File::open(path).map_err(read_error)?;
+    let bytes = crate::read_bounded(file, max_bytes)
+        .map_err(read_error)?
+        .ok_or_else(|| StoreLoadError::FileTooLarge {
+            path: path.to_path_buf(),
+            max_bytes,
+        })?;
+    String::from_utf8(bytes)
+        .map_err(|err| read_error(std::io::Error::new(ErrorKind::InvalidData, err)))
+}
+
 struct RawMarkdownEntry {
     file_name: String,
     name: String,
@@ -251,9 +291,9 @@ struct RawMarkdownEntry {
     doc: MarkdownDocument,
 }
 
-fn load_rules(dir: &Path) -> Result<Vec<RuleEntry>, StoreLoadError> {
+fn load_rules(dir: &Path, max_bytes: Option<u64>) -> Result<Vec<RuleEntry>, StoreLoadError> {
     let parent = dir.parent().unwrap_or(dir);
-    let entries = load_markdown_dir(parent, "rules")?;
+    let entries = load_markdown_dir(parent, "rules", max_bytes)?;
     let mut rules = Vec::with_capacity(entries.len());
 
     for entry in entries {
@@ -294,7 +334,11 @@ fn load_rules(dir: &Path) -> Result<Vec<RuleEntry>, StoreLoadError> {
     Ok(rules)
 }
 
-fn load_markdown_dir(root: &Path, subdir: &str) -> Result<Vec<RawMarkdownEntry>, StoreLoadError> {
+fn load_markdown_dir(
+    root: &Path,
+    subdir: &str,
+    max_bytes: Option<u64>,
+) -> Result<Vec<RawMarkdownEntry>, StoreLoadError> {
     let dir = root.join(subdir);
     if !dir_exists_or_missing(&dir)? {
         return Ok(Vec::new());
@@ -323,10 +367,7 @@ fn load_markdown_dir(root: &Path, subdir: &str) -> Result<Vec<RawMarkdownEntry>,
             .unwrap_or(&file_name)
             .to_owned();
         let store_path = format!("{subdir}/{file_name}");
-        let raw = std::fs::read_to_string(&path).map_err(|source| StoreLoadError::ReadFile {
-            path: path.clone(),
-            source,
-        })?;
+        let raw = read_markdown(&path, max_bytes)?;
         let doc =
             parse_markdown_document(&raw).map_err(|source| StoreLoadError::ParseFrontmatter {
                 store_path: store_path.clone(),
@@ -345,7 +386,7 @@ fn load_markdown_dir(root: &Path, subdir: &str) -> Result<Vec<RawMarkdownEntry>,
     Ok(entries)
 }
 
-fn load_skills(dir: &Path) -> Result<Vec<SkillEntry>, StoreLoadError> {
+fn load_skills(dir: &Path, max_bytes: Option<u64>) -> Result<Vec<SkillEntry>, StoreLoadError> {
     if !dir_exists_or_missing(dir)? {
         return Ok(Vec::new());
     }
@@ -387,11 +428,7 @@ fn load_skills(dir: &Path) -> Result<Vec<SkillEntry>, StoreLoadError> {
             Some(_) => {}
             None => return Err(StoreLoadError::MissingSkillFile { store_path }),
         }
-        let raw =
-            std::fs::read_to_string(&skill_file).map_err(|source| StoreLoadError::ReadFile {
-                path: skill_file,
-                source,
-            })?;
+        let raw = read_markdown(&skill_file, max_bytes)?;
 
         let doc =
             parse_markdown_document(&raw).map_err(|source| StoreLoadError::ParseFrontmatter {
@@ -414,7 +451,13 @@ fn load_skills(dir: &Path) -> Result<Vec<SkillEntry>, StoreLoadError> {
         })?;
 
         let mut supporting_files = Vec::new();
-        collect_supporting_files(&skill_dir, &skill_dir, &name, &mut supporting_files)?;
+        collect_supporting_files(
+            &skill_dir,
+            &skill_dir,
+            &name,
+            max_bytes.is_none(),
+            &mut supporting_files,
+        )?;
         supporting_files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
         skills.push(SkillEntry {
@@ -435,6 +478,7 @@ fn collect_supporting_files(
     skill_root: &Path,
     current_dir: &Path,
     skill_name: &str,
+    include_contents: bool,
     out: &mut Vec<SupportingFile>,
 ) -> Result<(), StoreLoadError> {
     let read_dir = std::fs::read_dir(current_dir).map_err(|source| StoreLoadError::ReadDir {
@@ -450,7 +494,7 @@ fn collect_supporting_files(
         let path = item.path();
         let meta = metadata_no_symlink(&path)?;
         if meta.is_dir() {
-            collect_supporting_files(skill_root, &path, skill_name, out)?;
+            collect_supporting_files(skill_root, &path, skill_name, include_contents, out)?;
             continue;
         }
         if !meta.is_file() {
@@ -463,6 +507,9 @@ fn collect_supporting_files(
         }
 
         let rel_posix = path_to_posix(&relative_path)?;
+        if !include_contents {
+            continue;
+        }
         let store_path = format!("skills/{skill_name}/{rel_posix}");
         let bytes = std::fs::read(&path).map_err(|source| StoreLoadError::ReadFile {
             path: path.clone(),

@@ -50,6 +50,70 @@ pub use status::{
 };
 pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync, run_sync_rpc, sync_status};
 
+/// Test-only hook for the Windows staging-file ACL test.
+///
+/// Creates the same exclusively shared staging file that the atomic writer
+/// uses for user-only writes and calls `probe` while the file handle is still
+/// held.
+#[cfg(all(windows, feature = "test-support"))]
+pub fn probe_windows_staging_file<F>(parent: &std::path::Path, probe: F) -> std::io::Result<()>
+where
+    F: FnOnce(&std::path::Path),
+{
+    generate::atomic_write::probe_windows_staging_file(parent, probe)
+}
+
+/// Test-only seam: writes `bytes` to `target` the next time an import promotion reaches it.
+///
+/// The integration tests use this to model a second process that saves a Store destination
+/// after the import preview fingerprint was computed but before the Daemon writes it.
+#[cfg(feature = "test-support")]
+pub fn intercept_next_import_promotion(target: std::path::PathBuf, bytes: Vec<u8>) {
+    let Ok(mut pending) = IMPORT_PROMOTION_INTERCEPTS.lock() else {
+        return;
+    };
+    pending.push((target, bytes));
+}
+
+#[cfg(feature = "test-support")]
+static IMPORT_PROMOTION_INTERCEPTS: std::sync::Mutex<Vec<(std::path::PathBuf, Vec<u8>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Applies a pending test intercept for `target`, if the test registered one.
+#[cfg(feature = "test-support")]
+pub(crate) fn run_import_promotion_intercept(target: &std::path::Path) {
+    let bytes = {
+        let Ok(mut pending) = IMPORT_PROMOTION_INTERCEPTS.lock() else {
+            return;
+        };
+        let Some(index) = pending.iter().position(|(path, _)| path == target) else {
+            return;
+        };
+        pending.remove(index).1
+    };
+    if let Err(err) = std::fs::write(target, bytes) {
+        tracing::warn!(
+            path = %target.display(),
+            error = %err,
+            "failed to write the import promotion test intercept"
+        );
+    }
+}
+
+/// Test-only hook for the package aggregate budget regression test.
+///
+/// Reads `reader` through the same bounded reader that local Skill package
+/// files use and returns the accepted byte count.
+#[cfg(feature = "test-support")]
+pub fn probe_package_bounded_read(
+    reader: impl std::io::Read,
+    total: u64,
+    blob_bytes: u64,
+    total_bytes: u64,
+) -> Result<usize, PackageError> {
+    package::probe_bounded_package_read(reader, total, blob_bytes, total_bytes)
+}
+
 /// Returns the wire protocol version spoken by the Daemon.
 pub const fn protocol_version() -> ProtocolVersion {
     ProtocolVersion::CURRENT

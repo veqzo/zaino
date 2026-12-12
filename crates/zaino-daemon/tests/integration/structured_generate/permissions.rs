@@ -4,9 +4,77 @@ use tempfile::TempDir;
 
 use super::{daemon_cmd, stderr_text, write_file};
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn check_windows_user_only(path: &std::path::Path) -> std::io::Result<bool> {
+    let status = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r"
+            $ErrorActionPreference = 'Stop'
+            $acl = Get-Acl -LiteralPath $env:ZAINO_TEST_ACL_PATH
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+            if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
+                $rules[0].IdentityReference -ne $sid -or
+                $rules[0].AccessControlType -ne 'Allow' -or
+                $rules[0].FileSystemRights -ne 'FullControl') { exit 1 }
+        ",
+        ])
+        .env("ZAINO_TEST_ACL_PATH", path)
+        .status()?;
+    Ok(status.success())
+}
+
+#[cfg(windows)]
+pub(crate) fn assert_windows_user_only(path: &std::path::Path) {
+    let result = check_windows_user_only(path);
+    assert!(
+        matches!(result, Ok(true)),
+        "expected protected user-only ACL on {}: {result:?}",
+        path.display()
+    );
+}
+
+#[cfg(windows)]
 #[test]
-fn unix_substituted_files_get_0600_while_passthrough_stays_default() {
+fn windows_staging_file_denies_second_open_before_acl_restriction() {
+    let tmp = TempDir::new().expect("temp dir");
+    let parent = tmp.path().join("secrets");
+    fs::create_dir_all(&parent).expect("create staging parent");
+
+    zaino_daemon::probe_windows_staging_file(&parent, |staging| {
+        assert!(
+            fs::metadata(staging).is_ok(),
+            "staging file must exist before the ACL is restricted"
+        );
+        let second_open = fs::OpenOptions::new().read(true).open(staging);
+        let error = second_open
+            .expect_err("a second open of the staging file must fail before the ACL is restricted");
+        assert!(
+            error.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(error.raw_os_error(), Some(5 | 32)),
+            "expected access denied or sharing violation, got {error:?}"
+        );
+    })
+    .expect("probe exclusive staging file");
+
+    let leftovers = fs::read_dir(&parent)
+        .expect("read staging parent")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect::<Vec<_>>();
+    assert!(
+        leftovers.is_empty(),
+        "staging file must be removed after the probe: {leftovers:?}"
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn substituted_files_get_user_only_permissions() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     let tmp = TempDir::new().expect("temp dir");
@@ -36,11 +104,12 @@ fn unix_substituted_files_get_0600_while_passthrough_stays_default() {
     )
     .expect("write settings.toml");
 
+    let first_value = ["permission", "fixture", "first"].join("-");
     let out = daemon_cmd(&tmp)
-        .env("UNIX_SECRET", "unix-secret-value")
+        .env("UNIX_SECRET", &first_value)
         .arg("generate")
         .output()
-        .expect("run generate on unix");
+        .expect("run generate");
     assert!(out.status.success(), "{}", stderr_text(&out));
 
     for path in [
@@ -55,16 +124,49 @@ fn unix_substituted_files_get_0600_while_passthrough_stays_default() {
             .join("config")
             .join("config.json"),
     ] {
-        let mode = fs::metadata(&path).expect("stat file").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "expected 0600 on {}", path.display());
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&path).expect("stat file").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 on {}", path.display());
+        }
+        #[cfg(windows)]
+        assert_windows_user_only(&path);
     }
 
-    let claude_json_mode = fs::metadata(tmp.path().join(".claude.json"))
-        .expect("stat .claude.json")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_ne!(claude_json_mode, 0o600);
+    #[cfg(unix)]
+    {
+        let claude_json_mode = fs::metadata(tmp.path().join(".claude.json"))
+            .expect("stat .claude.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_ne!(claude_json_mode, 0o600);
+    }
+
+    #[cfg(windows)]
+    {
+        let settings = tmp.path().join(".claude/settings.json");
+        let bytes = fs::read(&settings).expect("generated settings");
+        fs::remove_file(&settings).expect("remove protected file");
+        fs::write(&settings, bytes).expect("seed existing settings with inherited ACL");
+        assert!(!check_windows_user_only(&settings).expect("inspect inherited Windows ACL"));
+
+        let next_value = ["permission", "fixture", "next"].join("-");
+        let out = daemon_cmd(&tmp)
+            .env("UNIX_SECRET", &next_value)
+            .arg("generate")
+            .output()
+            .expect("replace settings");
+        assert!(out.status.success(), "{}", stderr_text(&out));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(&settings).expect("read settings")
+            )
+            .expect("parse settings")["env"]["TOK"],
+            next_value
+        );
+        assert_windows_user_only(&settings);
+    }
 }
 
 #[cfg(unix)]

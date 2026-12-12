@@ -315,7 +315,22 @@ pub(crate) fn one_to_one_store_path(
     let Some(expected) = one_to_one_destination(&kind) else {
         return Ok(None);
     };
-    if &expected != source {
+    let rule_alias = match &kind {
+        NativeTargetKind::AgyTopicRule { file_name } if &expected != source => {
+            let source_path = Path::new(source);
+            if source_path.parent() != Some(Path::new("rules"))
+                || source_path.extension() != Some(std::ffi::OsStr::new("md"))
+            {
+                return Ok(None);
+            }
+            Path::new(file_name)
+                .file_stem()
+                .and_then(std::ffi::OsStr::to_str)
+        }
+        _ if &expected != source => return Ok(None),
+        _ => None,
+    };
+    if &expected != source && rule_alias.is_none() {
         return Ok(None);
     }
     if matches!(
@@ -329,21 +344,35 @@ pub(crate) fn one_to_one_store_path(
     }
 
     let store_file = paths.store_root().as_path().join(source);
-    let raw = match fs::read_to_string(&store_file) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(DriftError::ReadFile {
-                path: store_file,
-                source,
-            });
-        }
+    let raw =
+        match crate::import::read_bounded_bytes(&store_file, crate::import::MAX_STORE_FILE_BYTES) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Ok(None),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(DriftError::ReadFile {
+                    path: store_file,
+                    source,
+                });
+            }
+        };
+    let raw = std::str::from_utf8(&raw).map_err(|err| DriftError::ReadFile {
+        path: store_file,
+        source: std::io::Error::new(ErrorKind::InvalidData, err),
+    })?;
+    let Ok(document) = parse_markdown_document(raw) else {
+        return Ok(None);
     };
-    if parse_markdown_document(&raw).is_err() {
+    if let Some(native_stem) = rule_alias
+        && !document
+            .frontmatter
+            .get_native_name()
+            .is_ok_and(|name| name.as_deref() == Some(native_stem))
+    {
         return Ok(None);
     }
 
-    Ok(Some(expected))
+    Ok(Some(source.clone()))
 }
 
 fn one_to_one_destination(kind: &NativeTargetKind) -> Option<String> {
@@ -543,7 +572,9 @@ pub(crate) fn record_adopted_path(
     disk_bytes: &[u8],
 ) -> Result<(), DriftError> {
     let manifest_path = paths.state_manifest_path();
-    let mut manifest = if let Some(manifest) = load_manifest(&manifest_path)? {
+    let existing_manifest = load_manifest(&manifest_path)?;
+    let created = existing_manifest.is_none();
+    let mut manifest = if let Some(manifest) = existing_manifest {
         manifest
     } else {
         let env_machine = read_env_machine()?;
@@ -553,6 +584,7 @@ pub(crate) fn record_adopted_path(
             Err(source) => return Err(source.into()),
         }
     };
+    let original = manifest.clone();
 
     let matched_key = find_manifest_key(&manifest, abs_path)?;
     let canonical_home =
@@ -587,7 +619,8 @@ pub(crate) fn record_adopted_path(
         if entry.owned_sections.as_ref().is_none_or(BTreeMap::is_empty) {
             manifest.entries.remove(&key);
         }
-        return Ok(save_manifest(paths, &manifest)?);
+        save_manifest_if_changed(paths, &manifest, &original, created)?;
+        return Ok(());
     }
 
     let disk_hash = sha256_hex(disk_bytes);
@@ -609,7 +642,21 @@ pub(crate) fn record_adopted_path(
         );
     }
 
-    Ok(save_manifest(paths, &manifest)?)
+    save_manifest_if_changed(paths, &manifest, &original, created)?;
+    Ok(())
+}
+
+fn save_manifest_if_changed(
+    paths: &DaemonPaths,
+    manifest: &StateManifest,
+    original: &StateManifest,
+    created: bool,
+) -> Result<(), DriftError> {
+    if !created && manifest == original {
+        return Ok(());
+    }
+    save_manifest(paths, manifest)?;
+    Ok(())
 }
 
 fn store_sources(paths: &DaemonPaths, report: &ImportReport) -> Vec<String> {

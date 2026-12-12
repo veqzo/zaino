@@ -65,7 +65,20 @@ pub struct ZainoShell {
 impl ZainoShell {
     /// Creates the Phase 1 shell and starts connecting / auto-launching `zaino-daemon` in the background.
     pub fn new(tokio_rt: Arc<Runtime>, fonts: FontFamilies, cx: &mut Context<Self>) -> Self {
-        let settings_page = cx.new(|cx| SettingsPage::new(Arc::clone(&tokio_rt), cx));
+        let settings_path = crate::model::client_settings_path().ok();
+        let settings_page =
+            cx.new(|cx| SettingsPage::new(Arc::clone(&tokio_rt), settings_path, cx));
+        let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
+        shell.start_daemon_connection(cx);
+        shell
+    }
+
+    fn build(
+        tokio_rt: Arc<Runtime>,
+        fonts: FontFamilies,
+        settings_page: gpui::Entity<SettingsPage>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let reduce_motion = settings_page.read(cx).reduce_motion();
         cx.set_reduce_motion(reduce_motion);
         let sync_pulse = cx.new(|_| SyncPulseRing::new());
@@ -127,7 +140,6 @@ impl ZainoShell {
             },
         );
         shell.effective_subscription = Some(effective_subscription);
-        shell.start_daemon_connection(cx);
         shell
     }
 

@@ -29,6 +29,7 @@ zaino-protocol.workspace = true
 gpui-platform = { workspace = true, features = ["font-kit"] }
 
 [dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

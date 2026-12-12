@@ -16,7 +16,7 @@ use crate::daemon_client::DaemonClient;
 use crate::editor;
 use crate::model::{
     ClientSaveQueue, ClientSettings, EditorPreset, SaveFinish, SaveStart, SettingsField,
-    SettingsViewModel, client_settings_path,
+    SettingsViewModel,
 };
 use crate::theme::{colors, layout};
 use crate::ui::text_input::{select_all, take_selection, text_from_key_down};
@@ -92,8 +92,7 @@ pub(crate) struct SettingsPage {
 
 impl SettingsPage {
     /// Creates the Settings page and loads per-device Client settings off the UI thread.
-    pub fn new(rt: Arc<Runtime>, cx: &mut Context<Self>) -> Self {
-        let settings_path = client_settings_path().ok();
+    pub fn new(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut page = Self {
             rt,
             model: SettingsViewModel::new(ClientSettings::default()),
@@ -204,6 +203,7 @@ impl SettingsPage {
             };
             drop(this.update(cx, |page, cx| {
                 let (superseded, next) = match page.save_queue.finish(generation) {
+                    SaveFinish::Stale => return,
                     SaveFinish::Idle { superseded } => (superseded, None),
                     SaveFinish::StartNext {
                         generation,

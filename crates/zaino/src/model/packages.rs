@@ -273,6 +273,7 @@ pub struct SkillPackagesViewModel {
     /// Current page toast.
     pub toast: Option<PackageToast>,
     load_generation: u64,
+    pending_load: Option<u64>,
     discover_generation: u64,
     toast_seq: u64,
 }
@@ -403,7 +404,21 @@ impl SkillPackagesViewModel {
     /// Starts a load and returns its generation; stale results are dropped by [`Self::apply_load_result`].
     pub fn begin_load(&mut self) -> u64 {
         self.load_generation = self.load_generation.wrapping_add(1);
+        self.pending_load = Some(self.load_generation);
         self.load_generation
+    }
+
+    /// Returns whether the latest package list request is still in flight.
+    pub const fn is_loading(&self) -> bool {
+        self.pending_load.is_some()
+    }
+
+    fn finish_load(&mut self, generation: u64) -> bool {
+        if self.pending_load != Some(generation) {
+            return false;
+        }
+        self.pending_load = None;
+        true
     }
 
     /// Applies a load result if `generation` is still current.
@@ -412,7 +427,7 @@ impl SkillPackagesViewModel {
         generation: u64,
         result: Result<PackagesLoaded, DaemonClientError>,
     ) {
-        if generation != self.load_generation {
+        if !self.finish_load(generation) {
             return;
         }
         match result {
@@ -843,8 +858,10 @@ impl SkillPackagesViewModel {
     }
 
     /// Records a lost load response without touching other operations.
-    pub fn fail_load(&mut self) {
-        self.load_error = Some(Self::cancelled_reason());
+    pub fn fail_load(&mut self, generation: u64) {
+        if self.finish_load(generation) {
+            self.load_error = Some(Self::cancelled_reason());
+        }
     }
 
     /// Clears a lost `packages.check_updates` operation.

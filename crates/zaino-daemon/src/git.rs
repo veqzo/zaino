@@ -1,5 +1,6 @@
 //! System `git` subprocess runner with argument lists, explicit timeouts, and kill+reap on drop.
 
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::Read as _;
 use std::path::Path;
@@ -7,6 +8,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
 #[cfg(windows)]
 mod windows_job;
@@ -66,6 +68,12 @@ pub enum GitError {
         /// Configured timeout in seconds.
         timeout_secs: u64,
     },
+    /// The caller stopped waiting and the Git process tree was terminated.
+    #[error("`git {args}` cancelled")]
+    Cancelled {
+        /// Space-joined command arguments for diagnostics.
+        args: String,
+    },
     /// `git` exited with a non-zero status code.
     #[error("`git {args}` failed ({code}): {stderr}")]
     CommandFailed {
@@ -76,6 +84,28 @@ pub enum GitError {
         /// Trimmed standard error output.
         stderr: String,
     },
+}
+
+thread_local! {
+    static GIT_CANCELLATION: RefCell<Option<CancellationToken>> = const { RefCell::new(None) };
+}
+
+/// Binds a request token to a synchronous operation on a blocking worker.
+/// Restores the previous token on return or unwind so pooled workers can be reused.
+pub(crate) fn with_git_cancellation<T>(
+    token: Option<CancellationToken>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<CancellationToken>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GIT_CANCELLATION.set(self.0.take());
+        }
+    }
+
+    let _restore = Restore(GIT_CANCELLATION.replace(token));
+    f()
 }
 
 pub(crate) struct ChildGuard {
@@ -292,7 +322,12 @@ fn spawn_and_capture(
     mut cmd: Command,
     args_display: String,
     timeout: Duration,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<GitOutput, GitError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(GitError::Cancelled { args: args_display });
+    }
+    let deadline = Instant::now() + timeout;
     let mut guard = ChildGuard::spawn(&mut cmd).map_err(|source| GitError::Spawn {
         args: args_display.clone(),
         source,
@@ -315,31 +350,31 @@ fn spawn_and_capture(
         Ok(buf)
     });
 
-    let deadline = Instant::now() + timeout;
     let status = loop {
         match guard.child_mut().try_wait() {
-            Ok(Some(status)) => {
+            Ok(Some(status)) if stdout_handle.is_finished() && stderr_handle.is_finished() => {
                 guard.disarm();
                 break status;
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    drop(guard);
-                    return Err(GitError::Timeout {
-                        args: args_display,
-                        timeout_secs: timeout.as_secs(),
-                    });
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            Ok(_) => {}
             Err(source) => {
-                drop(guard);
                 return Err(GitError::Wait {
                     args: args_display,
                     source,
                 });
             }
         }
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(GitError::Cancelled { args: args_display });
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(GitError::Timeout {
+                args: args_display,
+                timeout_secs: timeout.as_secs(),
+            });
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     };
 
     let stdout = join_reader(stdout_handle, "stdout", &args_display)?;
@@ -444,7 +479,8 @@ where
         cmd.current_dir(dir);
     }
 
-    spawn_and_capture(cmd, args_display, timeout)
+    let cancellation = GIT_CANCELLATION.with(|current| current.borrow().clone());
+    spawn_and_capture(cmd, args_display, timeout, cancellation.as_ref())
 }
 
 /// Runs `git` with [`DEFAULT_GIT_TIMEOUT`] and requires a zero exit status.
@@ -540,53 +576,31 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn spawn_and_capture_times_out_when_grandchild_holds_pipes() {
-        let tmp = tempfile::TempDir::new().expect("temp dir");
-        let pid_file = tmp.path().join("grandchild.pid");
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            "sleep 30 & echo $! > \"$1\"; sleep 30",
-            "sh",
-            pid_file.to_str().expect("utf8 pid path"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        let started = Instant::now();
-        let result = spawn_and_capture(cmd, "test".to_owned(), Duration::from_millis(200));
-
+    fn git_times_out_and_kills_helper_after_leader_exits() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        run_git(Some(tmp.path()), ["init"])?;
+        let result = run_git_raw(
+            Some(tmp.path()),
+            [
+                "-c",
+                "alias.wait=!(: > helper-started; for i in $(seq 1 200); do if test -f helper-release; then : > helper-escaped; exit; fi; sleep 0.1; done) &",
+                "wait",
+            ],
+            Duration::from_secs(8),
+        );
         assert!(
             matches!(result, Err(GitError::Timeout { .. })),
             "expected timeout, got {result:?}"
         );
+        assert!(tmp.path().join("helper-started").exists());
+        std::fs::write(tmp.path().join("helper-release"), b"")?;
+        std::thread::sleep(Duration::from_secs(1));
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "timeout took too long: {:?}",
-            started.elapsed()
+            !tmp.path().join("helper-escaped").exists(),
+            "Git helper survived containment"
         );
-
-        let pid_text = std::fs::read_to_string(&pid_file).expect("read grandchild pid");
-        let grandchild_pid: i32 = pid_text.trim().parse().expect("parse grandchild pid");
-        let pid = nix::unistd::Pid::from_raw(grandchild_pid);
-        let mut gone = false;
-        for _ in 0..40 {
-            if matches!(
-                nix::sys::signal::kill(pid, None),
-                Err(nix::errno::Errno::ESRCH)
-            ) {
-                gone = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(
-            gone,
-            "grandchild process {grandchild_pid} survived process-group kill"
-        );
+        Ok(())
     }
 
     #[test]

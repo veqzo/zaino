@@ -10,10 +10,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast};
+use tokio::time::Instant;
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -34,6 +35,8 @@ use watcher::spawn_watcher;
 
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_TIMEOUT: Duration = Duration::from_mins(2);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 
 /// Errors produced when starting or running the Daemon WebSocket server.
@@ -144,6 +147,13 @@ pub fn resolve_bind_addr(
 
 /// Starts the WebSocket JSON-RPC server in the current Tokio runtime.
 pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerError> {
+    start_server_with_read_timeout(config, READ_TIMEOUT).await
+}
+
+pub(crate) async fn start_server_with_read_timeout(
+    config: ServeConfig,
+    read_timeout: Duration,
+) -> Result<ServeHandle, ServerError> {
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|source| ServerError::Bind {
@@ -207,6 +217,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
                                     conn_token,
                                     conn_state,
                                     conn_shutdown,
+                                    read_timeout,
                                 )
                                 .await;
                             });
@@ -276,6 +287,7 @@ async fn handle_connection(
     token: AuthToken,
     state: ServerState,
     shutdown: CancellationToken,
+    read_timeout: Duration,
 ) {
     let mut ws_config = WebSocketConfig::default();
     ws_config.max_message_size = Some(MAX_FRAME_SIZE_BYTES);
@@ -312,12 +324,22 @@ async fn handle_connection(
     let mut notif_rx = state.notifications.subscribe();
     let mut initialized = false;
     let mut pending = None;
+    let read_deadline = tokio::time::sleep(read_timeout);
+    tokio::pin!(read_deadline);
+    // A healthy Client can stay connected without sending RPC requests.
+    let heartbeat_period = read_timeout / 2;
+    let mut heartbeat =
+        tokio::time::interval_at(Instant::now() + heartbeat_period, heartbeat_period);
 
-    'connection: loop {
+    loop {
+        let reading_socket = pending.is_none();
         tokio::select! {
-            () = shutdown.cancelled() => {
-                drop(ws_tx.send(Message::Close(None)).await);
-                break;
+            () = shutdown.cancelled() => break,
+            () = &mut read_deadline => break,
+            _ = heartbeat.tick() => {
+                if !send_frame(&mut ws_tx, Message::Ping(Vec::new().into())).await {
+                    break;
+                }
             }
             maybe_msg = async {
                 match pending.take() {
@@ -333,76 +355,65 @@ async fn handle_connection(
                         break;
                     }
                 };
+                if reading_socket {
+                    read_deadline.as_mut().reset(Instant::now() + read_timeout);
+                }
 
                 match msg {
                     Message::Text(text) => {
                         let cancellation = shutdown.child_token();
                         let request = process_text_frame(&state, &mut initialized, text.as_ref(), cancellation.clone());
                         tokio::pin!(request);
-                        let resp_opt = loop {
+                        let outcome = loop {
                             tokio::select! {
-                                () = shutdown.cancelled() => {
-                                    drop(ws_tx.send(Message::Close(None)).await);
-                                    break 'connection;
+                                () = shutdown.cancelled() => break None,
+                                () = &mut read_deadline => break None,
+                                _ = heartbeat.tick() => {
+                                    if !send_frame(&mut ws_tx, Message::Ping(Vec::new().into())).await {
+                                        break None;
+                                    }
                                 }
-                                resp = &mut request => break resp,
-                                next = ws_rx.next() => match next {
-                                    Some(Ok(Message::Close(_))) => {
-                                        cancellation.cancel();
-                                        drop(ws_tx.flush().await);
-                                        // A disconnected client cannot interrupt Store mutations.
-                                        tokio::select! {
-                                            () = shutdown.cancelled() => {}
-                                            _ = &mut request => {}
-                                        }
-                                        break 'connection;
+                                resp = &mut request => break Some(resp),
+                                next = ws_rx.next() => {
+                                    if matches!(next, Some(Ok(_))) {
+                                        read_deadline.as_mut().reset(Instant::now() + read_timeout);
                                     }
-                                    Some(Ok(Message::Ping(payload))) => {
-                                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
-                                            cancellation.cancel();
-                                            tokio::select! {
-                                                () = shutdown.cancelled() => {}
-                                                _ = &mut request => {}
+                                    match next {
+                                        Some(Ok(Message::Close(_))) | None => break None,
+                                        Some(Ok(Message::Ping(payload))) => {
+                                            if !send_frame(&mut ws_tx, Message::Pong(payload)).await {
+                                                break None;
                                             }
-                                            break 'connection;
+                                        }
+                                        Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
+                                        Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+                                            // Keep the response order and keep reading for close or EOF.
+                                            if pending.is_none() {
+                                                pending = Some(msg);
+                                            } else {
+                                                tracing::debug!(
+                                                    "dropping pipelined frame beyond the one-frame buffer"
+                                                );
+                                            }
+                                        }
+                                        Some(Err(err)) => {
+                                            tracing::debug!(?err, "WebSocket read error");
+                                            break None;
                                         }
                                     }
-                                    Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
-                                    Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
-                                        // Keep the response order for pipelined requests. Only
-                                        // buffer one extra frame while the current request runs,
-                                        // but keep reading so a close or EOF still cancels it.
-                                        if pending.is_none() {
-                                            pending = Some(msg);
-                                        } else {
-                                            tracing::debug!(
-                                                "dropping pipelined frame beyond the one-frame buffer"
-                                            );
-                                        }
-                                    }
-                                    Some(Err(err)) => {
-                                        tracing::debug!(?err, "WebSocket read error");
-                                        cancellation.cancel();
-                                        tokio::select! {
-                                            () = shutdown.cancelled() => {}
-                                            _ = &mut request => {}
-                                        }
-                                        break 'connection;
-                                    }
-                                    None => {
-                                        cancellation.cancel();
-                                        tokio::select! {
-                                            () = shutdown.cancelled() => {}
-                                            _ = &mut request => {}
-                                        }
-                                        break 'connection;
-                                    }
-                                },
+                                }
                             }
+                        };
+                        let Some(resp_opt) = outcome else {
+                            cancellation.cancel();
+                            close_socket(&mut ws_tx).await;
+                            // Keep the mutation guard until the worker has finished cleanup.
+                            drop(request.await);
+                            return;
                         };
                         if let Some(resp) = resp_opt
                             && let Ok(encoded) = serde_json::to_string(&resp)
-                            && ws_tx.send(Message::Text(encoded.into())).await.is_err()
+                            && !send_frame(&mut ws_tx, Message::Text(encoded.into())).await
                         {
                             break;
                         }
@@ -413,28 +424,25 @@ async fn handle_connection(
                             JsonRpcError::invalid_request("binary WebSocket frames are not supported"),
                         );
                         if let Ok(encoded) = serde_json::to_string(&resp)
-                            && ws_tx.send(Message::Text(encoded.into())).await.is_err()
+                            && !send_frame(&mut ws_tx, Message::Text(encoded.into())).await
                         {
                             break;
                         }
                     }
                     Message::Ping(payload) => {
-                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                        if !send_frame(&mut ws_tx, Message::Pong(payload)).await {
                             break;
                         }
                     }
                     Message::Pong(_) | Message::Frame(_) => {}
-                    Message::Close(_) => {
-                        drop(ws_tx.send(Message::Close(None)).await);
-                        break;
-                    }
+                    Message::Close(_) => break,
                 }
             }
             notif_res = notif_rx.recv() => {
                 match notif_res {
                     Ok(notif) if initialized => {
                         if let Ok(encoded) = serde_json::to_string(&notif)
-                            && ws_tx.send(Message::Text(encoded.into())).await.is_err()
+                            && !send_frame(&mut ws_tx, Message::Text(encoded.into())).await
                         {
                             break;
                         }
@@ -448,6 +456,18 @@ async fn handle_connection(
             }
         }
     }
+    close_socket(&mut ws_tx).await;
+}
+
+async fn send_frame<S: Sink<Message> + Unpin>(socket: &mut S, message: Message) -> bool {
+    tokio::time::timeout(WRITE_TIMEOUT, socket.send(message))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
+async fn close_socket<S: Sink<Message> + Unpin>(socket: &mut S) {
+    // Closing the sink also flushes any Close response queued by the reader.
+    drop(tokio::time::timeout(WRITE_TIMEOUT, socket.close()).await);
 }
 
 async fn process_text_frame(

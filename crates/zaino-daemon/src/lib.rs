@@ -50,6 +50,15 @@ pub use status::{
 };
 pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync, run_sync_rpc, sync_status};
 
+/// Starts a server with a short read timeout for socket integration tests.
+#[cfg(feature = "test-support")]
+pub async fn start_server_for_read_timeout_test(
+    config: ServeConfig,
+    read_timeout: std::time::Duration,
+) -> Result<ServeHandle, ServerError> {
+    server::start_server_with_read_timeout(config, read_timeout).await
+}
+
 /// Test-only hook for the Windows staging-file ACL test.
 ///
 /// Creates the same exclusively shared staging file that the atomic writer

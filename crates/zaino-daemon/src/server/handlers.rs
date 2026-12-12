@@ -22,6 +22,7 @@ use zaino_protocol::{
     NOTIFY_SYNC_STATUS_CHANGED, PackagesChangedNotification, SyncStatusChangedNotification,
 };
 
+use crate::git::with_git_cancellation;
 use crate::identity::{read_env_machine, resolve_machine_identity};
 use crate::paths::DaemonPaths;
 
@@ -82,14 +83,16 @@ pub(crate) async fn dispatch_request(
         METHOD_CONFIG_IMPORT_FILE => handle_config_import_file(state, req.params).await,
         METHOD_EFFECTIVE_COMPUTE => handle_effective_compute(state, req.params, cancellation).await,
         METHOD_DIRECTORIES_SUGGEST => handle_directories_suggest(state, req.params).await,
-        METHOD_PACKAGES_LIST => handle_packages_list(state, req.params).await,
-        METHOD_PACKAGES_DISCOVER => handle_packages_discover(state, req.params).await,
-        METHOD_PACKAGES_ADD => handle_packages_add(state, req.params).await,
-        METHOD_PACKAGES_CHECK_UPDATES => handle_packages_check_updates(state, req.params).await,
-        METHOD_PACKAGES_UPDATE => handle_packages_update(state, req.params).await,
-        METHOD_PACKAGES_REMOVE => handle_packages_remove(state, req.params).await,
-        METHOD_SYNC_STATUS => handle_sync_status(state, req.params).await,
-        METHOD_SYNC_RUN => handle_sync_run(state, req.params).await,
+        METHOD_PACKAGES_LIST => handle_packages_list(state, req.params, cancellation).await,
+        METHOD_PACKAGES_DISCOVER => handle_packages_discover(state, req.params, cancellation).await,
+        METHOD_PACKAGES_ADD => handle_packages_add(state, req.params, cancellation).await,
+        METHOD_PACKAGES_CHECK_UPDATES => {
+            handle_packages_check_updates(state, req.params, cancellation).await
+        }
+        METHOD_PACKAGES_UPDATE => handle_packages_update(state, req.params, cancellation).await,
+        METHOD_PACKAGES_REMOVE => handle_packages_remove(state, req.params, cancellation).await,
+        METHOD_SYNC_STATUS => handle_sync_status(state, req.params, cancellation).await,
+        METHOD_SYNC_RUN => handle_sync_run(state, req.params, cancellation).await,
         METHOD_SETTINGS_GET => handle_settings_get(state, req.params).await,
         METHOD_SETTINGS_UPDATE => handle_settings_update(state, req.params).await,
         other => Err(JsonRpcError::method_not_found(other)),
@@ -131,6 +134,20 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|err| JsonRpcError::internal_error(format!("worker task failed: {err}")))?
+}
+
+async fn run_git_blocking<F, T>(cancellation: CancellationToken, f: F) -> Result<T, JsonRpcError>
+where
+    F: FnOnce() -> Result<T, JsonRpcError> + Send + 'static,
+    T: Send + 'static,
+{
+    run_blocking(move || {
+        if cancellation.is_cancelled() {
+            return Err(JsonRpcError::domain_error("request cancelled"));
+        }
+        with_git_cancellation(Some(cancellation), f)
+    })
+    .await
 }
 
 fn resolve_optional_machine(paths: &DaemonPaths) -> Option<String> {

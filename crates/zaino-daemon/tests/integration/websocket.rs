@@ -17,6 +17,7 @@ use zaino_config::{LocalSettings, MachineName, init_store};
 use zaino_daemon::{
     DEFAULT_DAEMON_PORT, DaemonPaths, PathOverrides, ServeConfig, ServeHandle, ServerError,
     load_local_settings, resolve_bind_addr, save_local_settings, start_server,
+    start_server_for_read_timeout_test,
 };
 use zaino_protocol::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_SIZE_BYTES,
@@ -45,6 +46,13 @@ impl TestHarness {
     }
 
     async fn start_with_env_role(env_role: Option<String>) -> anyhow::Result<Self> {
+        Self::start_with_options(env_role, None).await
+    }
+
+    async fn start_with_options(
+        env_role: Option<String>,
+        read_timeout: Option<Duration>,
+    ) -> anyhow::Result<Self> {
         let tmp = TempDir::new()?;
         let overrides = PathOverrides {
             home_dir: Some(tmp.path().to_path_buf()),
@@ -64,13 +72,16 @@ impl TestHarness {
             },
         )?;
 
-        let handle = start_server(ServeConfig {
+        let config = ServeConfig {
             paths: paths.clone(),
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             env_role,
             shutdown: CancellationToken::new(),
-        })
-        .await?;
+        };
+        let handle = match read_timeout {
+            Some(timeout) => start_server_for_read_timeout_test(config, timeout).await?,
+            None => start_server(config).await?,
+        };
 
         let token = std::fs::read_to_string(&handle.token_path)?;
         Ok(Self {
@@ -88,6 +99,174 @@ impl TestHarness {
     async fn connect(&self) -> anyhow::Result<WsClient> {
         connect_with_token(&self.ws_url(), &self.token).await
     }
+}
+
+#[tokio::test]
+async fn websocket_read_timeout_closes_silent_peer_and_accepts_pong() -> anyhow::Result<()> {
+    use tokio::io::AsyncReadExt as _;
+
+    let read_timeout = Duration::from_secs(2);
+    let harness = TestHarness::start_with_options(None, Some(read_timeout)).await?;
+    let mut silent = harness.connect().await?;
+    let mut responsive = harness.connect().await?;
+
+    tokio::time::timeout(read_timeout * 3, async {
+        for _ in 0..3 {
+            let frame = responsive.next().await.context("expected heartbeat")??;
+            let Message::Ping(payload) = frame else {
+                anyhow::bail!("expected heartbeat, received {frame:?}");
+            };
+            responsive.send(Message::Pong(payload)).await?;
+        }
+        assert!(
+            initialize_client(&mut responsive, 1)
+                .await?
+                .get("result")
+                .is_some()
+        );
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+
+    // Read the silent peer's frames without Tungstenite's automatic Pong.
+    tokio::time::timeout(read_timeout, async {
+        loop {
+            let mut frame = [0; 2];
+            silent.get_mut().read_exact(&mut frame).await?;
+            match frame {
+                [0x88, 0] => return Ok::<(), anyhow::Error>(()),
+                [0x89, 0] => {}
+                other => anyhow::bail!("unexpected frame header on silent socket: {other:?}"),
+            }
+        }
+    })
+    .await??;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_cancels_git_helpers_on_disconnect_and_shutdown() -> anyhow::Result<()> {
+    use std::fs;
+
+    for shutdown in [false, true] {
+        let harness = TestHarness::start().await?;
+        let mut ws = harness.connect().await?;
+        assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+
+        let store = harness.paths.store_root().as_path();
+        let remote = harness.tmp.path().join("remote.git");
+        super::sync::init_bare_remote(&remote);
+        save_local_settings(
+            &harness.paths,
+            &LocalSettings {
+                machine: MachineName::new("ws-test")?,
+                remote: Some(remote.to_str().context("UTF-8 remote")?.to_owned()),
+                role: None,
+            },
+        )?;
+        super::sync::git_cmd(store, &["init", "-b", "main"]);
+        super::sync::git_cmd(store, &["config", "user.name", "Integration Test"]);
+        super::sync::git_cmd(store, &["config", "user.email", "integration@example.test"]);
+        super::sync::git_cmd(
+            store,
+            &["config", "core.hooksPath", ".git/zaino-test-hooks"],
+        );
+        let git_dir = store.join(".git");
+        let hooks = git_dir.join("zaino-test-hooks");
+        fs::create_dir(&hooks)?;
+        let hook = hooks.join("pre-commit");
+        fs::write(&hook, b"#!/bin/sh\n(\n  : > .git/helper-started\n  for i in $(seq 1 600); do\n    if test -f .git/helper-release; then : > .git/helper-escaped; exit 0; fi\n    sleep 0.1\n  done\n) &\nwait\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
+        }
+        fs::write(store.join("rules/pending.md"), "# Pending\n")?;
+        ws.send(Message::Text(
+            json!({"jsonrpc": "2.0", "id": 2, "method": METHOD_SYNC_RUN})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if git_dir.join("helper-started").exists() {
+                    break Ok::<(), anyhow::Error>(());
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    frame = ws.next() => {
+                        match frame.context("socket closed before helper startup")?? {
+                            Message::Text(text) => {
+                                let response: Value = serde_json::from_str(&text)?;
+                                anyhow::ensure!(response["id"] != 2, "sync finished before helper startup: {response}");
+                            }
+                            Message::Close(_) => anyhow::bail!("socket closed before helper startup"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .context("pre-commit helper did not start")??;
+
+        let home = harness.tmp.path();
+        let concurrent = super::import::daemon_cmd(home).arg("sync").output()?;
+        assert!(!concurrent.status.success());
+        assert!(
+            String::from_utf8_lossy(&concurrent.stderr).contains("another sync is already running")
+        );
+        let lock_path = harness.paths.data_dir().join("sync.lock");
+        let lock = fs::File::options().write(true).open(lock_path)?;
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+
+        if shutdown {
+            harness.handle.shutdown.cancel();
+        } else {
+            ws.send(Message::Close(None)).await?;
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(3), ws.next()).await?;
+        assert!(matches!(closed, Some(Ok(Message::Close(_)))), "{closed:?}");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => break Ok::<(), std::io::Error>(()),
+                    Err(fs::TryLockError::WouldBlock) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(fs::TryLockError::Error(err)) => break Err(err),
+                }
+            }
+        })
+        .await
+        .context("sync failed to release its Machine-local lock")??;
+        drop(lock);
+        fs::write(git_dir.join("helper-release"), b"")?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!git_dir.join("helper-escaped").exists());
+        assert!(!git_dir.join("refs/heads/main").exists());
+        assert!(store.join("rules/pending.md").exists());
+        assert!(!home.join(".claude/rules/pending.md").exists());
+
+        harness.handle.shutdown().await;
+        fs::remove_file(hook)?;
+        let retry = super::import::daemon_cmd(home)
+            .arg("sync")
+            .env("GIT_AUTHOR_NAME", "Integration Test")
+            .env("GIT_AUTHOR_EMAIL", "integration@example.test")
+            .env("GIT_COMMITTER_NAME", "Integration Test")
+            .env("GIT_COMMITTER_EMAIL", "integration@example.test")
+            .output()?;
+        assert!(
+            retry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        assert!(home.join(".claude/rules/pending.md").exists());
+    }
+    Ok(())
 }
 
 async fn connect_with_token(url: &str, token: &str) -> anyhow::Result<WsClient> {
@@ -1435,12 +1614,20 @@ async fn project_probe_reaps_pipe_waiters_after_cancellation_and_failure() -> an
                     Err(err) => return Err(err.into()),
                 }
             }
-            assert_pipe_waiters_exited(&waiters).await
+            Ok::<(), anyhow::Error>(())
         };
         let budget = if stop == ProbeStop::Deadline { 8 } else { 3 };
         tokio::time::timeout(Duration::from_secs(budget), cleanup)
             .await
             .map_err(|_| anyhow::anyhow!("{stop:?}: caller or process cleanup timed out"))??;
+        // Check the process table separately from the socket cleanup deadline.
+        // On Windows this includes starting a PowerShell process.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            assert_pipe_waiters_exited(&waiters),
+        )
+        .await
+        .with_context(|| format!("{stop:?}: process exit check timed out"))??;
         if let Some(handle) = handle {
             handle.shutdown().await;
         }
@@ -1488,7 +1675,7 @@ async fn assert_pipe_waiters_exited(
     #[cfg(windows)]
     {
         let script = format!(
-            "if (Get-Process -Id {},{} -ErrorAction SilentlyContinue) {{ exit 1 }}",
+            "while (Get-Process -Id {},{} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 25 }}",
             waiters[0].0, waiters[1].0
         );
         let status = tokio::process::Command::new("powershell.exe")

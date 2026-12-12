@@ -356,7 +356,14 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     assert!(connection.is_offline());
     let token_path = data_dir.join("auth-token");
     tokio::time::timeout(Duration::from_secs(5), async {
-        while token_path.try_exists()? {
+        loop {
+            match token_path.try_exists() {
+                Ok(false) => break,
+                Ok(true) => {}
+                // Windows reports a file with a pending delete as access denied for a short time.
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(err) => return Err(err),
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Ok::<_, std::io::Error>(())

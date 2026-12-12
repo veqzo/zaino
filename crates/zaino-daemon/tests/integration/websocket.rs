@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tokio_util::sync::CancellationToken;
 use zaino_config::{LocalSettings, MachineName, init_store};
@@ -20,11 +21,11 @@ use zaino_daemon::{
     start_server_for_read_timeout_test,
 };
 use zaino_protocol::{
-    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_SIZE_BYTES,
-    METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ,
-    METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS,
-    METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_NOT_FOUND,
-    METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
+    DOMAIN_ERROR, DaemonAuth, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST,
+    MAX_FRAME_SIZE_BYTES, METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST,
+    METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN,
+    METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE,
+    METHOD_NOT_FOUND, METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
     METHOD_PACKAGES_LIST, METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET,
     METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOT_INITIALIZED,
     NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PARSE_ERROR,
@@ -287,12 +288,22 @@ async fn sync_cancels_git_helpers_on_disconnect_and_shutdown() -> anyhow::Result
 
 async fn connect_with_token(url: &str, token: &str) -> anyhow::Result<WsClient> {
     let mut req = url.into_client_request()?;
-    req.headers_mut().insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {token}").parse()?,
-    );
+    authorize(&mut req, token)?;
     let (ws, _) = connect_async(req).await?;
     Ok(ws)
+}
+
+fn authorize(req: &mut Request, token: &str) -> anyhow::Result<()> {
+    let key = req
+        .headers()
+        .get(http::header::SEC_WEBSOCKET_KEY)
+        .context("WebSocket key")?;
+    let credential = DaemonAuth::new(token.trim()).upgrade_token(key.as_bytes());
+    req.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {credential}").parse()?,
+    );
+    Ok(())
 }
 
 async fn send_rpc(
@@ -331,6 +342,7 @@ async fn initialize_client(ws: &mut WsClient, id: i64) -> anyhow::Result<Value> 
         METHOD_INITIALIZE,
         Some(json!({
             "protocol_version": PROTOCOL_VERSION,
+            "nonce": ([42_u8; 32]),
             "client_name": "zaino-test",
             "client_version": "0.1.0",
             "capabilities": { "live_notifications": true }
@@ -504,10 +516,7 @@ async fn non_loopback_bind_rejects_localhost_host_header() {
     let mut req = format!("ws://127.0.0.1:{}", handle.local_addr.port())
         .into_client_request()
         .expect("build req");
-    req.headers_mut().insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {token}").parse().expect("auth"),
-    );
+    authorize(&mut req, &token).expect("authorize");
     req.headers_mut().insert(
         http::header::HOST,
         format!("localhost:{}", handle.local_addr.port())
@@ -554,18 +563,26 @@ async fn cli_serve_requires_tokens_on_default_and_explicit_remote_binds() -> any
             .expect_err("wrong token accepted");
         assert_http_status(err, StatusCode::UNAUTHORIZED);
 
-        let token = std::fs::read_to_string(home.path().join("data/auth-token"))?;
-        req.headers_mut().insert(
-            http::header::AUTHORIZATION,
-            format!("Bearer {}", token.trim()).parse()?,
-        );
+        let token_path = home.path().join("data/auth-token");
+        let token = std::fs::read_to_string(&token_path)?;
+        authorize(&mut req, &token)?;
         let (mut ws, _) = connect_async(req).await?;
+        let pre_init = send_rpc(&mut ws, 1, METHOD_DAEMON_SHUTDOWN, None).await?;
+        assert_eq!(pre_init["error"]["code"], NOT_INITIALIZED);
         let init = initialize_client(&mut ws, 1).await?;
         assert_eq!(init["result"]["machine"], "audit");
-        let shutdown = send_rpc(&mut ws, 2, METHOD_DAEMON_RESTART, None).await?;
+        let proof: [u8; 32] = serde_json::from_value(init["result"]["daemon_proof"].clone())?;
+        assert!(DaemonAuth::new(&token).verify_daemon_proof(&[42; 32], &proof));
+        let invalid = send_rpc(&mut ws, 2, METHOD_DAEMON_SHUTDOWN, Some(json!([true]))).await?;
+        assert_eq!(invalid["error"]["code"], INVALID_PARAMS);
+        let shutdown = send_rpc(&mut ws, 3, METHOD_DAEMON_SHUTDOWN, None).await?;
         assert_eq!(shutdown["result"]["accepted"], true);
         let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
         assert!(status.success(), "Daemon shutdown returned {status}");
+        assert!(
+            !token_path.try_exists()?,
+            "shutdown must remove the token file"
+        );
     }
     Ok(())
 }
@@ -636,10 +653,7 @@ async fn token_file_permissions_and_upgrade_security_rejections() {
 
     // 3. Cross-origin Origin header -> 403
     let mut bad_origin = harness.ws_url().into_client_request().expect("build req");
-    bad_origin.headers_mut().insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {}", harness.token).parse().expect("header"),
-    );
+    authorize(&mut bad_origin, &harness.token).expect("authorize");
     bad_origin.headers_mut().insert(
         http::header::ORIGIN,
         "https://evil.example".parse().expect("origin"),
@@ -651,10 +665,7 @@ async fn token_file_permissions_and_upgrade_security_rejections() {
 
     // 4. Non-loopback Host header -> 403
     let mut bad_host = harness.ws_url().into_client_request().expect("build req");
-    bad_host.headers_mut().insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {}", harness.token).parse().expect("header"),
-    );
+    authorize(&mut bad_host, &harness.token).expect("authorize");
     bad_host.headers_mut().insert(
         http::header::HOST,
         "evil.example:7432".parse().expect("host"),
@@ -666,7 +677,7 @@ async fn token_file_permissions_and_upgrade_security_rejections() {
 
     let token_path = harness.handle.token_path.clone();
     harness.handle.shutdown().await;
-    std::fs::remove_file(&token_path).expect("remove old token");
+    assert!(!token_path.try_exists().expect("check token path"));
     let placeholder = ["old", "token", "fixture"].join("-");
     std::fs::write(&token_path, &placeholder).expect("seed replacement with inherited permissions");
     #[cfg(unix)]
@@ -2471,10 +2482,22 @@ async fn stalled_handshake_does_not_block_shutdown_and_bind_failure_preserves_to
     .err()
     .expect("binding to already-bound address must fail");
     assert!(matches!(err, ServerError::Bind { .. }));
-    assert_eq!(
-        std::fs::read_to_string(&harness.handle.token_path).expect("read token"),
-        harness.token
-    );
+    let unchanged =
+        std::fs::read_to_string(&harness.handle.token_path).expect("read token") == harness.token;
+    assert!(unchanged, "a bind failure must preserve the token");
+
+    // A Daemon on a different port still cannot replace the same data directory's token.
+    let conflicting = start_server(ServeConfig {
+        paths: harness.paths.clone(),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        env_role: None,
+        shutdown: CancellationToken::new(),
+    })
+    .await;
+    assert!(matches!(conflicting, Err(ServerError::WriteToken { .. })));
+    let unchanged =
+        std::fs::read_to_string(&harness.handle.token_path).expect("read token") == harness.token;
+    assert!(unchanged, "a lock conflict must preserve the token");
 
     // 2. A stalled TCP client that never sends an HTTP upgrade must not deadlock shutdown.
     let _stalled = TcpStream::connect(harness.handle.local_addr)
@@ -2946,10 +2969,7 @@ async fn watcher_upgrades_when_store_is_created_after_startup() {
     let mut req = format!("ws://{}", handle.local_addr)
         .into_client_request()
         .expect("req");
-    req.headers_mut().insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {token}").parse().expect("auth"),
-    );
+    authorize(&mut req, &token).expect("authorize");
     let (mut ws, _) = connect_async(req).await.expect("connect");
     assert!(
         initialize_client(&mut ws, 1)

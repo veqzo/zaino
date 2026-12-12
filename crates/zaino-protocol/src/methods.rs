@@ -10,6 +10,8 @@ pub const METHOD_INITIALIZE: &str = "initialize";
 pub const METHOD_DAEMON_STATUS: &str = "daemon.status";
 /// Method name for requesting a graceful Daemon restart.
 pub const METHOD_DAEMON_RESTART: &str = "daemon.restart";
+/// Request graceful Daemon shutdown.
+pub const METHOD_DAEMON_SHUTDOWN: &str = "daemon.shutdown";
 /// Method name for listing Store entries.
 pub const METHOD_CONFIG_LIST: &str = "config.list";
 /// Method name for reading a single Store file.
@@ -118,6 +120,8 @@ pub struct DaemonCapabilities {
 pub struct InitializeParams {
     /// Integer protocol version spoken by the Client.
     pub protocol_version: ProtocolVersion,
+    /// Fresh Client challenge. Absent only when decoding an older Client request.
+    pub nonce: Option<[u8; 32]>,
     /// Human-readable Client name (e.g. `"zaino"`).
     pub client_name: String,
     /// Client semantic version.
@@ -132,6 +136,8 @@ pub struct InitializeParams {
 pub struct InitializeResult {
     /// Negotiated integer protocol version.
     pub protocol_version: ProtocolVersion,
+    /// Daemon proof of possession, checked before the Client trusts the result.
+    pub daemon_proof: Option<[u8; 32]>,
     /// Daemon crate version.
     pub daemon_version: String,
     /// Configured Machine name, if any.
@@ -168,6 +174,13 @@ pub struct DaemonRestartResult {
     pub accepted: bool,
     /// Human-readable status message.
     pub message: String,
+}
+
+/// Result returned by `daemon.shutdown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonShutdownResult {
+    /// Whether the Daemon accepted the shutdown request.
+    pub accepted: bool,
 }
 
 /// Parameters for `config.list`.

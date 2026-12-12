@@ -9,12 +9,12 @@ use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigImportFileParams, ConfigImportFileResult,
     ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
     ConfigRegenerateResult, DOMAIN_ERROR, DaemonCapabilities, DaemonRestartResult,
-    DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
-    EffectiveComputeResult, HarnessKind, InitializeResult, PackagesAddParams, PackagesAddResult,
-    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
-    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    ProtocolVersion, SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SyncRunResult,
-    SyncStatusResult,
+    DaemonShutdownResult, DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult,
+    EffectiveComputeParams, EffectiveComputeResult, HarnessKind, InitializeResult,
+    PackagesAddParams, PackagesAddResult, PackagesCheckUpdatesResult, PackagesDiscoverParams,
+    PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
+    PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, SettingsGetResult,
+    SettingsUpdateParams, StoreEntrySummary, SyncRunResult, SyncStatusResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -549,6 +549,7 @@ impl DaemonClient for MockDaemonClient {
             }
             Ok(InitializeResult {
                 protocol_version: ProtocolVersion::CURRENT,
+                daemon_proof: None,
                 daemon_version: "0.1.0-mock".to_owned(),
                 machine: Some("mock-machine".to_owned()),
                 capabilities: DaemonCapabilities {
@@ -587,6 +588,10 @@ impl DaemonClient for MockDaemonClient {
                 },
             })
         })
+    }
+
+    fn daemon_shutdown(&self) -> ClientFuture<'_, DaemonShutdownResult> {
+        Box::pin(async { Ok(DaemonShutdownResult { accepted: true }) })
     }
 
     fn config_list(&self, _params: ConfigListParams) -> ClientFuture<'_, ConfigListResult> {

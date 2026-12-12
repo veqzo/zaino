@@ -43,6 +43,9 @@ pub(super) async fn handle_initialize(
             ProtocolVersion::CURRENT.as_u32(),
         ));
     }
+    let nonce = parsed
+        .nonce
+        .ok_or_else(|| JsonRpcError::invalid_params("missing initialize nonce"))?;
 
     let paths = state.paths.clone();
     let machine = run_blocking(move || Ok(resolve_optional_machine(&paths))).await?;
@@ -50,6 +53,7 @@ pub(super) async fn handle_initialize(
 
     to_json(&InitializeResult {
         protocol_version: ProtocolVersion::CURRENT,
+        daemon_proof: Some(state.auth.daemon_proof(&nonce)),
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         machine,
         capabilities: DaemonCapabilities {

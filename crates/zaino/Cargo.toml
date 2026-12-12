@@ -10,6 +10,7 @@ repository.workspace = true
 anyhow.workspace = true
 directories.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 gpui.workspace = true
 gpui-platform.workspace = true
 pulldown-cmark.workspace = true

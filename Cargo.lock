@@ -6840,6 +6840,7 @@ dependencies = [
  "anyhow",
  "directories",
  "futures-util",
+ "getrandom 0.4.4",
  "gpui-pre",
  "gpui-pre-platform",
  "pulldown-cmark",
@@ -6889,7 +6890,6 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2",
- "subtle",
  "syn 2.0.119",
  "tempfile",
  "thiserror 2.0.21",
@@ -6922,8 +6922,11 @@ dependencies = [
 name = "zaino-protocol"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "hmac",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

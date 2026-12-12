@@ -94,7 +94,8 @@ fn drift_detection_distinguishes_in_sync_drifted_and_unmanaged_for_standalone_an
         b"default_policy = \"standard-dev\"\n\n[claude]\nmodel = \"sonnet\"\n\n[agy]\ntheme = \"dark\"\n",
     );
 
-    let gen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    let gen_out = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("generate");
     assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
 
     let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
@@ -242,7 +243,8 @@ fn generate_skips_drifted_standalone_and_partial_json_files_and_reports_paths() 
         b"transport = \"stdio\"\ncommand = \"npx\"\n",
     );
 
-    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    let first = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("first");
     assert!(first.status.success(), "{}", stderr_text(&first));
 
     let drifted_rule = tmp.path().join(".claude").join("rules").join("drifted.md");
@@ -345,7 +347,8 @@ fn deleting_store_entry_preserves_drifted_partial_json_section_and_reports_it() 
         b"transport = \"stdio\"\ncommand = \"npx\"\n",
     );
 
-    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    let first = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("first");
     assert!(first.status.success(), "{}", stderr_text(&first));
 
     let claude_json = tmp.path().join(".claude.json");
@@ -493,7 +496,8 @@ fn generate_overwrite_restores_store_version_for_standalone_and_partial_json_and
         b"transport = \"stdio\"\ncommand = \"npx\"\n",
     );
 
-    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    let first = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("first");
     assert!(first.status.success(), "{}", stderr_text(&first));
 
     let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
@@ -567,7 +571,8 @@ fn import_path_adopts_drifted_standalone_and_partial_json_and_clears_drift() {
         b"harnesses = [\"claude\"]\ntransport = \"stdio\"\ncommand = \"npx\"\n",
     );
 
-    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    let first = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("first");
     assert!(first.status.success(), "{}", stderr_text(&first));
 
     let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
@@ -767,12 +772,14 @@ fn first_generate_skips_unmanaged_partial_json_owned_keys_without_overwrite() {
     );
     assert!(untouched["mcpServers"].get("demo").is_none());
 
-    let overwrite = daemon_cmd(&tmp)
-        .arg("generate")
-        .arg("--overwrite")
-        .arg(&claude_json)
-        .output()
-        .expect("generate --overwrite");
+    let overwrite = super::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .arg("generate")
+            .arg("--overwrite")
+            .arg(&claude_json),
+        daemon_cmd(&tmp),
+    )
+    .expect("generate --overwrite");
     assert!(overwrite.status.success(), "{}", stderr_text(&overwrite));
 
     let replaced: Value =
@@ -867,7 +874,8 @@ fn import_path_adopts_hooks_sub_entries_and_new_top_level_sections() {
         "hooks/h.toml",
         b"event = \"SessionStart\"\ncommand = \"echo original\"\n",
     );
-    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    let first = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("first");
     assert!(first.status.success(), "{}", stderr_text(&first));
 
     let settings_json = tmp.path().join(".claude").join("settings.json");

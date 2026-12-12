@@ -295,6 +295,7 @@ pub fn run_sync_rpc(
     let rebased = outcome.head_moved;
     let pushed = outcome.report.pushed;
     let generated_files = outcome.report.generate.written_files.len();
+    let pending_approvals = outcome.report.generate.pending_approvals;
     let message = format!(
         "sync complete (committed={committed}, rebased={rebased}, pushed={pushed}, generated={generated_files})"
     );
@@ -304,6 +305,7 @@ pub fn run_sync_rpc(
         rebased,
         pushed,
         generated_files,
+        pending_approvals,
         message,
     })
 }

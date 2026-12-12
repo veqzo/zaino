@@ -18,6 +18,23 @@ mod websocket;
 use zaino_harness::Harness;
 use zaino_protocol::PROTOCOL_VERSION;
 
+fn with_fixture_approval(
+    operation: &mut std::process::Command,
+    mut daemon: std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    let output = operation.output()?;
+    if !String::from_utf8_lossy(&output.stderr).contains("Pending approval ") {
+        return Ok(output);
+    }
+    let approval = daemon.args(["approve", "--all"]).output()?;
+    assert!(
+        approval.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approval.stderr)
+    );
+    operation.output()
+}
+
 #[test]
 fn daemon_exposes_protocol_version_and_harnesses() {
     assert_eq!(zaino_daemon::protocol_version().as_u32(), PROTOCOL_VERSION);

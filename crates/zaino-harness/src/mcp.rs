@@ -32,6 +32,16 @@ pub(crate) enum McpJsonFormat {
     WithoutRemoteTransportType,
 }
 
+pub(crate) fn command_uses_vars(config: &McpServerConfig) -> bool {
+    let has_var = |text: &str| !scan_var_names(text).is_empty();
+    match config {
+        McpServerConfig::Stdio { command, args, .. } => {
+            has_var(command) || args.iter().any(|arg| has_var(arg))
+        }
+        McpServerConfig::Http { url, .. } | McpServerConfig::Sse { url, .. } => has_var(url),
+    }
+}
+
 pub(crate) fn mcp_to_json(expanded: ExpandedMcp, format: McpJsonFormat) -> Value {
     let mut obj = Map::new();
     match expanded {

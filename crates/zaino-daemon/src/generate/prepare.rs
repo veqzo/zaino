@@ -8,7 +8,9 @@ use zaino_config::{SecretMap, StateManifest, load_store, parse_dotenv, sha256_he
 use zaino_harness::{
     GenerationContext, TargetPlatform, allowed_partial_json_targets, apply_json_patch,
     apply_standalone_json_carryover, clean_stale_json_sections, plan_generation,
+    plan_generation_with_command_filter,
 };
+use zaino_protocol::PendingApproval;
 
 use crate::drift::{
     PlannedFileDecision, PlannedPatchDecision, check_planned_file, check_planned_patch,
@@ -27,6 +29,8 @@ pub(super) fn prepare_run(
     previous: Option<&StateManifest>,
     boundaries: &[PathBuf],
     options: &GenerateOptions,
+    approvals: &mut super::approval::Approvals,
+    prompt: &mut dyn FnMut(&PendingApproval) -> bool,
 ) -> Result<PreparedRun, GenerateError> {
     let store = load_store(paths.store_root())?;
     let role = match &options.role {
@@ -40,7 +44,7 @@ pub(super) fn prepare_run(
     };
     let (secrets, mut warnings) = load_secrets(paths)?;
     let claude_paths = paths.claude_paths();
-    let mut plan = plan_generation(&GenerationContext {
+    let context = GenerationContext {
         store: &store,
         store_root: paths.store_root(),
         machine,
@@ -49,6 +53,9 @@ pub(super) fn prepare_run(
         claude_paths: &claude_paths,
         secrets: &secrets,
         platform: TargetPlatform::current(),
+    };
+    let mut plan = plan_generation_with_command_filter(&context, &mut |command| {
+        approvals.allow(&command, previous, &secrets, prompt)
     })?;
     warnings.extend(plan.warnings.into_iter().map(GenerateWarning::Harness));
 
@@ -105,12 +112,30 @@ pub(super) fn prepare_run(
         }
     }
 
+    // Filtering must not make an unmanaged section appear absent to the ownership guard.
+    let unfiltered = if approvals.has_pending()
+        && plan.json_patches.iter().any(|patch| {
+            previous.is_none_or(|manifest| !manifest.entries.contains_key(&patch.target_path))
+        }) {
+        Some(plan_generation(&context)?)
+    } else {
+        None
+    };
     let mut patches = Vec::with_capacity(plan.json_patches.len());
     for patch in plan.json_patches {
         let prev_entry = previous.and_then(|prev| prev.entries.get(&patch.target_path));
+        let sections_for_ownership = unfiltered
+            .as_ref()
+            .and_then(|original| {
+                original
+                    .json_patches
+                    .iter()
+                    .find(|p| p.target_path == patch.target_path)
+            })
+            .map_or(&patch.sections, |p| &p.sections);
         match check_planned_patch(
             &patch.target_path,
-            &patch.sections,
+            sections_for_ownership,
             prev_entry,
             &options.overwrite,
         )? {

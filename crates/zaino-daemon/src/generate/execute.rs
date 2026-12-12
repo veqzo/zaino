@@ -198,6 +198,7 @@ pub(super) fn execute_prepared_run(
         skipped_unmanaged,
         warnings: prepared.warnings,
         entry_errors: prepared.entry_errors,
+        pending_approvals: Vec::new(),
     })
 }
 

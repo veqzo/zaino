@@ -19,14 +19,15 @@ use zaino_daemon::{
     load_local_settings, resolve_bind_addr, save_local_settings, start_server,
 };
 use zaino_protocol::{
-    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_CONFIG_ADOPT,
-    METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
-    METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
-    METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_NOT_FOUND, METHOD_PACKAGES_ADD,
-    METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
-    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOT_INITIALIZED, NOTIFY_CONFIG_CHANGED,
-    NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PARSE_ERROR, PROTOCOL_VERSION,
+    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_SIZE_BYTES,
+    METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ,
+    METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS,
+    METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_NOT_FOUND,
+    METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
+    METHOD_PACKAGES_LIST, METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET,
+    METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOT_INITIALIZED,
+    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PARSE_ERROR,
+    PROTOCOL_VERSION,
 };
 
 type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -3415,6 +3416,75 @@ async fn config_import_file_rejects_unconfirmed_overwrite_paths() {
     assert_eq!(
         std::fs::read_to_string(store.join("mcp/second.toml")).expect("second mcp"),
         "transport = \"stdio\"\ncommand = \"old-second\"\nharnesses = [\"claude\"]\n"
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_file_distinguishes_oversized_existing_file_from_missing_file() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let source = harness.tmp.path().join(".claude.json");
+    std::fs::write(&source, r#"{"mcpServers":{"demo":{"command":"new-demo"}}}"#)
+        .expect("write source");
+
+    let missing = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_preview": "stale"
+        })),
+    )
+    .await
+    .expect("missing preview");
+    assert_eq!(missing["error"]["code"], INVALID_PARAMS, "{missing}");
+    assert_eq!(missing["error"]["data"]["kind"], "unconfirmed_changes");
+    assert_eq!(
+        missing["error"]["data"]["store_paths"],
+        json!(["mcp/demo.toml"])
+    );
+    let missing_preview = missing["error"]["data"]["preview"]
+        .as_str()
+        .expect("missing preview id")
+        .to_owned();
+
+    let target = harness.paths.store_root().as_path().join("mcp/demo.toml");
+    std::fs::create_dir_all(target.parent().expect("target parent")).expect("create mcp dir");
+    let oversized = vec![b'A'; MAX_FRAME_SIZE_BYTES + 1];
+    std::fs::write(&target, &oversized).expect("write oversized target");
+
+    let stale = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source.display().to_string(),
+            "overwrite": true,
+            "confirmed_paths": ["mcp/demo.toml"],
+            "confirmed_preview": missing_preview
+        })),
+    )
+    .await
+    .expect("stale confirmation");
+    assert_eq!(stale["error"]["code"], INVALID_PARAMS, "{stale}");
+    assert_eq!(
+        stale["error"]["data"]["kind"], "unconfirmed_changes",
+        "{stale}"
+    );
+    let oversized_preview = stale["error"]["data"]["preview"]
+        .as_str()
+        .expect("oversized preview id");
+    assert_ne!(oversized_preview, missing_preview.as_str());
+    assert_eq!(
+        std::fs::read(&target).expect("read oversized target"),
+        oversized
     );
 
     harness.handle.shutdown().await;

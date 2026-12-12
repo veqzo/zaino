@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use serde_json::Value;
 use zaino_config::{StoreSnapshot, estimate_tokens, load_store, sha256_hex};
 use zaino_harness::{FilePermissions, Harness, NativeTargetKind, classify_native_path};
@@ -325,6 +326,7 @@ fn adopt_into_store(
         source_bytes,
         classified.as_ref(),
         Some(&tracked_sources),
+        false,
     )?;
     if !preview.report.skipped_files.is_empty() {
         return Err(skipped_secret_error().into());
@@ -524,6 +526,7 @@ fn preview_import(
     source_bytes: Vec<u8>,
     classified: Option<&NativeTargetKind>,
     tracked_sources: Option<&[String]>,
+    tolerate_oversized: bool,
 ) -> Result<ImportPreview, JsonRpcError> {
     let dir = tempfile::tempdir().map_err(|err| {
         JsonRpcError::domain_error(format!("failed to create import preview: {err}"))
@@ -542,6 +545,7 @@ fn preview_import(
         paths.store_root().as_path(),
         preview_paths.store_root().as_path(),
         &preview_store_entries(paths, source, classified)?,
+        tolerate_oversized,
     )?;
     let mut prompter = NonInteractiveSecretPrompter;
     let machine = if tracked_sources.is_some() {
@@ -698,6 +702,47 @@ fn changed_paths_from(paths: &DaemonPaths, report: &ImportReport) -> Vec<String>
     changed
 }
 
+/// Before-state of a Store destination in an import preview fingerprint.
+///
+/// An existing file above [`MAX_STORE_FILE_BYTES`] is unreadable for hashing, so it gets its
+/// own state. It must not share [`Self::Missing`] with a new file, because a stale preview for
+/// a missing file would otherwise confirm the overwrite of an oversized file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PreviewBeforeState {
+    /// The destination did not exist.
+    Missing,
+    /// The destination existed and its bounded bytes were hashed.
+    Existing {
+        /// SHA-256 of the existing bytes.
+        sha256: String,
+    },
+    /// The destination existed but exceeded [`MAX_STORE_FILE_BYTES`].
+    Oversized {
+        /// Observed file length in bytes.
+        len: u64,
+    },
+}
+
+fn preview_before_state(meta_len: u64, existing: Option<&[u8]>) -> PreviewBeforeState {
+    match existing {
+        Some(bytes) => PreviewBeforeState::Existing {
+            sha256: sha256_hex(bytes),
+        },
+        None => PreviewBeforeState::Oversized { len: meta_len },
+    }
+}
+
+fn import_preview_fingerprint(
+    source: &Path,
+    changes: &BTreeMap<String, (PreviewBeforeState, Option<String>)>,
+) -> Result<String, JsonRpcError> {
+    let encoded = serde_json::to_vec(&(source, changes)).map_err(|err| {
+        JsonRpcError::domain_error(format!("failed to encode import preview: {err}"))
+    })?;
+    Ok(sha256_hex(&encoded))
+}
+
 fn import_file_into_store(
     paths: &DaemonPaths,
     params: &ConfigImportFileParams,
@@ -738,7 +783,14 @@ fn import_file_into_store(
     // before the real Store is touched. The promoted preview files are the commit, so a source
     // change after the preview cannot reach the real Store.
     let source_bytes = read_import_source(&source)?;
-    let preview = preview_import(paths, &source, source_bytes, classified.as_ref(), None)?;
+    let preview = preview_import(
+        paths,
+        &source,
+        source_bytes,
+        classified.as_ref(),
+        None,
+        true,
+    )?;
     let preview_entries: Vec<(String, PathBuf)> = preview
         .report
         .destinations
@@ -788,7 +840,7 @@ fn import_file_into_store(
             ))
         })?;
         match std::fs::symlink_metadata(&target) {
-            Ok(_) => {
+            Ok(meta) => {
                 let existing =
                     read_bounded_bytes(&target, MAX_STORE_FILE_BYTES).map_err(|err| {
                         JsonRpcError::domain_error(format!(
@@ -800,14 +852,17 @@ fn import_file_into_store(
                     changes.insert(
                         relative.clone(),
                         (
-                            existing.as_deref().map(sha256_hex),
+                            preview_before_state(meta.len(), existing.as_deref()),
                             Some(sha256_hex(&would_write)),
                         ),
                     );
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                changes.insert(relative.clone(), (None, Some(sha256_hex(&would_write))));
+                changes.insert(
+                    relative.clone(),
+                    (PreviewBeforeState::Missing, Some(sha256_hex(&would_write))),
+                );
             }
             Err(err) => {
                 return Err(JsonRpcError::domain_error(format!(
@@ -824,7 +879,7 @@ fn import_file_into_store(
         let target = store_root.join(removed);
         refuse_store_symlinks(store_root, &target).map_err(import_error_to_jsonrpc)?;
         match std::fs::symlink_metadata(&target) {
-            Ok(_) if !overwrites.iter().any(|path| path == removed) => {
+            Ok(meta) if !overwrites.iter().any(|path| path == removed) => {
                 overwrites.push(removed.clone());
                 let existing =
                     read_bounded_bytes(&target, MAX_STORE_FILE_BYTES).map_err(|err| {
@@ -832,7 +887,10 @@ fn import_file_into_store(
                             "failed to read existing Store file `{removed}`: {err}"
                         ))
                     })?;
-                changes.insert(removed.clone(), (existing.as_deref().map(sha256_hex), None));
+                changes.insert(
+                    removed.clone(),
+                    (preview_before_state(meta.len(), existing.as_deref()), None),
+                );
             }
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -847,10 +905,7 @@ fn import_file_into_store(
     if !overwrites.is_empty() || (params.confirmed_preview.is_some() && !changes.is_empty()) {
         // Bind confirmation to the actual Store changes, including additions paired with
         // replacements. Native bytes outside the imported sections never reach the identifier.
-        let fingerprint = serde_json::to_vec(&(&source, &changes)).map_err(|err| {
-            JsonRpcError::domain_error(format!("failed to encode import preview: {err}"))
-        })?;
-        let fingerprint = sha256_hex(&fingerprint);
+        let fingerprint = import_preview_fingerprint(&source, &changes)?;
         if !params.overwrite {
             return Err(JsonRpcError::import_destination_exists(&overwrites, fingerprint).into());
         }
@@ -991,6 +1046,7 @@ fn copy_store_for_preview(
     source: &Path,
     destination: &Path,
     entries: &[String],
+    tolerate_oversized: bool,
 ) -> Result<(), JsonRpcError> {
     std::fs::create_dir_all(destination).map_err(|err| {
         JsonRpcError::domain_error(format!("failed to create import preview Store: {err}"))
@@ -999,7 +1055,7 @@ fn copy_store_for_preview(
         let from = source.join(entry);
         refuse_store_symlinks(source, &from).map_err(import_error_to_jsonrpc)?;
         if std::fs::symlink_metadata(&from).is_ok() {
-            copy_path_for_preview(&from, &destination.join(entry))?;
+            copy_path_for_preview(&from, &destination.join(entry), tolerate_oversized)?;
         }
     }
     Ok(())
@@ -1014,7 +1070,11 @@ fn read_preview_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     })
 }
 
-fn copy_path_for_preview(from: &Path, to: &Path) -> Result<(), JsonRpcError> {
+fn copy_path_for_preview(
+    from: &Path,
+    to: &Path,
+    tolerate_oversized: bool,
+) -> Result<(), JsonRpcError> {
     let meta = std::fs::symlink_metadata(from).map_err(|err| {
         JsonRpcError::domain_error(format!(
             "failed to inspect Store path `{}` for import preview: {err}",
@@ -1047,7 +1107,11 @@ fn copy_path_for_preview(from: &Path, to: &Path) -> Result<(), JsonRpcError> {
                     from.display()
                 ))
             })?;
-            copy_path_for_preview(&entry.path(), &to.join(entry.file_name()))?;
+            copy_path_for_preview(
+                &entry.path(),
+                &to.join(entry.file_name()),
+                tolerate_oversized,
+            )?;
         }
     } else if meta.is_file() {
         if let Some(parent) = to.parent() {
@@ -1058,14 +1122,25 @@ fn copy_path_for_preview(from: &Path, to: &Path) -> Result<(), JsonRpcError> {
                 ))
             })?;
         }
-        read_preview_bytes(from)
-            .and_then(|bytes| std::fs::write(to, bytes))
-            .map_err(|err| {
-                JsonRpcError::domain_error(format!(
-                    "failed to copy `{}` into the import preview: {err}",
-                    from.display()
-                ))
-            })?;
+        let copy_error = |err: std::io::Error| {
+            JsonRpcError::domain_error(format!(
+                "failed to copy `{}` into the import preview: {err}",
+                from.display()
+            ))
+        };
+        match read_bounded_bytes(from, MAX_STORE_FILE_BYTES) {
+            Ok(Some(bytes)) => std::fs::write(to, bytes).map_err(copy_error)?,
+            // An oversized Store file stays absent from the preview. The import fingerprint
+            // records its own state, so it cannot share a missing file's preview ID.
+            Ok(None) if tolerate_oversized => {}
+            Ok(None) => {
+                return Err(copy_error(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"),
+                )));
+            }
+            Err(err) => return Err(copy_error(err)),
+        }
     }
     Ok(())
 }
@@ -1288,8 +1363,9 @@ pub(super) async fn handle_config_regenerate(
 #[cfg(test)]
 mod tests {
     use super::{
-        ImportReport, MAX_STORE_FILE_BYTES, changed_paths_from, preview_import,
-        promote_import_preview, read_import_source, reanchor_preview_error,
+        ImportReport, MAX_STORE_FILE_BYTES, PreviewBeforeState, changed_paths_from,
+        import_preview_fingerprint, preview_before_state, preview_import, promote_import_preview,
+        read_import_source, reanchor_preview_error,
     };
     use crate::{DaemonPaths, PathOverrides};
     use zaino_harness::{FilePermissions, NativeTargetKind, classify_native_path};
@@ -1326,8 +1402,15 @@ mod tests {
         ));
         let source_bytes =
             read_import_source(&source).map_err(|err| anyhow::anyhow!(err.message))?;
-        let preview = preview_import(&paths, &source, source_bytes, classified.as_ref(), None)
-            .map_err(|err| anyhow::anyhow!(err.message))?;
+        let preview = preview_import(
+            &paths,
+            &source,
+            source_bytes,
+            classified.as_ref(),
+            None,
+            true,
+        )
+        .map_err(|err| anyhow::anyhow!(err.message))?;
 
         std::fs::write(
             &source,
@@ -1362,6 +1445,48 @@ mod tests {
             error.message.contains("exceeds maximum size"),
             "error: {}",
             error.message
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_existing_store_file_has_a_distinct_preview_state() -> anyhow::Result<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let target = tmp.path().join("mcp/demo.toml");
+        std::fs::create_dir_all(target.parent().expect("target parent"))?;
+        let oversized = usize::try_from(MAX_STORE_FILE_BYTES + 1)?;
+        std::fs::write(&target, vec![b'A'; oversized])?;
+        let meta = std::fs::metadata(&target)?;
+        let existing = crate::import::read_bounded_bytes(&target, MAX_STORE_FILE_BYTES)?;
+        assert!(
+            existing.is_none(),
+            "fixture must exceed the Store file bound"
+        );
+
+        let oversized_state = preview_before_state(meta.len(), existing.as_deref());
+        assert_eq!(
+            oversized_state,
+            PreviewBeforeState::Oversized { len: meta.len() }
+        );
+        assert_ne!(oversized_state, PreviewBeforeState::Missing);
+
+        let source = tmp.path().join(".claude.json");
+        let written = zaino_config::sha256_hex(b"new-demo");
+        let missing_changes = std::collections::BTreeMap::from([(
+            "mcp/demo.toml".to_owned(),
+            (PreviewBeforeState::Missing, Some(written.clone())),
+        )]);
+        let oversized_changes = std::collections::BTreeMap::from([(
+            "mcp/demo.toml".to_owned(),
+            (oversized_state, Some(written)),
+        )]);
+        let missing_fingerprint = import_preview_fingerprint(&source, &missing_changes)
+            .map_err(|err| anyhow::anyhow!(err.message))?;
+        let oversized_fingerprint = import_preview_fingerprint(&source, &oversized_changes)
+            .map_err(|err| anyhow::anyhow!(err.message))?;
+        assert_ne!(
+            missing_fingerprint, oversized_fingerprint,
+            "missing and oversized destinations must not share a preview ID"
         );
         Ok(())
     }
@@ -1609,8 +1734,15 @@ mod tests {
 
         let source_bytes =
             read_import_source(&source).map_err(|err| anyhow::anyhow!(err.message))?;
-        let preview = preview_import(&paths, &source, source_bytes, classified.as_ref(), None)
-            .map_err(|err| anyhow::anyhow!(err.message))?;
+        let preview = preview_import(
+            &paths,
+            &source,
+            source_bytes,
+            classified.as_ref(),
+            None,
+            true,
+        )
+        .map_err(|err| anyhow::anyhow!(err.message))?;
         assert!(
             preview
                 .paths

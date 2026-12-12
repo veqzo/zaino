@@ -421,17 +421,8 @@ pub(super) fn preserve_existing_routing(
     converted: &str,
     target: &Path,
 ) -> Result<String, ImportError> {
-    let existing_raw = match fs::read_to_string(target) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(converted.to_owned());
-        }
-        Err(source) => {
-            return Err(ImportError::ReadFile {
-                path: target.to_path_buf(),
-                source,
-            });
-        }
+    let Some(existing_raw) = super::read_existing_markdown(target)? else {
+        return Ok(converted.to_owned());
     };
     let markdown_error = |source| ImportError::Markdown {
         path: target.to_path_buf(),

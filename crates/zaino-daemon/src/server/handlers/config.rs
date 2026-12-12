@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
-use zaino_config::{StoreSnapshot, estimate_tokens, load_store};
+use zaino_config::{StoreSnapshot, estimate_tokens, load_store, sha256_hex};
 use zaino_harness::{FilePermissions, Harness, NativeTargetKind, classify_native_path};
 use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind, ConfigImportFileParams,
@@ -244,6 +244,12 @@ pub(super) async fn handle_config_adopt(
 
     match outcome {
         Ok(outcome) => {
+            tracing::debug!(
+                bytes_written = outcome.bytes_written,
+                skipped_secret_count = outcome.skipped_secret_count,
+                warning_count = outcome.warning_count,
+                "processed Adopt"
+            );
             if !outcome.changed_paths.is_empty() {
                 emit_config_changed(&state.notifications, outcome.changed_paths, "adopt");
             }
@@ -265,6 +271,7 @@ pub(super) async fn handle_config_adopt(
 struct AdoptOutcome {
     bytes_written: usize,
     skipped_secret_count: usize,
+    warning_count: usize,
     changed_paths: Vec<String>,
 }
 
@@ -293,7 +300,7 @@ fn adopt_into_store(
     source_path: &str,
     store_path: &str,
 ) -> Result<AdoptOutcome, AdoptionFailure> {
-    let rel = validate_adopt_target(paths, source_path, store_path)?;
+    let (rel, recorded_hash) = validate_adopt_target(paths, source_path, store_path)?;
     let source = std::fs::canonicalize(source_path).map_err(|err| {
         JsonRpcError::domain_error(format!("failed to resolve source path: {err}"))
     })?;
@@ -301,12 +308,26 @@ fn adopt_into_store(
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
     let canonical_claude = paths.claude_paths();
     let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
+    let source_bytes = read_import_source(&source)?;
+    if sha256_hex(&source_bytes) == recorded_hash {
+        return Err(JsonRpcError::invalid_params(
+            "config.adopt requires a native target with Drift",
+        )
+        .into());
+    }
     let tracked_sources = [store_rel_string(&rel)];
-    let preview = preview_import(paths, &source, classified.as_ref(), Some(&tracked_sources))?;
+    let preview = preview_import(
+        paths,
+        &source,
+        source_bytes,
+        classified.as_ref(),
+        Some(&tracked_sources),
+    )?;
     if !preview.report.skipped_files.is_empty() {
         return Err(skipped_secret_error().into());
     }
     let skipped_secret_count = preview.report.skipped_secrets.len();
+    let warning_count = preview.report.warnings.len();
     let preview_destination = preview.paths.store_root().as_path().join(&rel);
     if !preview
         .report
@@ -314,6 +335,14 @@ fn adopt_into_store(
         .iter()
         .any(|imported| paths_lexically_equal(imported, &preview_destination))
     {
+        if skipped_secret_count > 0 && preview.report.destinations.contains(&preview_destination) {
+            return Ok(AdoptOutcome {
+                bytes_written: 0,
+                skipped_secret_count,
+                warning_count,
+                changed_paths: Vec::new(),
+            });
+        }
         return Err(JsonRpcError::domain_error(
             "config.adopt did not write the requested Store file",
         )
@@ -335,8 +364,7 @@ fn adopt_into_store(
         }
     };
     let changed_paths = changed_paths_from(paths, &report);
-    let destination = paths.store_root().as_path().join(&rel);
-    let len = match std::fs::metadata(&destination) {
+    let len = match std::fs::metadata(&preview_destination) {
         Ok(meta) => meta.len(),
         Err(err) => {
             return Err(AdoptionFailure {
@@ -348,8 +376,13 @@ fn adopt_into_store(
         }
     };
     Ok(AdoptOutcome {
-        bytes_written: usize::try_from(len).unwrap_or(usize::MAX),
+        bytes_written: if changed_paths.is_empty() {
+            0
+        } else {
+            usize::try_from(len).unwrap_or(usize::MAX)
+        },
         skipped_secret_count,
+        warning_count,
         changed_paths,
     })
 }
@@ -358,7 +391,7 @@ fn validate_adopt_target(
     paths: &DaemonPaths,
     source_path: &str,
     store_path: &str,
-) -> Result<PathBuf, JsonRpcError> {
+) -> Result<(PathBuf, String), JsonRpcError> {
     let source = PathBuf::from(source_path);
     if !source.is_absolute() {
         return Err(JsonRpcError::invalid_params(
@@ -395,18 +428,7 @@ fn validate_adopt_target(
             "store_path does not match the native target",
         ));
     }
-    let drift = crate::drift::detect_drift(paths)
-        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-    if !drift
-        .drifted
-        .iter()
-        .any(|status| paths_lexically_equal(&status.path, &source))
-    {
-        return Err(JsonRpcError::invalid_params(
-            "config.adopt requires a native target with Drift",
-        ));
-    }
-    Ok(rel)
+    Ok((rel, entry.content_hash.clone()))
 }
 
 pub(super) async fn handle_config_import_file(
@@ -479,13 +501,8 @@ struct ImportPreview {
     source_bytes: Vec<u8>,
 }
 
-fn preview_import(
-    paths: &DaemonPaths,
-    source: &Path,
-    classified: Option<&NativeTargetKind>,
-    tracked_sources: Option<&[String]>,
-) -> Result<ImportPreview, JsonRpcError> {
-    let source_bytes = read_bounded_bytes(source, MAX_STORE_FILE_BYTES)
+fn read_import_source(source: &Path) -> Result<Vec<u8>, JsonRpcError> {
+    read_bounded_bytes(source, MAX_STORE_FILE_BYTES)
         .map_err(|err| {
             JsonRpcError::domain_error(format!(
                 "failed to read import source `{}`: {err}",
@@ -496,7 +513,16 @@ fn preview_import(
             JsonRpcError::domain_error(format!(
                 "source file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"
             ))
-        })?;
+        })
+}
+
+fn preview_import(
+    paths: &DaemonPaths,
+    source: &Path,
+    source_bytes: Vec<u8>,
+    classified: Option<&NativeTargetKind>,
+    tracked_sources: Option<&[String]>,
+) -> Result<ImportPreview, JsonRpcError> {
     let dir = tempfile::tempdir().map_err(|err| {
         JsonRpcError::domain_error(format!("failed to create import preview: {err}"))
     })?;
@@ -621,7 +647,7 @@ fn promote_import_preview(
     }
 
     for write in &writes {
-        let bytes = match std::fs::read(&write.preview_path) {
+        let bytes = match read_preview_bytes(&write.preview_path) {
             Ok(bytes) => bytes,
             Err(err) => {
                 return Err(promotion_failure(
@@ -704,7 +730,8 @@ fn import_file_into_store(
     // sources, reveals the daemon-chosen destinations, and detects differing existing files
     // before the real Store is touched. The promoted preview files are the commit, so a source
     // change after the preview cannot reach the real Store.
-    let preview = preview_import(paths, &source, classified.as_ref(), None)?;
+    let source_bytes = read_import_source(&source)?;
+    let preview = preview_import(paths, &source, source_bytes, classified.as_ref(), None)?;
     let preview_entries: Vec<(String, PathBuf)> = preview
         .report
         .destinations
@@ -760,17 +787,18 @@ fn import_file_into_store(
                 }
             }
             Ok(_) => {
-                let existing = std::fs::read(&target).map_err(|err| {
-                    JsonRpcError::domain_error(format!(
-                        "failed to read existing Store file `{relative}`: {err}"
-                    ))
-                })?;
-                let would_write = std::fs::read(preview_absolute).map_err(|err| {
+                let existing =
+                    read_bounded_bytes(&target, MAX_STORE_FILE_BYTES).map_err(|err| {
+                        JsonRpcError::domain_error(format!(
+                            "failed to read existing Store file `{relative}`: {err}"
+                        ))
+                    })?;
+                let would_write = read_preview_bytes(preview_absolute).map_err(|err| {
                     JsonRpcError::domain_error(format!(
                         "failed to read import preview for `{relative}`: {err}"
                     ))
                 })?;
-                if existing != would_write {
+                if existing.as_deref() != Some(&would_write) {
                     changed.push(relative.clone());
                 }
             }
@@ -959,6 +987,15 @@ fn copy_store_for_preview(
     Ok(())
 }
 
+fn read_preview_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_bounded_bytes(path, MAX_STORE_FILE_BYTES)?.ok_or_else(|| {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"),
+        )
+    })
+}
+
 fn copy_path_for_preview(from: &Path, to: &Path) -> Result<(), JsonRpcError> {
     let meta = std::fs::symlink_metadata(from).map_err(|err| {
         JsonRpcError::domain_error(format!(
@@ -1003,12 +1040,14 @@ fn copy_path_for_preview(from: &Path, to: &Path) -> Result<(), JsonRpcError> {
                 ))
             })?;
         }
-        std::fs::copy(from, to).map_err(|err| {
-            JsonRpcError::domain_error(format!(
-                "failed to copy `{}` into the import preview: {err}",
-                from.display()
-            ))
-        })?;
+        read_preview_bytes(from)
+            .and_then(|bytes| std::fs::write(to, bytes))
+            .map_err(|err| {
+                JsonRpcError::domain_error(format!(
+                    "failed to copy `{}` into the import preview: {err}",
+                    from.display()
+                ))
+            })?;
     }
     Ok(())
 }
@@ -1274,7 +1313,7 @@ pub(super) async fn handle_config_regenerate(
 mod tests {
     use super::{
         ImportReport, MAX_STORE_FILE_BYTES, changed_paths_from, preview_import,
-        promote_import_preview, reanchor_preview_error,
+        promote_import_preview, read_import_source, reanchor_preview_error,
     };
     use crate::{DaemonPaths, PathOverrides};
     use zaino_harness::{FilePermissions, NativeTargetKind, classify_native_path};
@@ -1309,7 +1348,9 @@ mod tests {
             classified,
             Some(NativeTargetKind::ClaudeMcpConfig)
         ));
-        let preview = preview_import(&paths, &source, classified.as_ref(), None)
+        let source_bytes =
+            read_import_source(&source).map_err(|err| anyhow::anyhow!(err.message))?;
+        let preview = preview_import(&paths, &source, source_bytes, classified.as_ref(), None)
             .map_err(|err| anyhow::anyhow!(err.message))?;
 
         std::fs::write(
@@ -1332,25 +1373,13 @@ mod tests {
     }
 
     #[test]
-    fn preview_rejects_source_over_max_store_file_bytes() -> anyhow::Result<()> {
+    fn import_source_rejects_files_over_max_store_file_bytes() -> anyhow::Result<()> {
         let tmp = tempfile::TempDir::new()?;
-        let home = tmp.path().join("home");
-        std::fs::create_dir_all(&home)?;
-        let paths = DaemonPaths::resolve(&PathOverrides {
-            home_dir: Some(home.clone()),
-            store_dir: Some(tmp.path().join("store")),
-            config_dir: Some(tmp.path().join("config")),
-            data_dir: Some(tmp.path().join("data")),
-            ..PathOverrides::default()
-        })?;
         let source = tmp.path().join("oversized.sh");
         let oversized = usize::try_from(MAX_STORE_FILE_BYTES + 1)?;
         std::fs::write(&source, vec![b'A'; oversized])?;
-        let canonical_home = std::fs::canonicalize(paths.home_dir())?;
-        let canonical_claude = paths.claude_paths();
         let source = std::fs::canonicalize(&source)?;
-        let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
-        let error = preview_import(&paths, &source, classified.as_ref(), None)
+        let error = read_import_source(&source)
             .err()
             .ok_or_else(|| anyhow::anyhow!("oversized source must be rejected"))?;
         assert!(
@@ -1602,7 +1631,9 @@ mod tests {
             Some(NativeTargetKind::ClaudeMcpConfig)
         ));
 
-        let preview = preview_import(&paths, &source, classified.as_ref(), None)
+        let source_bytes =
+            read_import_source(&source).map_err(|err| anyhow::anyhow!(err.message))?;
+        let preview = preview_import(&paths, &source, source_bytes, classified.as_ref(), None)
             .map_err(|err| anyhow::anyhow!(err.message))?;
         assert!(
             preview

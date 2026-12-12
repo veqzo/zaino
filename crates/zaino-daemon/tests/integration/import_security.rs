@@ -11,8 +11,30 @@ use zaino_daemon::{
 };
 use zaino_protocol::MAX_FRAME_SIZE_BYTES;
 
-mod audit_cases;
+pub(crate) mod audit_cases;
 mod final_review;
+
+#[test]
+fn import_refuses_oversized_store_markdown_without_writing() -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new()?;
+    let paths = test_paths(home.path())?;
+    let source = home.path().join(".claude/rules/audit.md");
+    write_fixture(&source, "# Edited\n")?;
+    let target = paths.store_root().as_path().join("rules/audit.md");
+    let existing = "a".repeat(MAX_FRAME_SIZE_BYTES + 1);
+    write_fixture(&target, &existing)?;
+
+    let result = import_path(&paths, &source, &mut NonInteractiveSecretPrompter);
+
+    assert!(matches!(
+        result,
+        Err(zaino_daemon::ImportError::FileTooLarge { .. }
+            | zaino_daemon::ImportError::StoreLoad(_))
+    ));
+    assert_eq!(fs::read(&target)?, existing.as_bytes());
+    assert_eq!(fs::read(&source)?, b"# Edited\n");
+    Ok(())
+}
 
 fn assert_pem_support_skip(report: &ImportReport, path: &Path) {
     assert!(

@@ -31,7 +31,7 @@ pub use manifest::{
 };
 pub use markdown_store::{
     AgentEntry, CommandEntry, MarkdownStore, RuleEntry, SkillEntry, StoreLoadError, SupportingFile,
-    load_markdown_store,
+    load_markdown_routing, load_markdown_store,
 };
 pub use packages::{
     PackageManifest, PackageManifestError, PackageName, PackageNameError, PackageSkill,
@@ -43,11 +43,12 @@ pub use secrets::{
     DetectedSecret, ExpandedText, ExpansionMode, SecretError, SecretMap, SecretSource,
     detect_secret_value, expand_json_value, expand_str, is_exempt_secret_value, is_only_var_refs,
     is_secret_key_name, is_secret_value_pattern, is_valid_var_name, private_key_marker,
-    push_unique_var_names, redact_secret_preview, replace_secret_with_var, scan_var_names,
-    secret_key_value, secret_pattern_spans, suggest_var_name,
+    push_unique_var_names, redact_secret_preview, replace_secret_with_var, scan_secret_patterns,
+    scan_var_names, secret_key_value, secret_pattern_spans, suggest_var_name,
 };
 pub use store::{
     STORE_GITIGNORE, STORE_SUBDIRS, StoreError, StoreInitReport, StoreRoot, init_store,
+    read_bounded,
 };
 pub use structured_store::{
     HookCommand, HookEntry, HookEvent, HookMatcher, HookTool, LineupEntry, LineupRoleAssignment,

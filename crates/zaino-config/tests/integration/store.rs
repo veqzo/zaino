@@ -1,5 +1,53 @@
+use std::io::{self, Read};
+
 use tempfile::TempDir;
-use zaino_config::{STORE_SUBDIRS, StoreError, StoreRoot, init_store};
+use zaino_config::{STORE_SUBDIRS, StoreError, StoreRoot, init_store, read_bounded};
+
+#[test]
+fn bounded_read_follows_actual_stream_length() -> io::Result<()> {
+    const LIMIT: u64 = 64;
+    for (advertised, actual, consumed, accepted) in [
+        (64, 64, 64, true),
+        (64, 65, 65, false),
+        (0, 1000, 65, false),
+        (1000, 63, 63, true),
+    ] {
+        let reader = tempfile::tempfile()?;
+        reader.set_len(advertised)?;
+        let advertised = reader.metadata()?.len();
+        reader.set_len(actual)?;
+        let mut bytes_read = 0;
+        let result = read_bounded(
+            CountingReader {
+                reader,
+                bytes_read: &mut bytes_read,
+            },
+            LIMIT,
+        )?;
+        assert_eq!(
+            bytes_read, consumed,
+            "advertised {advertised}, actual {actual}"
+        );
+        assert_eq!(
+            result.map(|bytes| bytes.len() as u64),
+            accepted.then_some(actual)
+        );
+    }
+    Ok(())
+}
+
+struct CountingReader<'a, R> {
+    reader: R,
+    bytes_read: &'a mut u64,
+}
+
+impl<R: Read> Read for CountingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = self.reader.read(buf)?;
+        *self.bytes_read += len as u64;
+        Ok(len)
+    }
+}
 
 #[test]
 fn init_store_creates_expected_subdirectories_and_is_idempotent() {

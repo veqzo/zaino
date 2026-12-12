@@ -16,6 +16,19 @@ pub fn is_secret_value_pattern(text: &str) -> bool {
 
 /// Returns byte ranges of known credentials without their surrounding syntax.
 pub fn secret_pattern_spans(text: &str, shell_refs: bool) -> Vec<Range<usize>> {
+    scan_secret_patterns(text, shell_refs, |_, _| {})
+}
+
+/// Returns the same spans and observes forward scan work at each cursor.
+///
+/// The byte count includes the current character and token lookahead, including
+/// the delimiter when present. Prefix matching uses a separate reverse pass
+/// with a fixed set of prefixes.
+pub fn scan_secret_patterns(
+    text: &str,
+    shell_refs: bool,
+    mut observe: impl FnMut(usize, usize),
+) -> Vec<Range<usize>> {
     let mut found = prefix_spans(text);
     let mut cursor = 0;
     let mut quote = None;
@@ -40,10 +53,12 @@ pub fn secret_pattern_spans(text: &str, shell_refs: bool) -> Vec<Range<usize>> {
         if rest.starts_with("://") {
             let start = cursor + 3;
             let url = value_token(&text[start..], true, expand);
+            observe(cursor, 3 + lookahead_bytes(&text[start..], url.len()));
             url_spans(url, start, expand, &mut found);
             cursor = start + url.len();
             continue;
         }
+        let mut inspected = ch.len_utf8();
         if is_boundary(text.as_bytes(), cursor) {
             let mut auth_end = None;
             for (name, bearer) in [("Bearer ", true), ("Basic ", false)] {
@@ -51,12 +66,14 @@ pub fn secret_pattern_spans(text: &str, shell_refs: bool) -> Vec<Range<usize>> {
                     continue;
                 };
                 let trimmed = after.trim_start();
+                inspected += rest.len() - trimmed.len();
                 if expand && trimmed.starts_with('\x60') {
                     continue;
                 }
                 let raw = trimmed.strip_prefix(['\'', '"', '\x60']).unwrap_or(trimmed);
                 let expand = expand && !trimmed.starts_with('\'');
                 let raw_token = value_token(raw, false, expand);
+                inspected += trimmed.len() - raw.len() + lookahead_bytes(raw, raw_token.len());
                 let token = raw_token.trim_end_matches('.');
                 let offset = text.len() - raw.len();
                 if has_unclosed_braced_reference(raw) {
@@ -74,14 +91,20 @@ pub fn secret_pattern_spans(text: &str, shell_refs: bool) -> Vec<Range<usize>> {
                 }
             }
             if let Some(end) = auth_end {
+                observe(cursor, inspected);
                 cursor = end;
                 continue;
             }
         }
+        observe(cursor, inspected);
         cursor += ch.len_utf8();
     }
     found.sort_unstable_by_key(|range| (range.start, range.end));
     found
+}
+
+fn lookahead_bytes(text: &str, token_len: usize) -> usize {
+    token_len + text[token_len..].chars().next().map_or(0, char::len_utf8)
 }
 
 fn is_boundary(bytes: &[u8], index: usize) -> bool {

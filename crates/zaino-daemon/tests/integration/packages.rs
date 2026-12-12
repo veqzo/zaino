@@ -587,6 +587,74 @@ fn package_add_rejects_an_oversized_upstream_blob() {
 }
 
 #[test]
+fn package_add_enforces_the_aggregate_limit() {
+    const FILE_LIMIT: usize = 5 * 1024 * 1024;
+    const PACKAGE_LIMIT: usize = 10 * FILE_LIMIT;
+    const SKILL: &str = "---\nname: budget\ndescription: Budget\n---\n\nBody\n";
+
+    let fixture = BareRepoFixture::new("budget-pack");
+    fixture.write_file("skills/budget/SKILL.md", SKILL);
+    for index in 0..10 {
+        let size = if index == 9 {
+            FILE_LIMIT - SKILL.len()
+        } else {
+            FILE_LIMIT
+        };
+        fs::write(
+            fixture.work_dir.join(format!("skills/budget/{index}.bin")),
+            vec![b'x'; size],
+        )
+        .expect("write package blob");
+    }
+
+    for total in [PACKAGE_LIMIT, PACKAGE_LIMIT + 1] {
+        if total > PACKAGE_LIMIT {
+            let last = fixture.work_dir.join("skills/budget/9.bin");
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(last)
+                .expect("open last blob");
+            std::io::Write::write_all(&mut file, b"x").expect("grow last blob");
+        }
+        fixture.commit_and_push("package boundary");
+        let home = TempDir::new().expect("create home");
+        init_daemon(&home);
+        let out = daemon_cmd(&home)
+            .args(["package", "add", &fixture.repo_arg()])
+            .output()
+            .expect("run package add");
+        let store = home.path().join(".zaino");
+        let skill = store.join("skills/budget");
+        let manifest = store.join("packages/budget-pack.toml");
+        if total == PACKAGE_LIMIT {
+            assert!(out.status.success(), "{}", stderr_text(&out));
+            let installed: u64 = fs::read_dir(skill)
+                .expect("read installed Skill")
+                .map(|entry| {
+                    entry
+                        .expect("Skill entry")
+                        .metadata()
+                        .expect("file size")
+                        .len()
+                })
+                .sum();
+            assert_eq!(installed, PACKAGE_LIMIT as u64);
+            assert!(manifest.is_file());
+        } else {
+            assert!(!out.status.success());
+            assert!(
+                stderr_text(&out).contains("52428801"),
+                "{}",
+                stderr_text(&out)
+            );
+            assert!(!skill.exists());
+            assert!(!manifest.exists());
+            assert!(!store.join("THIRD_PARTY_NOTICES.md").exists());
+        }
+    }
+}
+
+#[test]
 fn package_add_rolls_back_earlier_skills_when_a_later_read_fails() {
     let home = TempDir::new().expect("create home dir");
     init_daemon(&home);

@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zaino_config::{
     ConditionContext, ConditionalError, Frontmatter, FrontmatterError, MarkdownDocument,
-    StoreError, StoreLoadError, StoreRoot, init_store, is_valid_var_name, load_markdown_store,
-    merge_conditional_body, parse_markdown_document, splice_markdown_body,
+    StoreError, StoreLoadError, StoreRoot, init_store, is_valid_var_name, load_markdown_routing,
+    merge_conditional_body, parse_markdown_document, read_bounded, splice_markdown_body,
 };
 use zaino_harness::{
     FilePermissions, Harness, MarkdownImportOptions, NativeTargetKind, classify_native_path,
@@ -33,16 +33,22 @@ use structured::{
 pub(crate) const MAX_STORE_FILE_BYTES: u64 = zaino_protocol::MAX_FRAME_SIZE_BYTES as u64;
 
 pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
-    use std::io::Read as _;
+    read_bounded(fs::File::open(path)?, max_bytes)
+}
 
-    let file = fs::File::open(path)?;
-    let limit = max_bytes.saturating_add(1);
-    let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        Ok(None)
-    } else {
-        Ok(Some(bytes))
+fn read_existing_markdown(path: &Path) -> Result<Option<String>, ImportError> {
+    match markdown::read_utf8(path) {
+        Ok(Some(text)) => Ok(Some(text)),
+        Ok(None) => Err(ImportError::FileTooLarge {
+            path: path.to_path_buf(),
+            max_bytes: MAX_STORE_FILE_BYTES,
+        }),
+        Err(ImportError::ReadFile { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -805,15 +811,8 @@ fn ensure_variant_target_allowed(
     native_name: &str,
     source: &Path,
 ) -> Result<(), ImportError> {
-    let existing_raw = match fs::read_to_string(target) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source_err) => {
-            return Err(ImportError::ReadFile {
-                path: target.to_path_buf(),
-                source: source_err,
-            });
-        }
+    let Some(existing_raw) = read_existing_markdown(target)? else {
+        return Ok(());
     };
     let doc = parse_markdown_document(&existing_raw).map_err(|source| ImportError::Markdown {
         path: target.to_path_buf(),
@@ -928,9 +927,11 @@ fn resolve_store_rule_target(
     file_name: &str,
 ) -> Result<Option<PathBuf>, ImportError> {
     let manifest_source = manifest_source(paths, native_path)?;
-    let store = load_markdown_store(&StoreRoot::new(store_root.to_path_buf()))?;
-    let matches: Vec<_> = store
-        .rules
+    let (rules, _) = load_markdown_routing(
+        &StoreRoot::new(store_root.to_path_buf()),
+        MAX_STORE_FILE_BYTES,
+    )?;
+    let matches: Vec<_> = rules
         .iter()
         .filter(|rule| {
             !rule.is_root
@@ -953,10 +954,7 @@ fn resolve_store_rule_target(
     if let Some(source) = manifest_source
         .as_deref()
         .filter(|source| source.starts_with("rules/"))
-        && let Some(rule) = store
-            .rules
-            .iter()
-            .find(|rule| rule.store_path.as_str() == source)
+        && let Some(rule) = rules.iter().find(|rule| rule.store_path.as_str() == source)
         && !rule.is_root
         && rule.doc.routing.matches_harness(harness.as_str())
     {
@@ -985,9 +983,11 @@ pub(crate) fn resolve_store_skill_dir(
 ) -> Result<PathBuf, ImportError> {
     let default_dir = store_root.join("skills").join(skill_name);
     let manifest_source = manifest_source(paths, native_path)?;
-    let store = load_markdown_store(&StoreRoot::new(store_root.to_path_buf()))?;
-    let matches: Vec<_> = store
-        .skills
+    let (_, skills) = load_markdown_routing(
+        &StoreRoot::new(store_root.to_path_buf()),
+        MAX_STORE_FILE_BYTES,
+    )?;
+    let matches: Vec<_> = skills
         .iter()
         .filter(|skill| {
             skill.native_name() == skill_name
@@ -1011,7 +1011,7 @@ pub(crate) fn resolve_store_skill_dir(
     }
     if let Some(dir) = manifest_dir
         && let Some(name) = dir.file_name().and_then(|name| name.to_str())
-        && let Some(skill) = store.skills.iter().find(|skill| skill.name == name)
+        && let Some(skill) = skills.iter().find(|skill| skill.name == name)
         && skill.doc.routing.matches_harness(harness.as_str())
         && (harness != Harness::Agy || skill.agy_generate_included())
     {
@@ -1029,8 +1029,7 @@ pub(crate) fn resolve_store_skill_dir(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
-            let same_native = store
-                .skills
+            let same_native = skills
                 .iter()
                 .find(|skill| skill.name == variant_name)
                 .is_some_and(|skill| skill.native_name() == skill_name);
@@ -1137,8 +1136,8 @@ pub(super) fn merge_or_convert_markdown_for_store(
             ),
         });
     }
-    match fs::read_to_string(dest_path) {
-        Ok(existing_store_raw) => {
+    match read_existing_markdown(dest_path)? {
+        Some(existing_store_raw) => {
             let existing_doc = parse_markdown_document(&existing_store_raw).map_err(|source| {
                 ImportError::Markdown {
                     path: dest_path.to_path_buf(),
@@ -1180,13 +1179,7 @@ pub(super) fn merge_or_convert_markdown_for_store(
                 }
             })
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            convert_markdown(native_path, raw, opts)
-        }
-        Err(source) => Err(ImportError::ReadFile {
-            path: dest_path.to_path_buf(),
-            source,
-        }),
+        None => convert_markdown(native_path, raw, opts),
     }
 }
 
@@ -1345,15 +1338,23 @@ pub(super) fn write_store_file(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     refuse_store_symlinks(store_root, path)?;
+    if contents.len() as u64 > MAX_STORE_FILE_BYTES {
+        return Err(ImportError::FileTooLarge {
+            path: path.to_path_buf(),
+            max_bytes: MAX_STORE_FILE_BYTES,
+        });
+    }
     report.destinations.push(path.to_path_buf());
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_file()
     {
-        let existing = fs::read(path).map_err(|source| ImportError::ReadFile {
-            path: path.to_path_buf(),
-            source,
+        let existing = read_bounded_bytes(path, MAX_STORE_FILE_BYTES).map_err(|source| {
+            ImportError::ReadFile {
+                path: path.to_path_buf(),
+                source,
+            }
         })?;
-        if existing == contents {
+        if existing.as_deref() == Some(contents) {
             return Ok(());
         }
         if overwrite == OverwriteMode::SkipConflicts {

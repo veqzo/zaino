@@ -84,14 +84,18 @@ impl TestHarness {
     }
 
     async fn connect(&self) -> anyhow::Result<WsClient> {
-        let mut req = self.ws_url().into_client_request()?;
-        req.headers_mut().insert(
-            http::header::AUTHORIZATION,
-            format!("Bearer {}", self.token).parse()?,
-        );
-        let (ws, _) = connect_async(req).await?;
-        Ok(ws)
+        connect_with_token(&self.ws_url(), &self.token).await
     }
+}
+
+async fn connect_with_token(url: &str, token: &str) -> anyhow::Result<WsClient> {
+    let mut req = url.into_client_request()?;
+    req.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {token}").parse()?,
+    );
+    let (ws, _) = connect_async(req).await?;
+    Ok(ws)
 }
 
 async fn send_rpc(
@@ -751,18 +755,12 @@ async fn phase1_rpc_parity_and_live_notifications() {
         .await
         .expect("rpc");
     assert_eq!(s_run["result"]["committed"], true);
-    // The watcher may emit an earlier `sync.status_changed` (`dirty: true`) from `git init`.
-    let mut clean_seen = false;
-    for _ in 0..4 {
-        let sync_notif = recv_notification(&mut ws, NOTIFY_SYNC_STATUS_CHANGED)
-            .await
-            .expect("notif");
-        if sync_notif["params"]["status"]["dirty"] == false {
-            clean_seen = true;
-            break;
-        }
-    }
-    assert!(clean_seen, "expected sync.status_changed with dirty=false");
+    // The watcher can emit multiple dirty notifications while Git initializes the Store.
+    recv_notification_matching(&mut ws, NOTIFY_SYNC_STATUS_CHANGED, |params| {
+        params["status"]["dirty"] == false
+    })
+    .await
+    .expect("sync.status_changed with dirty=false");
 
     // daemon.restart triggers clean shutdown
     let restart = send_rpc(&mut ws, 20, METHOD_DAEMON_RESTART, None)
@@ -2185,61 +2183,149 @@ async fn failed_config_adopt_leaves_the_store_unchanged() {
 
 #[tokio::test]
 async fn config_adopt_reports_partial_and_whole_secret_skips() {
-    let harness = TestHarness::start().await.expect("start harness");
-    let mut ws = harness.connect().await.expect("connect ws");
-    let init = initialize_client(&mut ws, 1).await.expect("init");
-    assert!(init.get("result").is_some(), "init failed: {init}");
+    use crate::import_security::audit_cases::{AuditDecision, paired_decisions};
 
-    let store = harness.paths.store_root().as_path().join("rules/audit.md");
-    std::fs::create_dir_all(store.parent().expect("rule directory"))
-        .expect("create rule directory");
-    std::fs::write(&store, "# Audit\n\nOriginal text.\n").expect("write Store rule");
-    let generate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+    for case in paired_decisions() {
+        let logs = tempfile::NamedTempFile::new().expect("create log capture");
+        let home = TempDir::new().expect("create audit home");
+        let store = home.path().join(".zaino");
+        init_store(&zaino_config::StoreRoot::new(store.clone())).expect("initialize Store");
+        case.prepare(&store).expect("prepare Store");
+        let (mut child, mut ws) = start_adopt_audit_daemon(home.path(), &logs)
+            .await
+            .expect("start audit Daemon");
+        assert!(
+            initialize_client(&mut ws, 1)
+                .await
+                .expect("init")
+                .get("result")
+                .is_some()
+        );
+        let regenerate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+            .await
+            .expect("regenerate");
+        assert!(regenerate.get("result").is_some(), "{}", case.name);
+
+        let native = home.path().join(case.source);
+        std::fs::write(&native, &case.input).expect("write audit fixture");
+        let response = send_rpc(
+            &mut ws,
+            3,
+            METHOD_CONFIG_ADOPT,
+            Some(json!({"source_path": native, "store_path": case.target})),
+        )
         .await
-        .expect("regenerate");
-    assert!(
-        generate.get("result").is_some(),
-        "generate failed: {generate}"
-    );
+        .expect("Adopt");
+        child.kill().await.expect("stop audit Daemon");
+        let logs = std::fs::read_to_string(logs.path()).expect("captured logs");
+        if let Some(secret) = &case.secret {
+            assert!(
+                !response.to_string().contains(secret) && !logs.contains(secret),
+                "{}",
+                case.name
+            );
+        }
+        let refused = matches!(
+            case.decision,
+            AuditDecision::ReplaceOrRefuse | AuditDecision::RefuseFile
+        );
+        if refused {
+            assert_eq!(response["error"]["code"], INVALID_PARAMS, "{}", case.name);
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| {
+                        message.contains("skipped because it contains a secret")
+                    }),
+                "{}",
+                case.name
+            );
+        } else {
+            assert!(
+                logs.lines().any(|line| {
+                    line.contains("processed Adopt")
+                        && line.contains(if case.decision == AuditDecision::OmitBlock {
+                            "warning_count=1"
+                        } else {
+                            "warning_count=0"
+                        })
+                }),
+                "{}",
+                case.name
+            );
+            let bytes_written = if case.seed() == case.expected {
+                0
+            } else {
+                case.expected.len()
+            };
+            assert_eq!(
+                response["result"],
+                json!({
+                    "store_path": case.target,
+                    "bytes_written": bytes_written,
+                    "skipped_secret_count": usize::from(case.decision == AuditDecision::OmitBlock),
+                }),
+                "{}",
+                case.name
+            );
+        }
+        let expected = if refused { case.seed() } else { &case.expected };
+        assert_eq!(
+            std::fs::read(store.join(case.target)).expect("Store bytes"),
+            expected.as_bytes(),
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            std::fs::read(native).expect("native bytes"),
+            case.input.as_bytes(),
+            "{}",
+            case.name
+        );
+    }
+}
 
-    let native = harness.tmp.path().join(".claude/rules/audit.md");
-    let params = json!({
-        "source_path": native.display().to_string(),
-        "store_path": "rules/audit.md",
-    });
-    let begin = format!("-----{} {}-----", "BEGIN", "PRIVATE KEY");
-    let end = format!("-----{} {}-----", "END", "PRIVATE KEY");
-    let body = ["MIIE", "fakekeymaterial1234"].concat();
-    std::fs::write(
-        &native,
-        format!("# Audit\n\nEdited text.\n\n{begin}\n{body}\n{end}\n"),
-    )
-    .expect("write partial secret fixture");
-    let partial = send_rpc(&mut ws, 3, METHOD_CONFIG_ADOPT, Some(params.clone()))
-        .await
-        .expect("adopt with partial skip");
-    assert_eq!(partial["result"]["skipped_secret_count"], 1, "{partial}");
-    let adopted = std::fs::read_to_string(&store).expect("read adopted rule");
-    assert!(adopted.contains("Edited text."));
-    assert!(!adopted.contains(&body));
-
-    std::fs::write(&native, "# Audit\n\npassword: hunter22\n").expect("write whole skip fixture");
-    let whole = send_rpc(&mut ws, 4, METHOD_CONFIG_ADOPT, Some(params))
-        .await
-        .expect("adopt with whole-file skip");
-    assert_eq!(whole["error"]["code"], INVALID_PARAMS, "{whole}");
-    assert!(
-        whole["error"]["message"]
-            .as_str()
-            .is_some_and(|message| { message.contains("skipped because it contains a secret") }),
-        "{whole}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&store).expect("read Store rule"),
-        adopted
-    );
-
-    harness.handle.shutdown().await;
+async fn start_adopt_audit_daemon(
+    home: &Path,
+    logs: &tempfile::NamedTempFile,
+) -> anyhow::Result<(tokio::process::Child, WsClient)> {
+    let data = home.join("data");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    let mut child = child
+        .args(["serve", "--bind", "127.0.0.1:0"])
+        .env(zaino_daemon::ENV_HOME, home)
+        .env(zaino_daemon::ENV_STORE_DIR, home.join(".zaino"))
+        .env(zaino_daemon::ENV_CONFIG_DIR, home.join("config"))
+        .env(zaino_daemon::ENV_DATA_DIR, &data)
+        .env(zaino_daemon::ENV_MACHINE, "audit")
+        .env_remove(zaino_daemon::ENV_ROLE)
+        .env_remove(zaino_daemon::ENV_CLAUDE_CONFIG_DIR)
+        .env("RUST_LOG", "zaino_daemon=debug")
+        .stderr(logs.reopen()?)
+        .kill_on_drop(true)
+        .spawn()?;
+    let port = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("audit Daemon exited with {status}");
+            }
+            let output = std::fs::read_to_string(logs.path())?;
+            if let Some(port) = output
+                .lines()
+                .find(|line| line.contains("WebSocket server listening"))
+                .and_then(|line| line.split_once("127.0.0.1:"))
+                .and_then(|(_, rest)| rest.split(|ch: char| !ch.is_ascii_digit()).next())
+                .and_then(|port| port.parse::<u16>().ok())
+            {
+                return Ok(port);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let token = std::fs::read_to_string(data.join("auth-token"))?;
+    let ws = connect_with_token(&format!("ws://127.0.0.1:{port}"), token.trim()).await?;
+    Ok((child, ws))
 }
 
 #[tokio::test]

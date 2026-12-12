@@ -1,6 +1,6 @@
 //! Plain-text Store root path and directory initialization.
 
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -22,6 +22,16 @@ pub const STORE_SUBDIRS: [&str; 11] = [
 
 /// Default ignore rules written to a new Store `.gitignore`.
 pub const STORE_GITIGNORE: &str = ".env*\n*.key\n*.pem\n*~\n.DS_Store\n";
+
+/// Reads at most one byte past the limit, independent of any advertised size.
+/// Returns `None` if the stream exceeds the limit.
+pub fn read_bounded(reader: impl Read, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= max_bytes).then_some(bytes))
+}
 
 /// Typed path wrapper for the Zaino plain-text Store (`~/.zaino`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

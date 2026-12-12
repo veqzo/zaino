@@ -263,8 +263,7 @@ pub fn evaluate_effective_config(
 
     let directory_issue = check_directory(request.dir);
     let manifest = load_optional_manifest(paths);
-    let mut cache = McpSchemaCache::load(paths);
-    let mut cache_dirty = false;
+    let (mut cache, mut cache_dirty) = McpSchemaCache::load(paths);
 
     let project_discovery = if directory_issue.is_none() {
         Some(discover_project_items(

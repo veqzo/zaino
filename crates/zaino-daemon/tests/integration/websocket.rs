@@ -4375,6 +4375,151 @@ async fn config_import_file_reimports_a_generated_skill_support_file_without_nes
 }
 
 #[tokio::test]
+async fn config_adopt_accepts_a_skill_support_file_over_the_store_file_limit() {
+    fn write_skill(store: &Path, name: &str, files: &[(&str, &[u8])]) {
+        let dir = store.join("skills").join(name);
+        for (relative, bytes) in files {
+            let path = dir.join(relative);
+            std::fs::create_dir_all(path.parent().expect("skill file parent"))
+                .expect("create skill directory");
+            std::fs::write(path, bytes).expect("write skill file");
+        }
+    }
+
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    let big_support = vec![b'A'; 2 * 1024 * 1024];
+    let foo_skill = b"---\nname: foo\n---\n\n# Foo\n";
+    let bar_skill = b"---\nname: bar\n---\n\n# Bar\n";
+    write_skill(
+        &store,
+        "foo",
+        &[
+            ("SKILL.md", foo_skill),
+            ("references/big.bin", &big_support),
+        ],
+    );
+    write_skill(
+        &store,
+        "bar",
+        &[("SKILL.md", bar_skill), ("references/small.bin", b"small")],
+    );
+
+    let machine = MachineName::new("ws-test").expect("machine");
+    zaino_daemon::run_generate_with_options(
+        &harness.paths,
+        &machine,
+        &zaino_daemon::GenerateOptions {
+            overwrite: Vec::new(),
+            role: None,
+        },
+    )
+    .expect("generate skills");
+
+    let native_foo = harness.tmp.path().join(".claude/skills/foo/SKILL.md");
+    let mut edited_foo = std::fs::read_to_string(&native_foo).expect("read native foo");
+    edited_foo.push_str("\nAdopted through RPC.\n");
+    std::fs::write(&native_foo, edited_foo).expect("edit native foo");
+
+    let adopted = send_rpc(
+        &mut ws,
+        2,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_foo.display().to_string(),
+            "store_path": "skills/foo/SKILL.md"
+        })),
+    )
+    .await
+    .expect("adopt foo");
+    assert!(adopted.get("error").is_none(), "adopt failed: {adopted}");
+    let store_foo =
+        std::fs::read_to_string(store.join("skills/foo/SKILL.md")).expect("read Store foo");
+    assert!(
+        store_foo.contains("Adopted through RPC."),
+        "adopted body missing: {store_foo}"
+    );
+    assert_eq!(
+        std::fs::read(store.join("skills/foo/references/big.bin")).expect("read support"),
+        big_support,
+        "adopt must not rewrite an unchanged support file"
+    );
+
+    // The CLI single-file path does not copy the skill directory; the RPC result must match it.
+    let clean = TestHarness::start().await.expect("start clean harness");
+    let clean_store = clean.paths.store_root().as_path().to_path_buf();
+    write_skill(
+        &clean_store,
+        "foo",
+        &[
+            ("SKILL.md", foo_skill),
+            ("references/big.bin", &big_support),
+        ],
+    );
+    zaino_daemon::run_generate_with_options(
+        &clean.paths,
+        &machine,
+        &zaino_daemon::GenerateOptions {
+            overwrite: Vec::new(),
+            role: None,
+        },
+    )
+    .expect("generate clean skill");
+    let clean_native = clean.tmp.path().join(".claude/skills/foo/SKILL.md");
+    let mut clean_edit = std::fs::read_to_string(&clean_native).expect("read clean native");
+    clean_edit.push_str("\nAdopted through RPC.\n");
+    std::fs::write(&clean_native, clean_edit).expect("edit clean native");
+    let mut prompter = zaino_daemon::NonInteractiveSecretPrompter;
+    zaino_daemon::import_path(&clean.paths, &clean_native, &mut prompter).expect("CLI import");
+    let clean_foo = std::fs::read_to_string(clean_store.join("skills/foo/SKILL.md"))
+        .expect("read clean Store foo");
+    assert_eq!(
+        store_foo, clean_foo,
+        "RPC adopt must produce the same Store bytes as the CLI path"
+    );
+
+    // A support file above the package per-file limit is still refused.
+    let bar_support = store.join("skills/bar/references/small.bin");
+    let oversized = vec![b'B'; 5 * 1024 * 1024 + 1];
+    std::fs::write(&bar_support, &oversized).expect("write oversized support");
+    let store_bar_before =
+        std::fs::read_to_string(store.join("skills/bar/SKILL.md")).expect("read Store bar");
+    let native_bar = harness.tmp.path().join(".claude/skills/bar/SKILL.md");
+    let mut edited_bar = std::fs::read_to_string(&native_bar).expect("read native bar");
+    edited_bar.push_str("\nAdopted through RPC.\n");
+    std::fs::write(&native_bar, edited_bar).expect("edit native bar");
+    let refused = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native_bar.display().to_string(),
+            "store_path": "skills/bar/SKILL.md"
+        })),
+    )
+    .await
+    .expect("adopt bar");
+    assert!(
+        refused.get("error").is_some(),
+        "oversized support file must be refused: {refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(store.join("skills/bar/SKILL.md")).expect("Store bar after"),
+        store_bar_before
+    );
+    assert_eq!(
+        std::fs::read(&bar_support).expect("oversized support after"),
+        oversized
+    );
+
+    clean.handle.shutdown().await;
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn config_import_file_reports_store_load_errors_and_leaves_the_store_untouched() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");

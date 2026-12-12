@@ -25,6 +25,7 @@ use crate::import::{
     import_path_with_source_and_machine, is_store_link, read_bounded_bytes, refuse_store_symlinks,
     remove_store_file, resolve_adopt_machine, write_store_file,
 };
+use crate::package::{MAX_BLOB_BYTES, MAX_PACKAGE_BYTES};
 use crate::paths::{DaemonPaths, paths_lexically_equal};
 
 use super::{
@@ -1141,7 +1142,15 @@ fn copy_store_for_preview(
         let from = source.join(entry);
         refuse_store_symlinks(source, &from).map_err(import_error_to_jsonrpc)?;
         if std::fs::symlink_metadata(&from).is_ok() {
-            copy_path_for_preview(&from, &destination.join(entry), tolerate_oversized)?;
+            let skill_tree = entry == "skills" || entry.starts_with("skills/");
+            let mut total_bytes = 0_u64;
+            copy_path_for_preview(
+                &from,
+                &destination.join(entry),
+                tolerate_oversized,
+                skill_tree,
+                &mut total_bytes,
+            )?;
         }
     }
     Ok(())
@@ -1160,6 +1169,8 @@ fn copy_path_for_preview(
     from: &Path,
     to: &Path,
     tolerate_oversized: bool,
+    skill_tree: bool,
+    total_bytes: &mut u64,
 ) -> Result<(), JsonRpcError> {
     let meta = std::fs::symlink_metadata(from).map_err(|err| {
         JsonRpcError::domain_error(format!(
@@ -1197,6 +1208,8 @@ fn copy_path_for_preview(
                 &entry.path(),
                 &to.join(entry.file_name()),
                 tolerate_oversized,
+                skill_tree,
+                total_bytes,
             )?;
         }
     } else if meta.is_file() {
@@ -1214,15 +1227,48 @@ fn copy_path_for_preview(
                 from.display()
             ))
         };
-        match read_bounded_bytes(from, MAX_STORE_FILE_BYTES) {
-            Ok(Some(bytes)) => std::fs::write(to, bytes).map_err(copy_error)?,
+        // Skill support files can legitimately exceed the single Store file bound: package
+        // install accepts blobs up to MAX_BLOB_BYTES and whole trees up to MAX_PACKAGE_BYTES.
+        // SKILL.md stays on the Store Markdown bound.
+        let is_skill_md = from.file_name().is_some_and(|name| name == "SKILL.md");
+        let support_file = skill_tree && !is_skill_md;
+        let per_file = if support_file {
+            MAX_BLOB_BYTES
+        } else {
+            MAX_STORE_FILE_BYTES
+        };
+        let remaining = MAX_PACKAGE_BYTES.saturating_sub(*total_bytes);
+        let limit = if skill_tree {
+            per_file.min(remaining)
+        } else {
+            per_file
+        };
+        match read_bounded_bytes(from, limit) {
+            Ok(Some(bytes)) => {
+                if skill_tree {
+                    *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                    if *total_bytes > MAX_PACKAGE_BYTES {
+                        return Err(JsonRpcError::domain_error(format!(
+                            "skill tree `{}` exceeds maximum total size of {MAX_PACKAGE_BYTES} bytes",
+                            from.display()
+                        )));
+                    }
+                }
+                std::fs::write(to, bytes).map_err(copy_error)?;
+            }
+            Ok(None) if skill_tree && remaining < per_file => {
+                return Err(JsonRpcError::domain_error(format!(
+                    "skill tree `{}` exceeds maximum total size of {MAX_PACKAGE_BYTES} bytes",
+                    from.display()
+                )));
+            }
             // An oversized Store file stays absent from the preview. The import fingerprint
             // records its own state, so it cannot share a missing file's preview ID.
             Ok(None) if tolerate_oversized => {}
             Ok(None) => {
                 return Err(copy_error(std::io::Error::new(
                     ErrorKind::InvalidData,
-                    format!("file exceeds maximum size of {MAX_STORE_FILE_BYTES} bytes"),
+                    format!("file exceeds maximum size of {per_file} bytes"),
                 )));
             }
             Err(err) => return Err(copy_error(err)),

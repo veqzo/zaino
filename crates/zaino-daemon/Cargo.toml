@@ -34,6 +34,7 @@ zaino-protocol.workspace = true
 
 [dev-dependencies]
 serde_yaml_ng.workspace = true
+syn = { version = "2", features = ["full", "visit"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["signal"] }

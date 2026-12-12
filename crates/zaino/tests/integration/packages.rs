@@ -1,4 +1,7 @@
-use zaino::daemon_client::{DaemonClient, DaemonNotification, MockDaemonClient};
+use std::pin::pin;
+
+use futures_util::poll;
+use zaino::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification, MockDaemonClient};
 use zaino::model::{
     AddDialogPhase, AddPackageDialog, AddSkillChoice, PackageBusy, ShellState,
     SkillPackagesViewModel, UpdateChecks, UpdateState,
@@ -456,13 +459,19 @@ async fn packages_changed_notification_reloads_and_updates_sidebar_hint() -> any
     view_model.load(&mock).await;
     assert_eq!(view_model.packages.len(), 1);
 
+    let old_release = mock.hold_packages_list();
+    let old_generation = view_model.begin_load();
+    let mut old = pin!(SkillPackagesViewModel::fetch_packages(&mock));
+    assert!(poll!(old.as_mut()).is_pending());
+    assert!(view_model.is_loading());
+
     let mut notifications = mock.subscribe_notifications();
-    mock.set_packages(PackagesListResult {
+    let latest = PackagesListResult {
         packages: vec![
             package(PACKAGE_NAME, update_available()),
             package("other", UpstreamStatusDto::UpToDate),
         ],
-    });
+    };
     mock.emit_notification(DaemonNotification::PackagesChanged(
         zaino_protocol::PackagesChangedNotification {
             reason: "add".to_owned(),
@@ -479,9 +488,33 @@ async fn packages_changed_notification_reloads_and_updates_sidebar_hint() -> any
         ))
     );
 
+    let release = mock.hold_packages_list();
     let generation = view_model.begin_load();
-    let result = SkillPackagesViewModel::fetch_packages(&mock).await;
-    view_model.apply_load_result(generation, result);
+    let mut current = pin!(SkillPackagesViewModel::fetch_packages(&mock));
+    assert!(poll!(current.as_mut()).is_pending());
+    assert!(view_model.is_loading());
+    assert_eq!(view_model.packages.len(), 1);
+    view_model.open_add_dialog();
+    view_model.append_dialog_repo("final draft");
+    release.send(Ok(latest)).expect("current load waiting");
+    view_model.apply_load_result(generation, current.await);
+    assert!(!view_model.is_loading());
+    let accepted = view_model.clone();
+    old_release
+        .send(Ok(PackagesListResult { packages: vec![] }))
+        .expect("old load waiting");
+    view_model.apply_load_result(old_generation, old.await);
+    assert_eq!(
+        view_model, accepted,
+        "stale load changed the accepted state"
+    );
+    assert_eq!(
+        view_model
+            .add_dialog
+            .as_ref()
+            .map(|dialog| dialog.repo.as_str()),
+        Some("final draft")
+    );
 
     assert_eq!(view_model.packages.len(), 2);
     assert_eq!(view_model.update_count, 1);
@@ -495,26 +528,65 @@ async fn packages_changed_notification_reloads_and_updates_sidebar_hint() -> any
 async fn stale_load_results_are_dropped() -> anyhow::Result<()> {
     let mock = MockDaemonClient::new();
     mock.set_packages(PackagesListResult {
-        packages: vec![package(PACKAGE_NAME, UpstreamStatusDto::UpToDate)],
+        packages: vec![package(PACKAGE_NAME, update_available())],
     });
 
     let mut view_model = SkillPackagesViewModel::new();
+    view_model.load(&mock).await;
+    assert!(view_model.begin_update(PACKAGE_NAME));
+    let stale_release = mock.hold_packages_list();
     let stale_generation = view_model.begin_load();
-    let stale_result = SkillPackagesViewModel::fetch_packages(&mock).await;
+    let mut stale = pin!(SkillPackagesViewModel::fetch_packages(&mock));
+    assert!(poll!(stale.as_mut()).is_pending());
 
-    mock.set_packages(PackagesListResult {
-        packages: vec![
-            package(PACKAGE_NAME, UpstreamStatusDto::UpToDate),
-            package("other", UpstreamStatusDto::UpToDate),
-        ],
-    });
+    let current_release = mock.hold_packages_list();
     let current_generation = view_model.begin_load();
-    let current_result = SkillPackagesViewModel::fetch_packages(&mock).await;
+    let mut current = pin!(SkillPackagesViewModel::fetch_packages(&mock));
+    assert!(poll!(current.as_mut()).is_pending());
 
-    view_model.apply_load_result(current_generation, current_result);
-    view_model.apply_load_result(stale_generation, stale_result);
+    let error = || DaemonClientError::Transport {
+        detail: "load unavailable".to_owned(),
+    };
+    current_release
+        .send(Err(error()))
+        .expect("current load waiting");
+    view_model.apply_load_result(current_generation, current.await);
+    assert!(!view_model.is_loading());
+    assert!(
+        view_model
+            .load_error
+            .as_deref()
+            .is_some_and(|error| error.contains("load unavailable"))
+    );
+    assert!(view_model.is_busy());
+    let latest_generation = view_model.begin_load();
+    let pending = view_model.clone();
 
-    assert_eq!(view_model.packages.len(), 2);
+    stale_release
+        .send(Err(error()))
+        .expect("stale load waiting");
+    view_model.apply_load_result(stale_generation, stale.await);
+    assert_eq!(
+        view_model, pending,
+        "stale RPC failure changed the pending load"
+    );
+    view_model.fail_load(stale_generation);
+    assert_eq!(
+        view_model, pending,
+        "lost stale response changed the pending load"
+    );
+    assert!(view_model.is_loading());
+
+    view_model.apply_load_result(
+        latest_generation,
+        SkillPackagesViewModel::fetch_packages(&mock).await,
+    );
+    assert!(view_model.load_error.is_none());
+    assert!(!view_model.is_loading());
+    assert_eq!(
+        view_model.package(PACKAGE_NAME).map(|card| card.busy),
+        Some(PackageBusy::Updating)
+    );
     Ok(())
 }
 
@@ -558,7 +630,7 @@ async fn load_preserves_dialog_text_and_busy_cards() -> anyhow::Result<()> {
 #[tokio::test]
 async fn typing_during_discovery_cancels_the_stale_result() -> anyhow::Result<()> {
     let mock = MockDaemonClient::new();
-    mock.set_discover_result(Ok(PackagesDiscoverResult {
+    let discovered = PackagesDiscoverResult {
         repo: "https://github.com/acme/plugins.git".to_owned(),
         commit: COMMIT.to_owned(),
         skills: vec![DiscoveredSkillDto {
@@ -566,20 +638,53 @@ async fn typing_during_discovery_cancels_the_stale_result() -> anyhow::Result<()
             rel_path: "skills/alpha".to_owned(),
             license: None,
         }],
-    }));
+    };
 
     let mut view_model = SkillPackagesViewModel::new();
     view_model.open_add_dialog();
     view_model.append_dialog_repo("https://github.com/acme/plugins.git");
-    let request = view_model.begin_discover().expect("discover request");
+    let old_release = mock.hold_packages_discover();
+    let old_request = view_model.begin_discover().expect("discover request");
+    let mut old = pin!(SkillPackagesViewModel::fetch_discover(&mock, &old_request));
+    assert!(poll!(old.as_mut()).is_pending());
+    assert!(view_model.is_busy());
     view_model.append_dialog_repo("x");
+    assert!(!view_model.is_busy());
 
-    let result = SkillPackagesViewModel::fetch_discover(&mock, &request).await;
-    view_model.apply_discover_result(request.generation, result);
+    let release = mock.hold_packages_discover();
+    let request = view_model.begin_discover().expect("replacement discovery");
+    let mut current = pin!(SkillPackagesViewModel::fetch_discover(&mock, &request));
+    assert!(poll!(current.as_mut()).is_pending());
+    let pending = view_model.clone();
+    view_model.fail_discover(old_request.generation);
+    assert_eq!(
+        view_model, pending,
+        "lost stale discovery cleared the replacement"
+    );
+
+    release
+        .send(Ok(discovered.clone()))
+        .expect("replacement waiting");
+    view_model.apply_discover_result(request.generation, current.await);
+    assert!(!view_model.is_busy());
+    assert!(matches!(
+        view_model.add_dialog.as_ref().map(|dialog| &dialog.phase),
+        Some(AddDialogPhase::Discovered { commit, skills })
+            if commit == COMMIT && skills.iter().any(|skill| skill.name == "alpha")
+    ));
+
+    view_model.append_dialog_ref("final-ref");
+    let edited = view_model.clone();
+    old_release
+        .send(Ok(discovered))
+        .expect("old discovery waiting");
+    view_model.apply_discover_result(old_request.generation, old.await);
+    assert_eq!(view_model, edited, "stale discovery changed the final edit");
 
     let dialog = view_model.add_dialog.as_ref().expect("dialog open");
     assert!(matches!(dialog.phase, AddDialogPhase::Editing));
     assert_eq!(dialog.repo, "https://github.com/acme/plugins.gitx");
+    assert_eq!(dialog.git_ref, "final-ref");
     Ok(())
 }
 
@@ -719,7 +824,10 @@ async fn lost_reload_does_not_clear_an_in_flight_update() -> anyhow::Result<()> 
     view_model.load(&mock).await;
     assert!(view_model.begin_update(PACKAGE_NAME));
 
-    SkillPackagesViewModel::fail_load(&mut view_model);
+    let generation = view_model.begin_load();
+    view_model.fail_load(generation);
+    assert!(!view_model.is_loading());
+    assert!(view_model.load_error.is_some());
 
     assert_eq!(
         view_model.package(PACKAGE_NAME).map(|card| card.busy),

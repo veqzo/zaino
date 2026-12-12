@@ -101,13 +101,13 @@ fn write_bytes_atomic_inner(
         use std::os::unix::fs::PermissionsExt as _;
         builder.permissions(std::fs::Permissions::from_mode(create_mode));
     }
-    let mut tmp = builder.tempfile_in(parent)?;
     #[cfg(windows)]
     if permissions == FilePermissions::UserOnly {
-        restrict_windows_acl(tmp.path())?;
+        return write_windows_user_only(&builder, parent, target, contents);
     }
     #[cfg(not(any(unix, windows)))]
     let _ = permissions;
+    let mut tmp = builder.tempfile_in(parent)?;
     tmp.as_file_mut().write_all(contents)?;
     tmp.as_file().sync_all()?;
     #[cfg(unix)]
@@ -118,6 +118,74 @@ fn write_bytes_atomic_inner(
     }
     tmp.persist(target).map_err(|err| err.error)?;
     Ok(())
+}
+
+/// Creates the staging file for a user-only Windows write.
+///
+/// `share_mode(0)` denies read, write and delete access to every other handle
+/// while the file still inherits the parent DACL. Windows only checks access
+/// when a handle is opened, so a handle opened in the gap before the ACL is
+/// restricted would keep read access to the secret bytes written afterwards.
+/// The handle still permits `WRITE_DAC` and `READ_CONTROL`, which the `icacls`
+/// step needs.
+#[cfg(windows)]
+fn create_exclusive_staging_file(
+    builder: &tempfile::Builder,
+    parent: &Path,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    builder.make_in(parent, |path| {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(path)
+    })
+}
+
+#[cfg(windows)]
+fn write_windows_user_only(
+    builder: &tempfile::Builder,
+    parent: &Path,
+    target: &Path,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let tmp = create_exclusive_staging_file(builder, parent)?;
+    if let Err(error) = restrict_windows_acl(tmp.path()) {
+        // The exclusive handle blocks deletion, so close it before cleanup.
+        if let Err(cleanup_error) = tmp.into_temp_path().close() {
+            tracing::debug!(%cleanup_error, "failed to remove Windows staging file");
+        }
+        return Err(error);
+    }
+    // The user-only ACL now protects the file. Close the exclusive handle and
+    // reopen with delete sharing so the final rename can replace the target.
+    let temp_path = tmp.into_temp_path();
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&temp_path)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+    temp_path.persist(target).map_err(|err| err.error)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn probe_windows_staging_file<F>(parent: &Path, probe: F) -> std::io::Result<()>
+where
+    F: FnOnce(&Path),
+{
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".zaino-tmp-");
+    let tmp = create_exclusive_staging_file(&builder, parent)?;
+    probe(tmp.path());
+    tmp.into_temp_path().close()
 }
 
 #[cfg(windows)]

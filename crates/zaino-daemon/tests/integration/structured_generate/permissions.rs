@@ -37,6 +37,40 @@ pub(crate) fn assert_windows_user_only(path: &std::path::Path) {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_staging_file_denies_second_open_before_acl_restriction() {
+    let tmp = TempDir::new().expect("temp dir");
+    let parent = tmp.path().join("secrets");
+    fs::create_dir_all(&parent).expect("create staging parent");
+
+    zaino_daemon::probe_windows_staging_file(&parent, |staging| {
+        assert!(
+            fs::metadata(staging).is_ok(),
+            "staging file must exist before the ACL is restricted"
+        );
+        let second_open = fs::OpenOptions::new().read(true).open(staging);
+        let error = second_open
+            .expect_err("a second open of the staging file must fail before the ACL is restricted");
+        assert!(
+            error.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(error.raw_os_error(), Some(5 | 32)),
+            "expected access denied or sharing violation, got {error:?}"
+        );
+    })
+    .expect("probe exclusive staging file");
+
+    let leftovers = fs::read_dir(&parent)
+        .expect("read staging parent")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect::<Vec<_>>();
+    assert!(
+        leftovers.is_empty(),
+        "staging file must be removed after the probe: {leftovers:?}"
+    );
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn substituted_files_get_user_only_permissions() {

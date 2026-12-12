@@ -21,7 +21,7 @@ use crate::generate::{
 };
 use crate::identity::{MachineIdentityError, read_env_machine, resolve_machine_identity};
 use crate::import::ImportReport;
-use crate::paths::{DaemonPaths, paths_lexically_equal};
+use crate::paths::{DaemonPaths, paths_lexically_equal, strip_root_prefix};
 
 type OwnedSubEntries = BTreeMap<String, BTreeMap<String, ManifestSubEntry>>;
 
@@ -586,13 +586,13 @@ pub(crate) fn record_adopted_path(
     };
     let original = manifest.clone();
 
-    let matched_key = find_manifest_key(&manifest, abs_path)?;
+    let default_key = lexical_native_path(paths, abs_path)?;
+    let matched_key = find_manifest_slot(&manifest, &default_key).map(|(key, _)| key.clone());
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
     let canonical_claude = paths.claude_paths();
     let kind = classify_native_path(&canonical_home, &canonical_claude, abs_path);
     let partial_targets = allowed_partial_json_targets(paths.home_dir(), &paths.claude_paths());
-    let default_key = lexical_native_path(paths, abs_path)?;
     let is_partial = partial_targets.iter().any(|target| {
         paths_lexically_equal(target, &default_key)
             || matched_key
@@ -655,9 +655,8 @@ pub(crate) fn record_adopted_path(
 fn lexical_native_path(paths: &DaemonPaths, abs_path: &Path) -> Result<PathBuf, DriftError> {
     let claude = paths.claude_paths();
     for root in [claude.root_dir.as_path(), paths.home_dir()] {
-        if let Some(canonical) = canonicalize_if_exists(root)?
-            && let Ok(rel) = abs_path.strip_prefix(&canonical)
-        {
+        let canonical = canonicalize_if_exists(root)?;
+        if let Some(rel) = strip_root_prefix(abs_path, root, canonical.as_deref()) {
             return Ok(root.join(rel));
         }
     }
@@ -944,29 +943,30 @@ fn find_manifest_entry<'a>(
     Ok(None)
 }
 
-pub(crate) fn find_manifest_key(
-    manifest: &StateManifest,
+/// Finds the manifest slot that tracks the lexical native path `key`.
+///
+/// It matches by path, never by file identity, so symlinked sibling Harness paths keep their
+/// own entries.
+fn find_manifest_slot<'a>(
+    manifest: &'a StateManifest,
+    key: &Path,
+) -> Option<(&'a PathBuf, &'a ManifestEntry)> {
+    manifest.entries.get_key_value(key).or_else(|| {
+        manifest
+            .entries
+            .iter()
+            .find(|(tracked, _)| paths_lexically_equal(tracked, key))
+    })
+}
+
+/// Returns the manifest entry that tracks `abs_path`, which may be in canonical form.
+pub(crate) fn tracked_manifest_entry<'a>(
+    paths: &DaemonPaths,
+    manifest: &'a StateManifest,
     abs_path: &Path,
-) -> Result<Option<PathBuf>, DriftError> {
-    if manifest.entries.contains_key(abs_path) {
-        return Ok(Some(abs_path.to_path_buf()));
-    }
-    for path in manifest.entries.keys() {
-        if paths_lexically_equal(path, abs_path) {
-            return Ok(Some(path.clone()));
-        }
-    }
-    let Some(target_canon) = canonicalize_if_exists(abs_path)? else {
-        return Ok(None);
-    };
-    for path in manifest.entries.keys() {
-        if let Some(entry_canon) = canonicalize_if_exists(path)?
-            && entry_canon == target_canon
-        {
-            return Ok(Some(path.clone()));
-        }
-    }
-    Ok(None)
+) -> Result<Option<&'a ManifestEntry>, DriftError> {
+    let key = lexical_native_path(paths, abs_path)?;
+    Ok(find_manifest_slot(manifest, &key).map(|(_, entry)| entry))
 }
 
 fn resolve_cli_path(path: &Path) -> PathBuf {

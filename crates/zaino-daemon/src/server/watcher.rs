@@ -14,7 +14,7 @@ use zaino_protocol::{
     NOTIFY_SYNC_STATUS_CHANGED, PackagesChangedNotification, SyncStatusChangedNotification,
 };
 
-use crate::paths::DaemonPaths;
+use crate::paths::{DaemonPaths, strip_root_prefix};
 use crate::sync::sync_status;
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(100);
@@ -190,11 +190,7 @@ async fn emit_notifications_for_batch(
     };
 
     for abs_path in batch {
-        let store_rel = abs_path.strip_prefix(store_root).ok().or_else(|| {
-            canonical_store_root
-                .as_deref()
-                .and_then(|root| abs_path.strip_prefix(root).ok())
-        });
+        let store_rel = strip_root_prefix(&abs_path, store_root, canonical_store_root.as_deref());
         if let Some(rel) = store_rel {
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
             if rel_posix.is_empty() {

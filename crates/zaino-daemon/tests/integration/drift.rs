@@ -852,6 +852,87 @@ fn import_records_the_imported_harness_path_when_sibling_paths_are_symlinked() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn adopt_updates_only_the_imported_harness_entry_when_sibling_paths_are_symlinked() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "rules/claude.md",
+        b"---\nroot: true\nharnesses: [claude]\n---\n# Claude root\n",
+    );
+    write_store_file(
+        &store,
+        "rules/agents.md",
+        b"---\nroot: true\nharnesses: [agy]\n---\n# Agy root\n",
+    );
+    let gen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
+
+    let agy_rule = tmp.path().join(".gemini/config/AGENTS.md");
+    let claude_rule = tmp.path().join(".claude/CLAUDE.md");
+    fs::remove_file(&claude_rule).expect("remove generated claude rule");
+    std::os::unix::fs::symlink(&agy_rule, &claude_rule).expect("symlink claude rule");
+
+    let manifest_path = daemon_paths(&tmp).state_manifest_path();
+    let read_manifest = || {
+        let raw = fs::read_to_string(&manifest_path).expect("read manifest");
+        StateManifest::from_json_str(&raw).expect("parse manifest")
+    };
+    let before = read_manifest();
+    let claude_before = before
+        .entries
+        .get(&claude_rule)
+        .expect("generate must key the claude rule")
+        .clone();
+    let agy_before = before
+        .entries
+        .get(&agy_rule)
+        .expect("generate must key the agy rule")
+        .clone();
+    let claude_store_before =
+        fs::read_to_string(store.join("rules/claude.md")).expect("read claude store rule");
+
+    let generated_agy = fs::read_to_string(&agy_rule).expect("read generated agy rule");
+    fs::write(&agy_rule, format!("{generated_agy}Edited natively.\n")).expect("edit agy rule");
+    let import = daemon_cmd(&tmp)
+        .arg("import")
+        .arg(&agy_rule)
+        .arg("--non-interactive")
+        .output()
+        .expect("adopt agy edit");
+    assert!(import.status.success(), "{}", stderr_text(&import));
+
+    let after = read_manifest();
+    assert_eq!(
+        after.entries.get(&claude_rule),
+        Some(&claude_before),
+        "claude entry must stay untouched"
+    );
+    let agy_after = after.entries.get(&agy_rule).expect("agy entry must remain");
+    assert_ne!(
+        agy_after.content_hash, agy_before.content_hash,
+        "agy entry must record the adopted bytes"
+    );
+    assert_eq!(
+        fs::read_to_string(store.join("rules/claude.md")).expect("read claude store rule"),
+        claude_store_before,
+        "claude Store rule must not receive the agy edit"
+    );
+    let agy_store = fs::read_to_string(store.join("rules/agents.md")).expect("read agy store rule");
+    assert!(
+        agy_store.contains("Edited natively."),
+        "agy Store rule must receive the edit:\n{agy_store}"
+    );
+}
+
 #[test]
 fn import_path_creates_manifest_entry_when_manifest_is_absent() {
     let tmp = TempDir::new().expect("temp dir");

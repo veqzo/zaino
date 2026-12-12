@@ -13,6 +13,12 @@ use zaino_daemon::{
 };
 use zaino_harness::Harness;
 
+// Exercise the Daemon's real Windows spawn path with a failing assignment
+// without adding a test option to the Daemon's runtime configuration.
+#[cfg(windows)]
+#[path = "../../src/git/windows_job.rs"]
+mod windows_job;
+
 struct FakeMcpProber {
     calls: AtomicUsize,
     responses: BTreeMap<String, Result<usize, String>>,
@@ -30,11 +36,15 @@ fn pipe_wait_fixture() -> anyhow::Result<()> {
     let mut monitor = std::net::TcpStream::connect(&address)?;
     if std::env::var_os("ZAINO_TEST_PIPE_CHILD").is_some() {
         writeln!(monitor, "child {}", std::process::id())?;
-        std::io::stdin().read_exact(&mut [0])?;
+        if let Err(err) = std::io::stdin().read_exact(&mut [0]) {
+            if err.kind() != std::io::ErrorKind::UnexpectedEof {
+                return Err(err.into());
+            }
+            // A leader-only kill closes stdin. Keep waiting for the test so
+            // that EOF cannot hide a descendant that escaped containment.
+            drop(monitor.read_exact(&mut [0]));
+        }
     } else {
-        let mut initialize = String::new();
-        std::io::stdin().read_line(&mut initialize)?;
-        assert!(initialize.contains("initialize"));
         let mut child = Command::new(std::env::current_exe()?)
             .args(["--ignored", "--exact", "status::pipe_wait_fixture"])
             .env("ZAINO_TEST_PIPE_CHILD", "1")
@@ -55,6 +65,56 @@ fn pipe_wait_fixture() -> anyhow::Result<()> {
         drop(input);
         anyhow::ensure!(status.success(), "fixture child: {status}");
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn project_probe_fails_when_windows_job_assignment_is_denied() -> anyhow::Result<()> {
+    let monitor = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["--ignored", "--exact", "status::pipe_wait_fixture"])
+        .env("ZAINO_TEST_PIPE_MONITOR", monitor.local_addr()?.to_string());
+    let mut info = win32job::ExtendedLimitInfo::new();
+    info.limit_kill_on_job_close();
+    let job = win32job::Job::create_with_limit_info(&info)?;
+
+    let mut pid = None;
+    let result = windows_job::spawn(&mut cmd, job, |job, child| {
+        pid = Some(child.id());
+        // Ask Windows to assign an invalid process handle. The real child
+        // remains suspended and outside the job.
+        job.assign_process(0)
+    });
+    let err = result.expect_err("failed assignment must fail the spawn");
+    // win32job can return ERROR_INVALID_HANDLE in its HRESULT form.
+    let cause = std::io::Error::from_raw_os_error(6).to_string();
+    let (message, _) = cause.rsplit_once(" (os error ").expect("Win32 error text");
+    assert!(err.to_string().contains("failed to assign child"), "{err}");
+    assert!(err.to_string().contains(message), "{err}");
+
+    let pid = pid.expect("a suspended probe was created");
+    monitor.set_nonblocking(true)?;
+    assert_eq!(
+        monitor
+            .accept()
+            .expect_err("suspended probe must never announce readiness")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let script = format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}");
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await??;
+    assert!(
+        status.success(),
+        "suspended probe {pid} survived failed assignment"
+    );
     Ok(())
 }
 

@@ -40,6 +40,7 @@ syn = { version = "2", features = ["full", "visit"] }
 nix = { version = "0.32", default-features = false, features = ["signal"] }
 
 [target.'cfg(windows)'.dependencies]
+process-wrap = { version = "11.1", default-features = false, features = ["std", "creation-flags"] }
 win32job = "2.1"
 
 [lints]

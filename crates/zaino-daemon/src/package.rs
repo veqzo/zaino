@@ -27,6 +27,7 @@ use crate::generate::atomic_write::write_bytes_atomic;
 use crate::git::{GitError, is_local_repo, run_git_with_protocol};
 use crate::paths::DaemonPaths;
 
+pub(crate) use self::cache::probe_bounded_package_read;
 pub use self::patches::PackageSkillPatch;
 
 /// Options for `zaino-daemon package add`.

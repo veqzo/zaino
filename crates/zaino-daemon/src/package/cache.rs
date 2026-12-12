@@ -1,11 +1,11 @@
 //! Upstream git cache, skill discovery, and license resolution for Skill packages.
 
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use zaino_config::{detect_license_name, has_embedded_repo_credentials};
+use zaino_config::{detect_license_name, has_embedded_repo_credentials, read_bounded};
 use zaino_protocol::is_git_alias_component;
 
 use super::PackageError;
@@ -13,7 +13,6 @@ use crate::git::{
     DEFAULT_GIT_TIMEOUT, GitError, GitOutput, format_git_args, is_local_repo, run_git,
     run_git_raw_with_protocol, run_git_with_protocol,
 };
-use crate::import::read_bounded_bytes;
 
 /// Largest single file accepted from an upstream package.
 const MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
@@ -492,9 +491,23 @@ fn read_package_file(
     total: u64,
     limits: PackageLimits,
 ) -> Result<Vec<u8>, PackageError> {
+    let file = std::fs::File::open(path).map_err(|source| PackageError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    read_package_stream(path, file, relative, total, limits)
+}
+
+fn read_package_stream(
+    path: &Path,
+    reader: impl Read,
+    relative: &str,
+    total: u64,
+    limits: PackageLimits,
+) -> Result<Vec<u8>, PackageError> {
     let remaining = limits.total_bytes - total;
     let limit = limits.blob_bytes.min(remaining);
-    read_bounded_bytes(path, limit)
+    read_bounded(reader, limit)
         .map_err(|source| PackageError::Io {
             path: path.to_path_buf(),
             source,
@@ -515,6 +528,22 @@ fn read_package_file(
                 }
             }
         })
+}
+
+/// Test-only hook for the aggregate package budget regression test.
+pub(crate) fn probe_bounded_package_read(
+    reader: impl Read,
+    total: u64,
+    blob_bytes: u64,
+    total_bytes: u64,
+) -> Result<usize, PackageError> {
+    let limits = PackageLimits {
+        blob_bytes,
+        total_bytes,
+        file_count: usize::MAX,
+    };
+    read_package_stream(Path::new("<probe>"), reader, "probe.bin", total, limits)
+        .map(|bytes| bytes.len())
 }
 
 /// Discovers all directories containing `SKILL.md` inside `repo_dir`.

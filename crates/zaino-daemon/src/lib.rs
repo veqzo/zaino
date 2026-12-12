@@ -64,6 +64,20 @@ where
     generate::atomic_write::probe_windows_staging_file(parent, probe)
 }
 
+/// Test-only hook for the package aggregate budget regression test.
+///
+/// Reads `reader` through the same bounded reader that local Skill package
+/// files use and returns the accepted byte count.
+#[doc(hidden)]
+pub fn probe_package_bounded_read(
+    reader: impl std::io::Read,
+    total: u64,
+    blob_bytes: u64,
+    total_bytes: u64,
+) -> Result<usize, PackageError> {
+    package::probe_bounded_package_read(reader, total, blob_bytes, total_bytes)
+}
+
 /// Returns the wire protocol version spoken by the Daemon.
 pub const fn protocol_version() -> ProtocolVersion {
     ProtocolVersion::CURRENT

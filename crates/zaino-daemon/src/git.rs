@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+#[cfg(windows)]
+mod windows_job;
+
 /// Default timeout for a single `git` subprocess invocation.
 pub(crate) const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -84,18 +87,44 @@ pub(crate) struct ChildGuard {
 
 impl ChildGuard {
     pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            Self::spawn_in_windows_job(cmd)
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
-        let child = cmd.spawn()?;
-        #[cfg(windows)]
-        let job = attach_kill_on_close_job(&child);
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                child: cmd.spawn()?,
+                armed: true,
+            })
+        }
+    }
+
+    #[cfg(windows)]
+    fn spawn_in_windows_job(cmd: &mut Command) -> std::io::Result<Self> {
+        use std::io;
+        use std::os::windows::io::AsRawHandle as _;
+
+        let mut info = win32job::ExtendedLimitInfo::new();
+        info.limit_kill_on_job_close();
+        let job = win32job::Job::create_with_limit_info(&info).map_err(|err| {
+            io::Error::other(format!(
+                "failed to create Windows Job Object: {}",
+                io::Error::from(err)
+            ))
+        })?;
+
+        let (child, job) = windows_job::spawn(cmd, job, |job, child| {
+            job.assign_process(child.as_raw_handle() as isize)
+        })?;
         Ok(Self {
             child,
-            #[cfg(windows)]
-            job,
+            job: Some(job),
             armed: true,
         })
     }
@@ -129,11 +158,7 @@ impl Drop for ChildGuard {
         }
         #[cfg(windows)]
         {
-            if self.job.take().is_none()
-                && let Err(err) = self.child.kill()
-            {
-                tracing::debug!(?err, "failed to kill child process on drop");
-            }
+            drop(self.job.take());
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -145,32 +170,6 @@ impl Drop for ChildGuard {
             tracing::debug!(?err, "failed to reap child process on drop");
         }
     }
-}
-
-#[cfg(windows)]
-fn attach_kill_on_close_job(child: &Child) -> Option<win32job::Job> {
-    use std::os::windows::io::AsRawHandle as _;
-
-    let mut info = win32job::ExtendedLimitInfo::new();
-    info.limit_kill_on_job_close();
-    let job = match win32job::Job::create_with_limit_info(&info) {
-        Ok(job) => job,
-        Err(err) => {
-            tracing::debug!(
-                ?err,
-                "failed to create Windows Job Object; falling back to leader-only kill"
-            );
-            return None;
-        }
-    };
-    if let Err(err) = job.assign_process(child.as_raw_handle() as isize) {
-        tracing::debug!(
-            ?err,
-            "failed to assign child to Windows Job Object; falling back to leader-only kill"
-        );
-        return None;
-    }
-    Some(job)
 }
 
 const GIT_ENV_OVERRIDES_TO_REMOVE: &[&str] = &[

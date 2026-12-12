@@ -1364,8 +1364,13 @@ async fn project_probe_reaps_pipe_waiters_after_cancellation_and_failure() -> an
                     None | Some(Ok(Message::Close(_)))
                 ));
             }
-            for (_, stream) in &mut waiters {
-                match stream.read(&mut [0]).await {
+            for (label, (pid, stream)) in ["parent", "child"].into_iter().zip(&mut waiters) {
+                let closed = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut [0]))
+                    .await
+                    .with_context(|| {
+                        format!("{stop:?}: readiness socket stayed open for {label} {pid}")
+                    })?;
+                match closed {
                     Ok(count) => assert_eq!(count, 0, "waiter readiness socket must close"),
                     Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
                     Err(err) => return Err(err.into()),

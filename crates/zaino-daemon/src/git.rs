@@ -2,9 +2,11 @@
 
 use std::cell::RefCell;
 use std::ffi::OsStr;
-use std::io::Read as _;
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -15,6 +17,8 @@ mod windows_job;
 
 /// Default timeout for a single `git` subprocess invocation.
 pub(crate) const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_GIT_STDOUT_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_GIT_STDERR_BYTES: u64 = 1024 * 1024;
 
 /// Captured output from a `git` subprocess.
 #[derive(Debug, Clone)]
@@ -73,6 +77,24 @@ pub enum GitError {
     Cancelled {
         /// Space-joined command arguments for diagnostics.
         args: String,
+    },
+    /// Git emitted more output than the caller could accept.
+    #[error("`git {args}` exceeded the {limit}-byte {stream} limit")]
+    OutputTooLarge {
+        /// Space-joined command arguments for diagnostics.
+        args: String,
+        /// Output stream that exceeded the limit.
+        stream: &'static str,
+        /// Limit in bytes.
+        limit: u64,
+    },
+    /// The package object database grew beyond the transfer limit.
+    #[error("`git {args}` exceeded the {limit}-byte package cache object limit")]
+    TransferTooLarge {
+        /// Space-joined command arguments for diagnostics.
+        args: String,
+        /// Limit in bytes.
+        limit: u64,
     },
     /// `git` exited with a non-zero status code.
     #[error("`git {args}` failed ({code}): {stderr}")]
@@ -312,6 +334,70 @@ fn join_reader(
         })
 }
 
+#[derive(Clone, Copy)]
+struct CaptureLimits<'a> {
+    stdout: u64,
+    objects: Option<(&'a Path, u64)>,
+}
+
+impl Default for CaptureLimits<'_> {
+    fn default() -> Self {
+        Self {
+            stdout: MAX_GIT_STDOUT_BYTES,
+            objects: None,
+        }
+    }
+}
+
+fn capture_pipe(
+    pipe: Option<impl Read + Send + 'static>,
+    limit: u64,
+) -> (
+    std::thread::JoinHandle<io::Result<Vec<u8>>>,
+    Arc<AtomicBool>,
+) {
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let reader_exceeded = Arc::clone(&exceeded);
+    let handle = std::thread::spawn(move || {
+        let Some(pipe) = pipe else {
+            return Ok(Vec::new());
+        };
+        let bytes = zaino_config::read_bounded(pipe, limit)?;
+        reader_exceeded.store(bytes.is_none(), Ordering::Relaxed);
+        Ok(bytes.unwrap_or_default())
+    });
+    (handle, exceeded)
+}
+
+/// Counts object files, including packs in progress. Git has no fetch-side input size setting.
+/// A fast writer can exceed the threshold between polls, so also check before accepting success.
+fn objects_exceed_limit(objects: &Path, remaining: &mut u64) -> io::Result<bool> {
+    let entries = match std::fs::read_dir(objects) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            // Git renames or removes temporary pack files as it completes the transfer.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if metadata.is_dir() {
+            if objects_exceed_limit(&entry.path(), remaining)? {
+                return Ok(true);
+            }
+        } else if let Some(left) = remaining.checked_sub(metadata.len()) {
+            *remaining = left;
+        } else {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Spawns a command with piped stdio, enforces `timeout`, and returns captured output.
 ///
 /// Reader threads are not scoped: on timeout the child is killed and reaped, then the
@@ -323,6 +409,7 @@ fn spawn_and_capture(
     args_display: String,
     timeout: Duration,
     cancellation: Option<&CancellationToken>,
+    limits: CaptureLimits<'_>,
 ) -> Result<GitOutput, GitError> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return Err(GitError::Cancelled { args: args_display });
@@ -333,24 +420,47 @@ fn spawn_and_capture(
         source,
     })?;
 
-    let stdout_pipe = guard.child_mut().stdout.take();
-    let stderr_pipe = guard.child_mut().stderr.take();
-    let stdout_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            pipe.read_to_end(&mut buf)?;
+    let (stdout_handle, stdout_exceeded) =
+        capture_pipe(guard.child_mut().stdout.take(), limits.stdout);
+    let (stderr_handle, stderr_exceeded) =
+        capture_pipe(guard.child_mut().stderr.take(), MAX_GIT_STDERR_BYTES);
+
+    let check_output = || {
+        for (stream, exceeded, limit) in [
+            ("stdout", &stdout_exceeded, limits.stdout),
+            ("stderr", &stderr_exceeded, MAX_GIT_STDERR_BYTES),
+        ] {
+            if exceeded.load(Ordering::Relaxed) {
+                return Err(GitError::OutputTooLarge {
+                    args: args_display.clone(),
+                    stream,
+                    limit,
+                });
+            }
         }
-        Ok(buf)
-    });
-    let stderr_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            pipe.read_to_end(&mut buf)?;
+        Ok(())
+    };
+    let check_objects = || {
+        if let Some((objects, limit)) = limits.objects {
+            let mut remaining = limit;
+            let exceeded =
+                objects_exceed_limit(objects, &mut remaining).map_err(|source| GitError::Wait {
+                    args: args_display.clone(),
+                    source,
+                })?;
+            if exceeded {
+                return Err(GitError::TransferTooLarge {
+                    args: args_display.clone(),
+                    limit,
+                });
+            }
         }
-        Ok(buf)
-    });
+        Ok(())
+    };
 
     let status = loop {
+        check_output()?;
+        check_objects()?;
         match guard.child_mut().try_wait() {
             Ok(Some(status)) if stdout_handle.is_finished() && stderr_handle.is_finished() => {
                 guard.disarm();
@@ -379,6 +489,8 @@ fn spawn_and_capture(
 
     let stdout = join_reader(stdout_handle, "stdout", &args_display)?;
     let stderr = join_reader(stderr_handle, "stderr", &args_display)?;
+    check_output()?;
+    check_objects()?;
     Ok(GitOutput {
         status,
         stdout,
@@ -396,7 +508,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_full(cwd, args, timeout, false, None)
+    run_git_raw_full(cwd, args, timeout, false, None, CaptureLimits::default())
 }
 
 /// Runs `git` with explicit arguments, timeout, and a `GIT_CEILING_DIRECTORIES` boundary.
@@ -413,7 +525,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_full(cwd, args, timeout, false, ceiling)
+    run_git_raw_full(cwd, args, timeout, false, ceiling, CaptureLimits::default())
 }
 
 /// Runs `git` with explicit arguments, timeout, and optional `file://` protocol allowance.
@@ -427,7 +539,35 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_full(cwd, args, timeout, allow_file, None)
+    run_git_raw_full(
+        cwd,
+        args,
+        timeout,
+        allow_file,
+        None,
+        CaptureLimits::default(),
+    )
+}
+
+/// Runs a package transfer with a limit on the local object database size.
+pub(crate) fn run_git_transfer(
+    cwd: Option<&Path>,
+    args: &[&str],
+    allow_file: bool,
+    objects: &Path,
+    limit: u64,
+) -> Result<GitOutput, GitError> {
+    run_git_raw_full(
+        cwd,
+        args,
+        DEFAULT_GIT_TIMEOUT,
+        allow_file,
+        None,
+        CaptureLimits {
+            objects: Some((objects, limit)),
+            ..CaptureLimits::default()
+        },
+    )
 }
 
 fn run_git_raw_full<I, S>(
@@ -436,6 +576,7 @@ fn run_git_raw_full<I, S>(
     timeout: Duration,
     allow_file: bool,
     ceiling: Option<&Path>,
+    limits: CaptureLimits<'_>,
 ) -> Result<GitOutput, GitError>
 where
     I: IntoIterator<Item = S>,
@@ -468,10 +609,6 @@ where
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
         .env("GIT_HTTP_LOW_SPEED_TIME", "30")
-        .env(
-            "GIT_SSH_COMMAND",
-            "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2",
-        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -480,7 +617,7 @@ where
     }
 
     let cancellation = GIT_CANCELLATION.with(|current| current.borrow().clone());
-    spawn_and_capture(cmd, args_display, timeout, cancellation.as_ref())
+    spawn_and_capture(cmd, args_display, timeout, cancellation.as_ref(), limits)
 }
 
 /// Runs `git` with [`DEFAULT_GIT_TIMEOUT`] and requires a zero exit status.
@@ -506,9 +643,36 @@ where
         .into_iter()
         .map(|arg| arg.as_ref().to_os_string())
         .collect();
-    let args_display = format_git_args(&arg_list);
-
     let output = run_git_raw_with_protocol(cwd, &arg_list, DEFAULT_GIT_TIMEOUT, allow_file)?;
+    require_git_success(output, &arg_list)
+}
+
+/// Runs a local Git command with a caller-specific stdout limit.
+pub(crate) fn run_git_bounded<'a>(
+    cwd: Option<&Path>,
+    args: impl IntoIterator<Item = &'a str>,
+    limit: u64,
+) -> Result<GitOutput, GitError> {
+    let args: Vec<_> = args.into_iter().collect();
+    let output = run_git_raw_full(
+        cwd,
+        &args,
+        DEFAULT_GIT_TIMEOUT,
+        false,
+        None,
+        CaptureLimits {
+            stdout: limit,
+            ..CaptureLimits::default()
+        },
+    )?;
+    require_git_success(output, &args)
+}
+
+/// Requires a zero exit status and redacts Git diagnostics.
+pub(crate) fn require_git_success<S: AsRef<OsStr>>(
+    output: GitOutput,
+    args: &[S],
+) -> Result<GitOutput, GitError> {
     if !output.status.success() {
         let code = output
             .status
@@ -516,7 +680,7 @@ where
             .map_or_else(|| "signal".to_owned(), |c| c.to_string());
         let stderr = redact_git_text(output.stderr_lossy().trim());
         return Err(GitError::CommandFailed {
-            args: args_display,
+            args: format_git_args(args),
             code,
             stderr,
         });
@@ -527,6 +691,42 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_capture_refuses_stdout_over_the_limit() {
+        let args = ["--version"];
+        let output = run_git_bounded(None, args, 128).expect("capture Git version");
+        let size = output.stdout.len() as u64;
+        assert!(run_git_bounded(None, args, size).is_ok());
+        assert!(matches!(
+            run_git_bounded(None, args, size - 1),
+            Err(GitError::OutputTooLarge {
+                stream: "stdout",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn git_honors_the_repositories_ssh_command() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cwd = Some(temp.path());
+        run_git(cwd, ["init"]).expect("init");
+        run_git(cwd, ["config", "ssh.variant", "simple"]).expect("set SSH variant");
+        run_git(
+            cwd,
+            [
+                "config",
+                "core.sshCommand",
+                "echo fixture-ssh-command >&2; exit 42; #",
+            ],
+        )
+        .expect("set SSH command");
+        assert!(matches!(
+            run_git(cwd, ["ls-remote", "ssh://example.invalid/repo"]),
+            Err(GitError::CommandFailed { stderr, .. }) if stderr.contains("fixture-ssh-command")
+        ));
+    }
 
     #[test]
     fn redact_git_arg_masks_userinfo_in_urls_and_scp_targets() {
@@ -601,6 +801,61 @@ mod tests {
             "Git helper survived containment"
         );
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_and_capture_times_out_when_grandchild_holds_pipes() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let pid_file = tmp.path().join("grandchild.pid");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "sleep 30 & echo $! > \"$1\"; sleep 30",
+            "sh",
+            pid_file.to_str().expect("utf8 pid path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let result = spawn_and_capture(
+            cmd,
+            "test".to_owned(),
+            Duration::from_millis(200),
+            None,
+            CaptureLimits::default(),
+        );
+
+        assert!(
+            matches!(result, Err(GitError::Timeout { .. })),
+            "expected timeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+
+        let pid_text = std::fs::read_to_string(&pid_file).expect("read grandchild pid");
+        let grandchild_pid: i32 = pid_text.trim().parse().expect("parse grandchild pid");
+        let pid = nix::unistd::Pid::from_raw(grandchild_pid);
+        let mut gone = false;
+        for _ in 0..40 {
+            if matches!(
+                nix::sys::signal::kill(pid, None),
+                Err(nix::errno::Errno::ESRCH)
+            ) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            gone,
+            "grandchild process {grandchild_pid} survived process-group kill"
+        );
     }
 
     #[test]

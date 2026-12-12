@@ -1,5 +1,6 @@
 //! `DaemonClient` trait boundary, notification types, and WebSocket transport.
 
+#[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 pub mod ws;
 
@@ -20,6 +21,7 @@ use zaino_protocol::{
     SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
 };
 
+#[cfg(any(test, feature = "test-support"))]
 pub use mock::MockDaemonClient;
 pub use ws::{WsDaemonClient, read_auth_token};
 

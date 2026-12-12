@@ -42,6 +42,13 @@ pub use methods::{
 /// Current integer wire protocol version negotiated during `initialize`.
 pub const PROTOCOL_VERSION: u32 = 2;
 
+/// Environment variable marking a Daemon that the Client started with a parent-death pipe.
+///
+/// When set, the Daemon watches its standard input on Unix and stops when the write end
+/// closes. The Client keeps that end open for its whole lifetime, so a crashed Client
+/// takes the auto-started Daemon with it.
+pub const ENV_PARENT_WATCH: &str = "ZAINO_PARENT_WATCH";
+
 /// A Store-relative wire path with unambiguous, slash-separated components.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreRelativePath<'a>(&'a str);

@@ -296,6 +296,9 @@ pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), Server
 
         tracing::info!(addr = %handle.local_addr, "zaino-daemon WebSocket server listening");
 
+        #[cfg(unix)]
+        watch_parent_pipe(shutdown.clone());
+
         tokio::select! {
             () = shutdown.cancelled() => {}
             ctrl_c = tokio::signal::ctrl_c() => {
@@ -308,6 +311,38 @@ pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), Server
 
         handle.wait().await
     })
+}
+
+/// Stops the Daemon when the Client closes the pipe it passed as standard input.
+///
+/// The Windows Client relies on a kill-on-close Job Object instead, so this only runs on
+/// Unix when the Client set [`zaino_protocol::ENV_PARENT_WATCH`] while auto-starting the
+/// Daemon. A clean Client shutdown sends `daemon.shutdown`; a crash closes the pipe, which
+/// also reaches EOF here.
+#[cfg(unix)]
+fn watch_parent_pipe(shutdown: CancellationToken) {
+    if std::env::var_os(zaino_protocol::ENV_PARENT_WATCH).is_none() {
+        return;
+    }
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+
+        let mut stdin = std::io::stdin().lock();
+        let mut buffer = [0_u8; 64];
+        loop {
+            match stdin.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => {
+                    tracing::debug!(%err, "parent watch pipe read failed");
+                    break;
+                }
+            }
+        }
+        tracing::info!("Client closed the parent watch pipe; stopping zaino-daemon");
+        shutdown.cancel();
+    });
 }
 
 async fn handle_connection(

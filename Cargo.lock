@@ -6843,6 +6843,7 @@ dependencies = [
  "getrandom 0.4.4",
  "gpui-pre",
  "gpui-pre-platform",
+ "process-wrap",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -6854,6 +6855,8 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "win32job",
+ "zaino",
  "zaino-protocol",
 ]
 

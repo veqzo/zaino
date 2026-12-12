@@ -27,7 +27,7 @@ The two traits serve crate-level boundaries. Local traits can isolate a concrete
 1. **Store vs Machine-local boundary:** Portable Agent config lives only in the plain-text Store (`~/.zaino`). Machine identity, git remote settings, `.env` secrets, state manifests, MCP schema caches, and upstream Skill package caches always live outside `~/.zaino` in OS config/data directories.
 2. **Explicit Machine identity:** `ZAINO_MACHINE` overrides persisted local settings. Commands requiring Machine identity (`generate`, `sync`) fail clearly when no Machine name is configured.
 3. **Secret and transport safety:** Never commit `.env` files or log secret values. Substituted native files and Daemon auth tokens use user-only permissions (`0600` on Unix). `zaino-daemon serve` binds to `127.0.0.1` by default and validates `Host`, `Origin`, and auth tokens on every upgrade.
-4. **Subprocess and UI-thread discipline:** External commands (`git`, probes, hooks) use explicit argument lists with timeouts and cleanup on drop. GPUI UI threads never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing.
+4. **Subprocess and UI-thread discipline:** External commands (`git`, probes, hooks) use explicit argument lists with timeouts and cleanup on drop. An auto-started Daemon dies with the Client: a kill-on-close Windows Job Object, or on Unix a standard-input pipe that the Daemon watches for EOF. GPUI UI threads never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing.
 5. **Headless Linux builds:** While the Linux GPUI Client is deferred, GPUI dependencies require desktop XCB/XKB system libraries on Linux; headless VPS builds target the Daemon crates via `cargo lint-daemon`.
 
 ## Domain References

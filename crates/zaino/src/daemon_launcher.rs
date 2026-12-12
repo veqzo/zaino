@@ -8,6 +8,11 @@ use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use win32job::Job;
+
 use directories::ProjectDirs;
 use thiserror::Error;
 use zaino_protocol::InitializeResult;
@@ -121,15 +126,60 @@ pub enum DaemonLaunchError {
 ///
 /// Kills and reaps the child on [`Drop`] so no orphan Daemon processes remain. The blocking
 /// wait runs on a detached thread so the GPUI UI thread never waits for the child.
+///
+/// The guard also ties the child lifetime to this process: a kill-on-close Windows Job
+/// Object, or on Unix a pipe that the Daemon watches through its standard input. If the
+/// Client crashes, the OS closes the handle or pipe and the Daemon exits too.
 #[derive(Debug)]
 pub struct ManagedDaemonProcess {
     child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<Job>,
+    #[cfg(unix)]
+    parent_pipe: Option<UnixStream>,
 }
 
 impl ManagedDaemonProcess {
-    /// Wraps a spawned `zaino-daemon` child process.
+    /// Wraps a spawned `zaino-daemon` child process without a parent-death guard.
     pub const fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+        Self {
+            child: Some(child),
+            #[cfg(windows)]
+            job: None,
+            #[cfg(unix)]
+            parent_pipe: None,
+        }
+    }
+
+    /// Spawns `cmd` inside a platform parent-death guard.
+    #[cfg(windows)]
+    fn spawn_managed(cmd: &mut Command) -> std::io::Result<Self> {
+        let (child, job) = windows_job::spawn(cmd)?;
+        Ok(Self {
+            child: Some(child),
+            job: Some(job),
+        })
+    }
+
+    /// Spawns `cmd` with a pipe on standard input that the Daemon watches for EOF.
+    #[cfg(unix)]
+    fn spawn_managed(cmd: &mut Command) -> std::io::Result<Self> {
+        use std::os::fd::OwnedFd;
+
+        let (read, write) = UnixStream::pair()?;
+        cmd.stdin(Stdio::from(OwnedFd::from(read)));
+        cmd.env(zaino_protocol::ENV_PARENT_WATCH, "1");
+        Ok(Self {
+            child: Some(cmd.spawn()?),
+            parent_pipe: Some(write),
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn spawn_managed(cmd: &mut Command) -> std::io::Result<Self> {
+        Ok(Self {
+            child: Some(cmd.spawn()?),
+        })
     }
 
     /// Terminates and reaps the managed child process if still running.
@@ -139,6 +189,10 @@ impl ManagedDaemonProcess {
         if let Some(mut child) = self.child.take() {
             stop_child(&mut child);
         }
+        #[cfg(windows)]
+        drop(self.job.take());
+        #[cfg(unix)]
+        drop(self.parent_pipe.take());
     }
 
     /// Stops the managed child off the UI thread.
@@ -153,6 +207,10 @@ impl ManagedDaemonProcess {
         let Some(child) = self.child.take() else {
             return;
         };
+        #[cfg(windows)]
+        let job = self.job.take();
+        #[cfg(unix)]
+        let parent_pipe = self.parent_pipe.take();
 
         std::thread::spawn(move || {
             let grace = match client {
@@ -160,6 +218,11 @@ impl ManagedDaemonProcess {
                 None => Duration::ZERO,
             };
             wait_or_kill(child, grace);
+            // Keep the parent-death guard alive until the child has exited.
+            #[cfg(windows)]
+            drop(job);
+            #[cfg(unix)]
+            drop(parent_pipe);
             // Keep the application runtime alive until the graceful attempt has finished.
             drop(runtime);
         });
@@ -169,7 +232,17 @@ impl ManagedDaemonProcess {
 impl Drop for ManagedDaemonProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            std::thread::spawn(move || stop_child(&mut child));
+            #[cfg(windows)]
+            let job = self.job.take();
+            #[cfg(unix)]
+            let parent_pipe = self.parent_pipe.take();
+            std::thread::spawn(move || {
+                stop_child(&mut child);
+                #[cfg(windows)]
+                drop(job);
+                #[cfg(unix)]
+                drop(parent_pipe);
+            });
         }
     }
 }
@@ -278,15 +351,17 @@ pub async fn connect_or_launch(
         cmd.env(k, v);
     }
 
-    let mut child = cmd.spawn().map_err(|source| DaemonLaunchError::Spawn {
-        bin: bin.display().to_string(),
-        source,
+    let mut managed = ManagedDaemonProcess::spawn_managed(&mut cmd).map_err(|source| {
+        DaemonLaunchError::Spawn {
+            bin: bin.display().to_string(),
+            source,
+        }
     })?;
-    let stderr_tail = child
-        .stderr
-        .take()
+    let stderr_tail = managed
+        .child
+        .as_mut()
+        .and_then(|child| child.stderr.take())
         .map_or_else(StderrTail::default, capture_stderr_tail);
-    let mut managed = ManagedDaemonProcess::new(child);
 
     let deadline = Instant::now() + config.startup_timeout;
     let mut last_error = String::from("auth-token not created yet");
@@ -411,4 +486,151 @@ fn resolve_default_data_dir() -> Result<PathBuf, DaemonLaunchError> {
     let project_dirs =
         ProjectDirs::from("", "", "zaino").ok_or(DaemonLaunchError::MissingDataDir)?;
     Ok(project_dirs.data_local_dir().to_path_buf())
+}
+
+/// Spawns the child suspended, assigns it to a kill-on-close Job Object, then resumes it.
+///
+/// The same pattern guards `git` subprocesses in `zaino-daemon`. Assigning before the first
+/// instruction prevents the Daemon from starting work outside the job.
+#[cfg(windows)]
+mod windows_job {
+    use std::io;
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Child, Command};
+
+    use win32job::Job;
+
+    pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, Job)> {
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+        let mut info = win32job::ExtendedLimitInfo::new();
+        info.limit_kill_on_job_close();
+        let job = Job::create_with_limit_info(&info).map_err(|err| {
+            io::Error::other(format!(
+                "failed to create Windows Job Object: {}",
+                io::Error::from(err)
+            ))
+        })?;
+
+        let mut child = cmd.creation_flags(CREATE_SUSPENDED).spawn()?;
+        let started = job
+            .assign_process(child.as_raw_handle() as isize)
+            .map_err(|err| {
+                io::Error::other(format!(
+                    "failed to assign zaino-daemon to Windows Job Object: {}",
+                    io::Error::from(err)
+                ))
+            })
+            .and_then(|()| process_wrap::std::resume_process(child.as_handle()));
+        if let Err(err) = started {
+            // A failed assignment leaves the child outside the job. Terminate it directly
+            // as well as closing the job, then wait for its exit.
+            drop(job);
+            if let Err(cleanup_err) = child.kill() {
+                tracing::debug!(?cleanup_err, "failed to kill suspended zaino-daemon child");
+            }
+            if let Err(cleanup_err) = child.wait() {
+                tracing::debug!(?cleanup_err, "failed to reap suspended zaino-daemon child");
+            }
+            return Err(err);
+        }
+
+        Ok((child, job))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_kills_the_daemon_when_its_handle_closes() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        use super::ManagedDaemonProcess;
+
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping", "-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut managed = ManagedDaemonProcess::spawn_managed(&mut cmd).expect("spawn child");
+        let child = managed.child.as_mut().expect("managed child");
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "ping exited before the job handle closed"
+        );
+
+        // Simulate a crashed Client: the OS closes the only Job handle.
+        drop(managed.job.take());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let exited = managed
+                .child
+                .as_mut()
+                .expect("managed child")
+                .try_wait()
+                .expect("poll child")
+                .is_some();
+            if exited {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child survived the kill-on-close Job Object"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        managed.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_parent_pipe_reaches_eof_when_the_client_closes_it() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        use super::ManagedDaemonProcess;
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut managed = ManagedDaemonProcess::spawn_managed(&mut cmd).expect("spawn child");
+        assert!(
+            managed
+                .child
+                .as_mut()
+                .expect("managed child")
+                .try_wait()
+                .expect("poll child")
+                .is_none(),
+            "reader exited before the parent pipe closed"
+        );
+
+        // Simulate the Client going away: the write end is the last reference.
+        drop(managed.parent_pipe.take());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let exited = managed
+                .child
+                .as_mut()
+                .expect("managed child")
+                .try_wait()
+                .expect("poll child")
+                .is_some();
+            if exited {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reader survived the closed parent pipe"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        managed.stop();
+    }
 }

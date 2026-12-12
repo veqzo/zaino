@@ -394,7 +394,7 @@ impl ZainoShell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::TestAppContext;
     use zaino_protocol::{DiscoveredSkillDto, PackagesChangedNotification, PackagesDiscoverResult};
 
     use crate::assets::FontFamilies;
@@ -402,7 +402,6 @@ mod tests {
         DaemonClient, DaemonClientError, DaemonNotification, MockDaemonClient,
     };
     use crate::model::NavRoute;
-    use crate::ui::views::SettingsPage;
 
     #[gpui::test]
     async fn package_rpc_completions_keep_the_edited_field_focused(app: &mut TestAppContext) {
@@ -414,16 +413,12 @@ mod tests {
         let mock = Arc::new(MockDaemonClient::new());
         let init = mock.initialize().await.expect("mock initialization");
         let window = app.add_window(|_, cx| {
-            let settings = cx.new(|cx| SettingsPage::new(rt.clone(), None, cx));
             let fonts = FontFamilies {
                 ui: ".SystemUIFont".into(),
                 mono: ".SystemUIFont".into(),
             };
-            let mut shell = ZainoShell::build(rt.clone(), fonts, settings, cx);
+            let mut shell = ZainoShell::new_with_client(rt.clone(), fonts, mock.clone(), init, cx);
             shell.state.route = NavRoute::SkillPackages;
-            shell.connection.mark_connected(init);
-            shell.client = Some(mock.clone());
-            shell.listen_for_daemon_notifications(cx);
             shell
         });
         let update =

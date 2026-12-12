@@ -1957,6 +1957,65 @@ async fn failed_config_adopt_leaves_the_store_unchanged() {
 }
 
 #[tokio::test]
+async fn config_adopt_reports_partial_and_whole_secret_skips() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect ws");
+    let init = initialize_client(&mut ws, 1).await.expect("init");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+
+    let store = harness.paths.store_root().as_path().join("rules/audit.md");
+    std::fs::create_dir_all(store.parent().expect("rule directory"))
+        .expect("create rule directory");
+    std::fs::write(&store, "# Audit\n\nOriginal text.\n").expect("write Store rule");
+    let generate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate");
+    assert!(
+        generate.get("result").is_some(),
+        "generate failed: {generate}"
+    );
+
+    let native = harness.tmp.path().join(".claude/rules/audit.md");
+    let params = json!({
+        "source_path": native.display().to_string(),
+        "store_path": "rules/audit.md",
+    });
+    let begin = format!("-----{} {}-----", "BEGIN", "PRIVATE KEY");
+    let end = format!("-----{} {}-----", "END", "PRIVATE KEY");
+    let body = ["MIIE", "fakekeymaterial1234"].concat();
+    std::fs::write(
+        &native,
+        format!("# Audit\n\nEdited text.\n\n{begin}\n{body}\n{end}\n"),
+    )
+    .expect("write partial secret fixture");
+    let partial = send_rpc(&mut ws, 3, METHOD_CONFIG_ADOPT, Some(params.clone()))
+        .await
+        .expect("adopt with partial skip");
+    assert_eq!(partial["result"]["skipped_secret_count"], 1, "{partial}");
+    let adopted = std::fs::read_to_string(&store).expect("read adopted rule");
+    assert!(adopted.contains("Edited text."));
+    assert!(!adopted.contains(&body));
+
+    std::fs::write(&native, "# Audit\n\npassword: hunter22\n").expect("write whole skip fixture");
+    let whole = send_rpc(&mut ws, 4, METHOD_CONFIG_ADOPT, Some(params))
+        .await
+        .expect("adopt with whole-file skip");
+    assert_eq!(whole["error"]["code"], INVALID_PARAMS, "{whole}");
+    assert!(
+        whole["error"]["message"]
+            .as_str()
+            .is_some_and(|message| { message.contains("skipped because it contains a secret") }),
+        "{whole}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store).expect("read Store rule"),
+        adopted
+    );
+
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn config_import_file_rejects_unconfirmed_overwrite_paths() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");

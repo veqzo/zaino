@@ -584,6 +584,7 @@ impl DaemonClient for MockDaemonClient {
             Ok(ConfigAdoptResult {
                 store_path: params.store_path,
                 bytes_written: 0,
+                skipped_secret_count: 0,
             })
         })
     }

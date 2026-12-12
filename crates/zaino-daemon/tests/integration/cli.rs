@@ -351,7 +351,7 @@ fn import_with_stdin_at_eof_skips_remaining_prompts_warns_and_exits_zero() {
     .expect("write secret-a");
     std::fs::write(
         commands_dir.join("secret-b.md"),
-        "Use tvly-fake00000000 here.\n",
+        "Use tvly-fake00000000000 here.\n",
     )
     .expect("write secret-b");
     std::fs::write(commands_dir.join("safe.md"), "# Safe\n\nSafe command.\n").expect("write safe");

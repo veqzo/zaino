@@ -14,6 +14,14 @@ pub mod pixel_bar;
 
 pub use shell::ZainoShell;
 
+pub(crate) fn with_omitted_secrets(message: String, count: usize) -> String {
+    if count == 0 {
+        return message;
+    }
+    let label = if count == 1 { "secret" } else { "secrets" };
+    format!("{message} ({count} {label} omitted)")
+}
+
 pub(crate) fn store_file_path(store_root: &Path, relative_file: &str) -> Option<PathBuf> {
     // Defence in depth: the joined path is absolute, but never pass a leading flag as a file.
     if relative_file.starts_with('-') {

@@ -240,6 +240,9 @@ pub struct ConfigAdoptResult {
     pub store_path: String,
     /// Number of bytes written.
     pub bytes_written: usize,
+    /// Number of secret candidates omitted from the adopted content.
+    #[serde(default)]
+    pub skipped_secret_count: usize,
 }
 
 /// Parameters for `config.import_file`.

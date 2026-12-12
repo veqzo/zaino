@@ -12,9 +12,10 @@ use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 use zaino_config::MachineName;
 use zaino_protocol::{
-    ConfigChangedNotification, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST,
-    METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS,
+    ConfigChangedNotification, DaemonAuth, DaemonShutdownResult, JSONRPC_VERSION, JsonRpcError,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_CONFIG_ADOPT,
+    METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
+    METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
     METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
@@ -41,6 +42,7 @@ use status::{
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
+    pub(crate) auth: DaemonAuth,
     pub(crate) paths: DaemonPaths,
     pub(crate) env_role: Option<String>,
     pub(crate) notifications: broadcast::Sender<JsonRpcNotification>,
@@ -53,11 +55,14 @@ pub(crate) async fn dispatch_request(
     initialized: &mut bool,
     req: JsonRpcRequest,
     cancellation: CancellationToken,
-) -> Option<JsonRpcResponse> {
+) -> Option<(JsonRpcResponse, bool)> {
     if req.jsonrpc != JSONRPC_VERSION || req.method.trim().is_empty() {
-        return Some(JsonRpcResponse::err(
-            req.id,
-            JsonRpcError::invalid_request("invalid JSON-RPC 2.0 request envelope"),
+        return Some((
+            JsonRpcResponse::err(
+                req.id,
+                JsonRpcError::invalid_request("invalid JSON-RPC 2.0 request envelope"),
+            ),
+            false,
         ));
     }
 
@@ -65,9 +70,9 @@ pub(crate) async fn dispatch_request(
     let id = req.id?;
 
     if req.method != METHOD_INITIALIZE && !*initialized {
-        return Some(JsonRpcResponse::err(
-            Some(id),
-            JsonRpcError::not_initialized(),
+        return Some((
+            JsonRpcResponse::err(Some(id), JsonRpcError::not_initialized()),
+            false,
         ));
     }
 
@@ -75,6 +80,8 @@ pub(crate) async fn dispatch_request(
         METHOD_INITIALIZE => handle_initialize(state, initialized, req.params).await,
         METHOD_DAEMON_STATUS => handle_daemon_status(state, req.params).await,
         METHOD_DAEMON_RESTART => handle_daemon_restart(state, req.params),
+        METHOD_DAEMON_SHUTDOWN => reject_unexpected_params(req.params)
+            .and_then(|()| to_json(&DaemonShutdownResult { accepted: true })),
         METHOD_CONFIG_LIST => handle_config_list(state, req.params).await,
         METHOD_CONFIG_READ => handle_config_read(state, req.params).await,
         METHOD_CONFIG_ADOPT => handle_config_adopt(state, req.params).await,
@@ -95,10 +102,12 @@ pub(crate) async fn dispatch_request(
         other => Err(JsonRpcError::method_not_found(other)),
     };
 
-    Some(match result {
+    let stop = result.is_ok() && req.method == METHOD_DAEMON_SHUTDOWN;
+    let response = match result {
         Ok(val) => JsonRpcResponse::ok(id, val),
         Err(err) => JsonRpcResponse::err(Some(id), err),
-    })
+    };
+    Some((response, stop))
 }
 
 fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, JsonRpcError> {

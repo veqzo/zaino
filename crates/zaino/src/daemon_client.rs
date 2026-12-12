@@ -11,8 +11,8 @@ use tokio::sync::broadcast;
 use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigChangedNotification, ConfigImportFileParams,
     ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
-    ConfigRegenerateParams, ConfigRegenerateResult, DaemonRestartResult, DaemonStatusResult,
-    DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
+    ConfigRegenerateParams, ConfigRegenerateResult, DaemonRestartResult, DaemonShutdownResult,
+    DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
     EffectiveComputeResult, InitializeResult, PackagesAddParams, PackagesAddResult,
     PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
     PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
@@ -86,6 +86,20 @@ pub enum DaemonClientError {
         #[source]
         source: std::io::Error,
     },
+    /// Could not create a fresh challenge for the Daemon.
+    #[error("could not generate Daemon authentication nonce: {0}")]
+    AuthNonce(getrandom::Error),
+    /// The Daemon could not prove possession of the shared token.
+    #[error("Daemon authentication failed: missing or invalid proof")]
+    InvalidDaemonProof,
+    /// The Daemon returned an unsupported protocol version.
+    #[error("incompatible Daemon protocol version: received {received}, expected {expected}")]
+    IncompatibleProtocolVersion {
+        /// Protocol version in the Daemon response.
+        received: u32,
+        /// Protocol version required by the Client.
+        expected: u32,
+    },
     /// WebSocket connection or RPC call timed out.
     #[error("Daemon RPC `{operation}` timed out")]
     Timeout {
@@ -129,6 +143,9 @@ pub trait DaemonClient: Send + Sync {
 
     /// Requests a graceful `daemon.restart`.
     fn daemon_restart(&self) -> ClientFuture<'_, DaemonRestartResult>;
+
+    /// Requests graceful Daemon shutdown.
+    fn daemon_shutdown(&self) -> ClientFuture<'_, DaemonShutdownResult>;
 
     /// Lists Store entries via `config.list`.
     fn config_list(&self, params: ConfigListParams) -> ClientFuture<'_, ConfigListResult>;

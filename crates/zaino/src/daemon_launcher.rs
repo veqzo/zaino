@@ -19,7 +19,7 @@ pub const ENV_DAEMON_BIN: &str = "ZAINO_DAEMON_BIN";
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STDERR_TAIL_LINES: usize = 40;
-const GRACEFUL_RESTART_TIMEOUT: Duration = Duration::from_secs(1);
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const GRACEFUL_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 type StderrTail = Arc<Mutex<VecDeque<String>>>;
@@ -143,7 +143,7 @@ impl ManagedDaemonProcess {
 
     /// Stops the managed child off the UI thread.
     ///
-    /// If a connected client is available, the Daemon is asked to restart gracefully first and
+    /// If a connected client is available, the Daemon is asked to shut down gracefully first and
     /// gets a grace period to finish work such as a git sync before it is killed.
     pub fn stop_in_background(
         mut self,
@@ -156,7 +156,7 @@ impl ManagedDaemonProcess {
 
         std::thread::spawn(move || {
             let grace = match client {
-                Some(client) => try_graceful_restart(&client),
+                Some(client) => try_graceful_shutdown(&client),
                 None => Duration::ZERO,
             };
             wait_or_kill(child, grace);
@@ -174,7 +174,7 @@ impl Drop for ManagedDaemonProcess {
     }
 }
 
-fn try_graceful_restart(client: &Arc<dyn DaemonClient>) -> Duration {
+fn try_graceful_shutdown(client: &Arc<dyn DaemonClient>) -> Duration {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -184,16 +184,17 @@ fn try_graceful_restart(client: &Arc<dyn DaemonClient>) -> Duration {
     };
 
     let request = runtime.block_on(async {
-        tokio::time::timeout(GRACEFUL_RESTART_TIMEOUT, client.daemon_restart()).await
+        tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, client.daemon_shutdown()).await
     });
     match request {
-        Ok(Ok(_)) => GRACEFUL_SHUTDOWN_GRACE,
+        Ok(Ok(result)) if result.accepted => GRACEFUL_SHUTDOWN_GRACE,
+        Ok(Ok(_)) => Duration::ZERO,
         Ok(Err(err)) => {
-            tracing::debug!(error = %err, "graceful Daemon restart request failed");
+            tracing::debug!(error = %err, "graceful Daemon shutdown request failed");
             Duration::ZERO
         }
         Err(_) => {
-            tracing::debug!("graceful Daemon restart request timed out");
+            tracing::debug!("graceful Daemon shutdown request timed out");
             Duration::ZERO
         }
     }

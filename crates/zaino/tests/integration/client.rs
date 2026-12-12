@@ -4,19 +4,69 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
 use tempfile::TempDir;
-use zaino::daemon_client::{DaemonClient, DaemonNotification, MockDaemonClient};
+use tokio_tungstenite::tungstenite::Message;
+use zaino::daemon_client::{
+    DaemonClient, DaemonClientError, DaemonNotification, MockDaemonClient, WsDaemonClient,
+};
 use zaino::daemon_launcher::{DaemonLaunchConfig, DaemonLaunchError, connect_or_launch};
 use zaino::model::ConnectionState;
 use zaino::model::agent_config::FilesModel;
 use zaino_protocol::{
-    ConfigCategoryKind, ConfigListParams, ConfigListResult, ConfigReadParams, PROTOCOL_VERSION,
-    StoreEntrySummary,
+    ConfigCategoryKind, ConfigListParams, ConfigListResult, ConfigReadParams, DaemonAuth,
+    METHOD_INITIALIZE, PROTOCOL_VERSION, StoreEntrySummary,
 };
 
 #[test]
 fn client_uses_current_protocol_version() {
     assert_eq!(zaino::protocol_version().as_u32(), PROTOCOL_VERSION);
+}
+
+#[tokio::test]
+async fn client_rejects_missing_or_wrong_nonce_daemon_proof() -> anyhow::Result<()> {
+    let token = "synthetic-client-test-key"; // secret-scan:allow
+    for include_proof in [false, true] {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut socket = tokio_tungstenite::accept_async(stream).await?;
+            let frame = socket.next().await.context("initialize request")??;
+            let request: Value = serde_json::from_str(frame.to_text()?)?;
+            assert_eq!(request["method"], METHOD_INITIALIZE);
+            let mut nonce: [u8; 32] = serde_json::from_value(request["params"]["nonce"].clone())?;
+            nonce[0] ^= 1;
+            let mut result = json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "daemon_version": "test",
+                "capabilities": {
+                    "live_notifications": true, "agent_config": true,
+                    "skill_packages": true, "store_sync": true, "supported_harnesses": []
+                }
+            });
+            if include_proof {
+                result["daemon_proof"] =
+                    serde_json::to_value(DaemonAuth::new(token).daemon_proof(&nonce))?;
+            }
+            socket
+                .send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0", "id": request["id"], "result": result,
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let result = WsDaemonClient::connect_with_token(addr, token).await;
+        tokio::time::timeout(Duration::from_secs(5), server).await???;
+        assert!(matches!(result, Err(DaemonClientError::InvalidDaemonProof)));
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -235,7 +285,7 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     std::fs::remove_file(&data_dir)?;
     std::fs::create_dir(&data_dir)?;
 
-    let mut launched = connect_or_launch(&launch_cfg).await?;
+    let launched = connect_or_launch(&launch_cfg).await?;
     assert!(launched.process.is_some(), "expected child process launch");
     assert_eq!(launched.init.protocol_version.as_u32(), PROTOCOL_VERSION);
     assert_eq!(launched.init.machine.as_deref(), Some("client-it"));
@@ -279,10 +329,8 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     .await??;
     assert_ne!(notif.paths.len(), 0);
 
-    // Kill the child and verify the closed transport reaches the offline state.
-    if let Some(proc_guard) = launched.process.as_mut() {
-        proc_guard.stop();
-    }
+    // Request shutdown and verify the closed transport reaches the offline state.
+    assert!(launched.client.daemon_shutdown().await?.accepted);
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match rx.recv().await {
@@ -299,6 +347,14 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     connection.mark_connected(launched.init.clone());
     connection.apply_notification(&closed);
     assert!(connection.is_offline());
+    let token_path = data_dir.join("auth-token");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while token_path.try_exists()? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await??;
     Ok(())
 }
 

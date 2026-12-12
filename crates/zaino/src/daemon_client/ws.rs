@@ -16,26 +16,26 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_KEY};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use zaino_protocol::{
     ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigChangedNotification,
     ConfigImportFileParams, ConfigImportFileResult, ConfigListParams, ConfigListResult,
-    ConfigReadParams, ConfigReadResult, ConfigRegenerateParams, ConfigRegenerateResult,
-    DaemonRestartResult, DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult,
-    EffectiveComputeParams, EffectiveComputeResult, InitializeParams, InitializeResult,
-    JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
-    METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ,
-    METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS,
-    METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
-    METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
-    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
-    NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
-    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
-    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    ProtocolVersion, RequestId, SettingsGetResult, SettingsUpdateParams, SyncRunResult,
-    SyncStatusChangedNotification, SyncStatusResult,
+    ConfigReadParams, ConfigReadResult, ConfigRegenerateParams, ConfigRegenerateResult, DaemonAuth,
+    DaemonRestartResult, DaemonShutdownResult, DaemonStatusResult, DirectoriesSuggestParams,
+    DirectoriesSuggestResult, EffectiveComputeParams, EffectiveComputeResult, InitializeParams,
+    InitializeResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    MAX_FRAME_SIZE_BYTES, METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST,
+    METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN,
+    METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE,
+    METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
+    METHOD_PACKAGES_LIST, METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET,
+    METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED,
+    NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult,
+    PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
+    PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
+    PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, RequestId, SettingsGetResult,
+    SettingsUpdateParams, SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -104,6 +104,7 @@ enum OutboundCommand {
 /// Live WebSocket JSON-RPC 2.0 client connected to `zaino-daemon serve`.
 pub struct WsDaemonClient {
     addr: SocketAddr,
+    auth: DaemonAuth,
     next_id: AtomicI64,
     tx: mpsc::Sender<OutboundCommand>,
     notifications: broadcast::Sender<DaemonNotification>,
@@ -126,7 +127,7 @@ impl Drop for WsDaemonClient {
 }
 
 impl WsDaemonClient {
-    /// Connects to `ws://<addr>` using the Bearer token from `token_path` and runs `initialize`.
+    /// Connects to `ws://<addr>` using the secret from `token_path` and verifies the Daemon.
     pub async fn connect_with_token_file(
         addr: SocketAddr,
         token_path: &Path,
@@ -135,7 +136,7 @@ impl WsDaemonClient {
         Self::connect_with_token(addr, &token).await
     }
 
-    /// Connects to `ws://<addr>` with the given Bearer token and runs `initialize`.
+    /// Connects to `ws://<addr>` with the given secret and verifies the Daemon.
     pub async fn connect_with_token(
         addr: SocketAddr,
         token: &str,
@@ -148,8 +149,16 @@ impl WsDaemonClient {
                     url: url.clone(),
                     detail: err.to_string(),
                 })?;
+        let auth = DaemonAuth::new(token.trim());
+        let key =
+            req.headers()
+                .get(SEC_WEBSOCKET_KEY)
+                .ok_or_else(|| DaemonClientError::Connect {
+                    url: url.clone(),
+                    detail: "missing WebSocket key".to_owned(),
+                })?;
         let mut auth_header: tokio_tungstenite::tungstenite::http::HeaderValue =
-            format!("Bearer {}", token.trim())
+            format!("Bearer {}", auth.upgrade_token(key.as_bytes()))
                 .parse()
                 .map_err(|_| DaemonClientError::Connect {
                     url: url.clone(),
@@ -187,6 +196,7 @@ impl WsDaemonClient {
 
         let client = Self {
             addr,
+            auth,
             next_id: AtomicI64::new(1),
             tx,
             notifications: notif_tx,
@@ -246,15 +256,31 @@ impl WsDaemonClient {
 impl DaemonClient for WsDaemonClient {
     fn initialize(&self) -> ClientFuture<'_, InitializeResult> {
         Box::pin(async move {
+            let mut nonce = [0; 32];
+            getrandom::fill(&mut nonce).map_err(DaemonClientError::AuthNonce)?;
             let params = InitializeParams {
                 protocol_version: ProtocolVersion::CURRENT,
+                nonce: Some(nonce),
                 client_name: "zaino".to_owned(),
                 client_version: env!("CARGO_PKG_VERSION").to_owned(),
                 capabilities: ClientCapabilities {
                     live_notifications: true,
                 },
             };
-            self.call(METHOD_INITIALIZE, Some(&params)).await
+            let init: InitializeResult = self.call(METHOD_INITIALIZE, Some(&params)).await?;
+            if !init
+                .daemon_proof
+                .is_some_and(|proof| self.auth.verify_daemon_proof(&nonce, &proof))
+            {
+                return Err(DaemonClientError::InvalidDaemonProof);
+            }
+            if init.protocol_version != ProtocolVersion::CURRENT {
+                return Err(DaemonClientError::IncompatibleProtocolVersion {
+                    received: init.protocol_version.as_u32(),
+                    expected: ProtocolVersion::CURRENT.as_u32(),
+                });
+            }
+            Ok(init)
         })
     }
 
@@ -264,6 +290,10 @@ impl DaemonClient for WsDaemonClient {
 
     fn daemon_restart(&self) -> ClientFuture<'_, DaemonRestartResult> {
         Box::pin(async move { self.call::<(), _>(METHOD_DAEMON_RESTART, None).await })
+    }
+
+    fn daemon_shutdown(&self) -> ClientFuture<'_, DaemonShutdownResult> {
+        Box::pin(async move { self.call::<(), _>(METHOD_DAEMON_SHUTDOWN, None).await })
     }
 
     fn config_list(&self, params: ConfigListParams) -> ClientFuture<'_, ConfigListResult> {

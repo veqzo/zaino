@@ -50,6 +50,20 @@ pub use status::{
 };
 pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync, run_sync_rpc, sync_status};
 
+/// Test-only hook for the Windows staging-file ACL test.
+///
+/// Creates the same exclusively shared staging file that the atomic writer
+/// uses for user-only writes and calls `probe` while the file handle is still
+/// held.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn probe_windows_staging_file<F>(parent: &std::path::Path, probe: F) -> std::io::Result<()>
+where
+    F: FnOnce(&std::path::Path),
+{
+    generate::atomic_write::probe_windows_staging_file(parent, probe)
+}
+
 /// Returns the wire protocol version spoken by the Daemon.
 pub const fn protocol_version() -> ProtocolVersion {
     ProtocolVersion::CURRENT

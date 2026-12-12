@@ -1546,7 +1546,13 @@ fn init_source_adopt_store(tmp: &TempDir) -> std::io::Result<std::path::PathBuf>
 }
 
 fn generate_source_adopt_fixture(tmp: &TempDir) -> std::io::Result<()> {
-    let output = daemon_cmd(tmp).arg("generate").output()?;
+    let mut output = daemon_cmd(tmp).arg("generate").output()?;
+    if stderr_text(&output).contains("Pending approval ") {
+        // A new MCP or hook command needs approval before generate writes it.
+        let approval = daemon_cmd(tmp).args(["approve", "--all"]).output()?;
+        assert!(approval.status.success(), "{}", stderr_text(&approval));
+        output = daemon_cmd(tmp).arg("generate").output()?;
+    }
     assert!(output.status.success(), "{}", stderr_text(&output));
     Ok(())
 }

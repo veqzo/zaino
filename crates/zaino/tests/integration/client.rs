@@ -216,6 +216,25 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
         ],
     };
 
+    // Let the subprocess bind first, then fail when it tries to create its token directory.
+    std::fs::remove_dir(&data_dir)?;
+    std::fs::write(&data_dir, b"startup obstruction")?;
+    let failed =
+        tokio::time::timeout(Duration::from_secs(5), connect_or_launch(&launch_cfg)).await?;
+    let Err(DaemonLaunchError::ExitedEarly { status, stderr }) = failed else {
+        anyhow::bail!("expected an early Daemon exit: {failed:?}");
+    };
+    assert!(status.ends_with('1'), "{status}");
+    assert!(stderr.contains("auth token"), "{stderr}");
+    assert!(
+        stderr.contains(data_dir.to_str().context("data directory text")?),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&data_dir)?, b"startup obstruction");
+    drop(TcpListener::bind(bind_addr).context("failed startup released the listener")?);
+    std::fs::remove_file(&data_dir)?;
+    std::fs::create_dir(&data_dir)?;
+
     let mut launched = connect_or_launch(&launch_cfg).await?;
     assert!(launched.process.is_some(), "expected child process launch");
     assert_eq!(launched.init.protocol_version.as_u32(), PROTOCOL_VERSION);

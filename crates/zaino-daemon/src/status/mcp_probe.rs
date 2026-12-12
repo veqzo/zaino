@@ -4,16 +4,18 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, ErrorKind, Read as _, Write as _};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use zaino_config::{canonical_json_hash, estimate_tokens};
 use zaino_harness::FilePermissions;
 
 use crate::generate::atomic_write::write_bytes_atomic;
+use crate::git::ChildGuard;
 use crate::paths::{DaemonPaths, create_private_dir_all};
 
 const CACHE_VERSION: u32 = 1;
@@ -117,11 +119,24 @@ pub trait McpProber {
 pub struct LiveMcpProber;
 
 impl McpProber for LiveMcpProber {
+    fn probe_tools_list(&self, name: &str, target: &McpProbeTarget) -> Result<usize, String> {
+        RequestMcpProber(None).probe_tools_list(name, target)
+    }
+}
+
+pub(crate) struct RequestMcpProber<'a>(pub(crate) Option<&'a CancellationToken>);
+
+impl McpProber for RequestMcpProber<'_> {
     fn probe_tools_list(&self, _name: &str, target: &McpProbeTarget) -> Result<usize, String> {
         match target {
-            McpProbeTarget::Stdio { command, args, env } => {
-                probe_stdio_tools_list(command, args, env, DEFAULT_PROBE_TIMEOUT)
-            }
+            McpProbeTarget::Stdio { command, args, env } => probe_stdio_tools_list_with_limits(
+                command,
+                args,
+                env,
+                DEFAULT_PROBE_TIMEOUT,
+                (DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_LINE_BYTES),
+                self.0,
+            ),
             McpProbeTarget::Http { url, .. } | McpProbeTarget::Sse { url, .. } => {
                 Err(format!("remote MCP server `{url}` is unreachable offline"))
             }
@@ -129,58 +144,17 @@ impl McpProber for LiveMcpProber {
     }
 }
 
-struct ChildGuard {
-    child: Child,
-    armed: bool,
-}
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child, armed: true }
-    }
-
-    fn child_mut(&mut self) -> &mut Child {
-        &mut self.child
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            if let Err(err) = self.child.kill() {
-                tracing::debug!(?err, "failed to kill MCP probe child process on drop");
-            }
-            if let Err(err) = self.child.wait() {
-                tracing::debug!(?err, "failed to reap MCP probe child process on drop");
-            }
-        }
-    }
-}
-
-fn probe_stdio_tools_list(
-    command: &str,
-    args: &[String],
-    env: &BTreeMap<String, String>,
-    timeout: Duration,
-) -> Result<usize, String> {
-    probe_stdio_tools_list_with_limits(
-        command,
-        args,
-        env,
-        timeout,
-        DEFAULT_MAX_OUTPUT_BYTES,
-        DEFAULT_MAX_LINE_BYTES,
-    )
-}
-
 fn probe_stdio_tools_list_with_limits(
     command: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
     timeout: Duration,
-    max_output_bytes: usize,
-    max_line_bytes: usize,
+    (max_output_bytes, max_line_bytes): (usize, usize),
+    cancellation: Option<&CancellationToken>,
 ) -> Result<usize, String> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err("MCP probe cancelled".to_owned());
+    }
     let mut cmd = Command::new(command);
     cmd.args(args)
         .env_clear()
@@ -195,13 +169,12 @@ fn probe_stdio_tools_list_with_limits(
     }
     cmd.envs(env);
 
-    let child = cmd.spawn().map_err(|err| {
+    let mut guard = ChildGuard::spawn(&mut cmd).map_err(|err| {
         let shown = std::path::Path::new(command)
             .file_name()
             .map_or(command, |name| name.to_str().unwrap_or(command));
         format!("failed to start `{shown}`: {err}")
     })?;
-    let mut guard = ChildGuard::new(child);
 
     let Some(mut stdin) = guard.child_mut().stdin.take() else {
         return Err("MCP probe stdin unavailable".to_owned());
@@ -277,11 +250,19 @@ fn probe_stdio_tools_list_with_limits(
     });
 
     loop {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err("MCP probe cancelled".to_owned());
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(timeout_error(timeout));
         }
-        match line_rx.recv_timeout(remaining) {
+        let wait = if cancellation.is_some() {
+            remaining.min(Duration::from_millis(25))
+        } else {
+            remaining
+        };
+        match line_rx.recv_timeout(wait) {
             Ok(Ok(line)) => {
                 let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) else {
                     continue;
@@ -297,7 +278,7 @@ fn probe_stdio_tools_list_with_limits(
                 }
             }
             Ok(Err(hint)) => return Err(hint),
-            Err(RecvTimeoutError::Timeout) => return Err(timeout_error(timeout)),
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 return Err("MCP server exited before answering `tools/list`".to_owned());
             }
@@ -403,7 +384,7 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use super::{McpProbeTarget, probe_stdio_tools_list, probe_stdio_tools_list_with_limits};
+    use super::{McpProbeTarget, probe_stdio_tools_list_with_limits};
 
     fn process_exists(pid: u32) -> bool {
         Command::new("sh")
@@ -421,8 +402,17 @@ mod tests {
         let args = vec!["-c".to_owned(), script];
 
         let started = Instant::now();
-        let result =
-            probe_stdio_tools_list("sh", &args, &BTreeMap::new(), Duration::from_millis(200));
+        let result = probe_stdio_tools_list_with_limits(
+            "sh",
+            &args,
+            &BTreeMap::new(),
+            Duration::from_millis(200),
+            (
+                super::DEFAULT_MAX_OUTPUT_BYTES,
+                super::DEFAULT_MAX_LINE_BYTES,
+            ),
+            None,
+        );
         let elapsed = started.elapsed();
 
         let err = result.expect_err("hanging server must time out");
@@ -467,8 +457,8 @@ mod tests {
             &args,
             &BTreeMap::new(),
             Duration::from_secs(5),
-            2048,
-            2048,
+            (2048, 2048),
+            None,
         )
         .expect_err("endless output must exceed the cap");
 

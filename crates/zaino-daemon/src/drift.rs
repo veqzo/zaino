@@ -315,7 +315,22 @@ pub(crate) fn one_to_one_store_path(
     let Some(expected) = one_to_one_destination(&kind) else {
         return Ok(None);
     };
-    if &expected != source {
+    let rule_alias = match &kind {
+        NativeTargetKind::AgyTopicRule { file_name } if &expected != source => {
+            let source_path = Path::new(source);
+            if source_path.parent() != Some(Path::new("rules"))
+                || source_path.extension() != Some(std::ffi::OsStr::new("md"))
+            {
+                return Ok(None);
+            }
+            Path::new(file_name)
+                .file_stem()
+                .and_then(std::ffi::OsStr::to_str)
+        }
+        _ if &expected != source => return Ok(None),
+        _ => None,
+    };
+    if &expected != source && rule_alias.is_none() {
         return Ok(None);
     }
     if matches!(
@@ -345,11 +360,19 @@ pub(crate) fn one_to_one_store_path(
         path: store_file,
         source: std::io::Error::new(ErrorKind::InvalidData, err),
     })?;
-    if parse_markdown_document(raw).is_err() {
+    let Ok(document) = parse_markdown_document(raw) else {
+        return Ok(None);
+    };
+    if let Some(native_stem) = rule_alias
+        && !document
+            .frontmatter
+            .get_native_name()
+            .is_ok_and(|name| name.as_deref() == Some(native_stem))
+    {
         return Ok(None);
     }
 
-    Ok(Some(expected))
+    Ok(Some(source.clone()))
 }
 
 fn one_to_one_destination(kind: &NativeTargetKind) -> Option<String> {

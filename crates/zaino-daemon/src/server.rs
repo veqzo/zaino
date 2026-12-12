@@ -311,14 +311,20 @@ async fn handle_connection(
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut notif_rx = state.notifications.subscribe();
     let mut initialized = false;
+    let mut pending = None;
 
-    loop {
+    'connection: loop {
         tokio::select! {
             () = shutdown.cancelled() => {
                 drop(ws_tx.send(Message::Close(None)).await);
                 break;
             }
-            maybe_msg = ws_rx.next() => {
+            maybe_msg = async {
+                match pending.take() {
+                    Some(msg) => Some(Ok(msg)),
+                    None => ws_rx.next().await,
+                }
+            } => {
                 let Some(msg_res) = maybe_msg else { break };
                 let msg = match msg_res {
                     Ok(m) => m,
@@ -330,12 +336,34 @@ async fn handle_connection(
 
                 match msg {
                     Message::Text(text) => {
-                        let resp_opt = tokio::select! {
-                            () = shutdown.cancelled() => {
-                                drop(ws_tx.send(Message::Close(None)).await);
-                                break;
+                        let cancellation = shutdown.child_token();
+                        let request = process_text_frame(&state, &mut initialized, text.as_ref(), cancellation.clone());
+                        tokio::pin!(request);
+                        let resp_opt = loop {
+                            tokio::select! {
+                                () = shutdown.cancelled() => {
+                                    drop(ws_tx.send(Message::Close(None)).await);
+                                    break 'connection;
+                                }
+                                resp = &mut request => break resp,
+                                next = ws_rx.next(), if pending.is_none() => match next {
+                                    // Keep the response order for pipelined requests. Only
+                                    // prefetch one frame while the current request runs.
+                                    Some(Ok(msg)) if !msg.is_close() => pending = Some(msg),
+                                    closed => {
+                                        cancellation.cancel();
+                                        if matches!(closed, Some(Ok(Message::Close(_)))) {
+                                            drop(ws_tx.flush().await);
+                                        }
+                                        // A disconnected client cannot interrupt Store mutations.
+                                        tokio::select! {
+                                            () = shutdown.cancelled() => {}
+                                            _ = &mut request => {}
+                                        }
+                                        break 'connection;
+                                    }
+                                },
                             }
-                            resp = process_text_frame(&state, &mut initialized, text.as_ref()) => resp,
                         };
                         if let Some(resp) = resp_opt
                             && let Ok(encoded) = serde_json::to_string(&resp)
@@ -391,6 +419,7 @@ async fn process_text_frame(
     state: &ServerState,
     initialized: &mut bool,
     raw: &str,
+    cancellation: CancellationToken,
 ) -> Option<JsonRpcResponse> {
     if raw.len() > MAX_FRAME_SIZE_BYTES {
         return Some(JsonRpcResponse::err(
@@ -437,5 +466,5 @@ async fn process_text_frame(
         }
     };
 
-    dispatch_request(state, initialized, req).await
+    dispatch_request(state, initialized, req, cancellation).await
 }

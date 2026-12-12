@@ -75,7 +75,7 @@ pub enum GitError {
     },
 }
 
-struct ChildGuard {
+pub(crate) struct ChildGuard {
     child: Child,
     #[cfg(windows)]
     job: Option<win32job::Job>,
@@ -83,16 +83,24 @@ struct ChildGuard {
 }
 
 impl ChildGuard {
-    fn new(child: Child, #[cfg(windows)] job: Option<win32job::Job>) -> Self {
-        Self {
+    pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn()?;
+        #[cfg(windows)]
+        let job = attach_kill_on_close_job(&child);
+        Ok(Self {
             child,
             #[cfg(windows)]
             job,
             armed: true,
-        }
+        })
     }
 
-    fn child_mut(&mut self) -> &mut Child {
+    pub(crate) fn child_mut(&mut self) -> &mut Child {
         &mut self.child
     }
 
@@ -116,7 +124,7 @@ impl Drop for ChildGuard {
                 .is_ok()
             });
             if !killed_pg && let Err(err) = self.child.kill() {
-                tracing::debug!(?err, "failed to kill git child process on drop");
+                tracing::debug!(?err, "failed to kill child process on drop");
             }
         }
         #[cfg(windows)]
@@ -124,17 +132,17 @@ impl Drop for ChildGuard {
             if self.job.take().is_none()
                 && let Err(err) = self.child.kill()
             {
-                tracing::debug!(?err, "failed to kill git child process on drop");
+                tracing::debug!(?err, "failed to kill child process on drop");
             }
         }
         #[cfg(not(any(unix, windows)))]
         {
             if let Err(err) = self.child.kill() {
-                tracing::debug!(?err, "failed to kill git child process on drop");
+                tracing::debug!(?err, "failed to kill child process on drop");
             }
         }
         if let Err(err) = self.child.wait() {
-            tracing::debug!(?err, "failed to reap git child process on drop");
+            tracing::debug!(?err, "failed to reap child process on drop");
         }
     }
 }
@@ -158,7 +166,7 @@ fn attach_kill_on_close_job(child: &Child) -> Option<win32job::Job> {
     if let Err(err) = job.assign_process(child.as_raw_handle() as isize) {
         tracing::debug!(
             ?err,
-            "failed to assign git child to Windows Job Object; falling back to leader-only kill"
+            "failed to assign child to Windows Job Object; falling back to leader-only kill"
         );
         return None;
     }
@@ -286,21 +294,13 @@ fn spawn_and_capture(
     args_display: String,
     timeout: Duration,
 ) -> Result<GitOutput, GitError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
-
-    let mut child = cmd.spawn().map_err(|source| GitError::Spawn {
+    let mut guard = ChildGuard::spawn(&mut cmd).map_err(|source| GitError::Spawn {
         args: args_display.clone(),
         source,
     })?;
-    #[cfg(windows)]
-    let job = attach_kill_on_close_job(&child);
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let stdout_pipe = guard.child_mut().stdout.take();
+    let stderr_pipe = guard.child_mut().stderr.take();
     let stdout_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
         let mut buf = Vec::new();
         if let Some(mut pipe) = stdout_pipe {
@@ -316,10 +316,6 @@ fn spawn_and_capture(
         Ok(buf)
     });
 
-    #[cfg(windows)]
-    let mut guard = ChildGuard::new(child, job);
-    #[cfg(not(windows))]
-    let mut guard = ChildGuard::new(child);
     let deadline = Instant::now() + timeout;
     let status = loop {
         match guard.child_mut().try_wait() {

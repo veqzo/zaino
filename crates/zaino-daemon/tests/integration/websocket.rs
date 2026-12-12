@@ -142,6 +142,35 @@ async fn initialize_client(ws: &mut WsClient, id: i64) -> anyhow::Result<Value> 
     .await
 }
 
+async fn confirm_import(
+    ws: &mut WsClient,
+    id: i64,
+    source: &Path,
+    expected: &str,
+) -> anyhow::Result<Value> {
+    let preview = send_rpc(
+        ws,
+        id,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({ "source_path": source })),
+    )
+    .await?;
+    let data = &preview["error"]["data"];
+    assert_eq!(data["store_paths"], json!([expected]), "{preview}");
+    send_rpc(
+        ws,
+        id,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source,
+            "overwrite": true,
+            "confirmed_paths": data["store_paths"],
+            "confirmed_preview": data["preview"],
+        })),
+    )
+    .await
+}
+
 async fn recv_notification(ws: &mut WsClient, expected_method: &str) -> anyhow::Result<Value> {
     recv_notification_matching(ws, expected_method, |_| true).await
 }
@@ -274,6 +303,9 @@ async fn token_file_permissions_and_upgrade_security_rejections() {
     assert_eq!(harness.token.len(), 64);
     assert!(harness.token.chars().all(|c| c.is_ascii_hexdigit()));
 
+    #[cfg(windows)]
+    super::structured_generate::permissions::assert_windows_user_only(&harness.handle.token_path);
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -333,7 +365,44 @@ async fn token_file_permissions_and_upgrade_security_rejections() {
         .expect_err("non-loopback host must be rejected");
     assert_http_status(err, StatusCode::FORBIDDEN);
 
+    let token_path = harness.handle.token_path.clone();
     harness.handle.shutdown().await;
+    std::fs::remove_file(&token_path).expect("remove old token");
+    let placeholder = ["old", "token", "fixture"].join("-");
+    std::fs::write(&token_path, &placeholder).expect("seed replacement with inherited permissions");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644))
+            .expect("seed group-readable token fixture");
+    }
+    let restarted = start_server(ServeConfig {
+        paths: harness.paths,
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        env_role: None,
+        shutdown: CancellationToken::new(),
+    })
+    .await
+    .expect("restart with existing token file");
+    assert_eq!(restarted.token_path, token_path);
+    let replaced = std::fs::read_to_string(&token_path).expect("read replacement token");
+    assert_eq!(replaced.len(), 64);
+    assert!(replaced != harness.token, "restart must rotate the token");
+    #[cfg(windows)]
+    super::structured_generate::permissions::assert_windows_user_only(&token_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(token_path)
+                .expect("stat replacement token")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    restarted.shutdown().await;
 }
 
 #[tokio::test]
@@ -1014,18 +1083,9 @@ async fn config_import_file_reports_real_mcp_renames_and_removals() {
     )
     .expect("write mcp source");
 
-    let imported = send_rpc(
-        &mut ws,
-        10,
-        METHOD_CONFIG_IMPORT_FILE,
-        Some(json!({
-            "source_path": source.display().to_string(),
-            "overwrite": true,
-            "confirmed_paths": ["mcp/github.toml"]
-        })),
-    )
-    .await
-    .expect("rpc");
+    let imported = confirm_import(&mut ws, 10, &source, "mcp/github.toml")
+        .await
+        .expect("confirm import");
     let store_path = imported["result"]["store_path"]
         .as_str()
         .expect("store_path");
@@ -1069,10 +1129,17 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
     let init = initialize_client(&mut ws, 1).await.expect("init");
     assert!(init.get("result").is_some());
 
-    // 1. Disallowed .git / git~N / colon components at any depth -> INVALID_PARAMS
+    // 1. Invalid paths are rejected before resolving the Store destination.
     let source_ok = harness.tmp.path().join("ok.md");
     std::fs::write(&source_ok, "# ok\n").expect("write source");
+    let sentinel = harness.tmp.path().join("outside.md");
+    std::fs::write(&sentinel, b"outside sentinel").expect("seed outside sentinel");
     for bad_path in [
+        sentinel.to_str().expect("absolute sentinel"),
+        "../outside.md",
+        "-option.md",
+        "rules/./ok.md",
+        "rules/ok.md.",
         ".git/config",
         "sub/.GIT/HEAD",
         "sub/.git. /config",
@@ -1108,19 +1175,38 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
             read_resp["error"]["code"], INVALID_PARAMS,
             "expected INVALID_PARAMS for config.read {bad_path}"
         );
+
+        let adopt_resp = send_rpc(
+            &mut ws,
+            12,
+            METHOD_CONFIG_ADOPT,
+            Some(json!({ "source_path": source_ok, "store_path": bad_path })),
+        )
+        .await
+        .expect("rpc");
+        assert_eq!(adopt_resp["error"]["code"], INVALID_PARAMS);
+        assert_eq!(
+            adopt_resp["error"]["message"],
+            "invalid Store-relative path"
+        );
     }
+    assert_eq!(
+        std::fs::read(&sentinel).expect("outside sentinel"),
+        b"outside sentinel"
+    );
 
     // 2. Symlink at intermediate or leaf component below Store root is rejected on read and write
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let outside_dir = harness.tmp.path().join("outside_dir");
         std::fs::create_dir_all(&outside_dir).expect("create outside_dir");
-        let outside_file = outside_dir.join("secret.md");
-        std::fs::write(&outside_file, "secret").expect("write outside");
+        let outside_file = outside_dir.join("keep.md");
+        std::fs::write(&outside_file, "keep outside").expect("write outside");
 
         let rules_dir = harness.paths.store_root().as_path().join("rules");
-        std::os::unix::fs::symlink(&outside_dir, rules_dir.join("linked_dir"))
-            .expect("symlink dir");
+        link_test_directory(&outside_dir, &rules_dir.join("linked_dir"))
+            .expect("link rules directory");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside_file, rules_dir.join("linked_file.md"))
             .expect("symlink file");
 
@@ -1128,11 +1214,17 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
             &mut ws,
             20,
             METHOD_CONFIG_READ,
-            Some(json!({ "path": "rules/linked_dir/secret.md" })),
+            Some(json!({ "path": "rules/linked_dir/keep.md" })),
         )
         .await
         .expect("rpc");
-        assert!(read_dir_link.get("error").is_some());
+        assert_eq!(read_dir_link["error"]["code"], DOMAIN_ERROR);
+        assert!(
+            read_dir_link["error"]["message"]
+                .as_str()
+                .expect("diagnostic")
+                .contains("linked_dir")
+        );
 
         let skill_src = harness
             .tmp
@@ -1144,7 +1236,7 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         if skills_dir.exists() {
             std::fs::remove_dir_all(&skills_dir).expect("remove skills dir");
         }
-        std::os::unix::fs::symlink(&outside_dir, &skills_dir).expect("symlink skills dir");
+        link_test_directory(&outside_dir, &skills_dir).expect("link skills directory");
 
         let write_dir_link = send_rpc(
             &mut ws,
@@ -1160,23 +1252,26 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         assert!(write_dir_link.get("error").is_some());
         assert!(!outside_dir.join("escaped.md").exists());
 
-        let linked_src = harness.tmp.path().join("linked_file.md");
-        std::fs::write(&linked_src, "# Linked\n").expect("write linked source");
-        let write_file_link = send_rpc(
-            &mut ws,
-            22,
-            METHOD_CONFIG_IMPORT_FILE,
-            Some(json!({
-                "source_path": linked_src.display().to_string(),
-                "overwrite": true
-            })),
-        )
-        .await
-        .expect("rpc");
-        assert!(write_file_link.get("error").is_some());
+        #[cfg(unix)]
+        {
+            let linked_src = harness.tmp.path().join("linked_file.md");
+            std::fs::write(&linked_src, "# Linked\n").expect("write linked source");
+            let write_file_link = send_rpc(
+                &mut ws,
+                22,
+                METHOD_CONFIG_IMPORT_FILE,
+                Some(json!({
+                    "source_path": linked_src.display().to_string(),
+                    "overwrite": true
+                })),
+            )
+            .await
+            .expect("rpc");
+            assert!(write_file_link.get("error").is_some());
+        }
         assert_eq!(
             std::fs::read_to_string(&outside_file).expect("read outside"),
-            "secret"
+            "keep outside"
         );
     }
 
@@ -1244,6 +1339,14 @@ async fn store_path_guards_symlink_confinement_and_size_caps() {
         assert!(matches!(err, ServerError::WriteToken { .. }));
         assert_eq!(std::fs::read_to_string(&decoy).expect("read decoy"), "keep");
     }
+}
+
+#[cfg(any(unix, windows))]
+fn link_test_directory(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    super::junctions::create_junction(target, link)
 }
 
 #[tokio::test]
@@ -1461,6 +1564,100 @@ async fn effective_compute_explicit_default_previews_shared_config_under_env_rol
         "Default preview leaked Machine Role instructions: {computed}"
     );
 
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn regenerate_reports_only_completed_writes_and_allows_retry() {
+    let harness = TestHarness::start().await.expect("start");
+    let mut ws = harness.connect().await.expect("connect");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+    let rules = harness.paths.store_root().as_path().join("rules");
+    let first_bytes = b"# First\n";
+    let second_bytes = b"# Second\n";
+    for (name, body) in [("01.md", first_bytes.as_slice()), ("02.md", second_bytes)] {
+        let contents = [b"---\nharnesses: [claude]\n---\n".as_slice(), body].concat();
+        std::fs::write(rules.join(name), contents).expect("write Store rule");
+    }
+    let first = harness
+        .tmp
+        .path()
+        .join(".claude")
+        .join("rules")
+        .join("01.md");
+    let second = harness
+        .tmp
+        .path()
+        .join(".claude")
+        .join("rules")
+        .join("02.md");
+    let blocker = second.join("sentinel");
+    std::fs::create_dir_all(&second).expect("obstruct second write");
+    std::fs::write(&blocker, b"keep").expect("write sentinel");
+
+    let failed = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("regenerate with blocker");
+    assert_eq!(
+        failed["error"]["data"]["written_files"],
+        json!([first]),
+        "{failed}"
+    );
+    assert_eq!(failed["error"]["data"]["removed_files"], json!([]));
+    let event = recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["reason"] == "regenerate"
+    })
+    .await
+    .expect("partial write notification");
+    assert_eq!(event["params"]["paths"], json!([first]));
+    assert_eq!(std::fs::read(&first).expect("first write"), first_bytes);
+    assert_eq!(std::fs::read(&blocker).expect("unchanged blocker"), b"keep");
+    let manifest = || {
+        let contents =
+            std::fs::read_to_string(harness.paths.state_manifest_path()).expect("read manifest");
+        zaino_config::StateManifest::from_json_str(&contents).expect("parse manifest")
+    };
+    let partial = manifest();
+    assert_eq!(partial.entries.len(), 1);
+    assert_eq!(
+        partial.entries[&first].content_hash,
+        zaino_config::sha256_hex(first_bytes)
+    );
+    assert_eq!(partial.entries[&first].sources, ["rules/01.md"]);
+
+    std::fs::remove_file(&blocker).expect("unblock file");
+    std::fs::remove_dir(&second).expect("unblock target");
+    let retried = send_rpc(&mut ws, 3, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("retry");
+    assert!(retried["error"].is_null(), "{retried}");
+    assert_eq!(retried["result"]["written_files"], json!([first, second]));
+    assert_eq!(retried["result"]["removed_files"], json!([]));
+    let retry_event = recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["reason"] == "regenerate"
+    })
+    .await
+    .expect("retry notification");
+    assert_eq!(retry_event["params"]["paths"], json!([first, second]));
+    assert_eq!(
+        std::fs::read(&first).expect("first after retry"),
+        first_bytes
+    );
+    assert_eq!(
+        std::fs::read(&second).expect("second after retry"),
+        second_bytes
+    );
+    let retried_manifest = manifest();
+    std::fs::remove_file(&first).expect("reset first");
+    std::fs::remove_file(&second).expect("reset second");
+    std::fs::remove_file(harness.paths.state_manifest_path()).expect("reset manifest");
+    let clean = send_rpc(&mut ws, 4, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("clean generation");
+    assert_eq!(clean["result"], retried["result"]);
+    assert_eq!(manifest(), retried_manifest);
+    assert_eq!(std::fs::read(&first).expect("clean first"), first_bytes);
+    assert_eq!(std::fs::read(&second).expect("clean second"), second_bytes);
     harness.handle.shutdown().await;
 }
 
@@ -2478,7 +2675,8 @@ async fn config_import_file_confirms_two_changed_paths_in_one_step() {
         Some(json!({
             "source_path": source.display().to_string(),
             "overwrite": true,
-            "confirmed_paths": confirmed
+            "confirmed_paths": confirmed,
+            "confirmed_preview": unconfirmed["error"]["data"]["preview"]
         })),
     )
     .await
@@ -2591,6 +2789,132 @@ async fn config_import_file_rejects_a_changed_path_that_was_never_confirmed() {
         );
     }
 
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_import_confirmation_refuses_changed_owned_bytes_at_the_same_path() {
+    let harness = TestHarness::start().await.expect("start harness");
+    let mut ws = harness.connect().await.expect("connect");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+    let target = harness.paths.store_root().as_path().join("mcp/demo.toml");
+    std::fs::write(
+        &target,
+        b"transport = \"stdio\"\ncommand = \"original\"\nharnesses = [\"claude\"]\n",
+    )
+    .expect("seed Store");
+    let generated = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("generate baseline");
+    assert!(generated["error"].is_null(), "{generated}");
+    let source = harness.tmp.path().join(".claude.json");
+    let manifest = harness.paths.state_manifest_path();
+    let before = std::fs::read(&target).expect("Store baseline");
+    let baseline_manifest = std::fs::read(&manifest).expect("manifest baseline");
+    let source_permissions = || {
+        std::fs::metadata(&source)
+            .expect("source metadata")
+            .permissions()
+    };
+    let mode = source_permissions();
+    let preview_bytes =
+        b"{\"mcpServers\":{\"demo\":{\"command\":\"preview\"}},\"foreign\":\"first\"}";
+    std::fs::write(&source, preview_bytes).expect("edit shared source");
+    let preview = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(json!({
+            "source_path": source, "overwrite": false
+        })),
+    )
+    .await
+    .expect("preview");
+    let data = &preview["error"]["data"];
+    assert_eq!(data["store_paths"], json!(["mcp/demo.toml"]), "{preview}");
+    assert_eq!(std::fs::read(&target).expect("preview Store"), before);
+    assert_eq!(
+        std::fs::read(&manifest).expect("preview manifest"),
+        baseline_manifest
+    );
+    assert_eq!(
+        std::fs::read(&source).expect("preview source"),
+        preview_bytes
+    );
+    assert_eq!(source_permissions(), mode);
+
+    let latest = b"{\"mcpServers\":{\"demo\":{\"command\":\"latest\"}},\"foreign\":\"second\"}";
+    std::fs::write(&source, latest).expect("edit again");
+    let confirm = |data: &Value| {
+        json!({
+            "source_path": source, "overwrite": true,
+            "confirmed_paths": data["store_paths"],
+            "confirmed_preview": data["preview"]
+        })
+    };
+    let rejected = send_rpc(&mut ws, 4, METHOD_CONFIG_IMPORT_FILE, Some(confirm(data)))
+        .await
+        .expect("stale confirmation");
+    let refreshed = &rejected["error"]["data"];
+    assert_eq!(refreshed["kind"], "unconfirmed_changes", "{rejected}");
+    assert_eq!(refreshed["store_paths"], json!(["mcp/demo.toml"]));
+    assert_eq!(std::fs::read(&target).expect("refused Store"), before);
+    assert_eq!(
+        std::fs::read(&manifest).expect("refused manifest"),
+        baseline_manifest
+    );
+    assert_eq!(std::fs::read(&source).expect("refused source"), latest);
+    assert_eq!(source_permissions(), mode);
+    let notification = tokio::time::timeout(
+        Duration::from_millis(200),
+        recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+            params["reason"] == "import_file"
+        }),
+    )
+    .await;
+    assert!(
+        notification.is_err(),
+        "preview and refusal must not report a write"
+    );
+
+    let result = send_rpc(
+        &mut ws,
+        5,
+        METHOD_CONFIG_IMPORT_FILE,
+        Some(confirm(refreshed)),
+    )
+    .await
+    .expect("fresh confirmation");
+    assert_eq!(result["result"]["store_path"], "mcp/demo.toml", "{result}");
+    let stored = std::fs::read_to_string(&target).expect("confirmed Store");
+    assert!(stored.contains("command = \"latest\""), "{stored}");
+    assert!(!stored.contains("foreign"), "{stored}");
+    assert_eq!(std::fs::read(&source).expect("confirmed source"), latest);
+    assert_eq!(source_permissions(), mode);
+    let manifest_after = std::fs::read(&manifest).expect("confirmed manifest");
+    assert_ne!(manifest_after, baseline_manifest);
+    let parsed = zaino_config::StateManifest::from_json_str(
+        std::str::from_utf8(&manifest_after).expect("manifest UTF-8"),
+    )
+    .expect("parse manifest");
+    let entry = &parsed.entries[&source];
+    assert_eq!(entry.sources, ["mcp/demo.toml"]);
+    assert_eq!(
+        entry.content_hash,
+        zaino_config::sha256_hex(br#"{"mcpServers":{"demo":{"command":"latest"}}}"#)
+    );
+    let sections = entry.owned_sections.as_ref().expect("owned sections");
+    assert_eq!(sections.len(), 1);
+    assert_eq!(
+        sections["mcpServers"],
+        zaino_config::sha256_hex(br#"{"demo":{"command":"latest"}}"#)
+    );
+    let event = recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["reason"] == "import_file"
+    })
+    .await
+    .expect("import notification");
+    assert_eq!(event["params"]["paths"], json!(["mcp/demo.toml"]));
     harness.handle.shutdown().await;
 }
 
@@ -2889,52 +3213,35 @@ async fn config_import_file_routes_agy_variant_to_the_disambiguated_store_entry(
     std::fs::create_dir_all(native_guide.parent().expect("parent")).expect("create agy refs");
     std::fs::write(&native_guide, "Updated Agy guide\n").expect("write agy guide");
 
-    let imported_rule = send_rpc(
-        &mut ws,
-        10,
-        METHOD_CONFIG_IMPORT_FILE,
-        Some(json!({
-            "source_path": native_rule.display().to_string(),
-            "overwrite": true,
-            "confirmed_paths": ["rules/coding-style-agy.md"]
-        })),
-    )
-    .await
-    .expect("rpc");
+    let imported_rule = confirm_import(&mut ws, 10, &native_rule, "rules/coding-style-agy.md")
+        .await
+        .expect("confirm rule import");
     assert_eq!(
         imported_rule["result"]["store_path"],
         "rules/coding-style-agy.md"
     );
 
-    let imported_skill = send_rpc(
+    let imported_skill = confirm_import(
         &mut ws,
         11,
-        METHOD_CONFIG_IMPORT_FILE,
-        Some(json!({
-            "source_path": native_skill.display().to_string(),
-            "overwrite": true,
-            "confirmed_paths": ["skills/paseo-advisor-agy/SKILL.md"]
-        })),
+        &native_skill,
+        "skills/paseo-advisor-agy/SKILL.md",
     )
     .await
-    .expect("rpc");
+    .expect("confirm skill import");
     assert_eq!(
         imported_skill["result"]["store_path"],
         "skills/paseo-advisor-agy/SKILL.md"
     );
 
-    let imported_guide = send_rpc(
+    let imported_guide = confirm_import(
         &mut ws,
         12,
-        METHOD_CONFIG_IMPORT_FILE,
-        Some(json!({
-            "source_path": native_guide.display().to_string(),
-            "overwrite": true,
-            "confirmed_paths": ["skills/paseo-advisor-agy/references/guide.md"]
-        })),
+        &native_guide,
+        "skills/paseo-advisor-agy/references/guide.md",
     )
     .await
-    .expect("rpc");
+    .expect("confirm guide import");
     assert_eq!(
         imported_guide["result"]["store_path"],
         "skills/paseo-advisor-agy/references/guide.md"
@@ -3007,18 +3314,9 @@ async fn config_import_file_reimports_a_generated_skill_support_file_without_nes
 
     std::fs::write(&support, "#!/bin/sh\necho updated\n").expect("edit support file");
 
-    let imported = send_rpc(
-        &mut ws,
-        10,
-        METHOD_CONFIG_IMPORT_FILE,
-        Some(json!({
-            "source_path": support.display().to_string(),
-            "overwrite": true,
-            "confirmed_paths": ["skills/foo-agy/scripts/run.sh"]
-        })),
-    )
-    .await
-    .expect("rpc");
+    let imported = confirm_import(&mut ws, 10, &support, "skills/foo-agy/scripts/run.sh")
+        .await
+        .expect("confirm support file import");
     assert_eq!(
         imported["result"]["store_path"],
         "skills/foo-agy/scripts/run.sh"

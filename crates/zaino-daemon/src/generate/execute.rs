@@ -14,8 +14,8 @@ use crate::paths::{DaemonPaths, is_strictly_within, paths_lexically_equal};
 
 use super::atomic_write::write_native_atomic;
 use super::{
-    GenerateError, GenerateReport, PreparedRun, PreparedStaleAction, canonicalize_if_exists,
-    read_optional_bytes, save_manifest,
+    GenerateError, GenerateReport, NativeChanges, PreparedRun, PreparedStaleAction,
+    canonicalize_if_exists, read_optional_bytes, save_manifest,
 };
 
 pub(super) fn execute_prepared_run(
@@ -24,21 +24,16 @@ pub(super) fn execute_prepared_run(
     prepared: PreparedRun,
     boundaries: &[PathBuf],
     committed_manifest: &mut StateManifest,
-    any_disk_change: &mut bool,
+    changes: &mut NativeChanges,
 ) -> Result<GenerateReport, GenerateError> {
-    let mut written_files = Vec::new();
     let mut written_canonical_paths = BTreeSet::new();
-    let mut removed_files = Vec::new();
     let mut skipped_drifted = prepared.skipped_drifted;
     let skipped_unmanaged = prepared.skipped_unmanaged;
 
     for file in prepared.files {
         ensure_parent_dir(&file.target_path)?;
         write_native_atomic(&file.target_path, &file.contents, file.permissions)?;
-        *any_disk_change = true;
-        if let Some(canon) = canonicalize_if_exists(&file.target_path)? {
-            written_canonical_paths.insert(canon);
-        }
+        changes.written.push(file.target_path.clone());
         if let Some(aliases) = prepared.aliased_old_paths.get(&file.target_path) {
             for alias in aliases {
                 committed_manifest.entries.remove(alias);
@@ -52,8 +47,12 @@ pub(super) fn execute_prepared_run(
             owned_sections: None,
             owned_sub_entries: None,
         };
-        written_files.push(file.target_path.clone());
-        committed_manifest.entries.insert(file.target_path, entry);
+        committed_manifest
+            .entries
+            .insert(file.target_path.clone(), entry);
+        if let Some(canon) = canonicalize_if_exists(&file.target_path)? {
+            written_canonical_paths.insert(canon);
+        }
     }
 
     for prep in prepared.patches {
@@ -66,30 +65,32 @@ pub(super) fn execute_prepared_run(
             &prep.errored_sections,
         )?;
 
+        let target = prep.patch.target_path;
         if merged.changed {
-            ensure_parent_dir(&prep.patch.target_path)?;
-            write_native_atomic(&prep.patch.target_path, &merged.bytes, merged.permissions)?;
-            *any_disk_change = true;
-            if let Some(canon) = canonicalize_if_exists(&prep.patch.target_path)? {
-                written_canonical_paths.insert(canon);
-            }
-            written_files.push(prep.patch.target_path.clone());
+            ensure_parent_dir(&target)?;
+            write_native_atomic(&target, &merged.bytes, merged.permissions)?;
+            changes.written.push(target.clone());
         }
-        if let Some(aliases) = prepared.aliased_old_paths.get(&prep.patch.target_path) {
+        if let Some(aliases) = prepared.aliased_old_paths.get(&target) {
             for alias in aliases {
                 committed_manifest.entries.remove(alias);
             }
         }
 
         if !merged.drifted_stale_keys.is_empty() {
-            skipped_drifted.push(prep.patch.target_path.clone());
+            skipped_drifted.push(target.clone());
         }
         if merged.manifest_entry.owned_sections.is_some() {
             committed_manifest
                 .entries
-                .insert(prep.patch.target_path, merged.manifest_entry);
+                .insert(target.clone(), merged.manifest_entry);
         } else {
-            committed_manifest.entries.remove(&prep.patch.target_path);
+            committed_manifest.entries.remove(&target);
+        }
+        if merged.changed
+            && let Some(canon) = canonicalize_if_exists(&target)?
+        {
+            written_canonical_paths.insert(canon);
         }
     }
 
@@ -130,7 +131,7 @@ pub(super) fn execute_prepared_run(
                             &paths.claude_paths(),
                         );
                         write_native_atomic(&path, &updated_bytes, permissions)?;
-                        *any_disk_change = true;
+                        changes.written.push(path.clone());
                     }
                     if let Some(remaining_entry) = outcome.remaining_entry {
                         committed_manifest.entries.insert(path, remaining_entry);
@@ -152,7 +153,7 @@ pub(super) fn execute_prepared_run(
                         &paths.claude_paths(),
                     );
                     write_native_atomic(&path, &updated_bytes, permissions)?;
-                    *any_disk_change = true;
+                    changes.written.push(path.clone());
                 }
                 if !cleaned.drifted_keys.is_empty() {
                     skipped_drifted.push(path.clone());
@@ -172,9 +173,8 @@ pub(super) fn execute_prepared_run(
                 }
                 match std::fs::remove_file(&path) {
                     Ok(()) => {
-                        *any_disk_change = true;
                         committed_manifest.entries.remove(&path);
-                        removed_files.push(path.clone());
+                        changes.removed.push(path.clone());
                         prune_empty_parents(&path, boundaries);
                     }
                     Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -192,8 +192,8 @@ pub(super) fn execute_prepared_run(
 
     Ok(GenerateReport {
         machine: machine.clone(),
-        written_files,
-        removed_files,
+        written_files: std::mem::take(&mut changes.written),
+        removed_files: std::mem::take(&mut changes.removed),
         skipped_drifted,
         skipped_unmanaged,
         warnings: prepared.warnings,

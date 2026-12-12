@@ -260,6 +260,9 @@ pub struct ConfigImportFileParams {
     /// Store-relative paths the Client showed in its overwrite confirmation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub confirmed_paths: Vec<String>,
+    /// Opaque identifier from the Daemon's overwrite confirmation response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_preview: Option<String>,
 }
 
 /// Result returned by `config.import_file`.

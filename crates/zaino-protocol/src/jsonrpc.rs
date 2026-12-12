@@ -55,11 +55,15 @@ pub enum ImportFileErrorData {
     DestinationExists {
         /// Store-relative paths that would change.
         store_paths: Vec<String>,
+        /// Identifies the proposed Store changes.
+        preview: String,
     },
     /// The overwrite confirmation does not cover every Store path that would change.
     UnconfirmedChanges {
         /// Store-relative paths that would change.
         store_paths: Vec<String>,
+        /// Identifies the current proposed Store changes.
+        preview: String,
     },
 }
 
@@ -230,9 +234,10 @@ impl JsonRpcError {
 
     /// Creates an `INVALID_PARAMS` error for an import destination that already exists.
     #[expect(clippy::expect_used, reason = "serializing a plain enum cannot fail")]
-    pub fn import_destination_exists(store_paths: &[String]) -> Self {
+    pub fn import_destination_exists(store_paths: &[String], preview: String) -> Self {
         let data = serde_json::to_value(ImportFileErrorData::DestinationExists {
             store_paths: store_paths.to_vec(),
+            preview,
         })
         .expect("import error data: plain enum serialization cannot fail");
         Self {
@@ -242,17 +247,17 @@ impl JsonRpcError {
         }
     }
 
-    /// Creates an `INVALID_PARAMS` error for an overwrite request whose changed Store paths
-    /// were not part of the Client confirmation.
+    /// Creates an `INVALID_PARAMS` error when the Client confirmation is missing or stale.
     #[expect(clippy::expect_used, reason = "serializing a plain enum cannot fail")]
-    pub fn import_unconfirmed_changes(store_paths: &[String]) -> Self {
+    pub fn import_unconfirmed_changes(store_paths: &[String], preview: String) -> Self {
         let data = serde_json::to_value(ImportFileErrorData::UnconfirmedChanges {
             store_paths: store_paths.to_vec(),
+            preview,
         })
         .expect("import error data: plain enum serialization cannot fail");
         Self {
             code: INVALID_PARAMS,
-            message: "Import confirmation does not cover every changed Store path".to_owned(),
+            message: "Import changes need confirmation".to_owned(),
             data: Some(data),
         }
     }
@@ -305,7 +310,10 @@ mod tests {
 
     #[test]
     fn import_destination_exists_carries_structured_paths() {
-        let error = JsonRpcError::import_destination_exists(&["settings.toml".to_owned()]);
+        let error = JsonRpcError::import_destination_exists(
+            &["settings.toml".to_owned()],
+            "preview-id".to_owned(),
+        );
         assert_eq!(error.code, INVALID_PARAMS);
         let data: ImportFileErrorData =
             serde_json::from_value(error.data.expect("data")).expect("import error data");
@@ -313,13 +321,17 @@ mod tests {
             data,
             ImportFileErrorData::DestinationExists {
                 store_paths: vec!["settings.toml".to_owned()],
+                preview: "preview-id".to_owned(),
             }
         );
     }
 
     #[test]
     fn import_unconfirmed_changes_carries_structured_paths() {
-        let error = JsonRpcError::import_unconfirmed_changes(&["mcp/second.toml".to_owned()]);
+        let error = JsonRpcError::import_unconfirmed_changes(
+            &["mcp/second.toml".to_owned()],
+            "preview-id".to_owned(),
+        );
         assert_eq!(error.code, INVALID_PARAMS);
         let data: ImportFileErrorData =
             serde_json::from_value(error.data.expect("data")).expect("import error data");
@@ -327,6 +339,7 @@ mod tests {
             data,
             ImportFileErrorData::UnconfirmedChanges {
                 store_paths: vec!["mcp/second.toml".to_owned()],
+                preview: "preview-id".to_owned(),
             }
         );
     }

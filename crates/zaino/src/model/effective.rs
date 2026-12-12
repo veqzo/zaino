@@ -140,6 +140,8 @@ pub struct ImportConfirmation {
     pub store_paths: Vec<String>,
     /// Why the confirmation is shown.
     pub kind: ImportConfirmationKind,
+    /// Identifier from the Daemon for the proposed changes.
+    pub preview: String,
 }
 
 /// Busy and result feedback for editor and import actions.
@@ -652,6 +654,7 @@ impl EffectiveModel {
         source_path: impl Into<String>,
         store_paths: Vec<String>,
         kind: ImportConfirmationKind,
+        preview: String,
     ) -> bool {
         if generation != self.generation {
             return false;
@@ -669,6 +672,7 @@ impl EffectiveModel {
                 source_path: source_path.into(),
                 store_paths,
                 kind,
+                preview,
             }),
         };
         true
@@ -699,6 +703,7 @@ impl EffectiveModel {
             store_path: None,
             overwrite: true,
             confirmed_paths: pending.store_paths,
+            confirmed_preview: Some(pending.preview),
         })
     }
 }
@@ -799,6 +804,7 @@ pub fn import_params(row: &EffectiveConfigRowDto) -> Option<ConfigImportFilePara
         store_path: None,
         overwrite: false,
         confirmed_paths: Vec::new(),
+        confirmed_preview: None,
     })
 }
 
@@ -1192,6 +1198,7 @@ mod tests {
                 store_path: None,
                 overwrite: false,
                 confirmed_paths: Vec::new(),
+                confirmed_preview: None,
             })
         );
         assert_eq!(
@@ -1280,6 +1287,7 @@ mod tests {
                 "policies/imported.toml".to_owned(),
             ],
             ImportConfirmationKind::DestinationExists,
+            "preview-id".to_owned(),
         ));
 
         let pending = model.pending_import().expect("pending import");
@@ -1293,6 +1301,7 @@ mod tests {
         assert_eq!(params.source_path, "/home/me/site/.claude/settings.json");
         assert_eq!(params.store_path, None);
         assert!(params.overwrite);
+        assert_eq!(params.confirmed_preview.as_deref(), Some("preview-id"));
         assert_eq!(
             params.confirmed_paths,
             vec![
@@ -1313,6 +1322,7 @@ mod tests {
             "/home/me/site/.claude/settings.json",
             vec!["settings.toml".to_owned()],
             ImportConfirmationKind::DestinationExists,
+            "preview-id".to_owned(),
         ));
         model.cancel_pending_import();
         assert!(model.pending_import().is_none());
@@ -1331,6 +1341,7 @@ mod tests {
             "/home/me/site/.claude/settings.json",
             vec!["settings.toml".to_owned()],
             ImportConfirmationKind::UnconfirmedChanges,
+            "preview-id".to_owned(),
         ));
         assert!(model.pending_import().is_none());
     }

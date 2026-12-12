@@ -102,7 +102,7 @@ pub struct ServeConfig {
 pub struct ServeHandle {
     /// Actual bound socket address (useful when binding to port `0`).
     pub local_addr: SocketAddr,
-    /// Path to the `0600` authentication token file.
+    /// Path to the user-only authentication token file.
     pub token_path: PathBuf,
     /// Cancellation token that stops the server when cancelled.
     pub shutdown: CancellationToken,

@@ -85,6 +85,17 @@ pub struct GenerateReport {
 /// Errors returned while generating native Agent config files from the Store.
 #[derive(Debug, Error)]
 pub enum GenerateError {
+    /// Generation stopped after making changes to native files.
+    #[error("{source}; written files: {written_files:?}; removed files: {removed_files:?}")]
+    Partial {
+        /// Files successfully written before the failure.
+        written_files: Vec<PathBuf>,
+        /// Files successfully removed before the failure.
+        removed_files: Vec<PathBuf>,
+        /// Error that stopped generation.
+        #[source]
+        source: Box<GenerateError>,
+    },
     /// Loading Markdown or structured TOML entries from `~/.zaino` failed.
     #[error(transparent)]
     LoadStore(Box<StoreLoadError>),
@@ -266,7 +277,7 @@ pub fn run_generate_with_options(
 
     let mut committed_manifest = previous.unwrap_or_else(|| StateManifest::new(machine.clone()));
     committed_manifest.machine = machine.clone();
-    let mut any_disk_change = false;
+    let mut changes = NativeChanges::default();
 
     match execute_prepared_run(
         paths,
@@ -274,21 +285,33 @@ pub fn run_generate_with_options(
         prepared,
         &boundaries,
         &mut committed_manifest,
-        &mut any_disk_change,
+        &mut changes,
     ) {
         Ok(report) => Ok(report),
         Err(err) => {
-            if any_disk_change && let Err(manifest_err) = save_manifest(paths, &committed_manifest)
-            {
+            if changes.written.is_empty() && changes.removed.is_empty() {
+                return Err(err);
+            }
+            if let Err(manifest_err) = save_manifest(paths, &committed_manifest) {
                 tracing::warn!(
                     path = %manifest_path.display(),
                     error = %manifest_err,
                     "failed to persist partial state manifest after mid-run generation error"
                 );
             }
-            Err(err)
+            Err(GenerateError::Partial {
+                written_files: changes.written,
+                removed_files: changes.removed,
+                source: Box::new(err),
+            })
         }
     }
+}
+
+#[derive(Default)]
+struct NativeChanges {
+    written: Vec<PathBuf>,
+    removed: Vec<PathBuf>,
 }
 
 pub(crate) fn canonicalize_if_exists(path: &Path) -> Result<Option<PathBuf>, GenerateError> {

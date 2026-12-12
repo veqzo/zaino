@@ -11,8 +11,8 @@ use zaino_daemon::{
 mod atomic_write;
 mod env_vars;
 mod links;
-#[cfg(unix)]
-mod permissions;
+#[cfg(any(unix, windows))]
+pub(super) mod permissions;
 mod targets;
 
 fn daemon_cmd(tmp: &TempDir) -> Command {

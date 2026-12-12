@@ -1,4 +1,4 @@
-//! Daemon WebSocket authentication token generation, atomic `0600` storage, and constant-time verification.
+//! Daemon WebSocket token generation, user-only atomic storage, and constant-time verification.
 
 use std::fmt;
 

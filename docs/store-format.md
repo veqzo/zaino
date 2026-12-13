@@ -173,5 +173,5 @@ EXAMPLE_VAR = "${EXAMPLE_VAR}"
 ```
 
 - **Partial ownership and Drift:** on `~/.claude/settings.json`, `generate` writes and drift-checks only `permissions`, `hooks` and keys declared in `settings.toml`; undeclared runtime/UI keys stay untouched. `~/.gemini/config/config.json` stays untouched unless `[agy]` declares keys.
-- **Approval:** command-valued Claude keys and `env` need Machine-local approval. Each key has its own approval, including keys set through a Machine override. See [ADR 0004](adr/0004-approve-native-commands-per-machine.md) for the key rule.
+- **Approval:** each `[claude]` key and Machine override needs local approval for its full value, except a boolean `spinnerTipsEnabled`. This includes plugin settings and unknown keys. Policy and hook files supply the reserved `permissions` and `hooks` sections. Existing approval IDs stay valid. Newly gated values without approval become pending on initialized Machines. See [ADR 0004](adr/0004-approve-native-commands-per-machine.md).
 - **Effective config:** the active policy, active hooks and Project `.claude/settings*.json` (`permissions` and `hooks`) appear in `Effective config` (`At start`, `policy` category).

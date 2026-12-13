@@ -111,8 +111,17 @@ fn script_hook_runs_only_the_approved_bytes() -> anyhow::Result<()> {
     assert!(first_preview.contains("Pending approval"));
     assert!(first_preview.contains(&zaino_config::sha256_hex(original.as_bytes())));
     assert!(!settings.exists());
-    assert!(!tmp.path().join("data/approved-hook-scripts").exists());
+    let snapshots = tmp.path().join("data/approved-hook-scripts");
+    assert!(!snapshots.exists());
     approve()?;
+    // A conflicting file blocks the snapshot write before native settings can reference it.
+    fs::write(&snapshots, b"foreign fixture")?;
+    let failed = generate()?;
+    assert!(!failed.status.success(), "{}", stderr_text(&failed));
+    assert!(stderr_text(&failed).contains("approved-hook-scripts"));
+    assert_eq!(fs::read(&snapshots)?, b"foreign fixture");
+    assert!(!settings.exists());
+    fs::remove_file(&snapshots)?;
     let output = generate()?;
     assert!(output.status.success(), "{}", stderr_text(&output));
     let before = fs::read(&settings)?;

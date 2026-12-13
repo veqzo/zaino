@@ -348,32 +348,15 @@ fn plan_settings_json(
 
     if let Some(resolved) = resolved_settings {
         for (key, val) in resolved.claude {
-            if claude_setting_requires_approval(&key, &val)
-                && !allow(PlannedCommand {
-                    harness: Harness::Claude,
-                    store_path: "settings.toml",
-                    name: &key,
-                    hook: None,
-                    claude_setting: true,
-                    script_hash: None,
-                    value: &val,
-                })
-            {
-                settings
-                    .carryover
-                    .errored_section_sources
-                    .insert(key.clone(), vec!["settings.toml".to_owned()]);
-                settings.errored_keys.insert(key);
-                continue;
-            }
             if key == "env" {
                 if let Some(env_obj) = val.as_object() {
                     let mut valid_env = Map::new();
                     let mut failed_env = BTreeMap::new();
+                    let mut env_substituted = false;
                     for (env_k, env_v) in env_obj {
                         match expand_json_value(env_v, ctx.secrets, ExpansionMode::Substitute) {
                             Ok((expanded, sub)) => {
-                                settings.any_substituted |= sub;
+                                env_substituted |= sub;
                                 valid_env.insert(env_k.clone(), expanded);
                             }
                             Err(source) => {
@@ -387,6 +370,10 @@ fn plan_settings_json(
                             }
                         }
                     }
+                    if !approve_claude_setting(&key, &val, &mut settings, allow) {
+                        continue;
+                    }
+                    settings.any_substituted |= env_substituted;
                     if !valid_env.is_empty() {
                         settings.sources.insert("settings.toml".to_owned());
                         settings
@@ -406,6 +393,9 @@ fn plan_settings_json(
             } else {
                 match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
                     Ok((expanded, sub)) => {
+                        if !approve_claude_setting(&key, &val, &mut settings, allow) {
+                            continue;
+                        }
                         settings.any_substituted |= sub;
                         settings.sources.insert("settings.toml".to_owned());
                         settings.sections.insert(key, expanded);
@@ -452,6 +442,33 @@ fn plan_settings_json(
     }
 
     Ok(())
+}
+
+fn approve_claude_setting(
+    key: &str,
+    value: &Value,
+    settings: &mut ClaudeSettingsBuilder,
+    allow: &mut CommandFilter<'_>,
+) -> bool {
+    if !claude_setting_requires_approval(key, value)
+        || allow(PlannedCommand {
+            harness: Harness::Claude,
+            store_path: "settings.toml",
+            name: key,
+            hook: None,
+            claude_setting: true,
+            script_hash: None,
+            value,
+        })
+    {
+        return true;
+    }
+    settings
+        .carryover
+        .errored_section_sources
+        .insert(key.to_owned(), vec!["settings.toml".to_owned()]);
+    settings.errored_keys.insert(key.to_owned());
+    false
 }
 
 /// Identifies Claude settings that can run commands, plus objects with command-shaped fields.

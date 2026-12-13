@@ -1,6 +1,7 @@
 //! Upstream git cache, skill discovery, and license resolution for Skill packages.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
@@ -122,12 +123,22 @@ pub(super) struct ReadFiles {
     pub(super) skipped_symlinks: Vec<String>,
 }
 
+/// Returns the cache directory's parent and final name.
+///
+/// Both fall back to the path itself when the cache directory has no parent or
+/// no file name, so sidecar state stays next to the cache.
+fn cache_parent_and_name(cache_dir: &Path) -> (&Path, &OsStr) {
+    (
+        cache_dir.parent().unwrap_or_else(|| Path::new(".")),
+        cache_dir.file_name().unwrap_or(cache_dir.as_os_str()),
+    )
+}
+
 /// Keeps the cache stable across Git subprocesses and the staged directory swap.
 pub(super) fn lock_cache(cache_dir: &Path) -> Result<File, PackageError> {
-    let parent = cache_dir.parent().unwrap_or_else(|| Path::new("."));
+    let (parent, name) = cache_parent_and_name(cache_dir);
     // Package names cannot contain spaces, so this directory cannot be a cache.
     let locks = parent.join("package cache locks");
-    let name = cache_dir.file_name().unwrap_or(cache_dir.as_os_str());
     let path = locks.join(name);
     let io_error = |source| PackageError::Io {
         path: path.clone(),
@@ -232,12 +243,10 @@ fn sync_cache_repo_with_limit(
 }
 
 fn cache_backup(cache_dir: &Path) -> PathBuf {
-    let parent = cache_dir.parent().unwrap_or_else(|| Path::new("."));
+    let (parent, name) = cache_parent_and_name(cache_dir);
     // Package names cannot contain spaces. Keep recovery data outside the
     // cache so even an interrupted swap leaves the backup discoverable.
-    parent
-        .join("package cache recovery")
-        .join(cache_dir.file_name().unwrap_or(cache_dir.as_os_str()))
+    parent.join("package cache recovery").join(name)
 }
 
 fn recover_cache(cache_dir: &Path) -> Result<(), PackageError> {
@@ -346,9 +355,24 @@ fn fetch_staged(
             }
             return Err(io_error(source));
         }
-        fs::remove_dir_all(&backup).map_err(io_error)?;
+        discard_backup(&backup);
     }
     Ok(output)
+}
+
+/// Removes a backup superseded by a successful swap.
+///
+/// The new cache is already live, so failed cleanup is a warning and not an
+/// error: the next sync recovers the leftover backup. Reporting failure here
+/// would reject an update that actually succeeded.
+fn discard_backup(backup: &Path) {
+    if let Err(source) = fs::remove_dir_all(backup) {
+        tracing::warn!(
+            ?source,
+            ?backup,
+            "could not remove the package cache backup"
+        );
+    }
 }
 
 fn copy_git_dir(from: &Path, to: &Path, in_objects: bool) -> std::io::Result<()> {
@@ -1142,6 +1166,18 @@ mod tests {
             write_tree_files(dir.path(), &files),
             Err(PackageError::UnsafeTreePath { .. })
         ));
+    }
+
+    #[test]
+    fn discard_backup_ignores_a_failed_removal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let backup = temp.path().join("package-cache-backup");
+        // A regular file is not a backup directory, so removal must fail.
+        fs::write(&backup, b"not a directory").expect("backup file");
+
+        discard_backup(&backup);
+
+        assert!(backup.exists(), "a failed removal must not panic or remove");
     }
 
     fn commit_fixture(dir: &Path, files: &[(&str, &[u8])]) -> String {

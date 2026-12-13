@@ -376,6 +376,7 @@ fn mcp_probing_caches_outside_store_and_handles_unreachable_servers() {
         "url = \"https://offline.invalid/mcp\"\n",
     )
     .expect("write down-mcp");
+    generate_mcp_fixture(&tmp, &machine);
 
     let work_dir = tmp.path().join("repo");
     fs::create_dir_all(&work_dir).expect("create repo");
@@ -1150,7 +1151,72 @@ async fn project_mcp_servers_are_not_spawned_without_probe_flag() -> anyhow::Res
     assert_eq!(fs::read_to_string(&marker)?, "ran\n", "CLI launch count");
     fs::remove_file(&marker)?;
 
+    let store = tmp.path().join(".zaino");
+    fs::write(store.join(".mcp.json"), mcp.to_string())?;
+    let from_store = daemon_cmd(&tmp)
+        .arg("status")
+        .arg(&store)
+        .args(["--harness", "claude", "--probe-project-mcp"])
+        .output()?;
+    assert!(from_store.status.success());
+    assert!(stdout_text(&from_store).contains("configured and approved through the Store"));
+    assert!(!marker.exists(), "Project opt-in ran a Store file");
+
     super::websocket::assert_project_probe_opt_in(&proj, &marker).await?;
+    Ok(())
+}
+
+#[test]
+fn effective_store_mcp_requires_machine_approval_before_spawn() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let (paths, machine) = mcp_status_paths(&tmp);
+    let work = tmp.path().join("work");
+    fs::create_dir(&work)?;
+    let marker = tmp.path().join("store-mcp-ran");
+    let (command, args) = probe_fixture_command(
+        r#"printf ran > "$ZAINO_TEST_MCP_OUTPUT""#,
+        "[IO.File]::WriteAllText($env:ZAINO_TEST_MCP_OUTPUT, 'ran')",
+    );
+    fs::write(
+        paths.store_root().as_path().join("mcp/marker.toml"),
+        format!(
+            "command = {command:?}\nargs = {}\n[env]\nZAINO_TEST_MCP_OUTPUT = {}\n",
+            json!(args),
+            json!(marker)
+        ),
+    )?;
+    let effective = |harness: &str| {
+        daemon_cmd(&tmp)
+            .env(ENV_MACHINE, machine.as_str())
+            .arg("status")
+            .arg(&work)
+            .args(["--harness", harness, "--probe-project-mcp"])
+            .output()
+    };
+    for harness in ["claude", "agy"] {
+        let pending = effective(harness)?;
+        assert!(pending.status.success());
+        assert!(stdout_text(&pending).contains("pending approval"));
+        assert!(!marker.exists(), "{harness} Store MCP ran without approval");
+    }
+    assert!(!paths.data_dir().join("command-approvals.json").exists());
+    generate_mcp_fixture(&tmp, &machine);
+    for harness in ["claude", "agy"] {
+        let approved = effective(harness)?;
+        assert!(approved.status.success());
+        assert!(!stdout_text(&approved).contains("pending approval"));
+        assert_eq!(fs::read_to_string(&marker)?, "ran");
+        fs::remove_file(&marker)?;
+    }
+    let mcp_path = paths.store_root().as_path().join("mcp/marker.toml");
+    let moved_marker = tmp.path().join("changed-marker");
+    let updated = fs::read_to_string(&mcp_path)?
+        .replace(&json!(marker).to_string(), &json!(moved_marker).to_string());
+    fs::write(mcp_path, updated)?;
+    let pending = effective("claude")?;
+    assert!(pending.status.success());
+    assert!(stdout_text(&pending).contains("pending approval"));
+    assert!(!moved_marker.exists());
     Ok(())
 }
 
@@ -1178,6 +1244,7 @@ fn mcp_probe_child_does_not_inherit_unrelated_parent_env() {
         ),
     )
     .expect("write env-dump mcp");
+    generate_mcp_fixture(&tmp, &MachineName::new("workstation").expect("machine"));
 
     let work = tmp.path().join("work");
     fs::create_dir_all(&work).expect("create work");

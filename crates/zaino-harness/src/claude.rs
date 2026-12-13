@@ -11,14 +11,15 @@ use zaino_config::{
 
 use crate::hooks::{
     ExpandedHookCommand, expand_hook_command, expand_raw_matcher, is_legacy_sync_hook,
-    push_inline_hook_warnings, record_missing_hook_vars,
+    push_inline_hook_warnings, record_missing_hook_vars, retain_approved_script,
 };
 use crate::json_merge::{JsonMergeError, hash_value};
 use crate::markdown::{
     evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter, rule_native_frontmatter,
 };
 use crate::mcp::{
-    McpJsonFormat, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry, mcp_to_json,
+    McpJsonFormat, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry,
+    mcp_approval_template, mcp_to_json,
 };
 use crate::plan::{
     CommandFilter, PlannedCommand, selects_hook, selects_mcp, selects_routing, selects_rule,
@@ -202,8 +203,9 @@ fn plan_mcp(
                     store_path: &server.store_path,
                     name: &server.name,
                     hook: None,
-                    value: &rendered,
-                    substituted: false,
+                    claude_setting: false,
+                    script_hash: None,
+                    value: &mcp_approval_template(&server.config),
                 }) {
                     failed_servers.insert(server.name.clone(), server.store_path.clone());
                     continue;
@@ -350,10 +352,11 @@ fn plan_settings_json(
                 if let Some(env_obj) = val.as_object() {
                     let mut valid_env = Map::new();
                     let mut failed_env = BTreeMap::new();
+                    let mut env_substituted = false;
                     for (env_k, env_v) in env_obj {
                         match expand_json_value(env_v, ctx.secrets, ExpansionMode::Substitute) {
                             Ok((expanded, sub)) => {
-                                settings.any_substituted |= sub;
+                                env_substituted |= sub;
                                 valid_env.insert(env_k.clone(), expanded);
                             }
                             Err(source) => {
@@ -367,6 +370,10 @@ fn plan_settings_json(
                             }
                         }
                     }
+                    if !approve_claude_setting(&key, &val, &mut settings, allow) {
+                        continue;
+                    }
+                    settings.any_substituted |= env_substituted;
                     if !valid_env.is_empty() {
                         settings.sources.insert("settings.toml".to_owned());
                         settings
@@ -386,6 +393,9 @@ fn plan_settings_json(
             } else {
                 match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
                     Ok((expanded, sub)) => {
+                        if !approve_claude_setting(&key, &val, &mut settings, allow) {
+                            continue;
+                        }
                         settings.any_substituted |= sub;
                         settings.sources.insert("settings.toml".to_owned());
                         settings.sections.insert(key, expanded);
@@ -432,6 +442,67 @@ fn plan_settings_json(
     }
 
     Ok(())
+}
+
+fn approve_claude_setting(
+    key: &str,
+    value: &Value,
+    settings: &mut ClaudeSettingsBuilder,
+    allow: &mut CommandFilter<'_>,
+) -> bool {
+    if !claude_setting_requires_approval(key, value)
+        || allow(PlannedCommand {
+            harness: Harness::Claude,
+            store_path: "settings.toml",
+            name: key,
+            hook: None,
+            claude_setting: true,
+            script_hash: None,
+            value,
+        })
+    {
+        return true;
+    }
+    settings
+        .carryover
+        .errored_section_sources
+        .insert(key.to_owned(), vec!["settings.toml".to_owned()]);
+    settings.errored_keys.insert(key.to_owned());
+    false
+}
+
+/// Identifies Claude settings that can run commands, plus objects with command-shaped fields.
+pub fn claude_setting_requires_approval(key: &str, value: &Value) -> bool {
+    fn contains_command(value: &Value) -> bool {
+        match value {
+            Value::Object(fields) => fields
+                .iter()
+                .any(|(key, value)| claude_setting_requires_approval(key, value)),
+            Value::Array(values) => values.iter().any(contains_command),
+            _ => false,
+        }
+    }
+
+    matches!(
+        key,
+        "env"
+            | "statusLine"
+            | "apiKeyHelper"
+            | "awsAuthRefresh"
+            | "awsCredentialExport"
+            | "gcpAuthRefresh"
+            | "otelHeadersHelper"
+            | "fileSuggestion"
+    ) || [
+        "command",
+        "commands",
+        "helper",
+        "authrefresh",
+        "credentialexport",
+    ]
+    .iter()
+    .any(|suffix| key.to_ascii_lowercase().ends_with(suffix))
+        || contains_command(value)
 }
 
 fn build_claude_permissions(
@@ -536,8 +607,14 @@ fn plan_claude_hooks(
             &mut hook_sub,
         );
 
-        let expanded_res =
-            expand_hook_command(hook, Harness::Claude, ctx, &mut missing, &mut hook_sub)?;
+        let expanded_res = expand_hook_command(
+            hook,
+            Harness::Claude,
+            ctx,
+            plan,
+            &mut missing,
+            &mut hook_sub,
+        )?;
 
         if record_missing_hook_vars(plan, &mut failed_hooks, Harness::Claude, hook, missing) {
             continue;
@@ -549,39 +626,29 @@ fn plan_claude_hooks(
             hook,
             expanded_res.inline_substituted_vars,
         );
-        let mut handler = Map::new();
-        handler.insert("type".to_owned(), Value::String("command".to_owned()));
-        match expanded_res.command {
-            ExpandedHookCommand::Inline(cmd) => {
-                handler.insert("command".to_owned(), Value::String(cmd));
-            }
-            ExpandedHookCommand::Script { command, args } => {
-                handler.insert("command".to_owned(), Value::String(command));
-                handler.insert(
-                    "args".to_owned(),
-                    Value::Array(args.into_iter().map(Value::String).collect()),
-                );
-            }
-        }
-        if let Some(timeout) = hook.timeout {
-            handler.insert("timeout".to_owned(), Value::from(timeout));
-        }
-
         let event_name = claude_hook_event_name(hook.event);
         let matcher_hash = matcher.as_deref().map(|m| sha256_hex(m.as_bytes()));
-        let handler_val = Value::Object(handler);
+        let approval_matcher = match (&hook.matcher, hook.event) {
+            (Some(HookMatcher::Raw(raw)), HookEvent::PreToolUse | HookEvent::PostToolUse) => {
+                (!raw.is_empty()).then_some(raw.as_str())
+            }
+            _ => matcher.as_deref(),
+        };
         if !allow(PlannedCommand {
             harness: Harness::Claude,
             store_path: &hook.store_path,
             name: &hook.name,
-            hook: Some((event_name, matcher.as_deref())),
-            value: &handler_val,
-            substituted: hook_sub,
+            hook: Some((event_name, approval_matcher)),
+            claude_setting: false,
+            script_hash: expanded_res.script_hash.as_deref(),
+            value: &claude_hook_handler(expanded_res.template, hook.timeout),
         }) {
             failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
             settings.carryover.protect_unmapped_hooks = true;
             continue;
         }
+        retain_approved_script(plan, expanded_res.script_hash.as_deref());
+        let handler_val = claude_hook_handler(expanded_res.command, hook.timeout);
         settings.any_substituted |= hook_sub;
         settings.sources.insert(hook.store_path.clone());
         let handler_hash = canonical_json_hash(&handler_val).map_err(|source| {
@@ -647,6 +714,24 @@ fn plan_claude_hooks(
     }
 
     Ok(())
+}
+
+fn claude_hook_handler(command: ExpandedHookCommand, timeout: Option<u64>) -> Value {
+    let mut handler = Map::new();
+    handler.insert("type".to_owned(), Value::String("command".to_owned()));
+    match command {
+        ExpandedHookCommand::Inline(command) => {
+            handler.insert("command".to_owned(), Value::String(command));
+        }
+        ExpandedHookCommand::Script { command, args } => {
+            handler.insert("command".to_owned(), Value::String(command));
+            handler.insert("args".to_owned(), serde_json::json!(args));
+        }
+    }
+    if let Some(timeout) = timeout {
+        handler.insert("timeout".to_owned(), Value::from(timeout));
+    }
+    Value::Object(handler)
 }
 
 const fn claude_hook_event_name(event: HookEvent) -> &'static str {

@@ -15,6 +15,7 @@ use zaino_config::{
 };
 use zaino_harness::Harness;
 
+use crate::generate::approval::ApprovedCommands;
 use crate::identity::{ResolvedMachineRole, RoleSource};
 use crate::paths::DaemonPaths;
 
@@ -269,6 +270,7 @@ pub fn evaluate_effective_config(
         Some(discover_project_items(
             request.dir,
             paths.home_dir(),
+            paths.store_root().as_path(),
             request.harness,
             manifest.as_ref(),
             &mut cache,
@@ -514,6 +516,7 @@ pub fn evaluate_effective_config(
     }
 
     // 5. Store MCP servers
+    let approvals = ApprovedCommands::read(paths);
     for mcp in &store.structured.mcp_servers {
         if !mcp.enabled {
             continue;
@@ -539,7 +542,14 @@ pub fn evaluate_effective_config(
                 .join("config")
                 .join("mcp_config.json"),
         };
-        let tokens = match build_store_mcp_target(&mcp.config, &secrets) {
+        let target = match &approvals {
+            Ok(approved) if approved.contains_mcp(request.harness, mcp) => {
+                build_store_mcp_target(&mcp.config, &secrets)
+            }
+            Ok(_) => Err("Store MCP server pending approval on this Machine".to_owned()),
+            Err(error) => Err(format!("Store MCP approvals unavailable: {error}")),
+        };
+        let tokens = match target {
             Ok(target) => {
                 let cache_key = format!("store:{}:{}", request.harness.as_str(), mcp.name);
                 match cache.lookup_or_probe(

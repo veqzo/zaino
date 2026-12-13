@@ -25,7 +25,9 @@ use crate::generate::load_manifest;
 use crate::paths::DaemonPaths;
 
 mod into_source;
-pub(crate) use into_source::{adopt_into_source, can_adopt_into_source};
+pub(crate) use into_source::{
+    adopt_into_source, adopt_native_root, can_adopt_into_source, check_native_target,
+};
 use markdown::{import_all_markdown, import_single_skill_file, sanitize_markdown_secrets};
 use structured::{
     import_agy_hooks_file, import_agy_mcp_file, import_agy_settings_file, import_all_structured,

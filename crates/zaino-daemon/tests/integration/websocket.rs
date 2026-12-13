@@ -3910,6 +3910,67 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
 }
 
 #[tokio::test]
+async fn config_adopt_refuses_a_tracked_native_path_redirected_by_a_link() -> anyhow::Result<()> {
+    let harness = TestHarness::start().await?;
+    let mut ws = harness.connect().await?;
+    let init = initialize_client(&mut ws, 1).await?;
+    assert!(init.get("result").is_some(), "{init}");
+    let source = harness
+        .paths
+        .store_root()
+        .as_path()
+        .join("rules/adopt-demo.md");
+    let original = b"# Original fixture\n";
+    std::fs::write(&source, original)?;
+    let generated = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None).await?;
+    assert!(generated.get("error").is_none(), "{generated}");
+
+    let manifest = harness.paths.state_manifest_path();
+    let before = std::fs::read(&manifest)?;
+    let native_dir = harness.paths.claude_paths().root_dir.join("rules");
+    let native = native_dir.join("adopt-demo.md");
+    let foreign_dir = harness.tmp.path().join("foreign");
+    let foreign = foreign_dir.join("adopt-demo.md");
+    let edited = b"# Foreign fixture\n";
+
+    #[cfg(windows)]
+    {
+        std::fs::rename(&native_dir, &foreign_dir)?;
+        super::junctions::create_junction(&foreign_dir, &native_dir)?;
+    }
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(&foreign_dir)?;
+        std::fs::rename(&native, &foreign)?;
+        std::os::unix::fs::symlink(&foreign, &native)?;
+    }
+    std::fs::write(&foreign, edited)?;
+    let adopt = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_ADOPT,
+        Some(json!({
+            "source_path": native,
+            "store_path": "rules/adopt-demo.md"
+        })),
+    )
+    .await?;
+    assert_eq!(adopt["error"]["code"], DOMAIN_ERROR, "{adopt}");
+    assert!(
+        adopt["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("resolves through a link")),
+        "{adopt}"
+    );
+    assert_eq!(std::fs::read(&source)?, original);
+    assert_eq!(std::fs::read(&foreign)?, edited);
+    assert_eq!(std::fs::read(&manifest)?, before);
+    assert_eq!(native.canonicalize()?, foreign.canonicalize()?);
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_config_adopt_leaves_the_store_unchanged() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");

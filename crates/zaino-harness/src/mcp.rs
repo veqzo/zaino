@@ -32,13 +32,20 @@ pub(crate) enum McpJsonFormat {
     WithoutRemoteTransportType,
 }
 
-pub(crate) fn command_uses_vars(config: &McpServerConfig) -> bool {
-    let has_var = |text: &str| !scan_var_names(text).is_empty();
+/// Store MCP definition for approval, before any Machine-local expansion.
+pub fn mcp_approval_template(config: &McpServerConfig) -> Value {
+    use serde_json::json;
+
     match config {
-        McpServerConfig::Stdio { command, args, .. } => {
-            has_var(command) || args.iter().any(|arg| has_var(arg))
+        McpServerConfig::Stdio { command, args, env } => {
+            json!({"command": command, "args": args, "env": env})
         }
-        McpServerConfig::Http { url, .. } | McpServerConfig::Sse { url, .. } => has_var(url),
+        McpServerConfig::Http { url, headers } => {
+            json!({"type": "http", "url": url, "headers": headers})
+        }
+        McpServerConfig::Sse { url, headers } => {
+            json!({"type": "sse", "url": url, "headers": headers})
+        }
     }
 }
 

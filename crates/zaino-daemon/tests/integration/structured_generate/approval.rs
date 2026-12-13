@@ -9,6 +9,164 @@ use zaino_daemon::ENV_MACHINE;
 use super::{daemon_cmd, stderr_text, write_file};
 
 #[test]
+fn approval_uses_command_templates_across_local_secret_changes() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = tmp.path().join(".zaino");
+    write_file(
+        &store,
+        "mcp/fixture.toml",
+        br#"
+harnesses = ["agy"]
+command = "sh"
+args = ["-c", "echo visible-action # ${ZAINO_APPROVAL_FIXTURE}"]
+[env]
+FIXTURE_WORD = "visible-action"
+"#,
+    )?;
+    write_file(
+        &store,
+        "hooks/fixture.toml",
+        br#"
+harnesses = ["agy"]
+event = "SessionStart"
+command = "echo hook-action # ${ZAINO_APPROVAL_FIXTURE}"
+"#,
+    )?;
+    let generate = |secret: &str| {
+        daemon_cmd(&tmp)
+            .env(ENV_MACHINE, "office")
+            .env("ZAINO_APPROVAL_FIXTURE", secret)
+            .arg("generate")
+            .output()
+    };
+    let record_path = tmp.path().join("data/command-approvals.json");
+    let native_dir = tmp.path().join(".gemini/config");
+    let first = generate("first-fixture-value")?;
+    assert!(first.status.success(), "{}", stderr_text(&first));
+    let preview = stderr_text(&first);
+    for action in ["visible-action", "hook-action"] {
+        assert!(
+            preview.contains(&format!("echo {action} # ${{ZAINO_APPROVAL_FIXTURE}}")),
+            "{preview}"
+        );
+    }
+    assert!(!preview.contains("first-fixture-value"));
+    let before = fs::read(&record_path)?;
+    assert!(!native_dir.join("mcp_config.json").exists());
+    assert!(!native_dir.join("hooks.json").exists());
+
+    let second = generate("second-fixture-value")?;
+    assert!(second.status.success(), "{}", stderr_text(&second));
+    assert_eq!(fs::read(&record_path)?, before);
+    let approved = daemon_cmd(&tmp).args(["approve", "--all"]).output()?;
+    assert!(approved.status.success(), "{}", stderr_text(&approved));
+    let applied = generate("final-fixture-value")?;
+    assert!(applied.status.success(), "{}", stderr_text(&applied));
+    assert!(!stderr_text(&applied).contains("Pending approval"));
+    let native_mcp = fs::read_to_string(native_dir.join("mcp_config.json"))?;
+    assert!(native_mcp.contains("final-fixture-value"));
+    assert!(native_dir.join("hooks.json").is_file());
+    assert!(!fs::read_to_string(record_path)?.contains("final-fixture-value"));
+    Ok(())
+}
+
+#[test]
+fn script_hook_runs_only_the_approved_bytes() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = tmp.path().join(".zaino");
+    let settings = tmp.path().join(".claude/settings.json");
+    let (script, original, changed) = if cfg!(windows) {
+        (
+            "guard.ps1",
+            "Write-Output 'original'",
+            "Write-Output 'changed'",
+        )
+    } else {
+        ("guard.sh", "printf original", "printf changed")
+    };
+    let script_path = format!("hooks/scripts/{script}");
+    write_file(&store, &script_path, original.as_bytes())?;
+    write_file(
+        &store,
+        "hooks/guard.toml",
+        format!(
+            "harnesses = [\"claude\"]\nevent = \"SessionStart\"\n[command]\nscript = \"{script}\"\n"
+        )
+        .as_bytes(),
+    )?;
+    let generate = || {
+        daemon_cmd(&tmp)
+            .env(ENV_MACHINE, "office")
+            .arg("generate")
+            .output()
+    };
+    let approve = || -> anyhow::Result<()> {
+        let output = daemon_cmd(&tmp).args(["approve", "--all"]).output()?;
+        assert!(output.status.success(), "{}", stderr_text(&output));
+        Ok(())
+    };
+    let pending = generate()?;
+    assert!(pending.status.success(), "{}", stderr_text(&pending));
+    let first_preview = stderr_text(&pending);
+    assert!(first_preview.contains("Pending approval"));
+    assert!(first_preview.contains(&zaino_config::sha256_hex(original.as_bytes())));
+    assert!(!settings.exists());
+    let snapshots = tmp.path().join("data/approved-hook-scripts");
+    assert!(!snapshots.exists());
+    approve()?;
+    // A conflicting file blocks the snapshot write before native settings can reference it.
+    fs::write(&snapshots, b"foreign fixture")?;
+    let failed = generate()?;
+    assert!(!failed.status.success(), "{}", stderr_text(&failed));
+    assert!(stderr_text(&failed).contains("approved-hook-scripts"));
+    assert_eq!(fs::read(&snapshots)?, b"foreign fixture");
+    assert!(!settings.exists());
+    fs::remove_file(&snapshots)?;
+    let output = generate()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    let before = fs::read(&settings)?;
+    let run_hook = || -> anyhow::Result<String> {
+        let native: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+        let handler = &native["hooks"]["SessionStart"][0]["hooks"][0];
+        let command = serde_json::from_value::<String>(handler["command"].clone())?;
+        let args = serde_json::from_value::<Vec<String>>(handler["args"].clone())?;
+        let installed = args
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("hook script argument"))?;
+        assert!(
+            std::path::Path::new(installed)
+                .starts_with(tmp.path().join("data/approved-hook-scripts"))
+        );
+        let output = std::process::Command::new(command).args(args).output()?;
+        assert!(output.status.success(), "{}", stderr_text(&output));
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    assert_eq!(run_hook()?, "original");
+
+    write_file(&store, &script_path, changed.as_bytes())?;
+    assert_eq!(run_hook()?, "original");
+    let pending = generate()?;
+    assert!(pending.status.success(), "{}", stderr_text(&pending));
+    let changed_preview = stderr_text(&pending);
+    assert!(changed_preview.contains("Pending approval"));
+    assert!(changed_preview.contains(&zaino_config::sha256_hex(changed.as_bytes())));
+    assert_eq!(fs::read(&settings)?, before);
+    assert_eq!(run_hook()?, "original");
+
+    fs::remove_file(store.join(&script_path))?;
+    let missing = generate()?;
+    assert!(!missing.status.success(), "{}", stderr_text(&missing));
+    assert!(stderr_text(&missing).contains("references missing script"));
+    assert_eq!(fs::read(&settings)?, before);
+    write_file(&store, &script_path, changed.as_bytes())?;
+    approve()?;
+    let output = generate()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    assert_eq!(run_hook()?, "changed");
+    Ok(())
+}
+
+#[test]
 fn generate_bootstraps_native_mcp_and_withholds_changes_on_piped_stdin() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let home = tmp.path();

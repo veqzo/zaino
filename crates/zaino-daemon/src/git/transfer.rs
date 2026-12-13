@@ -206,6 +206,12 @@ mod tests {
 
     const WRAPPER: &str = include_str!("transfer-wrapper.sh");
 
+    #[cfg(unix)]
+    fn shell() -> PathBuf {
+        PathBuf::from("/bin/sh")
+    }
+
+    #[cfg(not(unix))]
     fn shell() -> PathBuf {
         let output = Command::new("git")
             .args(["var", "GIT_SHELL_PATH"])

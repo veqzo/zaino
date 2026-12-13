@@ -1151,6 +1151,17 @@ async fn project_mcp_servers_are_not_spawned_without_probe_flag() -> anyhow::Res
     assert_eq!(fs::read_to_string(&marker)?, "ran\n", "CLI launch count");
     fs::remove_file(&marker)?;
 
+    let store = tmp.path().join(".zaino");
+    fs::write(store.join(".mcp.json"), mcp.to_string())?;
+    let from_store = daemon_cmd(&tmp)
+        .arg("status")
+        .arg(&store)
+        .args(["--harness", "claude", "--probe-project-mcp"])
+        .output()?;
+    assert!(from_store.status.success());
+    assert!(stdout_text(&from_store).contains("configured and approved through the Store"));
+    assert!(!marker.exists(), "Project opt-in ran a Store file");
+
     super::websocket::assert_project_probe_opt_in(&proj, &marker).await?;
     Ok(())
 }

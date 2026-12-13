@@ -270,6 +270,7 @@ pub fn evaluate_effective_config(
         Some(discover_project_items(
             request.dir,
             paths.home_dir(),
+            paths.store_root().as_path(),
             request.harness,
             manifest.as_ref(),
             &mut cache,

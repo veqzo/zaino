@@ -206,6 +206,14 @@ mod tests {
 
     const WRAPPER: &str = include_str!("transfer-wrapper.sh");
 
+    // The wrapper has a `#!/bin/sh` shebang, so run it with that same shell.
+    // `git var GIT_SHELL_PATH` is rejected by Git 2.39 and older.
+    #[cfg(unix)]
+    fn shell() -> PathBuf {
+        PathBuf::from("/bin/sh")
+    }
+
+    #[cfg(windows)]
     fn shell() -> PathBuf {
         let output = Command::new("git")
             .args(["var", "GIT_SHELL_PATH"])

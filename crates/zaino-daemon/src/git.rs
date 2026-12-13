@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+mod transfer;
 #[cfg(windows)]
 mod windows_job;
+
+pub(crate) use transfer::run_git_transfer;
 
 /// Default timeout for a single `git` subprocess invocation.
 pub(crate) const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -337,14 +340,14 @@ fn join_reader(
 #[derive(Clone, Copy)]
 struct CaptureLimits<'a> {
     stdout: u64,
-    objects: Option<(&'a Path, u64)>,
+    transfer: Option<&'a transfer::TransferBudget>,
 }
 
 impl Default for CaptureLimits<'_> {
     fn default() -> Self {
         Self {
             stdout: MAX_GIT_STDOUT_BYTES,
-            objects: None,
+            transfer: None,
         }
     }
 }
@@ -367,35 +370,6 @@ fn capture_pipe(
         Ok(bytes.unwrap_or_default())
     });
     (handle, exceeded)
-}
-
-/// Counts object files, including packs in progress. Git has no fetch-side input size setting.
-/// A fast writer can exceed the threshold between polls, so also check before accepting success.
-fn objects_exceed_limit(objects: &Path, remaining: &mut u64) -> io::Result<bool> {
-    let entries = match std::fs::read_dir(objects) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            // Git renames or removes temporary pack files as it completes the transfer.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        if metadata.is_dir() {
-            if objects_exceed_limit(&entry.path(), remaining)? {
-                return Ok(true);
-            }
-        } else if let Some(left) = remaining.checked_sub(metadata.len()) {
-            *remaining = left;
-        } else {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Spawns a command with piped stdio, enforces `timeout`, and returns captured output.
@@ -440,27 +414,8 @@ fn spawn_and_capture(
         }
         Ok(())
     };
-    let check_objects = || {
-        if let Some((objects, limit)) = limits.objects {
-            let mut remaining = limit;
-            let exceeded =
-                objects_exceed_limit(objects, &mut remaining).map_err(|source| GitError::Wait {
-                    args: args_display.clone(),
-                    source,
-                })?;
-            if exceeded {
-                return Err(GitError::TransferTooLarge {
-                    args: args_display.clone(),
-                    limit,
-                });
-            }
-        }
-        Ok(())
-    };
-
     let status = loop {
         check_output()?;
-        check_objects()?;
         match guard.child_mut().try_wait() {
             Ok(Some(status)) if stdout_handle.is_finished() && stderr_handle.is_finished() => {
                 guard.disarm();
@@ -490,7 +445,6 @@ fn spawn_and_capture(
     let stdout = join_reader(stdout_handle, "stdout", &args_display)?;
     let stderr = join_reader(stderr_handle, "stderr", &args_display)?;
     check_output()?;
-    check_objects()?;
     Ok(GitOutput {
         status,
         stdout,
@@ -549,27 +503,6 @@ where
     )
 }
 
-/// Runs a package transfer with a limit on the local object database size.
-pub(crate) fn run_git_transfer(
-    cwd: Option<&Path>,
-    args: &[&str],
-    allow_file: bool,
-    objects: &Path,
-    limit: u64,
-) -> Result<GitOutput, GitError> {
-    run_git_raw_full(
-        cwd,
-        args,
-        DEFAULT_GIT_TIMEOUT,
-        allow_file,
-        None,
-        CaptureLimits {
-            objects: Some((objects, limit)),
-            ..CaptureLimits::default()
-        },
-    )
-}
-
 fn run_git_raw_full<I, S>(
     cwd: Option<&Path>,
     args: I,
@@ -614,6 +547,9 @@ where
         .stderr(Stdio::piped());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    if let Some(transfer) = limits.transfer {
+        transfer.configure(&mut cmd);
     }
 
     let cancellation = GIT_CANCELLATION.with(|current| current.borrow().clone());

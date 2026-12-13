@@ -1,6 +1,7 @@
 //! Upstream git cache, skill discovery, and license resolution for Skill packages.
 
 use std::collections::BTreeMap;
+use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
@@ -22,7 +23,7 @@ pub(crate) const MAX_PACKAGE_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_FILE_COUNT: usize = 2000;
 const MAX_TREE_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CACHE_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
-const TRANSFER_CONFIG: [&str; 8] = [
+const TRANSFER_CONFIG: &[&str] = &[
     "-c",
     "transfer.fsckObjects=true",
     "-c",
@@ -31,7 +32,20 @@ const TRANSFER_CONFIG: [&str; 8] = [
     "gc.auto=0",
     "-c",
     "maintenance.auto=false",
+    "-c",
+    "fetch.writeCommitGraph=false",
+    "-c",
+    "fetch.negotiationAlgorithm=noop",
+    "-c",
+    "transfer.bundleURI=false",
+    "-c",
+    "fetch.bundleURI=",
+    "-c",
+    "fetch.uriprotocols=",
 ];
+// Request complete history through the smart protocol. Git's dumb HTTP walker
+// writes objects directly, so it must refuse the request before downloading.
+const FULL_HISTORY: &str = "--depth=2147483647";
 
 /// Read limits applied to one package tree.
 #[derive(Debug, Clone, Copy)]
@@ -108,6 +122,33 @@ pub(super) struct ReadFiles {
     pub(super) skipped_symlinks: Vec<String>,
 }
 
+/// Keeps the cache stable across Git subprocesses and the staged directory swap.
+pub(super) fn lock_cache(cache_dir: &Path) -> Result<File, PackageError> {
+    let parent = cache_dir.parent().unwrap_or_else(|| Path::new("."));
+    // Package names cannot contain spaces, so this directory cannot be a cache.
+    let locks = parent.join("package cache locks");
+    let name = cache_dir.file_name().unwrap_or(cache_dir.as_os_str());
+    let path = locks.join(name);
+    let io_error = |source| PackageError::Io {
+        path: path.clone(),
+        source,
+    };
+    fs::create_dir_all(locks).map_err(io_error)?;
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(io_error)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err(io_error(std::io::Error::other("package cache is busy")))
+        }
+        Err(TryLockError::Error(source)) => Err(io_error(source)),
+    }
+}
+
 /// Returns the canonical `skills/` directory under `store_root`.
 pub(super) fn store_skills_root(store_root: &Path) -> Result<PathBuf, PackageError> {
     let canonical = std::fs::canonicalize(store_root).map_err(|source| PackageError::Io {
@@ -144,10 +185,16 @@ fn sync_cache_repo_with_limit(
     }
     let allow_file = is_local_repo(repo);
     if cache_dir.join(".git").is_dir() {
-        run_git(Some(cache_dir), ["remote", "set-url", "origin", "--", repo])?;
-        let args = ["fetch", "--prune", "--tags", "origin"];
+        let args = [
+            "fetch",
+            FULL_HISTORY,
+            "--no-recurse-submodules",
+            "--prune",
+            "--tags",
+            "origin",
+        ];
         require_git_success(
-            cache_transfer(Some(cache_dir), &args, allow_file, cache_dir, limit)?,
+            fetch_staged(cache_dir, &args, allow_file, limit, Some(repo))?,
             &args,
         )?;
         return Ok(());
@@ -164,7 +211,17 @@ fn sync_cache_repo_with_limit(
     })?;
     let staged_repo = staging.path().join("repo");
     let dest = staged_repo.to_string_lossy();
-    let args = ["clone", "--no-local", "--no-checkout", "--", repo, &dest];
+    let args = [
+        "clone",
+        "--no-local",
+        "--no-checkout",
+        "--template=",
+        FULL_HISTORY,
+        "--no-single-branch",
+        "--",
+        repo,
+        &dest,
+    ];
     let output = cache_transfer(None, &args, allow_file, &staged_repo, limit)?;
     require_git_success(output, &args)?;
     std::fs::rename(&staged_repo, cache_dir).map_err(|source| PackageError::Io {
@@ -181,7 +238,8 @@ fn cache_transfer(
     limit: u64,
 ) -> Result<GitOutput, GitError> {
     let transfer_args: Vec<_> = TRANSFER_CONFIG
-        .into_iter()
+        .iter()
+        .copied()
         .chain(args.iter().copied())
         .collect();
     run_git_transfer(
@@ -193,14 +251,85 @@ fn cache_transfer(
     )
 }
 
-fn fetch_cache(cache_dir: &Path, args: &[&str], allow_file: bool) -> Result<GitOutput, GitError> {
-    cache_transfer(
-        Some(cache_dir),
+fn fetch_staged(
+    cache_dir: &Path,
+    args: &[&str],
+    allow_file: bool,
+    limit: u64,
+    repo: Option<&str>,
+) -> Result<GitOutput, PackageError> {
+    // Validate the source repository with Git before copying its metadata.
+    run_git(Some(cache_dir), ["rev-parse", "--git-dir"])?;
+    let live_git = cache_dir.join(".git");
+    let io_error = |source| PackageError::Io {
+        path: live_git.clone(),
+        source,
+    };
+    if !fs::symlink_metadata(&live_git).map_err(io_error)?.is_dir() {
+        return Err(io_error(std::io::Error::other(
+            "expected a package cache Git directory",
+        )));
+    }
+    let parent = cache_dir.parent().unwrap_or_else(|| Path::new("."));
+    let staging = tempfile::tempdir_in(parent).map_err(io_error)?;
+    let staged_git = staging.path().join(".git");
+    copy_git_dir(&live_git, &staged_git, false).map_err(io_error)?;
+    if let Some(repo) = repo {
+        run_git(
+            Some(staging.path()),
+            ["remote", "set-url", "origin", "--", repo],
+        )?;
+    }
+    let output = cache_transfer(
+        Some(staging.path()),
         args,
         allow_file,
-        cache_dir,
-        MAX_CACHE_OBJECT_BYTES,
-    )
+        staging.path(),
+        limit,
+    )?;
+    if output.status.success() {
+        let backup = staging.path().join("previous.git");
+        fs::rename(&live_git, &backup).map_err(io_error)?;
+        if let Err(source) = fs::rename(&staged_git, &live_git) {
+            if let Err(restore_error) = fs::rename(&backup, &live_git) {
+                let recovery = staging.keep();
+                tracing::error!(
+                    ?restore_error,
+                    ?recovery,
+                    "could not restore the package cache"
+                );
+            }
+            return Err(io_error(source));
+        }
+    }
+    Ok(output)
+}
+
+fn copy_git_dir(from: &Path, to: &Path, in_objects: bool) -> std::io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let destination = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_git_dir(
+                &entry.path(),
+                &destination,
+                in_objects || entry.file_name() == "objects",
+            )?;
+        } else if kind.is_file() {
+            if in_objects {
+                fs::hard_link(entry.path(), destination)?;
+            } else {
+                fs::copy(entry.path(), destination)?;
+            }
+        } else {
+            return Err(std::io::Error::other(
+                "unsupported file in package cache Git directory",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Runs a git lookup in `cache_dir`; only a clean "not found" exit yields `None`.
@@ -269,9 +398,17 @@ pub(super) fn resolve_target_commit(
         reject_option_like("ref", trimmed)?;
 
         // Try fetching the explicit ref in case it is not in the default refspec.
-        let args = ["fetch", "--", "origin", trimmed];
+        let args = [
+            "fetch",
+            FULL_HISTORY,
+            "--no-recurse-submodules",
+            "--no-tags",
+            "--",
+            "origin",
+            trimmed,
+        ];
         let fetched = lookup_result(
-            fetch_cache(cache_dir, &args, allow_file)?,
+            fetch_staged(cache_dir, &args, allow_file, MAX_CACHE_OBJECT_BYTES, None)?,
             &args,
             |_, stderr| {
                 stderr.contains("couldn't find remote ref")
@@ -1129,20 +1266,31 @@ mod tests {
             }))
         ));
         assert!(!cache.exists());
+        assert_eq!(
+            fs::read_dir(temp.path()).expect("fixture parent").count(),
+            2
+        );
 
-        sync_cache_repo(&cache, repo).expect("clone within budget");
+        sync_cache_repo_with_limit(&cache, repo, 4096).expect("clone within budget");
         assert!(!cache.join("SKILL.md").exists());
-        let packs = std::fs::read_dir(cache.join(".git/objects/pack")).expect("pack directory");
-        let clone_bytes: u64 = packs
-            .map(|entry| {
-                entry
-                    .expect("pack entry")
-                    .metadata()
-                    .expect("pack size")
-                    .len()
-            })
-            .sum();
-        std::fs::write(source.join("SKILL.md"), b"new revision of the fixture").expect("new blob");
+        let packs = cache.join(".git/objects/pack");
+        let snapshot = || -> BTreeMap<_, _> {
+            fs::read_dir(&packs)
+                .expect("pack directory")
+                .map(|entry| {
+                    let entry = entry.expect("pack entry");
+                    (
+                        entry.file_name(),
+                        fs::read(entry.path()).expect("pack bytes"),
+                    )
+                })
+                .collect()
+        };
+        let before = snapshot();
+        let payload: Vec<u8> = (0_u32..4096)
+            .flat_map(|seed| Sha256::digest(seed.to_le_bytes()))
+            .collect();
+        fs::write(source.join("SKILL.md"), payload).expect("new blob");
         run_git(Some(&source), ["add", "SKILL.md"]).expect("add blob");
         run_git(
             Some(&source),
@@ -1159,14 +1307,42 @@ mod tests {
         .expect("new commit");
         crate::git::run_git_with_protocol(Some(&source), ["push", "--", repo, "main"], true)
             .expect("advance bare upstream");
+        let new_commit = rev_parse_commit(&source, "HEAD").expect("new commit ID");
+
+        // The object count fits and the pack data crosses the remaining budget.
+        let limit = 4096;
+        let rejected_clone = temp.path().join("rejected-clone");
         assert!(matches!(
-            sync_cache_repo_with_limit(&cache, repo, clone_bytes + 1),
-            Err(PackageError::Git(GitError::TransferTooLarge { limit, .. })) if limit == clone_bytes + 1
+            sync_cache_repo_with_limit(&rejected_clone, repo, limit),
+            Err(PackageError::Git(GitError::TransferTooLarge {
+                limit: 4096,
+                ..
+            }))
         ));
+        assert!(!rejected_clone.exists());
+        assert!(matches!(
+            sync_cache_repo_with_limit(&cache, repo, limit),
+            Err(PackageError::Git(GitError::TransferTooLarge {
+                limit: 4096,
+                ..
+            }))
+        ));
+        assert_eq!(snapshot(), before);
         assert_eq!(
-            rev_parse_commit(&cache, "HEAD").expect("old commit"),
+            fs::read_dir(temp.path()).expect("fixture parent").count(),
+            3
+        );
+        assert_eq!(
+            rev_parse_commit(&cache, "refs/remotes/origin/main").expect("old commit"),
             Some(commit)
         );
+
+        sync_cache_repo_with_limit(&cache, repo, 192 * 1024).expect("fetch within budget");
+        assert_eq!(
+            rev_parse_commit(&cache, "refs/remotes/origin/main").expect("updated commit"),
+            new_commit
+        );
+        assert!(snapshot().values().map(Vec::len).sum::<usize>() <= 192 * 1024);
     }
 
     #[test]

@@ -17,8 +17,8 @@ use zaino_harness::FilePermissions;
 
 use self::cache::{
     DiscoveredSkill, PackageReadBudget, content_hash, discover_skills, ensure_not_symlink,
-    read_dir_files, read_license_files, read_tree_files, reject_option_like, resolve_target_commit,
-    select_skills, store_skills_root, sync_cache_repo, write_tree_files,
+    lock_cache, read_dir_files, read_license_files, read_tree_files, reject_option_like,
+    resolve_target_commit, select_skills, store_skills_root, sync_cache_repo, write_tree_files,
 };
 
 pub(crate) use self::cache::{MAX_BLOB_BYTES, MAX_PACKAGE_BYTES};
@@ -331,6 +331,7 @@ pub fn discover_package(
     let pkg_name = PackageName::from_repo(repo)?;
     let allow_file = is_local_repo(repo);
     let cache_dir = paths.skill_package_cache_dir().join(pkg_name.as_str());
+    let _cache_lock = lock_cache(&cache_dir)?;
     sync_cache_repo(&cache_dir, repo)?;
     let (_resolved_ref, commit) = resolve_target_commit(&cache_dir, git_ref, allow_file)?;
     let discovered = discover_skills(&cache_dir, &commit, pkg_name.as_str())?;
@@ -388,6 +389,7 @@ pub fn add_package(
 
     let allow_file = is_local_repo(&opts.repo);
     let cache_dir = paths.skill_package_cache_dir().join(pkg_name.as_str());
+    let _cache_lock = lock_cache(&cache_dir)?;
     sync_cache_repo(&cache_dir, &opts.repo)?;
     let (resolved_ref, commit) =
         resolve_target_commit(&cache_dir, opts.git_ref.as_deref(), allow_file)?;
@@ -606,10 +608,13 @@ pub fn list_packages(paths: &DaemonPaths) -> Result<Vec<PackageListEntry>, Packa
 
     for manifest in manifests {
         let cache_dir = paths.skill_package_cache_dir().join(manifest.name.as_str());
-        let patches = if cache_dir.join(".git").is_dir() {
-            sync_package_patches(paths.store_root(), &cache_dir, &manifest)?
-        } else {
-            read_existing_patch_summaries(paths.store_root(), &manifest)?
+        let patches = {
+            let _cache_lock = lock_cache(&cache_dir)?;
+            if cache_dir.join(".git").is_dir() {
+                sync_package_patches(paths.store_root(), &cache_dir, &manifest)?
+            } else {
+                read_existing_patch_summaries(paths.store_root(), &manifest)?
+            }
         };
 
         let upstream = check_upstream_ref(&manifest);
@@ -658,6 +663,7 @@ pub fn update_packages(
         }
         let allow_file = is_local_repo(&manifest.repo);
         let cache_dir = paths.skill_package_cache_dir().join(manifest.name.as_str());
+        let _cache_lock = lock_cache(&cache_dir)?;
         sync_cache_repo(&cache_dir, &manifest.repo)?;
 
         let requested_ref = opts.git_ref.as_deref().or(manifest.git_ref.as_deref());
@@ -791,6 +797,8 @@ pub fn remove_package(
 ) -> Result<PackageRemoveReport, PackageError> {
     ensure_store_initialized(paths.store_root())?;
     let pkg_name = PackageName::new(raw_name)?;
+    let cache_dir = paths.skill_package_cache_dir().join(pkg_name.as_str());
+    let _cache_lock = lock_cache(&cache_dir)?;
     let manifest_path = manifest_file_path(paths.store_root(), &pkg_name);
     if !manifest_path.is_file() {
         return Err(PackageError::NotInstalled {
@@ -889,7 +897,6 @@ pub fn remove_package(
         source,
     })?;
 
-    let cache_dir = paths.skill_package_cache_dir().join(pkg_name.as_str());
     if cache_dir.exists() {
         std::fs::remove_dir_all(&cache_dir).map_err(|source| PackageError::Io {
             path: cache_dir,

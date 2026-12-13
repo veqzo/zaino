@@ -10,6 +10,10 @@ Approvals use a SHA-256 hash of normalized native command fields. These include 
 
 CLI generate asks for approval when stdin is a terminal. Refusal leaves the entry pending. Without a terminal, and during sync or RPC generation, Zaino reports pending entries and continues with eligible work. The native carryover rules retain previous entries when they can identify them. `zaino-daemon approve` lists the last generation's pending entries. Pass IDs or `--all` to approve them. The authenticated `config.approve` RPC lists pending entries or accepts their IDs. Approval records a decision. The next generate or sync applies it. A Store change after review produces a different ID when it changes the approved fields.
 
+Effective config uses the same Machine approval for Store MCP probes, including cached estimates. It reports an unknown estimate with a pending approval hint until approval. Project probes use the request's explicit opt-in.
+
+Claude Code settings use one approval per top-level key. This covers `env`, `statusLine`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper` and `fileSuggestion`. Keys ending in `command`, `commands`, `helper`, `authRefresh` or `credentialExport` are also covered, including nested keys inside values. New settings with executable semantics under other names require an update to this rule. The ID covers the entire key value before Machine-local substitution. The preview shows the command and lists environment variable names without their values.
+
 We defer commit signatures. Signatures verify a commit's signer. They would require signing keys and a trusted signer list on each Machine, and a valid signature would still leave users responsible for reviewing command changes.
 
 The approval covers the native definition. A script at an approved path, an installed executable, a remote MCP service, or an environment value can change independently of that definition.

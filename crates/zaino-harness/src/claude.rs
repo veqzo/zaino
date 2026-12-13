@@ -203,6 +203,7 @@ fn plan_mcp(
                     store_path: &server.store_path,
                     name: &server.name,
                     hook: None,
+                    claude_setting: false,
                     value: &mcp_approval_template(&server.config),
                     substituted: false,
                 }) {
@@ -347,6 +348,24 @@ fn plan_settings_json(
 
     if let Some(resolved) = resolved_settings {
         for (key, val) in resolved.claude {
+            if claude_setting_requires_approval(&key, &val)
+                && !allow(PlannedCommand {
+                    harness: Harness::Claude,
+                    store_path: "settings.toml",
+                    name: &key,
+                    hook: None,
+                    claude_setting: true,
+                    value: &val,
+                    substituted: false,
+                })
+            {
+                settings
+                    .carryover
+                    .errored_section_sources
+                    .insert(key.clone(), vec!["settings.toml".to_owned()]);
+                settings.errored_keys.insert(key);
+                continue;
+            }
             if key == "env" {
                 if let Some(env_obj) = val.as_object() {
                     let mut valid_env = Map::new();
@@ -433,6 +452,40 @@ fn plan_settings_json(
     }
 
     Ok(())
+}
+
+/// Identifies Claude settings that can run commands, plus objects with command-shaped fields.
+pub fn claude_setting_requires_approval(key: &str, value: &Value) -> bool {
+    fn contains_command(value: &Value) -> bool {
+        match value {
+            Value::Object(fields) => fields
+                .iter()
+                .any(|(key, value)| claude_setting_requires_approval(key, value)),
+            Value::Array(values) => values.iter().any(contains_command),
+            _ => false,
+        }
+    }
+
+    matches!(
+        key,
+        "env"
+            | "statusLine"
+            | "apiKeyHelper"
+            | "awsAuthRefresh"
+            | "awsCredentialExport"
+            | "gcpAuthRefresh"
+            | "otelHeadersHelper"
+            | "fileSuggestion"
+    ) || [
+        "command",
+        "commands",
+        "helper",
+        "authrefresh",
+        "credentialexport",
+    ]
+    .iter()
+    .any(|suffix| key.to_ascii_lowercase().ends_with(suffix))
+        || contains_command(value)
 }
 
 fn build_claude_permissions(
@@ -576,6 +629,7 @@ fn plan_claude_hooks(
             store_path: &hook.store_path,
             name: &hook.name,
             hook: Some((event_name, matcher.as_deref())),
+            claude_setting: false,
             value: &handler_val,
             substituted: hook_sub,
         }) {

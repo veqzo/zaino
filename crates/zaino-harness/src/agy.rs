@@ -171,6 +171,7 @@ fn plan_mcp(
                     store_path: &server.store_path,
                     name: &server.name,
                     hook: None,
+                    claude_setting: false,
                     value: &mcp_approval_template(&server.config),
                     substituted: false,
                 }) {
@@ -313,6 +314,7 @@ fn plan_hooks(
             store_path: &hook.store_path,
             name: &hook.name,
             hook: Some(("", None)),
+            claude_setting: false,
             value: &value,
             substituted: hook_sub,
         }) {

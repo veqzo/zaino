@@ -10,7 +10,7 @@ mod mcp;
 mod plan;
 
 pub use agy::{AGY_ALWAYS_ON_TOKEN_BUDGET, AGY_ALWAYS_ON_WARN_THRESHOLD, AGY_RULE_MAX_BYTES};
-pub use claude::ClaudePaths;
+pub use claude::{ClaudePaths, claude_setting_requires_approval};
 pub use import::{
     MarkdownImportOptions, NativeTargetKind, classify_native_path, convert_markdown_for_store,
     is_legacy_sync_command_text, legacy_sync_script_name, parse_claude_policy_mode,

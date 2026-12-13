@@ -480,6 +480,8 @@ pub struct PlannedCommand<'a> {
     pub name: &'a str,
     /// Native hook event and matcher, or no location for MCP servers.
     pub hook: Option<(&'a str, Option<&'a str>)>,
+    /// Whether this entry is a top-level Claude settings key.
+    pub claude_setting: bool,
     /// Rendered command handler or MCP server, including any substitutions.
     pub value: &'a serde_json::Value,
     /// Whether rendering substituted Machine-local values into command preview fields.

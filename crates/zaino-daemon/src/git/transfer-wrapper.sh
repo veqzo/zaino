@@ -2,19 +2,36 @@
 # Git resolves its index-pack subprocess through GIT_EXEC_PATH.
 # Rotate the global options behind the subcommand. Keep each argument intact,
 # including the empty filename Git passes for a complete-history transfer.
+# Fail closed on a global option this guard does not know: running the real Git
+# unguarded would skip the pack input limit.
 globals=0
 while [ "$#" -gt "$globals" ]; do
     case "$1" in
-        --shallow-file|-c|--git-dir)
-            [ "$(( $# - globals ))" -ge 2 ] || exit 1
+        --shallow-file|-c|-C|--git-dir|--work-tree|--namespace|--config-env|--attr-source)
+            if [ "$(( $# - globals ))" -lt 2 ]; then
+                printf 'zaino transfer guard: %s needs a value\n' "$1" >&2
+                exit 1
+            fi
             set -- "$@" "$1" "$2"
             shift 2
             globals=$((globals + 2))
             ;;
-        --git-dir=*|-c?*)
+        --exec-path|--html-path|--man-path|--info-path|--version|--help|--bare|\
+        --no-replace-objects|--no-lazy-fetch|--no-optional-locks|--no-advice|\
+        --no-pager|--paginate|--literal-pathspecs|--glob-pathspecs|\
+        --noglob-pathspecs|--icase-pathspecs|-p|-P|-v|-h)
             set -- "$@" "$1"
             shift
             globals=$((globals + 1))
+            ;;
+        --*=*|-c?*|-C?*)
+            set -- "$@" "$1"
+            shift
+            globals=$((globals + 1))
+            ;;
+        -*)
+            printf 'zaino transfer guard: unknown Git global option: %s\n' "$1" >&2
+            exit 1
             ;;
         *) break ;;
     esac

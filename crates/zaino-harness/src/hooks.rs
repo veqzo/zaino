@@ -54,6 +54,7 @@ pub(crate) enum ExpandedHookCommand {
 
 pub(crate) struct ExpandedHookResult {
     pub(crate) command: ExpandedHookCommand,
+    pub(crate) template: ExpandedHookCommand,
     pub(crate) inline_substituted_vars: Vec<String>,
     pub(crate) script_hash: Option<String>,
 }
@@ -135,7 +136,7 @@ pub(crate) fn expand_hook_command(
     let mut inline_substituted_vars = Vec::new();
     let mut script_hash = None;
 
-    let expanded_command = match &hook.command {
+    let (command, template) = match &hook.command {
         HookCommand::Inline(raw) => {
             let with_harness = raw.replace("{harness}", harness.as_str());
             inline_substituted_vars = scan_var_names(&with_harness);
@@ -146,7 +147,10 @@ pub(crate) fn expand_hook_command(
                 missing,
                 substituted,
             );
-            ExpandedHookCommand::Inline(expanded)
+            (
+                ExpandedHookCommand::Inline(expanded),
+                ExpandedHookCommand::Inline(with_harness),
+            )
         }
         HookCommand::Script(spec) => {
             if !ctx.store.structured.hook_scripts.contains(&spec.script) {
@@ -182,33 +186,8 @@ pub(crate) fn expand_hook_command(
                 };
             let script_str = script_path.to_string_lossy().into_owned();
 
-            let expanded_args: Vec<String> = spec
-                .args
-                .iter()
-                .map(|arg| {
-                    let with_harness = arg.replace("{harness}", harness.as_str());
-                    expand_collecting(
-                        &with_harness,
-                        ctx.secrets,
-                        ExpansionMode::Substitute,
-                        missing,
-                        substituted,
-                    )
-                })
-                .collect();
-
-            let (command, args) = if let Some(runtime) = &spec.runtime {
-                let expanded_runtime = expand_collecting(
-                    runtime,
-                    ctx.secrets,
-                    ExpansionMode::Substitute,
-                    missing,
-                    substituted,
-                );
-                let mut full_args = Vec::with_capacity(1 + expanded_args.len());
-                full_args.push(script_str);
-                full_args.extend(expanded_args);
-                (expanded_runtime, full_args)
+            let (command, prefix_args) = if let Some(runtime) = &spec.runtime {
+                (runtime.clone(), &[][..])
             } else {
                 let Some((interpreter, prefix_args)) = default_script_interpreter(&spec.script)
                 else {
@@ -217,19 +196,48 @@ pub(crate) fn expand_hook_command(
                         script: spec.script.clone(),
                     });
                 };
-                let mut full_args = Vec::with_capacity(prefix_args.len() + 1 + expanded_args.len());
-                full_args.extend(prefix_args.iter().copied().map(str::to_owned));
-                full_args.push(script_str);
-                full_args.extend(expanded_args);
-                (interpreter.to_owned(), full_args)
+                (interpreter.to_owned(), prefix_args)
             };
-
-            ExpandedHookCommand::Script { command, args }
+            let args: Vec<_> = spec
+                .args
+                .iter()
+                .map(|arg| arg.replace("{harness}", harness.as_str()))
+                .collect();
+            let mut expand = |text: &str| {
+                expand_collecting(
+                    text,
+                    ctx.secrets,
+                    ExpansionMode::Substitute,
+                    missing,
+                    substituted,
+                )
+            };
+            // The script path is derived locally. Only Store template strings undergo expansion.
+            let render_args = |args: Vec<String>| {
+                prefix_args
+                    .iter()
+                    .copied()
+                    .map(str::to_owned)
+                    .chain(std::iter::once(script_str.clone()))
+                    .chain(args)
+                    .collect()
+            };
+            (
+                ExpandedHookCommand::Script {
+                    command: expand(&command),
+                    args: render_args(args.iter().map(|arg| expand(arg)).collect()),
+                },
+                ExpandedHookCommand::Script {
+                    command,
+                    args: render_args(args),
+                },
+            )
         }
     };
 
     Ok(ExpandedHookResult {
-        command: expanded_command,
+        command,
+        template,
         inline_substituted_vars,
         script_hash,
     })

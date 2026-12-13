@@ -206,7 +206,6 @@ fn plan_mcp(
                     claude_setting: false,
                     script_hash: None,
                     value: &mcp_approval_template(&server.config),
-                    substituted: false,
                 }) {
                     failed_servers.insert(server.name.clone(), server.store_path.clone());
                     continue;
@@ -358,7 +357,6 @@ fn plan_settings_json(
                     claude_setting: true,
                     script_hash: None,
                     value: &val,
-                    substituted: false,
                 })
             {
                 settings
@@ -611,42 +609,29 @@ fn plan_claude_hooks(
             hook,
             expanded_res.inline_substituted_vars,
         );
-        let mut handler = Map::new();
-        handler.insert("type".to_owned(), Value::String("command".to_owned()));
-        match expanded_res.command {
-            ExpandedHookCommand::Inline(cmd) => {
-                handler.insert("command".to_owned(), Value::String(cmd));
-            }
-            ExpandedHookCommand::Script { command, args } => {
-                handler.insert("command".to_owned(), Value::String(command));
-                handler.insert(
-                    "args".to_owned(),
-                    Value::Array(args.into_iter().map(Value::String).collect()),
-                );
-            }
-        }
-        if let Some(timeout) = hook.timeout {
-            handler.insert("timeout".to_owned(), Value::from(timeout));
-        }
-
         let event_name = claude_hook_event_name(hook.event);
         let matcher_hash = matcher.as_deref().map(|m| sha256_hex(m.as_bytes()));
-        let handler_val = Value::Object(handler);
+        let approval_matcher = match (&hook.matcher, hook.event) {
+            (Some(HookMatcher::Raw(raw)), HookEvent::PreToolUse | HookEvent::PostToolUse) => {
+                (!raw.is_empty()).then_some(raw.as_str())
+            }
+            _ => matcher.as_deref(),
+        };
         if !allow(PlannedCommand {
             harness: Harness::Claude,
             store_path: &hook.store_path,
             name: &hook.name,
-            hook: Some((event_name, matcher.as_deref())),
+            hook: Some((event_name, approval_matcher)),
             claude_setting: false,
             script_hash: expanded_res.script_hash.as_deref(),
-            value: &handler_val,
-            substituted: hook_sub,
+            value: &claude_hook_handler(expanded_res.template, hook.timeout),
         }) {
             failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
             settings.carryover.protect_unmapped_hooks = true;
             continue;
         }
         retain_approved_script(plan, expanded_res.script_hash.as_deref());
+        let handler_val = claude_hook_handler(expanded_res.command, hook.timeout);
         settings.any_substituted |= hook_sub;
         settings.sources.insert(hook.store_path.clone());
         let handler_hash = canonical_json_hash(&handler_val).map_err(|source| {
@@ -712,6 +697,24 @@ fn plan_claude_hooks(
     }
 
     Ok(())
+}
+
+fn claude_hook_handler(command: ExpandedHookCommand, timeout: Option<u64>) -> Value {
+    let mut handler = Map::new();
+    handler.insert("type".to_owned(), Value::String("command".to_owned()));
+    match command {
+        ExpandedHookCommand::Inline(command) => {
+            handler.insert("command".to_owned(), Value::String(command));
+        }
+        ExpandedHookCommand::Script { command, args } => {
+            handler.insert("command".to_owned(), Value::String(command));
+            handler.insert("args".to_owned(), serde_json::json!(args));
+        }
+    }
+    if let Some(timeout) = timeout {
+        handler.insert("timeout".to_owned(), Value::from(timeout));
+    }
+    Value::Object(handler)
 }
 
 const fn claude_hook_event_name(event: HookEvent) -> &'static str {

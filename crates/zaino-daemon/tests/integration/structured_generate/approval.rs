@@ -9,6 +9,68 @@ use zaino_daemon::ENV_MACHINE;
 use super::{daemon_cmd, stderr_text, write_file};
 
 #[test]
+fn approval_uses_command_templates_across_local_secret_changes() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = tmp.path().join(".zaino");
+    write_file(
+        &store,
+        "mcp/fixture.toml",
+        br#"
+harnesses = ["agy"]
+command = "sh"
+args = ["-c", "echo visible-action # ${ZAINO_APPROVAL_FIXTURE}"]
+[env]
+FIXTURE_WORD = "visible-action"
+"#,
+    )?;
+    write_file(
+        &store,
+        "hooks/fixture.toml",
+        br#"
+harnesses = ["agy"]
+event = "SessionStart"
+command = "echo hook-action # ${ZAINO_APPROVAL_FIXTURE}"
+"#,
+    )?;
+    let generate = |secret: &str| {
+        daemon_cmd(&tmp)
+            .env(ENV_MACHINE, "office")
+            .env("ZAINO_APPROVAL_FIXTURE", secret)
+            .arg("generate")
+            .output()
+    };
+    let record_path = tmp.path().join("data/command-approvals.json");
+    let native_dir = tmp.path().join(".gemini/config");
+    let first = generate("first-fixture-value")?;
+    assert!(first.status.success(), "{}", stderr_text(&first));
+    let preview = stderr_text(&first);
+    for action in ["visible-action", "hook-action"] {
+        assert!(
+            preview.contains(&format!("echo {action} # ${{ZAINO_APPROVAL_FIXTURE}}")),
+            "{preview}"
+        );
+    }
+    assert!(!preview.contains("first-fixture-value"));
+    let before = fs::read(&record_path)?;
+    assert!(!native_dir.join("mcp_config.json").exists());
+    assert!(!native_dir.join("hooks.json").exists());
+
+    let second = generate("second-fixture-value")?;
+    assert!(second.status.success(), "{}", stderr_text(&second));
+    assert_eq!(fs::read(&record_path)?, before);
+    let approved = daemon_cmd(&tmp).args(["approve", "--all"]).output()?;
+    assert!(approved.status.success(), "{}", stderr_text(&approved));
+    let applied = generate("final-fixture-value")?;
+    assert!(applied.status.success(), "{}", stderr_text(&applied));
+    assert!(!stderr_text(&applied).contains("Pending approval"));
+    let native_mcp = fs::read_to_string(native_dir.join("mcp_config.json"))?;
+    assert!(native_mcp.contains("final-fixture-value"));
+    assert!(native_dir.join("hooks.json").is_file());
+    assert!(!fs::read_to_string(record_path)?.contains("final-fixture-value"));
+    Ok(())
+}
+
+#[test]
 fn script_hook_runs_only_the_approved_bytes() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let store = tmp.path().join(".zaino");

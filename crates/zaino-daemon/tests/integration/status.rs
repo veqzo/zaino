@@ -1197,6 +1197,15 @@ fn effective_store_mcp_requires_machine_approval_before_spawn() -> anyhow::Resul
         assert_eq!(fs::read_to_string(&marker)?, "ran");
         fs::remove_file(&marker)?;
     }
+    let mcp_path = paths.store_root().as_path().join("mcp/marker.toml");
+    let moved_marker = tmp.path().join("changed-marker");
+    let updated = fs::read_to_string(&mcp_path)?
+        .replace(&json!(marker).to_string(), &json!(moved_marker).to_string());
+    fs::write(mcp_path, updated)?;
+    let pending = effective("claude")?;
+    assert!(pending.status.success());
+    assert!(stdout_text(&pending).contains("pending approval"));
+    assert!(!moved_marker.exists());
     Ok(())
 }
 

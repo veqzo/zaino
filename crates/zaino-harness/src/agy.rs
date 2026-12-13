@@ -174,7 +174,6 @@ fn plan_mcp(
                     claude_setting: false,
                     script_hash: None,
                     value: &mcp_approval_template(&server.config),
-                    substituted: false,
                 }) {
                     failed_servers.insert(server.name.clone(), server.store_path.clone());
                     continue;
@@ -282,34 +281,6 @@ fn plan_hooks(
             expanded_res.inline_substituted_vars,
         );
 
-        let command_text = match expanded_res.command {
-            ExpandedHookCommand::Inline(cmd) => {
-                if ctx.platform == TargetPlatform::Windows {
-                    wrap_powershell_encoded_command(&cmd)
-                } else {
-                    cmd
-                }
-            }
-            ExpandedHookCommand::Script { command, args } => {
-                let mut tokens = Vec::with_capacity(1 + args.len());
-                tokens.push(command);
-                tokens.extend(args);
-                if ctx.platform == TargetPlatform::Windows {
-                    wrap_powershell_encoded_command(&render_powershell_call(&tokens))
-                } else {
-                    render_posix_shell_call(&tokens)
-                }
-            }
-        };
-
-        let mut handler = Map::new();
-        handler.insert("type".to_owned(), Value::String("command".to_owned()));
-        handler.insert("command".to_owned(), Value::String(command_text));
-        if let Some(timeout) = hook.timeout {
-            handler.insert("timeout".to_owned(), Value::from(timeout));
-        }
-
-        let value = Value::Object(handler);
         if !allow(PlannedCommand {
             harness: Harness::Agy,
             store_path: &hook.store_path,
@@ -317,13 +288,13 @@ fn plan_hooks(
             hook: Some(("", None)),
             claude_setting: false,
             script_hash: expanded_res.script_hash.as_deref(),
-            value: &value,
-            substituted: hook_sub,
+            value: &agy_hook_handler(expanded_res.template, ctx.platform, hook.timeout),
         }) {
             failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
             continue;
         }
         retain_approved_script(plan, expanded_res.script_hash.as_deref());
+        let value = agy_hook_handler(expanded_res.command, ctx.platform, hook.timeout);
         any_substituted |= hook_sub;
         sources.push(hook.store_path.clone());
 
@@ -389,6 +360,36 @@ fn grouped_agy_hook(matcher: String, handler: Value) -> Value {
     group.insert("matcher".to_owned(), Value::String(matcher));
     group.insert("hooks".to_owned(), Value::Array(vec![handler]));
     Value::Object(group)
+}
+
+fn agy_hook_handler(
+    command: ExpandedHookCommand,
+    platform: TargetPlatform,
+    timeout: Option<u64>,
+) -> Value {
+    let command = match command {
+        ExpandedHookCommand::Inline(cmd) if platform == TargetPlatform::Windows => {
+            wrap_powershell_encoded_command(&cmd)
+        }
+        ExpandedHookCommand::Inline(cmd) => cmd,
+        ExpandedHookCommand::Script { command, args } => {
+            let mut tokens = Vec::with_capacity(1 + args.len());
+            tokens.push(command);
+            tokens.extend(args);
+            if platform == TargetPlatform::Windows {
+                wrap_powershell_encoded_command(&render_powershell_call(&tokens))
+            } else {
+                render_posix_shell_call(&tokens)
+            }
+        }
+    };
+    let mut handler = Map::new();
+    handler.insert("type".to_owned(), Value::String("command".to_owned()));
+    handler.insert("command".to_owned(), Value::String(command));
+    if let Some(timeout) = timeout {
+        handler.insert("timeout".to_owned(), Value::from(timeout));
+    }
+    Value::Object(handler)
 }
 
 fn translate_agy_matcher(

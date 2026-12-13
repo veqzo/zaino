@@ -497,10 +497,8 @@ pub struct PlannedCommand<'a> {
     pub claude_setting: bool,
     /// SHA-256 of the referenced Store script bytes, when this is a script hook.
     pub script_hash: Option<&'a str>,
-    /// Rendered command handler or MCP server, including any substitutions.
+    /// Command definition with original variable templates.
     pub value: &'a serde_json::Value,
-    /// Whether rendering substituted Machine-local values into command preview fields.
-    pub substituted: bool,
 }
 
 pub(crate) type CommandFilter<'a> = dyn FnMut(PlannedCommand<'_>) -> bool + 'a;

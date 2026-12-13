@@ -93,7 +93,6 @@ impl ApprovedCommands {
             claude_setting: false,
             script_hash: None,
             value: &mcp_approval_template(&server.config),
-            substituted: false,
         };
         self.0.contains(&NormalizedEntry::from(&candidate).id())
     }
@@ -206,8 +205,8 @@ impl Approvals {
             id,
             harness: candidate.harness.as_str().to_owned(),
             store_path: candidate.store_path.to_owned(),
-            old: old.map(|entry| entry.command().preview(&entry.value, secrets, false)),
-            new: command.preview(candidate.value, secrets, candidate.substituted),
+            old: old.map(|entry| entry.command().preview(Some(&entry.value), secrets)),
+            new: command.preview(None, secrets),
         };
         if prompt(&pending) {
             self.record.approved.insert(pending.id);
@@ -251,7 +250,6 @@ impl NativeCommand {
             claude_setting: self.claude_setting,
             script_hash: None,
             value: &self.value,
-            substituted: false,
         })
     }
 
@@ -388,6 +386,7 @@ struct NormalizedEntry<'a> {
     url: Option<&'a str>,
     transport: Option<&'a str>,
     env_keys: BTreeSet<&'a str>,
+    env: Option<&'a Value>,
     claude_setting: Option<&'a Value>,
     script_hash: Option<&'a str>,
 }
@@ -414,6 +413,7 @@ impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
                 .flat_map(object)
                 .map(|(key, _)| key)
                 .collect(),
+            env: value.get("env"),
             claude_setting: entry.claude_setting.then_some(value),
             script_hash: entry.script_hash,
         }
@@ -445,20 +445,29 @@ impl NormalizedEntry<'_> {
                     .as_bytes(),
             );
         }
+        if !self.env_keys.is_empty() {
+            // Stdio environment values can select executable code, for example via NODE_OPTIONS.
+            let mut normalized = json!(["native-command-env-v1", normalized, self.env]);
+            normalized.sort_all_objects();
+            return sha256_hex(normalized.to_string().as_bytes());
+        }
         sha256_hex(normalized.to_string().as_bytes())
     }
 
-    fn preview(&self, native: &Value, secrets: &SecretMap, substituted: bool) -> String {
+    fn preview(&self, native: Option<&Value>, secrets: &SecretMap) -> String {
         if let Some(setting) = self.claude_setting {
             return json!({ self.name: preview_setting(self.name, setting, secrets) }).to_string();
         }
         let redact = |text: &str| {
-            let contains_native_secret = ["env", "headers"].iter().any(|key| {
-                object(&native[*key])
+            let contains_native_secret = native.is_some_and(|native| {
+                ["env", "headers"]
+                    .iter()
+                    .filter_map(|key| native.get(*key))
+                    .flat_map(object)
                     .filter_map(|(_, value)| value.as_str())
                     .any(|value| !value.is_empty() && text.contains(value))
             });
-            if substituted || secrets.contains_value_in(text) || contains_native_secret {
+            if secrets.contains_value_in(text) || contains_native_secret {
                 "[redacted]".to_owned()
             } else {
                 text.to_owned()

@@ -91,6 +91,7 @@ impl ApprovedCommands {
             name: &server.name,
             hook: None,
             claude_setting: false,
+            script_hash: None,
             value: &mcp_approval_template(&server.config),
             substituted: false,
         };
@@ -248,6 +249,7 @@ impl NativeCommand {
                 .as_ref()
                 .map(|(event, matcher)| (event.as_str(), matcher.as_deref())),
             claude_setting: self.claude_setting,
+            script_hash: None,
             value: &self.value,
             substituted: false,
         })
@@ -387,6 +389,7 @@ struct NormalizedEntry<'a> {
     transport: Option<&'a str>,
     env_keys: BTreeSet<&'a str>,
     claude_setting: Option<&'a Value>,
+    script_hash: Option<&'a str>,
 }
 
 impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
@@ -412,6 +415,7 @@ impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
                 .map(|(key, _)| key)
                 .collect(),
             claude_setting: entry.claude_setting.then_some(value),
+            script_hash: entry.script_hash,
         }
     }
 }
@@ -434,6 +438,13 @@ impl NormalizedEntry<'_> {
             self.transport,
             self.env_keys,
         ]);
+        if let Some(script_hash) = self.script_hash {
+            return sha256_hex(
+                json!(["native-script-v1", normalized, script_hash])
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
         sha256_hex(normalized.to_string().as_bytes())
     }
 
@@ -454,6 +465,9 @@ impl NormalizedEntry<'_> {
             }
         };
         let mut fields = BTreeMap::new();
+        if let Some(script_hash) = self.script_hash {
+            fields.insert("script_sha256", json!(script_hash));
+        }
         if let Some(command) = self.command {
             let decoded = decode_agy_hook(self.harness, self.hook.is_some(), command);
             fields.insert(

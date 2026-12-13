@@ -9,6 +9,93 @@ use zaino_daemon::ENV_MACHINE;
 use super::{daemon_cmd, stderr_text, write_file};
 
 #[test]
+fn script_hook_runs_only_the_approved_bytes() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = tmp.path().join(".zaino");
+    let settings = tmp.path().join(".claude/settings.json");
+    let (script, original, changed) = if cfg!(windows) {
+        (
+            "guard.ps1",
+            "Write-Output 'original'",
+            "Write-Output 'changed'",
+        )
+    } else {
+        ("guard.sh", "printf original", "printf changed")
+    };
+    let script_path = format!("hooks/scripts/{script}");
+    write_file(&store, &script_path, original.as_bytes())?;
+    write_file(
+        &store,
+        "hooks/guard.toml",
+        format!(
+            "harnesses = [\"claude\"]\nevent = \"SessionStart\"\n[command]\nscript = \"{script}\"\n"
+        )
+        .as_bytes(),
+    )?;
+    let generate = || {
+        daemon_cmd(&tmp)
+            .env(ENV_MACHINE, "office")
+            .arg("generate")
+            .output()
+    };
+    let approve = || -> anyhow::Result<()> {
+        let output = daemon_cmd(&tmp).args(["approve", "--all"]).output()?;
+        assert!(output.status.success(), "{}", stderr_text(&output));
+        Ok(())
+    };
+    let pending = generate()?;
+    assert!(pending.status.success(), "{}", stderr_text(&pending));
+    let first_preview = stderr_text(&pending);
+    assert!(first_preview.contains("Pending approval"));
+    assert!(first_preview.contains(&zaino_config::sha256_hex(original.as_bytes())));
+    assert!(!settings.exists());
+    assert!(!tmp.path().join("data/approved-hook-scripts").exists());
+    approve()?;
+    let output = generate()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    let before = fs::read(&settings)?;
+    let run_hook = || -> anyhow::Result<String> {
+        let native: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+        let handler = &native["hooks"]["SessionStart"][0]["hooks"][0];
+        let command = serde_json::from_value::<String>(handler["command"].clone())?;
+        let args = serde_json::from_value::<Vec<String>>(handler["args"].clone())?;
+        let installed = args
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("hook script argument"))?;
+        assert!(
+            std::path::Path::new(installed)
+                .starts_with(tmp.path().join("data/approved-hook-scripts"))
+        );
+        let output = std::process::Command::new(command).args(args).output()?;
+        assert!(output.status.success(), "{}", stderr_text(&output));
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    assert_eq!(run_hook()?, "original");
+
+    write_file(&store, &script_path, changed.as_bytes())?;
+    assert_eq!(run_hook()?, "original");
+    let pending = generate()?;
+    assert!(pending.status.success(), "{}", stderr_text(&pending));
+    let changed_preview = stderr_text(&pending);
+    assert!(changed_preview.contains("Pending approval"));
+    assert!(changed_preview.contains(&zaino_config::sha256_hex(changed.as_bytes())));
+    assert_eq!(fs::read(&settings)?, before);
+    assert_eq!(run_hook()?, "original");
+
+    fs::remove_file(store.join(&script_path))?;
+    let missing = generate()?;
+    assert!(!missing.status.success(), "{}", stderr_text(&missing));
+    assert!(stderr_text(&missing).contains("references missing script"));
+    assert_eq!(fs::read(&settings)?, before);
+    write_file(&store, &script_path, changed.as_bytes())?;
+    approve()?;
+    let output = generate()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    assert_eq!(run_hook()?, "changed");
+    Ok(())
+}
+
+#[test]
 fn generate_bootstraps_native_mcp_and_withholds_changes_on_piped_stdin() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let home = tmp.path();

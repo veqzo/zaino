@@ -12,7 +12,7 @@ use zaino_config::{
 use crate::hooks::{
     ExpandedHookCommand, expand_hook_command, expand_raw_matcher, is_legacy_sync_hook,
     push_inline_hook_warnings, record_missing_hook_vars, render_posix_shell_call,
-    render_powershell_call, wrap_powershell_encoded_command,
+    render_powershell_call, retain_approved_script, wrap_powershell_encoded_command,
 };
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
 use crate::mcp::{McpJsonFormat, expand_mcp_entry, mcp_approval_template, mcp_to_json};
@@ -172,6 +172,7 @@ fn plan_mcp(
                     name: &server.name,
                     hook: None,
                     claude_setting: false,
+                    script_hash: None,
                     value: &mcp_approval_template(&server.config),
                     substituted: false,
                 }) {
@@ -268,7 +269,7 @@ fn plan_hooks(
         };
 
         let expanded_res =
-            expand_hook_command(hook, Harness::Agy, ctx, &mut missing, &mut hook_sub)?;
+            expand_hook_command(hook, Harness::Agy, ctx, plan, &mut missing, &mut hook_sub)?;
 
         if record_missing_hook_vars(plan, &mut failed_hooks, Harness::Agy, hook, missing) {
             continue;
@@ -315,12 +316,14 @@ fn plan_hooks(
             name: &hook.name,
             hook: Some(("", None)),
             claude_setting: false,
+            script_hash: expanded_res.script_hash.as_deref(),
             value: &value,
             substituted: hook_sub,
         }) {
             failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
             continue;
         }
+        retain_approved_script(plan, expanded_res.script_hash.as_deref());
         any_substituted |= hook_sub;
         sources.push(hook.store_path.clone());
 

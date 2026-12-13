@@ -44,9 +44,11 @@ pub(super) fn prepare_run(
     };
     let (secrets, mut warnings) = load_secrets(paths)?;
     let claude_paths = paths.claude_paths();
+    let hook_script_dir = paths.data_dir().join("approved-hook-scripts");
     let context = GenerationContext {
         store: &store,
         store_root: paths.store_root(),
+        hook_script_dir: Some(&hook_script_dir),
         machine,
         role,
         home_dir: paths.home_dir(),
@@ -243,6 +245,7 @@ pub(super) fn prepare_run(
     }
 
     Ok(PreparedRun {
+        hook_scripts: plan.hook_scripts,
         files,
         patches,
         stale_actions,

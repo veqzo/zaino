@@ -145,7 +145,7 @@ args = ["--agent={harness}"]
 ```
 
 - **Abstract `tool` mapping:** `shell` -> `Bash|PowerShell` (Claude) / `run_command` (`agy`); `edit` -> `Edit|Write` (Claude) / `write_to_file|replace_file_content|multi_replace_file_content` (`agy`); `subagent` -> `Agent|Task` (Claude only).
-- **Scripts and wrapping:** shared scripts and libs live in `~/.zaino/hooks/scripts/`. On Windows for `agy`, `generate` wraps the command in PowerShell `-EncodedCommand`. Legacy git-sync hooks (`sync.sh`, `push.sh`) are not imported or emitted (`zaino-daemon sync` replaces them, #49).
+- **Scripts and wrapping:** shared scripts and libs live in `~/.zaino/hooks/scripts/`. Generation points script hooks at a Machine-local copy of the approved tree. Changes to its bytes require new approval. On Windows for `agy`, `generate` wraps the command in PowerShell `-EncodedCommand`. Legacy git-sync hooks (`sync.sh`, `push.sh`) are not imported or emitted (`zaino-daemon sync` replaces them, #49).
 - **Native targets:** Claude writes `hooks` inside `~/.claude/settings.json`; `agy` writes `~/.gemini/config/hooks.json`. `${VAR}` expansion and validation follow Section 5.
 
 ## 10. Settings (`settings.toml`)

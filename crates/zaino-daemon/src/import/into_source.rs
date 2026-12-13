@@ -153,6 +153,7 @@ pub(crate) fn adopt_into_source(
             &GenerationContext {
                 store,
                 store_root: paths.store_root(),
+                hook_script_dir: None,
                 machine: &machine,
                 role,
                 home_dir: paths.home_dir(),

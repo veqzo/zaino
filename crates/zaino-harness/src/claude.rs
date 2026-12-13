@@ -11,7 +11,7 @@ use zaino_config::{
 
 use crate::hooks::{
     ExpandedHookCommand, expand_hook_command, expand_raw_matcher, is_legacy_sync_hook,
-    push_inline_hook_warnings, record_missing_hook_vars,
+    push_inline_hook_warnings, record_missing_hook_vars, retain_approved_script,
 };
 use crate::json_merge::{JsonMergeError, hash_value};
 use crate::markdown::{
@@ -204,6 +204,7 @@ fn plan_mcp(
                     name: &server.name,
                     hook: None,
                     claude_setting: false,
+                    script_hash: None,
                     value: &mcp_approval_template(&server.config),
                     substituted: false,
                 }) {
@@ -355,6 +356,7 @@ fn plan_settings_json(
                     name: &key,
                     hook: None,
                     claude_setting: true,
+                    script_hash: None,
                     value: &val,
                     substituted: false,
                 })
@@ -590,8 +592,14 @@ fn plan_claude_hooks(
             &mut hook_sub,
         );
 
-        let expanded_res =
-            expand_hook_command(hook, Harness::Claude, ctx, &mut missing, &mut hook_sub)?;
+        let expanded_res = expand_hook_command(
+            hook,
+            Harness::Claude,
+            ctx,
+            plan,
+            &mut missing,
+            &mut hook_sub,
+        )?;
 
         if record_missing_hook_vars(plan, &mut failed_hooks, Harness::Claude, hook, missing) {
             continue;
@@ -630,6 +638,7 @@ fn plan_claude_hooks(
             name: &hook.name,
             hook: Some((event_name, matcher.as_deref())),
             claude_setting: false,
+            script_hash: expanded_res.script_hash.as_deref(),
             value: &handler_val,
             substituted: hook_sub,
         }) {
@@ -637,6 +646,7 @@ fn plan_claude_hooks(
             settings.carryover.protect_unmapped_hooks = true;
             continue;
         }
+        retain_approved_script(plan, expanded_res.script_hash.as_deref());
         settings.any_substituted |= hook_sub;
         settings.sources.insert(hook.store_path.clone());
         let handler_hash = canonical_json_hash(&handler_val).map_err(|source| {

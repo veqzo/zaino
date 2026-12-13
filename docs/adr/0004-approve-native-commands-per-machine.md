@@ -16,4 +16,6 @@ Claude Code settings use one approval per top-level key. This covers `env`, `sta
 
 We defer commit signatures. Signatures verify a commit's signer. They would require signing keys and a trusted signer list on each Machine, and a valid signature would still leave users responsible for reviewing command changes.
 
-The approval covers the native definition. A script at an approved path, an installed executable, a remote MCP service, or an environment value can change independently of that definition.
+Script hooks include the script's SHA-256 and the content-addressed path of the script tree in the approval ID. The Daemon copies the approved tree into Machine-local data before installing a hook. The copy keeps relative imports between files under `hooks/scripts/` working. Any change in that tree requires renewed approval for its script hooks. Older script approval IDs become pending and need no approval-record migration. Before the first sync with this version, generate and approve the existing script hooks from a trusted Store revision to replace native paths that still point into the Store. Script snapshots remain on disk so an installed hook can keep using its approved bytes while an update is pending or another write fails.
+
+An inline command can reference an external file. An installed executable, external script dependency, remote MCP service or Machine-local variable can also change independently of the approved definition.

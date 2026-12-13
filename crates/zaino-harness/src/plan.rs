@@ -93,6 +93,8 @@ pub struct GenerationContext<'a> {
     pub store: &'a StoreSnapshot,
     /// Store root path used to resolve `hooks/scripts/` paths.
     pub store_root: &'a StoreRoot,
+    /// Machine-local directory for copies of approved hook scripts.
+    pub hook_script_dir: Option<&'a Path>,
     /// Active Machine identity.
     pub machine: &'a MachineName,
     /// Active Machine Role (`None` generates the shared `Default` config).
@@ -297,6 +299,8 @@ pub struct EntryGenerationError {
 pub struct GenerationPlan {
     /// Standalone native files to write.
     pub files: Vec<PlannedFile>,
+    /// Content-addressed script tree needed by an approved hook.
+    pub hook_scripts: Option<crate::hooks::HookScriptSnapshot>,
     /// Partial-key updates to merge into shared native JSON files.
     pub json_patches: Vec<PlannedJsonPatch>,
     /// Non-fatal budget or policy warnings.
@@ -361,6 +365,15 @@ pub enum HarnessGenerationError {
         store_path: String,
         /// Relative script path inside `hooks/scripts/`.
         script: String,
+    },
+    /// Reading a Store hook script failed before approval.
+    #[error("failed to read hook script `{path}`: {source}")]
+    ReadHookScript {
+        /// Store script path.
+        path: PathBuf,
+        /// Filesystem error.
+        #[source]
+        source: std::io::Error,
     },
     /// A hook entry omitted `command.runtime` for a script whose file extension has no default interpreter.
     #[error(
@@ -482,6 +495,8 @@ pub struct PlannedCommand<'a> {
     pub hook: Option<(&'a str, Option<&'a str>)>,
     /// Whether this entry is a top-level Claude settings key.
     pub claude_setting: bool,
+    /// SHA-256 of the referenced Store script bytes, when this is a script hook.
+    pub script_hash: Option<&'a str>,
     /// Rendered command handler or MCP server, including any substitutions.
     pub value: &'a serde_json::Value,
     /// Whether rendering substituted Machine-local values into command preview fields.

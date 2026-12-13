@@ -277,6 +277,7 @@ enum PreparedStaleAction {
 }
 
 struct PreparedRun {
+    hook_scripts: Option<zaino_harness::HookScriptSnapshot>,
     files: Vec<PlannedFile>,
     patches: Vec<PreparedJsonPatch>,
     stale_actions: Vec<PreparedStaleAction>,

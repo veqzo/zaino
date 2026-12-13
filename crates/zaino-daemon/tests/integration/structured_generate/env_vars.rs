@@ -706,11 +706,13 @@ badCaseDotenv = "${EXACTDOTENVVAR}"
     )
     .expect("write .env");
 
-    let out = daemon_cmd(&tmp)
-        .env("MixedCaseProcVar", "proc-case-value")
-        .arg("generate")
-        .output()
-        .expect("run generate");
+    let out = crate::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .env("MixedCaseProcVar", "proc-case-value")
+            .arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run generate");
     assert!(!out.status.success(), "wrong dotenv case must fail");
     let err = stderr_text(&out);
     assert!(

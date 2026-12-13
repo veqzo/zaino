@@ -79,15 +79,17 @@ pub(crate) fn run_git_transfer(
     )?;
     let exec_path = PathBuf::from(output.stdout_lossy().trim());
     let original_path = env::var_os("PATH").unwrap_or_default();
-    let git = std::iter::once(exec_path.clone())
+    // Absolute search directories, reused for the executable and for the child PATH.
+    let search_dirs: Vec<PathBuf> = std::iter::once(exec_path.clone())
         .chain(env::split_paths(&original_path))
         .filter(|dir| dir.is_absolute())
+        .collect();
+    let git = search_dirs
+        .iter()
         .map(|dir| dir.join(format!("git{}", env::consts::EXE_SUFFIX)))
         .find(|git| git.is_file())
         .ok_or_else(|| io_error(io::Error::new(io::ErrorKind::NotFound, "Git executable")))?;
-    let paths = std::iter::once(exec_path.clone())
-        .chain(env::split_paths(&original_path))
-        .filter(|dir| dir.is_absolute());
+    let paths = search_dirs.iter().cloned();
     // A daemon launched from Windows can have System32's find ahead of Git's
     // POSIX tools, and Git's usr/bin does not have to be on the inherited PATH.
     #[cfg(windows)]
@@ -193,4 +195,121 @@ fn objects_exceed_limit(objects: &Path, remaining: &mut u64) -> io::Result<bool>
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const WRAPPER: &str = include_str!("transfer-wrapper.sh");
+
+    fn shell() -> PathBuf {
+        let output = Command::new("git")
+            .args(["var", "GIT_SHELL_PATH"])
+            .output()
+            .expect("run git var GIT_SHELL_PATH");
+        assert!(
+            output.status.success(),
+            "git var GIT_SHELL_PATH failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let shell = String::from_utf8(output.stdout).expect("UTF-8 shell path");
+        PathBuf::from(shell.trim())
+    }
+
+    fn wrapper() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("git");
+        fs::write(&script, WRAPPER).expect("write wrapper");
+        (dir, script)
+    }
+
+    fn run(script: &Path, state: &Path, args: &[&str]) -> std::process::Output {
+        let shell = shell();
+        let mut dirs = Vec::new();
+        if let Some(parent) = shell.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+        dirs.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+        let path = env::join_paths(dirs).expect("join PATH");
+        Command::new(shell)
+            .arg(script)
+            .args(args)
+            .env("PATH", path)
+            .env("ZAINO_TRANSFER_STATE", state)
+            .output()
+            .expect("run wrapper")
+    }
+
+    #[test]
+    fn wrapper_fails_closed_on_unknown_global_options() {
+        let (dir, script) = wrapper();
+        let output = run(&script, dir.path(), &["--future-git-option", "index-pack"]);
+        assert!(!output.status.success(), "unknown option must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("unknown Git global option"),
+            "stderr: {stderr}"
+        );
+        assert!(stderr.contains("--future-git-option"), "stderr: {stderr}");
+
+        let output = run(
+            &script,
+            dir.path(),
+            &[
+                "--no-replace-objects",
+                "-C",
+                ".",
+                "--future-git-option",
+                "index-pack",
+            ],
+        );
+        assert!(
+            !output.status.success(),
+            "unknown option after known ones must fail"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("unknown Git global option"),
+            "stderr: {stderr}"
+        );
+    }
+
+    #[test]
+    fn wrapper_accepts_known_global_options() {
+        let cases: &[&[&str]] = &[
+            &["--shallow-file", ""],
+            &["-c", "zaino.test=1"],
+            &["-c", "zaino.test=1", "--shallow-file", ""],
+            &["--git-dir=/tmp/zaino"],
+            &["--git-dir", "/tmp/zaino"],
+            &["-C/tmp"],
+            &["-C", "/tmp"],
+            &["--bare", "--no-replace-objects"],
+            &["--work-tree", "/tmp", "--namespace=zaino"],
+            &["--exec-path=/tmp", "--config-env=ZAINO=SHELL"],
+            &["--html-path", "--no-pager", "-P"],
+        ];
+        for options in cases {
+            let (dir, script) = wrapper();
+            let args: Vec<&str> = options
+                .iter()
+                .copied()
+                .chain(std::iter::once("zaino-transfer-probe"))
+                .collect();
+            let output = run(&script, dir.path(), &args);
+            assert!(
+                output.status.success(),
+                "known options {options:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                dir.path().join("ready").is_file(),
+                "known options {options:?} did not reach the probe"
+            );
+        }
+    }
 }

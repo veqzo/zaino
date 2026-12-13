@@ -1392,6 +1392,22 @@ fn write_store_mcp(paths: &DaemonPaths, name: &str) {
     .expect("write store mcp");
 }
 
+#[expect(clippy::expect_used, reason = "test helper")]
+fn generate_mcp_fixture(tmp: &TempDir, machine: &MachineName) {
+    let output = super::with_fixture_approval(
+        daemon_cmd(tmp)
+            .env(ENV_MACHINE, machine.as_str())
+            .arg("generate"),
+        daemon_cmd(tmp),
+    )
+    .expect("generate native MCP fixtures");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn claude_mcp_rows<'a>(
     report: &'a zaino_daemon::EffectiveConfigReport,
     name: &str,
@@ -1409,8 +1425,7 @@ fn generated_claude_mcp_server_listed_once_as_zaino() {
     let tmp = TempDir::new().expect("temp dir");
     let (paths, machine) = mcp_status_paths(&tmp);
     write_store_mcp(&paths, "echo");
-    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
-        .expect("generate native files");
+    generate_mcp_fixture(&tmp, &machine);
 
     let work_dir = tmp.path().join("work");
     fs::create_dir_all(&work_dir).expect("create work dir");
@@ -1443,8 +1458,7 @@ fn hand_added_claude_mcp_server_stays_unmanaged() {
     let tmp = TempDir::new().expect("temp dir");
     let (paths, machine) = mcp_status_paths(&tmp);
     write_store_mcp(&paths, "echo");
-    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
-        .expect("generate native files");
+    generate_mcp_fixture(&tmp, &machine);
 
     let claude_json = paths.claude_json_path().to_path_buf();
     let mut cfg: Value = serde_json::from_str(
@@ -1503,8 +1517,7 @@ fn role_preview_exclude_mcp_hides_generated_claude_mcp_server() {
         "name = \"Reviewer\"\nexclude_mcp = [\"excluded-mcp\"]\n",
     )
     .expect("write reviewer role");
-    run_generate_with_options(&paths, &machine, &GenerateOptions::default())
-        .expect("generate native files");
+    generate_mcp_fixture(&tmp, &machine);
 
     let work_dir = tmp.path().join("work");
     fs::create_dir_all(&work_dir).expect("create work dir");

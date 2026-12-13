@@ -1531,6 +1531,7 @@ mod tests {
                     drifted: false,
                     native_path: None,
                     one_to_one: false,
+                    adopt_into_source: false,
                 },
                 StoreEntrySummary {
                     path: "roles/planner.toml".to_owned(),
@@ -1540,6 +1541,7 @@ mod tests {
                     drifted: false,
                     native_path: None,
                     one_to_one: false,
+                    adopt_into_source: false,
                 },
             ],
         });
@@ -1555,6 +1557,7 @@ mod tests {
                 drifted: false,
                 native_path: None,
                 one_to_one: false,
+                adopt_into_source: false,
             }],
         });
         assert!(model.role().is_none());

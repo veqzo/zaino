@@ -94,7 +94,8 @@ fn drift_detection_distinguishes_in_sync_drifted_and_unmanaged_for_standalone_an
         b"default_policy = \"standard-dev\"\n\n[claude]\nmodel = \"sonnet\"\n\n[agy]\ntheme = \"dark\"\n",
     );
 
-    let gen_out = daemon_cmd(&tmp).arg("generate").output().expect("generate");
+    let gen_out = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("generate");
     assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
 
     let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
@@ -242,7 +243,8 @@ fn generate_skips_drifted_standalone_and_partial_json_files_and_reports_paths() 
         b"transport = \"stdio\"\ncommand = \"npx\"\n",
     );
 
-    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    let first = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("first");
     assert!(first.status.success(), "{}", stderr_text(&first));
 
     let drifted_rule = tmp.path().join(".claude").join("rules").join("drifted.md");
@@ -330,6 +332,150 @@ fn deleting_store_entry_preserves_drifted_native_file_and_reports_it() {
 }
 
 #[test]
+fn deleting_store_entry_preserves_drifted_partial_json_section_and_reports_it() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "mcp/demo.toml",
+        b"transport = \"stdio\"\ncommand = \"npx\"\n",
+    );
+
+    let first = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let claude_json = tmp.path().join(".claude.json");
+    let mut edited: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    edited["mcpServers"]["demo"]["command"] = json!("hand-edited-cmd");
+    edited["numStartups"] = json!(3);
+    fs::write(
+        &claude_json,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&edited).expect("pretty")
+        ),
+    )
+    .expect("drift .claude.json");
+
+    fs::remove_file(store.join("mcp/demo.toml")).expect("delete Store MCP entry");
+
+    let second = daemon_cmd(&tmp).arg("generate").output().expect("second");
+    assert!(second.status.success(), "{}", stderr_text(&second));
+    let out = stdout_text(&second);
+    assert!(
+        out.contains("Skipped drifted file:") && out.contains(&claude_json.display().to_string()),
+        "deleted entry with a drifted section must be reported: {out}"
+    );
+
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert_eq!(
+        after["mcpServers"]["demo"]["command"],
+        json!("hand-edited-cmd"),
+        "drifted section must survive Store deletion"
+    );
+    assert_eq!(after["numStartups"], json!(3));
+
+    let manifest = read_state_manifest(&tmp);
+    let entry = manifest
+        .entries
+        .get(&claude_json)
+        .expect("drifted partial JSON section must stay owned");
+    assert!(
+        entry
+            .owned_sections
+            .as_ref()
+            .is_some_and(|sections| sections.contains_key("mcpServers")),
+        "drifted section ownership must remain: {entry:?}"
+    );
+
+    let report = detect_drift(&daemon_paths(&tmp)).expect("detect drift after delete");
+    let status = report
+        .drifted
+        .iter()
+        .find(|status| status.path == claude_json)
+        .expect("deleted drifted section must still report drift");
+    assert_eq!(status.drifted_sections, vec!["mcpServers".to_owned()]);
+
+    let overwrite = daemon_cmd(&tmp)
+        .arg("generate")
+        .arg("--overwrite")
+        .arg(&claude_json)
+        .output()
+        .expect("generate --overwrite");
+    assert!(overwrite.status.success(), "{}", stderr_text(&overwrite));
+    let cleaned: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).expect("read .claude.json"))
+            .expect("parse .claude.json");
+    assert!(cleaned["mcpServers"].get("demo").is_none());
+    assert_eq!(cleaned["numStartups"], json!(3));
+    assert!(
+        !read_state_manifest(&tmp).entries.contains_key(&claude_json),
+        "force clean must drop the stale partial JSON entry"
+    );
+}
+
+#[test]
+fn generate_overwrite_accepts_relative_and_parent_dir_paths() {
+    let tmp = TempDir::new().expect("temp dir");
+    let init_out = daemon_cmd(&tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("init");
+    assert!(init_out.status.success(), "{}", stderr_text(&init_out));
+
+    let store = tmp.path().join(".zaino");
+    write_store_file(
+        &store,
+        "rules/00-core.md",
+        b"---\nroot: true\n---\n# Store Core\n",
+    );
+    let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
+    write_native_file(&claude_md, "# Hand-written existing CLAUDE.md\n");
+    fs::create_dir_all(tmp.path().join(".claude").join("rules")).expect("create native rules dir");
+
+    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    assert!(first.status.success(), "{}", stderr_text(&first));
+    assert!(stdout_text(&first).contains("Skipped unmanaged file:"));
+
+    let relative = daemon_cmd(&tmp)
+        .current_dir(tmp.path())
+        .args(["generate", "--overwrite", ".claude/CLAUDE.md"])
+        .output()
+        .expect("generate --overwrite with relative path");
+    assert!(relative.status.success(), "{}", stderr_text(&relative));
+    assert!(
+        fs::read_to_string(&claude_md)
+            .expect("read relative overwrite CLAUDE.md")
+            .contains("# Store Core")
+    );
+
+    fs::write(&claude_md, "# Hand edited again\n").expect("drift CLAUDE.md again");
+
+    let parent_dir = daemon_cmd(&tmp)
+        .current_dir(tmp.path())
+        .args(["generate", "--overwrite", ".claude/rules/../CLAUDE.md"])
+        .output()
+        .expect("generate --overwrite with .. path");
+    assert!(parent_dir.status.success(), "{}", stderr_text(&parent_dir));
+    assert!(
+        fs::read_to_string(&claude_md)
+            .expect("read parent-dir overwrite CLAUDE.md")
+            .contains("# Store Core")
+    );
+}
+
+#[test]
 fn generate_overwrite_restores_store_version_for_standalone_and_partial_json_and_clears_drift() {
     let tmp = TempDir::new().expect("temp dir");
     let init_out = daemon_cmd(&tmp)
@@ -350,7 +496,8 @@ fn generate_overwrite_restores_store_version_for_standalone_and_partial_json_and
         b"transport = \"stdio\"\ncommand = \"npx\"\n",
     );
 
-    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    let first = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("first");
     assert!(first.status.success(), "{}", stderr_text(&first));
 
     let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
@@ -424,7 +571,8 @@ fn import_path_adopts_drifted_standalone_and_partial_json_and_clears_drift() {
         b"harnesses = [\"claude\"]\ntransport = \"stdio\"\ncommand = \"npx\"\n",
     );
 
-    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    let first = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("first");
     assert!(first.status.success(), "{}", stderr_text(&first));
 
     let claude_md = tmp.path().join(".claude").join("CLAUDE.md");
@@ -624,12 +772,14 @@ fn first_generate_skips_unmanaged_partial_json_owned_keys_without_overwrite() {
     );
     assert!(untouched["mcpServers"].get("demo").is_none());
 
-    let overwrite = daemon_cmd(&tmp)
-        .arg("generate")
-        .arg("--overwrite")
-        .arg(&claude_json)
-        .output()
-        .expect("generate --overwrite");
+    let overwrite = super::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .arg("generate")
+            .arg("--overwrite")
+            .arg(&claude_json),
+        daemon_cmd(&tmp),
+    )
+    .expect("generate --overwrite");
     assert!(overwrite.status.success(), "{}", stderr_text(&overwrite));
 
     let replaced: Value =
@@ -724,7 +874,8 @@ fn import_path_adopts_hooks_sub_entries_and_new_top_level_sections() {
         "hooks/h.toml",
         b"event = \"SessionStart\"\ncommand = \"echo original\"\n",
     );
-    let first = daemon_cmd(&tmp).arg("generate").output().expect("first");
+    let first = super::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
+        .expect("first");
     assert!(first.status.success(), "{}", stderr_text(&first));
 
     let settings_json = tmp.path().join(".claude").join("settings.json");
@@ -1384,6 +1535,275 @@ fn import_adopts_root_rule_with_single_store_source() {
     let adopted = fs::read_to_string(store.join("rules/claude.md")).expect("read claude rule");
     assert!(adopted.contains("root: true"), "{adopted}");
     assert!(adopted.contains("Appended line."), "{adopted}");
+}
+
+fn init_source_adopt_store(tmp: &TempDir) -> std::io::Result<std::path::PathBuf> {
+    let output = daemon_cmd(tmp)
+        .args(["init", "--machine", "workstation"])
+        .output()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    Ok(tmp.path().join(".zaino"))
+}
+
+fn generate_source_adopt_fixture(tmp: &TempDir) -> std::io::Result<()> {
+    let mut output = daemon_cmd(tmp).arg("generate").output()?;
+    if stderr_text(&output).contains("Pending approval ") {
+        // A new MCP or hook command needs approval before generate writes it.
+        let approval = daemon_cmd(tmp).args(["approve", "--all"]).output()?;
+        assert!(approval.status.success(), "{}", stderr_text(&approval));
+        output = daemon_cmd(tmp).arg("generate").output()?;
+    }
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    Ok(())
+}
+
+fn adopt_source(tmp: &TempDir, native: &Path) -> std::io::Result<Output> {
+    daemon_cmd(tmp)
+        .current_dir(tmp.path())
+        .args(["import", "--into-source"])
+        .arg(native)
+        .output()
+}
+
+#[test]
+fn adopt_into_source_replaces_only_the_recorded_root_rule() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    let core = b"---\nroot: true\nharnesses: [claude]\n---\n# Original\n";
+    write_store_file(&store, "rules/01-core.md", core);
+    generate_source_adopt_fixture(&tmp)?;
+    let native = Path::new(".claude/CLAUDE.md");
+    let edited = "# Edited\n";
+    write_native_file(&tmp.path().join(native), edited);
+
+    let output = adopt_source(&tmp, native)?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    assert!(stdout_text(&output).contains("rules/01-core.md"));
+    assert_eq!(detect_drift(&daemon_paths(&tmp))?.drifted, []);
+    generate_source_adopt_fixture(&tmp)?;
+    assert_eq!(fs::read(tmp.path().join(native))?, edited.as_bytes());
+    assert_eq!(
+        fs::read(store.join("rules/01-core.md"))?,
+        b"---\nroot: true\nharnesses: [claude]\n---\n# Edited\n"
+    );
+    assert_eq!(fs::read_dir(store.join("rules"))?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn adopt_into_source_refuses_old_manifest_without_sources() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    write_store_file(
+        &store,
+        "rules/01-core.md",
+        b"---\nroot: true\n---\n# Original\n",
+    );
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    let manifest = daemon_paths(&tmp).state_manifest_path();
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    for entry in legacy["entries"]
+        .as_object_mut()
+        .expect("manifest entries")
+        .values_mut()
+    {
+        entry.as_object_mut().expect("entry").remove("sources");
+    }
+    fs::write(&manifest, serde_json::to_vec(&legacy)?)?;
+    assert_eq!(detect_drift(&daemon_paths(&tmp))?.drifted.len(), 0);
+    write_native_file(&native, "# Edited\n");
+    assert_adopt_refuses_without_writes(
+        &tmp,
+        &native,
+        &[&store.join("rules/01-core.md")],
+        "no Store source is recorded",
+    )
+}
+
+#[test]
+fn adopt_into_source_updates_agy_root_rule() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    write_store_file(
+        &store,
+        "rules/01-core.md",
+        b"---\nroot: true\nharnesses: [agy]\n---\n# Original\n",
+    );
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".gemini/config/AGENTS.md");
+    write_native_file(&native, "# Edited\n");
+    let output = adopt_source(&tmp, &native)?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    assert_eq!(
+        fs::read(store.join("rules/01-core.md"))?,
+        b"---\nroot: true\nharnesses: [agy]\n---\n# Edited\n"
+    );
+    assert_eq!(fs::read(native)?, b"# Edited\n");
+    Ok(())
+}
+
+#[test]
+fn adopt_into_source_refuses_edited_native_frontmatter_that_cannot_round_trip() -> anyhow::Result<()>
+{
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    let source = "rules/01-core.md";
+    write_store_file(&store, source, b"---\nroot: true\n---\n# Original\n");
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    write_native_file(&native, "---\nname: native edit\n---\n# Edited\n");
+    assert_adopt_refuses_without_writes(
+        &tmp,
+        &native,
+        &[&store.join(source)],
+        "cannot reproduce the edited native file losslessly",
+    )
+}
+
+#[test]
+fn adopt_into_source_refuses_concatenated_root_rule() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    for (name, bytes) in [
+        (
+            "rules/01-core.md",
+            b"---\nroot: true\n---\n# First\n".as_slice(),
+        ),
+        (
+            "rules/02-core.md",
+            b"---\nroot: true\n---\n# Second\n".as_slice(),
+        ),
+    ] {
+        write_store_file(&store, name, bytes);
+    }
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    write_native_file(&native, "# Edited concatenation\n");
+    assert_adopt_refuses_without_writes(
+        &tmp,
+        &native,
+        &[
+            &store.join("rules/01-core.md"),
+            &store.join("rules/02-core.md"),
+        ],
+        "multiple Store sources",
+    )
+}
+
+#[test]
+fn adopt_into_source_preserves_hidden_mixed_line_endings_by_refusing() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    let source = "rules/01-core.md";
+    write_store_file(&store, source,
+        b"---\r\nroot: true\r\n---\r\n# Original\r\n<!-- harness: agy -->\nHidden body.\n<!-- /harness -->\n");
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    write_native_file(&native, "# Edited\n");
+    assert_adopt_refuses_without_writes(&tmp, &native, &[&store.join(source)], "mixed line endings")
+}
+
+#[test]
+fn adopt_into_source_refuses_partial_json_with_foreign_bytes() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    write_store_file(&store, "mcp/demo.toml", b"command = \"demo\"\n");
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude.json");
+    write_native_file(
+        &native,
+        "{ \"foreign\" : [1, 2], \"mcpServers\": {\"demo\": {\"command\": \"edited\"}} }\n",
+    );
+    assert_adopt_refuses_without_writes(
+        &tmp,
+        &native,
+        &[&store.join("mcp/demo.toml")],
+        "partially owned JSON sections",
+    )
+}
+
+#[test]
+fn import_without_into_source_still_creates_a_new_root_rule() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    let core = b"---\nroot: true\n---\n# Original\n";
+    write_store_file(&store, "rules/01-core.md", core);
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    write_native_file(&native, "# Native rule\n");
+    let output = daemon_cmd(&tmp).arg("import").arg(&native).output()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    assert_eq!(fs::read(store.join("rules/01-core.md"))?, core);
+    assert!(fs::read_to_string(store.join("rules/claude.md"))?.contains("# Native rule"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn adopt_into_source_retries_after_manifest_replacement_is_blocked() -> anyhow::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let tmp = TempDir::new()?;
+    let store = init_source_adopt_store(&tmp)?;
+    let source = store.join("rules/01-core.md");
+    write_store_file(
+        &store,
+        "rules/01-core.md",
+        b"---\nroot: true\n---\n# Original\n",
+    );
+    generate_source_adopt_fixture(&tmp)?;
+    let native = tmp.path().join(".claude/CLAUDE.md");
+    write_native_file(&native, "# Edited\n");
+    let manifest = daemon_paths(&tmp).state_manifest_path();
+    let before = fs::read(&manifest)?;
+    // Allow readers and writers to open the existing manifest, but deny replacement.
+    let locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x3)
+        .open(&manifest)?;
+    let failure = adopt_source(&tmp, &native)?;
+    assert!(!failure.status.success());
+    assert!(
+        stderr_text(&failure).contains("contains the adopted edit, but Drift was not cleared"),
+        "{}",
+        stderr_text(&failure)
+    );
+    assert_eq!(fs::read(&manifest)?, before);
+    assert_eq!(fs::read(&source)?, b"---\nroot: true\n---\n# Edited\n");
+    assert_eq!(fs::read(&native)?, b"# Edited\n");
+    drop(locked);
+
+    let retry = adopt_source(&tmp, &native)?;
+    assert!(retry.status.success(), "{}", stderr_text(&retry));
+    assert!(stdout_text(&retry).contains("(0 bytes)"));
+    assert_eq!(detect_drift(&daemon_paths(&tmp))?.drifted, []);
+    Ok(())
+}
+
+fn assert_adopt_refuses_without_writes(
+    tmp: &TempDir,
+    native: &Path,
+    sources: &[&Path],
+    reason: &str,
+) -> anyhow::Result<()> {
+    let manifest = daemon_paths(tmp).state_manifest_path();
+    let before: Vec<_> = sources
+        .iter()
+        .copied()
+        .chain([native, manifest.as_path()])
+        .map(|path| fs::read(path).map(|bytes| (path, bytes)))
+        .collect::<std::io::Result<_>>()?;
+    let output = adopt_source(tmp, native)?;
+    assert!(!output.status.success());
+    assert!(
+        stderr_text(&output).contains(reason),
+        "{}",
+        stderr_text(&output)
+    );
+    for (path, bytes) in before {
+        assert_eq!(fs::read(path)?, bytes, "{}", path.display());
+    }
+    Ok(())
 }
 
 #[test]

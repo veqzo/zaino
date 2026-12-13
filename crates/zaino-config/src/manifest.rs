@@ -75,6 +75,7 @@ pub struct ManifestEntry {
     /// Target Harness identifier (for example `"claude"` or `"agy"`).
     pub harness: String,
     /// Store-relative source paths contributing to this generated file.
+    #[serde(default)]
     pub sources: Vec<String>,
     /// Lowercase SHA-256 hex digest of the generated content (or owned-section projection for partial JSON files).
     pub content_hash: String,

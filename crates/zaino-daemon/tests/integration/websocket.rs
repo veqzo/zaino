@@ -11,17 +11,20 @@ use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tokio_util::sync::CancellationToken;
 use zaino_config::{LocalSettings, MachineName, init_store};
 use zaino_daemon::{
     DEFAULT_DAEMON_PORT, DaemonPaths, PathOverrides, ServeConfig, ServeHandle, ServerError,
     load_local_settings, resolve_bind_addr, save_local_settings, start_server,
+    start_server_for_read_timeout_test,
 };
 use zaino_protocol::{
-    DOMAIN_ERROR, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_SIZE_BYTES,
-    METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ,
-    METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS,
+    DOMAIN_ERROR, DaemonAuth, INCOMPATIBLE_VERSION, INVALID_PARAMS, INVALID_REQUEST,
+    MAX_FRAME_SIZE_BYTES, METHOD_CONFIG_ADOPT, METHOD_CONFIG_ADOPT_INTO_SOURCE,
+    METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
+    METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
     METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_NOT_FOUND,
     METHOD_PACKAGES_ADD, METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER,
     METHOD_PACKAGES_LIST, METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET,
@@ -45,6 +48,28 @@ impl TestHarness {
     }
 
     async fn start_with_env_role(env_role: Option<String>) -> anyhow::Result<Self> {
+        Self::start_with_all(env_role, None, |_| Ok(())).await
+    }
+
+    async fn start_with_options(
+        env_role: Option<String>,
+        read_timeout: Option<Duration>,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_all(env_role, read_timeout, |_| Ok(())).await
+    }
+
+    async fn start_with_prepare(
+        env_role: Option<String>,
+        prepare: impl FnOnce(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_all(env_role, None, prepare).await
+    }
+
+    async fn start_with_all(
+        env_role: Option<String>,
+        read_timeout: Option<Duration>,
+        prepare: impl FnOnce(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
         let tmp = TempDir::new()?;
         let overrides = PathOverrides {
             home_dir: Some(tmp.path().to_path_buf()),
@@ -63,14 +88,18 @@ impl TestHarness {
                 role: None,
             },
         )?;
+        prepare(tmp.path())?;
 
-        let handle = start_server(ServeConfig {
+        let config = ServeConfig {
             paths: paths.clone(),
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             env_role,
             shutdown: CancellationToken::new(),
-        })
-        .await?;
+        };
+        let handle = match read_timeout {
+            Some(timeout) => start_server_for_read_timeout_test(config, timeout).await?,
+            None => start_server(config).await?,
+        };
 
         let token = std::fs::read_to_string(&handle.token_path)?;
         Ok(Self {
@@ -90,14 +119,192 @@ impl TestHarness {
     }
 }
 
+#[tokio::test]
+async fn websocket_read_timeout_closes_silent_peer_and_accepts_pong() -> anyhow::Result<()> {
+    use tokio::io::AsyncReadExt as _;
+
+    let read_timeout = Duration::from_secs(2);
+    let harness = TestHarness::start_with_options(None, Some(read_timeout)).await?;
+    let mut silent = harness.connect().await?;
+    let mut responsive = harness.connect().await?;
+
+    tokio::time::timeout(read_timeout * 3, async {
+        for _ in 0..3 {
+            let frame = responsive.next().await.context("expected heartbeat")??;
+            let Message::Ping(payload) = frame else {
+                anyhow::bail!("expected heartbeat, received {frame:?}");
+            };
+            responsive.send(Message::Pong(payload)).await?;
+        }
+        assert!(
+            initialize_client(&mut responsive, 1)
+                .await?
+                .get("result")
+                .is_some()
+        );
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+
+    // Read the silent peer's frames without Tungstenite's automatic Pong.
+    tokio::time::timeout(read_timeout, async {
+        loop {
+            let mut frame = [0; 2];
+            silent.get_mut().read_exact(&mut frame).await?;
+            match frame {
+                [0x88, 0] => return Ok::<(), anyhow::Error>(()),
+                [0x89, 0] => {}
+                other => anyhow::bail!("unexpected frame header on silent socket: {other:?}"),
+            }
+        }
+    })
+    .await??;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_cancels_git_helpers_on_disconnect_and_shutdown() -> anyhow::Result<()> {
+    use std::fs;
+
+    for shutdown in [false, true] {
+        let harness = TestHarness::start().await?;
+        let mut ws = harness.connect().await?;
+        assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+
+        let store = harness.paths.store_root().as_path();
+        let remote = harness.tmp.path().join("remote.git");
+        super::sync::init_bare_remote(&remote);
+        save_local_settings(
+            &harness.paths,
+            &LocalSettings {
+                machine: MachineName::new("ws-test")?,
+                remote: Some(remote.to_str().context("UTF-8 remote")?.to_owned()),
+                role: None,
+            },
+        )?;
+        super::sync::git_cmd(store, &["init", "-b", "main"]);
+        super::sync::git_cmd(store, &["config", "user.name", "Integration Test"]);
+        super::sync::git_cmd(store, &["config", "user.email", "integration@example.test"]);
+        super::sync::git_cmd(
+            store,
+            &["config", "core.hooksPath", ".git/zaino-test-hooks"],
+        );
+        let git_dir = store.join(".git");
+        let hooks = git_dir.join("zaino-test-hooks");
+        fs::create_dir(&hooks)?;
+        let hook = hooks.join("pre-commit");
+        fs::write(&hook, b"#!/bin/sh\n(\n  : > .git/helper-started\n  for i in $(seq 1 600); do\n    if test -f .git/helper-release; then : > .git/helper-escaped; exit 0; fi\n    sleep 0.1\n  done\n) &\nwait\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
+        }
+        fs::write(store.join("rules/pending.md"), "# Pending\n")?;
+        ws.send(Message::Text(
+            json!({"jsonrpc": "2.0", "id": 2, "method": METHOD_SYNC_RUN})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if git_dir.join("helper-started").exists() {
+                    break Ok::<(), anyhow::Error>(());
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    frame = ws.next() => {
+                        match frame.context("socket closed before helper startup")?? {
+                            Message::Text(text) => {
+                                let response: Value = serde_json::from_str(&text)?;
+                                anyhow::ensure!(response["id"] != 2, "sync finished before helper startup: {response}");
+                            }
+                            Message::Close(_) => anyhow::bail!("socket closed before helper startup"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .context("pre-commit helper did not start")??;
+
+        let home = harness.tmp.path();
+        let concurrent = super::import::daemon_cmd(home).arg("sync").output()?;
+        assert!(!concurrent.status.success());
+        assert!(
+            String::from_utf8_lossy(&concurrent.stderr).contains("another sync is already running")
+        );
+        let lock_path = harness.paths.data_dir().join("sync.lock");
+        let lock = fs::File::options().write(true).open(lock_path)?;
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+
+        if shutdown {
+            harness.handle.shutdown.cancel();
+        } else {
+            ws.send(Message::Close(None)).await?;
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(3), ws.next()).await?;
+        assert!(matches!(closed, Some(Ok(Message::Close(_)))), "{closed:?}");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => break Ok::<(), std::io::Error>(()),
+                    Err(fs::TryLockError::WouldBlock) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(fs::TryLockError::Error(err)) => break Err(err),
+                }
+            }
+        })
+        .await
+        .context("sync failed to release its Machine-local lock")??;
+        drop(lock);
+        fs::write(git_dir.join("helper-release"), b"")?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!git_dir.join("helper-escaped").exists());
+        assert!(!git_dir.join("refs/heads/main").exists());
+        assert!(store.join("rules/pending.md").exists());
+        assert!(!home.join(".claude/rules/pending.md").exists());
+
+        harness.handle.shutdown().await;
+        fs::remove_file(hook)?;
+        let retry = super::import::daemon_cmd(home)
+            .arg("sync")
+            .env("GIT_AUTHOR_NAME", "Integration Test")
+            .env("GIT_AUTHOR_EMAIL", "integration@example.test")
+            .env("GIT_COMMITTER_NAME", "Integration Test")
+            .env("GIT_COMMITTER_EMAIL", "integration@example.test")
+            .output()?;
+        assert!(
+            retry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        assert!(home.join(".claude/rules/pending.md").exists());
+    }
+    Ok(())
+}
+
 async fn connect_with_token(url: &str, token: &str) -> anyhow::Result<WsClient> {
     let mut req = url.into_client_request()?;
-    req.headers_mut().insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {token}").parse()?,
-    );
+    authorize(&mut req, token)?;
     let (ws, _) = connect_async(req).await?;
     Ok(ws)
+}
+
+fn authorize(req: &mut Request, token: &str) -> anyhow::Result<()> {
+    let key = req
+        .headers()
+        .get(http::header::SEC_WEBSOCKET_KEY)
+        .context("WebSocket key")?;
+    let credential = DaemonAuth::new(token.trim()).upgrade_token(key.as_bytes());
+    req.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {credential}").parse()?,
+    );
+    Ok(())
 }
 
 async fn send_rpc(
@@ -136,6 +343,7 @@ async fn initialize_client(ws: &mut WsClient, id: i64) -> anyhow::Result<Value> 
         METHOD_INITIALIZE,
         Some(json!({
             "protocol_version": PROTOCOL_VERSION,
+            "nonce": ([42_u8; 32]),
             "client_name": "zaino-test",
             "client_version": "0.1.0",
             "capabilities": { "live_notifications": true }
@@ -309,10 +517,7 @@ async fn non_loopback_bind_rejects_localhost_host_header() {
     let mut req = format!("ws://127.0.0.1:{}", handle.local_addr.port())
         .into_client_request()
         .expect("build req");
-    req.headers_mut().insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {token}").parse().expect("auth"),
-    );
+    authorize(&mut req, &token).expect("authorize");
     req.headers_mut().insert(
         http::header::HOST,
         format!("localhost:{}", handle.local_addr.port())
@@ -359,12 +564,45 @@ async fn cli_serve_requires_tokens_on_default_and_explicit_remote_binds() -> any
             .expect_err("wrong token accepted");
         assert_http_status(err, StatusCode::UNAUTHORIZED);
 
-        let token = std::fs::read_to_string(home.path().join("data/auth-token"))?;
-        req.headers_mut().insert(
-            http::header::AUTHORIZATION,
-            format!("Bearer {}", token.trim()).parse()?,
-        );
+        let token_path = home.path().join("data/auth-token");
+        let token = std::fs::read_to_string(&token_path)?;
+        authorize(&mut req, &token)?;
         let (mut ws, _) = connect_async(req).await?;
+        let pre_init = send_rpc(&mut ws, 1, METHOD_DAEMON_SHUTDOWN, None).await?;
+        assert_eq!(pre_init["error"]["code"], NOT_INITIALIZED);
+        let init = initialize_client(&mut ws, 1).await?;
+        assert_eq!(init["result"]["machine"], "audit");
+        let proof: [u8; 32] = serde_json::from_value(init["result"]["daemon_proof"].clone())?;
+        assert!(DaemonAuth::new(&token).verify_daemon_proof(&[42; 32], &proof));
+        let invalid = send_rpc(&mut ws, 2, METHOD_DAEMON_SHUTDOWN, Some(json!([true]))).await?;
+        assert_eq!(invalid["error"]["code"], INVALID_PARAMS);
+        let shutdown = send_rpc(&mut ws, 3, METHOD_DAEMON_SHUTDOWN, None).await?;
+        assert_eq!(shutdown["result"]["accepted"], true);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
+        assert!(status.success(), "Daemon shutdown returned {status}");
+        assert!(
+            !token_path.try_exists()?,
+            "shutdown must remove the token file"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_serve_reads_zaino_bind_and_cli_flag_overrides_it() -> anyhow::Result<()> {
+    for (bind_env, args) in [
+        (Some("127.0.0.1:0"), &[][..]),
+        (Some("not-an-address"), &["--bind", "127.0.0.1:0"][..]),
+    ] {
+        let home = TempDir::new()?;
+        let logs = tempfile::NamedTempFile::new()?;
+        let (mut child, addr) =
+            start_cli_daemon_with_bind(home.path(), &logs, args, bind_env).await?;
+        assert!(addr.ip().is_loopback(), "bind env/flag was ignored: {addr}");
+        assert_ne!(addr.port(), 0, "an ephemeral port must be reported");
+
+        let token = std::fs::read_to_string(home.path().join("data/auth-token"))?;
+        let mut ws = connect_with_token(&format!("ws://{addr}"), token.trim()).await?;
         let init = initialize_client(&mut ws, 1).await?;
         assert_eq!(init["result"]["machine"], "audit");
         let shutdown = send_rpc(&mut ws, 2, METHOD_DAEMON_RESTART, None).await?;
@@ -416,10 +654,7 @@ async fn token_file_permissions_and_upgrade_security_rejections() {
 
     // 3. Cross-origin Origin header -> 403
     let mut bad_origin = harness.ws_url().into_client_request().expect("build req");
-    bad_origin.headers_mut().insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {}", harness.token).parse().expect("header"),
-    );
+    authorize(&mut bad_origin, &harness.token).expect("authorize");
     bad_origin.headers_mut().insert(
         http::header::ORIGIN,
         "https://evil.example".parse().expect("origin"),
@@ -431,10 +666,7 @@ async fn token_file_permissions_and_upgrade_security_rejections() {
 
     // 4. Non-loopback Host header -> 403
     let mut bad_host = harness.ws_url().into_client_request().expect("build req");
-    bad_host.headers_mut().insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {}", harness.token).parse().expect("header"),
-    );
+    authorize(&mut bad_host, &harness.token).expect("authorize");
     bad_host.headers_mut().insert(
         http::header::HOST,
         "evil.example:7432".parse().expect("host"),
@@ -446,7 +678,7 @@ async fn token_file_permissions_and_upgrade_security_rejections() {
 
     let token_path = harness.handle.token_path.clone();
     harness.handle.shutdown().await;
-    std::fs::remove_file(&token_path).expect("remove old token");
+    assert!(!token_path.try_exists().expect("check token path"));
     let placeholder = ["old", "token", "fixture"].join("-");
     std::fs::write(&token_path, &placeholder).expect("seed replacement with inherited permissions");
     #[cfg(unix)]
@@ -1143,11 +1375,13 @@ async fn assert_native_hook_parity(home: &Path, store: &Path) -> anyhow::Result<
     // so it remains foreign to the Store when generate merges the hook.
     let foreign = json!({"rates": [0.123_456_789_012_345_68, 30, null], "enabled": true});
     std::fs::write(&settings, serde_json::to_vec(&json!({"foreign": foreign}))?)?;
-    let output = super::import::daemon_cmd(home)
-        .args(["generate", "--overwrite"])
-        .arg(&settings)
-        .env("ZAINO_TEST_OPERAND", operand)
-        .output()?;
+    let output = super::with_fixture_approval(
+        super::import::daemon_cmd(home)
+            .args(["generate", "--overwrite"])
+            .arg(&settings)
+            .env("ZAINO_TEST_OPERAND", operand),
+        super::import::daemon_cmd(home),
+    )?;
     assert!(
         output.status.success(),
         "{}",
@@ -1205,7 +1439,14 @@ async fn assert_native_hook_parity(home: &Path, store: &Path) -> anyhow::Result<
 }
 
 fn run_parity_cli(home: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let output = super::import::daemon_cmd(home).args(args).output()?;
+    let output = if args.first() == Some(&"generate") {
+        super::with_fixture_approval(
+            super::import::daemon_cmd(home).args(args),
+            super::import::daemon_cmd(home),
+        )?
+    } else {
+        super::import::daemon_cmd(home).args(args).output()?
+    };
     anyhow::ensure!(
         output.status.success(),
         "{args:?}: {}",
@@ -1435,12 +1676,20 @@ async fn project_probe_reaps_pipe_waiters_after_cancellation_and_failure() -> an
                     Err(err) => return Err(err.into()),
                 }
             }
-            assert_pipe_waiters_exited(&waiters).await
+            Ok::<(), anyhow::Error>(())
         };
         let budget = if stop == ProbeStop::Deadline { 8 } else { 3 };
         tokio::time::timeout(Duration::from_secs(budget), cleanup)
             .await
             .map_err(|_| anyhow::anyhow!("{stop:?}: caller or process cleanup timed out"))??;
+        // Check the process table separately from the socket cleanup deadline.
+        // On Windows this includes starting a PowerShell process.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            assert_pipe_waiters_exited(&waiters),
+        )
+        .await
+        .with_context(|| format!("{stop:?}: process exit check timed out"))??;
         if let Some(handle) = handle {
             handle.shutdown().await;
         }
@@ -1488,7 +1737,7 @@ async fn assert_pipe_waiters_exited(
     #[cfg(windows)]
     {
         let script = format!(
-            "if (Get-Process -Id {},{} -ErrorAction SilentlyContinue) {{ exit 1 }}",
+            "while (Get-Process -Id {},{} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 25 }}",
             waiters[0].0, waiters[1].0
         );
         let status = tokio::process::Command::new("powershell.exe")
@@ -2243,10 +2492,22 @@ async fn stalled_handshake_does_not_block_shutdown_and_bind_failure_preserves_to
     .err()
     .expect("binding to already-bound address must fail");
     assert!(matches!(err, ServerError::Bind { .. }));
-    assert_eq!(
-        std::fs::read_to_string(&harness.handle.token_path).expect("read token"),
-        harness.token
-    );
+    let unchanged =
+        std::fs::read_to_string(&harness.handle.token_path).expect("read token") == harness.token;
+    assert!(unchanged, "a bind failure must preserve the token");
+
+    // A Daemon on a different port still cannot replace the same data directory's token.
+    let conflicting = start_server(ServeConfig {
+        paths: harness.paths.clone(),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        env_role: None,
+        shutdown: CancellationToken::new(),
+    })
+    .await;
+    assert!(matches!(conflicting, Err(ServerError::WriteToken { .. })));
+    let unchanged =
+        std::fs::read_to_string(&harness.handle.token_path).expect("read token") == harness.token;
+    assert!(unchanged, "a lock conflict must preserve the token");
 
     // 2. A stalled TCP client that never sends an HTTP upgrade must not deadlock shutdown.
     let _stalled = TcpStream::connect(harness.handle.local_addr)
@@ -2447,6 +2708,77 @@ async fn effective_compute_explicit_default_previews_shared_config_under_env_rol
 }
 
 #[tokio::test]
+async fn effective_compute_matches_cli_status_for_role_and_unprobed_project_mcp()
+-> anyhow::Result<()> {
+    let harness = TestHarness::start().await?;
+    let store = harness.paths.store_root().as_path();
+    std::fs::write(
+        store.join("roles/planner.toml"),
+        "name = \"Planner\"\ninstructions = \"Plan carefully.\"\n",
+    )?;
+    let project = harness.tmp.path().join("workspace");
+    std::fs::create_dir_all(&project)?;
+    std::fs::write(
+        project.join(".mcp.json"),
+        json!({
+            "mcpServers": {
+                "untested-project": {
+                    "command": "definitely-not-a-real-mcp-command",
+                    "args": []
+                }
+            }
+        })
+        .to_string(),
+    )?;
+
+    let mut ws = harness.connect().await?;
+    assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+    let computed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_EFFECTIVE_COMPUTE,
+        Some(json!({
+            "dir": project.display().to_string(),
+            "harness": "claude",
+            "role": "planner"
+        })),
+    )
+    .await?;
+    assert!(computed.get("error").is_none(), "{computed}");
+    assert_eq!(computed["result"]["role_id"], "planner");
+    let rows = computed["result"]["rows"].as_array().expect("rows");
+    let mcp_row = rows
+        .iter()
+        .find(|row| row["name"] == "untested-project")
+        .expect("project MCP row");
+    assert_eq!(mcp_row["source"]["kind"], "project");
+    assert_eq!(mcp_row["tokens"]["kind"], "unknown");
+    let rpc_hint = mcp_row["tokens"]["hint"].as_str().expect("hint");
+    assert!(rpc_hint.contains("not probed"), "{computed}");
+
+    let cli = super::import::daemon_cmd(harness.tmp.path())
+        .args(["status"])
+        .arg(&project)
+        .args(["--harness", "claude", "--role", "planner"])
+        .output()?;
+    anyhow::ensure!(
+        cli.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let stdout = String::from_utf8(cli.stdout)?;
+    assert!(stdout.contains("role: planner"), "{stdout}");
+    assert!(stdout.contains("untested-project"), "{stdout}");
+    assert!(
+        stdout.contains(rpc_hint),
+        "CLI hint differs from RPC: {stdout}"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn regenerate_reports_only_completed_writes_and_allows_retry() {
     let harness = TestHarness::start().await.expect("start");
     let mut ws = harness.connect().await.expect("connect");
@@ -2579,6 +2911,135 @@ async fn config_regenerate_uses_the_server_env_role() {
 }
 
 #[tokio::test]
+async fn config_approve_lists_and_records_the_exact_reviewed_mcp_url() -> anyhow::Result<()> {
+    let harness = TestHarness::start().await?;
+    let store = harness.paths.store_root().as_path();
+    let source = store.join("mcp/remote.toml");
+    let native = harness.tmp.path().join(".gemini/config/mcp_config.json");
+    let secret = ["synthetic", "query", "marker"].join("-");
+    let write = |path| {
+        std::fs::write(
+            &source,
+            format!(
+                "harnesses = [\"agy\"]\ntransport = \"http\"\nurl = \"https://example.invalid/{path}?fixture={secret}\"\n",
+            ),
+        )
+    };
+    write("first")?;
+    let mut ws = harness.connect().await?;
+    assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+
+    let first = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None).await?;
+    let entry = &first["result"]["pending_approvals"][0];
+    let id = entry["id"].as_str().expect("pending ID");
+    assert!(entry["new"].as_str().expect("preview").contains("/first"));
+    assert!(!first.to_string().contains(&secret));
+    assert!(!native.exists());
+
+    let pending = send_rpc(&mut ws, 3, zaino_protocol::METHOD_CONFIG_APPROVE, None).await?;
+    assert_eq!(pending["result"]["pending_approvals"][0], *entry);
+    write("second")?;
+    let approved = send_rpc(
+        &mut ws,
+        4,
+        zaino_protocol::METHOD_CONFIG_APPROVE,
+        Some(json!({"ids": [id]})),
+    )
+    .await?;
+    assert_eq!(approved["result"]["approved"], 1);
+    let second = send_rpc(&mut ws, 5, METHOD_CONFIG_REGENERATE, None).await?;
+    let next_id = second["result"]["pending_approvals"][0]["id"]
+        .as_str()
+        .expect("new ID");
+    assert_ne!(id, next_id);
+    assert!(!native.exists());
+
+    let approved = send_rpc(
+        &mut ws,
+        6,
+        zaino_protocol::METHOD_CONFIG_APPROVE,
+        Some(json!({"ids": [next_id]})),
+    )
+    .await?;
+    assert_eq!(approved["result"]["approved"], 1);
+    let applied = send_rpc(&mut ws, 7, METHOD_CONFIG_REGENERATE, None).await?;
+    assert_eq!(applied["result"]["pending_approvals"], json!([]));
+    assert!(std::fs::read_to_string(native)?.contains("/second"));
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+async fn generate_approved_rpc_fixture(ws: &mut WsClient, id: i64) -> anyhow::Result<Value> {
+    let first = send_rpc(ws, id, METHOD_CONFIG_REGENERATE, None).await?;
+    let ids: Vec<_> = first["result"]["pending_approvals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| &entry["id"])
+        .collect();
+    anyhow::ensure!(
+        !ids.is_empty(),
+        "expected pending command fixtures: {first}"
+    );
+    let result = send_rpc(
+        ws,
+        id + 100,
+        zaino_protocol::METHOD_CONFIG_APPROVE,
+        Some(json!({ "ids": ids })),
+    )
+    .await?;
+    anyhow::ensure!(
+        result["result"]["approved"] == ids.len(),
+        "could not approve fixtures: {result}"
+    );
+    send_rpc(ws, id + 101, METHOD_CONFIG_REGENERATE, None).await
+}
+
+#[tokio::test]
+async fn config_regenerate_reports_entry_errors_while_cli_generate_fails() -> anyhow::Result<()> {
+    let harness = TestHarness::start().await?;
+    std::fs::write(
+        harness.paths.store_root().as_path().join("settings.toml"),
+        "[claude]\nmodel = \"sonnet\"\n\n[claude.env]\nBROKEN = \"${MISSING_ENTRY_VAR}\"\n",
+    )?;
+
+    let cli = super::import::daemon_cmd(harness.tmp.path())
+        .arg("generate")
+        .output()?;
+    assert!(
+        !cli.status.success(),
+        "CLI generate must fail on entry errors"
+    );
+    let stderr = String::from_utf8(cli.stderr)?;
+    assert!(stderr.contains("MISSING_ENTRY_VAR"), "{stderr}");
+    assert!(stderr.contains("failed to generate"), "{stderr}");
+
+    let mut ws = harness.connect().await?;
+    assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+    let regenerate = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None).await?;
+    assert!(regenerate.get("error").is_none(), "{regenerate}");
+    let entry_errors = regenerate["result"]["entry_errors"]
+        .as_array()
+        .expect("entry_errors array");
+    assert!(!entry_errors.is_empty(), "{regenerate}");
+    assert!(
+        entry_errors.iter().any(|error| error
+            .as_str()
+            .is_some_and(|text| text.contains("MISSING_ENTRY_VAR"))),
+        "{regenerate}"
+    );
+
+    let settings: Value = serde_json::from_str(&std::fs::read_to_string(
+        harness.paths.claude_root().join("settings.json"),
+    )?)?;
+    assert_eq!(settings["model"], "sonnet");
+    assert!(settings["env"].get("BROKEN").is_none(), "{settings}");
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn watcher_upgrades_when_store_is_created_after_startup() {
     let tmp = TempDir::new().expect("temp dir");
     let overrides = PathOverrides {
@@ -2603,10 +3064,7 @@ async fn watcher_upgrades_when_store_is_created_after_startup() {
     let mut req = format!("ws://{}", handle.local_addr)
         .into_client_request()
         .expect("req");
-    req.headers_mut().insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {token}").parse().expect("auth"),
-    );
+    authorize(&mut req, &token).expect("authorize");
     let (mut ws, _) = connect_async(req).await.expect("connect");
     assert!(
         initialize_client(&mut ws, 1)
@@ -2641,6 +3099,79 @@ async fn watcher_upgrades_when_store_is_created_after_startup() {
     );
 
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_harness_file_changes_emit_config_changed() -> anyhow::Result<()> {
+    let harness = TestHarness::start_with_prepare(None, |home| {
+        std::fs::create_dir_all(home.join(".claude/rules"))?;
+        std::fs::create_dir_all(home.join(".gemini/config/rules"))?;
+        Ok(())
+    })
+    .await?;
+    let mut ws = harness.connect().await?;
+    let init = initialize_client(&mut ws, 1).await?;
+    assert!(init.get("result").is_some(), "{init}");
+
+    let claude_rule = harness.paths.claude_root().join("rules/native.md");
+    std::fs::write(&claude_rule, "# Native\n")?;
+    let created = recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["paths"].as_array().is_some_and(|paths| {
+            paths.iter().any(|path| {
+                path.as_str()
+                    .is_some_and(|path| path.ends_with("native.md"))
+            })
+        })
+    })
+    .await
+    .context("claude native create notification")?;
+    assert_eq!(created["params"]["reason"], "filesystem");
+
+    std::fs::write(&claude_rule, "# Native edited\n")?;
+    recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["paths"].as_array().is_some_and(|paths| {
+            paths.iter().any(|path| {
+                path.as_str()
+                    .is_some_and(|path| path.ends_with("native.md"))
+            })
+        })
+    })
+    .await
+    .context("claude native modify notification")?;
+
+    let agy_rule = harness
+        .paths
+        .home_dir()
+        .join(".gemini")
+        .join("config")
+        .join("rules")
+        .join("native-agy.md");
+    std::fs::write(&agy_rule, "# Native AGY\n")?;
+    recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["paths"].as_array().is_some_and(|paths| {
+            paths.iter().any(|path| {
+                path.as_str()
+                    .is_some_and(|path| path.ends_with("native-agy.md"))
+            })
+        })
+    })
+    .await
+    .context("agy native create notification")?;
+
+    std::fs::write(harness.paths.claude_json_path(), "{}\n")?;
+    recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
+        params["paths"].as_array().is_some_and(|paths| {
+            paths.iter().any(|path| {
+                path.as_str()
+                    .is_some_and(|path| path.ends_with(".claude.json"))
+            })
+        })
+    })
+    .await
+    .context("claude.json notification")?;
+
+    harness.handle.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -2742,6 +3273,184 @@ async fn sync_run_aborts_failed_rebase_and_skips_config_changed_when_unchanged()
 }
 
 #[tokio::test]
+async fn sync_run_with_remote_commits_pushes_and_pulls_peer_changes() -> anyhow::Result<()> {
+    let harness = TestHarness::start().await?;
+    let mut ws = harness.connect().await?;
+    assert!(initialize_client(&mut ws, 1).await?.get("result").is_some());
+
+    let store = harness.paths.store_root().as_path().to_path_buf();
+    let bare = harness.tmp.path().join("remote.git");
+    git_cmd(
+        harness.tmp.path(),
+        &["init", "--bare", "-b", "main", bare.to_str().expect("utf8")],
+    )?;
+    git_cmd(&store, &["init", "-b", "main"])?;
+    git_cmd(&store, &["config", "user.name", "Zaino Test"])?;
+    git_cmd(&store, &["config", "user.email", "test@zaino.local"])?;
+    let settings = LocalSettings {
+        machine: MachineName::new("ws-test")?,
+        remote: Some(bare.display().to_string()),
+        role: None,
+    };
+    std::fs::write(
+        harness.paths.local_settings_path(),
+        settings.to_toml_string()?,
+    )?;
+
+    std::fs::write(store.join("rules/from-rpc.md"), "# From RPC\n")?;
+    let first = send_rpc(&mut ws, 2, METHOD_SYNC_RUN, None)
+        .await
+        .context("first sync.run")?;
+    assert!(first.get("error").is_none(), "{first}");
+    assert_eq!(first["result"]["committed"], true);
+    assert_eq!(first["result"]["rebased"], false);
+    assert_eq!(first["result"]["pushed"], true);
+    assert!(
+        first["result"]["generated_files"]
+            .as_u64()
+            .is_some_and(|files| files >= 1),
+        "{first}"
+    );
+    let remote_log = Command::new("git")
+        .current_dir(&bare)
+        .args(["log", "-1", "--pretty=%B", "main"])
+        .output()?;
+    anyhow::ensure!(
+        remote_log.status.success(),
+        "git log failed: {}",
+        String::from_utf8_lossy(&remote_log.stderr)
+    );
+    let remote_log = String::from_utf8(remote_log.stdout)?;
+    assert!(remote_log.contains("rules/from-rpc.md"), "{remote_log}");
+
+    let peer = harness.tmp.path().join("peer");
+    git_cmd(
+        harness.tmp.path(),
+        &[
+            "clone",
+            "-b",
+            "main",
+            bare.to_str().expect("utf8"),
+            peer.to_str().expect("utf8"),
+        ],
+    )?;
+    git_cmd(&peer, &["config", "user.name", "Peer"])?;
+    git_cmd(&peer, &["config", "user.email", "peer@zaino.local"])?;
+    std::fs::write(peer.join("rules/from-peer.md"), "# From Peer\n")?;
+    std::fs::create_dir_all(peer.join("mcp"))?;
+    std::fs::write(
+        peer.join("mcp/peer.toml"),
+        "harnesses = [\"claude\"]\ncommand = \"peer-fixture\"\n",
+    )?;
+    git_cmd(&peer, &["add", "-A"])?;
+    git_cmd(&peer, &["commit", "-m", "peer change"])?;
+    git_cmd(&peer, &["push", "origin", "main"])?;
+
+    let second = send_rpc(&mut ws, 3, METHOD_SYNC_RUN, None)
+        .await
+        .context("second sync.run")?;
+    assert!(second.get("error").is_none(), "{second}");
+    assert_eq!(second["result"]["rebased"], true);
+    assert_eq!(
+        second["result"]["pending_approvals"][0]["store_path"],
+        "mcp/peer.toml"
+    );
+    assert!(!harness.paths.claude_json_path().exists());
+    assert_eq!(
+        std::fs::read_to_string(store.join("rules/from-peer.md"))?,
+        "# From Peer\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(harness.paths.claude_root().join("rules/from-peer.md"))?,
+        "# From Peer\n"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_adopt_into_source_round_trips_a_role_selected_root_rule() {
+    let harness = TestHarness::start_with_env_role(Some("planner".to_owned()))
+        .await
+        .expect("start harness");
+    let mut ws = harness.connect().await.expect("connect");
+    initialize_client(&mut ws, 1).await.expect("initialize");
+    let store = harness.paths.store_root().as_path();
+    let source = store.join("rules/01-core.md");
+    let initial = "---\nroot: true\nharnesses: [claude]\n---\n# Core\n<!-- role: planner -->\nPlan first.\n<!-- /role -->\n<!-- role: implementer -->\nImplement first.\n<!-- /role -->\n";
+    std::fs::write(&source, initial).expect("write Store source");
+    std::fs::write(store.join("roles/planner.toml"), "name = \"Planner\"\n").expect("write Role");
+    let generated = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+        .await
+        .expect("generate");
+    assert!(generated.get("result").is_some(), "{generated}");
+    let native = harness.tmp.path().join(".claude/CLAUDE.md");
+    let edited = std::fs::read_to_string(&native)
+        .expect("read native file")
+        .replace("Plan first.", "Plan carefully.");
+    assert!(edited.contains("Plan carefully."));
+    std::fs::write(&native, &edited).expect("write native edit");
+    let list = send_rpc(
+        &mut ws,
+        3,
+        METHOD_CONFIG_LIST,
+        Some(json!({"category":"rules"})),
+    )
+    .await
+    .expect("list");
+    let entry = &list["result"]["entries"][0];
+    assert_eq!(entry["one_to_one"], false);
+    assert_eq!(entry["adopt_into_source"], true);
+
+    let refused = send_rpc(
+        &mut ws,
+        4,
+        METHOD_CONFIG_ADOPT_INTO_SOURCE,
+        Some(json!({
+            "source_path": native, "store_path": "rules/claude.md",
+        })),
+    )
+    .await
+    .expect("refused");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("does not match")),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&source).expect("source after refusal"),
+        initial
+    );
+
+    let adopted = send_rpc(
+        &mut ws,
+        5,
+        METHOD_CONFIG_ADOPT_INTO_SOURCE,
+        Some(json!({
+            "source_path": native, "store_path": "rules/01-core.md",
+        })),
+    )
+    .await
+    .expect("adopt");
+    assert_eq!(
+        adopted["result"]["store_path"], "rules/01-core.md",
+        "{adopted}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&source).expect("adopted Store rule"),
+        initial.replace("Plan first.", "Plan carefully.")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&native).expect("native rule"),
+        edited
+    );
+    assert!(!store.join("rules/claude.md").exists());
+    harness.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn config_drift_and_adopt_are_lossless_and_guarded() {
     let harness = TestHarness::start().await.expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");
@@ -2783,9 +3492,9 @@ async fn config_drift_and_adopt_are_lossless_and_guarded() {
     )
     .expect("write settings");
 
-    send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+    generate_approved_rpc_fixture(&mut ws, 2)
         .await
-        .expect("regenerate");
+        .expect("generate baseline");
 
     // Root rule concatenation is never 1:1, even with a single source.
     let native_root = harness.tmp.path().join(".claude/CLAUDE.md");
@@ -3376,12 +4085,20 @@ async fn start_cli_daemon(
     logs: &tempfile::NamedTempFile,
     args: &[&str],
 ) -> anyhow::Result<(tokio::process::Child, SocketAddr)> {
+    start_cli_daemon_with_bind(home, logs, args, None).await
+}
+
+async fn start_cli_daemon_with_bind(
+    home: &Path,
+    logs: &tempfile::NamedTempFile,
+    args: &[&str],
+    bind_env: Option<&str>,
+) -> anyhow::Result<(tokio::process::Child, SocketAddr)> {
     let data = home.join("data");
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
-    let mut child = child
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
+    command
         .arg("serve")
         .args(args)
-        .env_remove("ZAINO_BIND")
         .env(zaino_daemon::ENV_HOME, home)
         .env(zaino_daemon::ENV_STORE_DIR, home.join(".zaino"))
         .env(zaino_daemon::ENV_CONFIG_DIR, home.join("config"))
@@ -3392,8 +4109,16 @@ async fn start_cli_daemon(
         .env("RUST_LOG", "zaino_daemon=debug")
         .env("NO_COLOR", "1")
         .stderr(logs.reopen()?)
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    match bind_env {
+        Some(bind) => {
+            command.env("ZAINO_BIND", bind);
+        }
+        None => {
+            command.env_remove("ZAINO_BIND");
+        }
+    }
+    let mut child = command.spawn()?;
     let addr = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if let Some(status) = child.try_wait()? {
@@ -3762,7 +4487,7 @@ async fn config_import_confirmation_refuses_changed_owned_bytes_at_the_same_path
         b"transport = \"stdio\"\ncommand = \"original\"\nharnesses = [\"claude\"]\n",
     )
     .expect("seed Store");
-    let generated = send_rpc(&mut ws, 2, METHOD_CONFIG_REGENERATE, None)
+    let generated = generate_approved_rpc_fixture(&mut ws, 2)
         .await
         .expect("generate baseline");
     assert!(generated["error"].is_null(), "{generated}");

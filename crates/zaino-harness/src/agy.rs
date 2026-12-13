@@ -15,8 +15,11 @@ use crate::hooks::{
     render_powershell_call, wrap_powershell_encoded_command,
 };
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
-use crate::mcp::{McpJsonFormat, expand_mcp_entry, mcp_to_json};
-use crate::plan::{selects_hook, selects_mcp, selects_rule, selects_skill, serialize_json_pretty};
+use crate::mcp::{McpJsonFormat, command_uses_vars, expand_mcp_entry, mcp_to_json};
+use crate::plan::{
+    CommandFilter, PlannedCommand, selects_hook, selects_mcp, selects_rule, selects_skill,
+    serialize_json_pretty,
+};
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
     Harness, HarnessGenerationError, PatchCarryover, PlannedFile, PlannedJsonPatch,
@@ -56,6 +59,7 @@ pub(crate) fn cleanup_boundaries(home_dir: &Path) -> Vec<PathBuf> {
 pub(crate) fn plan(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
     let root = root_dir(ctx.home_dir);
     let md_store = &ctx.store.markdown;
@@ -128,8 +132,8 @@ pub(crate) fn plan(
 
     // Phase 1 `agy` skips Store `commands/`, `agents/`, and global `policies/` without error.
 
-    plan_mcp(ctx, plan)?;
-    plan_hooks(ctx, plan)?;
+    plan_mcp(ctx, plan, allow)?;
+    plan_hooks(ctx, plan, allow)?;
     plan_config_json(ctx, plan);
 
     Ok(())
@@ -138,6 +142,7 @@ pub(crate) fn plan(
 fn plan_mcp(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
     let mut servers = Map::new();
     let mut sources = Vec::new();
@@ -160,11 +165,20 @@ fn plan_mcp(
 
         match expand_mcp_entry(server, ctx.secrets, ExpansionMode::Substitute, Harness::Agy) {
             Ok((expanded, sub)) => {
+                let rendered = mcp_to_json(expanded, McpJsonFormat::WithoutRemoteTransportType);
+                if !allow(PlannedCommand {
+                    harness: Harness::Agy,
+                    store_path: &server.store_path,
+                    name: &server.name,
+                    hook: None,
+                    value: &rendered,
+                    substituted: sub && command_uses_vars(&server.config),
+                }) {
+                    failed_servers.insert(server.name.clone(), server.store_path.clone());
+                    continue;
+                }
                 any_substituted |= sub;
-                servers.insert(
-                    server.name.clone(),
-                    mcp_to_json(expanded, McpJsonFormat::WithoutRemoteTransportType),
-                );
+                servers.insert(server.name.clone(), rendered);
                 sources.push(server.store_path.clone());
             }
             Err(err) => {
@@ -211,6 +225,7 @@ fn plan_mcp(
 fn plan_hooks(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
     let mut hooks_root = Map::new();
     let mut sources = Vec::new();
@@ -285,9 +300,6 @@ fn plan_hooks(
             }
         };
 
-        any_substituted |= hook_sub;
-        sources.push(hook.store_path.clone());
-
         let mut handler = Map::new();
         handler.insert("type".to_owned(), Value::String("command".to_owned()));
         handler.insert("command".to_owned(), Value::String(command_text));
@@ -295,30 +307,39 @@ fn plan_hooks(
             handler.insert("timeout".to_owned(), Value::from(timeout));
         }
 
+        let value = Value::Object(handler);
+        if !allow(PlannedCommand {
+            harness: Harness::Agy,
+            store_path: &hook.store_path,
+            name: &hook.name,
+            hook: Some(("", None)),
+            value: &value,
+            substituted: hook_sub,
+        }) {
+            failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
+            continue;
+        }
+        any_substituted |= hook_sub;
+        sources.push(hook.store_path.clone());
+
         let mut hook_spec = Map::new();
         match hook.event {
             HookEvent::SessionStart => {
-                hook_spec.insert(
-                    "SessionStart".to_owned(),
-                    Value::Array(vec![Value::Object(handler)]),
-                );
+                hook_spec.insert("SessionStart".to_owned(), Value::Array(vec![value]));
             }
             HookEvent::SessionEnd => {
-                hook_spec.insert(
-                    "Stop".to_owned(),
-                    Value::Array(vec![Value::Object(handler)]),
-                );
+                hook_spec.insert("Stop".to_owned(), Value::Array(vec![value]));
             }
             HookEvent::PreToolUse => {
                 hook_spec.insert(
                     "PreToolUse".to_owned(),
-                    Value::Array(vec![grouped_agy_hook(agy_matcher, handler)]),
+                    Value::Array(vec![grouped_agy_hook(agy_matcher, value)]),
                 );
             }
             HookEvent::PostToolUse => {
                 hook_spec.insert(
                     "PostToolUse".to_owned(),
-                    Value::Array(vec![grouped_agy_hook(agy_matcher, handler)]),
+                    Value::Array(vec![grouped_agy_hook(agy_matcher, value)]),
                 );
             }
         }
@@ -358,13 +379,10 @@ fn plan_hooks(
     Ok(())
 }
 
-fn grouped_agy_hook(matcher: String, handler: Map<String, Value>) -> Value {
+fn grouped_agy_hook(matcher: String, handler: Value) -> Value {
     let mut group = Map::new();
     group.insert("matcher".to_owned(), Value::String(matcher));
-    group.insert(
-        "hooks".to_owned(),
-        Value::Array(vec![Value::Object(handler)]),
-    );
+    group.insert("hooks".to_owned(), Value::Array(vec![handler]));
     Value::Object(group)
 }
 

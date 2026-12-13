@@ -176,7 +176,7 @@ Lineups:
 
 ### 4.8 Agent config
 (Detail pane for skill files: §12. Effective mode: §14.)
-Split view. Left 250px: file rows 34px (mono name, drift dot, token count). Right: file name 22/600, scope + tokens, **drift card** (only for drifted files) with "Regenerate" (overwrite the native file from the store) and "Adopt" (take the native change into the store), and a 20px pixel bar, then the file preview card. Regenerate and Adopt are the same actions as `zaino-daemon generate --overwrite <path>` and `zaino-daemon import <path>` (#49). The Adopt button is not mocked yet.
+Split view. Left 250px: file rows 34px (mono name, drift dot, token count). Right: file name 22/600, scope + tokens, a drift card for drifted files, a 20px pixel bar, then the file preview card. The drift card contains "Regenerate", "Adopt", and "Adopt into existing source". The third action applies when one recorded Store source can reproduce the native edit. The actions match `zaino-daemon generate --overwrite <path>`, `zaino-daemon import <path>`, and `zaino-daemon import --into-source <path>` respectively.
 
 ### 4.9 Settings
 Column 600. Daemon card (local, vps with Reconnect → "connecting…" → "connected"). Danger card for the worktree with "Delete…". Session Progress card: §16.5.

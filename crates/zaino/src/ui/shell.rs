@@ -12,6 +12,7 @@ use gpui::{
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
+use zaino_protocol::InitializeResult;
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
@@ -70,6 +71,26 @@ impl ZainoShell {
             cx.new(|cx| SettingsPage::new(Arc::clone(&tokio_rt), settings_path, cx));
         let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
         shell.start_daemon_connection(cx);
+        shell
+    }
+
+    /// Creates the Phase 1 shell around an already connected [`DaemonClient`].
+    ///
+    /// Test-only seam: it skips auto-launching `zaino-daemon` so the shell can render
+    /// against a deterministic mock client.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_with_client(
+        tokio_rt: Arc<Runtime>,
+        fonts: FontFamilies,
+        client: Arc<dyn DaemonClient>,
+        init: InitializeResult,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings_path = crate::model::client_settings_path().ok();
+        let settings_page =
+            cx.new(|cx| SettingsPage::new(Arc::clone(&tokio_rt), settings_path, cx));
+        let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
+        shell.attach_daemon(client, init, None, cx);
         shell
     }
 
@@ -163,26 +184,8 @@ impl ZainoShell {
             drop(this.update(cx, |shell, cx| {
                 match outcome {
                     Ok(launched) => {
-                        shell.connection.mark_connected(launched.init);
                         let client: Arc<dyn DaemonClient> = Arc::new(launched.client);
-                        shell.client = Some(Arc::clone(&client));
-                        shell.managed_daemon = launched.process;
-                        shell
-                            .files_view
-                            .update(cx, |view, cx| view.attach_client(&client, cx));
-                        shell
-                            .effective_view
-                            .update(cx, |view, cx| view.attach_client(&client, cx));
-                        if let Some(client) = shell.client.clone() {
-                            shell.settings_page.update(cx, |page, cx| {
-                                page.connect(client, cx);
-                            });
-                        }
-                        shell.load_sync_status(cx);
-                        shell.listen_for_daemon_notifications(cx);
-                        if shell.state.route == NavRoute::SkillPackages {
-                            shell.reload_skill_packages(cx);
-                        }
+                        shell.attach_daemon(client, launched.init, launched.process, cx);
                     }
                     Err(reason) => {
                         tracing::warn!(%reason, "zaino-daemon unavailable; entering offline state");
@@ -194,6 +197,31 @@ impl ZainoShell {
             }));
         })
         .detach();
+    }
+
+    /// Wires a connected client into the shell and every child view.
+    fn attach_daemon(
+        &mut self,
+        client: Arc<dyn DaemonClient>,
+        init: InitializeResult,
+        process: Option<ManagedDaemonProcess>,
+        cx: &mut Context<Self>,
+    ) {
+        self.connection.mark_connected(init);
+        self.client = Some(Arc::clone(&client));
+        self.managed_daemon = process;
+        self.files_view
+            .update(cx, |view, cx| view.attach_client(&client, cx));
+        self.effective_view
+            .update(cx, |view, cx| view.attach_client(&client, cx));
+        self.load_sync_status(cx);
+        self.listen_for_daemon_notifications(cx);
+        if self.state.route == NavRoute::SkillPackages {
+            self.reload_skill_packages(cx);
+        }
+        // `connect` takes ownership, so this consumes the last reference.
+        self.settings_page
+            .update(cx, |page, cx| page.connect(client, cx));
     }
 
     fn listen_for_daemon_notifications(&self, cx: &mut Context<Self>) {

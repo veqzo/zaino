@@ -28,7 +28,7 @@ use crate::sync::{SyncError, run_sync_rpc, sync_status};
 use super::{
     ServerState, emit_config_changed, emit_sync_status_changed, parse_params,
     parse_required_params, reject_unexpected_params, resolve_optional_machine,
-    resolve_required_machine, run_blocking, to_json,
+    resolve_required_machine, run_blocking, run_git_blocking, to_json,
 };
 
 pub(super) async fn handle_initialize(
@@ -43,6 +43,9 @@ pub(super) async fn handle_initialize(
             ProtocolVersion::CURRENT.as_u32(),
         ));
     }
+    let nonce = parsed
+        .nonce
+        .ok_or_else(|| JsonRpcError::invalid_params("missing initialize nonce"))?;
 
     let paths = state.paths.clone();
     let machine = run_blocking(move || Ok(resolve_optional_machine(&paths))).await?;
@@ -50,6 +53,7 @@ pub(super) async fn handle_initialize(
 
     to_json(&InitializeResult {
         protocol_version: ProtocolVersion::CURRENT,
+        daemon_proof: Some(state.auth.daemon_proof(&nonce)),
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         machine,
         capabilities: DaemonCapabilities {
@@ -301,10 +305,11 @@ fn discover_git_repos(
 pub(super) async fn handle_sync_status(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     reject_unexpected_params(params)?;
     let paths = state.paths.clone();
-    let result = run_blocking(move || {
+    let result = run_git_blocking(cancellation, move || {
         sync_status(&paths).map_err(|err| JsonRpcError::domain_error(err.to_string()))
     })
     .await?;
@@ -314,12 +319,13 @@ pub(super) async fn handle_sync_status(
 pub(super) async fn handle_sync_run(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     reject_unexpected_params(params)?;
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
     let env_role = state.env_role.clone();
-    let (result, status) = run_blocking(move || {
+    let (result, status) = run_git_blocking(cancellation, move || {
         let machine = resolve_required_machine(&paths)?;
         let res = run_sync_rpc(&paths, &machine, env_role.as_deref()).map_err(|err| match err {
             SyncError::RebaseConflict(conflict) => {

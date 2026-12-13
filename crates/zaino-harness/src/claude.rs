@@ -20,7 +20,10 @@ use crate::markdown::{
 use crate::mcp::{
     McpJsonFormat, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry, mcp_to_json,
 };
-use crate::plan::{selects_hook, selects_mcp, selects_routing, selects_rule, selects_skill};
+use crate::plan::{
+    CommandFilter, PlannedCommand, selects_hook, selects_mcp, selects_routing, selects_rule,
+    selects_skill,
+};
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
     Harness, HarnessGenerationError, PatchCarryover, PlannedJsonPatch, SectionCarryover,
@@ -72,6 +75,7 @@ pub(crate) fn cleanup_boundaries(claude: &ClaudePaths) -> Vec<PathBuf> {
 pub(crate) fn plan(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
     let root = &ctx.claude_paths.root_dir;
     let md_store = &ctx.store.markdown;
@@ -157,8 +161,8 @@ pub(crate) fn plan(
         )?);
     }
 
-    plan_mcp(ctx, plan)?;
-    plan_settings_json(ctx, plan)?;
+    plan_mcp(ctx, plan, allow)?;
+    plan_settings_json(ctx, plan, allow)?;
 
     Ok(())
 }
@@ -166,6 +170,7 @@ pub(crate) fn plan(
 fn plan_mcp(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
     let mut servers = Map::new();
     let mut sources = Vec::new();
@@ -192,6 +197,17 @@ fn plan_mcp(
                         });
                 }
                 let rendered = mcp_to_json(expanded, McpJsonFormat::WithRemoteTransportType);
+                if !allow(PlannedCommand {
+                    harness: Harness::Claude,
+                    store_path: &server.store_path,
+                    name: &server.name,
+                    hook: None,
+                    value: &rendered,
+                    substituted: false,
+                }) {
+                    failed_servers.insert(server.name.clone(), server.store_path.clone());
+                    continue;
+                }
                 let content_hash = canonical_json_hash(&rendered).map_err(|source| {
                     HarnessGenerationError::ManifestHash {
                         target_path: ctx.claude_paths.mcp_config_path.clone(),
@@ -261,6 +277,7 @@ struct ClaudeSettingsBuilder {
 fn plan_settings_json(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
     let target = ctx.claude_paths.settings_path();
     let resolved_settings = ctx
@@ -325,7 +342,7 @@ fn plan_settings_json(
         }
     }
 
-    plan_claude_hooks(ctx, &mut settings, plan)?;
+    plan_claude_hooks(ctx, &mut settings, plan, allow)?;
 
     if let Some(resolved) = resolved_settings {
         for (key, val) in resolved.claude {
@@ -492,6 +509,7 @@ fn plan_claude_hooks(
     ctx: &GenerationContext<'_>,
     settings: &mut ClaudeSettingsBuilder,
     plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
     let mut by_event: BTreeMap<HookEvent, Vec<ClaudeHookGroup>> = BTreeMap::new();
     let mut failed_hooks = BTreeMap::new();
@@ -531,9 +549,6 @@ fn plan_claude_hooks(
             hook,
             expanded_res.inline_substituted_vars,
         );
-        settings.any_substituted |= hook_sub;
-        settings.sources.insert(hook.store_path.clone());
-
         let mut handler = Map::new();
         handler.insert("type".to_owned(), Value::String("command".to_owned()));
         match expanded_res.command {
@@ -555,6 +570,20 @@ fn plan_claude_hooks(
         let event_name = claude_hook_event_name(hook.event);
         let matcher_hash = matcher.as_deref().map(|m| sha256_hex(m.as_bytes()));
         let handler_val = Value::Object(handler);
+        if !allow(PlannedCommand {
+            harness: Harness::Claude,
+            store_path: &hook.store_path,
+            name: &hook.name,
+            hook: Some((event_name, matcher.as_deref())),
+            value: &handler_val,
+            substituted: hook_sub,
+        }) {
+            failed_hooks.insert(hook.name.clone(), hook.store_path.clone());
+            settings.carryover.protect_unmapped_hooks = true;
+            continue;
+        }
+        settings.any_substituted |= hook_sub;
+        settings.sources.insert(hook.store_path.clone());
         let handler_hash = canonical_json_hash(&handler_val).map_err(|source| {
             HarnessGenerationError::ManifestHash {
                 target_path: settings.target_path.clone(),

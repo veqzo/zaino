@@ -10,10 +10,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast};
+use tokio::time::Instant;
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -27,13 +28,15 @@ use zaino_protocol::{
 use crate::identity::{MachineIdentityError, read_env_role};
 use crate::paths::DaemonPaths;
 
-use auth::AuthToken;
+use auth::publish_token;
 use handlers::{ServerState, dispatch_request};
 use handshake::validate_upgrade_request;
 use watcher::spawn_watcher;
 
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_TIMEOUT: Duration = Duration::from_mins(2);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 
 /// Errors produced when starting or running the Daemon WebSocket server.
@@ -60,6 +63,15 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
+    /// Failed to remove the Daemon auth token file during shutdown.
+    #[error("failed to remove auth token file `{path}`: {source}")]
+    RemoveToken {
+        /// Token file path.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
     /// Failed to bind the TCP listener.
     #[error("failed to bind WebSocket listener on `{addr}`: {source}")]
     Bind {
@@ -80,6 +92,9 @@ pub enum ServerError {
     /// Failed to initialize the Tokio runtime.
     #[error("failed to start async runtime: {0}")]
     Runtime(#[source] std::io::Error),
+    /// Failed to join a server task.
+    #[error("Daemon server task failed: {0}")]
+    Task(#[source] tokio::task::JoinError),
     /// Failed to read `ZAINO_ROLE` at startup.
     #[error("failed to read ZAINO_ROLE: {0}")]
     EnvRole(#[from] MachineIdentityError),
@@ -106,16 +121,20 @@ pub struct ServeHandle {
     pub token_path: PathBuf,
     /// Cancellation token that stops the server when cancelled.
     pub shutdown: CancellationToken,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<Result<(), ServerError>>,
 }
 
 impl ServeHandle {
     /// Signals shutdown and waits for the server task to exit.
     pub async fn shutdown(self) {
         self.shutdown.cancel();
-        if let Err(err) = self.task.await {
-            tracing::debug!(?err, "server task ended with join error");
+        if let Err(err) = self.wait().await {
+            tracing::error!(%err, "Daemon shutdown failed");
         }
+    }
+
+    async fn wait(self) -> Result<(), ServerError> {
+        self.task.await.map_err(ServerError::Task)?
     }
 }
 
@@ -144,6 +163,13 @@ pub fn resolve_bind_addr(
 
 /// Starts the WebSocket JSON-RPC server in the current Tokio runtime.
 pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerError> {
+    start_server_with_read_timeout(config, READ_TIMEOUT).await
+}
+
+pub(crate) async fn start_server_with_read_timeout(
+    config: ServeConfig,
+    read_timeout: Duration,
+) -> Result<ServeHandle, ServerError> {
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|source| ServerError::Bind {
@@ -155,11 +181,13 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
         source,
     })?;
 
-    let token = AuthToken::generate_and_persist(&config.paths)?;
+    let (auth, token_lock) = publish_token(&config.paths)?;
     let token_path = config.paths.auth_token_path();
+    let cleanup_path = token_path.clone();
 
     let (notif_tx, _) = broadcast::channel::<JsonRpcNotification>(NOTIFICATION_CHANNEL_CAPACITY);
     let state = ServerState {
+        auth,
         paths: config.paths.clone(),
         env_role: config.env_role.clone(),
         notifications: notif_tx.clone(),
@@ -167,7 +195,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
-    let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone());
+    let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone()).await;
     let shutdown = config.shutdown.clone();
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
@@ -197,16 +225,15 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
                     match accepted {
                         Ok((stream, _peer)) => {
                             let conn_state = state.clone();
-                            let conn_token = token.clone();
                             let conn_shutdown = shutdown.child_token();
                             conn_tasks.spawn(async move {
                                 let _permit = permit;
                                 handle_connection(
                                     stream,
                                     local_addr,
-                                    conn_token,
                                     conn_state,
                                     conn_shutdown,
+                                    read_timeout,
                                 )
                                 .await;
                             });
@@ -225,6 +252,20 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
         if let Err(err) = watcher_task.await {
             tracing::debug!(?err, "watcher task ended with join error");
         }
+        tokio::task::spawn_blocking(move || {
+            let result = match std::fs::remove_file(&cleanup_path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(source) => Err(ServerError::RemoveToken {
+                    path: cleanup_path,
+                    source,
+                }),
+            };
+            drop(token_lock);
+            result
+        })
+        .await
+        .map_err(ServerError::Task)?
     });
 
     Ok(ServeHandle {
@@ -235,7 +276,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
     })
 }
 
-/// Runs `zaino-daemon serve` synchronously until `Ctrl+C` or `daemon.restart`.
+/// Runs `zaino-daemon serve` synchronously until a shutdown signal or lifecycle RPC.
 pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), ServerError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -255,6 +296,9 @@ pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), Server
 
         tracing::info!(addr = %handle.local_addr, "zaino-daemon WebSocket server listening");
 
+        #[cfg(unix)]
+        watch_parent_pipe(shutdown.clone());
+
         tokio::select! {
             () = shutdown.cancelled() => {}
             ctrl_c = tokio::signal::ctrl_c() => {
@@ -265,17 +309,48 @@ pub fn run_serve(paths: DaemonPaths, bind_addr: SocketAddr) -> Result<(), Server
             }
         }
 
-        handle.shutdown().await;
-        Ok(())
+        handle.wait().await
     })
+}
+
+/// Stops the Daemon when the Client closes the pipe it passed as standard input.
+///
+/// The Windows Client relies on a kill-on-close Job Object instead, so this only runs on
+/// Unix when the Client set [`zaino_protocol::ENV_PARENT_WATCH`] while auto-starting the
+/// Daemon. A clean Client shutdown sends `daemon.shutdown`; a crash closes the pipe, which
+/// also reaches EOF here.
+#[cfg(unix)]
+fn watch_parent_pipe(shutdown: CancellationToken) {
+    if std::env::var_os(zaino_protocol::ENV_PARENT_WATCH).is_none() {
+        return;
+    }
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+
+        let mut stdin = std::io::stdin().lock();
+        let mut buffer = [0_u8; 64];
+        loop {
+            match stdin.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => {
+                    tracing::debug!(%err, "parent watch pipe read failed");
+                    break;
+                }
+            }
+        }
+        tracing::info!("Client closed the parent watch pipe; stopping zaino-daemon");
+        shutdown.cancel();
+    });
 }
 
 async fn handle_connection(
     stream: TcpStream,
     local_addr: SocketAddr,
-    token: AuthToken,
     state: ServerState,
     shutdown: CancellationToken,
+    read_timeout: Duration,
 ) {
     let mut ws_config = WebSocketConfig::default();
     ws_config.max_message_size = Some(MAX_FRAME_SIZE_BYTES);
@@ -287,7 +362,7 @@ async fn handle_connection(
     let handshake_fut = accept_hdr_async_with_config(
         stream,
         |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
-            validate_upgrade_request(req, expected_port, bind_ip, &token)?;
+            validate_upgrade_request(req, expected_port, bind_ip, &state.auth)?;
             Ok(res)
         },
         Some(ws_config),
@@ -312,12 +387,22 @@ async fn handle_connection(
     let mut notif_rx = state.notifications.subscribe();
     let mut initialized = false;
     let mut pending = None;
+    let read_deadline = tokio::time::sleep(read_timeout);
+    tokio::pin!(read_deadline);
+    // A healthy Client can stay connected without sending RPC requests.
+    let heartbeat_period = read_timeout / 2;
+    let mut heartbeat =
+        tokio::time::interval_at(Instant::now() + heartbeat_period, heartbeat_period);
 
-    'connection: loop {
+    loop {
+        let reading_socket = pending.is_none();
         tokio::select! {
-            () = shutdown.cancelled() => {
-                drop(ws_tx.send(Message::Close(None)).await);
-                break;
+            () = shutdown.cancelled() => break,
+            () = &mut read_deadline => break,
+            _ = heartbeat.tick() => {
+                if !send_frame(&mut ws_tx, Message::Ping(Vec::new().into())).await {
+                    break;
+                }
             }
             maybe_msg = async {
                 match pending.take() {
@@ -333,78 +418,74 @@ async fn handle_connection(
                         break;
                     }
                 };
+                if reading_socket {
+                    read_deadline.as_mut().reset(Instant::now() + read_timeout);
+                }
 
                 match msg {
                     Message::Text(text) => {
                         let cancellation = shutdown.child_token();
                         let request = process_text_frame(&state, &mut initialized, text.as_ref(), cancellation.clone());
                         tokio::pin!(request);
-                        let resp_opt = loop {
+                        let outcome = loop {
                             tokio::select! {
-                                () = shutdown.cancelled() => {
-                                    drop(ws_tx.send(Message::Close(None)).await);
-                                    break 'connection;
+                                () = shutdown.cancelled() => break None,
+                                () = &mut read_deadline => break None,
+                                _ = heartbeat.tick() => {
+                                    if !send_frame(&mut ws_tx, Message::Ping(Vec::new().into())).await {
+                                        break None;
+                                    }
                                 }
-                                resp = &mut request => break resp,
-                                next = ws_rx.next() => match next {
-                                    Some(Ok(Message::Close(_))) => {
-                                        cancellation.cancel();
-                                        drop(ws_tx.flush().await);
-                                        // A disconnected client cannot interrupt Store mutations.
-                                        tokio::select! {
-                                            () = shutdown.cancelled() => {}
-                                            _ = &mut request => {}
-                                        }
-                                        break 'connection;
+                                resp = &mut request => break Some(resp),
+                                next = ws_rx.next() => {
+                                    if matches!(next, Some(Ok(_))) {
+                                        read_deadline.as_mut().reset(Instant::now() + read_timeout);
                                     }
-                                    Some(Ok(Message::Ping(payload))) => {
-                                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
-                                            cancellation.cancel();
-                                            tokio::select! {
-                                                () = shutdown.cancelled() => {}
-                                                _ = &mut request => {}
+                                    match next {
+                                        Some(Ok(Message::Close(_))) | None => break None,
+                                        Some(Ok(Message::Ping(payload))) => {
+                                            if !send_frame(&mut ws_tx, Message::Pong(payload)).await {
+                                                break None;
                                             }
-                                            break 'connection;
+                                        }
+                                        Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
+                                        Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+                                            // Keep the response order and keep reading for close or EOF.
+                                            if pending.is_none() {
+                                                pending = Some(msg);
+                                            } else {
+                                                tracing::debug!(
+                                                    "dropping pipelined frame beyond the one-frame buffer"
+                                                );
+                                            }
+                                        }
+                                        Some(Err(err)) => {
+                                            tracing::debug!(?err, "WebSocket read error");
+                                            break None;
                                         }
                                     }
-                                    Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
-                                    Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
-                                        // Keep the response order for pipelined requests. Only
-                                        // buffer one extra frame while the current request runs,
-                                        // but keep reading so a close or EOF still cancels it.
-                                        if pending.is_none() {
-                                            pending = Some(msg);
-                                        } else {
-                                            tracing::debug!(
-                                                "dropping pipelined frame beyond the one-frame buffer"
-                                            );
-                                        }
-                                    }
-                                    Some(Err(err)) => {
-                                        tracing::debug!(?err, "WebSocket read error");
-                                        cancellation.cancel();
-                                        tokio::select! {
-                                            () = shutdown.cancelled() => {}
-                                            _ = &mut request => {}
-                                        }
-                                        break 'connection;
-                                    }
-                                    None => {
-                                        cancellation.cancel();
-                                        tokio::select! {
-                                            () = shutdown.cancelled() => {}
-                                            _ = &mut request => {}
-                                        }
-                                        break 'connection;
-                                    }
-                                },
+                                }
                             }
                         };
-                        if let Some(resp) = resp_opt
+                        let Some(resp_opt) = outcome else {
+                            cancellation.cancel();
+                            close_socket(&mut ws_tx).await;
+                            // Keep the mutation guard until the worker has finished cleanup.
+                            drop(request.await);
+                            return;
+                        };
+                        if let Some((resp, stop)) = resp_opt
                             && let Ok(encoded) = serde_json::to_string(&resp)
-                            && ws_tx.send(Message::Text(encoded.into())).await.is_err()
                         {
-                            break;
+                            let sent =
+                                send_frame(&mut ws_tx, Message::Text(encoded.into())).await;
+                            // Flush the acknowledgment before cancellation closes this socket.
+                            if stop {
+                                state.shutdown.cancel();
+                            }
+                            if !sent {
+                                break;
+                            }
                         }
                     }
                     Message::Binary(_) => {
@@ -413,28 +494,25 @@ async fn handle_connection(
                             JsonRpcError::invalid_request("binary WebSocket frames are not supported"),
                         );
                         if let Ok(encoded) = serde_json::to_string(&resp)
-                            && ws_tx.send(Message::Text(encoded.into())).await.is_err()
+                            && !send_frame(&mut ws_tx, Message::Text(encoded.into())).await
                         {
                             break;
                         }
                     }
                     Message::Ping(payload) => {
-                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                        if !send_frame(&mut ws_tx, Message::Pong(payload)).await {
                             break;
                         }
                     }
                     Message::Pong(_) | Message::Frame(_) => {}
-                    Message::Close(_) => {
-                        drop(ws_tx.send(Message::Close(None)).await);
-                        break;
-                    }
+                    Message::Close(_) => break,
                 }
             }
             notif_res = notif_rx.recv() => {
                 match notif_res {
                     Ok(notif) if initialized => {
                         if let Ok(encoded) = serde_json::to_string(&notif)
-                            && ws_tx.send(Message::Text(encoded.into())).await.is_err()
+                            && !send_frame(&mut ws_tx, Message::Text(encoded.into())).await
                         {
                             break;
                         }
@@ -448,6 +526,18 @@ async fn handle_connection(
             }
         }
     }
+    close_socket(&mut ws_tx).await;
+}
+
+async fn send_frame<S: Sink<Message> + Unpin>(socket: &mut S, message: Message) -> bool {
+    tokio::time::timeout(WRITE_TIMEOUT, socket.send(message))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
+async fn close_socket<S: Sink<Message> + Unpin>(socket: &mut S) {
+    // Closing the sink also flushes any Close response queued by the reader.
+    drop(tokio::time::timeout(WRITE_TIMEOUT, socket.close()).await);
 }
 
 async fn process_text_frame(
@@ -455,35 +545,47 @@ async fn process_text_frame(
     initialized: &mut bool,
     raw: &str,
     cancellation: CancellationToken,
-) -> Option<JsonRpcResponse> {
+) -> Option<(JsonRpcResponse, bool)> {
     if raw.len() > MAX_FRAME_SIZE_BYTES {
-        return Some(JsonRpcResponse::err(
-            None,
-            JsonRpcError::invalid_request("request exceeds maximum frame size"),
+        return Some((
+            JsonRpcResponse::err(
+                None,
+                JsonRpcError::invalid_request("request exceeds maximum frame size"),
+            ),
+            false,
         ));
     }
 
     let value: serde_json::Value = match serde_json::from_str(raw) {
         Ok(val) => val,
         Err(err) => {
-            return Some(JsonRpcResponse::err(
-                None,
-                JsonRpcError::parse_error(format!("invalid JSON: {err}")),
+            return Some((
+                JsonRpcResponse::err(
+                    None,
+                    JsonRpcError::parse_error(format!("invalid JSON: {err}")),
+                ),
+                false,
             ));
         }
     };
 
     let Some(obj) = value.as_object() else {
-        return Some(JsonRpcResponse::err(
-            None,
-            JsonRpcError::invalid_request("JSON-RPC request must be a JSON object"),
+        return Some((
+            JsonRpcResponse::err(
+                None,
+                JsonRpcError::invalid_request("JSON-RPC request must be a JSON object"),
+            ),
+            false,
         ));
     };
 
     if matches!(obj.get("id"), Some(serde_json::Value::Null)) {
-        return Some(JsonRpcResponse::err(
-            None,
-            JsonRpcError::invalid_request("request `id` must not be null"),
+        return Some((
+            JsonRpcResponse::err(
+                None,
+                JsonRpcError::invalid_request("request `id` must not be null"),
+            ),
+            false,
         ));
     }
 
@@ -494,9 +596,12 @@ async fn process_text_frame(
     let req: JsonRpcRequest = match serde_json::from_value(value) {
         Ok(req) => req,
         Err(err) => {
-            return Some(JsonRpcResponse::err(
-                fallback_id,
-                JsonRpcError::invalid_request(format!("invalid JSON-RPC 2.0 request: {err}")),
+            return Some((
+                JsonRpcResponse::err(
+                    fallback_id,
+                    JsonRpcError::invalid_request(format!("invalid JSON-RPC 2.0 request: {err}")),
+                ),
+                false,
             ));
         }
     };

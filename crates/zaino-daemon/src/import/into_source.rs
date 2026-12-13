@@ -21,7 +21,7 @@ use crate::paths::{DaemonPaths, paths_lexically_equal};
 use super::markdown::{is_denylisted_skill_rel_path, sanitize_skill_support_bytes};
 use super::{
     ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, NonInteractiveSecretPrompter,
-    read_bounded_bytes, refuse_store_symlinks, sanitize_markdown_secrets,
+    is_store_link, read_bounded_bytes, refuse_store_symlinks, sanitize_markdown_secrets,
 };
 
 pub(crate) fn can_adopt_into_source(
@@ -104,10 +104,7 @@ pub(crate) fn adopt_into_source(
         .into_iter()
         .find(|harness| harness.as_str() == entry.harness)
         .ok_or_else(|| refuse("the manifest names an unknown Harness"))?;
-    let native_root = match harness {
-        Harness::Claude => claude.root_dir.clone(),
-        Harness::Agy => paths.home_dir().join(".gemini").join("config"),
-    };
+    let native_root = adopt_native_root(paths, harness);
     check_native_target(&native_root, native)?;
     let home =
         fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
@@ -254,17 +251,30 @@ pub(crate) fn adopt_into_source(
     Ok((store_path, bytes_written))
 }
 
-fn check_native_target(root: &Path, file: &Path) -> Result<(), ImportError> {
+pub(crate) fn adopt_native_root(paths: &DaemonPaths, harness: Harness) -> PathBuf {
+    match harness {
+        Harness::Claude => paths.claude_paths().root_dir,
+        Harness::Agy => paths.home_dir().join(".gemini").join("config"),
+    }
+}
+
+pub(crate) fn check_native_target(root: &Path, file: &Path) -> Result<PathBuf, ImportError> {
     let relative = file.strip_prefix(root).map_err(|_| {
         refuse("the recorded native path is outside the configured Harness directory")
     })?;
-    let canonical_root = canonicalize(root)?;
-    if !paths_lexically_equal(&canonicalize(file)?, &canonical_root.join(relative)) {
+    let metadata = fs::symlink_metadata(file).map_err(|source| ImportError::ReadFile {
+        path: file.to_path_buf(),
+        source,
+    })?;
+    let canonical_file = canonicalize(file)?;
+    if is_store_link(&metadata)
+        || !paths_lexically_equal(&canonical_file, &canonicalize(root)?.join(relative))
+    {
         return Err(refuse(
             "the native path resolves through a link outside its recorded location",
         ));
     }
-    Ok(())
+    Ok(canonical_file)
 }
 
 fn canonicalize(path: &Path) -> Result<PathBuf, ImportError> {

@@ -184,6 +184,7 @@ fn sync_cache_repo_with_limit(
         return Err(PackageError::EmbeddedRepoCredentials);
     }
     let allow_file = is_local_repo(repo);
+    recover_cache(cache_dir)?;
     if cache_dir.join(".git").is_dir() {
         let args = [
             "fetch",
@@ -228,6 +229,48 @@ fn sync_cache_repo_with_limit(
         path: cache_dir.to_path_buf(),
         source,
     })
+}
+
+fn cache_backup(cache_dir: &Path) -> PathBuf {
+    let parent = cache_dir.parent().unwrap_or_else(|| Path::new("."));
+    // Package names cannot contain spaces. Keep recovery data outside the
+    // cache so even an interrupted swap leaves the backup discoverable.
+    parent
+        .join("package cache recovery")
+        .join(cache_dir.file_name().unwrap_or(cache_dir.as_os_str()))
+}
+
+fn recover_cache(cache_dir: &Path) -> Result<(), PackageError> {
+    let backup = cache_backup(cache_dir);
+    let live_git = cache_dir.join(".git");
+    let io_error = |source| PackageError::Io {
+        path: backup.clone(),
+        source,
+    };
+    match fs::symlink_metadata(&backup) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(io_error(std::io::Error::other(
+                "expected a cache backup directory",
+            )));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_error(err)),
+    }
+    match fs::symlink_metadata(&live_git) {
+        Ok(metadata) if metadata.is_dir() => {
+            run_git(Some(cache_dir), ["rev-parse", "--resolve-git-dir", ".git"])?;
+            fs::remove_dir_all(&backup).map_err(io_error)
+        }
+        Ok(_) => Err(io_error(std::io::Error::other(
+            "expected a package cache Git directory",
+        ))),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(cache_dir).map_err(io_error)?;
+            fs::rename(&backup, live_git).map_err(io_error)
+        }
+        Err(err) => Err(io_error(err)),
+    }
 }
 
 fn cache_transfer(
@@ -288,19 +331,22 @@ fn fetch_staged(
         limit,
     )?;
     if output.status.success() {
-        let backup = staging.path().join("previous.git");
+        let backup = cache_backup(cache_dir);
+        if let Some(parent) = backup.parent() {
+            fs::create_dir_all(parent).map_err(io_error)?;
+        }
         fs::rename(&live_git, &backup).map_err(io_error)?;
         if let Err(source) = fs::rename(&staged_git, &live_git) {
             if let Err(restore_error) = fs::rename(&backup, &live_git) {
-                let recovery = staging.keep();
                 tracing::error!(
                     ?restore_error,
-                    ?recovery,
+                    ?backup,
                     "could not restore the package cache"
                 );
             }
             return Err(io_error(source));
         }
+        fs::remove_dir_all(&backup).map_err(io_error)?;
     }
     Ok(output)
 }
@@ -1272,6 +1318,7 @@ mod tests {
         );
 
         sync_cache_repo_with_limit(&cache, repo, 4096).expect("clone within budget");
+        sync_cache_repo_with_limit(&cache, repo, 4096).expect("fetch with no upstream changes");
         assert!(!cache.join("SKILL.md").exists());
         let packs = cache.join(".git/objects/pack");
         let snapshot = || -> BTreeMap<_, _> {
@@ -1319,6 +1366,11 @@ mod tests {
                 ..
             }))
         ));
+        let evidence = crate::git::GUARD_EVIDENCE.take();
+        assert!(
+            evidence.refused || evidence.pack_limit_error,
+            "clone must hit the pack guard"
+        );
         assert!(!rejected_clone.exists());
         assert!(matches!(
             sync_cache_repo_with_limit(&cache, repo, limit),
@@ -1327,17 +1379,40 @@ mod tests {
                 ..
             }))
         ));
+        let evidence = crate::git::GUARD_EVIDENCE.take();
+        assert!(
+            evidence.refused || evidence.pack_limit_error,
+            "fetch must hit the pack guard"
+        );
         assert_eq!(snapshot(), before);
         assert_eq!(
             fs::read_dir(temp.path()).expect("fixture parent").count(),
-            3
+            4
         );
         assert_eq!(
             rev_parse_commit(&cache, "refs/remotes/origin/main").expect("old commit"),
             Some(commit)
         );
 
+        // Simulate interruption after the live Git directory moved aside.
+        let backup = cache_backup(&cache);
+        fs::create_dir_all(backup.parent().expect("backup parent")).expect("recovery directory");
+        fs::rename(cache.join(".git"), &backup).expect("move live cache to recovery");
+        assert!(matches!(
+            sync_cache_repo_with_limit(&cache, repo, limit),
+            Err(PackageError::Git(GitError::TransferTooLarge {
+                limit: 4096,
+                ..
+            }))
+        ));
+        assert!(!backup.exists());
+        assert_eq!(snapshot(), before);
+
         sync_cache_repo_with_limit(&cache, repo, 192 * 1024).expect("fetch within budget");
+        assert!(
+            crate::git::GUARD_EVIDENCE.take().limited,
+            "successful fetch must use the pack guard"
+        );
         assert_eq!(
             rev_parse_commit(&cache, "refs/remotes/origin/main").expect("updated commit"),
             new_commit

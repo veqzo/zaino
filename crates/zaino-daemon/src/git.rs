@@ -16,6 +16,8 @@ mod transfer;
 #[cfg(windows)]
 mod windows_job;
 
+#[cfg(test)]
+pub(crate) use transfer::GUARD_EVIDENCE;
 pub(crate) use transfer::run_git_transfer;
 
 /// Default timeout for a single `git` subprocess invocation.

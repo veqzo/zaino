@@ -12,6 +12,20 @@ use super::{
     run_git_raw, run_git_raw_full,
 };
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct GuardEvidence {
+    pub(crate) limited: bool,
+    pub(crate) refused: bool,
+    pub(crate) pack_limit_error: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GUARD_EVIDENCE: std::cell::Cell<GuardEvidence> =
+        std::cell::Cell::new(GuardEvidence::default());
+}
+
 pub(super) struct TransferBudget {
     git: PathBuf,
     path: OsString,
@@ -39,6 +53,8 @@ pub(crate) fn run_git_transfer(
     objects: &Path,
     limit: u64,
 ) -> Result<GitOutput, GitError> {
+    #[cfg(test)]
+    GUARD_EVIDENCE.set(GuardEvidence::default());
     let args_display = format_git_args(args);
     let io_error = |source| GitError::Wait {
         args: args_display.clone(),
@@ -69,8 +85,32 @@ pub(crate) fn run_git_transfer(
         .map(|dir| dir.join(format!("git{}", env::consts::EXE_SUFFIX)))
         .find(|git| git.is_file())
         .ok_or_else(|| io_error(io::Error::new(io::ErrorKind::NotFound, "Git executable")))?;
-    let path = env::join_paths(std::iter::once(exec_path).chain(env::split_paths(&original_path)))
-        .map_err(|source| io_error(io::Error::other(source)))?;
+    let paths = std::iter::once(exec_path.clone())
+        .chain(env::split_paths(&original_path))
+        .filter(|dir| dir.is_absolute());
+    // A daemon launched from Windows can have System32's find ahead of Git's
+    // POSIX tools, and Git's usr/bin does not have to be on the inherited PATH.
+    #[cfg(windows)]
+    let paths = std::iter::once(
+        exec_path
+            .ancestors()
+            .chain(git.ancestors())
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("usr/bin"))
+            .find(|dir| {
+                ["find.exe", "od.exe", "awk.exe", "sh.exe"]
+                    .iter()
+                    .all(|tool| dir.join(tool).is_file())
+            })
+            .ok_or_else(|| {
+                io_error(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Git's usr/bin tools",
+                ))
+            })?,
+    )
+    .chain(paths);
+    let path = env::join_paths(paths).map_err(|source| io_error(io::Error::other(source)))?;
 
     let wrapper = tempfile::tempdir().map_err(io_error)?;
     let script = wrapper.path().join("git");
@@ -115,14 +155,19 @@ pub(crate) fn run_git_transfer(
         )));
     }
     let output = run_git_raw_full(cwd, args, DEFAULT_GIT_TIMEOUT, allow_file, None, limits)?;
-    if transfer.wrapper.join("refused").is_file()
-        || (!output.status.success()
-            && output
-                .stderr_lossy()
-                .lines()
-                .any(|line| line.starts_with("fatal: pack exceeds maximum allowed size (")))
-        || exceeds_limit()?
-    {
+    let refused = transfer.wrapper.join("refused").is_file();
+    let pack_limit_error = !output.status.success()
+        && output
+            .stderr_lossy()
+            .lines()
+            .any(|line| line.starts_with("fatal: pack exceeds maximum allowed size ("));
+    #[cfg(test)]
+    GUARD_EVIDENCE.set(GuardEvidence {
+        limited: transfer.wrapper.join("limited").is_file(),
+        refused,
+        pack_limit_error,
+    });
+    if refused || pack_limit_error || exceeds_limit()? {
         return Err(too_large());
     }
     Ok(output)

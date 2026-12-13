@@ -15,7 +15,7 @@ use crate::hooks::{
     render_powershell_call, wrap_powershell_encoded_command,
 };
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
-use crate::mcp::{McpJsonFormat, command_uses_vars, expand_mcp_entry, mcp_to_json};
+use crate::mcp::{McpJsonFormat, expand_mcp_entry, mcp_approval_template, mcp_to_json};
 use crate::plan::{
     CommandFilter, PlannedCommand, selects_hook, selects_mcp, selects_rule, selects_skill,
     serialize_json_pretty,
@@ -171,8 +171,8 @@ fn plan_mcp(
                     store_path: &server.store_path,
                     name: &server.name,
                     hook: None,
-                    value: &rendered,
-                    substituted: sub && command_uses_vars(&server.config),
+                    value: &mcp_approval_template(&server.config),
+                    substituted: false,
                 }) {
                     failed_servers.insert(server.name.clone(), server.store_path.clone());
                     continue;

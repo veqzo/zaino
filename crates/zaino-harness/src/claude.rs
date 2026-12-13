@@ -18,7 +18,8 @@ use crate::markdown::{
     evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter, rule_native_frontmatter,
 };
 use crate::mcp::{
-    McpJsonFormat, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry, mcp_to_json,
+    McpJsonFormat, collect_mcp_dotenv_only_vars, expand_collecting, expand_mcp_entry,
+    mcp_approval_template, mcp_to_json,
 };
 use crate::plan::{
     CommandFilter, PlannedCommand, selects_hook, selects_mcp, selects_routing, selects_rule,
@@ -202,7 +203,7 @@ fn plan_mcp(
                     store_path: &server.store_path,
                     name: &server.name,
                     hook: None,
-                    value: &rendered,
+                    value: &mcp_approval_template(&server.config),
                     substituted: false,
                 }) {
                     failed_servers.insert(server.name.clone(), server.store_path.clone());

@@ -22,6 +22,7 @@ pub use json_merge::{
     apply_standalone_json_carryover, clean_stale_json_sections,
 };
 pub use markdown::rule_native_frontmatter;
+pub use mcp::mcp_approval_template;
 pub use plan::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
     Harness, HarnessGenerationError, PlannedCommand, PlannedFile, TargetPlatform,

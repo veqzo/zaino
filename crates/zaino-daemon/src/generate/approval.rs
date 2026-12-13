@@ -7,10 +7,10 @@ use std::io::{self, ErrorKind};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zaino_config::{SecretMap, StateManifest, canonical_json_hash, sha256_hex};
+use zaino_config::{McpServerEntry, SecretMap, StateManifest, canonical_json_hash, sha256_hex};
 use zaino_harness::{
     FilePermissions, Harness, NativeTargetKind, PlannedCommand, classify_native_path,
-    native_scan_files,
+    mcp_approval_template, native_scan_files,
 };
 use zaino_protocol::{ConfigApproveResult, PendingApproval};
 
@@ -75,6 +75,26 @@ fn load(paths: &DaemonPaths) -> Result<Option<Record>, GenerateError> {
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|_| GenerateError::InvalidApprovals { path })
+}
+
+pub(crate) struct ApprovedCommands(BTreeSet<String>);
+
+impl ApprovedCommands {
+    pub(crate) fn read(paths: &DaemonPaths) -> Result<Self, GenerateError> {
+        Ok(Self(load(paths)?.unwrap_or_default().approved))
+    }
+
+    pub(crate) fn contains_mcp(&self, harness: Harness, server: &McpServerEntry) -> bool {
+        let candidate = PlannedCommand {
+            harness,
+            store_path: &server.store_path,
+            name: &server.name,
+            hook: None,
+            value: &mcp_approval_template(&server.config),
+            substituted: false,
+        };
+        self.0.contains(&NormalizedEntry::from(&candidate).id())
+    }
 }
 
 fn save(paths: &DaemonPaths, record: &Record) -> Result<(), GenerateError> {

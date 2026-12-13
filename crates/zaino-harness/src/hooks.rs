@@ -83,14 +83,14 @@ impl HookScriptSnapshot {
         ctx: &GenerationContext<'_>,
         destination: &Path,
     ) -> Result<Self, HarnessGenerationError> {
-        let source_root = ctx.store_root.as_path().join("hooks/scripts");
+        let source_root = ctx.store_root.as_path().join("hooks").join("scripts");
         let files = ctx
             .store
             .structured
             .hook_scripts
             .iter()
             .map(|name| {
-                let bytes = read_script(&source_root.join(name))?;
+                let bytes = read_script(&source_root.join(script_relative_path(name)))?;
                 Ok((name.clone(), (sha256_hex(&bytes), bytes)))
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
@@ -108,7 +108,7 @@ impl HookScriptSnapshot {
         self.files
             .into_iter()
             .filter(move |_| self.approved)
-            .map(move |(name, (_, bytes))| (self.root.join(name), bytes))
+            .map(move |(name, (_, bytes))| (self.root.join(script_relative_path(&name)), bytes))
     }
 }
 
@@ -117,6 +117,10 @@ fn read_script(path: &Path) -> Result<Vec<u8>, HarnessGenerationError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+fn script_relative_path(name: &str) -> PathBuf {
+    name.split('/').collect()
 }
 
 pub(crate) fn retain_approved_script(plan: &mut GenerationPlan, hash: Option<&str>) {
@@ -174,13 +178,14 @@ pub(crate) fn expand_hook_command(
                         });
                     };
                     script_hash = Some(hash.clone());
-                    tree.root.join(&spec.script)
+                    tree.root.join(script_relative_path(&spec.script))
                 } else {
                     let path = ctx
                         .store_root
                         .as_path()
-                        .join("hooks/scripts")
-                        .join(&spec.script);
+                        .join("hooks")
+                        .join("scripts")
+                        .join(script_relative_path(&spec.script));
                     script_hash = Some(sha256_hex(&read_script(&path)?));
                     path
                 };

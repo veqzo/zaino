@@ -9,7 +9,6 @@ use tokio::sync::oneshot;
 
 use crate::model::AddDialogPhase;
 use crate::model::packages::SkillPackagesViewModel;
-use crate::ui::text_input::{select_all, take_selection, text_from_key_down};
 use crate::ui::views::skill_packages::DialogField;
 
 use super::ZainoShell;
@@ -121,80 +120,30 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.skill_packages.add_dialog.is_none() {
-            return;
-        }
-        if select_all(
-            &event.keystroke,
-            self.package_field_focus(field),
-            window,
-            cx,
-        ) {
-            cx.stop_propagation();
+        if self.skill_packages.add_dialog.is_some() && event.keystroke.key == "tab" {
+            let target = match field {
+                DialogField::Repo => &self.packages_focus.dialog_ref,
+                DialogField::GitRef => &self.packages_focus.dialog_repo,
+            };
+            window.focus(target, cx);
             cx.notify();
-            return;
-        }
-
-        if event.keystroke.key == "backspace" {
-            if !self.clear_selected_package_field(field, cx) {
-                match field {
-                    DialogField::Repo => self.skill_packages.backspace_dialog_repo(),
-                    DialogField::GitRef => self.skill_packages.backspace_dialog_ref(),
-                }
-            }
-            cx.notify();
-            return;
-        }
-
-        if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
-            && !event.keystroke.modifiers.alt
-            && event.keystroke.key == "v"
-        {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.packages_insert_text(field, &text, cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if let Some(text) = text_from_key_down(&event.keystroke) {
-            self.packages_insert_text(field, text, cx);
         }
     }
 
-    pub(crate) fn packages_insert_text(
+    pub(crate) fn packages_set_text(
         &mut self,
         field: DialogField,
-        text: &str,
+        text: String,
         cx: &mut Context<Self>,
     ) {
-        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
-        if text.is_empty() {
-            return;
-        }
-        self.clear_selected_package_field(field, cx);
-        match field {
-            DialogField::Repo => self.skill_packages.append_dialog_repo(&text),
-            DialogField::GitRef => self.skill_packages.append_dialog_ref(&text),
-        }
+        self.skill_packages.set_dialog_field(
+            match field {
+                DialogField::Repo => |dialog| &mut dialog.repo,
+                DialogField::GitRef => |dialog| &mut dialog.git_ref,
+            },
+            text,
+        );
         cx.notify();
-    }
-
-    fn package_field_focus(&self, field: DialogField) -> &gpui::FocusHandle {
-        match field {
-            DialogField::Repo => &self.packages_focus.dialog_repo,
-            DialogField::GitRef => &self.packages_focus.dialog_ref,
-        }
-    }
-
-    fn clear_selected_package_field(&mut self, field: DialogField, cx: &mut Context<Self>) -> bool {
-        if !take_selection(self.package_field_focus(field), cx) {
-            return false;
-        }
-        self.skill_packages.clear_dialog_field(match field {
-            DialogField::Repo => |dialog| &mut dialog.repo,
-            DialogField::GitRef => |dialog| &mut dialog.git_ref,
-        });
-        true
     }
 
     pub(crate) fn packages_discover(&mut self, cx: &mut Context<Self>) {
@@ -526,9 +475,9 @@ mod tests {
 
         update(app, |shell, window, cx| {
             shell.packages_open_dialog(window, cx);
-            shell.packages_insert_text(
+            shell.packages_set_text(
                 DialogField::Repo,
-                "https://github.com/acme/plugins.git",
+                "https://github.com/acme/plugins.git".to_owned(),
                 cx,
             );
         });
@@ -559,7 +508,7 @@ mod tests {
         assert_state(app, true, true, "");
 
         update(app, |shell, _, cx| {
-            shell.packages_insert_text(DialogField::GitRef, "main", cx);
+            shell.packages_set_text(DialogField::GitRef, "main".to_owned(), cx);
         });
         assert_state(app, false, true, "main");
         let current = mock.hold_packages_discover();
@@ -589,7 +538,7 @@ mod tests {
         });
 
         update(app, |shell, _, cx| {
-            shell.packages_insert_text(DialogField::GitRef, "-", cx);
+            shell.packages_set_text(DialogField::GitRef, "-".to_owned(), cx);
         });
         app.run_until_parked();
         app.simulate_input(window.into(), "final");

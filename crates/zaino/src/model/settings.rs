@@ -637,27 +637,15 @@ impl SettingsViewModel {
         self.client.reduce_motion = reduce_motion;
     }
 
-    /// Appends text to a text field.
-    pub fn append_text(&mut self, field: SettingsField, text: &str) {
-        self.field_mut(field).push_str(text);
-    }
-
-    /// Removes the last character from a text field.
-    pub fn backspace(&mut self, field: SettingsField) {
-        self.field_mut(field).pop();
-    }
-
-    pub(crate) fn clear_text(&mut self, field: SettingsField) {
-        self.field_mut(field).clear();
-    }
-
-    fn field_mut(&mut self, field: SettingsField) -> &mut String {
-        match field {
+    /// Replaces the draft of a text field.
+    pub(crate) fn set_text(&mut self, field: SettingsField, text: String) {
+        let draft = match field {
             SettingsField::Machine => &mut self.machine,
             SettingsField::Remote => &mut self.remote,
             SettingsField::SearchRoot => &mut self.new_root,
             SettingsField::CustomTemplate => &mut self.client.custom_local_template,
-        }
+        };
+        *draft = text;
     }
 
     /// Returns the Machine name draft.
@@ -1036,8 +1024,7 @@ mod tests {
         let path = tmp.path().join(CLIENT_SETTINGS_FILE);
         let mut model = SettingsViewModel::new(ClientSettings::default());
         model.set_editor_preset(EditorPreset::Custom);
-        model.clear_text(super::SettingsField::CustomTemplate);
-        model.append_text(super::SettingsField::CustomTemplate, "first");
+        model.set_text(super::SettingsField::CustomTemplate, "first".to_owned());
         let first = model.client_settings().clone();
         let first_debounce = queue.next_debounce();
         let second_debounce = queue.next_debounce();
@@ -1051,7 +1038,10 @@ mod tests {
                 path: path.clone()
             }
         );
-        model.append_text(super::SettingsField::CustomTemplate, "-queued");
+        model.set_text(
+            super::SettingsField::CustomTemplate,
+            "first-queued".to_owned(),
+        );
         assert_eq!(queue.request(path.clone()), super::SaveStart::Queued);
         first.save_to_path(&path).expect("first write");
 
@@ -1064,7 +1054,10 @@ mod tests {
             }
         );
         let second = model.client_settings().clone();
-        model.append_text(super::SettingsField::CustomTemplate, "-final");
+        model.set_text(
+            super::SettingsField::CustomTemplate,
+            "first-queued-final".to_owned(),
+        );
         let final_debounce = queue.next_debounce();
         assert!(queue.is_current_debounce(final_debounce));
         assert_eq!(queue.finish(1), super::SaveFinish::Stale);
@@ -1082,7 +1075,10 @@ mod tests {
                 superseded: true
             }
         );
-        model.append_text(super::SettingsField::CustomTemplate, "-final");
+        model.set_text(
+            super::SettingsField::CustomTemplate,
+            "first-queued-final-final".to_owned(),
+        );
         assert_eq!(
             queue.finish(5),
             super::SaveFinish::Idle { superseded: false }

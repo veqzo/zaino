@@ -1,48 +1,261 @@
-//! Shared rendering and committed text input for single-line fields.
+//! Shared editing and rendering for the Client's single-line text fields.
 
-use std::{ops::Range, time::Duration};
+mod native;
 
-use gpui::{
-    Animation, AnimationExt as _, App, Bounds, ClickEvent, FocusHandle, Global, InputHandler,
-    IntoElement as _, Keystroke, ParentElement as _, Pixels, Point, Styled as _, Subscription,
-    UTF16Selection, WeakFocusHandle, Window, canvas, div, px,
+use std::{
+    cell::{OnceCell, RefCell},
+    ops::Range,
+    rc::Rc,
+    time::Duration,
 };
 
-use crate::theme::colors;
+use gpui::{
+    Animation, AnimationExt as _, App, Bounds, DispatchPhase, Div, FocusHandle, Global,
+    InteractiveElement as _, IntoElement as _, KeyDownEvent, Keystroke, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, ShapedLine, SharedString,
+    Stateful, Styled as _, Subscription, TextAlign, TextRun, TruncateFrom, WeakFocusHandle, Window,
+    canvas, div, fill, point, px,
+};
+use unicode_segmentation::UnicodeSegmentation as _;
+
+use crate::{theme::colors, ui::KeyboardControl as _};
 
 #[derive(Default)]
-struct FieldSelection {
-    focused: Option<WeakFocusHandle>,
-    blur: Option<Subscription>,
+struct FocusedField(Option<ActiveField>);
+
+impl Global for FocusedField {}
+
+struct ActiveField {
+    focus: WeakFocusHandle,
+    editor: Rc<RefCell<Editor>>,
+    _blur: Subscription,
 }
 
-impl Global for FieldSelection {}
+#[derive(Clone, Copy)]
+struct Selection {
+    anchor: usize,
+    head: usize,
+}
 
-pub(crate) fn focus_field(
-    event: &ClickEvent,
-    focus: &FocusHandle,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    window.focus(focus, cx);
-    if event.click_count() >= 2 {
-        select_field(focus, window, cx);
-    } else {
-        take_selection(focus, cx);
+impl Selection {
+    fn caret(head: usize) -> Self {
+        Self { anchor: head, head }
+    }
+
+    fn range(self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
     }
 }
 
-pub(crate) fn select_all(
-    keystroke: &Keystroke,
-    focus: &FocusHandle,
-    window: &mut Window,
-    cx: &mut App,
-) -> bool {
-    if !is_select_all(keystroke) {
-        return false;
+struct Editor {
+    committed: String,
+    text: String,
+    selection: Selection,
+    composition: Option<Composition>,
+    dragging: bool,
+    scroll: Pixels,
+}
+
+struct Composition {
+    range: Range<usize>,
+    previous_selection: Selection,
+}
+
+impl Editor {
+    fn new(text: &str) -> Self {
+        Self {
+            committed: text.to_owned(),
+            text: text.to_owned(),
+            selection: Selection::caret(text.len()),
+            composition: None,
+            dragging: false,
+            scroll: px(0.0),
+        }
     }
-    select_field(focus, window, cx);
-    true
+
+    fn previous(&self, index: usize) -> usize {
+        self.text
+            .grapheme_indices(true)
+            .rev()
+            .find(|&(boundary, _)| boundary < index)
+            .map_or(0, |(boundary, _)| boundary)
+    }
+
+    fn next(&self, index: usize) -> usize {
+        self.text
+            .grapheme_indices(true)
+            .find(|&(boundary, _)| boundary > index)
+            .map_or(self.text.len(), |(boundary, _)| boundary)
+    }
+
+    fn replace(&mut self, range: Range<usize>, text: &str) {
+        self.selection = Selection::caret(range.start + text.len());
+        self.text.replace_range(range, text);
+    }
+
+    fn replacement_range(&self) -> Range<usize> {
+        self.composition.as_ref().map_or_else(
+            || self.selection.range(),
+            |composition| composition.range.clone(),
+        )
+    }
+
+    fn cancel_composition(&mut self) {
+        if let Some(composition) = self.composition.take() {
+            self.text.clone_from(&self.committed);
+            self.selection = composition.previous_selection;
+        }
+    }
+}
+
+type Change = dyn Fn(&str, &mut Window, &mut App);
+
+#[derive(Clone)]
+struct Field {
+    focus: FocusHandle,
+    editor: Rc<RefCell<Editor>>,
+    change: Rc<Change>,
+}
+
+impl Field {
+    fn activate(&self, window: &mut Window, cx: &mut App) {
+        let focused = cx.default_global::<FocusedField>();
+        if focused
+            .0
+            .as_ref()
+            .is_some_and(|active| active.focus == self.focus)
+        {
+            return;
+        }
+        let blur = window.on_focus_out(&self.focus, cx, |event, _, cx| {
+            let focused = cx.default_global::<FocusedField>();
+            if focused
+                .0
+                .as_ref()
+                .is_some_and(|active| active.focus == event.blurred)
+            {
+                focused.0 = None;
+            }
+        });
+        cx.default_global::<FocusedField>().0 = Some(ActiveField {
+            focus: self.focus.downgrade(),
+            editor: self.editor.clone(),
+            _blur: blur,
+        });
+    }
+
+    fn selection_changed(&self, window: &mut Window) {
+        window.notify_text_selection_changed(&self.focus);
+        window.refresh();
+    }
+
+    fn commit(&self, window: &mut Window, cx: &mut App) {
+        let change = {
+            let mut editor = self.editor.borrow_mut();
+            editor.composition = None;
+            let Editor {
+                text, committed, ..
+            } = &mut *editor;
+            (text != committed).then(|| {
+                committed.clone_from(text);
+                text.clone()
+            })
+        };
+        if let Some(text) = change {
+            (self.change)(&text, window, cx);
+        }
+        window.notify_text_input_changed(&self.focus);
+        window.refresh();
+    }
+
+    fn insert(&self, text: &str, window: &mut Window, cx: &mut App) {
+        let text = single_line(text);
+        if !text.is_empty() {
+            let mut editor = self.editor.borrow_mut();
+            let range = editor.replacement_range();
+            editor.replace(range, &text);
+            drop(editor);
+            self.commit(window, cx);
+        }
+    }
+
+    fn key_down(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+        let key = &event.keystroke;
+        let modifiers = key.modifiers;
+        let mut editor = self.editor.borrow_mut();
+        let selection = editor.selection;
+        let range = selection.range();
+
+        if is_select_all(key) {
+            editor.selection = Selection {
+                anchor: 0,
+                head: editor.text.len(),
+            };
+        } else if key.key == "v" && (modifiers.control || modifiers.platform) && !modifiers.alt {
+            drop(editor);
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.insert(&text, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        } else if let Some(text) = text_from_key_down(key) {
+            drop(editor);
+            self.insert(text, window, cx);
+            cx.stop_propagation();
+            return;
+        } else {
+            if modifiers.control
+                || modifiers.platform
+                || modifiers.alt
+                || editor.composition.is_some()
+            {
+                return;
+            }
+            let head = match key.key.as_str() {
+                "left" => {
+                    if modifiers.shift || range.is_empty() {
+                        editor.previous(selection.head)
+                    } else {
+                        range.start
+                    }
+                }
+                "right" => {
+                    if modifiers.shift || range.is_empty() {
+                        editor.next(selection.head)
+                    } else {
+                        range.end
+                    }
+                }
+                "home" => 0,
+                "end" => editor.text.len(),
+                "backspace" | "delete" => {
+                    let range = match (range.is_empty(), key.key.as_str()) {
+                        (true, "backspace") => editor.previous(range.start)..range.end,
+                        (true, _) => range.start..editor.next(range.end),
+                        (false, _) => range,
+                    };
+                    editor.replace(range, "");
+                    drop(editor);
+                    self.commit(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => return,
+            };
+            editor.selection = if modifiers.shift {
+                Selection { head, ..selection }
+            } else {
+                Selection::caret(head)
+            };
+        }
+        drop(editor);
+        self.selection_changed(window);
+        cx.stop_propagation();
+    }
+}
+
+fn single_line(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
 }
 
 fn is_select_all(keystroke: &Keystroke) -> bool {
@@ -55,103 +268,69 @@ fn is_select_all(keystroke: &Keystroke) -> bool {
     keystroke.key == "a" && primary && !modifiers.alt && !modifiers.shift
 }
 
-fn select_field(focus: &FocusHandle, window: &mut Window, cx: &mut App) {
-    let blur = window.on_focus_out(focus, cx, |event, _, cx| {
-        let selection = cx.default_global::<FieldSelection>();
-        if selection.focused.as_ref() == Some(&event.blurred) {
-            selection.focused = None;
-        }
-    });
-    let selection = cx.default_global::<FieldSelection>();
-    selection.focused = Some(focus.downgrade());
-    selection.blur = Some(blur);
-}
-
-fn is_selected(focus: &FocusHandle, cx: &App) -> bool {
-    cx.try_global::<FieldSelection>()
-        .and_then(|selection| selection.focused.as_ref())
-        .is_some_and(|selected| selected == focus)
-}
-
-pub(crate) fn take_selection(focus: &FocusHandle, cx: &mut App) -> bool {
-    if !is_selected(focus, cx) {
-        return false;
-    }
-    *cx.default_global::<FieldSelection>() = FieldSelection::default();
-    true
-}
-
-pub(crate) fn text_from_key_down(keystroke: &Keystroke) -> Option<&str> {
-    // Both hardware keys and Unicode packet input produce WM_CHAR on Windows.
-    // Reading KeyDown as well would insert hardware keystrokes twice.
+fn text_from_key_down(keystroke: &Keystroke) -> Option<&str> {
+    // Windows delivers both hardware keys and Unicode packet input through WM_CHAR.
     if cfg!(windows) || !is_text_keystroke(keystroke) {
         return None;
     }
     keystroke.key_char.as_deref()
 }
 
-/// Returns `true` when a keystroke should insert a character.
-///
-/// `Ctrl`/`Alt` combinations are accepted when they produce a character because `AltGr`
-/// arrives as `Ctrl+Alt` on Windows and `Option` characters carry `Alt` on macOS.
-/// `Command`/`Platform` shortcuts and plain `Ctrl` shortcuts are rejected.
-pub(crate) fn is_text_keystroke(keystroke: &Keystroke) -> bool {
-    keystroke.key_char.is_some()
+/// `AltGr` and Option can produce printable text with shortcut modifiers held.
+fn is_text_keystroke(keystroke: &Keystroke) -> bool {
+    keystroke
+        .key_char
+        .as_ref()
+        .is_some_and(|text| text.chars().any(|ch| !ch.is_control()))
         && !keystroke.modifiers.platform
         && (!keystroke.modifiers.control || keystroke.modifiers.alt)
 }
 
-pub(crate) fn field_content(
+pub(crate) fn text_field(
+    element: Stateful<Div>,
     value: &str,
     placeholder: &str,
     focus: &FocusHandle,
     window: &Window,
     cx: &App,
-    insert: impl Fn(&str, &mut Window, &mut App) + 'static,
-) -> impl gpui::IntoElement {
+    change: impl Fn(&str, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let focused = focus.is_focused(window);
-    let empty = value.is_empty();
-    let selected = focused && !empty && is_selected(focus, cx);
-    let text = if empty { placeholder } else { value };
-    let text_color = if empty {
-        colors::TEXT_MUTED
-    } else {
-        colors::TEXT
-    };
-    let mut row = div()
-        .relative()
-        .flex()
-        .min_w(px(0.0))
-        .items_center()
-        .gap(px(2.0));
-
-    if focused && cfg!(windows) {
-        let focus = focus.clone();
-        row = row.child(
-            canvas(
-                |_, _, _| (),
-                move |_, (), window, cx| {
-                    window.handle_input(
-                        &focus,
-                        CommittedText {
-                            focus: focus.clone(),
-                            insert,
-                        },
-                        cx,
-                    );
-                },
-            )
-            .absolute()
-            .size_full(),
+    let editor = cx
+        .try_global::<FocusedField>()
+        .and_then(|active| active.0.as_ref())
+        .filter(|active| focused && active.focus == *focus)
+        .map_or_else(
+            || Rc::new(RefCell::new(Editor::new(value))),
+            |active| active.editor.clone(),
         );
+    if editor.borrow().committed != value {
+        *editor.borrow_mut() = Editor::new(value);
     }
-
-    let caret = (focused && !selected && window.is_window_active()).then(|| {
-        let caret = div()
-            .w(px(1.0))
-            .h(px(14.0))
-            .flex_shrink_0()
-            .bg(colors::TEXT.to_hsla());
+    let field = Field {
+        focus: focus.clone(),
+        editor,
+        change: Rc::new(change),
+    };
+    let layout = Rc::new(OnceCell::<Rc<FieldLayout>>::new());
+    let click_field = field.clone();
+    let click_layout = layout.clone();
+    let key_field = field.clone();
+    let paint_editor = field.editor.clone();
+    let placeholder = placeholder.to_owned();
+    let caret = (focused && window.is_window_active()).then(|| {
+        let layout = layout.clone();
+        let editor = field.editor.clone();
+        let caret = canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                if let Some(layout) = layout.get() {
+                    layout.paint_caret(editor.borrow().selection, window);
+                }
+            },
+        )
+        .size_full();
+        let caret = div().absolute().top_0().left_0().size_full().child(caret);
         if cx.reduce_motion() {
             caret.into_any_element()
         } else {
@@ -164,101 +343,243 @@ pub(crate) fn field_content(
                 .into_any_element()
         }
     });
-    let text = div()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_ellipsis_start()
-        .text_color(text_color.to_hsla())
-        .bg(if selected {
-            colors::ACCENT_BORDER.to_hsla()
-        } else {
-            gpui::transparent_black()
+    let text = canvas(
+        move |bounds, window, _| {
+            layout
+                .get_or_init(|| {
+                    Rc::new(FieldLayout::shape(
+                        &mut paint_editor.borrow_mut(),
+                        placeholder,
+                        focused,
+                        bounds,
+                        window,
+                    ))
+                })
+                .clone()
+        },
+        move |_, layout, window, cx| {
+            layout.paint(&field.editor.borrow(), focused, window, cx);
+            if focused {
+                field.activate(window, cx);
+                window.handle_input(
+                    &field.focus,
+                    native::NativeInput {
+                        field: field.clone(),
+                        layout: layout.clone(),
+                    },
+                    cx,
+                );
+            }
+            track_drag(field, layout, window);
+        },
+    )
+    .size_full();
+
+    element
+        .keyboard_control()
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            let Some(layout) = click_layout.get() else {
+                return;
+            };
+            window.focus(&click_field.focus, cx);
+            click_field.activate(window, cx);
+            let mut editor = click_field.editor.borrow_mut();
+            if event.click_count >= 2 {
+                editor.selection = Selection {
+                    anchor: 0,
+                    head: editor.text.len(),
+                };
+            } else {
+                editor.selection = Selection::caret(layout.index_at(event.position.x));
+            }
+            editor.dragging = event.click_count == 1;
+            drop(editor);
+            click_field.selection_changed(window);
         })
-        .child(text.to_owned());
-    if empty {
-        row.children(caret).child(text)
-    } else {
-        row.child(text).children(caret)
-    }
+        .on_key_down(move |event, window, cx| key_field.key_down(event, window, cx))
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(16.0))
+                .overflow_hidden()
+                .child(text)
+                .children(caret),
+        )
 }
 
-// These append-only fields receive committed Windows text through WM_CHAR.
-// They do not expose selection or an editable composition buffer to the IME.
-struct CommittedText<F> {
-    focus: FocusHandle,
-    insert: F,
+struct FieldLayout {
+    line: ShapedLine,
+    origin: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    empty: bool,
+    truncated_prefix: Option<usize>,
 }
 
-impl<F: Fn(&str, &mut Window, &mut App) + 'static> InputHandler for CommittedText<F> {
-    fn replace_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
+impl FieldLayout {
+    fn shape(
+        editor: &mut Editor,
+        placeholder: String,
+        focused: bool,
+        bounds: Bounds<Pixels>,
         window: &mut Window,
-        cx: &mut App,
-    ) {
-        if range.is_none() && self.focus.is_focused(window) {
-            (self.insert)(text, window, cx);
+    ) -> Self {
+        let style = window.text_style();
+        let empty = editor.text.is_empty();
+        let display = SharedString::from(if empty {
+            placeholder
+        } else {
+            // Loaded values can contain line breaks. Display spaces at the same byte offsets.
+            editor.text.replace(['\r', '\n'], " ")
+        });
+        let length = display.len();
+        let run = TextRun {
+            len: length,
+            font: style.font(),
+            color: if empty {
+                colors::TEXT_MUTED
+            } else {
+                colors::TEXT
+            }
+            .to_hsla(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let runs = [run];
+        let text_system = window.text_system();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let width = (bounds.size.width - px(1.0)).max(px(0.0));
+        let (display, runs) = if focused {
+            (display, std::borrow::Cow::Borrowed(runs.as_slice()))
+        } else {
+            text_system
+                .line_wrapper(style.font(), font_size)
+                .truncate_line(display, width, "…", &runs, TruncateFrom::Start)
+        };
+        let truncated_prefix = (!empty && matches!(&runs, std::borrow::Cow::Owned(_)))
+            .then(|| length + "…".len() - display.len());
+        let line = text_system.shape_line(display, font_size, &runs, None);
+        let head_x = line.x_for_index(editor.selection.head);
+        editor.scroll = if focused && !empty {
+            editor
+                .scroll
+                .clamp(head_x - width, head_x)
+                .clamp(px(0.0), (line.width() - width).max(px(0.0)))
+        } else {
+            px(0.0)
+        };
+        let origin = point(bounds.left() - editor.scroll, bounds.top());
+        Self {
+            line,
+            origin,
+            bounds,
+            empty,
+            truncated_prefix,
         }
     }
 
-    fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
-        false
+    fn index_at(&self, x: Pixels) -> usize {
+        if self.empty {
+            0
+        } else {
+            let index = self.line.closest_index_for_x(x - self.origin.x);
+            self.truncated_prefix
+                .map_or(index, |prefix| prefix + index.saturating_sub("…".len()))
+        }
     }
 
-    fn selected_text_range(
-        &mut self,
-        _: bool,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Option<UTF16Selection> {
-        None
+    fn shows(&self, text: &str) -> bool {
+        if self.empty {
+            return text.is_empty();
+        }
+        self.truncated_prefix.is_none()
+            && self
+                .line
+                .text
+                .bytes()
+                .eq(text.bytes().map(|byte| match byte {
+                    b'\r' | b'\n' => b' ',
+                    _ => byte,
+                }))
     }
 
-    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
-        None
+    fn range_bounds(&self, range: Range<usize>) -> Bounds<Pixels> {
+        let left = self.origin.x + self.line.x_for_index(range.start);
+        let right = self.origin.x + self.line.x_for_index(range.end);
+        Bounds::from_corners(
+            point(left.min(right), self.bounds.top()),
+            point(left.max(right), self.bounds.bottom()),
+        )
     }
 
-    fn text_for_range(
-        &mut self,
-        _: Range<usize>,
-        _: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Option<String> {
-        None
+    fn paint(&self, editor: &Editor, focused: bool, window: &mut Window, cx: &mut App) {
+        let selection = editor.selection.range();
+        let show_selection = focused && !selection.is_empty();
+        if show_selection {
+            window.paint_quad(fill(
+                self.range_bounds(selection),
+                colors::ACCENT_BORDER.to_hsla(),
+            ));
+        }
+        if let Err(error) = self.line.paint(
+            self.origin,
+            self.bounds.size.height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        ) {
+            tracing::debug!(%error, "failed to paint text field");
+        }
+        if let Some(composition) = &editor.composition {
+            let mut underline = self.range_bounds(composition.range.clone());
+            underline.origin.y = underline.bottom() - px(1.0);
+            underline.size.height = px(1.0);
+            window.paint_quad(fill(underline, colors::TEXT.to_hsla()));
+        }
     }
 
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        _: Option<Range<usize>>,
-        _: &str,
-        _: Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut App,
-    ) {
+    fn paint_caret(&self, selection: Selection, window: &mut Window) {
+        if selection.anchor == selection.head {
+            let mut caret = self.range_bounds(selection.range());
+            caret.origin.y += px(1.0);
+            caret.size.width = px(1.0);
+            caret.size.height -= px(2.0);
+            window.paint_quad(fill(caret, colors::TEXT.to_hsla()));
+        }
     }
+}
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
-
-    fn bounds_for_range(
-        &mut self,
-        _: Range<usize>,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Option<Bounds<Pixels>> {
-        None
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        _: Point<Pixels>,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Option<usize> {
-        None
-    }
+fn track_drag(field: Field, layout: Rc<FieldLayout>, window: &mut Window) {
+    let release = field.editor.clone();
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+            release.borrow_mut().dragging = false;
+        }
+    });
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+        if phase != DispatchPhase::Capture || !field.focus.is_focused(window) {
+            return;
+        }
+        let mut editor = field.editor.borrow_mut();
+        if event.pressed_button != Some(MouseButton::Left) {
+            editor.dragging = false;
+        } else if editor.dragging {
+            let head = if event.position.x < layout.bounds.left() {
+                0
+            } else if event.position.x > layout.bounds.right() {
+                editor.text.len()
+            } else {
+                layout.index_at(event.position.x)
+            };
+            if head != editor.selection.head {
+                editor.selection.head = head;
+                drop(editor);
+                field.selection_changed(window);
+            }
+        }
+    });
 }
 
 #[cfg(test)]

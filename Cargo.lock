@@ -6662,6 +6662,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "win32job",
  "zaino",
  "zaino-protocol",

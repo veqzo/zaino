@@ -447,17 +447,9 @@ fn text_field(
     cx: &mut Context<SettingsPage>,
 ) -> impl IntoElement {
     let focus = focus.handle(field);
-    let handle = focus.clone();
-    let content = crate::ui::text_input::field_content(
-        value,
-        placeholder,
-        focus,
-        window,
-        cx,
-        cx.listener(move |view, text: &str, _, cx| view.insert_text(field, text, cx)),
-    );
-    div()
+    let input = div()
         .id(id)
+        .debug_selector(|| id.to_owned())
         .track_focus(focus)
         .flex_1()
         .px(px(10.0))
@@ -467,11 +459,15 @@ fn text_field(
         .border_color(colors::BORDER.to_hsla())
         .bg(colors::BG_INPUT.to_hsla())
         .text_size(px(12.0))
-        .cursor_text()
-        .keyboard_control()
-        .on_click(cx.listener(move |_this, event, window, cx| {
-            crate::ui::text_input::focus_field(event, &handle, window, cx);
-            cx.notify();
-        }))
-        .child(content)
+        .min_w(px(0.0))
+        .cursor_text();
+    crate::ui::text_input::text_field(
+        input,
+        value,
+        placeholder,
+        focus,
+        window,
+        cx,
+        cx.listener(move |view, text: &str, _, cx| view.set_text(field, text.to_owned(), cx)),
+    )
 }

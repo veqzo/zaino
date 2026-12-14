@@ -20,6 +20,7 @@ Review scope is limited to this file, accepted ADRs, and the ticket's contract. 
 ## Rust conventions
 
 - Keep module trees shallow and library facades small. Default to `pub(crate)` and keep internal enums exhaustive. Document public crate items and explain non-obvious invariants and OS or Harness behavior. Record architectural decisions in `ARCHITECTURE.md` or `docs/adr/`.
+- Put Harness-specific code only in that Harness's adapter, so a new Harness is one enum variant plus one adapter module ([ADR 0004](docs/adr/0004-one-adapter-per-harness.md)). Read the ADR before you add a Harness branch or an adapter slot.
 - Use `thiserror` for library domain errors and `anyhow::Result` at application boundaries. Use newtypes and enums for distinct domain values. Prefer owned types unless zero-copy is required.
 - Group integration suites under one `tests/integration/main.rs` per crate. Exercise filesystem and Git behavior with real temporary directories and bare repositories.
 - Offload blocking I/O, subprocess calls, and Markdown or YAML parsing from the GPUI thread. Cache parsed files by content hash. Request frames only during active animation and honor Reduce motion.

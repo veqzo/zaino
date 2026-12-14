@@ -225,6 +225,11 @@ pub enum PackageError {
         "repository URL must not contain embedded credentials (user:pass@); configure a git credential helper instead"
     )]
     EmbeddedRepoCredentials,
+    /// Repository path is a UNC share, which Git cannot use as a package source here.
+    #[error(
+        "UNC paths are not supported as package repositories; map a drive letter or use a local clone path or an ssh/https URL"
+    )]
+    UncRepo,
     /// Upstream repository tree contained an unsafe or traversal path.
     #[error("unsafe path `{path}` in upstream repository")]
     UnsafeTreePath {

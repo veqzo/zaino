@@ -1,5 +1,6 @@
 //! Agent config Effective mode view (`DESIGN.md` §14).
 
+use crate::ui::KeyboardControl as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -78,7 +79,7 @@ impl EffectiveConfigView {
             model: EffectiveModel::new(),
             client: None,
             notify_client: None,
-            dir_focus: cx.focus_handle(),
+            dir_focus: cx.focus_handle().tab_stop(true),
             role_open: false,
             editor_template: String::new(),
             count_tween: Tween::settled(0.0, Duration::from_millis(260), reduce_motion),
@@ -536,7 +537,6 @@ impl EffectiveConfigView {
     }
 
     fn render_directory_field(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let focused = self.dir_focus.is_focused(window);
         let input = field_content(
             self.model.dir(),
             "Pick a directory…",
@@ -556,15 +556,12 @@ impl EffectiveConfigView {
             .items_center()
             .rounded(px(9.0))
             .border_1()
-            .border_color(if focused {
-                colors::ACCENT.to_hsla()
-            } else {
-                colors::BORDER.to_hsla()
-            })
+            .border_color(colors::BORDER.to_hsla())
             .bg(colors::BG_INPUT.to_hsla())
             .font_family(self.fonts.mono.clone())
             .text_size(px(12.0))
             .cursor_text()
+            .keyboard_control()
             .on_click(cx.listener(|view, event, window, cx| {
                 focus_field(event, &view.dir_focus, window, cx);
                 view.model.open_suggestions();
@@ -618,6 +615,7 @@ impl EffectiveConfigView {
                         colors::TRANSPARENT.to_hsla()
                     })
                     .cursor_pointer()
+                    .keyboard_control()
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.model.set_dir(path.clone());
                         view.model.close_suggestions();
@@ -681,6 +679,7 @@ impl EffectiveConfigView {
                     colors::TEXT_3.to_hsla()
                 })
                 .cursor_pointer()
+                .keyboard_control()
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.select_harness(harness, cx);
                 }))
@@ -741,6 +740,7 @@ impl EffectiveConfigView {
                 .text_color(colors::TEXT_2.to_hsla())
                 .cursor_pointer()
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .keyboard_control()
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.role_open = !view.role_open;
                     cx.notify();
@@ -903,6 +903,7 @@ impl EffectiveConfigView {
                         .gap(px(8.0))
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .keyboard_control()
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.model.set_dir(path.clone());
                             view.compute(cx);
@@ -1029,6 +1030,7 @@ impl EffectiveConfigView {
                     .text_color(colors::PRIMARY_FG.to_hsla())
                     .cursor_pointer()
                     .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                    .keyboard_control()
                     .on_click(cx.listener(|view, _, _, cx| view.confirm_overwrite_import(cx)))
                     .child(action),
             )
@@ -1042,6 +1044,7 @@ impl EffectiveConfigView {
                     .text_color(colors::TEXT_3.to_hsla())
                     .cursor_pointer()
                     .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                    .keyboard_control()
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.model.cancel_pending_import();
                         cx.notify();
@@ -1183,7 +1186,7 @@ impl EffectiveConfigView {
         if let Some(action) = action.clone()
             && matches!(&action, RowAction::OpenInFiles { .. })
         {
-            row_element = row_element.cursor_pointer().on_click(
+            row_element = row_element.cursor_pointer().keyboard_control().on_click(
                 cx.listener(move |view, _, _, cx| view.on_row_action(action.clone(), cx)),
             );
         }
@@ -1257,6 +1260,7 @@ impl EffectiveConfigView {
                         .group_hover(group_name.clone(), |style| style.opacity(1.0))
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_SELECTED.to_hsla()))
+                        .keyboard_control()
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.on_row_action(action.clone(), cx);
                         }));
@@ -1425,6 +1429,7 @@ fn role_item(
             colors::TEXT_2.to_hsla()
         })
         .cursor_pointer()
+        .keyboard_control()
         .on_click(on_click)
         .child(label.to_owned());
     if let Some(suffix) = suffix {
@@ -1522,6 +1527,7 @@ fn centered_message(
                 .text_color(colors::TEXT_2.to_hsla())
                 .cursor_pointer()
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .keyboard_control()
                 .on_click(retry)
                 .child("Retry"),
         );

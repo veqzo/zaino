@@ -9,6 +9,8 @@ use zaino_daemon::{
     ENV_STORE_DIR, RebaseConflictError,
 };
 
+mod claude_settings;
+
 fn daemon_cmd(tmp: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
     cmd.env_remove(ENV_HOME)
@@ -284,6 +286,90 @@ fn sync_requires_local_approval_for_a_pushed_hook_change() -> anyhow::Result<()>
     assert!(!stderr_text(&generated).contains("Pending approval"));
     assert!(fs::read_to_string(&settings)?.contains("changed-hook"));
     assert!(!stderr_text(&run(&beta, &["sync"])?).contains("Pending approval"));
+    Ok(())
+}
+
+#[test]
+fn sync_requires_local_approval_for_pushed_claude_settings() -> anyhow::Result<()> {
+    let remote = TempDir::new()?;
+    let bare = remote.path().join("store.git");
+    init_bare_remote(&bare);
+    let alpha = TempDir::new()?;
+    let beta = TempDir::new()?;
+    for (home, name) in [(&alpha, "alpha"), (&beta, "beta")] {
+        let init = daemon_cmd(home)
+            .args(["init", "--machine", name, "--remote"])
+            .arg(&bare)
+            .output()?;
+        assert!(init.status.success(), "{}", stderr_text(&init));
+    }
+
+    let settings = beta.path().join(".claude/settings.json");
+    fs::create_dir_all(
+        settings
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("settings parent"))?,
+    )?;
+    fs::write(&settings, r#"{"foreign":true}"#)?;
+    let run = |home, args: &[&str]| -> anyhow::Result<Output> {
+        let output = daemon_cmd(home).args(args).output()?;
+        assert!(output.status.success(), "{}", stderr_text(&output));
+        Ok(output)
+    };
+    write_store_file(
+        &alpha.path().join(".zaino"),
+        "settings.toml",
+        br#"[claude]
+spinnerTipsEnabled = false
+statusLine = { type = "command", command = "echo fixture-status" }
+apiKeyHelper = "echo fixture-api"
+awsAuthRefresh = "echo fixture-aws"
+otelHeadersHelper = "echo fixture-otel"
+futureSetting = { nested = [{ command = "echo fixture-future" }] }
+
+[claude.env]
+NODE_OPTIONS = "--require=./fixture.js"
+"#,
+    );
+    run(&alpha, &["sync"])?;
+    let pending = stderr_text(&run(&beta, &["sync"])?);
+    assert_eq!(pending.matches("Pending approval ").count(), 6, "{pending}");
+    for command in ["status", "api", "aws", "otel", "future"] {
+        assert!(
+            pending.contains(&format!("echo fixture-{command}")),
+            "{pending}"
+        );
+    }
+    assert!(pending.contains("NODE_OPTIONS"), "{pending}");
+    assert!(!pending.contains("--require"), "{pending}");
+    let blocked: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    assert_eq!(
+        blocked,
+        serde_json::json!({"foreign":true, "spinnerTipsEnabled":false})
+    );
+
+    run(&beta, &["approve", "--all"])?;
+    assert!(!stderr_text(&run(&beta, &["sync"])?).contains("Pending approval"));
+    let approved: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    assert_eq!(approved["statusLine"]["command"], "echo fixture-status");
+    assert_eq!(approved["apiKeyHelper"], "echo fixture-api");
+    assert_eq!(approved["awsAuthRefresh"], "echo fixture-aws");
+    assert_eq!(approved["otelHeadersHelper"], "echo fixture-otel");
+    assert_eq!(
+        approved["futureSetting"]["nested"][0]["command"],
+        "echo fixture-future"
+    );
+    assert_eq!(approved["env"]["NODE_OPTIONS"], "--require=./fixture.js");
+    assert_eq!(approved["foreign"], true);
+
+    let store_settings = alpha.path().join(".zaino/settings.toml");
+    let changed = fs::read_to_string(&store_settings)?.replace("fixture.js", "changed.js");
+    fs::write(store_settings, changed)?;
+    run(&alpha, &["sync"])?;
+    let pending = stderr_text(&run(&beta, &["sync"])?);
+    assert_eq!(pending.matches("Pending approval ").count(), 1, "{pending}");
+    let retained: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    assert_eq!(retained, approved);
     Ok(())
 }
 

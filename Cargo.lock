@@ -6843,6 +6843,7 @@ dependencies = [
  "getrandom 0.4.4",
  "gpui-pre",
  "gpui-pre-platform",
+ "nix",
  "process-wrap",
  "pulldown-cmark",
  "serde",

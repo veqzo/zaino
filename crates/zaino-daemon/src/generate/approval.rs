@@ -7,14 +7,15 @@ use std::io::{self, ErrorKind};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zaino_config::{SecretMap, StateManifest, canonical_json_hash, sha256_hex};
+use zaino_config::{McpServerEntry, SecretMap, StateManifest, canonical_json_hash, sha256_hex};
 use zaino_harness::{
-    FilePermissions, Harness, NativeTargetKind, PlannedCommand, classify_native_path,
-    native_scan_files,
+    CommandKind, FilePermissions, Harness, NativeTargetKind, PlannedCommand, classify_native_path,
+    claude_setting_requires_approval, mcp_approval_template, native_scan_files,
 };
 use zaino_protocol::{ConfigApproveResult, PendingApproval};
 
-use crate::paths::{DaemonPaths, create_private_dir_all};
+use crate::lock_file::open_lock_file;
+use crate::paths::DaemonPaths;
 
 use super::atomic_write::write_bytes_atomic_nofollow;
 use super::{GenerateError, read_optional_bytes};
@@ -32,18 +33,10 @@ fn record_path(paths: &DaemonPaths) -> std::path::PathBuf {
 
 fn lock_record(paths: &DaemonPaths) -> Result<File, GenerateError> {
     let path = paths.data_dir().join("command-approvals.lock");
-    let file = create_private_dir_all(paths.data_dir())
-        .and_then(|()| {
-            File::options()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-        })
-        .map_err(|source| GenerateError::ApprovalIo {
-            path: path.clone(),
-            source,
-        })?;
+    let file = open_lock_file(&path).map_err(|source| GenerateError::ApprovalIo {
+        path: path.clone(),
+        source,
+    })?;
     // Keep the lock file in place so every process locks the same file.
     file.try_lock().map_err(|error| GenerateError::ApprovalIo {
         path,
@@ -75,6 +68,25 @@ fn load(paths: &DaemonPaths) -> Result<Option<Record>, GenerateError> {
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|_| GenerateError::InvalidApprovals { path })
+}
+
+pub(crate) struct ApprovedCommands(BTreeSet<String>);
+
+impl ApprovedCommands {
+    pub(crate) fn read(paths: &DaemonPaths) -> Result<Self, GenerateError> {
+        Ok(Self(load(paths)?.unwrap_or_default().approved))
+    }
+
+    pub(crate) fn contains_mcp(&self, harness: Harness, server: &McpServerEntry) -> bool {
+        let candidate = PlannedCommand {
+            harness,
+            store_path: &server.store_path,
+            name: &server.name,
+            kind: CommandKind::McpServer,
+            value: &mcp_approval_template(&server.config),
+        };
+        self.0.contains(&NormalizedEntry::from(&candidate).id())
+    }
 }
 
 fn save(paths: &DaemonPaths, record: &Record) -> Result<(), GenerateError> {
@@ -168,10 +180,13 @@ impl Approvals {
             .iter()
             .find(|entry| entry.matches(candidate, previous))
             .or_else(|| {
-                let hook = candidate.hook?;
+                let CommandKind::Hook { event, matcher, .. } = candidate.kind else {
+                    return None;
+                };
                 if candidate.harness != Harness::Claude {
                     return None;
                 }
+                let hook = (event, matcher);
                 // Native Claude entries have no names. Without a manifest match,
                 // show the old entry only if the event and matcher identify one.
                 let mut matching = self.native.iter().filter(|entry| {
@@ -184,8 +199,8 @@ impl Approvals {
             id,
             harness: candidate.harness.as_str().to_owned(),
             store_path: candidate.store_path.to_owned(),
-            old: old.map(|entry| entry.command().preview(&entry.value, secrets, false)),
-            new: command.preview(candidate.value, secrets, candidate.substituted),
+            old: old.map(|entry| entry.command().preview(Some(&entry.value), secrets)),
+            new: command.preview(None, secrets),
         };
         if prompt(&pending) {
             self.record.approved.insert(pending.id);
@@ -212,29 +227,42 @@ struct NativeCommand {
     harness: Harness,
     name: String,
     hook: Option<(String, Option<String>)>,
+    claude_setting: bool,
     value: Value,
 }
 
 impl NativeCommand {
     fn command(&self) -> NormalizedEntry<'_> {
+        let kind = if self.claude_setting {
+            CommandKind::ClaudeSetting
+        } else if let Some((event, matcher)) = &self.hook {
+            CommandKind::Hook {
+                event,
+                matcher: matcher.as_deref(),
+                script_hash: None,
+            }
+        } else {
+            CommandKind::McpServer
+        };
         NormalizedEntry::from(&PlannedCommand {
             harness: self.harness,
             store_path: "",
             name: &self.name,
-            hook: self
-                .hook
-                .as_ref()
-                .map(|(event, matcher)| (event.as_str(), matcher.as_deref())),
+            kind,
             value: &self.value,
-            substituted: false,
         })
     }
 
     fn matches(&self, candidate: &PlannedCommand<'_>, previous: Option<&StateManifest>) -> bool {
-        if self.harness != candidate.harness || self.hook.is_some() != candidate.hook.is_some() {
+        if self.harness != candidate.harness
+            || self.claude_setting != matches!(candidate.kind, CommandKind::ClaudeSetting)
+            || self.hook.is_some() != matches!(candidate.kind, CommandKind::Hook { .. })
+        {
             return false;
         }
-        if candidate.harness != Harness::Claude || candidate.hook.is_none() {
+        if candidate.harness != Harness::Claude
+            || !matches!(candidate.kind, CommandKind::Hook { .. })
+        {
             return self.name == candidate.name;
         }
         let Some(sub) = previous
@@ -287,6 +315,7 @@ fn read_native_commands(paths: &DaemonPaths) -> Result<Vec<NativeCommand>, Gener
                     name: name.to_owned(),
                     hook: hook
                         .map(|(event, matcher)| (event.to_owned(), matcher.map(str::to_owned))),
+                    claude_setting: false,
                     value: value.clone(),
                 });
             }
@@ -303,6 +332,20 @@ fn read_native_commands(paths: &DaemonPaths) -> Result<Vec<NativeCommand>, Gener
                         for handler in array(&group["hooks"]) {
                             add("", Some((event, group["matcher"].as_str())), handler);
                         }
+                    }
+                }
+                for (key, setting) in object(&value) {
+                    if !matches!(key, "permissions" | "hooks")
+                        && claude_setting_requires_approval(key, setting)
+                    {
+                        commands.push(NativeCommand {
+                            path: path.clone(),
+                            harness,
+                            name: key.to_owned(),
+                            hook: None,
+                            claude_setting: true,
+                            value: setting.clone(),
+                        });
                     }
                 }
             }
@@ -345,31 +388,56 @@ struct NormalizedEntry<'a> {
     url: Option<&'a str>,
     transport: Option<&'a str>,
     env_keys: BTreeSet<&'a str>,
+    env: Option<&'a Value>,
+    claude_setting: Option<&'a Value>,
+    script_hash: Option<&'a str>,
 }
 
 impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
     fn from(entry: &PlannedCommand<'a>) -> Self {
         let value = entry.value;
-        let url = value["url"].as_str();
+        let url = value.get("url").and_then(Value::as_str);
+        let (hook, claude_setting, script_hash) = match entry.kind {
+            CommandKind::McpServer => (None, false, None),
+            CommandKind::ClaudeSetting => (None, true, None),
+            CommandKind::Hook {
+                event,
+                matcher,
+                script_hash,
+            } => (Some((event, matcher)), false, script_hash),
+        };
         Self {
             harness: entry.harness,
-            name: if entry.harness == Harness::Claude && entry.hook.is_some() {
+            name: if entry.harness == Harness::Claude && hook.is_some() {
                 ""
             } else {
                 entry.name
             },
-            hook: entry.hook,
-            command: value["command"].as_str(),
-            args: array(&value["args"]),
+            hook,
+            command: value.get("command").and_then(Value::as_str),
+            args: value.get("args").map_or(&[], array),
             url,
             transport: url.map(|_| value["type"].as_str().unwrap_or("http")),
-            env_keys: object(&value["env"]).map(|(key, _)| key).collect(),
+            env_keys: value
+                .get("env")
+                .into_iter()
+                .flat_map(object)
+                .map(|(key, _)| key)
+                .collect(),
+            env: value.get("env"),
+            claude_setting: claude_setting.then_some(value),
+            script_hash,
         }
     }
 }
 
 impl NormalizedEntry<'_> {
     fn id(&self) -> String {
+        if let Some(setting) = self.claude_setting {
+            let mut normalized = json!(["claude-setting-v1", self.name, setting]);
+            normalized.sort_all_objects();
+            return sha256_hex(normalized.to_string().as_bytes());
+        }
         let normalized = json!([
             "native-command-v1",
             self.harness.as_str(),
@@ -381,23 +449,45 @@ impl NormalizedEntry<'_> {
             self.transport,
             self.env_keys,
         ]);
+        if let Some(script_hash) = self.script_hash {
+            return sha256_hex(
+                json!(["native-script-v1", normalized, script_hash])
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+        if !self.env_keys.is_empty() {
+            // Stdio environment values can select executable code, for example via NODE_OPTIONS.
+            let mut normalized = json!(["native-command-env-v1", normalized, self.env]);
+            normalized.sort_all_objects();
+            return sha256_hex(normalized.to_string().as_bytes());
+        }
         sha256_hex(normalized.to_string().as_bytes())
     }
 
-    fn preview(&self, native: &Value, secrets: &SecretMap, substituted: bool) -> String {
+    fn preview(&self, native: Option<&Value>, secrets: &SecretMap) -> String {
+        if let Some(setting) = self.claude_setting {
+            return json!({ self.name: preview_setting(self.name, setting, secrets) }).to_string();
+        }
         let redact = |text: &str| {
-            let contains_native_secret = ["env", "headers"].iter().any(|key| {
-                object(&native[*key])
+            let contains_native_secret = native.is_some_and(|native| {
+                ["env", "headers"]
+                    .iter()
+                    .filter_map(|key| native.get(*key))
+                    .flat_map(object)
                     .filter_map(|(_, value)| value.as_str())
                     .any(|value| !value.is_empty() && text.contains(value))
             });
-            if substituted || secrets.contains_value_in(text) || contains_native_secret {
+            if secrets.contains_value_in(text) || contains_native_secret {
                 "[redacted]".to_owned()
             } else {
                 text.to_owned()
             }
         };
         let mut fields = BTreeMap::new();
+        if let Some(script_hash) = self.script_hash {
+            fields.insert("script_sha256", json!(script_hash));
+        }
         if let Some(command) = self.command {
             let decoded = decode_agy_hook(self.harness, self.hook.is_some(), command);
             fields.insert(
@@ -421,6 +511,29 @@ impl NormalizedEntry<'_> {
             fields.insert("env_keys", json!(self.env_keys));
         }
         json!(fields).to_string()
+    }
+}
+
+fn preview_setting(key: &str, value: &Value, secrets: &SecretMap) -> Value {
+    if matches!(key, "env" | "headers") {
+        let keys: BTreeSet<_> = object(value).map(|(key, _)| key).collect();
+        return json!({ "keys": keys });
+    }
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), preview_setting(key, value, secrets)))
+                .collect(),
+        ),
+        Value::Array(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| preview_setting(key, value, secrets))
+                .collect(),
+        ),
+        Value::String(text) if secrets.contains_value_in(text) => json!("[redacted]"),
+        _ => value.clone(),
     }
 }
 

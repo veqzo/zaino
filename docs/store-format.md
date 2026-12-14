@@ -100,6 +100,8 @@ The Daemon keeps a per-Machine state manifest in its OS data directory (outside 
 
 Manifest version 2 already records contributing Store-relative paths in each entry's `sources` list. An entry with a missing or empty list has no recorded source.
 
+Adopt accepts another spelling of the same parent directory, such as a path through a symlinked home ancestor. It matches the final file name and checks the recorded native path for redirection before using it.
+
 `zaino-daemon import --into-source <native-path>` and `config.adopt_into_source` write a native edit back to its sole recorded Store source. The RPC takes the same fields as `config.adopt` and checks that `store_path` matches the manifest. The same action appears in the Client's drift card when a target has one recorded source and uses a supported format.
 
 The Daemon checks that generation can reproduce the edit from that source. It preserves Store frontmatter and conditional content outside the active Harness, Machine, and Role. It refuses to write when the source is missing, generation would change the edit, the Store's generated content changed independently, or the native file contains a suspected secret. A root file assembled from multiple rules and a JSON file with partially owned sections also refuse. The source, native file, and manifest retain their bytes on refusal or cancellation before the write.
@@ -145,7 +147,7 @@ args = ["--agent={harness}"]
 ```
 
 - **Abstract `tool` mapping:** `shell` -> `Bash|PowerShell` (Claude) / `run_command` (`agy`); `edit` -> `Edit|Write` (Claude) / `write_to_file|replace_file_content|multi_replace_file_content` (`agy`); `subagent` -> `Agent|Task` (Claude only).
-- **Scripts and wrapping:** shared scripts and libs live in `~/.zaino/hooks/scripts/`. On Windows for `agy`, `generate` wraps the command in PowerShell `-EncodedCommand`. Legacy git-sync hooks (`sync.sh`, `push.sh`) are not imported or emitted (`zaino-daemon sync` replaces them, #49).
+- **Scripts and wrapping:** shared scripts and libs live in `~/.zaino/hooks/scripts/`. Generation points script hooks at a Machine-local copy of the approved tree. Changes to its bytes require new approval. On Windows for `agy`, `generate` wraps the command in PowerShell `-EncodedCommand`. Legacy git-sync hooks (`sync.sh`, `push.sh`) are not imported or emitted (`zaino-daemon sync` replaces them, #49).
 - **Native targets:** Claude writes `hooks` inside `~/.claude/settings.json`; `agy` writes `~/.gemini/config/hooks.json`. `${VAR}` expansion and validation follow Section 5.
 
 ## 10. Settings (`settings.toml`)
@@ -173,4 +175,5 @@ EXAMPLE_VAR = "${EXAMPLE_VAR}"
 ```
 
 - **Partial ownership and Drift:** on `~/.claude/settings.json`, `generate` writes and drift-checks only `permissions`, `hooks` and keys declared in `settings.toml`; undeclared runtime/UI keys stay untouched. `~/.gemini/config/config.json` stays untouched unless `[agy]` declares keys.
+- **Approval:** each `[claude]` key and Machine override needs local approval for its full value, except a boolean `spinnerTipsEnabled`. This includes plugin settings and unknown keys. Policy and hook files supply the reserved `permissions` and `hooks` sections. Existing approval IDs stay valid. Newly gated values without approval become pending on initialized Machines. See [ADR 0004](adr/0004-approve-native-commands-per-machine.md).
 - **Effective config:** the active policy, active hooks and Project `.claude/settings*.json` (`permissions` and `hooks`) appear in `Effective config` (`At start`, `policy` category).

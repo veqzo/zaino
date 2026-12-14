@@ -10,9 +10,11 @@ use zaino_harness::{
 };
 
 use crate::drift::force_clean_stale_json_sections;
-use crate::paths::{DaemonPaths, is_strictly_within, paths_lexically_equal};
+use crate::paths::{
+    DaemonPaths, create_private_dir_all, is_strictly_within, paths_lexically_equal,
+};
 
-use super::atomic_write::write_native_atomic;
+use super::atomic_write::{write_bytes_atomic_nofollow, write_native_atomic};
 use super::{
     GenerateError, GenerateReport, NativeChanges, PreparedRun, PreparedStaleAction,
     canonicalize_if_exists, read_optional_bytes, save_manifest,
@@ -29,6 +31,15 @@ pub(super) fn execute_prepared_run(
     let mut written_canonical_paths = BTreeSet::new();
     let mut skipped_drifted = prepared.skipped_drifted;
     let skipped_unmanaged = prepared.skipped_unmanaged;
+
+    for (path, bytes) in prepared
+        .hook_scripts
+        .into_iter()
+        .flat_map(zaino_harness::HookScriptSnapshot::into_approved_files)
+    {
+        install_hook_script(paths, &path, &bytes)
+            .map_err(|source| GenerateError::WriteNativeFile { path, source })?;
+    }
 
     for file in prepared.files {
         ensure_parent_dir(&file.target_path)?;
@@ -200,6 +211,41 @@ pub(super) fn execute_prepared_run(
         entry_errors: prepared.entry_errors,
         pending_approvals: Vec::new(),
     })
+}
+
+fn install_hook_script(paths: &DaemonPaths, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let refuse = || std::io::Error::other("expected an unmodified private hook script snapshot");
+    let root = paths.data_dir().canonicalize()?;
+    let store = paths.store_root().as_path().canonicalize()?;
+    if paths_lexically_equal(&root, &store) || is_strictly_within(&root, &store) {
+        return Err(std::io::Error::other(
+            "approved hook scripts require a data directory outside the Store",
+        ));
+    }
+    let relative = path.strip_prefix(paths.data_dir()).map_err(|_| refuse())?;
+    let mut parent = root.clone();
+    for component in relative.parent().ok_or_else(refuse)?.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(refuse());
+        };
+        parent.push(name);
+        match std::fs::symlink_metadata(&parent) {
+            Ok(meta)
+                if meta.is_dir() && paths_lexically_equal(&parent.canonicalize()?, &parent) => {}
+            Ok(_) => return Err(refuse()),
+            Err(error) if error.kind() == ErrorKind::NotFound => create_private_dir_all(&parent)?,
+            Err(error) => return Err(error),
+        }
+    }
+    let target = parent.join(relative.file_name().ok_or_else(refuse)?);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() && std::fs::read(&target)? == bytes => Ok(()),
+        Ok(_) => Err(refuse()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            write_bytes_atomic_nofollow(&target, bytes, FilePermissions::UserOnly)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn ensure_parent_dir(path: &Path) -> Result<(), GenerateError> {

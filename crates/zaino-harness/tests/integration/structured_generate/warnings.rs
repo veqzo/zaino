@@ -40,6 +40,7 @@ fn warns_when_claude_mcp_passthrough_var_is_only_in_dotenv() {
     let plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
+        hook_script_dir: None,
         machine: &ws,
         role: None,
         home_dir: home,
@@ -120,6 +121,7 @@ fn warns_when_inline_hook_substitutes_env_var_without_changing_output() {
     let plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
+        hook_script_dir: None,
         machine: &ws,
         role: None,
         home_dir: home,

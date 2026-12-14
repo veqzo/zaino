@@ -253,13 +253,19 @@ fn is_windows_drive_prefix(s: &str) -> bool {
     s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
 }
 
+/// Returns whether `repo` is a UNC share (`\\host\share` or `//host/share`).
+pub(crate) fn is_unc_repo(repo: &str) -> bool {
+    let trimmed = repo.trim();
+    trimmed.starts_with("//") || trimmed.starts_with("\\\\")
+}
+
 /// Returns whether `repo` is a local filesystem path or `file://` URL.
 pub(crate) fn is_local_repo(repo: &str) -> bool {
     let trimmed = repo.trim();
     if trimmed.starts_with("file://") {
         return true;
     }
-    if trimmed.starts_with("//") || trimmed.starts_with("\\\\") {
+    if is_unc_repo(trimmed) {
         return false;
     }
     if trimmed.contains("://") || trimmed.starts_with("ext::") {

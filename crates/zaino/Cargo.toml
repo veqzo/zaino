@@ -38,6 +38,10 @@ gpui-platform = { workspace = true, features = ["font-kit"] }
 process-wrap = { version = "11.1", default-features = false, features = ["std", "creation-flags"] }
 win32job = "2.1"
 
+[target.'cfg(unix)'.dev-dependencies]
+# Process liveness check for the parent-death integration test.
+nix = { version = "0.32", default-features = false, features = ["signal"] }
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

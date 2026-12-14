@@ -1,10 +1,12 @@
 //! Shared hook command expansion, legacy sync filtering, and shell/PowerShell formatting.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use zaino_config::{ExpansionMode, HookCommand, HookEntry, SecretError, SecretMap, scan_var_names};
+use zaino_config::{
+    ExpansionMode, HookCommand, HookEntry, SecretError, SecretMap, scan_var_names, sha256_hex,
+};
 
 use crate::mcp::expand_collecting;
 use crate::{
@@ -52,19 +54,93 @@ pub(crate) enum ExpandedHookCommand {
 
 pub(crate) struct ExpandedHookResult {
     pub(crate) command: ExpandedHookCommand,
+    pub(crate) template: ExpandedHookCommand,
     pub(crate) inline_substituted_vars: Vec<String>,
+    pub(crate) script_hash: Option<String>,
+}
+
+/// One version of the script tree, including sibling files imported by hooks.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HookScriptSnapshot {
+    root: PathBuf,
+    files: BTreeMap<String, (String, Vec<u8>)>,
+    approved: bool,
+}
+
+impl std::fmt::Debug for HookScriptSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HookScriptSnapshot")
+            .field("root", &self.root)
+            .field("file_count", &self.files.len())
+            .field("approved", &self.approved)
+            .finish()
+    }
+}
+
+impl HookScriptSnapshot {
+    fn read(
+        ctx: &GenerationContext<'_>,
+        destination: &Path,
+    ) -> Result<Self, HarnessGenerationError> {
+        let source_root = ctx.store_root.as_path().join("hooks").join("scripts");
+        let files = ctx
+            .store
+            .structured
+            .hook_scripts
+            .iter()
+            .map(|name| {
+                let bytes = read_script(&source_root.join(script_relative_path(name)))?;
+                Ok((name.clone(), (sha256_hex(&bytes), bytes)))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let hashes: Vec<_> = files.iter().map(|(name, (hash, _))| (name, hash)).collect();
+        let tree_hash = sha256_hex(serde_json::json!(hashes).to_string().as_bytes());
+        Ok(Self {
+            root: destination.join(tree_hash),
+            files,
+            approved: false,
+        })
+    }
+
+    /// Returns exact bytes to install before committing any generated native hook.
+    pub fn into_approved_files(self) -> impl Iterator<Item = (PathBuf, Vec<u8>)> {
+        self.files
+            .into_iter()
+            .filter(move |_| self.approved)
+            .map(move |(name, (_, bytes))| (self.root.join(script_relative_path(&name)), bytes))
+    }
+}
+
+fn read_script(path: &Path) -> Result<Vec<u8>, HarnessGenerationError> {
+    std::fs::read(path).map_err(|source| HarnessGenerationError::ReadHookScript {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn script_relative_path(name: &str) -> PathBuf {
+    name.split('/').collect()
+}
+
+pub(crate) fn retain_approved_script(plan: &mut GenerationPlan, hash: Option<&str>) {
+    if let Some(tree) = plan.hook_scripts.as_mut().filter(|_| hash.is_some()) {
+        tree.approved = true;
+    }
 }
 
 pub(crate) fn expand_hook_command(
     hook: &HookEntry,
     harness: Harness,
     ctx: &GenerationContext<'_>,
+    plan: &mut GenerationPlan,
     missing: &mut Vec<String>,
     substituted: &mut bool,
 ) -> Result<ExpandedHookResult, HarnessGenerationError> {
     let mut inline_substituted_vars = Vec::new();
+    let mut script_hash = None;
 
-    let expanded_command = match &hook.command {
+    let (command, template) = match &hook.command {
         HookCommand::Inline(raw) => {
             let with_harness = raw.replace("{harness}", harness.as_str());
             inline_substituted_vars = scan_var_names(&with_harness);
@@ -75,7 +151,10 @@ pub(crate) fn expand_hook_command(
                 missing,
                 substituted,
             );
-            ExpandedHookCommand::Inline(expanded)
+            (
+                ExpandedHookCommand::Inline(expanded),
+                ExpandedHookCommand::Inline(with_harness),
+            )
         }
         HookCommand::Script(spec) => {
             if !ctx.store.structured.hook_scripts.contains(&spec.script) {
@@ -85,39 +164,35 @@ pub(crate) fn expand_hook_command(
                 });
             }
 
-            let script_path = spec.script.split('/').fold(
-                ctx.store_root.as_path().join("hooks").join("scripts"),
-                |acc, part| acc.join(part),
-            );
+            let script_path =
+                if let Some(destination) = ctx.hook_script_dir {
+                    if plan.hook_scripts.is_none() {
+                        plan.hook_scripts = Some(HookScriptSnapshot::read(ctx, destination)?);
+                    }
+                    let Some((tree, hash)) = plan.hook_scripts.as_ref().and_then(|tree| {
+                        tree.files.get(&spec.script).map(|(hash, _)| (tree, hash))
+                    }) else {
+                        return Err(HarnessGenerationError::MissingHookScript {
+                            store_path: hook.store_path.clone(),
+                            script: spec.script.clone(),
+                        });
+                    };
+                    script_hash = Some(hash.clone());
+                    tree.root.join(script_relative_path(&spec.script))
+                } else {
+                    let path = ctx
+                        .store_root
+                        .as_path()
+                        .join("hooks")
+                        .join("scripts")
+                        .join(script_relative_path(&spec.script));
+                    script_hash = Some(sha256_hex(&read_script(&path)?));
+                    path
+                };
             let script_str = script_path.to_string_lossy().into_owned();
 
-            let expanded_args: Vec<String> = spec
-                .args
-                .iter()
-                .map(|arg| {
-                    let with_harness = arg.replace("{harness}", harness.as_str());
-                    expand_collecting(
-                        &with_harness,
-                        ctx.secrets,
-                        ExpansionMode::Substitute,
-                        missing,
-                        substituted,
-                    )
-                })
-                .collect();
-
-            let (command, args) = if let Some(runtime) = &spec.runtime {
-                let expanded_runtime = expand_collecting(
-                    runtime,
-                    ctx.secrets,
-                    ExpansionMode::Substitute,
-                    missing,
-                    substituted,
-                );
-                let mut full_args = Vec::with_capacity(1 + expanded_args.len());
-                full_args.push(script_str);
-                full_args.extend(expanded_args);
-                (expanded_runtime, full_args)
+            let (command, prefix_args) = if let Some(runtime) = &spec.runtime {
+                (runtime.clone(), &[][..])
             } else {
                 let Some((interpreter, prefix_args)) = default_script_interpreter(&spec.script)
                 else {
@@ -126,20 +201,50 @@ pub(crate) fn expand_hook_command(
                         script: spec.script.clone(),
                     });
                 };
-                let mut full_args = Vec::with_capacity(prefix_args.len() + 1 + expanded_args.len());
-                full_args.extend(prefix_args.iter().copied().map(str::to_owned));
-                full_args.push(script_str);
-                full_args.extend(expanded_args);
-                (interpreter.to_owned(), full_args)
+                (interpreter.to_owned(), prefix_args)
             };
-
-            ExpandedHookCommand::Script { command, args }
+            let args: Vec<_> = spec
+                .args
+                .iter()
+                .map(|arg| arg.replace("{harness}", harness.as_str()))
+                .collect();
+            let mut expand = |text: &str| {
+                expand_collecting(
+                    text,
+                    ctx.secrets,
+                    ExpansionMode::Substitute,
+                    missing,
+                    substituted,
+                )
+            };
+            // The script path is derived locally. Only Store template strings undergo expansion.
+            let render_args = |args: Vec<String>| {
+                prefix_args
+                    .iter()
+                    .copied()
+                    .map(str::to_owned)
+                    .chain(std::iter::once(script_str.clone()))
+                    .chain(args)
+                    .collect()
+            };
+            (
+                ExpandedHookCommand::Script {
+                    command: expand(&command),
+                    args: render_args(args.iter().map(|arg| expand(arg)).collect()),
+                },
+                ExpandedHookCommand::Script {
+                    command,
+                    args: render_args(args),
+                },
+            )
         }
     };
 
     Ok(ExpandedHookResult {
-        command: expanded_command,
+        command,
+        template,
         inline_substituted_vars,
+        script_hash,
     })
 }
 

@@ -93,6 +93,8 @@ pub struct GenerationContext<'a> {
     pub store: &'a StoreSnapshot,
     /// Store root path used to resolve `hooks/scripts/` paths.
     pub store_root: &'a StoreRoot,
+    /// Machine-local directory for copies of approved hook scripts.
+    pub hook_script_dir: Option<&'a Path>,
     /// Active Machine identity.
     pub machine: &'a MachineName,
     /// Active Machine Role (`None` generates the shared `Default` config).
@@ -297,6 +299,8 @@ pub struct EntryGenerationError {
 pub struct GenerationPlan {
     /// Standalone native files to write.
     pub files: Vec<PlannedFile>,
+    /// Content-addressed script tree needed by an approved hook.
+    pub hook_scripts: Option<crate::hooks::HookScriptSnapshot>,
     /// Partial-key updates to merge into shared native JSON files.
     pub json_patches: Vec<PlannedJsonPatch>,
     /// Non-fatal budget or policy warnings.
@@ -361,6 +365,15 @@ pub enum HarnessGenerationError {
         store_path: String,
         /// Relative script path inside `hooks/scripts/`.
         script: String,
+    },
+    /// Reading a Store hook script failed before approval.
+    #[error("failed to read hook script `{path}`: {source}")]
+    ReadHookScript {
+        /// Store script path.
+        path: PathBuf,
+        /// Filesystem error.
+        #[source]
+        source: std::io::Error,
     },
     /// A hook entry omitted `command.runtime` for a script whose file extension has no default interpreter.
     #[error(
@@ -470,6 +483,27 @@ pub(crate) fn selects_routing(
     }
 }
 
+/// What a [`PlannedCommand`] renders as in its native Harness file.
+///
+/// The kind decides which approval identity and preview the command gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind<'a> {
+    /// An MCP server entry.
+    McpServer,
+    /// A top-level Claude Code settings key.
+    ClaudeSetting,
+    /// A hook entry.
+    Hook {
+        /// Native hook event name. `agy` hooks use an empty name.
+        event: &'a str,
+        /// Native hook matcher used to match approval records, when one applies.
+        matcher: Option<&'a str>,
+        /// SHA-256 of the referenced Store script bytes when the hook runs a
+        /// script, or `None` when the hook runs an inline command.
+        script_hash: Option<&'a str>,
+    },
+}
+
 /// A rendered command entry before it is added to a native generation plan.
 pub struct PlannedCommand<'a> {
     /// Harness that will interpret the command.
@@ -478,12 +512,10 @@ pub struct PlannedCommand<'a> {
     pub store_path: &'a str,
     /// Native entry name for MCP and agy, or Store name for Claude hooks.
     pub name: &'a str,
-    /// Native hook event and matcher, or no location for MCP servers.
-    pub hook: Option<(&'a str, Option<&'a str>)>,
-    /// Rendered command handler or MCP server, including any substitutions.
+    /// What this command renders as.
+    pub kind: CommandKind<'a>,
+    /// Command definition with original variable templates.
     pub value: &'a serde_json::Value,
-    /// Whether rendering substituted Machine-local values into command preview fields.
-    pub substituted: bool,
 }
 
 pub(crate) type CommandFilter<'a> = dyn FnMut(PlannedCommand<'_>) -> bool + 'a;

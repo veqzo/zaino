@@ -1,7 +1,9 @@
 //! Root Phase 1 GPUI window shell (`DESIGN.md` §3, §15.1).
 
 mod packages;
+mod quit;
 
+use crate::ui::KeyboardControl as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,8 @@ use crate::ui::views::effective_config::EffectiveEvent;
 use crate::ui::views::settings::SettingsEvent;
 use crate::ui::views::skill_packages::{self, SkillPackagesFocus};
 
+gpui::actions!(zaino, [FocusNext, FocusPrev]);
+
 const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
 
 /// Root Phase 1 GPUI view owning shell state, daemon connection, and keyboard focus.
@@ -44,8 +48,12 @@ pub struct ZainoShell {
     connection: ConnectionState,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
+    connecting: Option<gpui::Task<()>>,
+    quitting: bool,
     files_view: gpui::Entity<AgentConfigFiles>,
     effective_view: gpui::Entity<EffectiveConfigView>,
+    root_focus: FocusHandle,
+    focus_lost: Option<gpui::Subscription>,
     sidebar_focus: SidebarFocus,
     packages_focus: SkillPackagesFocus,
     skill_packages: SkillPackagesViewModel,
@@ -100,6 +108,10 @@ impl ZainoShell {
         settings_page: gpui::Entity<SettingsPage>,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.bind_keys([
+            gpui::KeyBinding::new("tab", FocusNext, None),
+            gpui::KeyBinding::new("shift-tab", FocusPrev, None),
+        ]);
         let reduce_motion = settings_page.read(cx).reduce_motion();
         cx.set_reduce_motion(reduce_motion);
         let sync_pulse = cx.new(|_| SyncPulseRing::new());
@@ -119,12 +131,16 @@ impl ZainoShell {
             connection: ConnectionState::Connecting,
             client: None,
             managed_daemon: None,
+            connecting: None,
+            quitting: false,
             files_view,
             effective_view,
+            root_focus: cx.focus_handle(),
+            focus_lost: None,
             sidebar_focus: SidebarFocus::new(cx),
             packages_focus: SkillPackagesFocus::new(cx),
             skill_packages: SkillPackagesViewModel::new(),
-            retry_focus: cx.focus_handle(),
+            retry_focus: cx.focus_handle().tab_stop(true),
             retry_focus_pending: false,
             view_rise: Tween::settled(0.0, Duration::from_millis(180), reduce_motion),
             mode_highlight: SlidingHighlight::new(&MODE_SWITCH_WIDTHS, 0, reduce_motion),
@@ -177,7 +193,7 @@ impl ZainoShell {
             drop(tx.send(outcome));
         });
 
-        cx.spawn(async move |this, cx| {
+        self.connecting = Some(cx.spawn(async move |this, cx| {
             let outcome = rx
                 .await
                 .unwrap_or_else(|_| Err("daemon connection task stopped unexpectedly".to_owned()));
@@ -195,8 +211,7 @@ impl ZainoShell {
                 }
                 cx.notify();
             }));
-        })
-        .detach();
+        }));
     }
 
     /// Wires a connected client into the shell and every child view.
@@ -401,7 +416,7 @@ impl ZainoShell {
     }
 
     fn retry_daemon(&mut self, cx: &mut Context<Self>) {
-        if !self.connection.begin_retry() {
+        if self.quitting || !self.connection.begin_retry() {
             return;
         }
         self.retry_focus_pending = false;
@@ -557,7 +572,12 @@ impl ZainoShell {
                     self.skill_packages.close_add_dialog();
                     cx.notify();
                 }
-                "enter" => self.packages_dialog_enter(cx),
+                "enter"
+                    if self.packages_focus.dialog_repo.is_focused(window)
+                        || self.packages_focus.dialog_ref.is_focused(window) =>
+                {
+                    self.packages_dialog_enter(cx);
+                }
                 _ => {}
             }
             return;
@@ -583,10 +603,7 @@ impl ZainoShell {
             "enter" => {
                 // Focused buttons and rows activate natively on Enter. Only seed focus when
                 // nothing is focused yet, so one Enter does not activate a row twice.
-                if self.retry_focus.is_focused(window) {
-                    return;
-                }
-                if self.sidebar_focus.focused_item(window).is_none() {
+                if self.root_focus.is_focused(window) {
                     window.focus(self.sidebar_focus.handle(SidebarItem::AgentConfig), cx);
                     cx.notify();
                 }
@@ -627,52 +644,46 @@ impl ZainoShell {
                         .text_color(colors::TEXT_3.to_hsla())
                         .child("Connecting to zaino-daemon…"),
                 ),
-            ConnectionState::Offline { reason } => {
-                let retry_focused = self.retry_focus.is_focused(window);
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_size(px(18.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors::TEXT.to_hsla())
-                            .child("Daemon offline"),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(440.0))
-                            .text_size(px(13.0))
-                            .text_color(colors::TEXT_3.to_hsla())
-                            .child(reason.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("offline-retry-btn")
-                            .track_focus(&self.retry_focus)
-                            .px(px(16.0))
-                            .py(px(8.0))
-                            .rounded(px(layout::BUTTON_RADIUS))
-                            .bg(colors::PRIMARY_BG.to_hsla())
-                            .text_color(colors::PRIMARY_FG.to_hsla())
-                            .text_size(px(13.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .border(px(layout::FOCUS_RING_WIDTH))
-                            .border_color(if retry_focused {
-                                colors::ACCENT.to_hsla()
-                            } else {
-                                colors::TRANSPARENT.to_hsla()
-                            })
-                            .cursor_pointer()
-                            .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
-                            .on_click(cx.listener(|this, _, _, cx| this.retry_daemon(cx)))
-                            .child("Retry"),
-                    )
-            }
+            ConnectionState::Offline { reason } => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(18.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(colors::TEXT.to_hsla())
+                        .child("Daemon offline"),
+                )
+                .child(
+                    div()
+                        .max_w(px(440.0))
+                        .text_size(px(13.0))
+                        .text_color(colors::TEXT_3.to_hsla())
+                        .child(reason.clone()),
+                )
+                .child(
+                    div()
+                        .id("offline-retry-btn")
+                        .track_focus(&self.retry_focus)
+                        .px(px(16.0))
+                        .py(px(8.0))
+                        .rounded(px(layout::BUTTON_RADIUS))
+                        .bg(colors::PRIMARY_BG.to_hsla())
+                        .text_color(colors::PRIMARY_FG.to_hsla())
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .border(px(layout::FOCUS_RING_WIDTH))
+                        .border_color(colors::TRANSPARENT.to_hsla())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                        .keyboard_control()
+                        .on_click(cx.listener(|this, _, _, cx| this.retry_daemon(cx)))
+                        .child("Retry"),
+                ),
             ConnectionState::Connected { .. } if self.state.route == NavRoute::SkillPackages => {
                 skill_packages::render_skill_packages_page(
                     &self.skill_packages,
@@ -835,6 +846,7 @@ impl ZainoShell {
                         .text_color(colors::TEXT_2.to_hsla())
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .keyboard_control()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.settings_page.update(cx, |page, page_cx| {
                                 page.open_store_in_editor(page_cx);
@@ -853,6 +865,7 @@ impl ZainoShell {
                         .text_color(colors::TEXT_2.to_hsla())
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .keyboard_control()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sync.resolve_failure();
                             this.run_sync(cx);
@@ -869,6 +882,7 @@ impl ZainoShell {
                         .text_color(colors::TEXT_3.to_hsla())
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .keyboard_control()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sync.close_conflict_popover();
                             cx.notify();
@@ -884,12 +898,21 @@ impl Drop for ZainoShell {
         let Some(process) = self.managed_daemon.take() else {
             return;
         };
-        process.stop_in_background(self.client.take(), Arc::clone(&self.tokio_rt));
+        drop(process.stop_in_background(self.client.take(), Arc::clone(&self.tokio_rt)));
     }
 }
 
 impl Render for ZainoShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep shell shortcuts reachable at startup and after the focused control disappears.
+        if self.focus_lost.is_none() {
+            self.focus_lost = Some(cx.on_focus_lost(window, |shell, window, cx| {
+                window.focus(&shell.root_focus, cx);
+            }));
+            if window.focused(cx).is_none() {
+                window.focus(&self.root_focus, cx);
+            }
+        }
         if self.connection.is_offline() && self.retry_focus_pending {
             self.retry_focus_pending = false;
             cx.on_next_frame(window, |this, window, cx| {
@@ -926,7 +949,6 @@ impl Render for ZainoShell {
             &self.sidebar_focus,
             self.connection.is_connected(),
             &self.sync_pulse,
-            window,
             cx,
             Self::activate_sidebar,
         );
@@ -984,6 +1006,8 @@ impl Render for ZainoShell {
 
         div()
             .id("zaino-shell-root")
+            .track_focus(&self.root_focus)
+            .tab_group()
             .relative()
             .size_full()
             .font_family(self.fonts.ui.clone())
@@ -991,6 +1015,20 @@ impl Render for ZainoShell {
             .text_color(colors::TEXT.to_hsla())
             .flex()
             .flex_row()
+            .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
+                if shell.packages_focus.footer_last.is_focused(window) {
+                    window.focus(&shell.packages_focus.dialog_repo, cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }))
+            .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
+                if shell.packages_focus.dialog_repo.is_focused(window) {
+                    window.focus(&shell.packages_focus.footer_last, cx);
+                } else {
+                    window.focus_prev(cx);
+                }
+            }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(sidebar)
             .child(main_panel)
@@ -1023,6 +1061,7 @@ fn mode_switch_cell(
             colors::TEXT_3.to_hsla()
         })
         .cursor_pointer()
+        .keyboard_control()
         .on_click(on_click)
         .child(label);
     if !active {

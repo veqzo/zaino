@@ -102,6 +102,7 @@ pub struct MockDaemonClient {
     sync_run_calls: AtomicUsize,
     settings_update_calls: AtomicUsize,
     restart_calls: AtomicUsize,
+    shutdown_calls: AtomicUsize,
 }
 
 impl Default for MockDaemonClient {
@@ -225,6 +226,7 @@ impl MockDaemonClient {
             sync_run_calls: AtomicUsize::new(0),
             settings_update_calls: AtomicUsize::new(0),
             restart_calls: AtomicUsize::new(0),
+            shutdown_calls: AtomicUsize::new(0),
         }
     }
 
@@ -422,6 +424,11 @@ impl MockDaemonClient {
         self.restart_calls.load(Ordering::SeqCst)
     }
 
+    /// Returns how many times `daemon.shutdown` was called.
+    pub fn shutdown_count(&self) -> usize {
+        self.shutdown_calls.load(Ordering::SeqCst)
+    }
+
     /// Emits a notification to all subscribers.
     pub fn emit_notification(&self, notification: DaemonNotification) {
         drop(self.notifications.send(notification));
@@ -602,7 +609,10 @@ impl DaemonClient for MockDaemonClient {
     }
 
     fn daemon_shutdown(&self) -> ClientFuture<'_, DaemonShutdownResult> {
-        Box::pin(async { Ok(DaemonShutdownResult { accepted: true }) })
+        Box::pin(async move {
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(DaemonShutdownResult { accepted: true })
+        })
     }
 
     fn config_list(&self, _params: ConfigListParams) -> ClientFuture<'_, ConfigListResult> {

@@ -12,8 +12,8 @@ use zaino_protocol::is_safe_tree_component;
 
 use super::PackageError;
 use crate::git::{
-    DEFAULT_GIT_TIMEOUT, GitError, GitOutput, is_local_repo, require_git_success, run_git,
-    run_git_bounded, run_git_raw, run_git_transfer,
+    DEFAULT_GIT_TIMEOUT, GitError, GitOutput, is_local_repo, is_unc_repo, require_git_success,
+    run_git, run_git_bounded, run_git_raw, run_git_transfer,
 };
 
 /// Largest single file accepted from an upstream package.
@@ -191,6 +191,9 @@ fn sync_cache_repo_with_limit(
     limit: u64,
 ) -> Result<(), PackageError> {
     reject_option_like("repo", repo)?;
+    if is_unc_repo(repo) {
+        return Err(PackageError::UncRepo);
+    }
     if has_embedded_repo_credentials(repo) {
         return Err(PackageError::EmbeddedRepoCredentials);
     }
@@ -1322,6 +1325,25 @@ mod tests {
             read_tree_files(dir, &commit, "b", &mut budget),
             Err(PackageError::PackageTooLarge { size: 9, limit: 8 })
         ));
+    }
+
+    #[test]
+    fn sync_cache_repo_refuses_unc_paths_before_git_runs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for repo in [r"\\host\share\repo", "//host/share/repo"] {
+            let cache = temp.path().join("cache");
+            let err = sync_cache_repo_with_limit(&cache, repo, 4096)
+                .expect_err("UNC repository must be refused");
+            assert!(matches!(err, PackageError::UncRepo), "{repo}: {err:?}");
+            let message = err.to_string();
+            assert!(
+                message.contains("UNC paths are not supported as package repositories")
+                    && message.contains("map a drive letter")
+                    && message.contains("ssh/https URL"),
+                "{repo}: {message}"
+            );
+            assert!(!cache.exists(), "{repo}: refusal must not create a cache");
+        }
     }
 
     #[test]

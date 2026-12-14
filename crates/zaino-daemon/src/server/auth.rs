@@ -1,12 +1,13 @@
 //! Daemon WebSocket token generation and user-only atomic storage.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 
 use zaino_harness::FilePermissions;
 use zaino_protocol::DaemonAuth;
 
 use crate::generate::atomic_write::write_bytes_atomic_nofollow;
-use crate::paths::{DaemonPaths, create_private_dir_all};
+use crate::lock_file::open_lock_file;
+use crate::paths::DaemonPaths;
 
 use super::ServerError;
 
@@ -17,16 +18,9 @@ pub(super) fn publish_token(paths: &DaemonPaths) -> Result<(DaemonAuth, File), S
         path: token_path.clone(),
         source,
     };
-    create_private_dir_all(paths.data_dir()).map_err(write_error)?;
-
     // Keep the lock file in place. Unlinking it would let two Daemons lock different
     // files while writing or cleaning up the same token path.
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(paths.data_dir().join("auth-token.lock"))
-        .map_err(write_error)?;
+    let lock = open_lock_file(&paths.data_dir().join("auth-token.lock")).map_err(write_error)?;
     lock.try_lock().map_err(|error| write_error(error.into()))?;
 
     let mut bytes = [0; 32];

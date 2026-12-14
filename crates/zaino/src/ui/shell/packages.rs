@@ -135,28 +135,15 @@ impl ZainoShell {
             return;
         }
 
-        match event.keystroke.key.as_str() {
-            "tab" => {
-                take_selection(self.package_field_focus(field), cx);
-                let target = match field {
-                    DialogField::Repo => self.packages_focus.dialog_ref.clone(),
-                    DialogField::GitRef => self.packages_focus.dialog_repo.clone(),
-                };
-                window.focus(&target, cx);
-                cx.notify();
-                return;
-            }
-            "backspace" => {
-                if !self.clear_selected_package_field(field, cx) {
-                    match field {
-                        DialogField::Repo => self.skill_packages.backspace_dialog_repo(),
-                        DialogField::GitRef => self.skill_packages.backspace_dialog_ref(),
-                    }
+        if event.keystroke.key == "backspace" {
+            if !self.clear_selected_package_field(field, cx) {
+                match field {
+                    DialogField::Repo => self.skill_packages.backspace_dialog_repo(),
+                    DialogField::GitRef => self.skill_packages.backspace_dialog_ref(),
                 }
-                cx.notify();
-                return;
             }
-            _ => {}
+            cx.notify();
+            return;
         }
 
         if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
@@ -401,7 +388,77 @@ mod tests {
     use crate::daemon_client::{
         DaemonClient, DaemonClientError, DaemonNotification, MockDaemonClient,
     };
-    use crate::model::NavRoute;
+    use crate::model::{ConnectionState, NavRoute, SidebarItem};
+
+    #[gpui::test]
+    async fn tab_traverses_the_shell_in_visual_order(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime"),
+        );
+        let mock = Arc::new(MockDaemonClient::new());
+        let init = mock.initialize().await.expect("mock initialization");
+        let window = app.add_window(|_, cx| {
+            let fonts = FontFamilies {
+                ui: ".SystemUIFont".into(),
+                mono: ".SystemUIFont".into(),
+            };
+            let mut shell = ZainoShell::new_with_client(rt, fonts, mock, init, cx);
+            shell.state.route = NavRoute::SkillPackages;
+            shell
+        });
+        let press = |app: &mut TestAppContext, key, expected| {
+            app.simulate_keystrokes(window.into(), key);
+            app.update(|cx| {
+                window.update(cx, |shell, window, _| {
+                    assert_eq!(shell.sidebar_focus.focused_item(window), expected, "{key}");
+                })
+            })
+            .expect("inspect sidebar focus");
+        };
+        app.run_until_parked();
+        press(app, "tab", Some(SidebarItem::AgentConfig));
+        press(app, "tab", Some(SidebarItem::SkillPackages));
+        press(app, "tab", Some(SidebarItem::SyncRow));
+        press(app, "shift-tab", Some(SidebarItem::SkillPackages));
+        press(app, "tab tab", Some(SidebarItem::Settings));
+        press(app, "tab", None);
+        app.simulate_keystrokes(window.into(), "enter");
+        app.update(|cx| {
+            gpui::AnyWindowHandle::from(window).update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                        keystroke: gpui::Keystroke::parse("enter").expect("Enter key"),
+                    }),
+                    cx,
+                );
+            })
+        })
+        .expect("release Enter");
+        app.update(|cx| {
+            window.update(cx, |shell, window, cx| {
+                assert!(shell.packages_focus.dialog_repo.is_focused(window));
+                shell.packages_close_dialog(cx);
+                shell.connection = ConnectionState::Offline {
+                    reason: "Disconnected".into(),
+                };
+                shell.retry_focus_pending = true;
+                cx.notify();
+            })
+        })
+        .expect("switch to offline screen");
+        app.run_until_parked();
+        press(app, "tab", Some(SidebarItem::AgentConfig));
+        press(app, "shift-tab", None);
+        app.update(|cx| {
+            window.update(cx, |shell, window, _| {
+                assert!(shell.retry_focus.is_focused(window));
+            })
+        })
+        .expect("inspect Retry focus");
+        press(app, "tab", Some(SidebarItem::AgentConfig));
+    }
 
     #[gpui::test]
     async fn package_rpc_completions_keep_the_edited_field_focused(app: &mut TestAppContext) {
@@ -476,7 +533,14 @@ mod tests {
             );
         });
         app.run_until_parked();
-        app.simulate_keystrokes(window.into(), "tab");
+        app.simulate_keystrokes(window.into(), "shift-tab");
+        app.update(|cx| {
+            window.update(cx, |shell, window, _| {
+                assert!(shell.packages_focus.footer_last.is_focused(window));
+            })
+        })
+        .expect("inspect dialog wrap");
+        app.simulate_keystrokes(window.into(), "tab tab");
         assert_state(app, false, false, "");
 
         let old = mock.hold_packages_discover();

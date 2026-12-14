@@ -471,38 +471,9 @@ fn approve_claude_setting(
     false
 }
 
-/// Identifies Claude settings that can run commands, plus objects with command-shaped fields.
+/// Requires approval unless the setting is a documented display-only toggle.
 pub fn claude_setting_requires_approval(key: &str, value: &Value) -> bool {
-    fn contains_command(value: &Value) -> bool {
-        match value {
-            Value::Object(fields) => fields
-                .iter()
-                .any(|(key, value)| claude_setting_requires_approval(key, value)),
-            Value::Array(values) => values.iter().any(contains_command),
-            _ => false,
-        }
-    }
-
-    matches!(
-        key,
-        "env"
-            | "statusLine"
-            | "apiKeyHelper"
-            | "awsAuthRefresh"
-            | "awsCredentialExport"
-            | "gcpAuthRefresh"
-            | "otelHeadersHelper"
-            | "fileSuggestion"
-    ) || [
-        "command",
-        "commands",
-        "helper",
-        "authrefresh",
-        "credentialexport",
-    ]
-    .iter()
-    .any(|suffix| key.to_ascii_lowercase().ends_with(suffix))
-        || contains_command(value)
+    !(key == "spinnerTipsEnabled" && value.is_boolean())
 }
 
 fn build_claude_permissions(

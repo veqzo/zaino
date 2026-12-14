@@ -3000,7 +3000,7 @@ async fn config_regenerate_reports_entry_errors_while_cli_generate_fails() -> an
     let harness = TestHarness::start().await?;
     std::fs::write(
         harness.paths.store_root().as_path().join("settings.toml"),
-        "[claude]\nmodel = \"sonnet\"\n\n[claude.env]\nBROKEN = \"${MISSING_ENTRY_VAR}\"\n",
+        "[claude]\nspinnerTipsEnabled = true\n\n[claude.env]\nBROKEN = \"${MISSING_ENTRY_VAR}\"\n",
     )?;
 
     let cli = super::import::daemon_cmd(harness.tmp.path())
@@ -3032,7 +3032,7 @@ async fn config_regenerate_reports_entry_errors_while_cli_generate_fails() -> an
     let settings: Value = serde_json::from_str(&std::fs::read_to_string(
         harness.paths.claude_root().join("settings.json"),
     )?)?;
-    assert_eq!(settings["model"], "sonnet");
+    assert_eq!(settings["spinnerTipsEnabled"], true);
     assert!(settings["env"].get("BROKEN").is_none(), "{settings}");
 
     harness.handle.shutdown().await;
@@ -3337,6 +3337,10 @@ async fn sync_run_with_remote_commits_pushes_and_pulls_peer_changes() -> anyhow:
     git_cmd(&peer, &["config", "user.name", "Peer"])?;
     git_cmd(&peer, &["config", "user.email", "peer@zaino.local"])?;
     std::fs::write(peer.join("rules/from-peer.md"), "# From Peer\n")?;
+    std::fs::write(
+        peer.join("settings.toml"),
+        "[claude.enabledPlugins]\n\"demo@fixture\" = true\n",
+    )?;
     std::fs::create_dir_all(peer.join("mcp"))?;
     std::fs::write(
         peer.join("mcp/peer.toml"),
@@ -3351,10 +3355,29 @@ async fn sync_run_with_remote_commits_pushes_and_pulls_peer_changes() -> anyhow:
         .context("second sync.run")?;
     assert!(second.get("error").is_none(), "{second}");
     assert_eq!(second["result"]["rebased"], true);
-    assert_eq!(
-        second["result"]["pending_approvals"][0]["store_path"],
-        "mcp/peer.toml"
+    let pending = second["result"]["pending_approvals"]
+        .as_array()
+        .expect("pending approvals");
+    assert_eq!(pending.len(), 2);
+    assert!(
+        pending
+            .iter()
+            .any(|entry| entry["store_path"] == "mcp/peer.toml")
     );
+    assert!(pending.iter().any(|entry| {
+        entry["store_path"] == "settings.toml"
+            && entry["new"]
+                .as_str()
+                .is_some_and(|text| text.contains("enabledPlugins"))
+    }));
+    let native_settings = harness.paths.claude_root().join("settings.json");
+    assert!(!native_settings.exists());
+    let regenerate = send_rpc(&mut ws, 4, METHOD_CONFIG_REGENERATE, None).await?;
+    assert_eq!(
+        regenerate["result"]["pending_approvals"],
+        second["result"]["pending_approvals"]
+    );
+    assert!(!native_settings.exists());
     assert!(!harness.paths.claude_json_path().exists());
     assert_eq!(
         std::fs::read_to_string(store.join("rules/from-peer.md"))?,

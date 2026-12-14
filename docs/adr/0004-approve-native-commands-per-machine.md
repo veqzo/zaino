@@ -12,7 +12,9 @@ CLI generate asks for approval when stdin is a terminal. Refusal leaves the entr
 
 Effective config uses the same Machine approval for Store MCP probes, including cached estimates. It reports an unknown estimate with a pending approval hint until approval. Project probes use the request's explicit opt-in for files outside the Store.
 
-Claude Code settings use one approval per top-level key. This covers `env`, `statusLine`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper` and `fileSuggestion`. Keys ending in `command`, `commands`, `helper`, `authRefresh` or `credentialExport` are also covered, including nested keys inside values. New settings with executable semantics under other names require an update to this rule. The ID covers the entire key value before Machine-local substitution. The preview shows the command and lists environment variable names without their values.
+Each top-level `[claude]` setting needs its own Machine approval, including plugin marketplaces, enabled plugins, and unknown keys. The only exception is a boolean `spinnerTipsEnabled`. It controls the display of tips under the spinner. Extend this list only after checking the setting and its value type in the [Claude Code settings documentation](https://code.claude.com/docs/en/settings#precedence-examples). Policy and hook generation still own the reserved `permissions` and `hooks` sections.
+
+The ID covers the entire key value before Machine-local substitution. Existing approval records and IDs stay valid. On an initialized Machine, a newly gated Store value becomes pending unless its ID already has approval. An installed value can stay on disk while its replacement is pending. Machines without a record still bootstrap from their current native files.
 
 We defer commit signatures. Signatures verify a commit's signer. They would require signing keys and a trusted signer list on each Machine, and a valid signature would still leave users responsible for reviewing command changes.
 

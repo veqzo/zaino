@@ -270,7 +270,7 @@ fn generate_bootstraps_native_mcp_and_withholds_changes_on_piped_stdin() -> anyh
     write_file(
         &store,
         "settings.toml",
-        b"[claude]\nmodel = \"fixture-model\"\n",
+        b"[claude]\nspinnerTipsEnabled = false\n",
     )?;
     let forced = daemon_cmd(&tmp)
         .env(ENV_MACHINE, "office")
@@ -281,6 +281,6 @@ fn generate_bootstraps_native_mcp_and_withholds_changes_on_piped_stdin() -> anyh
     assert!(stderr_text(&forced).contains("Pending approval"));
     let retained: Value = serde_json::from_slice(&fs::read(home.join(".claude/settings.json"))?)?;
     assert_eq!(retained["hooks"], drifted["hooks"]);
-    assert_eq!(retained["model"], "fixture-model");
+    assert_eq!(retained["spinnerTipsEnabled"], false);
     Ok(())
 }

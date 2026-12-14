@@ -9,6 +9,8 @@ use zaino_daemon::{
     ENV_STORE_DIR, RebaseConflictError,
 };
 
+mod claude_settings;
+
 fn daemon_cmd(tmp: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
     cmd.env_remove(ENV_HOME)
@@ -318,7 +320,7 @@ fn sync_requires_local_approval_for_pushed_claude_settings() -> anyhow::Result<(
         &alpha.path().join(".zaino"),
         "settings.toml",
         br#"[claude]
-model = "review-fixture"
+spinnerTipsEnabled = false
 statusLine = { type = "command", command = "echo fixture-status" }
 apiKeyHelper = "echo fixture-api"
 awsAuthRefresh = "echo fixture-aws"
@@ -343,7 +345,7 @@ NODE_OPTIONS = "--require=./fixture.js"
     let blocked: Value = serde_json::from_slice(&fs::read(&settings)?)?;
     assert_eq!(
         blocked,
-        serde_json::json!({"foreign":true, "model":"review-fixture"})
+        serde_json::json!({"foreign":true, "spinnerTipsEnabled":false})
     );
 
     run(&beta, &["approve", "--all"])?;

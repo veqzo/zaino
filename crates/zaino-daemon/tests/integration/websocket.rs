@@ -850,7 +850,15 @@ async fn jsonrpc_validation_and_initialize_handshake() {
 
 #[tokio::test]
 async fn phase1_rpc_parity_and_live_notifications() {
-    let harness = TestHarness::start().await.expect("start harness");
+    // Register native watches at startup. Otherwise regeneration can upgrade them
+    // in the Store edit's batch, which sends a full refresh without individual paths.
+    let harness = TestHarness::start_with_prepare(None, |home| {
+        std::fs::create_dir_all(home.join(".claude"))?;
+        std::fs::create_dir_all(home.join(".gemini/config"))?;
+        Ok(())
+    })
+    .await
+    .expect("start harness");
     let mut ws = harness.connect().await.expect("connect ws");
     let init = initialize_client(&mut ws, 1).await.expect("init");
     assert!(init.get("result").is_some(), "init failed: {init}");

@@ -14,7 +14,8 @@ use zaino_harness::{
 };
 use zaino_protocol::{ConfigApproveResult, PendingApproval};
 
-use crate::paths::{DaemonPaths, create_private_dir_all};
+use crate::lock_file::open_lock_file;
+use crate::paths::DaemonPaths;
 
 use super::atomic_write::write_bytes_atomic_nofollow;
 use super::{GenerateError, read_optional_bytes};
@@ -32,18 +33,10 @@ fn record_path(paths: &DaemonPaths) -> std::path::PathBuf {
 
 fn lock_record(paths: &DaemonPaths) -> Result<File, GenerateError> {
     let path = paths.data_dir().join("command-approvals.lock");
-    let file = create_private_dir_all(paths.data_dir())
-        .and_then(|()| {
-            File::options()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-        })
-        .map_err(|source| GenerateError::ApprovalIo {
-            path: path.clone(),
-            source,
-        })?;
+    let file = open_lock_file(&path).map_err(|source| GenerateError::ApprovalIo {
+        path: path.clone(),
+        source,
+    })?;
     // Keep the lock file in place so every process locks the same file.
     file.try_lock().map_err(|error| GenerateError::ApprovalIo {
         path,

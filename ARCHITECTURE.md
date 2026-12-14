@@ -10,7 +10,7 @@ Zaino is an agentic development environment (ADE) built around a headless **Daem
 | `zaino-config` | None | Synchronous Store domain and data formats |
 | `zaino-harness` | `zaino-config` | Synchronous native Harness adapters |
 | `zaino-daemon` | `zaino-protocol`, `zaino-config`, `zaino-harness` | Store and native I/O, CLI, and WebSocket server |
-| `zaino` | `zaino-protocol` | Native GPUI Client for Windows and macOS |
+| `zaino` | `zaino-protocol` | Native GPUI Client for Windows and macOS. Uses official `gpui` and `gpui_platform`, pinned to `=0.3.0` |
 
 The Client accesses the Store through the Daemon's wire API. The synchronous core computes plans without an async runtime or process globals. The Daemon owns filesystem writes and subprocesses. Async concurrency stays at the Daemon and Client edges. [Tidy](crates/zaino-daemon/tests/integration/tidy.rs) checks the manifest dependencies.
 

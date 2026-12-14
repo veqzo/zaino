@@ -640,11 +640,16 @@ impl SkillPackagesViewModel {
         }
     }
 
-    pub(crate) fn clear_dialog_field(&mut self, field: fn(&mut AddPackageDialog) -> &mut String) {
+    pub(crate) fn set_dialog_field(
+        &mut self,
+        field: fn(&mut AddPackageDialog) -> &mut String,
+        text: String,
+    ) {
         if let Some(dialog) = self.add_dialog.as_mut()
-            && !field(dialog).is_empty()
+            && *field(dialog) != text
         {
-            field(dialog).clear();
+            *field(dialog) = text;
+            dialog.error = None;
             self.reset_discovery_on_edit();
         }
     }

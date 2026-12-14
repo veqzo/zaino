@@ -14,7 +14,7 @@ use crate::model::packages::{
 };
 use crate::theme::{colors, layout};
 use crate::ui::shell::ZainoShell;
-use crate::ui::text_input::{field_content, focus_field};
+use crate::ui::text_input::text_field;
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
 const DIALOG_WIDTH: f32 = 460.0;
@@ -682,16 +682,42 @@ fn render_text_field(
     fonts: &FontFamilies,
     cx: &mut Context<ZainoShell>,
 ) -> Div {
-    let display = field_content(
+    let focused = focus_handle.is_focused(window);
+    let input = div()
+        .id(match field {
+            DialogField::Repo => "packages-dialog-repo",
+            DialogField::GitRef => "packages-dialog-ref",
+        })
+        .track_focus(focus_handle)
+        .h(px(32.0))
+        .px(px(10.0))
+        .rounded(px(layout::ROW_RADIUS))
+        .bg(colors::BG_INPUT.to_hsla())
+        .border(px(layout::FOCUS_RING_WIDTH))
+        .border_color(if focused {
+            colors::ACCENT.to_hsla()
+        } else {
+            colors::BORDER.to_hsla()
+        })
+        .flex()
+        .items_center()
+        .font_family(fonts.mono.clone())
+        .text_size(px(12.0))
+        .cursor_text()
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            this.packages_dialog_key(field, event, window, cx);
+        }));
+    let input = text_field(
+        input,
         value,
         placeholder,
         focus_handle,
         window,
         cx,
-        cx.listener(move |this, text: &str, _, cx| this.packages_insert_text(field, text, cx)),
+        cx.listener(move |this, text: &str, _, cx| {
+            this.packages_set_text(field, text.to_owned(), cx);
+        }),
     );
-
-    let focus_for_click = focus_handle.clone();
     div()
         .flex()
         .flex_col()
@@ -702,34 +728,7 @@ fn render_text_field(
                 .text_color(colors::TEXT_MUTED.to_hsla())
                 .child(label),
         )
-        .child(
-            div()
-                .id(match field {
-                    DialogField::Repo => "packages-dialog-repo",
-                    DialogField::GitRef => "packages-dialog-ref",
-                })
-                .track_focus(focus_handle)
-                .h(px(32.0))
-                .px(px(10.0))
-                .rounded(px(layout::ROW_RADIUS))
-                .bg(colors::BG_INPUT.to_hsla())
-                .border(px(layout::FOCUS_RING_WIDTH))
-                .border_color(colors::BORDER.to_hsla())
-                .flex()
-                .items_center()
-                .font_family(fonts.mono.clone())
-                .text_size(px(12.0))
-                .cursor_text()
-                .keyboard_control()
-                .on_click(cx.listener(move |_this, event, window, cx| {
-                    focus_field(event, &focus_for_click, window, cx);
-                    cx.notify();
-                }))
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                    this.packages_dialog_key(field, event, window, cx);
-                }))
-                .child(display),
-        )
+        .child(input)
 }
 
 fn render_button(

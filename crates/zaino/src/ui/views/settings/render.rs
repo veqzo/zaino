@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::KeyboardControl as _;
 
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -74,6 +75,10 @@ impl SettingsPage {
                 .text_color(colors::PRIMARY_FG.to_hsla())
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .when(!self.model.daemon_fields_dirty(), |el| el.opacity(0.5))
+                .when(
+                    self.model.daemon_fields_dirty(),
+                    crate::ui::KeyboardControl::keyboard_control,
+                )
                 .on_click(cx.listener(|this, _, _, cx| this.save_daemon(cx)))
                 .child("Save changes"),
         )
@@ -124,6 +129,7 @@ impl SettingsPage {
                         .text_color(colors::TEXT_2.to_hsla())
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .keyboard_control()
                         .on_click(cx.listener(|this, _, _, cx| this.restart_daemon(cx)))
                         .child("Restart"),
                 ),
@@ -178,6 +184,7 @@ impl SettingsPage {
                             .text_color(colors::TEXT_2.to_hsla())
                             .cursor_pointer()
                             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                            .keyboard_control()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_store_in_editor(cx);
                                 cx.notify();
@@ -217,6 +224,7 @@ impl SettingsPage {
                             .text_size(px(12.0))
                             .text_color(colors::TEXT_3.to_hsla())
                             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                            .keyboard_control()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.remove_root(index, cx);
                             }))
@@ -250,6 +258,7 @@ impl SettingsPage {
                         .text_color(colors::TEXT_2.to_hsla())
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .keyboard_control()
                         .on_click(cx.listener(|this, _, _, cx| this.add_root(cx)))
                         .child("Add root"),
                 ),
@@ -288,6 +297,7 @@ impl SettingsPage {
                             })
                             .cursor_pointer()
                             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                            .keyboard_control()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.choose_preset(preset, window, cx);
                             }))
@@ -334,6 +344,7 @@ impl SettingsPage {
                             colors::BG_SEGMENT.to_hsla()
                         })
                         .cursor_pointer()
+                        .keyboard_control()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_reduce_motion(cx);
                         }))
@@ -436,7 +447,6 @@ fn text_field(
     cx: &mut Context<SettingsPage>,
 ) -> impl IntoElement {
     let focus = focus.handle(field);
-    let focused = focus.is_focused(window);
     let handle = focus.clone();
     let content = crate::ui::text_input::field_content(
         value,
@@ -454,14 +464,11 @@ fn text_field(
         .py(px(6.0))
         .rounded(px(8.0))
         .border_1()
-        .border_color(if focused {
-            colors::ACCENT.to_hsla()
-        } else {
-            colors::BORDER.to_hsla()
-        })
+        .border_color(colors::BORDER.to_hsla())
         .bg(colors::BG_INPUT.to_hsla())
         .text_size(px(12.0))
         .cursor_text()
+        .keyboard_control()
         .on_click(cx.listener(move |_this, event, window, cx| {
             crate::ui::text_input::focus_field(event, &handle, window, cx);
             cx.notify();

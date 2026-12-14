@@ -330,7 +330,7 @@ impl ZainoShell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{AppContext, TestAppContext};
     use zaino_protocol::{DiscoveredSkillDto, PackagesChangedNotification, PackagesDiscoverResult};
 
     use crate::assets::FontFamilies;
@@ -423,7 +423,12 @@ mod tests {
                 ui: ".SystemUIFont".into(),
                 mono: ".SystemUIFont".into(),
             };
-            let mut shell = ZainoShell::new_with_client(rt.clone(), fonts, mock.clone(), init, cx);
+            // Only package RPCs should run on the runtime counted below.
+            let settings = cx.new(|cx| crate::ui::views::SettingsPage::new(rt.clone(), None, cx));
+            let mut shell = ZainoShell::build(rt.clone(), fonts, settings, cx);
+            shell.connection.mark_connected(init);
+            shell.client = Some(mock.clone());
+            shell.listen_for_daemon_notifications(cx);
             shell.state.route = NavRoute::SkillPackages;
             shell
         });
@@ -537,11 +542,7 @@ mod tests {
             ));
         });
 
-        update(app, |shell, _, cx| {
-            shell.packages_set_text(DialogField::GitRef, "-".to_owned(), cx);
-        });
-        app.run_until_parked();
-        app.simulate_input(window.into(), "final");
+        app.simulate_input(window.into(), "-final");
         assert_state(app, false, true, "main-final");
         load.send(Err(DaemonClientError::Transport {
             detail: "reload failed".to_owned(),

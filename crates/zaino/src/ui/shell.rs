@@ -1,6 +1,7 @@
 //! Root Phase 1 GPUI window shell (`DESIGN.md` §3, §15.1).
 
 mod packages;
+mod quit;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,6 +45,8 @@ pub struct ZainoShell {
     connection: ConnectionState,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
+    connecting: Option<gpui::Task<()>>,
+    quitting: bool,
     files_view: gpui::Entity<AgentConfigFiles>,
     effective_view: gpui::Entity<EffectiveConfigView>,
     sidebar_focus: SidebarFocus,
@@ -119,6 +122,8 @@ impl ZainoShell {
             connection: ConnectionState::Connecting,
             client: None,
             managed_daemon: None,
+            connecting: None,
+            quitting: false,
             files_view,
             effective_view,
             sidebar_focus: SidebarFocus::new(cx),
@@ -177,7 +182,7 @@ impl ZainoShell {
             drop(tx.send(outcome));
         });
 
-        cx.spawn(async move |this, cx| {
+        self.connecting = Some(cx.spawn(async move |this, cx| {
             let outcome = rx
                 .await
                 .unwrap_or_else(|_| Err("daemon connection task stopped unexpectedly".to_owned()));
@@ -195,8 +200,7 @@ impl ZainoShell {
                 }
                 cx.notify();
             }));
-        })
-        .detach();
+        }));
     }
 
     /// Wires a connected client into the shell and every child view.
@@ -401,7 +405,7 @@ impl ZainoShell {
     }
 
     fn retry_daemon(&mut self, cx: &mut Context<Self>) {
-        if !self.connection.begin_retry() {
+        if self.quitting || !self.connection.begin_retry() {
             return;
         }
         self.retry_focus_pending = false;
@@ -884,7 +888,7 @@ impl Drop for ZainoShell {
         let Some(process) = self.managed_daemon.take() else {
             return;
         };
-        process.stop_in_background(self.client.take(), Arc::clone(&self.tokio_rt));
+        drop(process.stop_in_background(self.client.take(), Arc::clone(&self.tokio_rt)));
     }
 }
 

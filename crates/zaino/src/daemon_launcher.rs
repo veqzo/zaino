@@ -203,9 +203,11 @@ impl ManagedDaemonProcess {
         mut self,
         client: Option<Arc<dyn DaemonClient>>,
         runtime: Arc<tokio::runtime::Runtime>,
-    ) {
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, completion) = tokio::sync::oneshot::channel();
         let Some(child) = self.child.take() else {
-            return;
+            done.send(()).ok();
+            return completion;
         };
         #[cfg(windows)]
         let job = self.job.take();
@@ -225,7 +227,9 @@ impl ManagedDaemonProcess {
             drop(parent_pipe);
             // Keep the application runtime alive until the graceful attempt has finished.
             drop(runtime);
+            done.send(()).ok();
         });
+        completion
     }
 }
 

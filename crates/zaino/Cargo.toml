@@ -16,7 +16,7 @@ directories.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 gpui.workspace = true
-gpui-platform.workspace = true
+gpui_platform.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -31,7 +31,7 @@ zaino-protocol.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # GPUI needs font-kit to render text on macOS.
-gpui-platform = { workspace = true, features = ["font-kit"] }
+gpui_platform = { workspace = true, features = ["font-kit"] }
 
 [target.'cfg(windows)'.dependencies]
 # Kill-on-close Job Object so an auto-started Daemon dies with a crashed Client.

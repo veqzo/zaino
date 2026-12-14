@@ -963,6 +963,28 @@ fn find_manifest_slot<'a>(
     })
 }
 
+/// Match an Adopt request through an ancestor alias without resolving the final component.
+/// Callers validate and use the recorded path so a redirected tracked file is still refused.
+pub(crate) fn adopt_manifest_slot<'a>(
+    manifest: &'a StateManifest,
+    native: &Path,
+) -> Option<(&'a PathBuf, &'a ManifestEntry)> {
+    find_manifest_slot(manifest, native).or_else(|| {
+        let name = native.file_name()?;
+        let parent = native.parent()?.canonicalize().ok()?;
+        let mut matches = manifest.entries.iter().filter(|(tracked, _)| {
+            tracked.file_name() == Some(name)
+                && tracked
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .as_ref()
+                    == Some(&parent)
+        });
+        let entry = matches.next()?;
+        matches.next().is_none().then_some(entry)
+    })
+}
+
 /// Returns the manifest entry that tracks `abs_path`, which may be in canonical form.
 pub(crate) fn tracked_manifest_entry<'a>(
     paths: &DaemonPaths,

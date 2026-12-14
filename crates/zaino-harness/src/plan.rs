@@ -483,6 +483,27 @@ pub(crate) fn selects_routing(
     }
 }
 
+/// What a [`PlannedCommand`] renders as in its native Harness file.
+///
+/// The kind decides which approval identity and preview the command gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind<'a> {
+    /// An MCP server entry.
+    McpServer,
+    /// A top-level Claude Code settings key.
+    ClaudeSetting,
+    /// A hook entry.
+    Hook {
+        /// Native hook event name. `agy` hooks use an empty name.
+        event: &'a str,
+        /// Native hook matcher used to match approval records, when one applies.
+        matcher: Option<&'a str>,
+        /// SHA-256 of the referenced Store script bytes when the hook runs a
+        /// script, or `None` when the hook runs an inline command.
+        script_hash: Option<&'a str>,
+    },
+}
+
 /// A rendered command entry before it is added to a native generation plan.
 pub struct PlannedCommand<'a> {
     /// Harness that will interpret the command.
@@ -491,12 +512,8 @@ pub struct PlannedCommand<'a> {
     pub store_path: &'a str,
     /// Native entry name for MCP and agy, or Store name for Claude hooks.
     pub name: &'a str,
-    /// Native hook event and matcher, or no location for MCP servers.
-    pub hook: Option<(&'a str, Option<&'a str>)>,
-    /// Whether this entry is a top-level Claude settings key.
-    pub claude_setting: bool,
-    /// SHA-256 of the referenced Store script bytes, when this is a script hook.
-    pub script_hash: Option<&'a str>,
+    /// What this command renders as.
+    pub kind: CommandKind<'a>,
     /// Command definition with original variable templates.
     pub value: &'a serde_json::Value,
 }

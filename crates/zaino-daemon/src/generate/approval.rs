@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zaino_config::{McpServerEntry, SecretMap, StateManifest, canonical_json_hash, sha256_hex};
 use zaino_harness::{
-    FilePermissions, Harness, NativeTargetKind, PlannedCommand, classify_native_path,
+    CommandKind, FilePermissions, Harness, NativeTargetKind, PlannedCommand, classify_native_path,
     claude_setting_requires_approval, mcp_approval_template, native_scan_files,
 };
 use zaino_protocol::{ConfigApproveResult, PendingApproval};
@@ -89,9 +89,7 @@ impl ApprovedCommands {
             harness,
             store_path: &server.store_path,
             name: &server.name,
-            hook: None,
-            claude_setting: false,
-            script_hash: None,
+            kind: CommandKind::McpServer,
             value: &mcp_approval_template(&server.config),
         };
         self.0.contains(&NormalizedEntry::from(&candidate).id())
@@ -189,10 +187,13 @@ impl Approvals {
             .iter()
             .find(|entry| entry.matches(candidate, previous))
             .or_else(|| {
-                let hook = candidate.hook?;
+                let CommandKind::Hook { event, matcher, .. } = candidate.kind else {
+                    return None;
+                };
                 if candidate.harness != Harness::Claude {
                     return None;
                 }
+                let hook = (event, matcher);
                 // Native Claude entries have no names. Without a manifest match,
                 // show the old entry only if the event and matcher identify one.
                 let mut matching = self.native.iter().filter(|entry| {
@@ -239,28 +240,36 @@ struct NativeCommand {
 
 impl NativeCommand {
     fn command(&self) -> NormalizedEntry<'_> {
+        let kind = if self.claude_setting {
+            CommandKind::ClaudeSetting
+        } else if let Some((event, matcher)) = &self.hook {
+            CommandKind::Hook {
+                event,
+                matcher: matcher.as_deref(),
+                script_hash: None,
+            }
+        } else {
+            CommandKind::McpServer
+        };
         NormalizedEntry::from(&PlannedCommand {
             harness: self.harness,
             store_path: "",
             name: &self.name,
-            hook: self
-                .hook
-                .as_ref()
-                .map(|(event, matcher)| (event.as_str(), matcher.as_deref())),
-            claude_setting: self.claude_setting,
-            script_hash: None,
+            kind,
             value: &self.value,
         })
     }
 
     fn matches(&self, candidate: &PlannedCommand<'_>, previous: Option<&StateManifest>) -> bool {
         if self.harness != candidate.harness
-            || self.claude_setting != candidate.claude_setting
-            || self.hook.is_some() != candidate.hook.is_some()
+            || self.claude_setting != matches!(candidate.kind, CommandKind::ClaudeSetting)
+            || self.hook.is_some() != matches!(candidate.kind, CommandKind::Hook { .. })
         {
             return false;
         }
-        if candidate.harness != Harness::Claude || candidate.hook.is_none() {
+        if candidate.harness != Harness::Claude
+            || !matches!(candidate.kind, CommandKind::Hook { .. })
+        {
             return self.name == candidate.name;
         }
         let Some(sub) = previous
@@ -395,14 +404,23 @@ impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
     fn from(entry: &PlannedCommand<'a>) -> Self {
         let value = entry.value;
         let url = value.get("url").and_then(Value::as_str);
+        let (hook, claude_setting, script_hash) = match entry.kind {
+            CommandKind::McpServer => (None, false, None),
+            CommandKind::ClaudeSetting => (None, true, None),
+            CommandKind::Hook {
+                event,
+                matcher,
+                script_hash,
+            } => (Some((event, matcher)), false, script_hash),
+        };
         Self {
             harness: entry.harness,
-            name: if entry.harness == Harness::Claude && entry.hook.is_some() {
+            name: if entry.harness == Harness::Claude && hook.is_some() {
                 ""
             } else {
                 entry.name
             },
-            hook: entry.hook,
+            hook,
             command: value.get("command").and_then(Value::as_str),
             args: value.get("args").map_or(&[], array),
             url,
@@ -414,8 +432,8 @@ impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
                 .map(|(key, _)| key)
                 .collect(),
             env: value.get("env"),
-            claude_setting: entry.claude_setting.then_some(value),
-            script_hash: entry.script_hash,
+            claude_setting: claude_setting.then_some(value),
+            script_hash,
         }
     }
 }

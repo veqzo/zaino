@@ -25,9 +25,9 @@ pub use json_merge::{
 pub use markdown::rule_native_frontmatter;
 pub use mcp::mcp_approval_template;
 pub use plan::{
-    EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
-    Harness, HarnessGenerationError, PlannedCommand, PlannedFile, TargetPlatform,
-    allowed_partial_json_targets, native_cleanup_boundaries, native_scan_dirs, native_scan_files,
-    passthrough_partial_json_targets, plan_generation, plan_generation_with_command_filter,
-    plan_harness_generation,
+    CommandKind, EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan,
+    GenerationWarning, Harness, HarnessGenerationError, PlannedCommand, PlannedFile,
+    TargetPlatform, allowed_partial_json_targets, native_cleanup_boundaries, native_scan_dirs,
+    native_scan_files, passthrough_partial_json_targets, plan_generation,
+    plan_generation_with_command_filter, plan_harness_generation,
 };

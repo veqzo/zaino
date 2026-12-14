@@ -168,15 +168,37 @@ impl Field {
         window.refresh();
     }
 
-    fn insert(&self, text: &str, window: &mut Window, cx: &mut App) {
-        let text = single_line(text);
-        if !text.is_empty() {
-            let mut editor = self.editor.borrow_mut();
-            let range = editor.replacement_range();
-            editor.replace(range, &text);
-            drop(editor);
-            self.commit(window, cx);
+    /// Replaces `range` (UTF-8), or the active selection/composition, with one-line `text`.
+    /// `allow_empty` replaces an explicit range with nothing or cancels composition.
+    fn replace_text(
+        &self,
+        range: Option<Range<usize>>,
+        raw: &str,
+        allow_empty: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let text = single_line(raw);
+        if text.is_empty() && (!raw.is_empty() || !allow_empty) {
+            return;
         }
+        let mut editor = self.editor.borrow_mut();
+        // Windows sends an empty replacement without a range when it cancels composition.
+        if text.is_empty() && range.is_none() {
+            editor.cancel_composition();
+            drop(editor);
+            window.notify_text_input_changed(&self.focus);
+            window.refresh();
+            return;
+        }
+        let range = range.unwrap_or_else(|| editor.replacement_range());
+        editor.replace(range, &text);
+        drop(editor);
+        self.commit(window, cx);
+    }
+
+    fn insert(&self, text: &str, window: &mut Window, cx: &mut App) {
+        self.replace_text(None, text, false, window, cx);
     }
 
     fn key_down(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {

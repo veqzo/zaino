@@ -55,26 +55,11 @@ impl InputHandler for NativeInput {
         if !self.field.focus.is_focused(window) {
             return;
         }
-        let filtered = single_line(text);
-        if filtered.is_empty() && !text.is_empty() {
-            return;
-        }
-        let mut editor = self.field.editor.borrow_mut();
-        // Windows sends an empty replacement without a range when it cancels composition.
-        if range.is_none() && filtered.is_empty() {
-            editor.cancel_composition();
-            drop(editor);
-            window.notify_text_input_changed(&self.field.focus);
-            window.refresh();
-            return;
-        }
-        let range = range.map_or_else(
-            || editor.replacement_range(),
-            |range| from_utf16(&editor.text, range),
-        );
-        editor.replace(range, &filtered);
-        drop(editor);
-        self.field.commit(window, cx);
+        let range = range.map(|range| {
+            let editor = self.field.editor.borrow();
+            from_utf16(&editor.text, range)
+        });
+        self.field.replace_text(range, text, true, window, cx);
     }
 
     fn replace_and_mark_text_in_range(

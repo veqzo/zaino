@@ -11,7 +11,7 @@ use crate::hooks::{
     ExpandedHookCommand, expand_hook_command, expand_raw_matcher, is_legacy_sync_hook,
     push_inline_hook_warnings, record_missing_hook_vars, retain_approved_script,
 };
-use crate::plan::{CommandFilter, PlannedCommand, selects_hook};
+use crate::plan::{CommandFilter, CommandKind, PlannedCommand, selects_hook};
 use crate::{
     GenerationContext, GenerationPlan, GenerationWarning, Harness, HarnessGenerationError,
     SectionCarryover,
@@ -86,9 +86,11 @@ pub(super) fn plan_claude_hooks(
             harness: Harness::Claude,
             store_path: &hook.store_path,
             name: &hook.name,
-            hook: Some((event_name, approval_matcher)),
-            claude_setting: false,
-            script_hash: expanded_res.script_hash.as_deref(),
+            kind: CommandKind::Hook {
+                event: event_name,
+                matcher: approval_matcher,
+                script_hash: expanded_res.script_hash.as_deref(),
+            },
             value: &claude_hook_handler(expanded_res.template, hook.timeout),
         }) {
             failed_hooks.insert(hook.name.clone(), hook.store_path.clone());

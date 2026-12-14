@@ -13,7 +13,8 @@ use crate::mcp::{
     mcp_to_json,
 };
 use crate::plan::{
-    CommandFilter, PlannedCommand, selects_mcp, selects_routing, selects_rule, selects_skill,
+    CommandFilter, CommandKind, PlannedCommand, selects_mcp, selects_routing, selects_rule,
+    selects_skill,
 };
 use crate::{
     FilePermissions, GenerationContext, GenerationPlan, GenerationWarning, Harness,
@@ -151,9 +152,7 @@ fn plan_mcp(
                     harness: Harness::Claude,
                     store_path: &server.store_path,
                     name: &server.name,
-                    hook: None,
-                    claude_setting: false,
-                    script_hash: None,
+                    kind: CommandKind::McpServer,
                     value: &mcp_approval_template(&server.config),
                 }) {
                     failed_servers.insert(server.name.clone(), server.store_path.clone());

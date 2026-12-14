@@ -17,8 +17,8 @@ use crate::hooks::{
 use crate::markdown::{evaluate_body, plan_root_rules, plan_skills, render_with_frontmatter};
 use crate::mcp::{McpJsonFormat, expand_mcp_entry, mcp_approval_template, mcp_to_json};
 use crate::plan::{
-    CommandFilter, PlannedCommand, selects_hook, selects_mcp, selects_rule, selects_skill,
-    serialize_json_pretty,
+    CommandFilter, CommandKind, PlannedCommand, selects_hook, selects_mcp, selects_rule,
+    selects_skill, serialize_json_pretty,
 };
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
@@ -170,9 +170,7 @@ fn plan_mcp(
                     harness: Harness::Agy,
                     store_path: &server.store_path,
                     name: &server.name,
-                    hook: None,
-                    claude_setting: false,
-                    script_hash: None,
+                    kind: CommandKind::McpServer,
                     value: &mcp_approval_template(&server.config),
                 }) {
                     failed_servers.insert(server.name.clone(), server.store_path.clone());
@@ -285,9 +283,11 @@ fn plan_hooks(
             harness: Harness::Agy,
             store_path: &hook.store_path,
             name: &hook.name,
-            hook: Some(("", None)),
-            claude_setting: false,
-            script_hash: expanded_res.script_hash.as_deref(),
+            kind: CommandKind::Hook {
+                event: "",
+                matcher: None,
+                script_hash: expanded_res.script_hash.as_deref(),
+            },
             value: &agy_hook_handler(expanded_res.template, ctx.platform, hook.timeout),
         }) {
             failed_hooks.insert(hook.name.clone(), hook.store_path.clone());

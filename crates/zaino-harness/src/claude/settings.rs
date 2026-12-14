@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value};
 use zaino_config::{ExpansionMode, expand_json_value};
 
-use crate::plan::{CommandFilter, PlannedCommand};
+use crate::plan::{CommandFilter, CommandKind, PlannedCommand};
 use crate::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, Harness,
     HarnessGenerationError, PatchCarryover, PlannedJsonPatch, SectionCarryover,
@@ -203,9 +203,7 @@ fn approve_claude_setting(
             harness: Harness::Claude,
             store_path: "settings.toml",
             name: key,
-            hook: None,
-            claude_setting: true,
-            script_hash: None,
+            kind: CommandKind::ClaudeSetting,
             value,
         })
     {

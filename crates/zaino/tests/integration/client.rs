@@ -379,7 +379,7 @@ fn allocate_free_loopback_port() -> anyhow::Result<u16> {
 
 const DAEMON_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 
-fn resolve_or_build_daemon_bin() -> anyhow::Result<PathBuf> {
+pub(super) fn resolve_or_build_daemon_bin() -> anyhow::Result<PathBuf> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()

@@ -19,3 +19,17 @@ pub(crate) fn with_omitted_secrets(message: String, count: usize) -> String {
     let label = if count == 1 { "secret" } else { "secrets" };
     format!("{message} ({count} {label} omitted)")
 }
+
+/// Use render order for traversal and the Client accent for keyboard focus.
+pub(crate) trait KeyboardControl: gpui::InteractiveElement {
+    fn keyboard_control(self) -> Self {
+        use gpui::Styled as _;
+        self.tab_index(0).focus_visible(|style| {
+            style
+                .opacity(1.0)
+                .border(gpui::px(crate::theme::layout::FOCUS_RING_WIDTH))
+                .border_color(crate::theme::colors::ACCENT.to_hsla())
+        })
+    }
+}
+impl KeyboardControl for gpui::Stateful<gpui::Div> {}

@@ -50,10 +50,10 @@ pub(crate) struct SettingsFocus {
 impl SettingsFocus {
     fn new(cx: &mut Context<SettingsPage>) -> Self {
         Self {
-            machine: cx.focus_handle(),
-            remote: cx.focus_handle(),
-            search_root: cx.focus_handle(),
-            custom_template: cx.focus_handle(),
+            machine: cx.focus_handle().tab_stop(true),
+            remote: cx.focus_handle().tab_stop(true),
+            search_root: cx.focus_handle().tab_stop(true),
+            custom_template: cx.focus_handle().tab_stop(true),
         }
     }
 

@@ -1,5 +1,6 @@
 //! Agent config Files mode split view (`DESIGN.md` §4.8, §12, §15.1).
 
+use crate::ui::KeyboardControl as _;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -509,6 +510,7 @@ impl AgentConfigFiles {
                     colors::TEXT_2.to_hsla()
                 })
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .keyboard_control()
                 .on_click(cx.listener(|view, _, _, cx| view.open_selected_in_editor(cx)))
                 .child(if self.editor_busy {
                     "Opening…"
@@ -700,6 +702,7 @@ fn render_file_row(
             colors::TRANSPARENT.to_hsla()
         })
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+        .keyboard_control()
         .on_click(cx.listener(move |view, _, _, cx| view.load_file(&path, cx)))
         .child(div().size(px(6.0)).rounded_full().bg(if row.drifted {
             colors::WARNING.to_hsla()
@@ -794,6 +797,7 @@ fn action_button(
         button
             .cursor_pointer()
             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+            .keyboard_control()
             .on_click(on_click)
     } else {
         button

@@ -1,5 +1,6 @@
 //! Phase 1 fixed 244px sidebar (`DESIGN.md` §4.1, §15.1, §15.3).
 
+use crate::ui::KeyboardControl as _;
 use gpui::{
     Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
@@ -26,10 +27,10 @@ impl SidebarFocus {
     /// Allocates focus handles for all four Phase 1 sidebar items.
     pub fn new(cx: &mut Context<crate::ui::ZainoShell>) -> Self {
         Self {
-            agent_config: cx.focus_handle(),
-            skill_packages: cx.focus_handle(),
-            sync_row: cx.focus_handle(),
-            settings: cx.focus_handle(),
+            agent_config: cx.focus_handle().tab_stop(true),
+            skill_packages: cx.focus_handle().tab_stop(true),
+            sync_row: cx.focus_handle().tab_stop(true),
+            settings: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -57,7 +58,6 @@ pub(crate) fn render_sidebar<V: 'static>(
     focus: &SidebarFocus,
     daemon_connected: bool,
     pulse: &Entity<SyncPulseRing>,
-    window: &Window,
     cx: &mut Context<V>,
     on_activate: impl Fn(&mut V, SidebarItem, &mut Window, &mut Context<V>) + Copy + 'static,
 ) -> Div {
@@ -80,7 +80,6 @@ pub(crate) fn render_sidebar<V: 'static>(
         IconName::Implementer,
         agent_active,
         focus.handle(SidebarItem::AgentConfig),
-        window,
         cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::AgentConfig, window, cx);
         }),
@@ -93,7 +92,6 @@ pub(crate) fn render_sidebar<V: 'static>(
         IconName::Planner,
         packages_active,
         focus.handle(SidebarItem::SkillPackages),
-        window,
         cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::SkillPackages, window, cx);
         }),
@@ -103,7 +101,6 @@ pub(crate) fn render_sidebar<V: 'static>(
         &state.sync,
         pulse,
         focus.handle(SidebarItem::SyncRow),
-        window,
         cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::SyncRow, window, cx);
         }),
@@ -137,12 +134,9 @@ pub(crate) fn render_sidebar<V: 'static>(
             colors::TRANSPARENT.to_hsla()
         })
         .border(px(layout::FOCUS_RING_WIDTH))
-        .border_color(if focus.handle(SidebarItem::Settings).is_focused(window) {
-            colors::ACCENT.to_hsla()
-        } else {
-            colors::TRANSPARENT.to_hsla()
-        })
+        .border_color(colors::TRANSPARENT.to_hsla())
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+        .keyboard_control()
         .on_click(cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::Settings, window, cx);
         }))
@@ -167,10 +161,6 @@ pub(crate) fn render_sidebar<V: 'static>(
         .child(settings_row)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "sidebar nav row helper groups id, label, optional hint, icon, active/focus state, and click handler"
-)]
 fn render_nav_row(
     id: &'static str,
     label: &'static str,
@@ -178,10 +168,8 @@ fn render_nav_row(
     icon: IconName,
     active: bool,
     focus_handle: &FocusHandle,
-    window: &Window,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    let focused = focus_handle.is_focused(window);
     let mut row = div()
         .id(id)
         .track_focus(focus_handle)
@@ -198,12 +186,9 @@ fn render_nav_row(
             colors::TRANSPARENT.to_hsla()
         })
         .border(px(layout::FOCUS_RING_WIDTH))
-        .border_color(if focused {
-            colors::ACCENT.to_hsla()
-        } else {
-            colors::TRANSPARENT.to_hsla()
-        })
+        .border_color(colors::TRANSPARENT.to_hsla())
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+        .keyboard_control()
         .on_click(on_click)
         .child(
             div()
@@ -249,7 +234,6 @@ fn render_sync_row(
     sync: &SyncBadge,
     pulse: &Entity<SyncPulseRing>,
     focus_handle: &FocusHandle,
-    window: &Window,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let (dot_color, text) = match sync {
@@ -274,7 +258,6 @@ fn render_sync_row(
             .into_any_element()
     };
 
-    let focused = focus_handle.is_focused(window);
     let mut row = div()
         .id("nav-sync-row")
         .track_focus(focus_handle)
@@ -286,12 +269,9 @@ fn render_sync_row(
         .gap(px(8.0))
         .cursor_pointer()
         .border(px(layout::FOCUS_RING_WIDTH))
-        .border_color(if focused {
-            colors::ACCENT.to_hsla()
-        } else {
-            colors::TRANSPARENT.to_hsla()
-        })
+        .border_color(colors::TRANSPARENT.to_hsla())
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+        .keyboard_control()
         .on_click(on_click)
         .child(dot)
         .child(

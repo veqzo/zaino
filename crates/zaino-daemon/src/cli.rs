@@ -141,7 +141,7 @@ impl From<HarnessArg> for Harness {
 enum PackageCommand {
     /// Install a Skill package from a git repository into the Store.
     Add {
-        /// Git repository URL or local path.
+        /// Git repository URL or local path. UNC paths are refused.
         repo: String,
         /// Optional branch, tag, or commit ref to pin.
         #[arg(long = "ref")]

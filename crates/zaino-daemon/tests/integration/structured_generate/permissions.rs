@@ -22,6 +22,8 @@ fn check_windows_user_only(path: &std::path::Path) -> std::io::Result<bool> {
                 $rules[0].FileSystemRights -ne 'FullControl') { exit 1 }
         ",
         ])
+        // PowerShell 7 module paths break module autoload in Windows PowerShell.
+        .env_remove("PSModulePath")
         .env("ZAINO_TEST_ACL_PATH", path)
         .status()?;
     Ok(status.success())

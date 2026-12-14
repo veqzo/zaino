@@ -108,6 +108,8 @@ async fn project_probe_fails_when_windows_job_assignment_is_denied() -> anyhow::
         std::time::Duration::from_secs(5),
         tokio::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            // PowerShell 7 module paths break module autoload in Windows PowerShell.
+            .env_remove("PSModulePath")
             .kill_on_drop(true)
             .status(),
     )

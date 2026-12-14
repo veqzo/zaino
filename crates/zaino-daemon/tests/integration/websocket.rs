@@ -1750,6 +1750,8 @@ async fn assert_pipe_waiters_exited(
         );
         let status = tokio::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            // PowerShell 7 module paths break module autoload in Windows PowerShell.
+            .env_remove("PSModulePath")
             .kill_on_drop(true)
             .status()
             .await?;

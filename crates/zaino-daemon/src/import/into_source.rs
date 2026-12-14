@@ -13,6 +13,7 @@ use zaino_harness::{
 };
 use zaino_protocol::StoreRelativePath;
 
+use crate::drift::adopt_manifest_slot;
 use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 use crate::generate::{GenerateError, load_manifest, save_manifest};
 use crate::identity::{read_env_machine, resolve_machine_identity, resolve_machine_role};
@@ -70,10 +71,7 @@ pub(crate) fn adopt_into_source(
     let manifest_path = paths.state_manifest_path();
     let mut manifest = load_manifest(&manifest_path)?
         .ok_or_else(|| refuse("no Store source is recorded in the state manifest"))?;
-    let (native, entry) = manifest
-        .entries
-        .iter()
-        .find(|(tracked, _)| paths_lexically_equal(tracked, &native))
+    let (native, entry) = adopt_manifest_slot(&manifest, &native)
         .map(|(native, entry)| (native.clone(), entry))
         .ok_or_else(|| refuse("no Store source is recorded for this native path"))?;
     let native = native.as_path();

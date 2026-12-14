@@ -100,6 +100,8 @@ The Daemon keeps a per-Machine state manifest in its OS data directory (outside 
 
 Manifest version 2 already records contributing Store-relative paths in each entry's `sources` list. An entry with a missing or empty list has no recorded source.
 
+Adopt accepts another spelling of the same parent directory, such as a path through a symlinked home ancestor. It matches the final file name and checks the recorded native path for redirection before using it.
+
 `zaino-daemon import --into-source <native-path>` and `config.adopt_into_source` write a native edit back to its sole recorded Store source. The RPC takes the same fields as `config.adopt` and checks that `store_path` matches the manifest. The same action appears in the Client's drift card when a target has one recorded source and uses a supported format.
 
 The Daemon checks that generation can reproduce the edit from that source. It preserves Store frontmatter and conditional content outside the active Harness, Machine, and Role. It refuses to write when the source is missing, generation would change the edit, the Store's generated content changed independently, or the native file contains a suspected secret. A root file assembled from multiple rules and a JSON file with partially owned sections also refuse. The source, native file, and manifest retain their bytes on refusal or cancellation before the write.

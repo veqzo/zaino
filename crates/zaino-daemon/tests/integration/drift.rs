@@ -1590,6 +1590,40 @@ fn adopt_into_source_replaces_only_the_recorded_root_rule() -> anyhow::Result<()
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn adopt_into_source_matches_both_spellings_of_a_linked_ancestor() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let parent = tmp.path().canonicalize()?;
+    let real = parent.join("real");
+    fs::create_dir(&real)?;
+    let link = parent.join("link");
+    std::os::unix::fs::symlink(&real, &link)?;
+    for record_link in [true, false] {
+        let home = tempfile::tempdir_in(if record_link { &link } else { &real })?;
+        let store = init_source_adopt_store(&home)?;
+        let source = "rules/01-core.md";
+        write_store_file(&store, source, b"---\nroot: true\n---\n# Original\n");
+        generate_source_adopt_fixture(&home)?;
+        let relative = Path::new(".claude/CLAUDE.md");
+        write_native_file(&home.path().join(relative), "# Edited\n");
+        // A relative argument uses the physical cwd. Pass an absolute alias for the reverse case.
+        let argument = if record_link {
+            relative.to_owned()
+        } else {
+            link.join(home.path().strip_prefix(&real)?).join(relative)
+        };
+        let output = adopt_source(&home, &argument)?;
+        assert!(output.status.success(), "{}", stderr_text(&output));
+        assert_eq!(
+            fs::read(store.join(source))?,
+            b"---\nroot: true\n---\n# Edited\n"
+        );
+        assert_eq!(detect_drift(&daemon_paths(&home))?.drifted, []);
+    }
+    Ok(())
+}
+
 #[test]
 fn adopt_into_source_refuses_old_manifest_without_sources() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;

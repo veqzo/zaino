@@ -12,6 +12,7 @@ use super::cache::{
     write_tree_files,
 };
 use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw};
+use crate::programs::ProgramTable;
 
 /// Summary of computed local patches for one skill in a package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub struct PackageSkillPatch {
 /// Recomputes `packages/<name>/patches/*.patch` by diffing the pristine cached upstream commit
 /// against `~/.zaino/skills/<skill>/`.
 pub(super) fn sync_package_patches(
+    programs: &ProgramTable,
     store_root: &StoreRoot,
     cache_dir: &Path,
     manifest: &PackageManifest,
@@ -44,7 +46,7 @@ pub(super) fn sync_package_patches(
     let skills_root = store_skills_root(store_root.as_path())?;
     let mut budget = PackageReadBudget::default();
     let root_files = if manifest.skills.iter().any(|skill| skill.license_from_root) {
-        read_license_files(cache_dir, &manifest.commit, ".", &mut budget)?.files
+        read_license_files(programs, cache_dir, &manifest.commit, ".", &mut budget)?.files
     } else {
         BTreeMap::new()
     };
@@ -52,6 +54,7 @@ pub(super) fn sync_package_patches(
     let mut pristine_skills = Vec::with_capacity(manifest.skills.len());
     for skill in &manifest.skills {
         let mut pristine = read_tree_files(
+            programs,
             cache_dir,
             &manifest.commit,
             &skill.upstream_path,
@@ -77,7 +80,7 @@ pub(super) fn sync_package_patches(
         let vendored_dir = store_root.as_path().join("skills").join(&skill.name);
         let vendored = read_dir_files(&vendored_dir, std::slice::from_ref(&skills_root))?.files;
 
-        let diff_bytes = compute_dir_diff(&skill.name, &pristine, &vendored)?;
+        let diff_bytes = compute_dir_diff(programs, &skill.name, &pristine, &vendored)?;
         let patch_file = patches_dir.join(format!("{}.patch", skill.name));
 
         if diff_bytes.is_empty() {
@@ -160,6 +163,7 @@ pub(super) fn read_existing_patch_summaries(
 }
 
 fn compute_dir_diff(
+    programs: &ProgramTable,
     skill_name: &str,
     pristine: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
     vendored: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
@@ -180,6 +184,7 @@ fn compute_dir_diff(
     let a_rel = format!("a/{skill_name}");
     let b_rel = format!("b/{skill_name}");
     let output = run_git_raw(
+        programs,
         Some(tmp.path()),
         ["diff", "--no-index", "--", &a_rel, &b_rel],
         DEFAULT_GIT_TIMEOUT,

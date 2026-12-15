@@ -11,6 +11,7 @@ use super::{
     CaptureLimits, DEFAULT_GIT_TIMEOUT, GitError, GitOutput, format_git_args, require_git_success,
     run_git_raw, run_git_raw_full,
 };
+use crate::programs::ProgramTable;
 
 #[cfg(test)]
 #[derive(Default)]
@@ -47,6 +48,7 @@ impl TransferBudget {
 
 /// Runs Git with a pack input budget and checks the full object database before publication.
 pub(crate) fn run_git_transfer(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: &[&str],
     allow_file: bool,
@@ -74,7 +76,7 @@ pub(crate) fn run_git_transfer(
 
     let exec_path_args = ["--exec-path"];
     let output = require_git_success(
-        run_git_raw(None, exec_path_args, DEFAULT_GIT_TIMEOUT)?,
+        run_git_raw(programs, None, exec_path_args, DEFAULT_GIT_TIMEOUT)?,
         &exec_path_args,
     )?;
     let exec_path = PathBuf::from(output.stdout_lossy().trim());
@@ -142,6 +144,7 @@ pub(crate) fn run_git_transfer(
     ];
     require_git_success(
         run_git_raw_full(
+            programs,
             Some(wrapper.path()),
             probe,
             DEFAULT_GIT_TIMEOUT,
@@ -156,7 +159,15 @@ pub(crate) fn run_git_transfer(
             "Git could not load its pack input guard",
         )));
     }
-    let output = run_git_raw_full(cwd, args, DEFAULT_GIT_TIMEOUT, allow_file, None, limits)?;
+    let output = run_git_raw_full(
+        programs,
+        cwd,
+        args,
+        DEFAULT_GIT_TIMEOUT,
+        allow_file,
+        None,
+        limits,
+    )?;
     let refused = transfer.wrapper.join("refused").is_file();
     let pack_limit_error = !output.status.success()
         && output

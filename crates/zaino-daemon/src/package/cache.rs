@@ -15,6 +15,7 @@ use crate::git::{
     DEFAULT_GIT_TIMEOUT, GitError, GitOutput, is_local_repo, is_unc_repo, require_git_success,
     run_git, run_git_bounded, run_git_raw, run_git_transfer,
 };
+use crate::programs::ProgramTable;
 
 /// Largest single file accepted from an upstream package.
 pub(crate) const MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
@@ -181,11 +182,16 @@ pub(super) fn reject_option_like(field: &'static str, value: &str) -> Result<(),
 }
 
 /// Ensures the upstream cache repository exists and is fetched from `repo`.
-pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), PackageError> {
-    sync_cache_repo_with_limit(cache_dir, repo, MAX_CACHE_OBJECT_BYTES)
+pub(super) fn sync_cache_repo(
+    programs: &ProgramTable,
+    cache_dir: &Path,
+    repo: &str,
+) -> Result<(), PackageError> {
+    sync_cache_repo_with_limit(programs, cache_dir, repo, MAX_CACHE_OBJECT_BYTES)
 }
 
 fn sync_cache_repo_with_limit(
+    programs: &ProgramTable,
     cache_dir: &Path,
     repo: &str,
     limit: u64,
@@ -198,7 +204,7 @@ fn sync_cache_repo_with_limit(
         return Err(PackageError::EmbeddedRepoCredentials);
     }
     let allow_file = is_local_repo(repo);
-    recover_cache(cache_dir)?;
+    recover_cache(programs, cache_dir)?;
     if cache_dir.join(".git").is_dir() {
         let args = [
             "fetch",
@@ -209,7 +215,7 @@ fn sync_cache_repo_with_limit(
             "origin",
         ];
         require_git_success(
-            fetch_staged(cache_dir, &args, allow_file, limit, Some(repo))?,
+            fetch_staged(programs, cache_dir, &args, allow_file, limit, Some(repo))?,
             &args,
         )?;
         return Ok(());
@@ -237,7 +243,7 @@ fn sync_cache_repo_with_limit(
         repo,
         &dest,
     ];
-    let output = cache_transfer(None, &args, allow_file, &staged_repo, limit)?;
+    let output = cache_transfer(programs, None, &args, allow_file, &staged_repo, limit)?;
     require_git_success(output, &args)?;
     std::fs::rename(&staged_repo, cache_dir).map_err(|source| PackageError::Io {
         path: cache_dir.to_path_buf(),
@@ -252,7 +258,7 @@ fn cache_backup(cache_dir: &Path) -> PathBuf {
     parent.join("package cache recovery").join(name)
 }
 
-fn recover_cache(cache_dir: &Path) -> Result<(), PackageError> {
+fn recover_cache(programs: &ProgramTable, cache_dir: &Path) -> Result<(), PackageError> {
     let backup = cache_backup(cache_dir);
     let live_git = cache_dir.join(".git");
     let io_error = |source| PackageError::Io {
@@ -271,7 +277,11 @@ fn recover_cache(cache_dir: &Path) -> Result<(), PackageError> {
     }
     match fs::symlink_metadata(&live_git) {
         Ok(metadata) if metadata.is_dir() => {
-            run_git(Some(cache_dir), ["rev-parse", "--resolve-git-dir", ".git"])?;
+            run_git(
+                programs,
+                Some(cache_dir),
+                ["rev-parse", "--resolve-git-dir", ".git"],
+            )?;
             fs::remove_dir_all(&backup).map_err(io_error)
         }
         Ok(_) => Err(io_error(std::io::Error::other(
@@ -286,6 +296,7 @@ fn recover_cache(cache_dir: &Path) -> Result<(), PackageError> {
 }
 
 fn cache_transfer(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: &[&str],
     allow_file: bool,
@@ -298,6 +309,7 @@ fn cache_transfer(
         .chain(args.iter().copied())
         .collect();
     run_git_transfer(
+        programs,
         cwd,
         &transfer_args,
         allow_file,
@@ -307,6 +319,7 @@ fn cache_transfer(
 }
 
 fn fetch_staged(
+    programs: &ProgramTable,
     cache_dir: &Path,
     args: &[&str],
     allow_file: bool,
@@ -314,7 +327,7 @@ fn fetch_staged(
     repo: Option<&str>,
 ) -> Result<GitOutput, PackageError> {
     // Validate the source repository with Git before copying its metadata.
-    run_git(Some(cache_dir), ["rev-parse", "--git-dir"])?;
+    run_git(programs, Some(cache_dir), ["rev-parse", "--git-dir"])?;
     let live_git = cache_dir.join(".git");
     let io_error = |source| PackageError::Io {
         path: live_git.clone(),
@@ -331,11 +344,13 @@ fn fetch_staged(
     copy_git_dir(&live_git, &staged_git, false).map_err(io_error)?;
     if let Some(repo) = repo {
         run_git(
+            programs,
             Some(staging.path()),
             ["remote", "set-url", "origin", "--", repo],
         )?;
     }
     let output = cache_transfer(
+        programs,
         Some(staging.path()),
         args,
         allow_file,
@@ -410,11 +425,12 @@ fn copy_git_dir(from: &Path, to: &Path, in_objects: bool) -> std::io::Result<()>
 /// `not_found` receives the exit code and trimmed stderr of a failed run. Spawn, wait and
 /// timeout errors, and every other failure, propagate as typed errors.
 fn lookup(
+    programs: &ProgramTable,
     cache_dir: &Path,
     args: &[&str],
     not_found: impl Fn(Option<i32>, &str) -> bool,
 ) -> Result<Option<GitOutput>, PackageError> {
-    let output = run_git_raw(Some(cache_dir), args, DEFAULT_GIT_TIMEOUT)?;
+    let output = run_git_raw(programs, Some(cache_dir), args, DEFAULT_GIT_TIMEOUT)?;
     lookup_result(output, args, not_found)
 }
 
@@ -439,9 +455,14 @@ fn quiet_miss(code: Option<i32>, stderr: &str) -> bool {
 }
 
 /// Resolves a revision expression to a commit SHA; `None` when it does not exist.
-fn rev_parse_commit(cache_dir: &Path, rev: &str) -> Result<Option<String>, PackageError> {
+fn rev_parse_commit(
+    programs: &ProgramTable,
+    cache_dir: &Path,
+    rev: &str,
+) -> Result<Option<String>, PackageError> {
     let spec = format!("{rev}^{{commit}}");
     let found = lookup(
+        programs,
         cache_dir,
         &[
             "rev-parse",
@@ -457,6 +478,7 @@ fn rev_parse_commit(cache_dir: &Path, rev: &str) -> Result<Option<String>, Packa
 
 /// Resolves `git_ref` (or the repository's default branch) to `(resolved_ref, commit_sha)`.
 pub(super) fn resolve_target_commit(
+    programs: &ProgramTable,
     cache_dir: &Path,
     git_ref: Option<&str>,
     allow_file: bool,
@@ -481,7 +503,14 @@ pub(super) fn resolve_target_commit(
             trimmed,
         ];
         let fetched = lookup_result(
-            fetch_staged(cache_dir, &args, allow_file, MAX_CACHE_OBJECT_BYTES, None)?,
+            fetch_staged(
+                programs,
+                cache_dir,
+                &args,
+                allow_file,
+                MAX_CACHE_OBJECT_BYTES,
+                None,
+            )?,
             &args,
             |_, stderr| {
                 stderr.contains("couldn't find remote ref")
@@ -491,7 +520,7 @@ pub(super) fn resolve_target_commit(
             },
         )?;
         if fetched.is_some()
-            && let Some(sha) = rev_parse_commit(cache_dir, "FETCH_HEAD")?
+            && let Some(sha) = rev_parse_commit(programs, cache_dir, "FETCH_HEAD")?
         {
             return Ok((Some(trimmed.to_owned()), sha));
         }
@@ -501,7 +530,7 @@ pub(super) fn resolve_target_commit(
             format!("refs/tags/{trimmed}"),
             trimmed.to_owned(),
         ] {
-            if let Some(sha) = rev_parse_commit(cache_dir, &candidate)? {
+            if let Some(sha) = rev_parse_commit(programs, cache_dir, &candidate)? {
                 return Ok((Some(trimmed.to_owned()), sha));
             }
         }
@@ -511,6 +540,7 @@ pub(super) fn resolve_target_commit(
     }
 
     let symbolic = lookup(
+        programs,
         cache_dir,
         &[
             "symbolic-ref",
@@ -522,7 +552,7 @@ pub(super) fn resolve_target_commit(
     )?;
     if let Some(out) = symbolic {
         let branch_ref = out.stdout_lossy().trim().to_owned();
-        if let Some(sha) = rev_parse_commit(cache_dir, &branch_ref)? {
+        if let Some(sha) = rev_parse_commit(programs, cache_dir, &branch_ref)? {
             let short_branch = branch_ref
                 .strip_prefix("origin/")
                 .unwrap_or(&branch_ref)
@@ -536,7 +566,7 @@ pub(super) fn resolve_target_commit(
         "refs/remotes/origin/master",
         "HEAD",
     ] {
-        if let Some(sha) = rev_parse_commit(cache_dir, fallback)? {
+        if let Some(sha) = rev_parse_commit(programs, cache_dir, fallback)? {
             let branch = fallback
                 .strip_prefix("refs/remotes/origin/")
                 .map(str::to_owned);
@@ -558,12 +588,14 @@ fn validate_tree_path(path: &str) -> Result<(), PackageError> {
 
 /// Reads all files inside `upstream_path` at `commit` from the cache git object database.
 pub(super) fn read_tree_files(
+    programs: &ProgramTable,
     cache_dir: &Path,
     commit: &str,
     upstream_path: &str,
     budget: &mut PackageReadBudget,
 ) -> Result<ReadFiles, PackageError> {
     read_tree(
+        programs,
         cache_dir,
         commit,
         Some(upstream_path),
@@ -574,12 +606,14 @@ pub(super) fn read_tree_files(
 
 /// Reads only direct license candidates at the given upstream path.
 pub(super) fn read_license_files(
+    programs: &ProgramTable,
     cache_dir: &Path,
     commit: &str,
     upstream_path: &str,
     budget: &mut PackageReadBudget,
 ) -> Result<ReadFiles, PackageError> {
     read_tree(
+        programs,
         cache_dir,
         commit,
         Some(upstream_path),
@@ -589,6 +623,7 @@ pub(super) fn read_license_files(
 }
 
 fn read_tree(
+    programs: &ProgramTable,
     cache_dir: &Path,
     commit: &str,
     upstream_path: Option<&str>,
@@ -609,7 +644,7 @@ fn read_tree(
         args.push(path);
     }
 
-    let output = run_git_bounded(Some(cache_dir), args, MAX_TREE_OUTPUT_BYTES)?;
+    let output = run_git_bounded(programs, Some(cache_dir), args, MAX_TREE_OUTPUT_BYTES)?;
     let prefix = upstream_path
         .filter(|path| *path != ".")
         .map_or_default(|path| format!("{}/", path.trim_matches('/')));
@@ -670,7 +705,12 @@ fn read_tree(
         };
         budget.charge(rel_str, size)?;
         // The size in ls-tree belongs to the same immutable Git object.
-        let blob = run_git_bounded(Some(cache_dir), ["cat-file", "blob", blob_sha], size)?;
+        let blob = run_git_bounded(
+            programs,
+            Some(cache_dir),
+            ["cat-file", "blob", blob_sha],
+            size,
+        )?;
         read.files.insert(PathBuf::from(rel_str), blob.stdout);
     }
 
@@ -779,11 +819,13 @@ pub(crate) fn probe_bounded_package_read(
 
 /// Discovers regular `SKILL.md` markers from a commit, with no working tree.
 pub(super) fn discover_skills(
+    programs: &ProgramTable,
     repo_dir: &Path,
     commit: &str,
     package_name: &str,
 ) -> Result<Vec<DiscoveredSkill>, PackageError> {
     let output = run_git_bounded(
+        programs,
         Some(repo_dir),
         [
             "ls-tree",
@@ -1074,10 +1116,11 @@ mod tests {
     #[test]
     fn resolve_target_commit_propagates_git_spawn_errors_instead_of_reporting_a_missing_ref() {
         let missing = Path::new("/nonexistent/zaino-cache-dir");
+        let programs = ProgramTable::default();
         for git_ref in [Some("main"), None] {
             assert!(
                 matches!(
-                    resolve_target_commit(missing, git_ref, false),
+                    resolve_target_commit(&programs, missing, git_ref, false),
                     Err(PackageError::Git(GitError::Spawn { .. }))
                 ),
                 "ref {git_ref:?} must surface the spawn error"
@@ -1227,6 +1270,7 @@ mod tests {
     fn read_tree_files_applies_limits_to_the_skill_subtree() {
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path();
+        let programs = ProgramTable::default();
         let commit = commit_fixture(
             dir,
             &[
@@ -1238,6 +1282,7 @@ mod tests {
 
         assert!(matches!(
             read_tree(
+                &programs,
                 dir,
                 &commit,
                 Some("skills/alpha"),
@@ -1248,6 +1293,7 @@ mod tests {
         ));
         assert!(matches!(
             read_tree(
+                &programs,
                 dir,
                 &commit,
                 Some("skills/alpha"),
@@ -1258,6 +1304,7 @@ mod tests {
         ));
         assert!(matches!(
             read_tree(
+                &programs,
                 dir,
                 &commit,
                 Some("skills/alpha"),
@@ -1267,6 +1314,7 @@ mod tests {
             Err(PackageError::TooManyFiles { count: 3, limit: 2 })
         ));
         let read = read_tree(
+            &programs,
             dir,
             &commit,
             Some("skills/alpha"),
@@ -1281,6 +1329,7 @@ mod tests {
     fn read_root_license_files_ignores_nested_and_unrelated_top_level_files() {
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path();
+        let programs = ProgramTable::default();
         let commit = commit_fixture(
             dir,
             &[
@@ -1292,6 +1341,7 @@ mod tests {
         );
 
         let read = read_tree(
+            &programs,
             dir,
             &commit,
             None,
@@ -1318,11 +1368,12 @@ mod tests {
                 ("b/SKILL.md", b"def"),
             ],
         );
+        let programs = ProgramTable::default();
         let mut budget = small_budget(9, 8, 10);
-        read_license_files(dir, &commit, ".", &mut budget).expect("root license fits");
-        read_tree_files(dir, &commit, "a", &mut budget).expect("first skill fits");
+        read_license_files(&programs, dir, &commit, ".", &mut budget).expect("root license fits");
+        read_tree_files(&programs, dir, &commit, "a", &mut budget).expect("first skill fits");
         assert!(matches!(
-            read_tree_files(dir, &commit, "b", &mut budget),
+            read_tree_files(&programs, dir, &commit, "b", &mut budget),
             Err(PackageError::PackageTooLarge { size: 9, limit: 8 })
         ));
     }
@@ -1330,9 +1381,10 @@ mod tests {
     #[test]
     fn sync_cache_repo_refuses_unc_paths_before_git_runs() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let programs = ProgramTable::default();
         for repo in [r"\\host\share\repo", "//host/share/repo"] {
             let cache = temp.path().join("cache");
-            let err = sync_cache_repo_with_limit(&cache, repo, 4096)
+            let err = sync_cache_repo_with_limit(&programs, &cache, repo, 4096)
                 .expect_err("UNC repository must be refused");
             assert!(matches!(err, PackageError::UncRepo), "{repo}: {err:?}");
             let message = err.to_string();
@@ -1349,12 +1401,14 @@ mod tests {
     #[test]
     fn package_transfer_limits_clone_and_fetch_from_a_bare_repo() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let programs = ProgramTable::default();
         let upstream = temp.path().join("upstream.git");
         let source = temp.path().join("source");
         std::fs::create_dir(&source).expect("source");
         let commit = commit_fixture(&source, &[("SKILL.md", b"fixture")]);
         let repo = upstream.to_str().expect("UTF-8 upstream path");
         crate::git::run_git_with_protocol(
+            &programs,
             Some(&source),
             ["clone", "--bare", "--", ".", repo],
             true,
@@ -1363,7 +1417,7 @@ mod tests {
 
         let cache = temp.path().join("cache");
         assert!(matches!(
-            sync_cache_repo_with_limit(&cache, repo, 1),
+            sync_cache_repo_with_limit(&programs, &cache, repo, 1),
             Err(PackageError::Git(GitError::TransferTooLarge {
                 limit: 1,
                 ..
@@ -1375,8 +1429,9 @@ mod tests {
             2
         );
 
-        sync_cache_repo_with_limit(&cache, repo, 4096).expect("clone within budget");
-        sync_cache_repo_with_limit(&cache, repo, 4096).expect("fetch with no upstream changes");
+        sync_cache_repo_with_limit(&programs, &cache, repo, 4096).expect("clone within budget");
+        sync_cache_repo_with_limit(&programs, &cache, repo, 4096)
+            .expect("fetch with no upstream changes");
         assert!(!cache.join("SKILL.md").exists());
         let packs = cache.join(".git/objects/pack");
         let snapshot = || -> BTreeMap<_, _> {
@@ -1396,8 +1451,9 @@ mod tests {
             .flat_map(|seed| Sha256::digest(seed.to_le_bytes()))
             .collect();
         fs::write(source.join("SKILL.md"), payload).expect("new blob");
-        run_git(Some(&source), ["add", "SKILL.md"]).expect("add blob");
+        run_git(&programs, Some(&source), ["add", "SKILL.md"]).expect("add blob");
         run_git(
+            &programs,
             Some(&source),
             [
                 "-c",
@@ -1410,15 +1466,20 @@ mod tests {
             ],
         )
         .expect("new commit");
-        crate::git::run_git_with_protocol(Some(&source), ["push", "--", repo, "main"], true)
-            .expect("advance bare upstream");
-        let new_commit = rev_parse_commit(&source, "HEAD").expect("new commit ID");
+        crate::git::run_git_with_protocol(
+            &programs,
+            Some(&source),
+            ["push", "--", repo, "main"],
+            true,
+        )
+        .expect("advance bare upstream");
+        let new_commit = rev_parse_commit(&programs, &source, "HEAD").expect("new commit ID");
 
         // The object count fits and the pack data crosses the remaining budget.
         let limit = 4096;
         let rejected_clone = temp.path().join("rejected-clone");
         assert!(matches!(
-            sync_cache_repo_with_limit(&rejected_clone, repo, limit),
+            sync_cache_repo_with_limit(&programs, &rejected_clone, repo, limit),
             Err(PackageError::Git(GitError::TransferTooLarge {
                 limit: 4096,
                 ..
@@ -1431,7 +1492,7 @@ mod tests {
         );
         assert!(!rejected_clone.exists());
         assert!(matches!(
-            sync_cache_repo_with_limit(&cache, repo, limit),
+            sync_cache_repo_with_limit(&programs, &cache, repo, limit),
             Err(PackageError::Git(GitError::TransferTooLarge {
                 limit: 4096,
                 ..
@@ -1448,7 +1509,7 @@ mod tests {
             4
         );
         assert_eq!(
-            rev_parse_commit(&cache, "refs/remotes/origin/main").expect("old commit"),
+            rev_parse_commit(&programs, &cache, "refs/remotes/origin/main").expect("old commit"),
             Some(commit)
         );
 
@@ -1457,7 +1518,7 @@ mod tests {
         fs::create_dir_all(backup.parent().expect("backup parent")).expect("recovery directory");
         fs::rename(cache.join(".git"), &backup).expect("move live cache to recovery");
         assert!(matches!(
-            sync_cache_repo_with_limit(&cache, repo, limit),
+            sync_cache_repo_with_limit(&programs, &cache, repo, limit),
             Err(PackageError::Git(GitError::TransferTooLarge {
                 limit: 4096,
                 ..
@@ -1466,13 +1527,15 @@ mod tests {
         assert!(!backup.exists());
         assert_eq!(snapshot(), before);
 
-        sync_cache_repo_with_limit(&cache, repo, 192 * 1024).expect("fetch within budget");
+        sync_cache_repo_with_limit(&programs, &cache, repo, 192 * 1024)
+            .expect("fetch within budget");
         assert!(
             crate::git::GUARD_EVIDENCE.take().limited,
             "successful fetch must use the pack guard"
         );
         assert_eq!(
-            rev_parse_commit(&cache, "refs/remotes/origin/main").expect("updated commit"),
+            rev_parse_commit(&programs, &cache, "refs/remotes/origin/main")
+                .expect("updated commit"),
             new_commit
         );
         assert!(snapshot().values().map(Vec::len).sum::<usize>() <= 192 * 1024);
@@ -1481,10 +1544,11 @@ mod tests {
     #[test]
     fn discover_skills_rejects_backticks_in_upstream_paths() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let programs = ProgramTable::default();
         let commit = commit_fixture(temp.path(), &[("skills/bad`name/SKILL.md", b"body")]);
 
         assert!(matches!(
-            discover_skills(temp.path(), &commit, "pkg"),
+            discover_skills(&programs, temp.path(), &commit, "pkg"),
             Err(PackageError::UnsafeUpstreamPath { .. })
         ));
     }
@@ -1493,10 +1557,11 @@ mod tests {
     #[test]
     fn discover_skills_rejects_control_characters_in_upstream_paths() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let programs = ProgramTable::default();
         let commit = commit_fixture(temp.path(), &[("skills/bad\nname/SKILL.md", b"body")]);
 
         assert!(matches!(
-            discover_skills(temp.path(), &commit, "pkg"),
+            discover_skills(&programs, temp.path(), &commit, "pkg"),
             Err(PackageError::UnsafeUpstreamPath { .. })
         ));
     }

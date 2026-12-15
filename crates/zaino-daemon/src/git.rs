@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::programs::{ExternalProgram, ProgramTable};
+
 mod transfer;
 #[cfg(windows)]
 mod windows_job;
@@ -462,6 +464,7 @@ fn spawn_and_capture(
 
 /// Runs `git` with explicit arguments and timeout, returning raw status and output.
 pub(crate) fn run_git_raw<I, S>(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: I,
     timeout: Duration,
@@ -470,7 +473,15 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_full(cwd, args, timeout, false, None, CaptureLimits::default())
+    run_git_raw_full(
+        programs,
+        cwd,
+        args,
+        timeout,
+        false,
+        None,
+        CaptureLimits::default(),
+    )
 }
 
 /// Runs `git` with explicit arguments, timeout, and a `GIT_CEILING_DIRECTORIES` boundary.
@@ -478,6 +489,7 @@ where
 /// The ceiling stops git from reading configuration or attributes from a repository above
 /// `ceiling` when the caller works inside an unrelated temporary directory.
 pub(crate) fn run_git_raw_with_ceiling<I, S>(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: I,
     timeout: Duration,
@@ -487,11 +499,20 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_full(cwd, args, timeout, false, ceiling, CaptureLimits::default())
+    run_git_raw_full(
+        programs,
+        cwd,
+        args,
+        timeout,
+        false,
+        ceiling,
+        CaptureLimits::default(),
+    )
 }
 
 /// Runs `git` with explicit arguments, timeout, and optional `file://` protocol allowance.
 pub(crate) fn run_git_raw_with_protocol<I, S>(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: I,
     timeout: Duration,
@@ -502,6 +523,7 @@ where
     S: AsRef<OsStr>,
 {
     run_git_raw_full(
+        programs,
         cwd,
         args,
         timeout,
@@ -512,6 +534,7 @@ where
 }
 
 fn run_git_raw_full<I, S>(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: I,
     timeout: Duration,
@@ -534,7 +557,9 @@ where
         "https:ssh"
     };
 
-    let mut cmd = Command::new("git");
+    let spec = programs.get(ExternalProgram::Git);
+    let mut cmd = Command::new(spec.command());
+    cmd.args(spec.leading_args());
     for var in GIT_ENV_OVERRIDES_TO_REMOVE {
         cmd.env_remove(var);
     }
@@ -565,16 +590,21 @@ where
 }
 
 /// Runs `git` with [`DEFAULT_GIT_TIMEOUT`] and requires a zero exit status.
-pub(crate) fn run_git<I, S>(cwd: Option<&Path>, args: I) -> Result<GitOutput, GitError>
+pub(crate) fn run_git<I, S>(
+    programs: &ProgramTable,
+    cwd: Option<&Path>,
+    args: I,
+) -> Result<GitOutput, GitError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_with_protocol(cwd, args, false)
+    run_git_with_protocol(programs, cwd, args, false)
 }
 
 /// Runs a network-capable `git` command, allowing `file://` only for local repositories.
 pub(crate) fn run_git_with_protocol<I, S>(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: I,
     allow_file: bool,
@@ -587,18 +617,21 @@ where
         .into_iter()
         .map(|arg| arg.as_ref().to_os_string())
         .collect();
-    let output = run_git_raw_with_protocol(cwd, &arg_list, DEFAULT_GIT_TIMEOUT, allow_file)?;
+    let output =
+        run_git_raw_with_protocol(programs, cwd, &arg_list, DEFAULT_GIT_TIMEOUT, allow_file)?;
     require_git_success(output, &arg_list)
 }
 
 /// Runs a local Git command with a caller-specific stdout limit.
 pub(crate) fn run_git_bounded<'a>(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: impl IntoIterator<Item = &'a str>,
     limit: u64,
 ) -> Result<GitOutput, GitError> {
     let args: Vec<_> = args.into_iter().collect();
     let output = run_git_raw_full(
+        programs,
         cwd,
         &args,
         DEFAULT_GIT_TIMEOUT,
@@ -639,11 +672,12 @@ mod tests {
     #[test]
     fn git_capture_refuses_stdout_over_the_limit() {
         let args = ["--version"];
-        let output = run_git_bounded(None, args, 128).expect("capture Git version");
+        let programs = ProgramTable::default();
+        let output = run_git_bounded(&programs, None, args, 128).expect("capture Git version");
         let size = output.stdout.len() as u64;
-        assert!(run_git_bounded(None, args, size).is_ok());
+        assert!(run_git_bounded(&programs, None, args, size).is_ok());
         assert!(matches!(
-            run_git_bounded(None, args, size - 1),
+            run_git_bounded(&programs, None, args, size - 1),
             Err(GitError::OutputTooLarge {
                 stream: "stdout",
                 ..
@@ -655,9 +689,11 @@ mod tests {
     fn git_honors_the_repositories_ssh_command() {
         let temp = tempfile::tempdir().expect("tempdir");
         let cwd = Some(temp.path());
-        run_git(cwd, ["init"]).expect("init");
-        run_git(cwd, ["config", "ssh.variant", "simple"]).expect("set SSH variant");
+        let programs = ProgramTable::default();
+        run_git(&programs, cwd, ["init"]).expect("init");
+        run_git(&programs, cwd, ["config", "ssh.variant", "simple"]).expect("set SSH variant");
         run_git(
+            &programs,
             cwd,
             [
                 "config",
@@ -667,7 +703,7 @@ mod tests {
         )
         .expect("set SSH command");
         assert!(matches!(
-            run_git(cwd, ["ls-remote", "ssh://example.invalid/repo"]),
+            run_git(&programs, cwd, ["ls-remote", "ssh://example.invalid/repo"]),
             Err(GitError::CommandFailed { stderr, .. }) if stderr.contains("fixture-ssh-command")
         ));
     }
@@ -723,8 +759,10 @@ mod tests {
     #[test]
     fn git_times_out_and_kills_helper_after_leader_exits() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
-        run_git(Some(tmp.path()), ["init"])?;
+        let programs = ProgramTable::default();
+        run_git(&programs, Some(tmp.path()), ["init"])?;
         let result = run_git_raw(
+            &programs,
             Some(tmp.path()),
             [
                 "-c",

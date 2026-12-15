@@ -9,6 +9,7 @@ mod import;
 mod lock_file;
 mod package;
 mod paths;
+mod programs;
 mod server;
 mod status;
 mod sync;

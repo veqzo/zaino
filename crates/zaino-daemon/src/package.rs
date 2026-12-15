@@ -27,6 +27,7 @@ use self::patches::{read_existing_patch_summaries, sync_package_patches};
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::git::{GitError, is_local_repo, run_git_with_protocol};
 use crate::paths::DaemonPaths;
+use crate::programs::ProgramTable;
 
 #[cfg(feature = "test-support")]
 pub(crate) use self::cache::probe_bounded_package_read;
@@ -335,13 +336,14 @@ pub fn discover_package(
     }
     let pkg_name = PackageName::from_repo(repo)?;
     let allow_file = is_local_repo(repo);
+    let programs = paths.programs();
     let cache_dir = paths.skill_package_cache_dir().join(pkg_name.as_str());
     let _cache_lock = lock_cache(&cache_dir)?;
-    sync_cache_repo(&cache_dir, repo)?;
-    let (_resolved_ref, commit) = resolve_target_commit(&cache_dir, git_ref, allow_file)?;
-    let discovered = discover_skills(&cache_dir, &commit, pkg_name.as_str())?;
+    sync_cache_repo(programs, &cache_dir, repo)?;
+    let (_resolved_ref, commit) = resolve_target_commit(programs, &cache_dir, git_ref, allow_file)?;
+    let discovered = discover_skills(programs, &cache_dir, &commit, pkg_name.as_str())?;
     let mut budget = PackageReadBudget::default();
-    let root_files = read_license_files(&cache_dir, &commit, ".", &mut budget)?.files;
+    let root_files = read_license_files(programs, &cache_dir, &commit, ".", &mut budget)?.files;
     let license_name = |(name, bytes): (String, Vec<u8>)| {
         zaino_config::detect_license_name(&String::from_utf8_lossy(&bytes), &name)
     };
@@ -351,8 +353,14 @@ pub fn discover_package(
         let license = if skill.upstream_path == "." {
             root_license.clone()
         } else {
-            let files =
-                read_license_files(&cache_dir, &commit, &skill.upstream_path, &mut budget)?.files;
+            let files = read_license_files(
+                programs,
+                &cache_dir,
+                &commit,
+                &skill.upstream_path,
+                &mut budget,
+            )?
+            .files;
             merge::find_license_in_tree(&files)
                 .map(license_name)
                 .or_else(|| root_license.clone())
@@ -393,16 +401,17 @@ pub fn add_package(
     }
 
     let allow_file = is_local_repo(&opts.repo);
+    let programs = paths.programs();
     let cache_dir = paths.skill_package_cache_dir().join(pkg_name.as_str());
     let _cache_lock = lock_cache(&cache_dir)?;
-    sync_cache_repo(&cache_dir, &opts.repo)?;
+    sync_cache_repo(programs, &cache_dir, &opts.repo)?;
     let (resolved_ref, commit) =
-        resolve_target_commit(&cache_dir, opts.git_ref.as_deref(), allow_file)?;
-    let discovered = discover_skills(&cache_dir, &commit, pkg_name.as_str())?;
+        resolve_target_commit(programs, &cache_dir, opts.git_ref.as_deref(), allow_file)?;
+    let discovered = discover_skills(programs, &cache_dir, &commit, pkg_name.as_str())?;
     let selected = select_skills(&discovered, &opts.skills)?;
 
     let mut budget = PackageReadBudget::default();
-    let root_files = read_license_files(&cache_dir, &commit, ".", &mut budget)?.files;
+    let root_files = read_license_files(programs, &cache_dir, &commit, ".", &mut budget)?.files;
     let root_license = merge::find_license_in_tree(&root_files);
     let skills_root = store_skills_root(paths.store_root().as_path())?;
     ensure_not_symlink(&skills_root)?;
@@ -438,6 +447,7 @@ pub fn add_package(
     let mut prepared_skills = Vec::with_capacity(selected.len());
     for skill in &selected {
         prepared_skills.push(prepare_skill(
+            programs,
             &cache_dir,
             &commit,
             skill,
@@ -503,15 +513,16 @@ pub fn add_package(
         rollback_written(&written_dirs);
         return Err(err);
     }
-    let notices_path = match sync_package_patches(paths.store_root(), &cache_dir, &manifest)
-        .and_then(|_| sync_third_party_notices(paths.store_root()))
-    {
-        Ok(notices_path) => notices_path,
-        Err(err) => {
-            rollback_add(paths.store_root(), &manifest, &written_dirs);
-            return Err(err);
-        }
-    };
+    let notices_path =
+        match sync_package_patches(programs, paths.store_root(), &cache_dir, &manifest)
+            .and_then(|_| sync_third_party_notices(paths.store_root()))
+        {
+            Ok(notices_path) => notices_path,
+            Err(err) => {
+                rollback_add(paths.store_root(), &manifest, &written_dirs);
+                return Err(err);
+            }
+        };
 
     Ok(PackageAddReport {
         manifest,
@@ -529,6 +540,7 @@ struct PreparedSkill {
 
 /// Reads one selected skill from the same Git blobs that updates use.
 fn prepare_skill(
+    programs: &ProgramTable,
     cache_dir: &Path,
     commit: &str,
     skill: &DiscoveredSkill,
@@ -536,7 +548,7 @@ fn prepare_skill(
     detected_licenses: &mut BTreeSet<String>,
     budget: &mut PackageReadBudget,
 ) -> Result<PreparedSkill, PackageError> {
-    let read = read_tree_files(cache_dir, commit, &skill.upstream_path, budget)?;
+    let read = read_tree_files(programs, cache_dir, commit, &skill.upstream_path, budget)?;
     let mut files = read.files;
     let (license, license_from_root) = if let Some(license) = merge::find_license_in_tree(&files) {
         (Some(license), false)
@@ -609,6 +621,7 @@ fn rollback_add(store_root: &StoreRoot, manifest: &PackageManifest, written_dirs
 pub fn list_packages(paths: &DaemonPaths) -> Result<Vec<PackageListEntry>, PackageError> {
     ensure_store_initialized(paths.store_root())?;
     let manifests = load_package_manifests(paths.store_root())?;
+    let programs = paths.programs();
     let mut entries = Vec::with_capacity(manifests.len());
 
     for manifest in manifests {
@@ -616,13 +629,13 @@ pub fn list_packages(paths: &DaemonPaths) -> Result<Vec<PackageListEntry>, Packa
         let patches = {
             let _cache_lock = lock_cache(&cache_dir)?;
             if cache_dir.join(".git").is_dir() {
-                sync_package_patches(paths.store_root(), &cache_dir, &manifest)?
+                sync_package_patches(programs, paths.store_root(), &cache_dir, &manifest)?
             } else {
                 read_existing_patch_summaries(paths.store_root(), &manifest)?
             }
         };
 
-        let upstream = check_upstream_ref(&manifest);
+        let upstream = check_upstream_ref(programs, &manifest);
         entries.push(PackageListEntry {
             manifest,
             patches,
@@ -661,6 +674,7 @@ pub fn update_packages(
     };
 
     // Phase 1: check out target commit in cache and stage every merge without touching the Store.
+    let programs = paths.programs();
     let mut planned = Vec::with_capacity(manifests.len());
     for manifest in manifests {
         if has_embedded_repo_credentials(&manifest.repo) {
@@ -669,16 +683,17 @@ pub fn update_packages(
         let allow_file = is_local_repo(&manifest.repo);
         let cache_dir = paths.skill_package_cache_dir().join(manifest.name.as_str());
         let _cache_lock = lock_cache(&cache_dir)?;
-        sync_cache_repo(&cache_dir, &manifest.repo)?;
+        sync_cache_repo(programs, &cache_dir, &manifest.repo)?;
 
         let requested_ref = opts.git_ref.as_deref().or(manifest.git_ref.as_deref());
         let (resolved_ref, new_commit) =
-            resolve_target_commit(&cache_dir, requested_ref, allow_file)?;
+            resolve_target_commit(programs, &cache_dir, requested_ref, allow_file)?;
 
         let staged = if new_commit == manifest.commit && opts.git_ref.is_none() {
             None
         } else {
             Some(stage_package_merge(
+                programs,
                 paths.store_root(),
                 &cache_dir,
                 &manifest,
@@ -728,7 +743,7 @@ pub fn update_packages(
             staged,
         } = plan;
         let Some(staged) = staged else {
-            sync_package_patches(paths.store_root(), &cache_dir, &manifest)?;
+            sync_package_patches(programs, paths.store_root(), &cache_dir, &manifest)?;
             outcomes.push(PackageUpdateOutcome {
                 name: manifest.name,
                 old_commit: manifest.commit.clone(),
@@ -776,7 +791,7 @@ pub fn update_packages(
         };
 
         write_manifest(paths.store_root(), &updated_manifest)?;
-        sync_package_patches(paths.store_root(), &cache_dir, &updated_manifest)?;
+        sync_package_patches(programs, paths.store_root(), &cache_dir, &updated_manifest)?;
 
         outcomes.push(PackageUpdateOutcome {
             name: updated_manifest.name,
@@ -1019,11 +1034,12 @@ fn sync_third_party_notices(store_root: &StoreRoot) -> Result<PathBuf, PackageEr
     Ok(notices_path)
 }
 
-fn check_upstream_ref(manifest: &PackageManifest) -> UpstreamStatus {
+fn check_upstream_ref(programs: &ProgramTable, manifest: &PackageManifest) -> UpstreamStatus {
     let target = manifest.git_ref.as_deref().unwrap_or("HEAD");
     // The second pattern makes git also list the peeled commit of an annotated tag.
     let peeled_pattern = format!("{target}^{{}}");
     let output = match run_git_with_protocol(
+        programs,
         None,
         ["ls-remote", "--", &manifest.repo, target, &peeled_pattern],
         is_local_repo(&manifest.repo),

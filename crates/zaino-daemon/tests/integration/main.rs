@@ -9,6 +9,7 @@ mod junctions;
 mod machine_role;
 mod packages;
 mod paths;
+mod programs;
 mod status;
 mod structured_generate;
 mod sync;

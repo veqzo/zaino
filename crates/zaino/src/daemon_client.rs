@@ -21,6 +21,7 @@ use zaino_protocol::{
     SessionCancelParams, SessionCancelResult, SessionCreateParams, SessionCreateResult,
     SessionEventEnvelope, SessionGetParams, SessionGetResult, SessionListParams, SessionListResult,
     SessionPermissionParams, SessionPermissionResult, SessionPromptParams, SessionPromptResult,
+    SessionSetModeParams, SessionSetModeResult, SessionSetModelParams, SessionSetModelResult,
     SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
     SyncRunResult, SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams,
     WorkspaceAddResult, WorkspaceListResult,
@@ -254,6 +255,18 @@ pub trait DaemonClient: Send + Sync {
 
     /// Cancels an active turn in a Session via `session.cancel`.
     fn session_cancel(&self, params: SessionCancelParams) -> ClientFuture<'_, SessionCancelResult>;
+
+    /// Switches the Session to an advertised model.
+    fn session_set_model(
+        &self,
+        params: SessionSetModelParams,
+    ) -> ClientFuture<'_, SessionSetModelResult>;
+
+    /// Switches the Session to an advertised mode.
+    fn session_set_mode(
+        &self,
+        params: SessionSetModeParams,
+    ) -> ClientFuture<'_, SessionSetModeResult>;
 
     /// Answers a pending permission request via `session.permission`.
     fn session_permission(

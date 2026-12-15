@@ -63,6 +63,10 @@ pub const METHOD_SESSION_GET: &str = "session.get";
 pub const METHOD_SESSION_PROMPT: &str = "session.prompt";
 /// Method name for cancelling an active Session turn.
 pub const METHOD_SESSION_CANCEL: &str = "session.cancel";
+/// Method name for switching the model of a running Session.
+pub const METHOD_SESSION_SET_MODEL: &str = "session.set_model";
+/// Method name for switching the mode of a running Session.
+pub const METHOD_SESSION_SET_MODE: &str = "session.set_mode";
 /// Method name for answering a pending Session permission request.
 pub const METHOD_SESSION_PERMISSION: &str = "session.permission";
 /// Method name for archiving a Session and terminating its agent process.
@@ -945,6 +949,27 @@ pub struct PermissionOptionDto {
     pub kind: String,
 }
 
+/// A choice advertised by the Harness for the Session's model or mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSelectionOption {
+    /// Harness-assigned choice identifier.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Optional explanation supplied by the Harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// The current model or mode and the choices available in the live Session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSelection {
+    /// Current Harness-assigned choice identifier.
+    pub current_id: String,
+    /// An empty list means the Client should hide the switch control.
+    pub available: Vec<SessionSelectionOption>,
+}
+
 /// Wire representation of a Daemon Session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDto {
@@ -960,6 +985,12 @@ pub struct SessionDto {
     /// Optional Session title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Current model, if reported by the Harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<SessionSelection>,
+    /// Current mode, if reported by the Harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SessionSelection>,
     /// Current Daemon-reported Session state.
     pub state: SessionStateKind,
     /// Error summary when `state` is `Error`.
@@ -1043,6 +1074,15 @@ pub enum SessionEventKind {
     TurnCompleted {
         /// ACP stop reason (e.g. `"end_turn"`, `"cancelled"`).
         stop_reason: String,
+    },
+    /// The Harness reported a model or mode, or acknowledged a switch.
+    ModelModeChanged {
+        /// Current model and live choices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<SessionSelection>,
+        /// Current mode and live choices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<SessionSelection>,
     },
     /// Generic ACP `session/update` payload.
     AgentUpdate {
@@ -1131,6 +1171,38 @@ pub struct SessionCancelParams {
 /// Result returned by `session.cancel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCancelResult {
+    /// Updated Session metadata.
+    pub session: SessionDto,
+}
+
+/// Parameters for `session.set_model`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetModelParams {
+    /// Target Session identifier.
+    pub session_id: String,
+    /// Advertised Harness model identifier.
+    pub model_id: String,
+}
+
+/// Result returned by `session.set_model`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetModelResult {
+    /// Updated Session metadata.
+    pub session: SessionDto,
+}
+
+/// Parameters for `session.set_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetModeParams {
+    /// Target Session identifier.
+    pub session_id: String,
+    /// Advertised Harness mode identifier.
+    pub mode_id: String,
+}
+
+/// Result returned by `session.set_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetModeResult {
     /// Updated Session metadata.
     pub session: SessionDto,
 }

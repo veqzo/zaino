@@ -7,7 +7,9 @@ use gpui::{
     AnyElement, Context, Div, InteractiveElement as _, IntoElement as _, ParentElement as _,
     ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
 };
-use zaino_protocol::SessionStateKind;
+use zaino_protocol::{
+    SessionSelection, SessionSetModeParams, SessionSetModelParams, SessionStateKind,
+};
 
 use super::ZainoShell;
 use crate::daemon_client::DaemonClient;
@@ -34,6 +36,22 @@ pub(super) struct WorkspaceShell {
     loaded: bool,
     pub(super) watch: Option<gpui::Task<()>>,
     pub(super) save: Option<tokio::task::JoinHandle<()>>,
+    selection_menu: Option<(String, SelectionControl)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionControl {
+    Model,
+    Mode,
+}
+
+impl SelectionControl {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Model => "Model",
+            Self::Mode => "Mode",
+        }
+    }
 }
 
 impl ZainoShell {
@@ -515,7 +533,113 @@ impl ZainoShell {
         div().child(strip)
     }
 
-    pub(super) fn render_workspace_content(&self) -> Div {
+    fn switch_selection(
+        &mut self,
+        session_id: String,
+        control: SelectionControl,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.workspace_shell.selection_menu = None;
+        cx.notify();
+        let request = self.tokio_rt.spawn(async move {
+            match control {
+                SelectionControl::Model => client
+                    .session_set_model(SessionSetModelParams {
+                        session_id,
+                        model_id: id,
+                    })
+                    .await
+                    .map(|reply| reply.session),
+                SelectionControl::Mode => client
+                    .session_set_mode(SessionSetModeParams {
+                        session_id,
+                        mode_id: id,
+                    })
+                    .await
+                    .map(|reply| reply.session),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            drop(this.update(cx, |shell, cx| {
+                match result {
+                    Ok(Ok(session)) => shell.workspace_shell.model.refresh_session(session),
+                    Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
+                    Err(err) => shell.show_toast(err.to_string(), true, cx),
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn render_selection_control(
+        &self,
+        session_id: &str,
+        control: SelectionControl,
+        selection: &SessionSelection,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let menu = (session_id.to_owned(), control);
+        let open = self.workspace_shell.selection_menu.as_ref() == Some(&menu);
+        let label = control.label();
+        let current = selection
+            .available
+            .iter()
+            .find(|option| option.id == selection.current_id)
+            .map_or(selection.current_id.as_str(), |option| option.name.as_str());
+        div()
+            .child(
+                div()
+                    .id(label)
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(layout::ROW_RADIUS))
+                    .bg(colors::BG_HOVER.to_hsla())
+                    .cursor_pointer()
+                    .keyboard_control()
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.workspace_shell.selection_menu = (!open).then(|| menu.clone());
+                        cx.notify();
+                    }))
+                    .child(format!("{label} · {current}")),
+            )
+            .children(open.then(|| {
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "session-selection-{label}"
+                    )))
+                    .max_h(px(180.0))
+                    .overflow_y_scroll()
+                    .children(selection.available.iter().map(|option| {
+                        let session_id = session_id.to_owned();
+                        let id = option.id.clone();
+                        let current = option.id == selection.current_id;
+                        div()
+                            .id(gpui::SharedString::from(id.clone()))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(layout::ROW_RADIUS))
+                            .cursor_pointer()
+                            .keyboard_control()
+                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.switch_selection(session_id.clone(), control, id.clone(), cx);
+                            }))
+                            .child(if current {
+                                format!("✓ {}", option.name)
+                            } else {
+                                option.name.clone()
+                            })
+                    }))
+            }))
+    }
+
+    pub(super) fn render_workspace_content(&self, cx: &mut Context<Self>) -> Div {
         let model = &self.workspace_shell.model;
         let text = match model.active() {
             Some(Tab::Session(id)) => model
@@ -530,8 +654,35 @@ impl ZainoShell {
             .flex()
             .items_center()
             .justify_center()
+            .flex_col()
+            .gap(px(12.0))
             .text_color(colors::TEXT_2.to_hsla())
             .child(text)
+            .children(
+                model
+                    .active()
+                    .and_then(Tab::session_id)
+                    .and_then(|id| model.session(id))
+                    .map(|session| {
+                        div().flex().gap(px(8.0)).children(
+                            [
+                                (SelectionControl::Model, &session.model),
+                                (SelectionControl::Mode, &session.mode),
+                            ]
+                            .into_iter()
+                            .filter_map(|(control, selection)| {
+                                let selection =
+                                    selection.as_ref().filter(|s| !s.available.is_empty())?;
+                                Some(self.render_selection_control(
+                                    &session.id,
+                                    control,
+                                    selection,
+                                    cx,
+                                ))
+                            }),
+                        )
+                    }),
+            )
     }
 }
 

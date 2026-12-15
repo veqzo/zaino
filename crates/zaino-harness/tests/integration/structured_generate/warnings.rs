@@ -36,7 +36,7 @@ fn warns_when_claude_mcp_passthrough_var_is_only_in_dotenv() {
     secrets.insert_env("BOTH_VAR".to_owned(), "env-wins".to_owned());
     secrets.insert_env("PROC_ONLY".to_owned(), "env-only-val".to_owned());
 
-    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
+    let native_paths = zaino_harness::ClaudePaths::from_home(home);
     let plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
@@ -44,7 +44,7 @@ fn warns_when_claude_mcp_passthrough_var_is_only_in_dotenv() {
         machine: &ws,
         role: None,
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::Unix,
     })
@@ -54,7 +54,8 @@ fn warns_when_claude_mcp_passthrough_var_is_only_in_dotenv() {
         .warnings
         .iter()
         .filter_map(|w| match w {
-            GenerationWarning::ClaudeMcpDotenvOnlyVar {
+            GenerationWarning::McpDotenvOnlyVar {
+                harness: Harness::Claude,
                 server_name,
                 var_name,
                 ..
@@ -117,7 +118,7 @@ fn warns_when_inline_hook_substitutes_env_var_without_changing_output() {
     secrets.insert_env("INLINE_VAR".to_owned(), "inline-runtime-val".to_owned());
     secrets.insert_env("SCRIPT_VAR".to_owned(), "script-runtime-val".to_owned());
 
-    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
+    let native_paths = zaino_harness::ClaudePaths::from_home(home);
     let plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
@@ -125,7 +126,7 @@ fn warns_when_inline_hook_substitutes_env_var_without_changing_output() {
         machine: &ws,
         role: None,
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::Unix,
     })

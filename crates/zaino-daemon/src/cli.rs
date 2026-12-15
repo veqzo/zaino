@@ -74,7 +74,7 @@ enum Command {
         #[arg(value_name = "ID")]
         ids: Vec<String>,
     },
-    /// Import existing native Claude Code and `agy` Agent config into the Store.
+    #[command(about = format!("Import existing native {} Agent config into the Store", Harness::ALL.map(import_help_name).join(" and ")))]
     Import {
         /// Optional path to a single native file to import into the Store.
         path: Option<PathBuf>,
@@ -98,8 +98,7 @@ enum Command {
     Status {
         /// Target directory to inspect.
         dir: PathBuf,
-        /// Target Harness (`claude` or `agy`).
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, help = format!("Target Harness ({})", Harness::ALL.map(|harness| format!("`{harness}`")).join(" or ")))]
         harness: HarnessArg,
         /// Optional Role to inspect. Defaults to the Machine Role; `Default` previews the shared
         /// Default config.
@@ -122,18 +121,34 @@ enum Command {
     Sync,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum HarnessArg {
-    Claude,
-    Agy,
+fn import_help_name(harness: Harness) -> String {
+    let name = harness.display_name();
+    if name == harness.as_str() {
+        format!("`{name}`")
+    } else {
+        name.to_owned()
+    }
 }
 
-impl From<HarnessArg> for Harness {
-    fn from(value: HarnessArg) -> Self {
-        match value {
-            HarnessArg::Claude => Self::Claude,
-            HarnessArg::Agy => Self::Agy,
-        }
+#[derive(Debug, Clone, Copy)]
+struct HarnessArg(Harness);
+
+impl ValueEnum for HarnessArg {
+    fn value_variants<'a>() -> &'a [Self] {
+        const VARIANTS: [HarnessArg; Harness::ALL.len()] = {
+            let mut variants = [HarnessArg(Harness::ALL[0]); Harness::ALL.len()];
+            let mut index = 0;
+            while index < variants.len() {
+                variants[index] = HarnessArg(Harness::ALL[index]);
+                index += 1;
+            }
+            variants
+        };
+        &VARIANTS
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(clap::builder::PossibleValue::new(self.0.as_str()))
     }
 }
 
@@ -290,13 +305,7 @@ where
             harness,
             role,
             probe_project_mcp,
-        } => run_status_command(
-            &dir,
-            harness.into(),
-            role.as_deref(),
-            probe_project_mcp,
-            out,
-        ),
+        } => run_status_command(&dir, harness.0, role.as_deref(), probe_project_mcp, out),
         Command::Serve {
             bind,
             allow_remote_bind,

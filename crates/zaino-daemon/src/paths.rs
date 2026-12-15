@@ -18,8 +18,7 @@ pub const ENV_DATA_DIR: &str = "ZAINO_DATA_DIR";
 pub const ENV_MACHINE: &str = "ZAINO_MACHINE";
 /// Environment variable overriding the persisted Machine Role (empty means unset).
 pub const ENV_ROLE: &str = "ZAINO_ROLE";
-/// Environment variable overriding the Claude Code config directory.
-pub const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
+pub use zaino_harness::ENV_NATIVE_CONFIG_DIR;
 pub use zaino_protocol::{DEFAULT_DAEMON_PORT, ENV_BIND};
 
 /// Optional directory overrides used for tests and containerized runs.
@@ -33,20 +32,19 @@ pub struct PathOverrides {
     pub config_dir: Option<PathBuf>,
     /// Override for the Daemon OS data directory (`ZAINO_DATA_DIR`).
     pub data_dir: Option<PathBuf>,
-    /// Override for the Claude Code config directory (`CLAUDE_CONFIG_DIR`).
-    pub claude_config_dir: Option<PathBuf>,
+    /// Override for the native config directory.
+    pub native_config_dir: Option<PathBuf>,
 }
 
 impl PathOverrides {
-    /// Reads directory overrides from `ZAINO_*` and `CLAUDE_CONFIG_DIR` environment variables.
+    /// Reads directory overrides from `ZAINO_*` and native Harness environment variables environment variables..
     pub fn from_env() -> Result<Self, DaemonPathError> {
         let home_dir = read_optional_path_env(ENV_HOME)?;
-        // Sandbox safety: when `ZAINO_HOME` is set, ignore `CLAUDE_CONFIG_DIR` so tests and
-        // sandboxes never touch a live Claude Code config directory.
-        let claude_config_dir = if home_dir.is_some() {
+        // Ignore the native override when running with an isolated home.
+        let native_config_dir = if home_dir.is_some() {
             None
         } else {
-            std::env::var_os(ENV_CLAUDE_CONFIG_DIR)
+            std::env::var_os(ENV_NATIVE_CONFIG_DIR)
                 .filter(|val| !val.is_empty())
                 .map(PathBuf::from)
         };
@@ -55,7 +53,7 @@ impl PathOverrides {
             store_dir: read_optional_path_env(ENV_STORE_DIR)?,
             config_dir: read_optional_path_env(ENV_CONFIG_DIR)?,
             data_dir: read_optional_path_env(ENV_DATA_DIR)?,
-            claude_config_dir,
+            native_config_dir,
         })
     }
 }
@@ -77,12 +75,12 @@ pub enum DaemonPathError {
         /// Relative path value.
         path: PathBuf,
     },
-    /// `CLAUDE_CONFIG_DIR` pointed to a filesystem root, `home_dir`, or an ancestor of `home_dir`.
+    /// A native override pointed to a filesystem root, `home_dir`, or an ancestor of `home_dir`.
     #[error(
         "environment variable `{name}` (`{path}`) must not be a filesystem root, home directory, or ancestor of `{home_dir}`"
     )]
-    UnsafeClaudeConfigDir {
-        /// Name of the environment variable (`CLAUDE_CONFIG_DIR`).
+    UnsafeNativeConfigDir {
+        /// Name of the environment variable.
         name: &'static str,
         /// Rejected override path.
         path: PathBuf,
@@ -123,9 +121,9 @@ pub struct DaemonPaths {
     store_root: StoreRoot,
     config_dir: PathBuf,
     data_dir: PathBuf,
-    claude_config_dir_override: Option<PathBuf>,
-    claude_root: PathBuf,
-    claude_json_path: PathBuf,
+    native_config_dir_override: Option<PathBuf>,
+    native_config_root: PathBuf,
+    native_user_json: PathBuf,
 }
 
 impl DaemonPaths {
@@ -166,23 +164,23 @@ impl DaemonPaths {
         let config_dir = overrides.config_dir.clone().unwrap_or(default_config);
         let data_dir = overrides.data_dir.clone().unwrap_or(default_data);
 
-        let claude_config_dir_override = overrides
-            .claude_config_dir
+        let native_config_dir_override = overrides
+            .native_config_dir
             .as_deref()
             .filter(|dir| !dir.as_os_str().is_empty())
             .map(Path::to_path_buf);
-        let (claude_root, claude_json_path) = match &claude_config_dir_override {
+        let native_paths = match &native_config_dir_override {
             Some(dir) => {
                 if !dir.is_absolute() {
                     return Err(DaemonPathError::RelativeEnvVar {
-                        name: ENV_CLAUDE_CONFIG_DIR,
+                        name: ENV_NATIVE_CONFIG_DIR,
                         path: dir.clone(),
                     });
                 }
-                ensure_safe_claude_config_dir(dir, &home_dir)?;
-                (dir.clone(), dir.join(".claude.json"))
+                ensure_safe_native_config_dir(dir, &home_dir)?;
+                zaino_harness::NativeOverridePaths::from_override(dir)
             }
-            None => (home_dir.join(".claude"), home_dir.join(".claude.json")),
+            None => zaino_harness::NativeOverridePaths::from_home(&home_dir),
         };
 
         ensure_outside_store("config", &config_dir, store_root.as_path())?;
@@ -193,9 +191,9 @@ impl DaemonPaths {
             store_root,
             config_dir,
             data_dir,
-            claude_config_dir_override,
-            claude_root,
-            claude_json_path,
+            native_config_dir_override,
+            native_config_root: native_paths.root_dir,
+            native_user_json: native_paths.mcp_config_path,
         })
     }
 
@@ -204,24 +202,27 @@ impl DaemonPaths {
         &self.home_dir
     }
 
-    /// Returns the explicit `CLAUDE_CONFIG_DIR` override when set.
-    pub(crate) fn claude_config_dir_override(&self) -> Option<&Path> {
-        self.claude_config_dir_override.as_deref()
+    /// Returns the explicit native config directory override when set..
+    pub(crate) fn native_config_dir_override(&self) -> Option<&Path> {
+        self.native_config_dir_override.as_deref()
     }
 
-    /// Returns the resolved Claude Code config directory (`$CLAUDE_CONFIG_DIR` or `<home>/.claude`).
-    pub fn claude_root(&self) -> &Path {
-        &self.claude_root
+    /// Returns the resolved native config directory.
+    pub fn native_config_root(&self) -> &Path {
+        &self.native_config_root
     }
 
-    /// Returns the resolved Claude Code user JSON path (`$CLAUDE_CONFIG_DIR/.claude.json` or `<home>/.claude.json`).
-    pub fn claude_json_path(&self) -> &Path {
-        &self.claude_json_path
+    /// Returns the resolved native user JSON path.
+    pub fn native_user_json(&self) -> &Path {
+        &self.native_user_json
     }
 
-    /// Returns the resolved Claude Code paths bundle for `zaino-harness`.
-    pub fn claude_paths(&self) -> zaino_harness::ClaudePaths {
-        zaino_harness::ClaudePaths::new(self.claude_root.clone(), self.claude_json_path.clone())
+    /// Returns the native path overrides used by the Harness adapters.
+    pub fn native_override_paths(&self) -> zaino_harness::NativeOverridePaths {
+        zaino_harness::NativeOverridePaths::new(
+            self.native_config_root.clone(),
+            self.native_user_json.clone(),
+        )
     }
 
     /// Returns the plain-text Store root (`~/.zaino`).
@@ -362,7 +363,7 @@ fn normalize_lexical(path: &Path) -> Vec<NormalizedComponent> {
     out
 }
 
-fn ensure_safe_claude_config_dir(dir: &Path, home_dir: &Path) -> Result<(), DaemonPathError> {
+fn ensure_safe_native_config_dir(dir: &Path, home_dir: &Path) -> Result<(), DaemonPathError> {
     let norm_dir = normalize_lexical(dir);
     let norm_home = normalize_lexical(home_dir);
     let is_root = !norm_dir
@@ -370,8 +371,8 @@ fn ensure_safe_claude_config_dir(dir: &Path, home_dir: &Path) -> Result<(), Daem
         .any(|component| matches!(component, NormalizedComponent::Normal(_)));
     let is_home_or_ancestor = !norm_dir.is_empty() && norm_home.starts_with(&norm_dir);
     if is_root || is_home_or_ancestor {
-        return Err(DaemonPathError::UnsafeClaudeConfigDir {
-            name: ENV_CLAUDE_CONFIG_DIR,
+        return Err(DaemonPathError::UnsafeNativeConfigDir {
+            name: ENV_NATIVE_CONFIG_DIR,
             path: dir.to_path_buf(),
             home_dir: home_dir.to_path_buf(),
         });

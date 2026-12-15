@@ -17,14 +17,7 @@ pub fn rule_native_frontmatter(
     rule_name: &str,
     body: &str,
 ) -> Frontmatter {
-    match harness {
-        Harness::Claude => {
-            frontmatter.without_keys(&["harnesses", "roles", "machines", "root", "native_name"])
-        }
-        Harness::Agy => {
-            crate::agy::rule_native_frontmatter(frontmatter, paths, description, rule_name, body)
-        }
-    }
+    (harness.adapter().rule_frontmatter)(frontmatter, paths, description, rule_name, body)
 }
 
 pub(crate) fn evaluate_body(

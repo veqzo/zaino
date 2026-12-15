@@ -75,7 +75,7 @@ pub(crate) fn plan(
         Harness::Agy,
         &md_store.rules,
         &cond_ctx,
-        root.join("AGENTS.md"),
+        root.join(ROOT_INSTRUCTION_NAME),
         |rule| selects_rule(ctx, Harness::Agy, rule),
     )? {
         enforce_agy_rule_limit(&root_file.sources.join(", "), &root_file)?;
@@ -115,7 +115,8 @@ pub(crate) fn plan(
     }
 
     if always_on_tokens >= AGY_ALWAYS_ON_WARN_THRESHOLD {
-        plan.warnings.push(GenerationWarning::AgyAlwaysOnBudget {
+        plan.warnings.push(GenerationWarning::AlwaysOnBudget {
+            harness: Harness::Agy,
             tokens: always_on_tokens,
             warn_threshold: AGY_ALWAYS_ON_WARN_THRESHOLD,
             budget: AGY_ALWAYS_ON_TOKEN_BUDGET,
@@ -127,7 +128,7 @@ pub(crate) fn plan(
         &md_store.skills,
         &cond_ctx,
         &root.join("skills"),
-        |skill| selects_skill(ctx, Harness::Agy, skill) && skill.agy_generate_included(),
+        |skill| selects_skill(ctx, Harness::Agy, skill) && Harness::Agy.supports_skill(skill),
     )?);
 
     // Phase 1 `agy` skips Store `commands/`, `agents/`, and global `policies/` without error.
@@ -137,6 +138,10 @@ pub(crate) fn plan(
     plan_config_json(ctx, plan);
 
     Ok(())
+}
+
+fn supports_mcp(config: &McpServerConfig) -> bool {
+    !matches!(config, McpServerConfig::Sse { .. })
 }
 
 fn plan_mcp(
@@ -153,9 +158,10 @@ fn plan_mcp(
         if !selects_mcp(ctx, Harness::Agy, server) {
             continue;
         }
-        if matches!(server.config, McpServerConfig::Sse { .. }) {
+        if !supports_mcp(&server.config) {
             plan.warnings
-                .push(GenerationWarning::AgyUnsupportedMcpTransport {
+                .push(GenerationWarning::UnsupportedMcpTransport {
+                    harness: Harness::Agy,
                     store_path: server.store_path.clone(),
                     server_name: server.name.clone(),
                     transport: McpTransport::Sse,
@@ -255,12 +261,12 @@ fn plan_hooks(
                 .routing
                 .explicitly_includes_harness(Harness::Agy.as_str())
             {
-                plan.warnings
-                    .push(GenerationWarning::AgyUnsupportedHookTool {
-                        store_path: hook.store_path.clone(),
-                        hook_name: hook.name.clone(),
-                        tool: HookTool::Subagent,
-                    });
+                plan.warnings.push(GenerationWarning::UnsupportedHookTool {
+                    harness: Harness::Agy,
+                    store_path: hook.store_path.clone(),
+                    hook_name: hook.name.clone(),
+                    tool: HookTool::Subagent,
+                });
             }
             continue;
         };
@@ -407,13 +413,7 @@ fn translate_agy_matcher(
     }
     match matcher {
         None => Some("*".to_owned()),
-        Some(HookMatcher::Tool(tool)) => match tool {
-            HookTool::Shell => Some("run_command".to_owned()),
-            HookTool::Edit => {
-                Some("write_to_file|replace_file_content|multi_replace_file_content".to_owned())
-            }
-            HookTool::Subagent => None,
-        },
+        Some(HookMatcher::Tool(tool)) => hook_matcher(*tool).map(str::to_owned),
         Some(HookMatcher::Raw(raw)) => Some(
             expand_raw_matcher(raw, secrets, missing, substituted)
                 .unwrap_or_else(|| "*".to_owned()),
@@ -426,7 +426,7 @@ fn plan_config_json(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
         return;
     };
     let resolved = settings.resolve_for_machine(ctx.machine);
-    if resolved.agy.is_empty() {
+    if resolved.standalone_settings.is_empty() {
         return;
     }
 
@@ -439,7 +439,7 @@ fn plan_config_json(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
         ..PatchCarryover::default()
     };
 
-    for (key, val) in resolved.agy {
+    for (key, val) in resolved.standalone_settings {
         match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
             Ok((expanded, sub)) => {
                 any_substituted |= sub;
@@ -486,7 +486,8 @@ fn enforce_agy_rule_limit(
     planned: &PlannedFile,
 ) -> Result<(), HarnessGenerationError> {
     if planned.contents.len() > AGY_RULE_MAX_BYTES {
-        return Err(HarnessGenerationError::AgyRuleTooLarge {
+        return Err(HarnessGenerationError::RuleTooLarge {
+            harness: Harness::Agy,
             store_path: store_path.to_owned(),
             target_path: planned.target_path.clone(),
             bytes: planned.contents.len(),
@@ -540,4 +541,189 @@ fn synthesize_model_decision_description(rule_name: &str, body: &str, globs: &[S
         "{clean_heading}. Read this rule before you read or edit files that match {}",
         globs.join(", ")
     )
+}
+
+use crate::NativeTargetKind;
+use crate::harness::{Adapter, Phase2Slots};
+use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
+const ROOT_INSTRUCTION_NAME: &str = "AGENTS.md";
+const ROOT_STORE_NAME: &str = "agents.md";
+
+fn classify_relative(rel: &Path) -> Option<NativeTargetKind> {
+    let mut comps = rel.components();
+    let first = comps.next()?.as_os_str().to_str()?;
+    match first {
+        "AGENTS.md" if comps.next().is_none() => Some(NativeTargetKind::RootRule {
+            store_name: ROOT_STORE_NAME,
+        }),
+        "mcp_config.json" if comps.next().is_none() => Some(NativeTargetKind::McpConfig),
+        "hooks.json" if comps.next().is_none() => Some(NativeTargetKind::Hooks),
+        "config.json" if comps.next().is_none() => Some(NativeTargetKind::Settings),
+        "rules" => single_md_filename(comps).map(|file_name| NativeTargetKind::TopicRule {
+            file_name,
+            allows_alias: true,
+        }),
+        "skills" => skill_rel_parts(comps).map(|(skill_name, rel_path)| NativeTargetKind::Skill {
+            skill_name,
+            rel_path,
+        }),
+        _ => None,
+    }
+}
+
+fn classify(home: &Path, _: &crate::ClaudePaths, path: &Path) -> PathClassification {
+    path.strip_prefix(canonical_or_raw(&root_dir(home)))
+        .map_or(PathClassification::OutsideRoot, |relative| {
+            PathClassification::InsideRoot(classify_relative(relative))
+        })
+}
+
+fn scan_files(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+    vec![
+        root_dir(home).join(ROOT_INSTRUCTION_NAME),
+        mcp_config_path(home),
+        hooks_path(home),
+        config_path(home),
+    ]
+}
+
+fn scan_dirs(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+    let root = root_dir(home);
+    vec![root.join("rules"), root.join("skills")]
+}
+
+fn partial_json_targets(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+    vec![config_path(home)]
+}
+
+fn native_rule_frontmatter(
+    frontmatter: &Frontmatter,
+    paths: Option<&[String]>,
+    description: Option<&str>,
+    name: &str,
+    body: &str,
+) -> Frontmatter {
+    rule_native_frontmatter(frontmatter, paths, description, name, body)
+}
+
+fn hook_matcher(tool: HookTool) -> Option<&'static str> {
+    match tool {
+        HookTool::Shell => Some("run_command"),
+        HookTool::Edit => Some("write_to_file|replace_file_content|multi_replace_file_content"),
+        HookTool::Subagent => None,
+    }
+}
+
+pub(crate) const ADAPTER: Adapter = Adapter {
+    plan,
+    classify,
+    scan_files,
+    scan_dirs,
+    partial_json_targets,
+    rule_frontmatter: native_rule_frontmatter,
+    hook_matcher,
+    phase2: Phase2Slots::NOT_SUPPORTED_YET,
+    cleanup_boundaries: |home, _| cleanup_boundaries(home),
+    project_layout: crate::ProjectLayout::Repository {
+        instructions: &["AGENTS.md", "GEMINI.md"],
+        local_instructions: &["CLAUDE.md"],
+        rules: [".gemini", "rules"],
+        skills: [".agents", "skills"],
+    },
+    rule_is_on_demand: |frontmatter| {
+        let trigger = frontmatter
+            .get_string("trigger")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let has_paths = ["paths", "globs"].into_iter().any(|key| {
+            frontmatter
+                .get_string_or_list(key)
+                .ok()
+                .flatten()
+                .is_some_and(|paths| !paths.is_empty())
+        });
+        trigger == "model_decision" || (trigger.is_empty() && has_paths)
+    },
+    import_policy_mode: None,
+    import_hook_event: |event| {
+        if event == "Stop" {
+            Some(HookEvent::SessionEnd)
+        } else {
+            crate::import::standard_hook_event(event)
+        }
+    },
+    root_instruction_name: ROOT_INSTRUCTION_NAME,
+    import_layout,
+    supports_mcp,
+    supports_skill: |skill| skill.allows_implicit_invocation(Harness::Agy.as_str()),
+    import_frontmatter: |frontmatter, is_root| {
+        if is_root {
+            frontmatter
+        } else {
+            frontmatter.without_keys(&["trigger"])
+        }
+    },
+    carry_over_hooks: None,
+};
+
+fn import_layout(home: &Path, _: &crate::ClaudePaths) -> crate::import::ImportLayout {
+    let root = root_dir(home);
+    crate::import::ImportLayout {
+        root_rule: root.join(ROOT_INSTRUCTION_NAME),
+        root_store_name: ROOT_STORE_NAME,
+        rules_dir: root.join("rules"),
+        skills_dir: root.join("skills"),
+        routed_markdown: Vec::new(),
+        mcp_config: mcp_config_path(home),
+        settings: (config_path(home), NativeTargetKind::Settings),
+        hooks: Some(hooks_path(home)),
+    }
+}
+
+pub(crate) fn decode_hook_preview(command: &str) -> Option<String> {
+    use base64::Engine as _;
+
+    let encoded =
+        command.strip_prefix("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let units: Vec<_> = chunks.iter().copied().map(u16::from_le_bytes).collect();
+    String::from_utf16(&units).ok()
+}
+
+pub(crate) fn visit_native_guards<'a>(
+    kind: &NativeTargetKind,
+    value: &'a Value,
+    visit: &mut dyn FnMut(PlannedCommand<'a>),
+) {
+    if *kind != NativeTargetKind::Hooks {
+        return;
+    }
+    for (name, spec) in crate::plan::json_entries(value) {
+        for (_, groups) in crate::plan::json_entries(spec) {
+            for group in groups.as_array().into_iter().flatten() {
+                for handler in
+                    std::iter::once(group).chain(group["hooks"].as_array().into_iter().flatten())
+                {
+                    visit(PlannedCommand {
+                        harness: Harness::Agy,
+                        store_path: "",
+                        name,
+                        kind: CommandKind::Hook {
+                            event: "",
+                            matcher: None,
+                            script_hash: None,
+                        },
+                        value: handler,
+                    });
+                }
+            }
+        }
+    }
 }

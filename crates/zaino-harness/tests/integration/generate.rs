@@ -115,7 +115,7 @@ fn plan_md_all(
     };
     let store_root = StoreRoot::new(home.join(".zaino"));
     let secrets = SecretMap::new();
-    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
+    let native_paths = zaino_harness::ClaudePaths::from_home(home);
     let ctx = GenerationContext {
         store: &snapshot,
         store_root: &store_root,
@@ -123,7 +123,7 @@ fn plan_md_all(
         machine,
         role: None,
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::current(),
     };
@@ -142,7 +142,7 @@ fn plan_md_harness(
     };
     let store_root = StoreRoot::new(home.join(".zaino"));
     let secrets = SecretMap::new();
-    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
+    let native_paths = zaino_harness::ClaudePaths::from_home(home);
     let ctx = GenerationContext {
         store: &snapshot,
         store_root: &store_root,
@@ -150,7 +150,7 @@ fn plan_md_harness(
         machine,
         role: None,
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::current(),
     };
@@ -412,7 +412,8 @@ fn enforces_agy_24kb_limit_while_exempting_claude_only_rules() {
         .expect_err("24 KB + 1 byte rule must fail");
     assert!(matches!(
         err,
-        HarnessGenerationError::AgyRuleTooLarge {
+        HarnessGenerationError::RuleTooLarge {
+            harness: Harness::Agy,
             ref store_path,
             bytes,
             max_bytes,
@@ -449,7 +450,10 @@ fn enforces_agy_24kb_limit_while_exempting_claude_only_rules() {
     };
     assert!(matches!(
         plan_md_harness(Harness::Agy, &big_root, &ws, tmp.path()),
-        Err(HarnessGenerationError::AgyRuleTooLarge { .. })
+        Err(HarnessGenerationError::RuleTooLarge {
+            harness: Harness::Agy,
+            ..
+        })
     ));
 }
 
@@ -478,7 +482,8 @@ fn warns_near_20k_agy_always_on_budget_and_excludes_model_decision_and_stripped_
     assert!(
         matches!(
             &plan.warnings[0],
-            GenerationWarning::AgyAlwaysOnBudget {
+            GenerationWarning::AlwaysOnBudget {
+                harness: Harness::Agy,
                 tokens,
                 warn_threshold,
                 budget,

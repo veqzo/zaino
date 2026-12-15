@@ -154,15 +154,10 @@ pub mod colors {
     /// Leak pill background (`#2a1719`).
     pub const PILL_LEAK_BG: ColorToken = ColorToken::opaque(0x2a_17_19);
 
-    /// Claude Code identity colour (`#8b7cff`).
-    pub const HARNESS_CLAUDE: ColorToken = ColorToken::opaque(0x8b_7c_ff);
     /// Codex identity colour (`#5fe0a8`).
     pub const HARNESS_CODEX: ColorToken = ColorToken::opaque(0x5f_e0_a8);
     /// Gemini CLI identity colour (`#6fb0ff`).
     pub const HARNESS_GEMINI: ColorToken = ColorToken::opaque(0x6f_b0_ff);
-    /// agy identity colour (`#f5e53b`).
-    pub const HARNESS_AGY: ColorToken = ColorToken::opaque(0xf5_e5_3b);
-
     /// Context category: skill (`#8b7cff`).
     pub const CATEGORY_SKILL: ColorToken = ColorToken::opaque(0x8b_7c_ff);
     /// Context category: MCP (`#5fe0a8`).

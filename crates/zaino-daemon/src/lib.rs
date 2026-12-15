@@ -38,8 +38,8 @@ pub use package::{
     list_packages, remove_package, update_packages,
 };
 pub use paths::{
-    DEFAULT_DAEMON_PORT, DaemonPathError, DaemonPaths, ENV_BIND, ENV_CLAUDE_CONFIG_DIR,
-    ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_ROLE, ENV_STORE_DIR, PathOverrides,
+    DEFAULT_DAEMON_PORT, DaemonPathError, DaemonPaths, ENV_BIND, ENV_CONFIG_DIR, ENV_DATA_DIR,
+    ENV_HOME, ENV_MACHINE, ENV_NATIVE_CONFIG_DIR, ENV_ROLE, ENV_STORE_DIR, PathOverrides,
 };
 pub use server::{
     ServeConfig, ServeHandle, ServerError, resolve_bind_addr, run_serve, start_server,

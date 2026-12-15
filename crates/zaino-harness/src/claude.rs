@@ -7,8 +7,169 @@ mod permissions;
 mod plan;
 mod settings;
 
-pub(crate) use carryover::carry_over_hooks;
-pub use paths::ClaudePaths;
-pub(crate) use paths::cleanup_boundaries;
-pub(crate) use plan::plan;
-pub use settings::claude_setting_requires_approval;
+use std::path::{Path, PathBuf};
+
+use zaino_config::{HookTool, PolicyMode};
+
+use crate::Harness;
+
+use carryover::carry_over_hooks;
+use paths::cleanup_boundaries;
+pub use paths::{ClaudePaths, ENV_NATIVE_CONFIG_DIR};
+use plan::plan;
+
+use crate::NativeTargetKind;
+use crate::harness::{Adapter, Phase2Slots};
+use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
+const ROOT_INSTRUCTION_NAME: &str = "CLAUDE.md";
+const ROOT_STORE_NAME: &str = "claude.md";
+
+fn classify_relative(rel: &Path) -> Option<NativeTargetKind> {
+    let mut comps = rel.components();
+    let first = comps.next()?.as_os_str().to_str()?;
+    match first {
+        "CLAUDE.md" if comps.next().is_none() => Some(NativeTargetKind::RootRule {
+            store_name: ROOT_STORE_NAME,
+        }),
+        "settings.json" if comps.next().is_none() => Some(NativeTargetKind::SettingsWithGuards),
+        "rules" => single_md_filename(comps).map(|file_name| NativeTargetKind::TopicRule {
+            file_name,
+            allows_alias: false,
+        }),
+        "commands" => single_md_filename(comps).map(|file_name| NativeTargetKind::RoutedMarkdown {
+            store_dir: "commands",
+            file_name,
+        }),
+        "agents" => single_md_filename(comps).map(|file_name| NativeTargetKind::RoutedMarkdown {
+            store_dir: "agents",
+            file_name,
+        }),
+        "skills" => skill_rel_parts(comps).map(|(skill_name, rel_path)| NativeTargetKind::Skill {
+            skill_name,
+            rel_path,
+        }),
+        _ => None,
+    }
+}
+
+fn classify(_: &Path, paths: &ClaudePaths, path: &Path) -> PathClassification {
+    if path == canonical_or_raw(&paths.mcp_config_path) {
+        return PathClassification::InsideRoot(Some(NativeTargetKind::SharedMcpConfig));
+    }
+    let root = canonical_or_raw(&paths.root_dir);
+    path.strip_prefix(root)
+        .map_or(PathClassification::OutsideRoot, |relative| {
+            PathClassification::InsideRoot(classify_relative(relative))
+        })
+}
+
+fn scan_files(_: &Path, paths: &ClaudePaths) -> Vec<PathBuf> {
+    vec![
+        paths.mcp_config_path.clone(),
+        paths.root_dir.join(ROOT_INSTRUCTION_NAME),
+        paths.settings_path(),
+    ]
+}
+
+fn scan_dirs(_: &Path, paths: &ClaudePaths) -> Vec<PathBuf> {
+    ["rules", "commands", "agents", "skills"]
+        .map(|dir| paths.root_dir.join(dir))
+        .to_vec()
+}
+
+fn partial_json_targets(_: &Path, paths: &ClaudePaths) -> Vec<PathBuf> {
+    vec![paths.mcp_config_path.clone(), paths.settings_path()]
+}
+
+fn native_rule_frontmatter(
+    frontmatter: &zaino_config::Frontmatter,
+    _: Option<&[String]>,
+    _: Option<&str>,
+    _: &str,
+    _: &str,
+) -> zaino_config::Frontmatter {
+    frontmatter.without_keys(&["harnesses", "roles", "machines", "root", "native_name"])
+}
+
+fn hook_matcher(tool: HookTool) -> &'static str {
+    match tool {
+        HookTool::Shell => "Bash|PowerShell",
+        HookTool::Edit => "Edit|Write",
+        HookTool::Subagent => "Agent|Task",
+    }
+}
+/// Maps a native Claude `permissions.defaultMode` string to Zaino's [`PolicyMode`].
+pub fn parse_claude_policy_mode(raw: &str) -> Option<PolicyMode> {
+    match raw {
+        "default" => Some(PolicyMode::Default),
+        "acceptEdits" => Some(PolicyMode::AcceptEdits),
+        "plan" => Some(PolicyMode::Plan),
+        "auto" => Some(PolicyMode::Auto),
+        _ => None,
+    }
+}
+
+pub(crate) const ADAPTER: Adapter = Adapter {
+    plan,
+    classify,
+    scan_files,
+    scan_dirs,
+    partial_json_targets,
+    rule_frontmatter: native_rule_frontmatter,
+    hook_matcher: |tool| Some(hook_matcher(tool)),
+    phase2: Phase2Slots::NOT_SUPPORTED_YET,
+    cleanup_boundaries: |_, paths| cleanup_boundaries(paths),
+    project_layout: crate::ProjectLayout::Ancestors(crate::AncestorProjectLayout {
+        instructions: &["CLAUDE.md", "CLAUDE.local.md"],
+        config_dir: ".claude",
+        nested_instruction: "CLAUDE.md",
+        settings: &["settings.json", "settings.local.json"],
+        mcp_config: ".mcp.json",
+        leak_reason: "Claude Code loads `~/.claude/` as a parent directory when running under `$HOME`.",
+    }),
+    rule_is_on_demand: |frontmatter| {
+        frontmatter
+            .get_string_or_list("paths")
+            .ok()
+            .flatten()
+            .is_some_and(|paths| !paths.is_empty())
+    },
+    import_policy_mode: Some(parse_claude_policy_mode),
+    import_hook_event: crate::import::standard_hook_event,
+    root_instruction_name: ROOT_INSTRUCTION_NAME,
+    import_layout,
+    supports_mcp: |_| true,
+    supports_skill: |_| true,
+    import_frontmatter: |frontmatter, _| frontmatter,
+    carry_over_hooks: Some(carry_over_hooks),
+};
+impl NativeTargetKind {
+    /// Compatibility pattern used by the shared MCP import regression tests.
+    #[doc(hidden)]
+    #[expect(
+        non_upper_case_globals,
+        reason = "preserve existing integration assertions"
+    )]
+    pub const ClaudeMcpConfig: crate::import::NativeTarget = crate::import::NativeTarget {
+        harness: Harness::Claude,
+        kind: Self::SharedMcpConfig,
+    };
+}
+
+fn import_layout(_: &Path, paths: &ClaudePaths) -> crate::import::ImportLayout {
+    let root = &paths.root_dir;
+    crate::import::ImportLayout {
+        root_rule: root.join(ROOT_INSTRUCTION_NAME),
+        root_store_name: ROOT_STORE_NAME,
+        rules_dir: root.join("rules"),
+        skills_dir: root.join("skills"),
+        routed_markdown: ["commands", "agents"]
+            .map(|dir| (dir, root.join(dir)))
+            .to_vec(),
+        mcp_config: paths.mcp_config_path.clone(),
+        settings: (paths.settings_path(), NativeTargetKind::SettingsWithGuards),
+        hooks: None,
+    }
+}
+
+pub(crate) use settings::visit_native_guards;

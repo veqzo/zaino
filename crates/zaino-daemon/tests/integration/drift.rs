@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zaino_config::{StateManifest, canonical_json_hash, parse_markdown_document};
 use zaino_daemon::{
-    DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
+    DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_NATIVE_CONFIG_DIR,
     ENV_ROLE, ENV_STORE_DIR, NativeDriftState, PathOverrides, detect_drift,
 };
 
@@ -18,7 +18,7 @@ fn daemon_cmd(tmp: &TempDir) -> Command {
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
         .env_remove(ENV_ROLE)
-        .env_remove(ENV_CLAUDE_CONFIG_DIR)
+        .env_remove(ENV_NATIVE_CONFIG_DIR)
         .env(ENV_HOME, tmp.path())
         .env(ENV_CONFIG_DIR, tmp.path().join("config"))
         .env(ENV_DATA_DIR, tmp.path().join("data"));

@@ -306,7 +306,7 @@ fn relative_claude_config_dir_fails_naming_variable() {
         store_dir: Some(tmp.path().join("store")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
-        claude_config_dir: Some(std::path::PathBuf::from("relative/cc")),
+        native_config_dir: Some(std::path::PathBuf::from("relative/cc")),
     })
     .expect_err("relative CLAUDE_CONFIG_DIR must fail");
     let msg = err.to_string();
@@ -342,11 +342,11 @@ fn empty_claude_config_dir_falls_back_to_home_dot_claude() {
         store_dir: Some(tmp.path().join("store")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
-        claude_config_dir: Some(std::path::PathBuf::from("")),
+        native_config_dir: Some(std::path::PathBuf::from("")),
     })
     .expect("empty CLAUDE_CONFIG_DIR must fall back");
-    assert_eq!(resolved.claude_root(), home.join(".claude"));
-    assert_eq!(resolved.claude_json_path(), home.join(".claude.json"));
+    assert_eq!(resolved.native_config_root(), home.join(".claude"));
+    assert_eq!(resolved.native_user_json(), home.join(".claude.json"));
 
     let run = |args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
@@ -404,7 +404,7 @@ fn too_wide_claude_config_dir_is_rejected() {
             store_dir: Some(tmp.path().join("store")),
             config_dir: Some(tmp.path().join("config")),
             data_dir: Some(tmp.path().join("data")),
-            claude_config_dir: Some(bad_dir.clone()),
+            native_config_dir: Some(bad_dir.clone()),
         })
         .expect_err("too-wide CLAUDE_CONFIG_DIR must fail");
         let msg = err.to_string();

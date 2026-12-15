@@ -8,7 +8,7 @@ use zaino_config::{
     merge_conditional_body, parse_markdown_document, sha256_hex, splice_markdown_body,
 };
 use zaino_harness::{
-    FilePermissions, GenerationContext, Harness, NativeTargetKind, TargetPlatform,
+    FilePermissions, GenerationContext, Harness, NativeTarget, NativeTargetKind, TargetPlatform,
     classify_native_path, plan_harness_generation,
 };
 use zaino_protocol::StoreRelativePath;
@@ -32,25 +32,21 @@ pub(crate) fn can_adopt_into_source(
 ) -> bool {
     !entry.is_partial_json()
         && entry.sources.len() == 1
-        && classify_native_path(paths.home_dir(), &paths.claude_paths(), native)
+        && classify_native_path(paths.home_dir(), &paths.native_override_paths(), native)
             .is_some_and(|kind| is_reversible(&kind))
 }
 
-fn is_reversible(kind: &NativeTargetKind) -> bool {
-    match kind {
-        NativeTargetKind::ClaudeRootRule
-        | NativeTargetKind::AgyRootRule
-        | NativeTargetKind::ClaudeTopicRule { .. }
-        | NativeTargetKind::AgyTopicRule { .. }
-        | NativeTargetKind::ClaudeCommand { .. }
-        | NativeTargetKind::ClaudeAgent { .. } => true,
-        NativeTargetKind::ClaudeSkill { rel_path, .. }
-        | NativeTargetKind::AgySkill { rel_path, .. } => !is_denylisted_skill_rel_path(rel_path),
-        NativeTargetKind::ClaudeMcpConfig
-        | NativeTargetKind::ClaudeSettings
-        | NativeTargetKind::AgyMcpConfig
-        | NativeTargetKind::AgyHooks
-        | NativeTargetKind::AgySettings => false,
+fn is_reversible(target: &NativeTarget) -> bool {
+    match &target.kind {
+        NativeTargetKind::RootRule { .. }
+        | NativeTargetKind::TopicRule { .. }
+        | NativeTargetKind::RoutedMarkdown { .. } => true,
+        NativeTargetKind::Skill { rel_path, .. } => !is_denylisted_skill_rel_path(rel_path),
+        NativeTargetKind::SharedMcpConfig
+        | NativeTargetKind::McpConfig
+        | NativeTargetKind::SettingsWithGuards
+        | NativeTargetKind::Hooks
+        | NativeTargetKind::Settings => false,
     }
 }
 
@@ -97,7 +93,7 @@ pub(crate) fn adopt_into_source(
         ));
     }
 
-    let claude = paths.claude_paths();
+    let native_paths = paths.native_override_paths();
     let harness = Harness::ALL
         .into_iter()
         .find(|harness| harness.as_str() == entry.harness)
@@ -106,7 +102,7 @@ pub(crate) fn adopt_into_source(
     check_native_target(&native_root, native)?;
     let home =
         fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    classify_native_path(&home, &claude, native)
+    classify_native_path(&home, &native_paths, native)
         .filter(is_reversible)
         .ok_or_else(|| refuse("the native target has no reversible Store file format"))?;
     let recorded_hash = entry.content_hash.clone();
@@ -152,7 +148,7 @@ pub(crate) fn adopt_into_source(
                 machine: &machine,
                 role,
                 home_dir: paths.home_dir(),
-                claude_paths: &claude,
+                native_paths: &native_paths,
                 secrets: &SecretMap::default(),
                 platform: TargetPlatform::current(),
             },
@@ -250,10 +246,7 @@ pub(crate) fn adopt_into_source(
 }
 
 pub(crate) fn adopt_native_root(paths: &DaemonPaths, harness: Harness) -> PathBuf {
-    match harness {
-        Harness::Claude => paths.claude_paths().root_dir,
-        Harness::Agy => paths.home_dir().join(".gemini").join("config"),
-    }
+    harness.native_root(paths.home_dir(), &paths.native_override_paths())
 }
 
 pub(crate) fn check_native_target(root: &Path, file: &Path) -> Result<PathBuf, ImportError> {
@@ -435,7 +428,9 @@ mod tests {
         fs::write(&source, original)?;
         run_generate_with_options(&paths, &machine, &GenerateOptions::default())?;
         let manifest = fs::read(paths.state_manifest_path())?;
-        let native = paths.claude_paths().root_dir.join("CLAUDE.md");
+        let native = Harness::DEFAULT_MARKDOWN_FORMAT
+            .import_layout(paths.home_dir(), &paths.native_override_paths())
+            .root_rule;
         let edit = b"# Edited\n";
         fs::write(&native, edit)?;
 

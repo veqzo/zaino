@@ -203,33 +203,25 @@ fn desired_watches(paths: &DaemonPaths) -> RegisteredRoots {
         insert_watch(&mut desired, parent, RecursiveMode::NonRecursive);
     }
 
-    // Home catches creation of `.claude`, `.claude.json`, and `.gemini`.
+    // Home and the nearest existing ancestors catch creation of missing native roots.
     insert_watch(&mut desired, paths.home_dir(), RecursiveMode::NonRecursive);
     insert_watch(
         &mut desired,
         paths.config_dir(),
         RecursiveMode::NonRecursive,
     );
-    insert_watch(&mut desired, paths.claude_root(), RecursiveMode::Recursive);
-    let agy_root = agy_root(paths);
-    insert_watch(&mut desired, &agy_root, RecursiveMode::Recursive);
-
-    // Native roots may not exist yet. Watch the nearest existing ancestor so a later creation
-    // wakes the loop and upgrades the watch in `sync_watches`.
-    if !paths.claude_root().is_dir()
-        && let Some(ancestor) = nearest_existing_ancestor(paths.claude_root())
-    {
-        insert_watch(&mut desired, ancestor, RecursiveMode::NonRecursive);
+    let native = NativeWatchPaths::from_daemon(paths);
+    for root in &native.roots {
+        if root.is_dir() {
+            insert_watch(&mut desired, root, RecursiveMode::Recursive);
+        } else if let Some(ancestor) = nearest_existing_ancestor(root) {
+            insert_watch(&mut desired, ancestor, RecursiveMode::NonRecursive);
+        }
     }
-    if !agy_root.is_dir()
-        && let Some(ancestor) = nearest_existing_ancestor(&agy_root)
-    {
-        insert_watch(&mut desired, ancestor, RecursiveMode::NonRecursive);
-    }
-
-    // `$CLAUDE_CONFIG_DIR/.claude.json` can live outside the Claude root.
-    if let Some(parent) = paths.claude_json_path().parent() {
-        insert_watch(&mut desired, parent, RecursiveMode::NonRecursive);
+    for file in &native.files {
+        if let Some(parent) = file.parent() {
+            insert_watch(&mut desired, parent, RecursiveMode::NonRecursive);
+        }
     }
 
     desired
@@ -253,33 +245,43 @@ fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|candidate| candidate.is_dir())
 }
 
-fn agy_root(paths: &DaemonPaths) -> PathBuf {
-    paths.home_dir().join(".gemini").join("config")
+#[derive(Default)]
+struct NativeWatchPaths {
+    roots: Vec<PathBuf>,
+    files: Vec<PathBuf>,
 }
 
-fn is_native_path(path: &Path, paths: &DaemonPaths, canonical: &CanonicalNativePaths) -> bool {
-    path.starts_with(paths.claude_root())
-        || path.starts_with(agy_root(paths))
-        || path == paths.claude_json_path()
-        || canonical.matches(path)
-}
+impl NativeWatchPaths {
+    fn from_daemon(paths: &DaemonPaths) -> Self {
+        let home = paths.home_dir();
+        let overrides = paths.native_override_paths();
+        Self {
+            roots: zaino_harness::Harness::ALL
+                .into_iter()
+                .map(|harness| harness.native_root(home, &overrides))
+                .collect(),
+            files: vec![overrides.mcp_config_path],
+        }
+    }
 
-struct CanonicalNativePaths {
-    claude_root: Option<PathBuf>,
-    agy_root: Option<PathBuf>,
-    claude_json: Option<PathBuf>,
-}
+    fn canonicalize(&self) -> Self {
+        Self {
+            roots: self
+                .roots
+                .iter()
+                .filter_map(|path| dunce::canonicalize(path).ok())
+                .collect(),
+            files: self
+                .files
+                .iter()
+                .filter_map(|path| dunce::canonicalize(path).ok())
+                .collect(),
+        }
+    }
 
-impl CanonicalNativePaths {
     fn matches(&self, path: &Path) -> bool {
-        self.claude_root
-            .as_deref()
-            .is_some_and(|root| path.starts_with(root))
-            || self
-                .agy_root
-                .as_deref()
-                .is_some_and(|root| path.starts_with(root))
-            || self.claude_json.as_deref() == Some(path)
+        self.roots.iter().any(|root| path.starts_with(root))
+            || self.files.iter().any(|file| file == path)
     }
 }
 
@@ -297,6 +299,7 @@ async fn emit_notifications_for_batch(
     let mut local_settings_touched = false;
     let local_settings_path = paths.local_settings_path();
     // Some backends (macOS FSEvents) report canonical paths while the roots stay lexical.
+    let lexical_native = NativeWatchPaths::from_daemon(paths);
     let (canonical_store_root, canonical_local_settings, canonical_native) = {
         let store_root = store_root.to_path_buf();
         let config_dir = paths.config_dir().to_path_buf();
@@ -304,9 +307,7 @@ async fn emit_notifications_for_batch(
             .strip_prefix(paths.config_dir())
             .ok()
             .map(Path::to_path_buf);
-        let claude_root = paths.claude_root().to_path_buf();
-        let agy_root = agy_root(paths);
-        let claude_json = paths.claude_json_path().to_path_buf();
+        let native = NativeWatchPaths::from_daemon(paths);
         tokio::task::spawn_blocking(move || {
             (
                 dunce::canonicalize(store_root).ok(),
@@ -314,11 +315,7 @@ async fn emit_notifications_for_batch(
                     .ok()
                     .zip(local_settings_rel)
                     .map(|(dir, rel)| dir.join(rel)),
-                CanonicalNativePaths {
-                    claude_root: dunce::canonicalize(claude_root).ok(),
-                    agy_root: dunce::canonicalize(agy_root).ok(),
-                    claude_json: dunce::canonicalize(claude_json).ok(),
-                },
+                native.canonicalize(),
             )
         })
         .await
@@ -327,15 +324,7 @@ async fn emit_notifications_for_batch(
                 ?err,
                 "canonical path lookup failed; matching lexical paths only"
             );
-            (
-                None,
-                None,
-                CanonicalNativePaths {
-                    claude_root: None,
-                    agy_root: None,
-                    claude_json: None,
-                },
-            )
+            (None, None, NativeWatchPaths::default())
         })
     };
 
@@ -358,7 +347,7 @@ async fn emit_notifications_for_batch(
             || canonical_local_settings.as_deref() == Some(abs_path.as_path())
         {
             local_settings_touched = true;
-        } else if is_native_path(&abs_path, paths, &canonical_native) {
+        } else if lexical_native.matches(&abs_path) || canonical_native.matches(&abs_path) {
             native_paths.push(abs_path.to_string_lossy().into_owned());
         } else if abs_path.starts_with(paths.config_dir()) {
             // Other config_dir files (e.g., preferences.json) are machine-local and have no Phase 1 notification.

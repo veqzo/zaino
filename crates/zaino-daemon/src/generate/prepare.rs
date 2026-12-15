@@ -43,7 +43,7 @@ pub(super) fn prepare_run(
         })?),
     };
     let (secrets, mut warnings) = load_secrets(paths)?;
-    let claude_paths = paths.claude_paths();
+    let native_paths = paths.native_override_paths();
     let hook_script_dir = paths.data_dir().join("approved-hook-scripts");
     let context = GenerationContext {
         store: &store,
@@ -52,7 +52,7 @@ pub(super) fn prepare_run(
         machine,
         role,
         home_dir: paths.home_dir(),
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::current(),
     };
@@ -80,7 +80,7 @@ pub(super) fn prepare_run(
         }
     }
 
-    let partial_targets = allowed_partial_json_targets(paths.home_dir(), &claude_paths);
+    let partial_targets = allowed_partial_json_targets(paths.home_dir(), &native_paths);
     let planned_file_paths: BTreeSet<PathBuf> = plan
         .files
         .iter()

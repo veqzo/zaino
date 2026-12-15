@@ -38,3 +38,19 @@ The two traits serve crate-level boundaries. Local traits can isolate a concrete
 - Store layout and native mappings: [docs/store-format.md](docs/store-format.md)
 - Architecture decisions: [docs/adr/](docs/adr/)
 - Client look, tokens, and motion: [docs/design/DESIGN.md](docs/design/DESIGN.md)
+
+## Add a Harness
+
+- Add a variant to the closed `Harness` enum. Give it a stable Store
+  identifier and display name. Register its adapter in the exhaustive dispatch.
+- Put native file planning, path classification, import conversion, and
+  matcher names in the adapter. Keep file ownership and secret handling
+  explicit when adding native targets.
+- Supply each launch, Session config, login, usage, limit signal, and
+  Guards slot, or report its pending support explicitly. Keep the
+  standard ACP Session path shared.
+- Extend the wire representation when the Client needs to select the
+  Harness. Preserve existing wire identifiers.
+- Exercise generation and import at the CLI and RPC boundaries. For
+  Session support, test process arguments, cancellation, and native
+  files on the supported operating systems. Run the pre-review checks.

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 use zaino_config::{ManifestEntry, StateManifest, estimate_tokens, parse_markdown_document};
-use zaino_harness::Harness;
+use zaino_harness::{AncestorProjectLayout, Harness, NativeTargetKind, ProjectLayout};
 
 use crate::paths::{is_strictly_within, paths_lexically_equal};
 
@@ -47,8 +47,8 @@ pub(crate) fn discover_project_items(
     let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let canon_home = std::fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
 
-    match harness {
-        Harness::Claude => {
+    match harness.project_layout() {
+        ProjectLayout::Ancestors(layout) => {
             let canonical_store = store_root
                 .canonicalize()
                 .unwrap_or_else(|_| store_root.to_path_buf());
@@ -56,16 +56,23 @@ pub(crate) fn discover_project_items(
             let mut visited_imports = BTreeSet::new();
             for ancestor in ancestors {
                 if ancestor == canon_home {
-                    discover_claude_home_leak(home_dir, manifest, &mut discovery.rows);
-                    discover_claude_root_files(
+                    discover_home_leak(home_dir, layout, manifest, &mut discovery.rows);
+                    discover_root_imports(
                         &ancestor,
+                        layout.instructions,
                         &mut visited_imports,
                         &mut discovery.rows,
                     );
                 } else {
-                    discover_claude_dir(&ancestor, &mut visited_imports, &mut discovery);
+                    discover_ancestor_dir(
+                        &ancestor,
+                        harness,
+                        layout,
+                        &mut visited_imports,
+                        &mut discovery,
+                    );
                 }
-                let path = ancestor.join(".mcp.json");
+                let path = ancestor.join(layout.mcp_config);
                 let Ok(canonical_path) = path.canonicalize() else {
                     continue;
                 };
@@ -86,11 +93,28 @@ pub(crate) fn discover_project_items(
                 );
             }
         }
-        Harness::Agy => {
+        ProjectLayout::Repository {
+            instructions,
+            local_instructions,
+            rules,
+            skills,
+        } => {
             let ancestors = collect_ancestors_to_git_root(&canon_dir);
             for (idx, ancestor) in ancestors.iter().enumerate() {
                 let is_target_dir = idx == 0;
-                discover_agy_dir(ancestor, is_target_dir, &mut discovery);
+                let local = if is_target_dir {
+                    local_instructions
+                } else {
+                    &[]
+                };
+                discover_repository_dir(
+                    ancestor,
+                    instructions.iter().chain(local).copied(),
+                    rules,
+                    skills,
+                    harness,
+                    &mut discovery,
+                );
             }
         }
     }
@@ -121,35 +145,42 @@ fn collect_ancestors_to_git_root(dir: &Path) -> Vec<PathBuf> {
     vec![dir.to_path_buf()]
 }
 
-fn discover_claude_home_leak(
+fn discover_home_leak(
     home_dir: &Path,
+    layout: AncestorProjectLayout,
     manifest: Option<&StateManifest>,
     rows: &mut Vec<EffectiveConfigRow>,
 ) {
-    let dot_claude = home_dir.join(".claude");
-    if !dot_claude.is_dir() {
+    let AncestorProjectLayout {
+        config_dir,
+        nested_instruction,
+        settings,
+        leak_reason,
+        ..
+    } = layout;
+    let native_dir = home_dir.join(config_dir);
+    if !native_dir.is_dir() {
         return;
     }
     let is_managed = |path: &Path| managed_entry(manifest, path).is_some();
     let leak_source = || ItemSource::Leak {
-        reason: "Claude Code loads `~/.claude/` as a parent directory when running under `$HOME`."
-            .to_owned(),
+        reason: leak_reason.to_owned(),
         hint: "Move workspaces outside `$HOME` or manage global config with Zaino.".to_owned(),
     };
 
-    for file_name in ["CLAUDE.md", "settings.json", "settings.local.json"] {
-        let path = dot_claude.join(file_name);
+    for file_name in std::iter::once(nested_instruction).chain(settings.iter().copied()) {
+        let path = native_dir.join(file_name);
         if is_managed(&path) {
             continue;
         }
         if let Some(content) = read_optional_string(&path) {
-            let category = if file_name == "CLAUDE.md" {
+            let category = if file_name == nested_instruction {
                 ConfigCategory::Rules
             } else {
                 ConfigCategory::Policy
             };
             rows.push(EffectiveConfigRow {
-                name: format!("~/.claude/{file_name}"),
+                name: format!("~/{config_dir}/{file_name}"),
                 path: path.display().to_string(),
                 category,
                 timing: LoadTiming::AtStart,
@@ -159,14 +190,14 @@ fn discover_claude_home_leak(
         }
     }
 
-    for rule_path in list_files_with_ext(&dot_claude.join("rules"), "md") {
+    for rule_path in list_files_with_ext(&native_dir.join("rules"), "md") {
         if is_managed(&rule_path) {
             continue;
         }
         if let Some(content) = read_optional_string(&rule_path) {
             let name = file_name_string(&rule_path);
             rows.push(EffectiveConfigRow {
-                name: format!("~/.claude/rules/{name}"),
+                name: format!("~/{config_dir}/rules/{name}"),
                 path: rule_path.display().to_string(),
                 category: ConfigCategory::Rules,
                 timing: LoadTiming::AtStart,
@@ -176,7 +207,7 @@ fn discover_claude_home_leak(
         }
     }
 
-    for (skill_name, skill_md) in list_skill_mds(&dot_claude.join("skills")) {
+    for (skill_name, skill_md) in list_skill_mds(&native_dir.join("skills")) {
         if is_managed(&skill_md) {
             continue;
         }
@@ -186,19 +217,20 @@ fn discover_claude_home_leak(
                 &skill_md,
                 &content,
                 leak_source(),
-                Some("~/.claude/skills/"),
+                Some(&format!("~/{config_dir}/skills/")),
                 rows,
             );
         }
     }
 }
 
-fn discover_claude_root_files(
+fn discover_root_imports(
     dir: &Path,
+    instructions: &[&str],
     visited_imports: &mut BTreeSet<PathBuf>,
     rows: &mut Vec<EffectiveConfigRow>,
 ) {
-    for rel in ["CLAUDE.md", "CLAUDE.local.md"] {
+    for &rel in instructions {
         let path = dir.join(rel);
         if let Some(content) = read_optional_string(&path) {
             rows.push(EffectiveConfigRow {
@@ -214,26 +246,35 @@ fn discover_claude_root_files(
     }
 }
 
-fn discover_claude_dir(
+fn discover_ancestor_dir(
     dir: &Path,
+    harness: Harness,
+    layout: AncestorProjectLayout,
     visited_imports: &mut BTreeSet<PathBuf>,
     discovery: &mut ProjectDiscovery,
 ) {
-    discover_claude_root_files(dir, visited_imports, &mut discovery.rows);
+    let AncestorProjectLayout {
+        instructions,
+        config_dir,
+        nested_instruction,
+        settings,
+        ..
+    } = layout;
+    discover_root_imports(dir, instructions, visited_imports, &mut discovery.rows);
 
-    let dot_claude = dir.join(".claude");
-    let nested_claude_md = dot_claude.join("CLAUDE.md");
-    if let Some(content) = read_optional_string(&nested_claude_md) {
+    let native_dir = dir.join(config_dir);
+    let nested_rule = native_dir.join(nested_instruction);
+    if let Some(content) = read_optional_string(&nested_rule) {
         discovery.rows.push(EffectiveConfigRow {
-            name: ".claude/CLAUDE.md".to_owned(),
-            path: nested_claude_md.display().to_string(),
+            name: format!("{config_dir}/{nested_instruction}"),
+            path: nested_rule.display().to_string(),
             category: ConfigCategory::Rules,
             timing: LoadTiming::AtStart,
             source: ItemSource::Project,
             tokens: TokenEstimate::Exact(estimate_tokens(&content)),
         });
         resolve_at_imports(
-            &nested_claude_md,
+            &nested_rule,
             &content,
             visited_imports,
             &mut discovery.rows,
@@ -241,10 +282,10 @@ fn discover_claude_dir(
         );
     }
 
-    for rule_path in list_files_with_ext(&dot_claude.join("rules"), "md") {
+    for rule_path in list_files_with_ext(&native_dir.join("rules"), "md") {
         if let Some(content) = read_optional_string(&rule_path) {
             let name = file_name_string(&rule_path);
-            let (timing, tokens) = classify_claude_rule(&content);
+            let (timing, tokens) = classify_rule(harness, &content);
             discovery.rows.push(EffectiveConfigRow {
                 name,
                 path: rule_path.display().to_string(),
@@ -256,19 +297,19 @@ fn discover_claude_dir(
         }
     }
 
-    for (dir_name, skill_md) in list_skill_mds(&dot_claude.join("skills")) {
+    for (dir_name, skill_md) in list_skill_mds(&native_dir.join("skills")) {
         if let Some(content) = read_optional_string(&skill_md) {
             push_project_skill(&dir_name, &skill_md, &content, discovery);
         }
     }
 
-    for settings_name in ["settings.json", "settings.local.json"] {
-        let path = dot_claude.join(settings_name);
+    for settings_name in settings {
+        let path = native_dir.join(settings_name);
         if let Some(content) = read_optional_string(&path)
-            && let Some(tokens) = extract_claude_settings_policy_tokens(&content)
+            && let Some(tokens) = extract_settings_policy_tokens(&content)
         {
             discovery.rows.push(EffectiveConfigRow {
-                name: format!(".claude/{settings_name}"),
+                name: format!("{config_dir}/{settings_name}"),
                 path: path.display().to_string(),
                 category: ConfigCategory::Policy,
                 timing: LoadTiming::AtStart,
@@ -279,8 +320,15 @@ fn discover_claude_dir(
     }
 }
 
-fn discover_agy_dir(dir: &Path, is_target_dir: bool, discovery: &mut ProjectDiscovery) {
-    for file_name in ["AGENTS.md", "GEMINI.md"] {
+fn discover_repository_dir<'a>(
+    dir: &Path,
+    instructions: impl Iterator<Item = &'a str>,
+    [rules_root, rules]: [&str; 2],
+    [skills_root, skills]: [&str; 2],
+    harness: Harness,
+    discovery: &mut ProjectDiscovery,
+) {
+    for file_name in instructions {
         let path = dir.join(file_name);
         if let Some(content) = read_optional_string(&path) {
             discovery.rows.push(EffectiveConfigRow {
@@ -294,30 +342,16 @@ fn discover_agy_dir(dir: &Path, is_target_dir: bool, discovery: &mut ProjectDisc
         }
     }
 
-    if is_target_dir {
-        let claude_md = dir.join("CLAUDE.md");
-        if let Some(content) = read_optional_string(&claude_md) {
-            discovery.rows.push(EffectiveConfigRow {
-                name: "CLAUDE.md".to_owned(),
-                path: claude_md.display().to_string(),
-                category: ConfigCategory::Rules,
-                timing: LoadTiming::AtStart,
-                source: ItemSource::Project,
-                tokens: TokenEstimate::Exact(estimate_tokens(&content)),
-            });
-        }
-    }
-
-    for (dir_name, skill_md) in list_skill_mds(&dir.join(".agents").join("skills")) {
+    for (dir_name, skill_md) in list_skill_mds(&dir.join(skills_root).join(skills)) {
         if let Some(content) = read_optional_string(&skill_md) {
             push_project_skill(&dir_name, &skill_md, &content, discovery);
         }
     }
 
-    for rule_path in list_files_with_ext(&dir.join(".gemini").join("rules"), "md") {
+    for rule_path in list_files_with_ext(&dir.join(rules_root).join(rules), "md") {
         if let Some(content) = read_optional_string(&rule_path) {
             let name = file_name_string(&rule_path);
-            let (timing, tokens) = classify_agy_rule(&content);
+            let (timing, tokens) = classify_rule(harness, &content);
             discovery.rows.push(EffectiveConfigRow {
                 name,
                 path: rule_path.display().to_string(),
@@ -519,7 +553,7 @@ fn push_skill_rows(
 
 pub(crate) fn discover_unmanaged_items(
     home_dir: &Path,
-    claude: &zaino_harness::ClaudePaths,
+    native_paths: &zaino_harness::NativeOverridePaths,
     harness: Harness,
     manifest: Option<&StateManifest>,
     cache: &mut McpSchemaCache,
@@ -529,175 +563,101 @@ pub(crate) fn discover_unmanaged_items(
     let mut rows = Vec::new();
     let is_managed = |path: &Path| managed_entry(manifest, path).is_some();
 
-    match harness {
-        Harness::Claude => {
-            let root = claude.root_dir.as_path();
-            let claude_md = root.join("CLAUDE.md");
-            if !is_managed(&claude_md)
-                && let Some(content) = read_optional_string(&claude_md)
-            {
-                rows.push(EffectiveConfigRow {
-                    name: "CLAUDE.md".to_owned(),
-                    path: claude_md.display().to_string(),
-                    category: ConfigCategory::Rules,
-                    timing: LoadTiming::AtStart,
-                    source: ItemSource::Unmanaged,
-                    tokens: TokenEstimate::Exact(estimate_tokens(&content)),
-                });
-            }
+    let layout = harness.import_layout(home_dir, native_paths);
+    let root_rule = &layout.root_rule;
+    if !is_managed(root_rule)
+        && let Some(content) = read_optional_string(root_rule)
+    {
+        rows.push(EffectiveConfigRow {
+            name: file_name_string(root_rule),
+            path: root_rule.display().to_string(),
+            category: ConfigCategory::Rules,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Unmanaged,
+            tokens: TokenEstimate::Exact(estimate_tokens(&content)),
+        });
+    }
 
-            for rule_path in list_files_with_ext(&root.join("rules"), "md") {
-                if is_managed(&rule_path) {
-                    continue;
-                }
-                if let Some(content) = read_optional_string(&rule_path) {
-                    let (timing, tokens) = classify_claude_rule(&content);
-                    rows.push(EffectiveConfigRow {
-                        name: file_name_string(&rule_path),
-                        path: rule_path.display().to_string(),
-                        category: ConfigCategory::Rules,
-                        timing,
-                        source: ItemSource::Unmanaged,
-                        tokens: TokenEstimate::Exact(tokens),
-                    });
-                }
-            }
-
-            for (dir_name, skill_md) in list_skill_mds(&root.join("skills")) {
-                if is_managed(&skill_md) {
-                    continue;
-                }
-                if let Some(content) = read_optional_string(&skill_md) {
-                    let (skill_name, at_start, body) = parse_skill_tokens(&dir_name, &content);
-                    rows.push(EffectiveConfigRow {
-                        name: skill_name.clone(),
-                        path: skill_md.display().to_string(),
-                        category: ConfigCategory::Skills,
-                        timing: LoadTiming::AtStart,
-                        source: ItemSource::Unmanaged,
-                        tokens: TokenEstimate::Exact(at_start),
-                    });
-                    rows.push(EffectiveConfigRow {
-                        name: skill_name,
-                        path: skill_md.display().to_string(),
-                        category: ConfigCategory::Skills,
-                        timing: LoadTiming::OnDemand,
-                        source: ItemSource::Unmanaged,
-                        tokens: TokenEstimate::Exact(body),
-                    });
-                }
-            }
-
-            let settings_path = root.join("settings.json");
-            if let Some(content) = read_optional_string(&settings_path)
-                && let Some(tokens) = unmanaged_claude_settings_tokens(
-                    &content,
-                    managed_entry(manifest, &settings_path),
-                )
-            {
-                rows.push(EffectiveConfigRow {
-                    name: "settings.json".to_owned(),
-                    path: settings_path.display().to_string(),
-                    category: ConfigCategory::Policy,
-                    timing: LoadTiming::AtStart,
-                    source: ItemSource::Unmanaged,
-                    tokens: TokenEstimate::Exact(tokens),
-                });
-            }
-
-            let claude_json = &claude.mcp_config_path;
-            collect_unmanaged_mcp_entries(
-                claude_json,
-                managed_entry(manifest, claude_json),
-                cache,
-                prober,
-                cache_dirty,
-                &mut rows,
-            );
+    for rule_path in list_files_with_ext(&layout.rules_dir, "md") {
+        if is_managed(&rule_path) {
+            continue;
         }
-        Harness::Agy => {
-            let root = home_dir.join(".gemini").join("config");
-            let agents_md = root.join("AGENTS.md");
-            if !is_managed(&agents_md)
-                && let Some(content) = read_optional_string(&agents_md)
-            {
-                rows.push(EffectiveConfigRow {
-                    name: "AGENTS.md".to_owned(),
-                    path: agents_md.display().to_string(),
-                    category: ConfigCategory::Rules,
-                    timing: LoadTiming::AtStart,
-                    source: ItemSource::Unmanaged,
-                    tokens: TokenEstimate::Exact(estimate_tokens(&content)),
-                });
-            }
-
-            for rule_path in list_files_with_ext(&root.join("rules"), "md") {
-                if is_managed(&rule_path) {
-                    continue;
-                }
-                if let Some(content) = read_optional_string(&rule_path) {
-                    let (timing, tokens) = classify_agy_rule(&content);
-                    rows.push(EffectiveConfigRow {
-                        name: file_name_string(&rule_path),
-                        path: rule_path.display().to_string(),
-                        category: ConfigCategory::Rules,
-                        timing,
-                        source: ItemSource::Unmanaged,
-                        tokens: TokenEstimate::Exact(tokens),
-                    });
-                }
-            }
-
-            for (dir_name, skill_md) in list_skill_mds(&root.join("skills")) {
-                if is_managed(&skill_md) {
-                    continue;
-                }
-                if let Some(content) = read_optional_string(&skill_md) {
-                    let (skill_name, at_start, body) = parse_skill_tokens(&dir_name, &content);
-                    rows.push(EffectiveConfigRow {
-                        name: skill_name.clone(),
-                        path: skill_md.display().to_string(),
-                        category: ConfigCategory::Skills,
-                        timing: LoadTiming::AtStart,
-                        source: ItemSource::Unmanaged,
-                        tokens: TokenEstimate::Exact(at_start),
-                    });
-                    rows.push(EffectiveConfigRow {
-                        name: skill_name,
-                        path: skill_md.display().to_string(),
-                        category: ConfigCategory::Skills,
-                        timing: LoadTiming::OnDemand,
-                        source: ItemSource::Unmanaged,
-                        tokens: TokenEstimate::Exact(body),
-                    });
-                }
-            }
-
-            let hooks_json = root.join("hooks.json");
-            if !is_managed(&hooks_json)
-                && let Some(content) = read_optional_string(&hooks_json)
-            {
-                rows.push(EffectiveConfigRow {
-                    name: "hooks.json".to_owned(),
-                    path: hooks_json.display().to_string(),
-                    category: ConfigCategory::Policy,
-                    timing: LoadTiming::AtStart,
-                    source: ItemSource::Unmanaged,
-                    tokens: TokenEstimate::Exact(estimate_tokens(&content)),
-                });
-            }
-
-            let mcp_json = root.join("mcp_config.json");
-            collect_unmanaged_mcp_entries(
-                &mcp_json,
-                managed_entry(manifest, &mcp_json),
-                cache,
-                prober,
-                cache_dirty,
-                &mut rows,
-            );
+        if let Some(content) = read_optional_string(&rule_path) {
+            let (timing, tokens) = classify_rule(harness, &content);
+            rows.push(EffectiveConfigRow {
+                name: file_name_string(&rule_path),
+                path: rule_path.display().to_string(),
+                category: ConfigCategory::Rules,
+                timing,
+                source: ItemSource::Unmanaged,
+                tokens: TokenEstimate::Exact(tokens),
+            });
         }
     }
+
+    for (dir_name, skill_md) in list_skill_mds(&layout.skills_dir) {
+        if is_managed(&skill_md) {
+            continue;
+        }
+        if let Some(content) = read_optional_string(&skill_md) {
+            let (skill_name, at_start, body) = parse_skill_tokens(&dir_name, &content);
+            rows.push(EffectiveConfigRow {
+                name: skill_name.clone(),
+                path: skill_md.display().to_string(),
+                category: ConfigCategory::Skills,
+                timing: LoadTiming::AtStart,
+                source: ItemSource::Unmanaged,
+                tokens: TokenEstimate::Exact(at_start),
+            });
+            rows.push(EffectiveConfigRow {
+                name: skill_name,
+                path: skill_md.display().to_string(),
+                category: ConfigCategory::Skills,
+                timing: LoadTiming::OnDemand,
+                source: ItemSource::Unmanaged,
+                tokens: TokenEstimate::Exact(body),
+            });
+        }
+    }
+
+    let settings_path = &layout.settings.0;
+    if matches!(layout.settings.1, NativeTargetKind::SettingsWithGuards)
+        && let Some(content) = read_optional_string(settings_path)
+        && let Some(tokens) =
+            unmanaged_settings_tokens(&content, managed_entry(manifest, settings_path))
+    {
+        rows.push(EffectiveConfigRow {
+            name: file_name_string(settings_path),
+            path: settings_path.display().to_string(),
+            category: ConfigCategory::Policy,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Unmanaged,
+            tokens: TokenEstimate::Exact(tokens),
+        });
+    }
+
+    if let Some(hooks_json) = &layout.hooks
+        && !is_managed(hooks_json)
+        && let Some(content) = read_optional_string(hooks_json)
+    {
+        rows.push(EffectiveConfigRow {
+            name: file_name_string(hooks_json),
+            path: hooks_json.display().to_string(),
+            category: ConfigCategory::Policy,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Unmanaged,
+            tokens: TokenEstimate::Exact(estimate_tokens(&content)),
+        });
+    }
+
+    collect_unmanaged_mcp_entries(
+        &layout.mcp_config,
+        managed_entry(manifest, &layout.mcp_config),
+        cache,
+        prober,
+        cache_dirty,
+        &mut rows,
+    );
 
     rows
 }
@@ -768,7 +728,7 @@ fn collect_unmanaged_mcp_entries(
     }
 }
 
-fn unmanaged_claude_settings_tokens(
+fn unmanaged_settings_tokens(
     content: &str,
     manifest_entry: Option<&zaino_config::ManifestEntry>,
 ) -> Option<usize> {
@@ -790,7 +750,7 @@ fn unmanaged_claude_settings_tokens(
     Some(estimate_tokens(&encoded))
 }
 
-fn extract_claude_settings_policy_tokens(content: &str) -> Option<usize> {
+fn extract_settings_policy_tokens(content: &str) -> Option<usize> {
     let Value::Object(obj) = serde_json::from_str::<Value>(content).ok()? else {
         return None;
     };
@@ -807,56 +767,15 @@ fn extract_claude_settings_policy_tokens(content: &str) -> Option<usize> {
     Some(estimate_tokens(&encoded))
 }
 
-fn classify_claude_rule(content: &str) -> (LoadTiming, usize) {
-    match parse_markdown_document(content) {
-        Ok(doc) => {
-            let has_paths = doc
-                .frontmatter
-                .get_string_or_list("paths")
-                .ok()
-                .flatten()
-                .is_some_and(|p| !p.is_empty());
-            let timing = if has_paths {
-                LoadTiming::OnDemand
-            } else {
-                LoadTiming::AtStart
-            };
-            (timing, estimate_tokens(content))
-        }
-        Err(_) => (LoadTiming::AtStart, estimate_tokens(content)),
-    }
-}
-
-fn classify_agy_rule(content: &str) -> (LoadTiming, usize) {
-    match parse_markdown_document(content) {
-        Ok(doc) => {
-            let trigger = doc
-                .frontmatter
-                .get_string("trigger")
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let has_paths = doc
-                .frontmatter
-                .get_string_or_list("paths")
-                .ok()
-                .flatten()
-                .is_some_and(|p| !p.is_empty())
-                || doc
-                    .frontmatter
-                    .get_string_or_list("globs")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|p| !p.is_empty());
-            let timing = if trigger == "model_decision" || (trigger.is_empty() && has_paths) {
-                LoadTiming::OnDemand
-            } else {
-                LoadTiming::AtStart
-            };
-            (timing, estimate_tokens(content))
-        }
-        Err(_) => (LoadTiming::AtStart, estimate_tokens(content)),
-    }
+fn classify_rule(harness: Harness, content: &str) -> (LoadTiming, usize) {
+    let on_demand = parse_markdown_document(content)
+        .is_ok_and(|doc| harness.rule_is_on_demand(&doc.frontmatter));
+    let timing = if on_demand {
+        LoadTiming::OnDemand
+    } else {
+        LoadTiming::AtStart
+    };
+    (timing, estimate_tokens(content))
 }
 
 fn parse_skill_tokens(dir_name: &str, content: &str) -> (String, usize, usize) {

@@ -2,6 +2,7 @@
 
 mod auth;
 mod bind;
+mod harness_kind;
 mod jsonrpc;
 mod methods;
 
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub use auth::DaemonAuth;
 pub use bind::{BindAddrError, DEFAULT_DAEMON_PORT, ENV_BIND, resolve_bind_addr};
+pub use harness_kind::HarnessKind;
 pub use jsonrpc::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
     ImportFileErrorData, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
@@ -23,8 +25,8 @@ pub use methods::{
     ConfigRegenerateParams, ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult,
     DaemonShutdownResult, DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult,
     DirectoryOrigin, DiscoveredSkillDto, EffectiveComputeParams, EffectiveComputeResult,
-    EffectiveConfigRowDto, HarnessKind, InitializeParams, InitializeResult, ItemSourceDto,
-    LoadTimingKind, METHOD_CONFIG_ADOPT, METHOD_CONFIG_ADOPT_INTO_SOURCE, METHOD_CONFIG_APPROVE,
+    EffectiveConfigRowDto, InitializeParams, InitializeResult, ItemSourceDto, LoadTimingKind,
+    METHOD_CONFIG_ADOPT, METHOD_CONFIG_ADOPT_INTO_SOURCE, METHOD_CONFIG_APPROVE,
     METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
     METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
     METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,

@@ -13,7 +13,7 @@ use zaino_config::{
     StateManifest, StoreLoadError, estimate_tokens, evaluate_conditionals, expand_str, load_store,
     parse_dotenv, sha256_hex,
 };
-use zaino_harness::Harness;
+use zaino_harness::{Harness, NativeTargetKind};
 
 use crate::generate::approval::ApprovedCommands;
 use crate::identity::{ResolvedMachineRole, RoleSource};
@@ -30,7 +30,7 @@ pub use mcp_probe::{LiveMcpProber, McpProbeTarget, McpProber};
 pub struct EffectiveConfigRequest<'a> {
     /// Target directory to inspect for Project files and parent `Leak`s.
     pub dir: &'a Path,
-    /// Target Harness (`claude` or `agy`).
+    /// Target Harness.
     pub harness: Harness,
     /// Explicit Role selection (`None` = no explicit selection).
     ///
@@ -54,13 +54,13 @@ pub enum LoadTiming {
 /// Effective config category used for grouping, bar breakdown, and legends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConfigCategory {
-    /// Rules (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `rules/*.md`, Role `instructions`).
+    /// Rules (project instructions, `rules/*.md`, and Role instructions).
     Rules,
     /// Skills (`SKILL.md` name/description at start, body on demand).
     Skills,
     /// MCP server tool schemas.
     Mcp,
-    /// Permission policies, hooks, and Project `.claude/settings*.json` permissions/hooks.
+    /// Permission policies, hooks, and project settings.
     Policy,
 }
 
@@ -92,7 +92,7 @@ pub enum ItemSource {
     Project,
     /// Native Harness file/entry not managed by Zaino.
     Unmanaged,
-    /// `~/.claude/` discovered as a parent directory under `$HOME` for Claude Code.
+    /// Home Harness configuration discovered as a parent directory.
     Leak {
         /// Why this item loads.
         reason: String,
@@ -297,6 +297,9 @@ pub fn evaluate_effective_config(
         machine: Some(machine.as_str()),
     };
 
+    let native = request
+        .harness
+        .import_layout(paths.home_dir(), &paths.native_override_paths());
     let mut rows = Vec::new();
 
     // 1. Store rules
@@ -323,7 +326,11 @@ pub fn evaluate_effective_config(
             LoadTiming::AtStart
         };
         let native_file = rule.native_file_name();
-        let native_path = native_rule_path(paths, request.harness, rule.is_root, &native_file);
+        let native_path = if rule.is_root {
+            native.root_rule.clone()
+        } else {
+            native.rules_dir.join(&native_file)
+        };
         let drifted = compute_drift && is_file_drifted(manifest.as_ref(), &native_path);
 
         rows.push(EffectiveConfigRow {
@@ -367,10 +374,7 @@ pub fn evaluate_effective_config(
 
     // 3. Store skills
     for skill in &store.markdown.skills {
-        if request.harness == Harness::Agy
-            && skill.disable_model_invocation
-            && !skill.doc.routing.explicitly_includes_harness("agy")
-        {
+        if !request.harness.supports_skill(skill) {
             continue;
         }
         let selected = match role_entry {
@@ -411,7 +415,7 @@ pub fn evaluate_effective_config(
             format!("{display_name}\n{description}")
         };
         let overridden = project_skills.contains(native_skill);
-        let native_path = native_skill_path(paths, request.harness, native_skill);
+        let native_path = native.skills_dir.join(native_skill).join("SKILL.md");
         let drifted = compute_drift && is_file_drifted(manifest.as_ref(), &native_path);
         let source = ItemSource::Zaino {
             store_path: skill.store_path.clone(),
@@ -438,8 +442,7 @@ pub fn evaluate_effective_config(
     }
 
     // 4. Active policy and hooks
-    // agy skips global permission policies, so only Claude lists a policy row.
-    if request.harness == Harness::Claude {
+    if native.settings.1 == NativeTargetKind::SettingsWithGuards {
         let resolved_settings = store
             .structured
             .settings
@@ -463,11 +466,7 @@ pub fn evaluate_effective_config(
             .unwrap_or_else(|| format!("builtin:{policy_id}"));
         rows.push(EffectiveConfigRow {
             name: format!("policy:{}", policy.id),
-            path: paths
-                .claude_root()
-                .join("settings.json")
-                .display()
-                .to_string(),
+            path: native.settings.0.display().to_string(),
             category: ConfigCategory::Policy,
             timing: LoadTiming::AtStart,
             source: ItemSource::Zaino {
@@ -492,14 +491,7 @@ pub fn evaluate_effective_config(
         if !selected {
             continue;
         }
-        let native_hooks_path = match request.harness {
-            Harness::Claude => paths.claude_root().join("settings.json"),
-            Harness::Agy => paths
-                .home_dir()
-                .join(".gemini")
-                .join("config")
-                .join("hooks.json"),
-        };
+        let native_hooks_path = native.hooks.as_ref().unwrap_or(&native.settings.0);
         let hook_summary = format!("{:?} {:?} {:?}", hook.event, hook.matcher, hook.command);
         rows.push(EffectiveConfigRow {
             name: format!("hook:{}", hook.name),
@@ -521,7 +513,7 @@ pub fn evaluate_effective_config(
         if !mcp.enabled {
             continue;
         }
-        if request.harness == Harness::Agy && matches!(mcp.config, McpServerConfig::Sse { .. }) {
+        if !request.harness.supports_mcp(&mcp.config) {
             continue;
         }
         let selected = match role_entry {
@@ -534,14 +526,7 @@ pub fn evaluate_effective_config(
             continue;
         }
         let overridden = project_mcp.contains(&mcp.name);
-        let native_mcp_path = match request.harness {
-            Harness::Claude => paths.claude_json_path().to_path_buf(),
-            Harness::Agy => paths
-                .home_dir()
-                .join(".gemini")
-                .join("config")
-                .join("mcp_config.json"),
-        };
+        let native_mcp_path = &native.mcp_config;
         let target = match &approvals {
             Ok(approved) if approved.contains_mcp(request.harness, mcp) => {
                 build_store_mcp_target(&mcp.config, &secrets)
@@ -583,7 +568,7 @@ pub fn evaluate_effective_config(
     // 6. Unmanaged native items
     rows.extend(discover_unmanaged_items(
         paths.home_dir(),
-        &paths.claude_paths(),
+        &paths.native_override_paths(),
         request.harness,
         manifest.as_ref(),
         &mut cache,
@@ -839,49 +824,6 @@ fn load_optional_secrets(paths: &DaemonPaths) -> SecretMap {
         }
     }
     secrets
-}
-
-fn native_rule_path(
-    paths: &DaemonPaths,
-    harness: Harness,
-    is_root: bool,
-    file_name: &str,
-) -> PathBuf {
-    match harness {
-        Harness::Claude => {
-            let root = paths.claude_root();
-            if is_root {
-                root.join("CLAUDE.md")
-            } else {
-                root.join("rules").join(file_name)
-            }
-        }
-        Harness::Agy => {
-            let root = paths.home_dir().join(".gemini").join("config");
-            if is_root {
-                root.join("AGENTS.md")
-            } else {
-                root.join("rules").join(file_name)
-            }
-        }
-    }
-}
-
-fn native_skill_path(paths: &DaemonPaths, harness: Harness, skill_name: &str) -> PathBuf {
-    match harness {
-        Harness::Claude => paths
-            .claude_root()
-            .join("skills")
-            .join(skill_name)
-            .join("SKILL.md"),
-        Harness::Agy => paths
-            .home_dir()
-            .join(".gemini")
-            .join("config")
-            .join("skills")
-            .join(skill_name)
-            .join("SKILL.md"),
-    }
 }
 
 fn is_file_drifted(manifest: Option<&StateManifest>, target_path: &Path) -> bool {

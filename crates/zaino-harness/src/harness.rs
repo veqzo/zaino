@@ -60,6 +60,11 @@ impl Harness {
         (self.adapter().supports_skill)(skill)
     }
 
+    /// Returns whether the native MCP format supports the provided transport.
+    pub fn supports_mcp(self, config: &zaino_config::McpServerConfig) -> bool {
+        (self.adapter().supports_mcp)(config)
+    }
+
     /// Reports which Phase 2 slots the adapter supplies.
     pub const fn phase2(self) -> Phase2Slots {
         self.adapter().phase2
@@ -113,6 +118,7 @@ pub(crate) struct Adapter {
     pub(crate) scan_dirs: NativePaths,
     pub(crate) rule_frontmatter: RuleFrontmatter,
     pub(crate) import_layout: fn(&Path, &ClaudePaths) -> crate::import::ImportLayout,
+    pub(crate) supports_mcp: fn(&zaino_config::McpServerConfig) -> bool,
     pub(crate) supports_skill: fn(&zaino_config::SkillEntry) -> bool,
     pub(crate) import_frontmatter: fn(Frontmatter, bool) -> Frontmatter,
     pub(crate) hook_matcher: fn(HookTool) -> Option<&'static str>,

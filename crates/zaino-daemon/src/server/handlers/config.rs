@@ -313,7 +313,7 @@ fn adopt_into_store(
     })?;
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.claude_paths();
+    let canonical_claude = paths.native_override_paths();
     let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
     let source_bytes = read_import_source(&source)?;
     if sha256_hex(&source_bytes) == recorded_hash {
@@ -861,7 +861,7 @@ fn import_file_into_store(
     }
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.claude_paths();
+    let canonical_claude = paths.native_override_paths();
     let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
 
     // Import into a throwaway copy of the relevant Store state first. This rejects unsupported
@@ -1521,7 +1521,7 @@ mod tests {
             r#"{"mcpServers":{"from-preview":{"command":"preview-bin"}}}"#,
         )?;
         let canonical_home = std::fs::canonicalize(paths.home_dir())?;
-        let canonical_claude = paths.claude_paths();
+        let canonical_claude = paths.native_override_paths();
         let source = std::fs::canonicalize(&source)?;
         let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
         assert!(matches!(
@@ -1855,7 +1855,8 @@ mod tests {
         )?;
         let source = std::fs::canonicalize(&source)?;
         let canonical_home = std::fs::canonicalize(paths.home_dir())?;
-        let classified = classify_native_path(&canonical_home, &paths.claude_paths(), &source);
+        let classified =
+            classify_native_path(&canonical_home, &paths.native_override_paths(), &source);
         assert!(matches!(
             classified,
             Some(NativeTargetKind::ClaudeMcpConfig)

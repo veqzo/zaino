@@ -128,7 +128,7 @@ pub(super) fn execute_prepared_run(
                         let permissions = stale_json_clean_permissions(
                             &path,
                             outcome.remaining_entry.as_ref(),
-                            &paths.claude_paths(),
+                            &paths.native_override_paths(),
                         );
                         write_native_atomic(&path, &updated_bytes, permissions)?;
                         changes.written.push(path.clone());
@@ -150,7 +150,7 @@ pub(super) fn execute_prepared_run(
                     let permissions = stale_json_clean_permissions(
                         &path,
                         cleaned.remaining_entry.as_ref(),
-                        &paths.claude_paths(),
+                        &paths.native_override_paths(),
                     );
                     write_native_atomic(&path, &updated_bytes, permissions)?;
                     changes.written.push(path.clone());

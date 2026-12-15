@@ -219,9 +219,12 @@ impl DaemonPaths {
         &self.claude_json_path
     }
 
-    /// Returns the resolved Claude Code paths bundle for `zaino-harness`.
-    pub fn claude_paths(&self) -> zaino_harness::ClaudePaths {
-        zaino_harness::ClaudePaths::new(self.claude_root.clone(), self.claude_json_path.clone())
+    /// Returns the native path overrides used by the Harness adapters.
+    pub fn native_override_paths(&self) -> zaino_harness::NativeOverridePaths {
+        zaino_harness::NativeOverridePaths::new(
+            self.claude_root.clone(),
+            self.claude_json_path.clone(),
+        )
     }
 
     /// Returns the plain-text Store root (`~/.zaino`).

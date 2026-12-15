@@ -869,6 +869,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
     cleanup_boundaries: |_, paths| cleanup_boundaries(paths),
     import_layout,
+    supports_mcp: |_| true,
     supports_skill: |_| true,
     import_frontmatter: |frontmatter, _| frontmatter,
     carry_over_hooks: Some(carry_over_hooks),

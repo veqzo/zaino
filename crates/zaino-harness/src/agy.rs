@@ -135,6 +135,10 @@ pub(crate) fn plan(
     Ok(())
 }
 
+fn supports_mcp(config: &McpServerConfig) -> bool {
+    !matches!(config, McpServerConfig::Sse { .. })
+}
+
 fn plan_mcp(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
@@ -148,7 +152,7 @@ fn plan_mcp(
         if !selects_mcp(ctx, Harness::Agy, server) {
             continue;
         }
-        if matches!(server.config, McpServerConfig::Sse { .. }) {
+        if !supports_mcp(&server.config) {
             plan.warnings
                 .push(GenerationWarning::AgyUnsupportedMcpTransport {
                     store_path: server.store_path.clone(),
@@ -593,6 +597,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
     cleanup_boundaries: |home, _| cleanup_boundaries(home),
     import_layout,
+    supports_mcp,
     supports_skill: zaino_config::SkillEntry::agy_generate_included,
     import_frontmatter: |frontmatter, is_root| {
         if is_root {

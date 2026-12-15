@@ -421,7 +421,7 @@ pub fn run_import_with_options(
     let imports = Harness::ALL.map(|harness| {
         (
             harness,
-            harness.import_layout(home_dir, &paths.claude_paths()),
+            harness.import_layout(home_dir, &paths.native_override_paths()),
         )
     });
     import_all_markdown(&imports, store_root, overwrite, prompter, &mut report)?;
@@ -475,7 +475,7 @@ pub fn import_path(
         init_store(paths.store_root())?;
         let canonical_home =
             fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-        let canonical_claude = paths.claude_paths();
+        let canonical_claude = paths.native_override_paths();
         if matches!(
             classify_native_path(&canonical_home, &canonical_claude, &abs_path),
             Some(NativeTarget {
@@ -548,7 +548,7 @@ pub(crate) fn import_path_with_source_and_machine(
     let store_root = paths.store_root().as_path();
     let canonical_home =
         fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.claude_paths();
+    let canonical_claude = paths.native_override_paths();
     let mut report = ImportReport::default();
     let adopt = AdoptContext {
         machine,

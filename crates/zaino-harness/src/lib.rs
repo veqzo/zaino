@@ -11,6 +11,7 @@ mod mcp;
 mod plan;
 
 pub use agy::{AGY_ALWAYS_ON_TOKEN_BUDGET, AGY_ALWAYS_ON_WARN_THRESHOLD, AGY_RULE_MAX_BYTES};
+pub use claude::ClaudePaths as NativeOverridePaths;
 pub use claude::{ClaudePaths, parse_claude_policy_mode};
 pub use harness::{Harness, NotSupportedYet, Phase2Slots};
 pub use import::{

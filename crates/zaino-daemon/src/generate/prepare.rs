@@ -39,7 +39,7 @@ pub(super) fn prepare_run(
         })?),
     };
     let (secrets, mut warnings) = load_secrets(paths)?;
-    let claude_paths = paths.claude_paths();
+    let claude_paths = paths.native_override_paths();
     let mut plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: paths.store_root(),

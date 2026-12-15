@@ -15,9 +15,9 @@ pub use claude::{ClaudePaths as NativeOverridePaths, ENV_NATIVE_CONFIG_DIR};
 pub use claude::{ClaudePaths, parse_claude_policy_mode};
 pub use harness::{Harness, NotSupportedYet, Phase2Slots};
 pub use import::{
-    ImportLayout, MarkdownImportOptions, NativeTarget, NativeTargetKind, classify_native_path,
-    convert_markdown_for_store, is_legacy_sync_command_text, legacy_sync_script_name,
-    reverse_map_hook_tool,
+    AncestorProjectLayout, ImportLayout, MarkdownImportOptions, NativeTarget, NativeTargetKind,
+    ProjectLayout, classify_native_path, convert_markdown_for_store, is_legacy_sync_command_text,
+    legacy_sync_script_name, reverse_map_hook_tool,
 };
 pub use json_merge::{
     JsonMergeError, JsonMergeResult, PatchCarryover, PlannedJsonPatch, SectionCarryover,

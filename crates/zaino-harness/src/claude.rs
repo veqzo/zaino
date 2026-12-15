@@ -876,6 +876,21 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     hook_matcher: |tool| Some(hook_matcher(tool)),
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
     cleanup_boundaries: |_, paths| cleanup_boundaries(paths),
+    project_layout: crate::ProjectLayout::Ancestors(crate::AncestorProjectLayout {
+        instructions: &["CLAUDE.md", "CLAUDE.local.md"],
+        config_dir: ".claude",
+        nested_instruction: "CLAUDE.md",
+        settings: &["settings.json", "settings.local.json"],
+        mcp_config: ".mcp.json",
+        leak_reason: "Claude Code loads `~/.claude/` as a parent directory when running under `$HOME`.",
+    }),
+    rule_is_on_demand: |frontmatter| {
+        frontmatter
+            .get_string_or_list("paths")
+            .ok()
+            .flatten()
+            .is_some_and(|paths| !paths.is_empty())
+    },
     import_layout,
     supports_mcp: |_| true,
     supports_skill: |_| true,

@@ -117,6 +117,8 @@ pub(crate) struct Adapter {
     pub(crate) scan_files: NativePaths,
     pub(crate) scan_dirs: NativePaths,
     pub(crate) rule_frontmatter: RuleFrontmatter,
+    pub(crate) project_layout: crate::import::ProjectLayout,
+    pub(crate) rule_is_on_demand: fn(&Frontmatter) -> bool,
     pub(crate) import_layout: fn(&Path, &ClaudePaths) -> crate::import::ImportLayout,
     pub(crate) supports_mcp: fn(&zaino_config::McpServerConfig) -> bool,
     pub(crate) supports_skill: fn(&zaino_config::SkillEntry) -> bool,

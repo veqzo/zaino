@@ -596,6 +596,27 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     hook_matcher,
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
     cleanup_boundaries: |home, _| cleanup_boundaries(home),
+    project_layout: crate::ProjectLayout::Repository {
+        instructions: &["AGENTS.md", "GEMINI.md"],
+        local_instructions: &["CLAUDE.md"],
+        rules: [".gemini", "rules"],
+        skills: [".agents", "skills"],
+    },
+    rule_is_on_demand: |frontmatter| {
+        let trigger = frontmatter
+            .get_string("trigger")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let has_paths = ["paths", "globs"].into_iter().any(|key| {
+            frontmatter
+                .get_string_or_list(key)
+                .ok()
+                .flatten()
+                .is_some_and(|paths| !paths.is_empty())
+        });
+        trigger == "model_decision" || (trigger.is_empty() && has_paths)
+    },
     import_layout,
     supports_mcp,
     supports_skill: zaino_config::SkillEntry::agy_generate_included,

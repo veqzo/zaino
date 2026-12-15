@@ -88,7 +88,52 @@ pub struct ImportLayout {
     pub hooks: Option<PathBuf>,
 }
 
+/// Native paths and traversal policy for Effective config discovery.
+#[derive(Clone, Copy)]
+pub enum ProjectLayout {
+    /// Walk to the filesystem root and resolve instruction imports.
+    Ancestors(AncestorProjectLayout),
+    /// Walk to the repository root, or inspect only the target outside git.
+    Repository {
+        /// Instructions relative to each directory.
+        instructions: &'static [&'static str],
+        /// Additional instructions loaded only in the target directory.
+        local_instructions: &'static [&'static str],
+        /// Topic rule directory relative to each directory.
+        rules: [&'static str; 2],
+        /// Skills directory relative to each directory.
+        skills: [&'static str; 2],
+    },
+}
+
+/// Native input paths for a Harness that traverses all ancestors.
+#[derive(Clone, Copy)]
+pub struct AncestorProjectLayout {
+    /// Root instructions relative to each ancestor.
+    pub instructions: &'static [&'static str],
+    /// Native configuration directory under each ancestor.
+    pub config_dir: &'static str,
+    /// Nested instruction file in the configuration directory.
+    pub nested_instruction: &'static str,
+    /// Settings files in the configuration directory.
+    pub settings: &'static [&'static str],
+    /// Project MCP configuration relative to each ancestor.
+    pub mcp_config: &'static str,
+    /// Reason shown for global files discovered through the home ancestor.
+    pub leak_reason: &'static str,
+}
+
 impl Harness {
+    /// Describes project discovery for this native format.
+    pub const fn project_layout(self) -> ProjectLayout {
+        self.adapter().project_layout
+    }
+
+    /// Returns whether a native rule loads on demand.
+    pub fn rule_is_on_demand(self, frontmatter: &Frontmatter) -> bool {
+        (self.adapter().rule_is_on_demand)(frontmatter)
+    }
+
     /// Resolves the native inputs for bulk import.
     pub fn import_layout(
         self,

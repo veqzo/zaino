@@ -427,7 +427,6 @@ const EXISTING_HARNESS_REFERENCES: &[(&str, usize)] = &[
     ("zaino-daemon/src/import/structured.rs", 13),
     ("zaino-daemon/src/import.rs", 11),
     ("zaino-daemon/src/server/handlers/config.rs", 8),
-    ("zaino-daemon/src/status/discovery.rs", 59),
     ("zaino-daemon/src/status/mcp_probe.rs", 1),
     ("zaino-harness/src/json_merge.rs", 1),
     ("zaino-harness/src/plan.rs", 22),

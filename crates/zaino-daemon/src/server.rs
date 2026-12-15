@@ -215,7 +215,9 @@ pub(crate) async fn start_server_with_read_timeout(
         )
         .map_err(|err| ServerError::StateLoad(err.to_string()))?,
     );
+    let workspace_jobs = Arc::new(handlers::workspace::WorkspaceJobs::default());
     let state = ServerState {
+        workspace_jobs: Arc::clone(&workspace_jobs),
         auth,
         paths: config.paths.clone(),
         env_role: config.env_role.clone(),
@@ -280,6 +282,7 @@ pub(crate) async fn start_server_with_read_timeout(
 
         // Wait for connection tasks, active ACP sessions, and watcher to finish cleanly.
         while conn_tasks.join_next().await.is_some() {}
+        workspace_jobs.shutdown().await;
         sessions.shutdown_all().await;
         if let Err(err) = watcher_task.await {
             tracing::debug!(?err, "watcher task ended with join error");

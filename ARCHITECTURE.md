@@ -32,6 +32,27 @@ The two traits serve crate-level boundaries. Local traits can isolate a concrete
 4. **Subprocess and UI-thread discipline:** External commands (`git`, probes, hooks) use explicit argument lists with timeouts and cleanup on drop. An auto-started Daemon dies with the Client: a kill-on-close Windows Job Object, or on Unix a standard-input pipe that the Daemon watches for EOF. GPUI UI threads never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing.
 5. **Headless Linux builds:** While the Linux GPUI Client is deferred, GPUI dependencies require desktop XCB/XKB system libraries on Linux; headless VPS builds target the Daemon crates via `cargo lint-daemon`.
 
+## Managed Workspaces
+
+The Daemon registers Workspaces in its data directory in `workspaces.json`.
+It creates managed Git worktrees under `ZAINO_WORKSPACE_ROOT`, which defaults
+to `workspaces` in the data directory. Creating a worktree runs its optional
+`[scripts].setup` from the repository root's `zaino.toml`.
+`workspace.run_script` runs `[scripts].check`. Both values are shell command
+strings and run in the checkout via `/bin/sh` on Unix or `cmd.exe` on Windows.
+Use these methods with repositories whose code you trust. Script runs time out
+after ten minutes. `script.output` reports output and the terminal result.
+`workspace.cancel_operation` stops a running script and leaves its checkout
+and any files it already wrote in place.
+
+Worktree archive checks for uncommitted changes before stopping Sessions. A
+refusal or cancellation before Session archival leaves the checkout, registry,
+and Sessions unchanged. Once Session archival begins, the Daemon finishes the
+operation even if the caller disconnects. It keeps Session history and the Git
+branch. A Git removal error leaves the registry entry for a retry, with the
+Sessions already archived. If Git removal succeeds and the registry write
+fails, a retry completes registry cleanup without the checkout.
+
 ## Domain References
 
 - Terminology: [GLOSSARY.md](GLOSSARY.md)

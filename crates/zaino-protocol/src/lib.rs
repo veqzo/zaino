@@ -170,3 +170,12 @@ impl Default for ProtocolVersion {
         Self::CURRENT
     }
 }
+
+mod worktree;
+
+pub use worktree::{
+    METHOD_WORKSPACE_ARCHIVE, METHOD_WORKSPACE_CANCEL_OPERATION, METHOD_WORKSPACE_CREATE_WORKTREE,
+    METHOD_WORKSPACE_RUN_SCRIPT, NOTIFY_SCRIPT_OUTPUT, NOTIFY_WORKSPACE_CHANGED, ScriptOutputEvent,
+    ScriptOutputNotification, WorkspaceArchiveParams, WorkspaceChangedNotification,
+    WorkspaceCreateWorktreeParams, WorkspaceOperation, WorkspaceRunScriptParams, WorkspaceScript,
+};

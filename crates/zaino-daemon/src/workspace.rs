@@ -1,15 +1,20 @@
 //! Workspace registration and git repository validation for Zaino Daemon.
 
+pub(crate) mod script;
+mod worktree;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zaino_harness::FilePermissions;
 use zaino_protocol::WorkspaceDto;
 
+use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 use crate::git::{GitError, run_git_raw};
 use crate::programs::ProgramTable;
 
@@ -75,13 +80,16 @@ pub enum WorkspaceError {
 pub(crate) struct WorkspaceManager {
     inner: Mutex<WorkspaceRegistry>,
     persist_path: Option<PathBuf>,
+    pub(crate) lifecycle: Arc<tokio::sync::RwLock<()>>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct WorkspaceRegistry {
     by_id: BTreeMap<String, WorkspaceDto>,
     by_path: BTreeMap<PathBuf, String>,
     next_seq: u64,
+    #[serde(default)]
+    managed_worktrees: BTreeMap<String, PathBuf>,
 }
 
 impl WorkspaceManager {
@@ -112,6 +120,7 @@ impl WorkspaceManager {
         Ok(Self {
             inner: Mutex::new(registry),
             persist_path: Some(persist_path),
+            ..Self::default()
         })
     }
 
@@ -178,8 +187,9 @@ impl WorkspaceManager {
             return Ok(existing);
         }
 
-        guard.next_seq += 1;
-        let id = format!("ws-{}", guard.next_seq);
+        let mut updated = guard.clone();
+        updated.next_seq += 1;
+        let id = format!("ws-{}", updated.next_seq);
         let dto = WorkspaceDto {
             id: id.clone(),
             path: canonical_str,
@@ -187,32 +197,24 @@ impl WorkspaceManager {
             branch,
             created_at_ms: now_epoch_ms(),
         };
-
-        guard.by_path.insert(canonical, id.clone());
-        guard.by_id.insert(id, dto.clone());
-        if let Some(ref path) = self.persist_path {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|source| WorkspaceError::Persist {
-                    path: path.clone(),
-                    source,
-                })?;
-            }
-            let tmp = path.with_extension("json.tmp");
-            let bytes =
-                serde_json::to_vec_pretty(&*guard).map_err(|err| WorkspaceError::Persist {
-                    path: path.clone(),
-                    source: std::io::Error::other(err),
-                })?;
-            fs::write(&tmp, bytes).map_err(|source| WorkspaceError::Persist {
-                path: path.clone(),
-                source,
-            })?;
-            fs::rename(&tmp, path).map_err(|source| WorkspaceError::Persist {
-                path: path.clone(),
-                source,
-            })?;
-        }
+        updated.by_path.insert(canonical, id.clone());
+        updated.by_id.insert(id, dto.clone());
+        self.persist(&updated)?;
+        *guard = updated;
         Ok(dto)
+    }
+
+    fn persist(&self, registry: &WorkspaceRegistry) -> Result<(), WorkspaceError> {
+        if let Some(path) = &self.persist_path {
+            let error = |source| WorkspaceError::Persist {
+                path: path.clone(),
+                source,
+            };
+            let bytes = serde_json::to_vec_pretty(registry)
+                .map_err(|err| error(std::io::Error::other(err)))?;
+            write_bytes_atomic_nofollow(path, &bytes, FilePermissions::UserOnly).map_err(error)?;
+        }
+        Ok(())
     }
 
     /// Lists all registered Workspaces ordered by creation ID.

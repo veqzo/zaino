@@ -229,6 +229,7 @@ impl SessionManager {
         self: &Arc<Self>,
         params: SessionCreateParams,
     ) -> Result<SessionDto, SessionError> {
+        let _workspace_lifecycle = self.workspaces.lifecycle.read().await;
         let workspace = self.workspaces.get(&params.workspace_id)?;
         let adapter = self.harnesses.resolve(&params.harness).ok_or_else(|| {
             SessionError::UnknownHarness {

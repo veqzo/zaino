@@ -10,6 +10,7 @@ mod packages;
 mod secrets;
 mod store;
 mod structured_store;
+mod workspace_scripts;
 
 pub use conditionals::{
     ConditionContext, ConditionKind, ConditionalError, MergeConditionalError,
@@ -57,3 +58,4 @@ pub use structured_store::{
     StoreSettings, StoreSnapshot, StructuredStore, StructuredStoreError, builtin_policies,
     load_store, load_structured_store,
 };
+pub use workspace_scripts::WorkspaceScripts;

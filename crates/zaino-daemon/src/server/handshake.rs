@@ -5,14 +5,14 @@ use std::net::IpAddr;
 use http::StatusCode;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request};
 
-use super::auth::AuthToken;
+use zaino_protocol::DaemonAuth;
 
-/// Validates `Host`, `Origin`, and `Authorization: Bearer <token>` on every WebSocket upgrade.
+/// Validates `Host`, `Origin`, and the token-derived credential on every WebSocket upgrade.
 pub(crate) fn validate_upgrade_request(
     req: &Request,
     expected_port: u16,
     bind_ip: IpAddr,
-    token: &AuthToken,
+    auth: &DaemonAuth,
 ) -> Result<(), ErrorResponse> {
     if !is_valid_host(req, expected_port, bind_ip) {
         return Err(reject_response(
@@ -46,7 +46,11 @@ pub(crate) fn validate_upgrade_request(
             "unauthorized: expected Bearer token",
         ));
     };
-    if !token.matches(candidate) {
+    let valid_token = req
+        .headers()
+        .get(http::header::SEC_WEBSOCKET_KEY)
+        .is_some_and(|key| auth.verify_upgrade_token(key.as_bytes(), candidate));
+    if !valid_token {
         return Err(reject_response(
             StatusCode::UNAUTHORIZED,
             "unauthorized: invalid token",

@@ -3,7 +3,7 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 use zaino_config::{LocalSettings, STORE_SUBDIRS, StateManifest};
 use zaino_daemon::{
-    ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_ROLE,
+    ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_NATIVE_CONFIG_DIR, ENV_ROLE,
     ENV_STORE_DIR,
 };
 
@@ -15,7 +15,7 @@ fn daemon_cmd(tmp: &TempDir) -> Command {
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
         .env_remove(ENV_ROLE)
-        .env_remove(ENV_CLAUDE_CONFIG_DIR)
+        .env_remove(ENV_NATIVE_CONFIG_DIR)
         .env(ENV_HOME, tmp.path())
         .env(ENV_CONFIG_DIR, tmp.path().join("config"))
         .env(ENV_DATA_DIR, tmp.path().join("data"));
@@ -342,7 +342,7 @@ fn import_reports_partial_skips_for_structured_and_pem_sources() {
 }
 
 #[test]
-fn import_with_stdin_at_eof_skips_remaining_prompts_warns_and_exits_zero() {
+fn import_with_piped_stdin_falls_back_to_non_interactive_and_skips_secrets() {
     let tmp = TempDir::new().expect("create temp dir");
     let commands_dir = tmp.path().join(".claude").join("commands");
     std::fs::create_dir_all(&commands_dir).expect("create commands dir");
@@ -358,30 +358,34 @@ fn import_with_stdin_at_eof_skips_remaining_prompts_warns_and_exits_zero() {
     .expect("write secret-b");
     std::fs::write(commands_dir.join("safe.md"), "# Safe\n\nSafe command.\n").expect("write safe");
 
-    let output = daemon_cmd(&tmp)
+    let mut child = daemon_cmd(&tmp)
         .args(["import"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("run import with stdin at EOF");
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn import with piped stdin");
+    {
+        use std::io::Write as _;
+        let stdin = child.stdin.as_mut().expect("open stdin");
+        stdin
+            .write_all(b"y\ny\n")
+            .expect("write confirmations nobody must read");
+    }
+    let output = child.wait_with_output().expect("wait for import");
 
     let err = stderr_text(&output);
     assert!(
         output.status.success(),
-        "import at stdin EOF must exit 0; stderr:\n{err}"
-    );
-    let eof_warnings: Vec<_> = err
-        .lines()
-        .filter(|line| line.contains("warning:") && line.contains("EOF"))
-        .collect();
-    assert_eq!(
-        eof_warnings.len(),
-        1,
-        "expected exactly one EOF warning line with count, got stderr:\n{err}"
+        "import with piped stdin must exit 0; stderr:\n{err}"
     );
     assert!(
-        eof_warnings[0].contains("skipped 2 "),
-        "EOF warning must include skipped count 2, got: {}",
-        eof_warnings[0]
+        !err.contains("Replace with"),
+        "piped stdin must not receive secret prompts:\n{err}"
+    );
+    assert!(
+        !err.contains("EOF"),
+        "non-interactive fallback must not report an EOF skip:\n{err}"
     );
     assert!(
         tmp.path()
@@ -397,7 +401,7 @@ fn import_with_stdin_at_eof_skips_remaining_prompts_warns_and_exits_zero() {
             .join("commands")
             .join("secret-a.md")
             .exists(),
-        "secret-a.md must not be imported"
+        "piped `y` must not replace secrets or write secret-a.md"
     );
     assert!(
         !tmp.path()
@@ -405,6 +409,6 @@ fn import_with_stdin_at_eof_skips_remaining_prompts_warns_and_exits_zero() {
             .join("commands")
             .join("secret-b.md")
             .exists(),
-        "secret-b.md must not be imported"
+        "piped `y` must not replace secrets or write secret-b.md"
     );
 }

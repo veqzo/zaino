@@ -1,9 +1,21 @@
 use serde_json::json;
 use zaino_protocol::{
-    ClientCapabilities, EffectiveComputeParams, HarnessKind, InitializeParams, JsonRpcError,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_INITIALIZE, NOTIFY_CONFIG_CHANGED,
-    PROTOCOL_VERSION, ProtocolVersion, RequestId, StoreRelativePath,
+    ClientCapabilities, DaemonAuth, EffectiveComputeParams, HarnessKind, InitializeParams,
+    JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_INITIALIZE,
+    NOTIFY_CONFIG_CHANGED, PROTOCOL_VERSION, ProtocolVersion, RequestId, StoreRelativePath,
 };
+
+#[test]
+fn auth_credential_is_bound_to_the_upgrade_and_debug_redacts_the_key() {
+    let token = "synthetic-protocol-test-key"; // secret-scan:allow
+    let auth = DaemonAuth::new(token);
+    let key = b"first-websocket-key";
+    let credential = auth.upgrade_token(key);
+    assert!(auth.verify_upgrade_token(key, &credential));
+    assert!(!auth.verify_upgrade_token(key, token));
+    assert!(!auth.verify_upgrade_token(b"second-websocket-key", &credential));
+    assert_eq!(format!("{auth:?}"), "DaemonAuth(<redacted>)");
+}
 
 #[test]
 fn protocol_version_round_trips_as_integer() {
@@ -23,6 +35,7 @@ fn protocol_version_round_trips_as_integer() {
 fn jsonrpc_envelopes_and_phase1_schemas_round_trip() {
     let init_params = InitializeParams {
         protocol_version: ProtocolVersion::CURRENT,
+        nonce: Some([42; 32]),
         client_name: "zaino".to_owned(),
         client_version: "0.1.0".to_owned(),
         capabilities: ClientCapabilities {

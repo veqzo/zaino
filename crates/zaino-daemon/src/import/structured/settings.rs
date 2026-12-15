@@ -1,4 +1,4 @@
-//! Settings and permission policy import for Claude Code and `agy`.
+//! Import native settings and permission policies.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -6,11 +6,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zaino_config::PolicyMode;
-use zaino_harness::{FilePermissions, parse_claude_policy_mode};
+use zaino_harness::{FilePermissions, Harness};
 
 use super::super::markdown::read_optional_utf8;
 use super::super::{ImportError, ImportReport, OverwriteMode, SecretPrompter, write_store_file};
-use super::hooks::import_claude_hooks;
+use super::hooks::import_embedded_hooks;
 use super::parse_json_config;
 use super::secrets::{resolve_secret_string_map, resolve_string_list, sanitize_json_to_toml};
 
@@ -31,13 +31,18 @@ struct PolicyTomlFile {
 pub(super) struct SettingsTomlFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_policy: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) claude: BTreeMap<String, toml::Value>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) agy: BTreeMap<String, toml::Value>,
+    #[serde(default, rename = "claude", skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) settings_with_guards: BTreeMap<String, toml::Value>,
+    #[serde(default, rename = "agy", skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) standalone_settings: BTreeMap<String, toml::Value>,
 }
 
-pub(super) fn import_claude_settings_value(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares source and import state with structured import"
+)]
+pub(super) fn import_settings_with_guards(
+    harness: Harness,
     source_path: &Path,
     raw: &str,
     store_root: &Path,
@@ -52,7 +57,8 @@ pub(super) fn import_claude_settings_value(
     };
 
     if let Some(perm_obj) = root_obj.get("permissions").and_then(Value::as_object) {
-        import_claude_permissions(
+        import_permissions(
+            harness,
             source_path,
             perm_obj,
             store_root,
@@ -64,7 +70,8 @@ pub(super) fn import_claude_settings_value(
     }
 
     if let Some(hooks_obj) = root_obj.get("hooks").and_then(Value::as_object) {
-        import_claude_hooks(
+        import_embedded_hooks(
+            harness,
             source_path,
             hooks_obj,
             store_root,
@@ -74,6 +81,7 @@ pub(super) fn import_claude_settings_value(
         )?;
     }
 
+    let secret_prefix = harness.as_str().to_ascii_uppercase();
     for (key, val) in root_obj {
         if key == "permissions" || key == "hooks" {
             continue;
@@ -82,14 +90,14 @@ pub(super) fn import_claude_settings_value(
             if let Some(env_obj) = val.as_object() {
                 let resolved_env = resolve_secret_string_map(
                     source_path,
-                    "claude.env",
-                    "CLAUDE",
+                    &format!("{harness}.env"),
+                    &secret_prefix,
                     Some(env_obj),
                     prompter,
                     report,
                 )?;
                 if !resolved_env.is_empty() {
-                    let mut tbl = match (overwrite, settings_file.claude.get("env")) {
+                    let mut tbl = match (overwrite, settings_file.settings_with_guards.get("env")) {
                         (OverwriteMode::SkipConflicts, Some(toml::Value::Table(existing))) => {
                             existing.clone()
                         }
@@ -103,7 +111,7 @@ pub(super) fn import_claude_settings_value(
                         }
                     }
                     settings_file
-                        .claude
+                        .settings_with_guards
                         .insert("env".to_owned(), toml::Value::Table(tbl));
                 }
             }
@@ -112,17 +120,22 @@ pub(super) fn import_claude_settings_value(
 
         if let Some(toml_val) = sanitize_json_to_toml(
             source_path,
-            &format!("claude.{key}"),
-            "CLAUDE",
+            &format!("{harness}.{key}"),
+            &secret_prefix,
             Some(key),
             val,
             prompter,
             report,
         )? {
             if overwrite == OverwriteMode::Overwrite {
-                settings_file.claude.insert(key.clone(), toml_val);
+                settings_file
+                    .settings_with_guards
+                    .insert(key.clone(), toml_val);
             } else {
-                settings_file.claude.entry(key.clone()).or_insert(toml_val);
+                settings_file
+                    .settings_with_guards
+                    .entry(key.clone())
+                    .or_insert(toml_val);
             }
         }
     }
@@ -130,7 +143,12 @@ pub(super) fn import_claude_settings_value(
     Ok(())
 }
 
-fn import_claude_permissions(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares source and import state with structured import"
+)]
+fn import_permissions(
+    harness: Harness,
     source_path: &Path,
     perm_obj: &Map<String, Value>,
     store_root: &Path,
@@ -139,10 +157,16 @@ fn import_claude_permissions(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let mode = perm_obj
-        .get("defaultMode")
-        .and_then(Value::as_str)
-        .map_or(PolicyMode::Auto, parse_claude_policy_mode);
+    let mode = match perm_obj.get("defaultMode").and_then(Value::as_str) {
+        Some(raw) => harness.import_policy_mode(raw).unwrap_or_else(|| {
+            report.warnings.push(format!(
+                "unknown permissions.defaultMode `{raw}` in {}; using `default`",
+                source_path.display()
+            ));
+            PolicyMode::Default
+        }),
+        None => PolicyMode::Default,
+    };
 
     let allow = resolve_string_list(
         source_path,
@@ -168,7 +192,10 @@ fn import_claude_permissions(
 
     let policy_doc = PolicyTomlFile {
         name: "Imported Policy".to_owned(),
-        description: "Imported from Claude Code native permissions.".to_owned(),
+        description: format!(
+            "Imported from {} native permissions.",
+            harness.display_name()
+        ),
         mode,
         allow,
         ask,
@@ -194,7 +221,8 @@ fn import_claude_permissions(
     Ok(())
 }
 
-pub(super) fn import_agy_settings_str(
+pub(super) fn import_standalone_settings(
+    harness: Harness,
     source_path: &Path,
     raw: &str,
     settings_file: &mut SettingsTomlFile,
@@ -206,20 +234,26 @@ pub(super) fn import_agy_settings_str(
     let Some(root_obj) = parsed.as_object() else {
         return Ok(());
     };
+    let secret_prefix = harness.as_str().to_ascii_uppercase();
     for (key, val) in root_obj {
         if let Some(toml_val) = sanitize_json_to_toml(
             source_path,
-            &format!("agy.{key}"),
-            "AGY",
+            &format!("{harness}.{key}"),
+            &secret_prefix,
             Some(key),
             val,
             prompter,
             report,
         )? {
             if overwrite == OverwriteMode::Overwrite {
-                settings_file.agy.insert(key.clone(), toml_val);
+                settings_file
+                    .standalone_settings
+                    .insert(key.clone(), toml_val);
             } else {
-                settings_file.agy.entry(key.clone()).or_insert(toml_val);
+                settings_file
+                    .standalone_settings
+                    .entry(key.clone())
+                    .or_insert(toml_val);
             }
         }
     }
@@ -243,8 +277,8 @@ pub(super) fn write_settings_if_nonempty(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     if settings_file.default_policy.is_none()
-        && settings_file.claude.is_empty()
-        && settings_file.agy.is_empty()
+        && settings_file.settings_with_guards.is_empty()
+        && settings_file.standalone_settings.is_empty()
     {
         return Ok(());
     }

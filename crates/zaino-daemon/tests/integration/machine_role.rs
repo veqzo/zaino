@@ -4,7 +4,7 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 use zaino_daemon::{
-    ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_ROLE,
+    ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_NATIVE_CONFIG_DIR, ENV_ROLE,
     ENV_STORE_DIR,
 };
 
@@ -15,7 +15,7 @@ fn daemon_cmd(tmp: &TempDir) -> Command {
         .env_remove(ENV_CONFIG_DIR)
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
-        .env_remove(ENV_CLAUDE_CONFIG_DIR)
+        .env_remove(ENV_NATIVE_CONFIG_DIR)
         .env_remove(ENV_ROLE)
         .env(ENV_HOME, tmp.path())
         .env(ENV_CONFIG_DIR, tmp.path().join("config"))
@@ -75,11 +75,20 @@ fn init_role_keeps_role_conditional_content_and_default_strips_it() {
         "{}",
         stderr_text(&default_gen)
     );
-    let claude_root =
+    let native_config_root =
         fs::read_to_string(tmp.path().join(".claude").join("CLAUDE.md")).expect("read CLAUDE.md");
-    assert!(claude_root.contains("Before."), "{claude_root}");
-    assert!(!claude_root.contains("Delegation."), "{claude_root}");
-    assert!(claude_root.contains("After."), "{claude_root}");
+    assert!(
+        native_config_root.contains("Before."),
+        "{native_config_root}"
+    );
+    assert!(
+        !native_config_root.contains("Delegation."),
+        "{native_config_root}"
+    );
+    assert!(
+        native_config_root.contains("After."),
+        "{native_config_root}"
+    );
 
     let init_role = daemon_cmd(&tmp)
         .args(["init", "--machine", "workstation", "--role", "orchestrator"])
@@ -95,9 +104,12 @@ fn init_role_keeps_role_conditional_content_and_default_strips_it() {
         .output()
         .expect("run generate with role");
     assert!(role_gen.status.success(), "{}", stderr_text(&role_gen));
-    let claude_root =
+    let native_config_root =
         fs::read_to_string(tmp.path().join(".claude").join("CLAUDE.md")).expect("read CLAUDE.md");
-    assert!(claude_root.contains("Delegation."), "{claude_root}");
+    assert!(
+        native_config_root.contains("Delegation."),
+        "{native_config_root}"
+    );
 
     let status_out = daemon_cmd(&tmp)
         .args([
@@ -141,12 +153,15 @@ fn zaino_role_env_overrides_stored_role() {
         .output()
         .expect("run generate with stored role");
     assert!(stored_gen.status.success(), "{}", stderr_text(&stored_gen));
-    let claude_root =
+    let native_config_root =
         fs::read_to_string(tmp.path().join(".claude").join("CLAUDE.md")).expect("read CLAUDE.md");
-    assert!(claude_root.contains("Planner section."), "{claude_root}");
     assert!(
-        !claude_root.contains("Orchestrator section."),
-        "{claude_root}"
+        native_config_root.contains("Planner section."),
+        "{native_config_root}"
+    );
+    assert!(
+        !native_config_root.contains("Orchestrator section."),
+        "{native_config_root}"
     );
 
     let override_gen = daemon_cmd(&tmp)
@@ -159,13 +174,16 @@ fn zaino_role_env_overrides_stored_role() {
         "{}",
         stderr_text(&override_gen)
     );
-    let claude_root =
+    let native_config_root =
         fs::read_to_string(tmp.path().join(".claude").join("CLAUDE.md")).expect("read CLAUDE.md");
     assert!(
-        claude_root.contains("Orchestrator section."),
-        "{claude_root}"
+        native_config_root.contains("Orchestrator section."),
+        "{native_config_root}"
     );
-    assert!(!claude_root.contains("Planner section."), "{claude_root}");
+    assert!(
+        !native_config_root.contains("Planner section."),
+        "{native_config_root}"
+    );
 }
 
 #[test]
@@ -348,10 +366,13 @@ fn zaino_role_empty_suppresses_stored_role() {
         "{}",
         stderr_text(&suppress_gen)
     );
-    let claude_root =
+    let native_config_root =
         fs::read_to_string(tmp.path().join(".claude").join("CLAUDE.md")).expect("read CLAUDE.md");
-    assert!(claude_root.contains("Base."), "{claude_root}");
-    assert!(!claude_root.contains("Planner section."), "{claude_root}");
+    assert!(native_config_root.contains("Base."), "{native_config_root}");
+    assert!(
+        !native_config_root.contains("Planner section."),
+        "{native_config_root}"
+    );
 
     let status_out = daemon_cmd(&tmp)
         .env(ENV_ROLE, "")
@@ -396,10 +417,16 @@ fn default_machine_role_generates_and_reports_as_default() {
         .output()
         .expect("run generate");
     assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
-    let claude_root =
+    let native_config_root =
         fs::read_to_string(tmp.path().join(".claude").join("CLAUDE.md")).expect("read CLAUDE.md");
-    assert!(claude_root.contains("Default section."), "{claude_root}");
-    assert!(!claude_root.contains("Planner section."), "{claude_root}");
+    assert!(
+        native_config_root.contains("Default section."),
+        "{native_config_root}"
+    );
+    assert!(
+        !native_config_root.contains("Planner section."),
+        "{native_config_root}"
+    );
 
     let status_out = run_status(&tmp, &[]);
     assert!(status_out.status.success(), "{}", stderr_text(&status_out));
@@ -424,10 +451,16 @@ fn default_machine_role_generates_and_reports_as_default() {
         "{}",
         stderr_text(&env_default_gen)
     );
-    let claude_root =
+    let native_config_root =
         fs::read_to_string(tmp.path().join(".claude").join("CLAUDE.md")).expect("read CLAUDE.md");
-    assert!(claude_root.contains("Default section."), "{claude_root}");
-    assert!(!claude_root.contains("Planner section."), "{claude_root}");
+    assert!(
+        native_config_root.contains("Default section."),
+        "{native_config_root}"
+    );
+    assert!(
+        !native_config_root.contains("Planner section."),
+        "{native_config_root}"
+    );
 }
 
 #[test]
@@ -711,23 +744,26 @@ fn commands_and_agents_respect_roles_under_machine_role() {
         "{}",
         stderr_text(&orchestrator_gen)
     );
-    let claude_root = tmp.path().join(".claude");
+    let native_config_root = tmp.path().join(".claude");
     assert!(
-        !claude_root
+        !native_config_root
             .join("commands")
             .join("planner-command.md")
             .exists(),
         "planner command was generated for orchestrator"
     );
     assert!(
-        claude_root
+        native_config_root
             .join("commands")
             .join("shared-command.md")
             .exists(),
         "shared command was not generated"
     );
     assert!(
-        !claude_root.join("agents").join("planner-agent.md").exists(),
+        !native_config_root
+            .join("agents")
+            .join("planner-agent.md")
+            .exists(),
         "planner agent was generated for orchestrator"
     );
 
@@ -751,14 +787,17 @@ fn commands_and_agents_respect_roles_under_machine_role() {
         stderr_text(&planner_gen)
     );
     assert!(
-        claude_root
+        native_config_root
             .join("commands")
             .join("planner-command.md")
             .exists(),
         "planner command was not generated for planner"
     );
     assert!(
-        claude_root.join("agents").join("planner-agent.md").exists(),
+        native_config_root
+            .join("agents")
+            .join("planner-agent.md")
+            .exists(),
         "planner agent was not generated for planner"
     );
 }

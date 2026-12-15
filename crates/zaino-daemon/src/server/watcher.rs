@@ -1,6 +1,6 @@
-//! Debounced filesystem watcher for Store and local config changes.
+//! Debounced filesystem watcher for the Store, local config, and native Harness files.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,31 +14,52 @@ use zaino_protocol::{
     NOTIFY_SYNC_STATUS_CHANGED, PackagesChangedNotification, SyncStatusChangedNotification,
 };
 
-use crate::paths::DaemonPaths;
+use crate::paths::{DaemonPaths, strip_root_prefix};
 use crate::sync::sync_status;
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(100);
 const WATCHER_CHANNEL_CAPACITY: usize = 256;
 
-/// Spawns a background task watching the Store and config directory for changes.
-pub(crate) fn spawn_watcher(
+type RegisteredRoots = BTreeMap<PathBuf, RecursiveMode>;
+
+/// Spawns a background task watching the Store, local config, and native Harness files.
+///
+/// Watch registration completes before this function returns, so callers cannot miss a change
+/// between server startup and the first flush. `notify` delivers events on its own thread.
+/// Registration, canonicalization, and sync status checks run through `spawn_blocking` so the
+/// Tokio worker never performs blocking I/O.
+pub(crate) async fn spawn_watcher(
     paths: DaemonPaths,
     tx: broadcast::Sender<JsonRpcNotification>,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let (ev_tx, mut ev_rx) = mpsc::channel::<PathBuf>(WATCHER_CHANNEL_CAPACITY);
-        let overflowed = Arc::new(AtomicBool::new(false));
-        let mut watcher = match create_watcher(&paths, ev_tx, Arc::clone(&overflowed)) {
-            Ok(w) => w,
-            Err(err) => {
-                tracing::warn!(?err, "failed to initialize filesystem watcher");
-                return;
-            }
-        };
+    let (ev_tx, mut ev_rx) = mpsc::channel::<PathBuf>(WATCHER_CHANNEL_CAPACITY);
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let build_paths = paths.clone();
+    let build_overflowed = Arc::clone(&overflowed);
+    let created = tokio::task::spawn_blocking(move || {
+        let mut watcher = create_watcher(ev_tx, build_overflowed)?;
+        let mut registered = RegisteredRoots::new();
+        let upgraded = sync_watches(&mut watcher, &mut registered, &build_paths);
+        Ok::<_, notify::Error>((watcher, registered, upgraded))
+    })
+    .await;
 
+    let (watcher, mut registered, _) = match created {
+        Ok(Ok(created)) => created,
+        Ok(Err(err)) => {
+            tracing::warn!(?err, "failed to initialize filesystem watcher");
+            return tokio::spawn(async {});
+        }
+        Err(err) => {
+            tracing::warn!(?err, "filesystem watcher setup task failed");
+            return tokio::spawn(async {});
+        }
+    };
+
+    tokio::spawn(async move {
         let store_root = paths.store_root().as_path().to_path_buf();
-        let mut store_watched = store_root.is_dir();
+        let mut watcher_slot = Some(watcher);
         let mut pending_paths: BTreeSet<PathBuf> = BTreeSet::new();
         let mut flush_deadline: Option<tokio::time::Instant> = None;
 
@@ -66,17 +87,33 @@ pub(crate) fn spawn_watcher(
                             let batch = std::mem::take(&mut pending_paths);
                             flush_deadline = None;
                             let did_overflow = overflowed.swap(false, Ordering::AcqRel);
-                            let just_upgraded = maybe_upgrade_store_watch(
-                                &mut watcher,
-                                &paths,
-                                &store_root,
-                                &mut store_watched,
-                            );
+                            let paths_for_watch = paths.clone();
+                            let Some(watcher) = watcher_slot.take() else {
+                                break;
+                            };
+                            let synced = tokio::task::spawn_blocking(move || {
+                                let mut watcher = watcher;
+                                let upgraded =
+                                    sync_watches(&mut watcher, &mut registered, &paths_for_watch);
+                                (watcher, registered, upgraded)
+                            })
+                            .await;
+                            let upgraded = match synced {
+                                Ok((next_watcher, next_registered, upgraded)) => {
+                                    watcher_slot = Some(next_watcher);
+                                    registered = next_registered;
+                                    upgraded
+                                }
+                                Err(err) => {
+                                    tracing::warn!(?err, "filesystem watcher update task failed");
+                                    break;
+                                }
+                            };
                             emit_notifications_for_batch(
                                 &paths,
                                 &store_root,
                                 batch,
-                                did_overflow || just_upgraded,
+                                did_overflow || upgraded,
                                 &tx,
                             )
                             .await;
@@ -86,39 +123,16 @@ pub(crate) fn spawn_watcher(
             }
         }
 
-        // Keep watcher alive until loop exits, then drop cleanly.
-        drop(watcher.unwatch(&store_root));
-        drop(watcher);
+        // Dropping the watcher stops the notify backend threads cleanly.
+        drop(watcher_slot);
     })
 }
 
-fn maybe_upgrade_store_watch(
-    watcher: &mut RecommendedWatcher,
-    paths: &DaemonPaths,
-    store_root: &Path,
-    store_watched: &mut bool,
-) -> bool {
-    if *store_watched || !store_root.is_dir() {
-        return false;
-    }
-    if watcher.watch(store_root, RecursiveMode::Recursive).is_err() {
-        return false;
-    }
-    *store_watched = true;
-    if let Some(parent) = store_root.parent()
-        && parent != paths.config_dir()
-    {
-        drop(watcher.unwatch(parent));
-    }
-    true
-}
-
 fn create_watcher(
-    paths: &DaemonPaths,
     ev_tx: mpsc::Sender<PathBuf>,
     overflowed: Arc<AtomicBool>,
 ) -> notify::Result<RecommendedWatcher> {
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+    notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else {
             return;
         };
@@ -132,22 +146,143 @@ fn create_watcher(
                 }
             }
         }
-    })?;
+    })
+}
 
+/// Registers the current set of watch roots and returns whether any watch was added or upgraded.
+fn sync_watches(
+    watcher: &mut RecommendedWatcher,
+    registered: &mut RegisteredRoots,
+    paths: &DaemonPaths,
+) -> bool {
+    let desired = desired_watches(paths);
+    let mut changed = false;
+
+    let stale: Vec<PathBuf> = registered
+        .keys()
+        .filter(|path| !desired.contains_key(*path))
+        .cloned()
+        .collect();
+    for path in stale {
+        if let Err(err) = watcher.unwatch(&path) {
+            tracing::debug!(?err, path = %path.display(), "failed to remove stale watch");
+        }
+        registered.remove(&path);
+    }
+
+    for (path, mode) in desired {
+        if registered.get(&path) == Some(&mode) {
+            continue;
+        }
+        if registered.contains_key(&path)
+            && let Err(err) = watcher.unwatch(&path)
+        {
+            tracing::debug!(?err, path = %path.display(), "failed to replace watch");
+        }
+        match watcher.watch(&path, mode) {
+            Ok(()) => {
+                registered.insert(path, mode);
+                changed = true;
+            }
+            Err(err) => {
+                registered.remove(&path);
+                tracing::warn!(?err, path = %path.display(), "failed to watch path");
+            }
+        }
+    }
+
+    changed
+}
+
+fn desired_watches(paths: &DaemonPaths) -> RegisteredRoots {
+    let mut desired = RegisteredRoots::new();
     let store_root = paths.store_root().as_path();
     if store_root.is_dir() {
-        watcher.watch(store_root, RecursiveMode::Recursive)?;
-    } else if let Some(parent) = store_root.parent()
-        && parent.is_dir()
-    {
-        watcher.watch(parent, RecursiveMode::NonRecursive)?;
+        insert_watch(&mut desired, store_root, RecursiveMode::Recursive);
+    } else if let Some(parent) = store_root.parent() {
+        insert_watch(&mut desired, parent, RecursiveMode::NonRecursive);
     }
 
-    if paths.config_dir().is_dir() {
-        drop(watcher.watch(paths.config_dir(), RecursiveMode::NonRecursive));
+    // Home and the nearest existing ancestors catch creation of missing native roots.
+    insert_watch(&mut desired, paths.home_dir(), RecursiveMode::NonRecursive);
+    insert_watch(
+        &mut desired,
+        paths.config_dir(),
+        RecursiveMode::NonRecursive,
+    );
+    let native = NativeWatchPaths::from_daemon(paths);
+    for root in &native.roots {
+        if root.is_dir() {
+            insert_watch(&mut desired, root, RecursiveMode::Recursive);
+        } else if let Some(ancestor) = nearest_existing_ancestor(root) {
+            insert_watch(&mut desired, ancestor, RecursiveMode::NonRecursive);
+        }
+    }
+    for file in &native.files {
+        if let Some(parent) = file.parent() {
+            insert_watch(&mut desired, parent, RecursiveMode::NonRecursive);
+        }
     }
 
-    Ok(watcher)
+    desired
+}
+
+fn insert_watch(desired: &mut RegisteredRoots, path: &Path, mode: RecursiveMode) {
+    if !path.is_dir() {
+        return;
+    }
+    desired
+        .entry(path.to_path_buf())
+        .and_modify(|current| {
+            if mode == RecursiveMode::Recursive {
+                *current = RecursiveMode::Recursive;
+            }
+        })
+        .or_insert(mode);
+}
+
+fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|candidate| candidate.is_dir())
+}
+
+#[derive(Default)]
+struct NativeWatchPaths {
+    roots: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+}
+
+impl NativeWatchPaths {
+    fn from_daemon(paths: &DaemonPaths) -> Self {
+        let home = paths.home_dir();
+        let overrides = paths.native_override_paths();
+        Self {
+            roots: zaino_harness::Harness::ALL
+                .into_iter()
+                .map(|harness| harness.native_root(home, &overrides))
+                .collect(),
+            files: vec![overrides.mcp_config_path],
+        }
+    }
+
+    fn canonicalize(&self) -> Self {
+        Self {
+            roots: self
+                .roots
+                .iter()
+                .filter_map(|path| dunce::canonicalize(path).ok())
+                .collect(),
+            files: self
+                .files
+                .iter()
+                .filter_map(|path| dunce::canonicalize(path).ok())
+                .collect(),
+        }
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        self.roots.iter().any(|root| path.starts_with(root))
+            || self.files.iter().any(|file| file == path)
+    }
 }
 
 async fn emit_notifications_for_batch(
@@ -158,13 +293,44 @@ async fn emit_notifications_for_batch(
     tx: &broadcast::Sender<JsonRpcNotification>,
 ) {
     let mut config_paths = Vec::new();
+    let mut native_paths = Vec::new();
     let mut packages_touched = full_refresh;
     let mut git_touched = full_refresh;
     let mut local_settings_touched = false;
     let local_settings_path = paths.local_settings_path();
+    // Some backends (macOS FSEvents) report canonical paths while the roots stay lexical.
+    let lexical_native = NativeWatchPaths::from_daemon(paths);
+    let (canonical_store_root, canonical_local_settings, canonical_native) = {
+        let store_root = store_root.to_path_buf();
+        let config_dir = paths.config_dir().to_path_buf();
+        let local_settings_rel = local_settings_path
+            .strip_prefix(paths.config_dir())
+            .ok()
+            .map(Path::to_path_buf);
+        let native = NativeWatchPaths::from_daemon(paths);
+        tokio::task::spawn_blocking(move || {
+            (
+                dunce::canonicalize(store_root).ok(),
+                dunce::canonicalize(config_dir)
+                    .ok()
+                    .zip(local_settings_rel)
+                    .map(|(dir, rel)| dir.join(rel)),
+                native.canonicalize(),
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(
+                ?err,
+                "canonical path lookup failed; matching lexical paths only"
+            );
+            (None, None, NativeWatchPaths::default())
+        })
+    };
 
     for abs_path in batch {
-        if let Ok(rel) = abs_path.strip_prefix(store_root) {
+        let store_rel = strip_root_prefix(&abs_path, store_root, canonical_store_root.as_deref());
+        if let Some(rel) = store_rel {
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
             if rel_posix.is_empty() {
                 continue;
@@ -177,19 +343,24 @@ async fn emit_notifications_for_batch(
                 packages_touched = true;
             }
             config_paths.push(rel_posix);
-        } else if abs_path == local_settings_path {
+        } else if abs_path == local_settings_path
+            || canonical_local_settings.as_deref() == Some(abs_path.as_path())
+        {
             local_settings_touched = true;
+        } else if lexical_native.matches(&abs_path) || canonical_native.matches(&abs_path) {
+            native_paths.push(abs_path.to_string_lossy().into_owned());
         } else if abs_path.starts_with(paths.config_dir()) {
             // Other config_dir files (e.g., preferences.json) are machine-local and have no Phase 1 notification.
         }
     }
 
-    if (full_refresh || !config_paths.is_empty())
+    let has_store_paths = !config_paths.is_empty();
+    if (full_refresh || has_store_paths || !native_paths.is_empty())
         && let Ok(payload) = serde_json::to_value(ConfigChangedNotification {
             paths: if full_refresh {
                 Vec::new()
             } else {
-                config_paths.clone()
+                config_paths.into_iter().chain(native_paths).collect()
             },
             reason: "filesystem".to_owned(),
         })
@@ -205,7 +376,7 @@ async fn emit_notifications_for_batch(
         drop(tx.send(JsonRpcNotification::new(NOTIFY_PACKAGES_CHANGED, payload)));
     }
 
-    if (git_touched || local_settings_touched || !config_paths.is_empty())
+    if (git_touched || local_settings_touched || has_store_paths)
         && let Ok(Ok(status)) = {
             let paths_clone = paths.clone();
             tokio::task::spawn_blocking(move || sync_status(&paths_clone)).await

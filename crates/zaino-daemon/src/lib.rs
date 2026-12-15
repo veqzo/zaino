@@ -6,8 +6,10 @@ mod generate;
 mod git;
 mod identity;
 mod import;
+mod lock_file;
 mod package;
 mod paths;
+mod programs;
 mod server;
 mod session;
 mod status;
@@ -39,8 +41,8 @@ pub use package::{
     list_packages, remove_package, update_packages,
 };
 pub use paths::{
-    DEFAULT_DAEMON_PORT, DaemonPathError, DaemonPaths, ENV_BIND, ENV_CLAUDE_CONFIG_DIR,
-    ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_ROLE, ENV_STORE_DIR, PathOverrides,
+    DEFAULT_DAEMON_PORT, DaemonPathError, DaemonPaths, ENV_BIND, ENV_CONFIG_DIR, ENV_DATA_DIR,
+    ENV_HOME, ENV_MACHINE, ENV_NATIVE_CONFIG_DIR, ENV_ROLE, ENV_STORE_DIR, PathOverrides,
 };
 pub use server::{
     ServeConfig, ServeHandle, ServerError, resolve_bind_addr, run_serve, start_server,
@@ -54,6 +56,15 @@ pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync, run_sync_rp
 
 #[cfg(feature = "test-support")]
 pub use session::adapter::{FakeHarnessAdapter, SessionHarnessAdapter};
+
+/// Starts a server with a short read timeout for socket integration tests.
+#[cfg(feature = "test-support")]
+pub async fn start_server_for_read_timeout_test(
+    config: ServeConfig,
+    read_timeout: std::time::Duration,
+) -> Result<ServeHandle, ServerError> {
+    server::start_server_with_read_timeout(config, read_timeout).await
+}
 
 /// Test-only hook for the Windows staging-file ACL test.
 ///

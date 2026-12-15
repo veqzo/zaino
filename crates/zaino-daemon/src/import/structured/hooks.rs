@@ -1,4 +1,4 @@
-//! Hook import for Claude Code `settings.json` and `agy` `hooks.json`.
+//! Import hooks embedded in native settings or stored in separate named groups.
 
 use std::path::Path;
 
@@ -27,7 +27,8 @@ struct HookTomlFile {
     command: String,
 }
 
-pub(super) fn import_claude_hooks(
+pub(super) fn import_embedded_hooks(
+    harness: Harness,
     source_path: &Path,
     hooks_obj: &Map<String, Value>,
     store_root: &Path,
@@ -36,7 +37,7 @@ pub(super) fn import_claude_hooks(
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     for (event_key, groups_val) in hooks_obj {
-        let Some(event) = parse_claude_hook_event(event_key) else {
+        let Some(event) = harness.import_hook_event(event_key) else {
             continue;
         };
         let Some(groups) = groups_val.as_array() else {
@@ -64,14 +65,14 @@ pub(super) fn import_claude_hooks(
                 let Some(cmd_raw) = handler_obj.get("command").and_then(Value::as_str) else {
                     continue;
                 };
-                let full_cmd = format_claude_hook_command(cmd_raw, handler_obj.get("args"));
+                let full_cmd = format_command_with_args(cmd_raw, handler_obj.get("args"));
                 if let Some(script_name) = legacy_sync_script_name(&full_cmd) {
                     report.skipped_legacy_hooks.push(script_name.to_owned());
                     continue;
                 }
 
                 counter += 1;
-                let hook_name = format!("claude-{}-{}", event_key.to_ascii_lowercase(), counter);
+                let hook_name = format!("{harness}-{}-{counter}", event_key.to_ascii_lowercase());
                 let Some(command) = resolve_hook_command(
                     source_path,
                     &format!("hooks.{event_key}[{counter}].command"),
@@ -84,13 +85,13 @@ pub(super) fn import_claude_hooks(
                     continue;
                 };
 
-                let (tool, matcher) = classify_imported_matcher(Harness::Claude, raw_matcher);
+                let (tool, matcher) = classify_imported_matcher(harness, raw_matcher);
                 let timeout = handler_obj
                     .get("timeout")
                     .and_then(Value::as_u64)
                     .filter(|&t| t > 0);
                 let doc = HookTomlFile {
-                    harnesses: Some(vec![Harness::Claude.as_str().to_owned()]),
+                    harnesses: Some(vec![harness.as_str().to_owned()]),
                     enabled: true,
                     event,
                     tool,
@@ -118,7 +119,8 @@ pub(super) fn import_claude_hooks(
     Ok(())
 }
 
-pub(super) fn import_agy_hooks_str(
+pub(super) fn import_named_hooks(
+    harness: Harness,
     source_path: &Path,
     raw: &str,
     store_root: &Path,
@@ -136,7 +138,7 @@ pub(super) fn import_agy_hooks_str(
             continue;
         };
         for (event_key, entries_val) in spec_obj {
-            let Some(event) = parse_agy_hook_event(event_key) else {
+            let Some(event) = harness.import_hook_event(event_key) else {
                 continue;
             };
             let Some(entries) = entries_val.as_array() else {
@@ -164,7 +166,8 @@ pub(super) fn import_agy_hooks_str(
                                 h_idx + 1
                             )
                         };
-                        write_agy_hook_handler(
+                        write_named_hook_handler(
+                            harness,
                             source_path,
                             store_root,
                             &stem,
@@ -186,7 +189,8 @@ pub(super) fn import_agy_hooks_str(
                             idx + 1
                         )
                     };
-                    write_agy_hook_handler(
+                    write_named_hook_handler(
+                        harness,
                         source_path,
                         store_root,
                         &stem,
@@ -209,7 +213,8 @@ pub(super) fn import_agy_hooks_str(
     clippy::too_many_arguments,
     reason = "internal helper passing parsed hook handler fields"
 )]
-fn write_agy_hook_handler(
+fn write_named_hook_handler(
+    harness: Harness,
     source_path: &Path,
     store_root: &Path,
     stem: &str,
@@ -241,13 +246,13 @@ fn write_agy_hook_handler(
     else {
         return Ok(());
     };
-    let (tool, matcher) = classify_imported_matcher(Harness::Agy, raw_matcher);
+    let (tool, matcher) = classify_imported_matcher(harness, raw_matcher);
     let timeout = handler_obj
         .get("timeout")
         .and_then(Value::as_u64)
         .filter(|&t| t > 0);
     let doc = HookTomlFile {
-        harnesses: Some(vec![Harness::Agy.as_str().to_owned()]),
+        harnesses: Some(vec![harness.as_str().to_owned()]),
         enabled: true,
         event,
         tool,
@@ -270,26 +275,6 @@ fn write_agy_hook_handler(
     )
 }
 
-fn parse_claude_hook_event(raw: &str) -> Option<HookEvent> {
-    match raw {
-        "SessionStart" => Some(HookEvent::SessionStart),
-        "SessionEnd" => Some(HookEvent::SessionEnd),
-        "PreToolUse" => Some(HookEvent::PreToolUse),
-        "PostToolUse" => Some(HookEvent::PostToolUse),
-        _ => None,
-    }
-}
-
-fn parse_agy_hook_event(raw: &str) -> Option<HookEvent> {
-    match raw {
-        "SessionStart" => Some(HookEvent::SessionStart),
-        "Stop" | "SessionEnd" => Some(HookEvent::SessionEnd),
-        "PreToolUse" => Some(HookEvent::PreToolUse),
-        "PostToolUse" => Some(HookEvent::PostToolUse),
-        _ => None,
-    }
-}
-
 fn classify_imported_matcher(
     harness: Harness,
     raw_matcher: Option<&str>,
@@ -304,7 +289,7 @@ fn classify_imported_matcher(
     }
 }
 
-fn format_claude_hook_command(cmd: &str, args: Option<&Value>) -> String {
+fn format_command_with_args(cmd: &str, args: Option<&Value>) -> String {
     let Some(arr) = args.and_then(Value::as_array) else {
         return cmd.to_owned();
     };

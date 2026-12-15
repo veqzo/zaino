@@ -1,5 +1,7 @@
 //! Skill packages page and Add package dialog (`DESIGN.md` §15.2).
 
+use crate::ui::KeyboardControl as _;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, FocusHandle, InteractiveElement as _, KeyDownEvent, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
@@ -12,7 +14,7 @@ use crate::model::packages::{
 };
 use crate::theme::{colors, layout};
 use crate::ui::shell::ZainoShell;
-use crate::ui::text_input::{field_content, focus_field};
+use crate::ui::text_input::text_field;
 
 const COLUMN_MAX_WIDTH: f32 = 900.0;
 const DIALOG_WIDTH: f32 = 460.0;
@@ -30,6 +32,8 @@ pub(crate) enum DialogField {
 pub(crate) struct SkillPackagesFocus {
     /// Repository field.
     pub dialog_repo: FocusHandle,
+    /// Last enabled footer action. Tab wraps from here to the repository field.
+    pub footer_last: FocusHandle,
     /// Ref field.
     pub dialog_ref: FocusHandle,
 }
@@ -38,8 +42,9 @@ impl SkillPackagesFocus {
     /// Allocates focus handles for the Add package dialog.
     pub(crate) fn new(cx: &mut Context<ZainoShell>) -> Self {
         Self {
-            dialog_repo: cx.focus_handle(),
-            dialog_ref: cx.focus_handle(),
+            dialog_repo: cx.focus_handle().tab_stop(true),
+            footer_last: cx.focus_handle().tab_stop(true),
+            dialog_ref: cx.focus_handle().tab_stop(true),
         }
     }
 }
@@ -56,7 +61,7 @@ pub(crate) fn render_skill_packages_page(
         ("packages-add", 0),
         "Add package",
         true,
-        false,
+        true,
         cx.listener(|this, _, window, cx| this.packages_open_dialog(window, cx)),
     );
 
@@ -173,7 +178,7 @@ fn render_empty_state(cx: &mut Context<ZainoShell>) -> Div {
             ("packages-empty-add", 0),
             "Add package",
             true,
-            false,
+            true,
             cx.listener(|this, _, window, cx| this.packages_open_dialog(window, cx)),
         ))
 }
@@ -257,7 +262,7 @@ fn render_package_head(
                     ("packages-update", index),
                     format!("Update to {}", short_commit(commit)),
                     true,
-                    false,
+                    true,
                     cx.listener(move |this, _, _, cx| this.packages_update(&update_name, cx)),
                 ));
             }
@@ -275,7 +280,7 @@ fn render_package_head(
                     ("packages-recheck", index),
                     "Check for updates",
                     false,
-                    false,
+                    true,
                     cx.listener(|this, _, _, cx| this.packages_check_updates(cx)),
                 ));
             }
@@ -287,7 +292,7 @@ fn render_package_head(
                     ("packages-check", index),
                     "Check for updates",
                     false,
-                    false,
+                    true,
                     cx.listener(|this, _, _, cx| this.packages_check_updates(cx)),
                 ));
             }
@@ -297,7 +302,7 @@ fn render_package_head(
             ("packages-remove", index),
             "Remove",
             false,
-            false,
+            true,
             cx.listener(move |this, _, _, cx| this.packages_remove(&remove_name, cx)),
         ));
     }
@@ -351,6 +356,7 @@ fn render_skill_row(
         .gap(px(8.0))
         .cursor_pointer()
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+        .keyboard_control()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.packages_open_skill(&store_path, cx);
         }))
@@ -409,7 +415,7 @@ fn render_conflict_card(
             ("packages-conflict-editor", index),
             "Open in editor",
             false,
-            false,
+            true,
             cx.listener(move |this, _, _, cx| {
                 this.packages_open_conflict_in_editor(first_file.clone(), cx);
             }),
@@ -420,7 +426,7 @@ fn render_conflict_card(
             ("packages-conflict-markers", index),
             "Write conflict markers",
             true,
-            false,
+            true,
             cx.listener(move |this, _, _, cx| {
                 this.packages_write_conflict_markers(&name, cx);
             }),
@@ -431,7 +437,7 @@ fn render_conflict_card(
         ("packages-conflict-dismiss", index),
         "Dismiss",
         false,
-        false,
+        true,
         cx.listener(move |this, _, _, cx| {
             this.packages_dismiss_conflict(&dismiss_name, cx);
         }),
@@ -520,7 +526,7 @@ fn render_add_dialog(
             ("packages-find", 0),
             "Find skills",
             false,
-            false,
+            true,
             cx.listener(|this, _, _, cx| this.packages_discover(cx)),
         ))),
         AddDialogPhase::Discovering => body.child(muted_label("Finding skills…")),
@@ -565,6 +571,7 @@ fn render_add_dialog(
                         .gap(px(10.0))
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .keyboard_control()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.packages_toggle_skill(&name, cx);
                         }))
@@ -602,24 +609,30 @@ fn render_add_dialog(
         .items_center()
         .justify_end()
         .gap(px(8.0))
-        .child(render_button(
-            ("packages-dialog-cancel", 0),
-            "Cancel",
-            false,
-            false,
-            cx.listener(|this, _, _, cx| this.packages_close_dialog(cx)),
-        ));
+        .child(
+            render_button(
+                ("packages-dialog-cancel", 0),
+                "Cancel",
+                false,
+                true,
+                cx.listener(|this, _, _, cx| this.packages_close_dialog(cx)),
+            )
+            .when(!add_enabled, |el| el.track_focus(&focus.footer_last)),
+        );
 
     if view_model.installing {
         footer = footer.child(muted_label("Adding…"));
     } else if add_enabled {
-        footer = footer.child(render_button(
-            ("packages-dialog-add", 0),
-            "Add",
-            true,
-            false,
-            cx.listener(|this, _, _, cx| this.packages_install(cx)),
-        ));
+        footer = footer.child(
+            render_button(
+                ("packages-dialog-add", 0),
+                "Add",
+                true,
+                true,
+                cx.listener(|this, _, _, cx| this.packages_install(cx)),
+            )
+            .track_focus(&focus.footer_last),
+        );
     } else {
         footer = footer.child(div().opacity(0.45).child(render_button(
             ("packages-dialog-add-disabled", 0),
@@ -670,16 +683,41 @@ fn render_text_field(
     cx: &mut Context<ZainoShell>,
 ) -> Div {
     let focused = focus_handle.is_focused(window);
-    let display = field_content(
+    let input = div()
+        .id(match field {
+            DialogField::Repo => "packages-dialog-repo",
+            DialogField::GitRef => "packages-dialog-ref",
+        })
+        .track_focus(focus_handle)
+        .h(px(32.0))
+        .px(px(10.0))
+        .rounded(px(layout::ROW_RADIUS))
+        .bg(colors::BG_INPUT.to_hsla())
+        .border(px(layout::FOCUS_RING_WIDTH))
+        .border_color(if focused {
+            colors::ACCENT.to_hsla()
+        } else {
+            colors::BORDER.to_hsla()
+        })
+        .flex()
+        .items_center()
+        .font_family(fonts.mono.clone())
+        .text_size(px(12.0))
+        .cursor_text()
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            this.packages_dialog_key(field, event, window, cx);
+        }));
+    let input = text_field(
+        input,
         value,
         placeholder,
         focus_handle,
         window,
         cx,
-        cx.listener(move |this, text: &str, _, cx| this.packages_insert_text(field, text, cx)),
+        cx.listener(move |this, text: &str, _, cx| {
+            this.packages_set_text(field, text.to_owned(), cx);
+        }),
     );
-
-    let focus_for_click = focus_handle.clone();
     div()
         .flex()
         .flex_col()
@@ -690,46 +728,16 @@ fn render_text_field(
                 .text_color(colors::TEXT_MUTED.to_hsla())
                 .child(label),
         )
-        .child(
-            div()
-                .id(match field {
-                    DialogField::Repo => "packages-dialog-repo",
-                    DialogField::GitRef => "packages-dialog-ref",
-                })
-                .track_focus(focus_handle)
-                .h(px(32.0))
-                .px(px(10.0))
-                .rounded(px(layout::ROW_RADIUS))
-                .bg(colors::BG_INPUT.to_hsla())
-                .border(px(layout::FOCUS_RING_WIDTH))
-                .border_color(if focused {
-                    colors::ACCENT.to_hsla()
-                } else {
-                    colors::BORDER.to_hsla()
-                })
-                .flex()
-                .items_center()
-                .font_family(fonts.mono.clone())
-                .text_size(px(12.0))
-                .cursor_text()
-                .on_click(cx.listener(move |_this, event, window, cx| {
-                    focus_field(event, &focus_for_click, window, cx);
-                    cx.notify();
-                }))
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                    this.packages_dialog_key(field, event, window, cx);
-                }))
-                .child(display),
-        )
+        .child(input)
 }
 
 fn render_button(
     id: (&'static str, usize),
     label: impl Into<String>,
     primary: bool,
-    focused: bool,
+    enabled: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl gpui::IntoElement {
+) -> gpui::Stateful<Div> {
     let mut button = div()
         .id(id)
         .h(px(28.0))
@@ -746,30 +754,21 @@ fn render_button(
         button = button
             .bg(colors::PRIMARY_BG.to_hsla())
             .text_color(colors::PRIMARY_FG.to_hsla())
-            .border_color(if focused {
-                colors::ACCENT.to_hsla()
-            } else {
-                colors::TRANSPARENT.to_hsla()
-            })
+            .border_color(colors::TRANSPARENT.to_hsla())
             .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()));
     } else {
         button = button
             .bg(colors::TRANSPARENT.to_hsla())
             .text_color(colors::TEXT_2.to_hsla())
-            .border(px(if focused {
-                layout::FOCUS_RING_WIDTH
-            } else {
-                1.0
-            }))
-            .border_color(if focused {
-                colors::ACCENT.to_hsla()
-            } else {
-                colors::BORDER.to_hsla()
-            })
+            .border_1()
+            .border_color(colors::BORDER.to_hsla())
             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()));
     }
 
-    button.child(label.into()).on_click(on_click)
+    if enabled {
+        button = button.keyboard_control().on_click(on_click);
+    }
+    button.child(label.into())
 }
 
 fn muted_label(label: impl Into<String>) -> Div {

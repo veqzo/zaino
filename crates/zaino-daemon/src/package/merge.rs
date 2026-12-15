@@ -8,10 +8,11 @@ use zaino_config::{PackageManifest, PackageSkill, StoreRoot, detect_license_name
 
 use super::PackageError;
 use super::cache::{
-    content_hash, ensure_not_symlink, read_dir_files, read_root_license_files, read_tree_files,
-    store_skills_root, write_tree_files,
+    LICENSE_CANDIDATES, PackageReadBudget, content_hash, ensure_not_symlink, read_dir_files,
+    read_license_files, read_tree_files, store_skills_root, write_tree_files,
 };
 use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw_with_ceiling};
+use crate::programs::ProgramTable;
 
 /// Staged result of merging one skill directory during `package update`.
 pub(super) struct StagedSkillMerge {
@@ -23,28 +24,21 @@ pub(super) struct StagedSkillMerge {
     pub(super) skipped_symlinks: Vec<String>,
 }
 
-const LICENSE_CANDIDATES: [&str; 9] = [
-    "LICENSE",
-    "LICENSE.md",
-    "LICENSE.txt",
-    "LICENCE",
-    "LICENCE.md",
-    "LICENCE.txt",
-    "COPYING",
-    "COPYING.md",
-    "COPYING.txt",
-];
-
 /// Performs an in-memory + temp-dir three-way merge for all skills in `manifest`.
 /// Never modifies `store_root`.
 pub(super) fn stage_package_merge(
+    programs: &ProgramTable,
     store_root: &StoreRoot,
     cache_dir: &Path,
     manifest: &PackageManifest,
     new_commit: &str,
 ) -> Result<Vec<StagedSkillMerge>, PackageError> {
-    let old_root_files = read_root_license_files(cache_dir, &manifest.commit)?.files;
-    let new_root_files = read_root_license_files(cache_dir, new_commit)?.files;
+    let mut old_budget = PackageReadBudget::default();
+    let mut new_budget = PackageReadBudget::default();
+    let old_root_files =
+        read_license_files(programs, cache_dir, &manifest.commit, ".", &mut old_budget)?.files;
+    let new_root_files =
+        read_license_files(programs, cache_dir, new_commit, ".", &mut new_budget)?.files;
 
     let old_root_license = find_license_in_tree(&old_root_files);
     let new_root_license = find_license_in_tree(&new_root_files);
@@ -52,24 +46,38 @@ pub(super) fn stage_package_merge(
 
     let mut staged = Vec::with_capacity(manifest.skills.len());
     for skill in &manifest.skills {
-        let mut base_files =
-            read_tree_files(cache_dir, &manifest.commit, &skill.upstream_path)?.files;
+        let mut base_files = read_tree_files(
+            programs,
+            cache_dir,
+            &manifest.commit,
+            &skill.upstream_path,
+            &mut old_budget,
+        )?
+        .files;
         if skill.license_from_root
             && let Some(license_file) = &skill.license_file
             && let Some(bytes) = old_root_files.get(&PathBuf::from(license_file))
         {
+            old_budget.charge(license_file, bytes.len() as u64)?;
             base_files
                 .entry(PathBuf::from(license_file))
                 .or_insert_with(|| bytes.clone());
         } else if skill.license_from_root
             && let Some((name, bytes)) = &old_root_license
         {
+            old_budget.charge(name, bytes.len() as u64)?;
             base_files
                 .entry(PathBuf::from(name))
                 .or_insert_with(|| bytes.clone());
         }
 
-        let other_read = read_tree_files(cache_dir, new_commit, &skill.upstream_path)?;
+        let other_read = read_tree_files(
+            programs,
+            cache_dir,
+            new_commit,
+            &skill.upstream_path,
+            &mut new_budget,
+        )?;
         let mut other_files = other_read.files;
         let mut skipped_symlinks = other_read.skipped_symlinks;
         let (license_file, license_from_root, detected_license) =
@@ -79,6 +87,7 @@ pub(super) fn stage_package_merge(
             } else if skill.upstream_path != "."
                 && let Some((name, bytes)) = &new_root_license
             {
+                new_budget.charge(name, bytes.len() as u64)?;
                 let label = detect_license_name(&String::from_utf8_lossy(bytes), name);
                 other_files
                     .entry(PathBuf::from(name))
@@ -98,6 +107,7 @@ pub(super) fn stage_package_merge(
             .as_ref()
             .is_some_and(|hash| *hash != content_hash(&base_files));
         let merge_result = three_way_merge_trees(
+            programs,
             &skill.name,
             &current_files,
             &base_files,
@@ -165,6 +175,7 @@ struct MergeTreeResult {
 }
 
 fn three_way_merge_trees(
+    programs: &ProgramTable,
     skill_name: &str,
     current: &BTreeMap<PathBuf, Vec<u8>>,
     base: &BTreeMap<PathBuf, Vec<u8>>,
@@ -195,7 +206,8 @@ fn three_way_merge_trees(
                 } else if matches_base(cur, bas, legacy_checkout) {
                     merged.insert(rel, oth.clone());
                 } else {
-                    let (bytes, has_conflict) = merge_file_bytes(tmp.path(), cur, bas, oth)?;
+                    let (bytes, has_conflict) =
+                        merge_file_bytes(programs, tmp.path(), cur, bas, oth)?;
                     if has_conflict {
                         conflicts.push(store_rel);
                     }
@@ -225,7 +237,8 @@ fn three_way_merge_trees(
                 if cur == oth {
                     merged.insert(rel, cur.clone());
                 } else {
-                    let (bytes, has_conflict) = merge_file_bytes(tmp.path(), cur, &[], oth)?;
+                    let (bytes, has_conflict) =
+                        merge_file_bytes(programs, tmp.path(), cur, &[], oth)?;
                     if has_conflict {
                         conflicts.push(store_rel);
                     }
@@ -260,6 +273,7 @@ fn matches_base(current: &[u8], base: &[u8], legacy_checkout: bool) -> bool {
 }
 
 fn merge_file_bytes(
+    programs: &ProgramTable,
     tmp_dir: &Path,
     current: &[u8],
     base: &[u8],
@@ -286,6 +300,7 @@ fn merge_file_bytes(
     // cannot supply config or attributes.
     let ceiling = tmp_dir.parent().unwrap_or(tmp_dir);
     let output = run_git_raw_with_ceiling(
+        programs,
         Some(tmp_dir),
         [
             "merge-file",
@@ -354,8 +369,14 @@ mod tests {
         let work = root.path().join("merge");
         std::fs::create_dir_all(&work).expect("merge dir");
 
-        let (merged, conflicted) =
-            merge_file_bytes(&work, b"a\nY\nc\n", b"a\nb\nc\n", b"a\nX\nc\n").expect("merge files");
+        let (merged, conflicted) = merge_file_bytes(
+            &ProgramTable::default(),
+            &work,
+            b"a\nY\nc\n",
+            b"a\nb\nc\n",
+            b"a\nX\nc\n",
+        )
+        .expect("merge files");
         assert!(conflicted);
         let text = String::from_utf8_lossy(&merged);
         assert!(

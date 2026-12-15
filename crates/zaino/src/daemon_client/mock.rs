@@ -9,17 +9,17 @@ use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigImportFileParams, ConfigImportFileResult,
     ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
     ConfigRegenerateResult, DOMAIN_ERROR, DaemonCapabilities, DaemonRestartResult,
-    DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
-    EffectiveComputeResult, HarnessKind, InitializeResult, PackagesAddParams, PackagesAddResult,
-    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
-    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    ProtocolVersion, SessionArchiveParams, SessionArchiveResult, SessionCancelParams,
-    SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionDto, SessionGetParams,
-    SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
-    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionStateKind,
-    SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
-    StoreEntrySummary, SyncRunResult, SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult,
-    WorkspaceDto, WorkspaceListResult,
+    DaemonShutdownResult, DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult,
+    EffectiveComputeParams, EffectiveComputeResult, HarnessKind, InitializeResult,
+    PackagesAddParams, PackagesAddResult, PackagesCheckUpdatesResult, PackagesDiscoverParams,
+    PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
+    PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, SessionArchiveParams,
+    SessionArchiveResult, SessionCancelParams, SessionCancelResult, SessionCreateParams,
+    SessionCreateResult, SessionDto, SessionGetParams, SessionGetResult, SessionListParams,
+    SessionListResult, SessionPermissionParams, SessionPermissionResult, SessionPromptParams,
+    SessionPromptResult, SessionStateKind, SessionSubscribeParams, SessionSubscribeResult,
+    SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SyncRunResult, SyncStatusResult,
+    WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -76,6 +76,7 @@ pub struct MockDaemonClient {
     config_entries: Mutex<ConfigListResult>,
     config_contents: Mutex<HashMap<String, String>>,
     adopt_calls: Mutex<Vec<ConfigAdoptParams>>,
+    adopt_into_source_calls: Mutex<Vec<ConfigAdoptParams>>,
     regenerate_calls: Mutex<Vec<ConfigRegenerateParams>>,
     regenerate_result: Mutex<ConfigRegenerateResult>,
     import_calls: Mutex<Vec<ConfigImportFileParams>>,
@@ -108,6 +109,7 @@ pub struct MockDaemonClient {
     sync_run_calls: AtomicUsize,
     settings_update_calls: AtomicUsize,
     restart_calls: AtomicUsize,
+    shutdown_calls: AtomicUsize,
 }
 
 impl Default for MockDaemonClient {
@@ -137,6 +139,7 @@ impl MockDaemonClient {
             }),
             config_contents: Mutex::new(HashMap::new()),
             adopt_calls: Mutex::new(Vec::new()),
+            adopt_into_source_calls: Mutex::new(Vec::new()),
             regenerate_calls: Mutex::new(Vec::new()),
             regenerate_result: Mutex::new(ConfigRegenerateResult {
                 machine: "mock-machine".to_owned(),
@@ -145,6 +148,7 @@ impl MockDaemonClient {
                 skipped_drifted: Vec::new(),
                 warnings: Vec::new(),
                 entry_errors: Vec::new(),
+                pending_approvals: Vec::new(),
             }),
             import_calls: Mutex::new(Vec::new()),
             import_result: Mutex::new(ConfigImportFileResult {
@@ -154,7 +158,7 @@ impl MockDaemonClient {
             }),
             effective_result: Mutex::new(EffectiveComputeResult {
                 dir: "/tmp/project".to_owned(),
-                harness: HarnessKind::Claude,
+                harness: HarnessKind::DEFAULT,
                 machine: "mock-machine".to_owned(),
                 role_id: None,
                 role_name: None,
@@ -183,6 +187,7 @@ impl MockDaemonClient {
                 rebased: false,
                 pushed: false,
                 generated_files: 0,
+                pending_approvals: Vec::new(),
                 message: "mock sync complete".to_owned(),
             })),
             settings: Mutex::new(SettingsGetResult {
@@ -230,6 +235,7 @@ impl MockDaemonClient {
             restart_calls: AtomicUsize::new(0),
             workspaces: Mutex::new(Vec::new()),
             sessions: Mutex::new(Vec::new()),
+            shutdown_calls: AtomicUsize::new(0),
         }
     }
 
@@ -267,6 +273,13 @@ impl MockDaemonClient {
         self.adopt_calls
             .lock()
             .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    /// Returns every write-back call received so far.
+    pub fn adopt_into_source_calls(&self) -> Vec<ConfigAdoptParams> {
+        self.adopt_into_source_calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |calls| calls.clone())
     }
 
     /// Returns every `config.regenerate` call received so far.
@@ -420,6 +433,11 @@ impl MockDaemonClient {
         self.restart_calls.load(Ordering::SeqCst)
     }
 
+    /// Returns how many times `daemon.shutdown` was called.
+    pub fn shutdown_count(&self) -> usize {
+        self.shutdown_calls.load(Ordering::SeqCst)
+    }
+
     /// Emits a notification to all subscribers.
     pub fn emit_notification(&self, notification: DaemonNotification) {
         drop(self.notifications.send(notification));
@@ -558,6 +576,7 @@ impl DaemonClient for MockDaemonClient {
             }
             Ok(InitializeResult {
                 protocol_version: ProtocolVersion::CURRENT,
+                daemon_proof: None,
                 daemon_version: "0.1.0-mock".to_owned(),
                 machine: Some("mock-machine".to_owned()),
                 capabilities: DaemonCapabilities {
@@ -599,6 +618,13 @@ impl DaemonClient for MockDaemonClient {
         })
     }
 
+    fn daemon_shutdown(&self) -> ClientFuture<'_, DaemonShutdownResult> {
+        Box::pin(async move {
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(DaemonShutdownResult { accepted: true })
+        })
+    }
+
     fn config_list(&self, _params: ConfigListParams) -> ClientFuture<'_, ConfigListResult> {
         Box::pin(async move {
             let guard = self
@@ -632,6 +658,25 @@ impl DaemonClient for MockDaemonClient {
     fn config_adopt(&self, params: ConfigAdoptParams) -> ClientFuture<'_, ConfigAdoptResult> {
         Box::pin(async move {
             self.adopt_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params.clone());
+            Ok(ConfigAdoptResult {
+                store_path: params.store_path,
+                bytes_written: 0,
+                skipped_secret_count: 0,
+            })
+        })
+    }
+
+    fn config_adopt_into_source(
+        &self,
+        params: ConfigAdoptParams,
+    ) -> ClientFuture<'_, ConfigAdoptResult> {
+        Box::pin(async move {
+            self.adopt_into_source_calls
                 .lock()
                 .map_err(|_| DaemonClientError::Transport {
                     detail: "mock lock poisoned".to_owned(),

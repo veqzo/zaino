@@ -8,7 +8,7 @@ use zaino_harness::{AcpLaunchSpec, Harness};
 
 /// Adapter boundary supplying Harness-specific launch details behind the generic Session path.
 pub trait SessionHarnessAdapter: Send + Sync {
-    /// Stable Harness identifier (for example `"claude"`, `"agy"`, or `"fake"`).
+    /// Stable Harness identifier (matching `Harness::as_str`, or `"fake"` in tests).
     fn id(&self) -> &str;
 
     /// Returns the subprocess command, arguments, and environment for a Session in `cwd`.

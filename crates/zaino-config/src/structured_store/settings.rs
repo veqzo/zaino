@@ -9,15 +9,18 @@ use crate::MachineName;
 
 use super::StructuredStoreError;
 
+// This section has reserved keys and a typed environment table in the Store format.
+const GUARDED_SECTION: &str = "claude";
+
 /// Machine-specific overrides under `[machines.<name>]` in `settings.toml`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MachineSettingsOverride {
     /// Optional Machine-specific override for `default_policy`.
     pub default_policy: Option<String>,
-    /// Machine-specific overrides merged into `[claude]`.
-    pub claude: BTreeMap<String, Value>,
-    /// Machine-specific overrides merged into `[agy]`.
-    pub agy: BTreeMap<String, Value>,
+    /// Native settings with separate policy and hook ownership.
+    pub settings_with_guards: BTreeMap<String, Value>,
+    /// Native settings without embedded guards.
+    pub standalone_settings: BTreeMap<String, Value>,
 }
 
 /// Parsed `~/.zaino/settings.toml` configuration.
@@ -25,10 +28,10 @@ pub struct MachineSettingsOverride {
 pub struct StoreSettings {
     /// Active `default_policy` name (for example `"standard-dev"`).
     pub default_policy: Option<String>,
-    /// Explicit Claude Code `settings.json` keys (plus optional `"env"` object).
-    pub claude: BTreeMap<String, Value>,
-    /// Explicit `agy` `config.json` keys.
-    pub agy: BTreeMap<String, Value>,
+    /// Native settings with separate policy and hook ownership.
+    pub settings_with_guards: BTreeMap<String, Value>,
+    /// Native settings without embedded guards.
+    pub standalone_settings: BTreeMap<String, Value>,
     /// Per-Machine overrides keyed by validated Machine name string.
     pub machines: BTreeMap<String, MachineSettingsOverride>,
 }
@@ -38,10 +41,10 @@ pub struct StoreSettings {
 pub struct ResolvedSettings {
     /// Resolved `default_policy` identifier, if configured.
     pub default_policy: Option<String>,
-    /// Deep-merged Claude Code `settings.json` top-level keys (excluding `permissions`/`hooks`).
-    pub claude: BTreeMap<String, Value>,
-    /// Deep-merged `agy` `config.json` top-level keys.
-    pub agy: BTreeMap<String, Value>,
+    /// Native settings with separate policy and hook ownership.
+    pub settings_with_guards: BTreeMap<String, Value>,
+    /// Native settings without embedded guards.
+    pub standalone_settings: BTreeMap<String, Value>,
 }
 
 impl StoreSettings {
@@ -53,13 +56,19 @@ impl StoreSettings {
             .or(self.default_policy.as_ref())
             .cloned();
 
-        let claude = merge_settings_section(&self.claude, machine_override.map(|ov| &ov.claude));
-        let agy = merge_settings_section(&self.agy, machine_override.map(|ov| &ov.agy));
+        let settings_with_guards = merge_settings_section(
+            &self.settings_with_guards,
+            machine_override.map(|ov| &ov.settings_with_guards),
+        );
+        let standalone_settings = merge_settings_section(
+            &self.standalone_settings,
+            machine_override.map(|ov| &ov.standalone_settings),
+        );
 
         ResolvedSettings {
             default_policy,
-            claude,
-            agy,
+            settings_with_guards,
+            standalone_settings,
         }
     }
 }
@@ -68,10 +77,10 @@ impl StoreSettings {
 #[serde(deny_unknown_fields)]
 struct RawStoreSettings {
     default_policy: Option<String>,
-    #[serde(default)]
-    claude: toml::map::Map<String, toml::Value>,
-    #[serde(default)]
-    agy: toml::map::Map<String, toml::Value>,
+    #[serde(default, rename = "claude")]
+    settings_with_guards: toml::map::Map<String, toml::Value>,
+    #[serde(default, rename = "agy")]
+    standalone_settings: toml::map::Map<String, toml::Value>,
     #[serde(default)]
     machines: BTreeMap<String, RawMachineSettingsOverride>,
 }
@@ -80,17 +89,18 @@ struct RawStoreSettings {
 #[serde(deny_unknown_fields)]
 struct RawMachineSettingsOverride {
     default_policy: Option<String>,
-    #[serde(default)]
-    claude: toml::map::Map<String, toml::Value>,
-    #[serde(default)]
-    agy: toml::map::Map<String, toml::Value>,
+    #[serde(default, rename = "claude")]
+    settings_with_guards: toml::map::Map<String, toml::Value>,
+    #[serde(default, rename = "agy")]
+    standalone_settings: toml::map::Map<String, toml::Value>,
 }
 
 pub(super) fn parse_settings_toml(raw: &str) -> Result<StoreSettings, StructuredStoreError> {
     let parsed: RawStoreSettings = toml::from_str(raw)?;
     let default_policy = normalize_optional_policy(parsed.default_policy)?;
-    let claude = convert_claude_section("claude", parsed.claude)?;
-    let agy = convert_toml_table(parsed.agy)?;
+    let settings_with_guards =
+        convert_guarded_section(GUARDED_SECTION, parsed.settings_with_guards)?;
+    let standalone_settings = convert_toml_table(parsed.standalone_settings)?;
 
     let mut machines = BTreeMap::new();
     for (machine_key, ov) in parsed.machines {
@@ -101,23 +111,23 @@ pub(super) fn parse_settings_toml(raw: &str) -> Result<StoreSettings, Structured
             }
         })?;
         let machine_policy = normalize_optional_policy(ov.default_policy)?;
-        let claude_section = format!("machines.{}.claude", validated.as_str());
-        let claude_ov = convert_claude_section(&claude_section, ov.claude)?;
-        let agy_ov = convert_toml_table(ov.agy)?;
+        let guarded_section = format!("machines.{}.{GUARDED_SECTION}", validated.as_str());
+        let guarded_override = convert_guarded_section(&guarded_section, ov.settings_with_guards)?;
+        let standalone_override = convert_toml_table(ov.standalone_settings)?;
         machines.insert(
             validated.as_str().to_owned(),
             MachineSettingsOverride {
                 default_policy: machine_policy,
-                claude: claude_ov,
-                agy: agy_ov,
+                settings_with_guards: guarded_override,
+                standalone_settings: standalone_override,
             },
         );
     }
 
     Ok(StoreSettings {
         default_policy,
-        claude,
-        agy,
+        settings_with_guards,
+        standalone_settings,
         machines,
     })
 }
@@ -133,14 +143,14 @@ fn normalize_optional_policy(raw: Option<String>) -> Result<Option<String>, Stru
     Ok(Some(trimmed.to_owned()))
 }
 
-fn convert_claude_section(
+fn convert_guarded_section(
     section: &str,
     table: toml::map::Map<String, toml::Value>,
 ) -> Result<BTreeMap<String, Value>, StructuredStoreError> {
     let converted = convert_toml_table(table)?;
     for reserved in ["permissions", "hooks"] {
         if converted.contains_key(reserved) {
-            return Err(StructuredStoreError::ReservedClaudeSettingKey {
+            return Err(StructuredStoreError::ReservedSettingKey {
                 section: section.to_owned(),
                 key: reserved.to_owned(),
             });
@@ -148,12 +158,12 @@ fn convert_claude_section(
     }
     if let Some(env_val) = converted.get("env") {
         let Some(env_obj) = env_val.as_object() else {
-            return Err(StructuredStoreError::InvalidClaudeEnv {
+            return Err(StructuredStoreError::InvalidSettingsEnv {
                 section: section.to_owned(),
             });
         };
         if !env_obj.values().all(Value::is_string) {
-            return Err(StructuredStoreError::InvalidClaudeEnv {
+            return Err(StructuredStoreError::InvalidSettingsEnv {
                 section: section.to_owned(),
             });
         }

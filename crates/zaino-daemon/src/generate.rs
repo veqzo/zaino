@@ -1,5 +1,6 @@
 //! Native Agent config filesystem writer, `.env` lookup, partial JSON merge, and state manifest persistence.
 
+pub(crate) mod approval;
 pub(crate) mod atomic_write;
 mod execute;
 mod prepare;
@@ -18,6 +19,7 @@ use zaino_harness::{
     EntryGenerationError, FilePermissions, GenerationWarning, HarnessGenerationError,
     JsonMergeError, PlannedFile, PlannedJsonPatch, native_cleanup_boundaries,
 };
+use zaino_protocol::PendingApproval;
 
 use crate::drift::DriftError;
 use crate::identity::{ResolvedMachineRole, RoleSource};
@@ -76,15 +78,37 @@ pub struct GenerateReport {
     pub skipped_drifted: Vec<PathBuf>,
     /// Existing native target file paths skipped because they are unmanaged by Zaino.
     pub skipped_unmanaged: Vec<PathBuf>,
-    /// Non-fatal generation warnings (for example `.env` permissions, `agy` budget, or skipped `sse` MCP).
+    /// Non-fatal generation warnings.
     pub warnings: Vec<GenerateWarning>,
     /// Per-entry `${VAR}` errors that prevented generating those specific entries.
     pub entry_errors: Vec<EntryGenerationError>,
+    /// Command entries withheld until explicitly approved for this Machine.
+    pub pending_approvals: Vec<PendingApproval>,
 }
 
 /// Errors returned while generating native Agent config files from the Store.
 #[derive(Debug, Error)]
 pub enum GenerateError {
+    /// Machine-local approval state could not be opened or saved.
+    #[error("cannot access command approvals at `{path}`: {source}")]
+    ApprovalIo {
+        /// Approval record or lock path.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        source: std::io::Error,
+    },
+    /// Machine-local approval state is malformed.
+    #[error("invalid command approval record at `{path}`")]
+    InvalidApprovals {
+        /// Approval record path.
+        path: PathBuf,
+    },
+    /// The caller requested an ID outside the current pending list.
+    #[error("unknown pending approval ID; list pending approvals again")]
+    UnknownApproval,
+    /// The terminal failed during an approval prompt.
+    #[error("command approval prompt failed: {0}")]
+    ApprovalPrompt(std::io::Error),
     /// Generation stopped after making changes to native files.
     #[error("{source}; written files: {written_files:?}; removed files: {removed_files:?}")]
     Partial {
@@ -125,7 +149,7 @@ pub enum GenerateError {
         #[source]
         source: DotenvError,
     },
-    /// Pure Harness planning failed (for example invalid conditionals, missing hook script, or `agy` 24 KB overflow).
+    /// Pure Harness planning failed.
     #[error(transparent)]
     Plan(#[from] HarnessGenerationError),
     /// Reading the existing state manifest failed.
@@ -253,6 +277,7 @@ enum PreparedStaleAction {
 }
 
 struct PreparedRun {
+    hook_scripts: Option<zaino_harness::HookScriptSnapshot>,
     files: Vec<PlannedFile>,
     patches: Vec<PreparedJsonPatch>,
     stale_actions: Vec<PreparedStaleAction>,
@@ -270,10 +295,47 @@ pub fn run_generate_with_options(
     machine: &MachineName,
     options: &GenerateOptions,
 ) -> Result<GenerateReport, GenerateError> {
+    run_generate_with_prompt(paths, machine, options, &mut |_| Ok(false))
+}
+
+pub(crate) fn run_generate_with_prompt(
+    paths: &DaemonPaths,
+    machine: &MachineName,
+    options: &GenerateOptions,
+    prompt: &mut dyn FnMut(&PendingApproval) -> std::io::Result<bool>,
+) -> Result<GenerateReport, GenerateError> {
+    let mut approvals = approval::Approvals::open(paths)?;
     let manifest_path = paths.state_manifest_path();
     let previous = load_manifest(&manifest_path)?;
-    let boundaries = native_cleanup_boundaries(paths.home_dir(), &paths.claude_paths());
-    let prepared = prepare_run(paths, machine, previous.as_ref(), &boundaries, options)?;
+    let boundaries = native_cleanup_boundaries(paths.home_dir(), &paths.native_override_paths());
+    let mut prompt_error = None;
+    let prepared = prepare_run(
+        paths,
+        machine,
+        previous.as_ref(),
+        &boundaries,
+        options,
+        &mut approvals,
+        &mut |pending| {
+            if prompt_error.is_some() {
+                return false;
+            }
+            match prompt(pending) {
+                Ok(approved) => approved,
+                Err(error) => {
+                    prompt_error = Some(error);
+                    false
+                }
+            }
+        },
+    );
+    if let Some(error) = prompt_error {
+        return Err(GenerateError::ApprovalPrompt(error));
+    }
+    let prepared = prepared?;
+    // Persist approval before any native writes. If a later write fails, the same
+    // approved entry can be retried without another prompt.
+    let pending_approvals = approvals.persist(paths)?;
 
     let mut committed_manifest = previous.unwrap_or_else(|| StateManifest::new(machine.clone()));
     committed_manifest.machine = machine.clone();
@@ -287,7 +349,10 @@ pub fn run_generate_with_options(
         &mut committed_manifest,
         &mut changes,
     ) {
-        Ok(report) => Ok(report),
+        Ok(report) => Ok(GenerateReport {
+            pending_approvals,
+            ..report
+        }),
         Err(err) => {
             if changes.written.is_empty() && changes.removed.is_empty() {
                 return Err(err);

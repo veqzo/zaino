@@ -28,7 +28,7 @@ use crate::sync::{SyncError, run_sync_rpc, sync_status};
 use super::{
     ServerState, emit_config_changed, emit_sync_status_changed, parse_params,
     parse_required_params, reject_unexpected_params, resolve_optional_machine,
-    resolve_required_machine, run_blocking, to_json,
+    resolve_required_machine, run_blocking, run_git_blocking, to_json,
 };
 
 pub(super) async fn handle_initialize(
@@ -43,6 +43,9 @@ pub(super) async fn handle_initialize(
             ProtocolVersion::CURRENT.as_u32(),
         ));
     }
+    let nonce = parsed
+        .nonce
+        .ok_or_else(|| JsonRpcError::invalid_params("missing initialize nonce"))?;
 
     let paths = state.paths.clone();
     let machine = run_blocking(move || Ok(resolve_optional_machine(&paths))).await?;
@@ -50,6 +53,7 @@ pub(super) async fn handle_initialize(
 
     to_json(&InitializeResult {
         protocol_version: ProtocolVersion::CURRENT,
+        daemon_proof: Some(state.auth.daemon_proof(&nonce)),
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         machine,
         capabilities: DaemonCapabilities {
@@ -58,7 +62,7 @@ pub(super) async fn handle_initialize(
             skill_packages: true,
             store_sync: true,
             sessions: true,
-            supported_harnesses: vec![HarnessKind::Claude, HarnessKind::Agy],
+            supported_harnesses: HarnessKind::ALL.to_vec(),
         },
     })
 }
@@ -82,7 +86,7 @@ pub(super) async fn handle_daemon_status(
             config_dir: paths.config_dir().display().to_string(),
             data_dir: paths.data_dir().display().to_string(),
             remote,
-            supported_harnesses: vec![HarnessKind::Claude, HarnessKind::Agy],
+            supported_harnesses: HarnessKind::ALL.to_vec(),
         })
     })
     .await?;
@@ -116,10 +120,15 @@ pub(super) async fn handle_effective_compute(
     let result = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
         let dir = PathBuf::from(&parsed.dir);
-        let harness = match parsed.harness {
-            HarnessKind::Claude => Harness::Claude,
-            HarnessKind::Agy => Harness::Agy,
-        };
+        let harness = Harness::ALL
+            .into_iter()
+            .find(|harness| harness.as_str() == parsed.harness.as_str())
+            .ok_or_else(|| {
+                JsonRpcError::domain_error(format!(
+                    "unsupported Harness: {}",
+                    parsed.harness.as_str()
+                ))
+            })?;
         let machine_role = resolve_machine_role(&paths, env_role.as_deref())
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         let prober = RequestMcpProber(Some(&cancellation));
@@ -136,13 +145,16 @@ pub(super) async fn handle_effective_compute(
             &prober,
         )
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-        Ok(convert_effective_report(report))
+        Ok(convert_effective_report(report, parsed.harness))
     })
     .await?;
     to_json(&result)
 }
 
-fn convert_effective_report(report: EffectiveConfigReport) -> EffectiveComputeResult {
+fn convert_effective_report(
+    report: EffectiveConfigReport,
+    harness: HarnessKind,
+) -> EffectiveComputeResult {
     let rows = report
         .at_start_rows
         .into_iter()
@@ -188,10 +200,7 @@ fn convert_effective_report(report: EffectiveConfigReport) -> EffectiveComputeRe
 
     EffectiveComputeResult {
         dir: report.dir.display().to_string(),
-        harness: match report.harness {
-            Harness::Claude => HarnessKind::Claude,
-            Harness::Agy => HarnessKind::Agy,
-        },
+        harness,
         machine: report.machine.as_str().to_owned(),
         role_id: report.role_id,
         role_name: report.role_name,
@@ -302,10 +311,11 @@ fn discover_git_repos(
 pub(super) async fn handle_sync_status(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     reject_unexpected_params(params)?;
     let paths = state.paths.clone();
-    let result = run_blocking(move || {
+    let result = run_git_blocking(cancellation, move || {
         sync_status(&paths).map_err(|err| JsonRpcError::domain_error(err.to_string()))
     })
     .await?;
@@ -315,12 +325,13 @@ pub(super) async fn handle_sync_status(
 pub(super) async fn handle_sync_run(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     reject_unexpected_params(params)?;
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
     let env_role = state.env_role.clone();
-    let (result, status) = run_blocking(move || {
+    let (result, status) = run_git_blocking(cancellation, move || {
         let machine = resolve_required_machine(&paths)?;
         let res = run_sync_rpc(&paths, &machine, env_role.as_deref()).map_err(|err| match err {
             SyncError::RebaseConflict(conflict) => {

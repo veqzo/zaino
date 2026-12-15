@@ -208,9 +208,12 @@ flip = true
     let ws = MachineName::new("workstation").expect("valid machine");
     let ws_resolved = settings.resolve_for_machine(&ws);
     assert_eq!(ws_resolved.default_policy.as_deref(), Some("standard-dev"));
-    assert_eq!(ws_resolved.claude.get("model"), Some(&json!("sonnet")));
     assert_eq!(
-        ws_resolved.claude.get("env"),
+        ws_resolved.settings_with_guards.get("model"),
+        Some(&json!("sonnet"))
+    );
+    assert_eq!(
+        ws_resolved.settings_with_guards.get("env"),
         Some(&json!({
             "BASE_ENV": "base",
             "OVERRIDE_ENV": "from-base"
@@ -223,9 +226,12 @@ flip = true
         vps_resolved.default_policy.as_deref(),
         Some("readonly-audit")
     );
-    assert_eq!(vps_resolved.claude.get("model"), Some(&json!("opus")));
     assert_eq!(
-        vps_resolved.claude.get("env"),
+        vps_resolved.settings_with_guards.get("model"),
+        Some(&json!("opus"))
+    );
+    assert_eq!(
+        vps_resolved.settings_with_guards.get("env"),
         Some(&json!({
             "BASE_ENV": "base",
             "OVERRIDE_ENV": "from-vps",
@@ -233,7 +239,7 @@ flip = true
         }))
     );
     assert_eq!(
-        vps_resolved.agy.get("nested"),
+        vps_resolved.standalone_settings.get("nested"),
         Some(&json!({
             "keep": true,
             "flip": true
@@ -301,7 +307,7 @@ fn rejects_invalid_mcp_hooks_and_reserved_settings_keys() {
     assert!(matches!(
         settings_err,
         StoreLoadError::Structured {
-            source: StructuredStoreError::ReservedClaudeSettingKey { ref key, .. },
+            source: StructuredStoreError::ReservedSettingKey { ref key, .. },
             ..
         } if key == "permissions"
     ));

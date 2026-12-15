@@ -26,3 +26,22 @@ fn harness_acp_launch_specs_are_defined_per_adapter() {
     assert_eq!(agy.program.to_string_lossy(), "agy");
     assert_eq!(agy.args, vec!["acp"]);
 }
+
+#[test]
+fn phase_one_adapters_report_each_pending_session_slot() {
+    use zaino_harness::{NotSupportedYet, Phase2Slots};
+
+    for harness in Harness::ALL {
+        assert_eq!(
+            harness.phase2(),
+            Phase2Slots {
+                launch: NotSupportedYet,
+                session_config_plan: NotSupportedYet,
+                login_check: NotSupportedYet,
+                usage_reader: NotSupportedYet,
+                limit_signal: NotSupportedYet,
+                guards: NotSupportedYet,
+            },
+        );
+    }
+}

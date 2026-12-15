@@ -1,5 +1,6 @@
 //! Computed local patch generation (`packages/<name>/patches/<skill>.patch`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
@@ -7,9 +8,11 @@ use zaino_config::{PackageManifest, StoreRoot};
 
 use super::PackageError;
 use super::cache::{
-    read_dir_files, read_root_license_files, read_tree_files, store_skills_root, write_tree_files,
+    PackageReadBudget, read_dir_files, read_license_files, read_tree_files, store_skills_root,
+    write_tree_files,
 };
 use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw};
+use crate::programs::ProgramTable;
 
 /// Summary of computed local patches for one skill in a package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +30,7 @@ pub struct PackageSkillPatch {
 /// Recomputes `packages/<name>/patches/*.patch` by diffing the pristine cached upstream commit
 /// against `~/.zaino/skills/<skill>/`.
 pub(super) fn sync_package_patches(
+    programs: &ProgramTable,
     store_root: &StoreRoot,
     cache_dir: &Path,
     manifest: &PackageManifest,
@@ -40,28 +44,43 @@ pub(super) fn sync_package_patches(
     let mut summaries = Vec::with_capacity(manifest.skills.len());
     let mut active_patch_files = Vec::new();
     let skills_root = store_skills_root(store_root.as_path())?;
+    let mut budget = PackageReadBudget::default();
+    let root_files = if manifest.skills.iter().any(|skill| skill.license_from_root) {
+        read_license_files(programs, cache_dir, &manifest.commit, ".", &mut budget)?.files
+    } else {
+        BTreeMap::new()
+    };
 
+    let mut pristine_skills = Vec::with_capacity(manifest.skills.len());
     for skill in &manifest.skills {
-        let mut pristine =
-            read_tree_files(cache_dir, &manifest.commit, &skill.upstream_path)?.files;
+        let mut pristine = read_tree_files(
+            programs,
+            cache_dir,
+            &manifest.commit,
+            &skill.upstream_path,
+            &mut budget,
+        )?
+        .files;
 
         // Include the auto-copied root license in the pristine baseline so copying a root
         // license during `package add`/`update` is not reported as a local edit.
         if skill.license_from_root
             && let Some(license_file) = &skill.license_file
+            && let Some(bytes) = root_files.get(Path::new(license_file))
         {
-            let root_files = read_root_license_files(cache_dir, &manifest.commit)?.files;
-            if let Some(bytes) = root_files.get(&PathBuf::from(license_file)) {
-                pristine
-                    .entry(PathBuf::from(license_file))
-                    .or_insert_with(|| bytes.clone());
-            }
+            budget.charge(license_file, bytes.len() as u64)?;
+            pristine
+                .entry(PathBuf::from(license_file))
+                .or_insert_with(|| bytes.clone());
         }
+        pristine_skills.push((skill, pristine));
+    }
 
+    for (skill, pristine) in pristine_skills {
         let vendored_dir = store_root.as_path().join("skills").join(&skill.name);
         let vendored = read_dir_files(&vendored_dir, std::slice::from_ref(&skills_root))?.files;
 
-        let diff_bytes = compute_dir_diff(&skill.name, &pristine, &vendored)?;
+        let diff_bytes = compute_dir_diff(programs, &skill.name, &pristine, &vendored)?;
         let patch_file = patches_dir.join(format!("{}.patch", skill.name));
 
         if diff_bytes.is_empty() {
@@ -144,6 +163,7 @@ pub(super) fn read_existing_patch_summaries(
 }
 
 fn compute_dir_diff(
+    programs: &ProgramTable,
     skill_name: &str,
     pristine: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
     vendored: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
@@ -164,6 +184,7 @@ fn compute_dir_diff(
     let a_rel = format!("a/{skill_name}");
     let b_rel = format!("b/{skill_name}");
     let output = run_git_raw(
+        programs,
         Some(tmp.path()),
         ["diff", "--no-index", "--", &a_rel, &b_rel],
         DEFAULT_GIT_TIMEOUT,

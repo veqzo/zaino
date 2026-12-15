@@ -81,9 +81,9 @@ impl SkillEntry {
         self.native_name.as_deref().unwrap_or(&self.name)
     }
 
-    /// Returns whether `agy` generation includes this skill despite `disable-model-invocation`.
-    pub fn agy_generate_included(&self) -> bool {
-        !self.disable_model_invocation || self.doc.routing.explicitly_includes_harness("agy")
+    /// Returns whether a skill allows implicit invocation or explicitly routes to this Harness.
+    pub fn allows_implicit_invocation(&self, harness: &str) -> bool {
+        !self.disable_model_invocation || self.doc.routing.explicitly_includes_harness(harness)
     }
 }
 
@@ -614,7 +614,8 @@ fn check_native_collisions(
     rules: &[RuleEntry],
     skills: &[SkillEntry],
 ) -> Result<(), StoreLoadError> {
-    for harness in ["claude", "agy"] {
+    // Match the native collision rules for the two settings formats this Store version supports.
+    for (harness, needs_implicit_invocation) in [("claude", false), ("agy", true)] {
         check_group_collisions(
             harness,
             rules
@@ -634,7 +635,7 @@ fn check_native_collisions(
                 .iter()
                 .filter(|skill| {
                     skill.doc.routing.matches_harness(harness)
-                        && (harness != "agy" || skill.agy_generate_included())
+                        && (!needs_implicit_invocation || skill.allows_implicit_invocation(harness))
                 })
                 .map(|skill| {
                     (

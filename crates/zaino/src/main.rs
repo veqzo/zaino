@@ -52,7 +52,10 @@ fn main() -> anyhow::Result<()> {
             cx.spawn(async move |cx| {
                 let open_result = cx
                     .open_window(options, move |_, cx| {
-                        cx.new(|cx| ZainoShell::new(Arc::clone(&rt), fonts.clone(), cx))
+                        let shell =
+                            cx.new(|cx| ZainoShell::new(Arc::clone(&rt), fonts.clone(), cx));
+                        ZainoShell::register_quit(&shell, cx);
+                        shell
                     })
                     .await;
                 if let Err(err) = open_result {

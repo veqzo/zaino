@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,9 +18,12 @@ use crate::generate::atomic_write::write_bytes_atomic;
 use crate::git::ChildGuard;
 use crate::paths::{DaemonPaths, create_private_dir_all};
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const CACHE_FILE_NAME: &str = "mcp-schema-cache.json";
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const TOTAL_PROBE_BUDGET: Duration = Duration::from_secs(10);
+const CACHE_MAX_AGE: Duration = Duration::from_hours(24 * 30);
+const CACHE_MAX_ENTRIES: usize = 512;
 const ENV_ALLOWLIST: [&str; 7] = [
     "PATH",
     "HOME",
@@ -85,7 +88,7 @@ impl fmt::Debug for McpProbeTarget {
 
 impl McpProbeTarget {
     /// Computes a deterministic SHA-256 hash of this target's configuration for cache keying.
-    pub(crate) fn config_hash(&self) -> String {
+    fn config_hash(&self, salt: &[u8; 32]) -> Result<String, String> {
         let value = match self {
             Self::Stdio { command, args, env } => json!({
                 "transport": "stdio",
@@ -104,7 +107,8 @@ impl McpProbeTarget {
                 "headers": headers,
             }),
         };
-        canonical_json_hash(&value).unwrap_or_default()
+        canonical_json_hash(&json!([salt, value]))
+            .map_err(|err| format!("failed to hash MCP configuration: {err}"))
     }
 }
 
@@ -113,6 +117,16 @@ pub trait McpProber {
     /// Probes `tools/list` for `name` and returns estimated schema tokens (`chars / 4`),
     /// or a concise unreachable hint on failure.
     fn probe_tools_list(&self, name: &str, target: &McpProbeTarget) -> Result<usize, String>;
+
+    /// Runs a probe with at most the supplied time. Probers that launch I/O must enforce it.
+    fn probe_tools_list_with_timeout(
+        &self,
+        name: &str,
+        target: &McpProbeTarget,
+        _timeout: Duration,
+    ) -> Result<usize, String> {
+        self.probe_tools_list(name, target)
+    }
 }
 
 /// Default production [`McpProber`] that probes local stdio MCP servers with an explicit timeout.
@@ -123,18 +137,36 @@ impl McpProber for LiveMcpProber {
     fn probe_tools_list(&self, name: &str, target: &McpProbeTarget) -> Result<usize, String> {
         RequestMcpProber(None).probe_tools_list(name, target)
     }
+
+    fn probe_tools_list_with_timeout(
+        &self,
+        name: &str,
+        target: &McpProbeTarget,
+        timeout: Duration,
+    ) -> Result<usize, String> {
+        RequestMcpProber(None).probe_tools_list_with_timeout(name, target, timeout)
+    }
 }
 
 pub(crate) struct RequestMcpProber<'a>(pub(crate) Option<&'a CancellationToken>);
 
 impl McpProber for RequestMcpProber<'_> {
-    fn probe_tools_list(&self, _name: &str, target: &McpProbeTarget) -> Result<usize, String> {
+    fn probe_tools_list(&self, name: &str, target: &McpProbeTarget) -> Result<usize, String> {
+        self.probe_tools_list_with_timeout(name, target, DEFAULT_PROBE_TIMEOUT)
+    }
+
+    fn probe_tools_list_with_timeout(
+        &self,
+        _name: &str,
+        target: &McpProbeTarget,
+        timeout: Duration,
+    ) -> Result<usize, String> {
         match target {
             McpProbeTarget::Stdio { command, args, env } => probe_stdio_tools_list_with_limits(
                 command,
                 args,
                 env,
-                DEFAULT_PROBE_TIMEOUT,
+                timeout.min(DEFAULT_PROBE_TIMEOUT),
                 (DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_LINE_BYTES),
                 self.0,
             ),
@@ -156,6 +188,7 @@ fn probe_stdio_tools_list_with_limits(
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return Err("MCP probe cancelled".to_owned());
     }
+    let deadline = Instant::now() + timeout;
     let mut cmd = Command::new(command);
     cmd.args(args)
         .env_clear()
@@ -215,7 +248,6 @@ fn probe_stdio_tools_list_with_limits(
         .map_err(|err| format!("failed flushing MCP stdin: {err}"))?;
     drop(stdin);
 
-    let deadline = Instant::now() + timeout;
     let (line_tx, line_rx) = mpsc::channel::<Result<String, String>>();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
@@ -323,24 +355,30 @@ fn timeout_error(timeout: Duration) -> String {
 }
 
 /// Cached MCP `tools/list` schema token entry stored outside `~/.zaino`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct CachedMcpSchema {
-    pub(crate) config_hash: String,
-    pub(crate) approx_tokens: usize,
+#[derive(Serialize, Deserialize)]
+struct CachedMcpSchema {
+    config_hash: String,
+    approx_tokens: usize,
+    probed_at: u64,
 }
 
 /// Machine-local MCP schema token cache (`mcp-schema-cache.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct McpSchemaCache {
-    pub(crate) version: u32,
-    pub(crate) servers: BTreeMap<String, CachedMcpSchema>,
+    version: u32,
+    salt: Option<[u8; 32]>,
+    servers: BTreeMap<String, CachedMcpSchema>,
+    #[serde(skip)]
+    probe_deadline: Option<Instant>,
 }
 
 impl Default for McpSchemaCache {
     fn default() -> Self {
         Self {
             version: CACHE_VERSION,
+            salt: None,
             servers: BTreeMap::new(),
+            probe_deadline: None,
         }
     }
 }
@@ -350,19 +388,31 @@ impl McpSchemaCache {
         paths.data_dir().join(CACHE_FILE_NAME)
     }
 
-    pub(crate) fn load(paths: &DaemonPaths) -> Self {
+    pub(crate) fn load(paths: &DaemonPaths) -> (Self, bool) {
         let path = Self::path(paths);
         let raw = match std::fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Self::default(),
+            Err(err) if err.kind() == ErrorKind::NotFound => return (Self::default(), false),
             Err(err) => {
                 tracing::debug!(?err, path = %path.display(), "failed to read MCP schema cache");
-                return Self::default();
+                return (Self::default(), false);
             }
         };
         match serde_json::from_str::<Self>(&raw) {
-            Ok(cache) if cache.version == CACHE_VERSION => cache,
-            Ok(_) | Err(_) => Self::default(),
+            Ok(mut cache) if cache.version == CACHE_VERSION => {
+                let old_len = cache.servers.len();
+                let now = unix_seconds();
+                cache.servers.retain(|_, entry| {
+                    cache.salt.is_some()
+                        && entry.probed_at <= now
+                        && now - entry.probed_at < CACHE_MAX_AGE.as_secs()
+                });
+                cache.trim();
+                let changed = cache.servers.len() != old_len;
+                (cache, changed)
+            }
+            // Replace old caches even when this request does not probe any servers.
+            Ok(_) | Err(_) => (Self::default(), true),
         }
     }
 
@@ -383,23 +433,269 @@ impl McpSchemaCache {
         prober: &dyn McpProber,
         dirty: &mut bool,
     ) -> Result<usize, String> {
-        let config_hash = target.config_hash();
+        let salt = if let Some(salt) = self.salt {
+            salt
+        } else {
+            let mut salt = [0; 32];
+            getrandom::fill(&mut salt).map_err(|err| format!("failed to salt MCP cache: {err}"))?;
+            self.salt = Some(salt);
+            salt
+        };
+        let config_hash = target.config_hash(&salt)?;
         if let Some(entry) = self.servers.get(cache_key)
             && entry.config_hash == config_hash
         {
             return Ok(entry.approx_tokens);
         }
+        *dirty |= self.servers.remove(cache_key).is_some();
 
-        let tokens = prober.probe_tools_list(server_name, target)?;
+        let now = Instant::now();
+        let deadline = *self.probe_deadline.get_or_insert(now + TOTAL_PROBE_BUDGET);
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err("MCP probe time budget exhausted".to_owned());
+        }
+        let tokens = prober.probe_tools_list_with_timeout(server_name, target, remaining)?;
         self.servers.insert(
             cache_key.to_owned(),
             CachedMcpSchema {
                 config_hash,
                 approx_tokens: tokens,
+                probed_at: unix_seconds(),
             },
         );
+        self.trim();
         *dirty = true;
         Ok(tokens)
+    }
+
+    fn trim(&mut self) {
+        let excess = self.servers.len().saturating_sub(CACHE_MAX_ENTRIES);
+        if excess > 0 {
+            let mut oldest: Vec<_> = self
+                .servers
+                .iter()
+                .map(|(key, entry)| (entry.probed_at, key.clone()))
+                .collect();
+            oldest.sort_unstable();
+            for (_, key) in oldest.into_iter().take(excess) {
+                self.servers.remove(&key);
+            }
+        }
+    }
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Parses a `mcpServers.<name>` JSON object into [`McpProbeTarget`].
+pub(crate) fn probe_target_from_json(val: &Value) -> Option<McpProbeTarget> {
+    let obj = val.as_object()?;
+    if let Some(command) = obj.get("command").and_then(Value::as_str) {
+        let args = obj
+            .get("args")
+            .and_then(Value::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+        let env = obj
+            .get("env")
+            .and_then(Value::as_object)
+            .map_or_default(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect()
+            });
+        return Some(McpProbeTarget::Stdio {
+            command: command.to_owned(),
+            args,
+            env,
+        });
+    }
+    if let Some(url) = obj.get("url").and_then(Value::as_str) {
+        let headers = obj
+            .get("headers")
+            .and_then(Value::as_object)
+            .map_or_default(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect()
+            });
+        let is_sse = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("sse"));
+        return Some(if is_sse {
+            McpProbeTarget::Sse {
+                url: url.to_owned(),
+                headers,
+            }
+        } else {
+            McpProbeTarget::Http {
+                url: url.to_owned(),
+                headers,
+            }
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::paths::PathOverrides;
+
+    #[derive(Default)]
+    struct Probe(Cell<Option<Duration>>);
+
+    impl McpProber for Probe {
+        fn probe_tools_list(&self, _: &str, _: &McpProbeTarget) -> Result<usize, String> {
+            Err("probe called without a deadline".to_owned())
+        }
+
+        fn probe_tools_list_with_timeout(
+            &self,
+            _: &str,
+            _: &McpProbeTarget,
+            timeout: Duration,
+        ) -> Result<usize, String> {
+            self.0.set(Some(timeout));
+            Ok(42)
+        }
+    }
+
+    fn paths(root: &std::path::Path) -> DaemonPaths {
+        DaemonPaths::resolve(&PathOverrides {
+            home_dir: Some(root.to_owned()),
+            store_dir: Some(root.join("store")),
+            config_dir: Some(root.join("config")),
+            data_dir: Some(root.join("data")),
+            ..PathOverrides::default()
+        })
+        .expect("temporary Daemon paths")
+    }
+
+    fn target() -> McpProbeTarget {
+        McpProbeTarget::Stdio {
+            command: "example".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::from([("API_KEY".to_owned(), "synthetic-secret".to_owned())]),
+        }
+    }
+
+    #[test]
+    fn cache_salt_differs_per_cache_and_survives_reload() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let first = paths(&tmp.path().join("first"));
+        let second = paths(&tmp.path().join("second"));
+        let mut hashes = Vec::new();
+        for paths in [&first, &second] {
+            let (mut cache, mut dirty) = McpSchemaCache::load(paths);
+            assert_eq!(
+                cache.lookup_or_probe("key", "example", &target(), &Probe::default(), &mut dirty),
+                Ok(42)
+            );
+            assert!(dirty);
+            cache.save(paths)?;
+            let bytes = std::fs::read_to_string(McpSchemaCache::path(paths))?;
+            assert!(!bytes.contains("synthetic-secret"));
+            let (mut reloaded, mut dirty) = McpSchemaCache::load(paths);
+            let probe = Probe::default();
+            assert_eq!(
+                reloaded.lookup_or_probe("key", "example", &target(), &probe, &mut dirty),
+                Ok(42)
+            );
+            assert!(!dirty);
+            assert!(probe.0.get().is_none());
+            hashes.push(reloaded.servers["key"].config_hash.clone());
+        }
+        assert_ne!(hashes[0], hashes[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn probe_budget_clamps_cache_misses_and_preserves_hits() {
+        let remaining = Duration::from_secs(2);
+        let mut cache = McpSchemaCache {
+            probe_deadline: Some(Instant::now() + remaining),
+            ..McpSchemaCache::default()
+        };
+        let mut dirty = false;
+        let probe = Probe::default();
+        assert_eq!(
+            cache.lookup_or_probe("first", "example", &target(), &probe, &mut dirty),
+            Ok(42)
+        );
+        assert!(
+            probe
+                .0
+                .get()
+                .is_some_and(|timeout| !timeout.is_zero() && timeout <= remaining)
+        );
+        cache.probe_deadline = Some(Instant::now());
+        probe.0.set(None);
+        assert_eq!(
+            cache.lookup_or_probe("first", "example", &target(), &probe, &mut dirty),
+            Ok(42)
+        );
+        assert_eq!(
+            cache.lookup_or_probe("second", "example", &target(), &probe, &mut dirty),
+            Err("MCP probe time budget exhausted".to_owned())
+        );
+        assert!(probe.0.get().is_none());
+    }
+
+    #[test]
+    fn cache_discards_old_format_and_prunes_expired_and_excess_entries() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = paths(tmp.path());
+        std::fs::create_dir_all(paths.data_dir())?;
+        std::fs::write(
+            McpSchemaCache::path(&paths),
+            r#"{"version":1,"servers":{"old":{"config_hash":"unsalted","approx_tokens":42}}}"#,
+        )?;
+        let (mut cache, dirty) = McpSchemaCache::load(&paths);
+        assert!(dirty);
+        assert!(cache.servers.is_empty());
+        cache.salt = Some([42; 32]);
+        let now = unix_seconds();
+        for index in 0..=CACHE_MAX_ENTRIES {
+            cache.servers.insert(
+                index.to_string(),
+                CachedMcpSchema {
+                    config_hash: "test".to_owned(),
+                    approx_tokens: 42,
+                    probed_at: now - u64::from(index == 0),
+                },
+            );
+        }
+        cache.servers.insert(
+            "expired".to_owned(),
+            CachedMcpSchema {
+                config_hash: "test".to_owned(),
+                approx_tokens: 42,
+                probed_at: now - CACHE_MAX_AGE.as_secs(),
+            },
+        );
+        cache.save(&paths)?;
+        let (cache, dirty) = McpSchemaCache::load(&paths);
+        assert!(dirty);
+        assert_eq!(cache.servers.len(), CACHE_MAX_ENTRIES);
+        assert!(!cache.servers.contains_key("expired"));
+        assert!(!cache.servers.contains_key("0"));
+        cache.save(&paths)?;
+        assert!(!McpSchemaCache::load(&paths).1);
+        Ok(())
     }
 }
 
@@ -550,60 +846,4 @@ mod tests {
             started.elapsed()
         );
     }
-}
-
-/// Parses a `mcpServers.<name>` JSON object (from `.mcp.json` or `~/.claude.json`) into [`McpProbeTarget`].
-pub(crate) fn probe_target_from_json(val: &Value) -> Option<McpProbeTarget> {
-    let obj = val.as_object()?;
-    if let Some(command) = obj.get("command").and_then(Value::as_str) {
-        let args = obj
-            .get("args")
-            .and_then(Value::as_array)
-            .map_or_default(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            });
-        let env = obj
-            .get("env")
-            .and_then(Value::as_object)
-            .map_or_default(|map| {
-                map.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-                    .collect()
-            });
-        return Some(McpProbeTarget::Stdio {
-            command: command.to_owned(),
-            args,
-            env,
-        });
-    }
-    if let Some(url) = obj.get("url").and_then(Value::as_str) {
-        let headers = obj
-            .get("headers")
-            .and_then(Value::as_object)
-            .map_or_default(|map| {
-                map.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-                    .collect()
-            });
-        let is_sse = obj
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("sse"));
-        return Some(if is_sse {
-            McpProbeTarget::Sse {
-                url: url.to_owned(),
-                headers,
-            }
-        } else {
-            McpProbeTarget::Http {
-                url: url.to_owned(),
-                headers,
-            }
-        });
-    }
-    None
 }

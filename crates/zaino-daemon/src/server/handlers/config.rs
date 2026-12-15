@@ -6,22 +6,27 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use zaino_config::{StoreSnapshot, estimate_tokens, load_store, sha256_hex};
-use zaino_harness::{FilePermissions, Harness, NativeTargetKind, classify_native_path};
+use zaino_harness::{
+    FilePermissions, Harness, NativeTarget, NativeTargetKind, classify_native_path,
+};
 use zaino_protocol::{
-    ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind, ConfigImportFileParams,
-    ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
-    ConfigRegenerateParams, ConfigRegenerateResult, JsonRpcError, StoreEntrySummary,
-    StoreRelativePath,
+    ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams, ConfigCategoryKind,
+    ConfigImportFileParams, ConfigImportFileResult, ConfigListParams, ConfigListResult,
+    ConfigReadParams, ConfigReadResult, ConfigRegenerateParams, ConfigRegenerateResult,
+    JsonRpcError, StoreEntrySummary, StoreRelativePath,
 };
 
 use crate::drift::{
-    DriftedStoreTarget, drifted_store_targets, one_to_one_store_path, record_adopted_path,
+    DriftedStoreTarget, adopt_manifest_slot, drifted_store_targets, one_to_one_store_path,
+    record_adopted_path,
 };
 use crate::generate::{GenerateOptions, load_manifest, run_generate_with_options};
 use crate::identity::resolve_machine_role;
 use crate::import::{
-    ImportReport, ImportSource, MAX_STORE_FILE_BYTES, NonInteractiveSecretPrompter, OverwriteMode,
+    ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, NonInteractiveSecretPrompter,
+    OverwriteMode, adopt_into_source, adopt_native_root, check_native_target,
     import_path_with_source_and_machine, is_store_link, read_bounded_bytes, refuse_store_symlinks,
     remove_store_file, resolve_adopt_machine, write_store_file,
 };
@@ -67,6 +72,7 @@ fn store_entry(
         drifted: native_path.is_some(),
         native_path,
         one_to_one: target.is_some_and(|target| target.one_to_one),
+        adopt_into_source: target.is_some_and(|target| target.adopt_into_source),
         path,
         category,
         name,
@@ -273,6 +279,50 @@ pub(super) async fn handle_config_adopt(
     }
 }
 
+pub(super) async fn handle_config_adopt_into_source(
+    state: &ServerState,
+    params: Option<Value>,
+    cancellation: CancellationToken,
+) -> Result<Value, JsonRpcError> {
+    let parsed: ConfigAdoptParams = parse_required_params(params)?;
+    let native = PathBuf::from(parsed.source_path);
+    if !native.is_absolute() {
+        return Err(JsonRpcError::invalid_params(
+            "source_path must be an absolute path",
+        ));
+    }
+    validate_store_rel_path(&parsed.store_path)?;
+    let guard = state.mutation_lock.clone().lock_owned().await;
+    let state = state.clone();
+    let result = run_blocking(move || {
+        let _guard = guard;
+        match adopt_into_source(
+            &state.paths,
+            &native,
+            Some(&parsed.store_path),
+            state.env_role.as_deref(),
+            || cancellation.is_cancelled(),
+        ) {
+            Ok((store_path, bytes_written)) => {
+                emit_config_changed(&state.notifications, vec![store_path.clone()], "adopt");
+                Ok(ConfigAdoptResult {
+                    store_path,
+                    bytes_written,
+                    skipped_secret_count: 0,
+                })
+            }
+            Err(error) => {
+                if let ImportError::IntoSourceManifest { store_path, .. } = &error {
+                    emit_config_changed(&state.notifications, vec![store_path.clone()], "adopt");
+                }
+                Err(import_error_to_jsonrpc(error))
+            }
+        }
+    })
+    .await?;
+    to_json(&result)
+}
+
 struct AdoptOutcome {
     bytes_written: usize,
     skipped_secret_count: usize,
@@ -305,14 +355,11 @@ fn adopt_into_store(
     source_path: &str,
     store_path: &str,
 ) -> Result<AdoptOutcome, AdoptionFailure> {
-    let (rel, recorded_hash) = validate_adopt_target(paths, source_path, store_path)?;
-    let source = std::fs::canonicalize(source_path).map_err(|err| {
-        JsonRpcError::domain_error(format!("failed to resolve source path: {err}"))
-    })?;
+    let (rel, recorded_hash, source) = validate_adopt_target(paths, source_path, store_path)?;
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.claude_paths();
-    let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
+    let native_paths = paths.native_override_paths();
+    let classified = classify_native_path(&canonical_home, &native_paths, &source);
     let source_bytes = read_import_source(&source)?;
     if sha256_hex(&source_bytes) == recorded_hash {
         return Err(JsonRpcError::invalid_params(
@@ -398,7 +445,7 @@ fn validate_adopt_target<'a>(
     paths: &DaemonPaths,
     source_path: &str,
     store_path: &'a str,
-) -> Result<(StoreRelativePath<'a>, String), JsonRpcError> {
+) -> Result<(StoreRelativePath<'a>, String, PathBuf), JsonRpcError> {
     let source = PathBuf::from(source_path);
     if !source.is_absolute() {
         return Err(JsonRpcError::invalid_params(
@@ -413,15 +460,22 @@ fn validate_adopt_target<'a>(
             "config.adopt requires a native target generated by Zaino",
         ));
     };
-    let Some((_, entry)) = manifest
-        .entries
-        .iter()
-        .find(|(tracked, _)| paths_lexically_equal(tracked, &source))
-    else {
+    let Some((tracked, entry)) = adopt_manifest_slot(&manifest, &source) else {
         return Err(JsonRpcError::invalid_params(
             "config.adopt requires a native target generated by Zaino",
         ));
     };
+    if entry.is_partial_json() || entry.sources.len() != 1 {
+        return Err(JsonRpcError::invalid_params(
+            "config.adopt is only available for 1:1 Store files",
+        ));
+    }
+    let harness = Harness::ALL
+        .into_iter()
+        .find(|harness| harness.as_str() == entry.harness)
+        .ok_or_else(|| JsonRpcError::domain_error("the manifest names an unknown Harness"))?;
+    let source = check_native_target(&adopt_native_root(paths, harness), tracked)
+        .map_err(import_error_to_jsonrpc)?;
     let expected = one_to_one_store_path(paths, &source, entry)
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     let Some(expected) = expected else {
@@ -434,7 +488,7 @@ fn validate_adopt_target<'a>(
             "store_path does not match the native target",
         ));
     }
-    Ok((rel, entry.content_hash.clone()))
+    Ok((rel, entry.content_hash.clone(), source))
 }
 
 pub(super) async fn handle_config_import_file(
@@ -526,7 +580,7 @@ fn preview_import(
     paths: &DaemonPaths,
     source: &Path,
     source_bytes: Vec<u8>,
-    classified: Option<&NativeTargetKind>,
+    classified: Option<&NativeTarget>,
     tracked_sources: Option<&[String]>,
     tolerate_oversized: bool,
 ) -> Result<ImportPreview, JsonRpcError> {
@@ -538,7 +592,7 @@ fn preview_import(
         store_dir: Some(dir.path().join("store")),
         config_dir: Some(dir.path().join("config")),
         data_dir: Some(dir.path().join("data")),
-        claude_config_dir: paths.claude_config_dir_override().map(Path::to_path_buf),
+        native_config_dir: paths.native_config_dir_override().map(Path::to_path_buf),
     })
     .map_err(|err| {
         JsonRpcError::domain_error(format!("failed to prepare import preview: {err}"))
@@ -859,8 +913,8 @@ fn import_file_into_store(
     }
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.claude_paths();
-    let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
+    let native_paths = paths.native_override_paths();
+    let classified = classify_native_path(&canonical_home, &native_paths, &source);
 
     // Import into a throwaway copy of the relevant Store state first. This rejects unsupported
     // sources, reveals the daemon-chosen destinations, and detects differing existing files
@@ -1072,37 +1126,29 @@ fn import_file_into_store(
 fn preview_store_entries(
     paths: &DaemonPaths,
     source: &Path,
-    classified: Option<&NativeTargetKind>,
+    classified: Option<&NativeTarget>,
 ) -> Result<Vec<String>, JsonRpcError> {
     let mut entries = Vec::new();
-    match classified {
-        Some(
-            NativeTargetKind::ClaudeRootRule
-            | NativeTargetKind::ClaudeTopicRule { .. }
-            | NativeTargetKind::AgyRootRule
-            | NativeTargetKind::AgyTopicRule { .. },
-        )
-        | None => entries.push("rules".to_owned()),
-        Some(NativeTargetKind::ClaudeSkill { skill_name, .. }) => {
-            entries.push(format!("skills/{skill_name}"));
-            push_resolved_skill_dir(paths, source, Harness::Claude, skill_name, &mut entries)?;
+    let Some(target) = classified else {
+        return Ok(vec!["rules".to_owned()]);
+    };
+    match &target.kind {
+        NativeTargetKind::RootRule { .. } | NativeTargetKind::TopicRule { .. } => {
+            entries.push("rules".to_owned());
         }
-        Some(NativeTargetKind::AgySkill { skill_name, .. }) => {
+        NativeTargetKind::Skill { skill_name, .. } => {
             entries.push(format!("skills/{skill_name}"));
-            push_resolved_skill_dir(paths, source, Harness::Agy, skill_name, &mut entries)?;
+            push_resolved_skill_dir(paths, source, target.harness, skill_name, &mut entries)?;
         }
-        Some(NativeTargetKind::ClaudeCommand { .. }) => entries.push("commands".to_owned()),
-        Some(NativeTargetKind::ClaudeAgent { .. }) => entries.push("agents".to_owned()),
-        Some(NativeTargetKind::ClaudeMcpConfig | NativeTargetKind::AgyMcpConfig) => {
+        NativeTargetKind::RoutedMarkdown { store_dir, .. } => entries.push((*store_dir).to_owned()),
+        NativeTargetKind::McpConfig | NativeTargetKind::SharedMcpConfig => {
             entries.push("mcp".to_owned());
         }
-        Some(NativeTargetKind::ClaudeSettings) => {
-            for entry in ["policies", "hooks", "settings.toml"] {
-                entries.push(entry.to_owned());
-            }
+        NativeTargetKind::SettingsWithGuards => {
+            entries.extend(["policies", "hooks", "settings.toml"].map(str::to_owned));
         }
-        Some(NativeTargetKind::AgyHooks) => entries.push("hooks".to_owned()),
-        Some(NativeTargetKind::AgySettings) => entries.push("settings.toml".to_owned()),
+        NativeTargetKind::Hooks => entries.push("hooks".to_owned()),
+        NativeTargetKind::Settings => entries.push("settings.toml".to_owned()),
     }
     Ok(entries)
 }
@@ -1374,7 +1420,9 @@ fn reanchor_preview_error(
         | ImportError::Conditional(_)
         | ImportError::Manifest(_)
         | ImportError::Machine(_)
-        | ImportError::Drift(_)) => other,
+        | ImportError::Drift(_)
+        | ImportError::IntoSource(_)
+        | ImportError::IntoSourceManifest { .. }) => other,
     }
 }
 
@@ -1408,6 +1456,20 @@ fn overwrite_paths(entries: &[String]) -> Result<Vec<PathBuf>, JsonRpcError> {
 fn validate_store_rel_path(raw: &str) -> Result<StoreRelativePath<'_>, JsonRpcError> {
     StoreRelativePath::parse(raw)
         .ok_or_else(|| JsonRpcError::invalid_params("invalid Store-relative path"))
+}
+
+pub(super) async fn handle_config_approve(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: ConfigApproveParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let result = run_blocking(move || {
+        crate::generate::approval::approve(&paths, &parsed.ids, false)
+            .map_err(|error| JsonRpcError::domain_error(error.to_string()))
+    })
+    .await?;
+    to_json(&result)
 }
 
 pub(super) async fn handle_config_regenerate(
@@ -1477,6 +1539,7 @@ pub(super) async fn handle_config_regenerate(
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            pending_approvals: report.pending_approvals,
         })
     })
     .await?;
@@ -1495,399 +1558,5 @@ pub(super) async fn handle_config_regenerate(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        ImportReport, MAX_STORE_FILE_BYTES, PreviewBeforeState, changed_paths_from,
-        import_preview_fingerprint, preview_before_state, preview_import, promote_import_preview,
-        read_import_source, reanchor_preview_error,
-    };
-    use crate::{DaemonPaths, PathOverrides};
-    use zaino_harness::{FilePermissions, NativeTargetKind, classify_native_path};
-
-    #[test]
-    fn preview_promotion_commits_previewed_bytes_after_source_change() -> anyhow::Result<()> {
-        let tmp = tempfile::TempDir::new()?;
-        let home = tmp.path().join("home");
-        std::fs::create_dir_all(&home)?;
-        let paths = DaemonPaths::resolve(&PathOverrides {
-            home_dir: Some(home.clone()),
-            store_dir: Some(tmp.path().join("store")),
-            config_dir: Some(tmp.path().join("config")),
-            data_dir: Some(tmp.path().join("data")),
-            ..PathOverrides::default()
-        })?;
-        zaino_config::init_store(paths.store_root())?;
-        let store = paths.store_root().as_path();
-        let untouched = store.join("mcp/keep.toml");
-        std::fs::write(&untouched, "command = \"keep\"\n")?;
-
-        let source = home.join(".claude.json");
-        std::fs::write(
-            &source,
-            r#"{"mcpServers":{"from-preview":{"command":"preview-bin"}}}"#,
-        )?;
-        let canonical_home = std::fs::canonicalize(paths.home_dir())?;
-        let canonical_claude = paths.claude_paths();
-        let source = std::fs::canonicalize(&source)?;
-        let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
-        assert!(matches!(
-            classified,
-            Some(NativeTargetKind::ClaudeMcpConfig)
-        ));
-        let source_bytes =
-            read_import_source(&source).map_err(|err| anyhow::anyhow!(err.message))?;
-        let preview = preview_import(
-            &paths,
-            &source,
-            source_bytes,
-            classified.as_ref(),
-            None,
-            true,
-        )
-        .map_err(|err| anyhow::anyhow!(err.message))?;
-
-        std::fs::write(
-            &source,
-            r#"{"mcpServers":{"from-commit":{"command":"commit-bin"}}}"#,
-        )?;
-        promote_import_preview(
-            &paths,
-            &preview.paths,
-            &preview.report,
-            &source,
-            &preview.source_bytes,
-            None,
-        )
-        .map_err(|err| anyhow::anyhow!(err.error.message))?;
-
-        assert!(store.join("mcp/from-preview.toml").is_file());
-        assert!(!store.join("mcp/from-commit.toml").exists());
-        assert_eq!(std::fs::read_to_string(&untouched)?, "command = \"keep\"\n");
-        Ok(())
-    }
-
-    #[test]
-    fn import_source_rejects_files_over_max_store_file_bytes() -> anyhow::Result<()> {
-        let tmp = tempfile::TempDir::new()?;
-        let source = tmp.path().join("oversized.sh");
-        let oversized = usize::try_from(MAX_STORE_FILE_BYTES + 1)?;
-        std::fs::write(&source, vec![b'A'; oversized])?;
-        let source = std::fs::canonicalize(&source)?;
-        let error = read_import_source(&source)
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("oversized source must be rejected"))?;
-        assert!(
-            error.message.contains("exceeds maximum size"),
-            "error: {}",
-            error.message
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn oversized_existing_store_file_has_a_distinct_preview_state() -> anyhow::Result<()> {
-        let tmp = tempfile::TempDir::new()?;
-        let target = tmp.path().join("mcp/demo.toml");
-        std::fs::create_dir_all(target.parent().expect("target parent"))?;
-        let oversized = usize::try_from(MAX_STORE_FILE_BYTES + 1)?;
-        std::fs::write(&target, vec![b'A'; oversized])?;
-        let meta = std::fs::metadata(&target)?;
-        let existing = crate::import::read_bounded_bytes(&target, MAX_STORE_FILE_BYTES)?;
-        assert!(
-            existing.is_none(),
-            "fixture must exceed the Store file bound"
-        );
-
-        let oversized_state = preview_before_state(meta.len(), existing.as_deref());
-        assert_eq!(
-            oversized_state,
-            PreviewBeforeState::Oversized { len: meta.len() }
-        );
-        assert_ne!(oversized_state, PreviewBeforeState::Missing);
-
-        let source = tmp.path().join(".claude.json");
-        let written = zaino_config::sha256_hex(b"new-demo");
-        let missing_changes = std::collections::BTreeMap::from([(
-            "mcp/demo.toml".to_owned(),
-            (PreviewBeforeState::Missing, Some(written.clone())),
-        )]);
-        let oversized_changes = std::collections::BTreeMap::from([(
-            "mcp/demo.toml".to_owned(),
-            (oversized_state, Some(written)),
-        )]);
-        let missing_fingerprint = import_preview_fingerprint(&source, &missing_changes)
-            .map_err(|err| anyhow::anyhow!(err.message))?;
-        let oversized_fingerprint = import_preview_fingerprint(&source, &oversized_changes)
-            .map_err(|err| anyhow::anyhow!(err.message))?;
-        assert_ne!(
-            missing_fingerprint, oversized_fingerprint,
-            "missing and oversized destinations must not share a preview ID"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn reanchor_preview_error_maps_every_store_path() {
-        use crate::import::ImportError;
-        use std::path::PathBuf;
-
-        let preview = PathBuf::from("/tmp/preview/store");
-        let real = PathBuf::from("/home/user/.zaino");
-        let preview_file = preview.join("rules/a.md");
-        let real_file = real.join("rules/a.md");
-        let native = PathBuf::from("/home/user/.claude/rules/a.md");
-        let cases = vec![
-            ImportError::ReadDir {
-                path: preview_file.clone(),
-                source: std::io::Error::other("io"),
-            },
-            ImportError::ReadFile {
-                path: preview_file.clone(),
-                source: std::io::Error::other("io"),
-            },
-            ImportError::FileTooLarge {
-                path: preview_file.clone(),
-                max_bytes: 1,
-            },
-            ImportError::WriteFile {
-                path: preview_file.clone(),
-                source: std::io::Error::other("io"),
-            },
-            ImportError::CreateDir {
-                path: preview_file.clone(),
-                source: std::io::Error::other("io"),
-            },
-            ImportError::MissingSourceFile {
-                path: preview_file.clone(),
-            },
-            ImportError::UnsupportedSingleFile {
-                path: preview_file.clone(),
-            },
-            ImportError::UnclassifiedRootRule {
-                path: preview_file.clone(),
-            },
-            ImportError::SymlinkTarget {
-                path: preview_file.clone(),
-            },
-            ImportError::UnmappableAdopt {
-                native_path: native.clone(),
-                store_path: preview_file.clone(),
-                reason: "unmappable".to_owned(),
-            },
-        ];
-
-        for error in cases {
-            let message = reanchor_preview_error(error, &preview, &real).to_string();
-            assert!(
-                !message.contains(&preview.display().to_string()),
-                "preview path leaked to the client: {message}"
-            );
-            assert!(
-                message.contains(&real_file.display().to_string()),
-                "real Store path missing: {message}"
-            );
-        }
-    }
-
-    fn test_paths(root: &std::path::Path, name: &str) -> anyhow::Result<DaemonPaths> {
-        let base = root.join(name);
-        Ok(DaemonPaths::resolve(&PathOverrides {
-            home_dir: Some(base.join("home")),
-            store_dir: Some(base.join("store")),
-            config_dir: Some(base.join("config")),
-            data_dir: Some(base.join("data")),
-            ..PathOverrides::default()
-        })?)
-    }
-
-    #[test]
-    fn promotion_keeps_a_file_that_still_exists_in_the_preview_store() -> anyhow::Result<()> {
-        let tmp = tempfile::TempDir::new()?;
-        let real = test_paths(tmp.path(), "real")?;
-        let preview = test_paths(tmp.path(), "preview")?;
-        let real_target = real.store_root().as_path().join("mcp/overlap.toml");
-        let preview_target = preview.store_root().as_path().join("mcp/overlap.toml");
-        std::fs::create_dir_all(real_target.parent().expect("real parent"))?;
-        std::fs::create_dir_all(preview_target.parent().expect("preview parent"))?;
-        std::fs::write(&real_target, "old")?;
-        std::fs::write(&preview_target, "new")?;
-
-        let mut report = ImportReport::default();
-        report.imported_files.push(preview_target.clone());
-        report
-            .imported_permissions
-            .insert(preview_target.clone(), FilePermissions::Default);
-        report.removed_files.push(preview_target);
-        let source = tmp.path().join("source.json");
-        std::fs::write(&source, b"{}")?;
-        promote_import_preview(&real, &preview, &report, &source, b"{}", None)
-            .map_err(|err| anyhow::anyhow!(err.error.message))?;
-
-        assert_eq!(std::fs::read_to_string(&real_target)?, "new");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn promotion_refuses_a_symlink_at_the_second_target_before_writing() -> anyhow::Result<()> {
-        let tmp = tempfile::TempDir::new()?;
-        let real = test_paths(tmp.path(), "real")?;
-        let preview = test_paths(tmp.path(), "preview")?;
-        let real_first = real.store_root().as_path().join("mcp/first.toml");
-        let preview_first = preview.store_root().as_path().join("mcp/first.toml");
-        let preview_second = preview.store_root().as_path().join("mcp/second.toml");
-        std::fs::create_dir_all(real_first.parent().expect("real parent"))?;
-        std::fs::create_dir_all(preview_first.parent().expect("preview parent"))?;
-        std::fs::write(&preview_first, "first")?;
-        std::fs::write(&preview_second, "second")?;
-        let outside = tmp.path().join("outside.toml");
-        std::fs::write(&outside, "outside")?;
-        std::os::unix::fs::symlink(
-            &outside,
-            real.store_root().as_path().join("mcp/second.toml"),
-        )?;
-
-        let mut report = ImportReport::default();
-        for preview_file in [&preview_first, &preview_second] {
-            report.imported_files.push(preview_file.clone());
-            report
-                .imported_permissions
-                .insert(preview_file.clone(), FilePermissions::Default);
-        }
-        let source = tmp.path().join("source.json");
-        std::fs::write(&source, b"{}")?;
-        let failure = promote_import_preview(&real, &preview, &report, &source, b"{}", None)
-            .expect_err("second target is a symlink");
-
-        assert!(!real_first.exists(), "first target must not be written");
-        assert_eq!(std::fs::read_to_string(&outside)?, "outside");
-        assert_eq!(
-            failure.report.imported_files,
-            Vec::<std::path::PathBuf>::new()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn promotion_write_failure_lists_only_written_paths() -> anyhow::Result<()> {
-        let tmp = tempfile::TempDir::new()?;
-        let real = test_paths(tmp.path(), "real")?;
-        let preview = test_paths(tmp.path(), "preview")?;
-        let real_first = real.store_root().as_path().join("mcp/first.toml");
-        let preview_first = preview.store_root().as_path().join("mcp/first.toml");
-        let preview_second = preview.store_root().as_path().join("mcp/second.toml");
-        std::fs::create_dir_all(real_first.parent().expect("real parent"))?;
-        std::fs::create_dir_all(preview_first.parent().expect("preview parent"))?;
-        std::fs::write(&preview_first, "first")?;
-        std::fs::write(&preview_second, "second")?;
-        // The preview report is synthetic (built by hand below), so the directory at the
-        // second real target blocks the atomic rename for every user without touching a preview.
-        std::fs::create_dir(real.store_root().as_path().join("mcp/second.toml"))?;
-
-        let mut report = ImportReport::default();
-        for preview_file in [&preview_first, &preview_second] {
-            report.imported_files.push(preview_file.clone());
-            report
-                .imported_permissions
-                .insert(preview_file.clone(), FilePermissions::Default);
-        }
-        let source = tmp.path().join("source.json");
-        std::fs::write(&source, b"{}")?;
-        let failure = promote_import_preview(&real, &preview, &report, &source, b"{}", None)
-            .expect_err("second target is a directory");
-
-        assert_eq!(std::fs::read_to_string(&real_first)?, "first");
-        assert!(
-            failure.error.message.contains("mcp/second.toml"),
-            "error must name the failed target: {}",
-            failure.error.message
-        );
-        assert_eq!(failure.report.imported_files, vec![real_first]);
-        assert_eq!(
-            changed_paths_from(&real, &failure.report),
-            vec!["mcp/first.toml".to_owned()]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn promotion_returns_the_partial_report_after_a_later_read_fails() -> anyhow::Result<()> {
-        let tmp = tempfile::TempDir::new()?;
-        let real = test_paths(tmp.path(), "real")?;
-        let preview = test_paths(tmp.path(), "preview")?;
-        let real_first = real.store_root().as_path().join("mcp/first.toml");
-        let preview_first = preview.store_root().as_path().join("mcp/first.toml");
-        let preview_second = preview.store_root().as_path().join("mcp/second.toml");
-        std::fs::create_dir_all(real_first.parent().expect("real parent"))?;
-        std::fs::create_dir_all(preview_first.parent().expect("preview parent"))?;
-        std::fs::write(&preview_first, "first")?;
-
-        let mut report = ImportReport::default();
-        for preview_file in [&preview_first, &preview_second] {
-            report.imported_files.push(preview_file.clone());
-            report
-                .imported_permissions
-                .insert(preview_file.clone(), FilePermissions::Default);
-        }
-        let source = tmp.path().join("source.json");
-        std::fs::write(&source, b"{}")?;
-        let failure = promote_import_preview(&real, &preview, &report, &source, b"{}", None)
-            .expect_err("second preview file is missing");
-
-        assert!(real_first.is_file());
-        assert!(failure.report.imported_files.contains(&real_first));
-        Ok(())
-    }
-
-    #[test]
-    fn preview_preserves_claude_config_dir_when_equal_to_home_dot_claude() -> anyhow::Result<()> {
-        let tmp = tempfile::TempDir::new()?;
-        let home = tmp.path().join("home");
-        let cc = home.join(".claude");
-        std::fs::create_dir_all(&cc)?;
-        let paths = DaemonPaths::resolve(&PathOverrides {
-            home_dir: Some(home),
-            store_dir: Some(tmp.path().join("store")),
-            config_dir: Some(tmp.path().join("config")),
-            data_dir: Some(tmp.path().join("data")),
-            claude_config_dir: Some(cc.clone()),
-        })?;
-        zaino_config::init_store(paths.store_root())?;
-
-        let source = cc.join(".claude.json");
-        std::fs::write(
-            &source,
-            r#"{"mcpServers":{"vps-mcp":{"command":"vps-bin"}}}"#,
-        )?;
-        let source = std::fs::canonicalize(&source)?;
-        let canonical_home = std::fs::canonicalize(paths.home_dir())?;
-        let classified = classify_native_path(&canonical_home, &paths.claude_paths(), &source);
-        assert!(matches!(
-            classified,
-            Some(NativeTargetKind::ClaudeMcpConfig)
-        ));
-
-        let source_bytes =
-            read_import_source(&source).map_err(|err| anyhow::anyhow!(err.message))?;
-        let preview = preview_import(
-            &paths,
-            &source,
-            source_bytes,
-            classified.as_ref(),
-            None,
-            true,
-        )
-        .map_err(|err| anyhow::anyhow!(err.message))?;
-        assert!(
-            preview
-                .paths
-                .store_root()
-                .as_path()
-                .join("mcp/vps-mcp.toml")
-                .is_file(),
-            "expected mcp/vps-mcp.toml in preview store, got imported_files: {:?}",
-            preview.report.imported_files
-        );
-        Ok(())
-    }
-}
+#[path = "../../../tests/unit/config_handler.rs"]
+mod tests;

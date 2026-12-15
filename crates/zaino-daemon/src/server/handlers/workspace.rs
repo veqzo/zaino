@@ -11,9 +11,10 @@ pub(super) async fn handle_workspace_add(
 ) -> Result<Value, JsonRpcError> {
     let parsed: WorkspaceAddParams = parse_required_params(params)?;
     let workspaces = state.workspaces.clone();
+    let programs = state.paths.programs().clone();
     let workspace = run_blocking(move || {
         workspaces
-            .add(&parsed.path)
+            .add(&programs, &parsed.path)
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))
     })
     .await?;

@@ -1,5 +1,6 @@
 //! Agent config Effective mode view (`DESIGN.md` §14).
 
+use crate::ui::KeyboardControl as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,15 +15,15 @@ use zaino_protocol::{
     HarnessKind, ImportFileErrorData,
 };
 
-use crate::assets::{FontFamilies, IconName};
+use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
 use crate::editor;
 use crate::model::RoleChoice;
 use crate::model::agent_config::LoadStatus;
 use crate::model::effective::{
     BAR_SEGMENTS, BarCategory, EffectiveModel, EffectiveState, ImportConfirmationKind, RowAction,
-    SourceKind, bar_category, category_color, harness_label, row_action, source_kind,
-    suggestion_origin_label, token_hint, token_label,
+    SourceKind, bar_category, category_color, row_action, source_kind, suggestion_origin_label,
+    token_hint, token_label,
 };
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, layout};
@@ -30,11 +31,10 @@ use crate::ui::segmented::{
     SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, StackedBar, highlight_overlay,
     segment_fractions,
 };
-use crate::ui::text_input::{
-    field_content, focus_field, select_all, take_selection, text_from_key_down,
-};
+use crate::ui::text_input::text_field;
 
-const HARNESS_WIDTHS: [f32; 2] = [104.0, 68.0];
+// Keep one width per HarnessKind::ALL entry, in the same display order.
+const HARNESS_WIDTHS: [f32; HarnessKind::ALL.len()] = [104.0, 68.0];
 
 /// Events sent from the Effective mode view to the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +78,7 @@ impl EffectiveConfigView {
             model: EffectiveModel::new(),
             client: None,
             notify_client: None,
-            dir_focus: cx.focus_handle(),
+            dir_focus: cx.focus_handle().tab_stop(true),
             role_open: false,
             editor_template: String::new(),
             count_tween: Tween::settled(0.0, Duration::from_millis(260), reduce_motion),
@@ -408,23 +408,7 @@ impl EffectiveConfigView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if select_all(&event.keystroke, &self.dir_focus, window, cx) {
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        let key = event.keystroke.key.as_str();
-        if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
-            && !event.keystroke.modifiers.alt
-            && key == "v"
-        {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.insert_directory_text(&text, cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
-        match key {
+        match event.keystroke.key.as_str() {
             "down" => {
                 if self.model.suggestions_open() {
                     self.model.move_suggestion(1);
@@ -460,43 +444,16 @@ impl EffectiveConfigView {
                 } else if self.model.suggestions_open() {
                     self.model.close_suggestions();
                 } else {
-                    take_selection(&self.dir_focus, cx);
                     window.blur(cx);
                 }
                 cx.stop_propagation();
                 cx.notify();
             }
-            "backspace" => {
-                let mut dir = self.model.dir().to_owned();
-                if take_selection(&self.dir_focus, cx) {
-                    dir.clear();
-                } else {
-                    dir.pop();
-                }
-                self.model.set_dir(dir);
-                self.model.open_suggestions();
-                cx.stop_propagation();
-                cx.notify();
-            }
-            _ => {
-                if let Some(text) = text_from_key_down(&event.keystroke) {
-                    self.insert_directory_text(text, cx);
-                    cx.stop_propagation();
-                }
-            }
+            _ => {}
         }
     }
 
-    fn insert_directory_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
-        if text.is_empty() {
-            return;
-        }
-        let dir = if take_selection(&self.dir_focus, cx) {
-            text
-        } else {
-            format!("{}{}", self.model.dir(), text)
-        };
+    fn set_directory_text(&mut self, dir: String, cx: &mut Context<Self>) {
         self.model.set_dir(dir);
         self.model.open_suggestions();
         cx.notify();
@@ -536,16 +493,7 @@ impl EffectiveConfigView {
     }
 
     fn render_directory_field(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let focused = self.dir_focus.is_focused(window);
-        let input = field_content(
-            self.model.dir(),
-            "Pick a directory…",
-            &self.dir_focus,
-            window,
-            cx,
-            cx.listener(|view, text: &str, _, cx| view.insert_directory_text(text, cx)),
-        );
-        div()
+        let input = div()
             .id("effective-directory")
             .track_focus(&self.dir_focus)
             .flex_1()
@@ -556,23 +504,26 @@ impl EffectiveConfigView {
             .items_center()
             .rounded(px(9.0))
             .border_1()
-            .border_color(if focused {
-                colors::ACCENT.to_hsla()
-            } else {
-                colors::BORDER.to_hsla()
-            })
+            .border_color(colors::BORDER.to_hsla())
             .bg(colors::BG_INPUT.to_hsla())
             .font_family(self.fonts.mono.clone())
             .text_size(px(12.0))
             .cursor_text()
-            .on_click(cx.listener(|view, event, window, cx| {
-                focus_field(event, &view.dir_focus, window, cx);
+            .on_click(cx.listener(|view, _, _, cx| {
                 view.model.open_suggestions();
                 cx.notify();
             }))
-            .on_key_down(cx.listener(Self::handle_dir_key_down))
-            .child(input)
-            .into_any_element()
+            .on_key_down(cx.listener(Self::handle_dir_key_down));
+        text_field(
+            input,
+            self.model.dir(),
+            "Pick a directory…",
+            &self.dir_focus,
+            window,
+            cx,
+            cx.listener(|view, text: &str, _, cx| view.set_directory_text(text.to_owned(), cx)),
+        )
+        .into_any_element()
     }
 
     fn render_suggestions(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -618,6 +569,7 @@ impl EffectiveConfigView {
                         colors::TRANSPARENT.to_hsla()
                     })
                     .cursor_pointer()
+                    .keyboard_control()
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.model.set_dir(path.clone());
                         view.model.close_suggestions();
@@ -648,53 +600,47 @@ impl EffectiveConfigView {
 
     fn render_harness_control(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
         let selected = self.model.harness();
-        let selected_index = usize::from(selected == HarnessKind::Agy);
+        let selected_index = HarnessKind::ALL
+            .iter()
+            .position(|&harness| harness == selected)
+            .unwrap_or_default();
         self.harness_highlight
             .retarget_at(&HARNESS_WIDTHS, selected_index, now);
         let highlight = self.harness_highlight.span_at(now);
 
         let mut cells = Vec::with_capacity(HARNESS_WIDTHS.len());
-        for (index, harness) in [HarnessKind::Claude, HarnessKind::Agy]
-            .into_iter()
-            .enumerate()
-        {
+        for (harness, width) in HarnessKind::ALL.into_iter().zip(HARNESS_WIDTHS) {
             let active = selected == harness;
-            let mut cell = div()
-                .id(if harness == HarnessKind::Claude {
-                    "effective-harness-claude"
-                } else {
-                    "effective-harness-agy"
-                })
-                .w(px(HARNESS_WIDTHS[index]))
-                .h(px(SEGMENT_HEIGHT))
-                .flex_shrink_0()
-                .rounded(px(SEGMENT_RADIUS))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .whitespace_nowrap()
-                .text_size(px(11.0))
-                .text_color(if active {
-                    colors::TEXT.to_hsla()
-                } else {
-                    colors::TEXT_3.to_hsla()
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.select_harness(harness, cx);
-                }))
-                .child(
-                    svg()
-                        .path(harness_icon(harness).asset_path())
-                        .size(px(14.0))
-                        .text_color(if harness == HarnessKind::Claude {
-                            colors::HARNESS_CLAUDE.to_hsla()
-                        } else {
-                            colors::HARNESS_AGY.to_hsla()
-                        }),
-                )
-                .child(harness_label(harness));
+            let mut cell =
+                div()
+                    .id(SharedString::from(format!(
+                        "effective-harness-{}",
+                        harness.as_str()
+                    )))
+                    .w(px(width))
+                    .h(px(SEGMENT_HEIGHT))
+                    .flex_shrink_0()
+                    .rounded(px(SEGMENT_RADIUS))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .whitespace_nowrap()
+                    .text_size(px(11.0))
+                    .text_color(if active {
+                        colors::TEXT.to_hsla()
+                    } else {
+                        colors::TEXT_3.to_hsla()
+                    })
+                    .cursor_pointer()
+                    .keyboard_control()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.select_harness(harness, cx);
+                    }))
+                    .child(svg().path(harness.icon_path()).size(px(14.0)).text_color(
+                        crate::theme::ColorToken::opaque(harness.identity_rgb()).to_hsla(),
+                    ))
+                    .child(harness.display_name());
             if !active {
                 cell = cell.hover(|style| style.bg(colors::BG_HOVER.to_hsla()));
             }
@@ -741,6 +687,7 @@ impl EffectiveConfigView {
                 .text_color(colors::TEXT_2.to_hsla())
                 .cursor_pointer()
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .keyboard_control()
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.role_open = !view.role_open;
                     cx.notify();
@@ -903,6 +850,7 @@ impl EffectiveConfigView {
                         .gap(px(8.0))
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .keyboard_control()
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.model.set_dir(path.clone());
                             view.compute(cx);
@@ -1029,6 +977,7 @@ impl EffectiveConfigView {
                     .text_color(colors::PRIMARY_FG.to_hsla())
                     .cursor_pointer()
                     .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                    .keyboard_control()
                     .on_click(cx.listener(|view, _, _, cx| view.confirm_overwrite_import(cx)))
                     .child(action),
             )
@@ -1042,6 +991,7 @@ impl EffectiveConfigView {
                     .text_color(colors::TEXT_3.to_hsla())
                     .cursor_pointer()
                     .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                    .keyboard_control()
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.model.cancel_pending_import();
                         cx.notify();
@@ -1183,7 +1133,7 @@ impl EffectiveConfigView {
         if let Some(action) = action.clone()
             && matches!(&action, RowAction::OpenInFiles { .. })
         {
-            row_element = row_element.cursor_pointer().on_click(
+            row_element = row_element.cursor_pointer().keyboard_control().on_click(
                 cx.listener(move |view, _, _, cx| view.on_row_action(action.clone(), cx)),
             );
         }
@@ -1257,6 +1207,7 @@ impl EffectiveConfigView {
                         .group_hover(group_name.clone(), |style| style.opacity(1.0))
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_SELECTED.to_hsla()))
+                        .keyboard_control()
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.on_row_action(action.clone(), cx);
                         }));
@@ -1357,13 +1308,6 @@ impl Render for EffectiveConfigView {
     }
 }
 
-fn harness_icon(harness: HarnessKind) -> IconName {
-    match harness {
-        HarnessKind::Claude => IconName::Claude,
-        HarnessKind::Agy => IconName::Agy,
-    }
-}
-
 fn import_confirmation(
     error: &DaemonClientError,
 ) -> Option<(ImportConfirmationKind, Vec<String>, String)> {
@@ -1425,6 +1369,7 @@ fn role_item(
             colors::TEXT_2.to_hsla()
         })
         .cursor_pointer()
+        .keyboard_control()
         .on_click(on_click)
         .child(label.to_owned());
     if let Some(suffix) = suffix {
@@ -1522,6 +1467,7 @@ fn centered_message(
                 .text_color(colors::TEXT_2.to_hsla())
                 .cursor_pointer()
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .keyboard_control()
                 .on_click(retry)
                 .child("Retry"),
         );

@@ -130,20 +130,20 @@ pub enum StructuredStoreError {
     /// `settings.toml` set `default_policy` to an empty string.
     #[error("`default_policy` in `settings.toml` cannot be empty")]
     EmptyDefaultPolicy,
-    /// `settings.toml` declared a key owned by `policies/` or `hooks/` inside `[claude]`.
+    /// `settings.toml` declared a key owned by `policies/` or `hooks/`.
     #[error(
         "`{section}.{key}` cannot be declared in `settings.toml` because Zaino owns `{key}` via policies/hooks"
     )]
-    ReservedClaudeSettingKey {
-        /// Settings section path (`"claude"` or `"machines.<name>.claude"`).
+    ReservedSettingKey {
+        /// Settings section path.
         section: String,
         /// Reserved key (`"permissions"` or `"hooks"`).
         key: String,
     },
-    /// `[claude.env]` or `[machines.<name>.claude.env]` was not a table of string values.
+    /// The settings environment was not a table of string values.
     #[error("`{section}.env` must be a table mapping variable names to strings")]
-    InvalidClaudeEnv {
-        /// Settings section path (`"claude"` or `"machines.<name>.claude"`).
+    InvalidSettingsEnv {
+        /// Settings section path.
         section: String,
     },
     /// A TOML floating-point value in `settings.toml` was `NaN` or infinite and cannot convert to JSON.

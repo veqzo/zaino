@@ -90,9 +90,9 @@ fn generate_emits_claude_and_agy_with_filtering_conditionals_and_supporting_file
     assert_eq!(stderr_text(&gen_out), "");
     assert!(stdout_text(&gen_out).contains("workstation"));
 
-    let claude_root =
+    let native_config_root =
         fs::read_to_string(tmp.path().join(".claude").join("CLAUDE.md")).expect("read CLAUDE.md");
-    assert_eq!(claude_root, "# Core\n\nClaude block.\n\nWS only.\n");
+    assert_eq!(native_config_root, "# Core\n\nClaude block.\n\nWS only.\n");
 
     let agy_root = fs::read_to_string(tmp.path().join(".gemini").join("config").join("AGENTS.md"))
         .expect("read AGENTS.md");
@@ -365,6 +365,10 @@ fn generate_honors_claude_config_dir_and_writes_nothing_to_home_claude() {
     )
     .expect("write mcp");
 
+    let pending = run(&["generate"]);
+    assert!(pending.status.success());
+    assert!(String::from_utf8_lossy(&pending.stderr).contains("Pending approval"));
+    assert!(run(&["approve", "--all"]).status.success());
     let gen_out = run(&["generate"]);
     assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
 

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use zaino_harness::{FilePermissions, Harness};
+use zaino_harness::{FilePermissions, Harness, ImportLayout};
 
 use super::super::markdown::read_optional_utf8;
 use super::super::{
@@ -66,70 +66,64 @@ fn default_true() -> bool {
 }
 
 pub(super) fn import_all_mcp(
-    home_dir: &Path,
-    claude: &zaino_harness::ClaudePaths,
+    imports: &[(Harness, ImportLayout)],
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let claude_path = claude.mcp_config_path.clone();
-    let agy_path = home_dir
-        .join(".gemini")
-        .join("config")
-        .join("mcp_config.json");
-
-    let mut claude_servers = match read_optional_utf8(&claude_path)? {
-        Some(raw) => parse_mcp_servers_json(&claude_path, &raw, Harness::Claude, prompter, report)?,
-        None => BTreeMap::new(),
-    };
-    let agy_servers = match read_optional_utf8(&agy_path)? {
-        Some(raw) => parse_mcp_servers_json(&agy_path, &raw, Harness::Agy, prompter, report)?,
-        None => BTreeMap::new(),
-    };
-
+    let mut groups = Vec::new();
+    for (harness, layout) in imports {
+        let path = &layout.mcp_config;
+        let entries = match read_optional_utf8(path)? {
+            Some(raw) => parse_mcp_servers_json(path, &raw, *harness, prompter, report)?,
+            None => BTreeMap::new(),
+        };
+        groups.push((*harness, entries));
+    }
     let mut used_stems = HashSet::new();
-
-    for (name, mut a_mcp) in agy_servers {
-        if let Some(mut c_mcp) = claude_servers.remove(&name) {
-            if mcp_configs_equal(&c_mcp, &a_mcp) {
-                c_mcp.harnesses = None;
-                write_mcp_toml(store_root, &name, c_mcp, &mut used_stems, overwrite, report)?;
-            } else {
-                c_mcp.harnesses = Some(vec![Harness::Claude.as_str().to_owned()]);
-                a_mcp.harnesses = Some(vec![Harness::Agy.as_str().to_owned()]);
-                write_mcp_toml(
-                    store_root,
-                    &format!("{name}-claude"),
-                    c_mcp,
-                    &mut used_stems,
-                    overwrite,
-                    report,
-                )?;
-                write_mcp_toml(
-                    store_root,
-                    &format!("{name}-agy"),
-                    a_mcp,
-                    &mut used_stems,
-                    overwrite,
-                    report,
-                )?;
+    while let Some((harness, entries)) = groups.pop() {
+        for (name, entry) in entries {
+            let mut matches = Vec::new();
+            for (other_harness, servers) in &mut groups {
+                if let Some(other) = servers.remove(&name) {
+                    matches.push((*other_harness, other));
+                }
             }
-        } else {
-            a_mcp.harnesses = Some(vec![Harness::Agy.as_str().to_owned()]);
-            write_mcp_toml(store_root, &name, a_mcp, &mut used_stems, overwrite, report)?;
+            matches.push((harness, entry));
+            if matches.len() > 1
+                && matches
+                    .iter()
+                    .all(|(_, entry)| mcp_configs_equal(&matches[0].1, entry))
+            {
+                let (_, mut shared) = matches.remove(0);
+                shared.harnesses = None;
+                write_mcp_toml(
+                    store_root,
+                    &name,
+                    shared,
+                    &mut used_stems,
+                    overwrite,
+                    report,
+                )?;
+            } else {
+                let variants = matches.len() > 1;
+                for (harness, mut entry) in matches {
+                    entry.harnesses = Some(vec![harness.as_str().to_owned()]);
+                    let stem = if variants {
+                        format!("{name}-{harness}")
+                    } else {
+                        name.clone()
+                    };
+                    write_mcp_toml(store_root, &stem, entry, &mut used_stems, overwrite, report)?;
+                }
+            }
         }
     }
-
-    for (name, mut c_mcp) in claude_servers {
-        c_mcp.harnesses = Some(vec![Harness::Claude.as_str().to_owned()]);
-        write_mcp_toml(store_root, &name, c_mcp, &mut used_stems, overwrite, report)?;
-    }
-
     Ok(())
 }
 
-pub(super) fn import_mcp_file(
+pub(in crate::import) fn import_mcp_file(
     source: ImportSource<'_>,
     store_root: &Path,
     harness: Harness,

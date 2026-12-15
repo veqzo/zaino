@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions, NativeTargetKind};
+use zaino_harness::{FilePermissions, Harness, ImportLayout, MarkdownImportOptions, NativeTarget};
 
 use super::super::{
     ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, OverwriteMode, SecretPrompter,
@@ -13,85 +13,74 @@ use super::super::{
 use super::{read_utf8, sanitize_markdown_secrets, sanitize_support_file_secrets};
 
 pub(super) fn import_skills(
-    home_dir: &Path,
-    claude: &zaino_harness::ClaudePaths,
+    imports: &[(Harness, ImportLayout)],
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let claude_skills = collect_skill_dirs(&claude.root_dir.join("skills"))?;
-    let agy_skills = collect_skill_dirs(&home_dir.join(".gemini").join("config").join("skills"))?;
-
-    for (name, c_dir) in &claude_skills {
-        let c_files = collect_dir_tree(c_dir, &mut report.warnings)?;
-        if let Some(a_dir) = agy_skills.get(name) {
-            let a_files = collect_dir_tree(a_dir, &mut report.warnings)?;
-            if skills_equal(c_dir, &c_files, a_dir, &a_files)? {
+    let mut groups = imports
+        .iter()
+        .map(|(harness, layout)| Ok((*harness, collect_skill_dirs(&layout.skills_dir)?)))
+        .collect::<Result<Vec<_>, ImportError>>()?;
+    for index in 0..groups.len() {
+        let (harness, directories) = &mut groups[index];
+        let harness = *harness;
+        for (name, dir) in std::mem::take(directories) {
+            let files = collect_dir_tree(&dir, &mut report.warnings)?;
+            let mut candidates = vec![(harness, dir, files)];
+            for (other_harness, other_dirs) in &mut groups[index + 1..] {
+                if let Some(dir) = other_dirs.remove(&name) {
+                    let files = collect_dir_tree(&dir, &mut report.warnings)?;
+                    candidates.push((*other_harness, dir, files));
+                }
+            }
+            let (harness, dir, files) = &candidates[0];
+            let mut shared = true;
+            for (other_harness, other_dir, other_files) in &candidates[1..] {
+                if !skills_equal(
+                    (*harness, dir, files),
+                    (*other_harness, other_dir, other_files),
+                )? {
+                    shared = false;
+                    break;
+                }
+            }
+            if shared {
                 write_skill_dir(
-                    c_dir,
-                    &c_files,
-                    &store_root.join("skills").join(name),
+                    dir,
+                    files,
+                    &store_root.join("skills").join(&name),
                     None,
                     None,
                     overwrite,
                     prompter,
                     report,
                 )?;
-            } else {
+                continue;
+            }
+            for (index, (harness, dir, files)) in candidates.into_iter().enumerate() {
+                let (store_name, native_name) = if index == 0 {
+                    (name.clone(), None)
+                } else {
+                    (
+                        super::disambiguate_store_name(&name, harness.as_str()),
+                        Some(name.as_str()),
+                    )
+                };
                 write_skill_dir(
-                    c_dir,
-                    &c_files,
-                    &store_root.join("skills").join(name),
-                    Some(Harness::Claude),
-                    None,
-                    overwrite,
-                    prompter,
-                    report,
-                )?;
-                write_skill_dir(
-                    a_dir,
-                    &a_files,
-                    &store_root
-                        .join("skills")
-                        .join(super::disambiguate_store_name(name, "agy")),
-                    Some(Harness::Agy),
-                    Some(name),
+                    &dir,
+                    &files,
+                    &store_root.join("skills").join(store_name),
+                    Some(harness),
+                    native_name,
                     overwrite,
                     prompter,
                     report,
                 )?;
             }
-        } else {
-            write_skill_dir(
-                c_dir,
-                &c_files,
-                &store_root.join("skills").join(name),
-                None,
-                None,
-                overwrite,
-                prompter,
-                report,
-            )?;
         }
     }
-
-    for (name, a_dir) in &agy_skills {
-        if !claude_skills.contains_key(name) {
-            let a_files = collect_dir_tree(a_dir, &mut report.warnings)?;
-            write_skill_dir(
-                a_dir,
-                &a_files,
-                &store_root.join("skills").join(name),
-                None,
-                None,
-                overwrite,
-                prompter,
-                report,
-            )?;
-        }
-    }
-
     Ok(())
 }
 
@@ -106,7 +95,7 @@ pub(in super::super) fn import_single_skill_file(
     harness: Harness,
     store_dir: &Path,
     store_root: &Path,
-    kind: Option<&NativeTargetKind>,
+    kind: Option<&NativeTarget>,
     adopt: super::super::AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
@@ -164,7 +153,6 @@ pub(in super::super) fn import_single_skill_file(
             MarkdownImportOptions {
                 harness,
                 is_root: false,
-                tag_claude_only: false,
                 force_harness_tag: None,
                 native_name: None,
             }
@@ -226,7 +214,7 @@ fn sanitize_skill_support_file(
     sanitize_skill_support_bytes(path, &bytes, prompter, report)
 }
 
-fn sanitize_skill_support_bytes(
+pub(in crate::import) fn sanitize_skill_support_bytes(
     path: &Path,
     bytes: &[u8],
     prompter: &mut dyn SecretPrompter,
@@ -327,9 +315,8 @@ fn write_skill_dir(
                 &src_file,
                 &raw,
                 &MarkdownImportOptions {
-                    harness: force_harness.unwrap_or(Harness::Claude),
+                    harness: force_harness.unwrap_or(Harness::ALL[0]),
                     is_root: false,
-                    tag_claude_only: false,
                     force_harness_tag: force_harness,
                     native_name: native_name.map(str::to_owned),
                 },
@@ -357,68 +344,64 @@ fn write_skill_dir(
 }
 
 fn skills_equal(
-    c_dir: &Path,
-    c_files: &[PathBuf],
-    a_dir: &Path,
-    a_files: &[PathBuf],
+    (first_harness, first_dir, first_files): (Harness, &Path, &[PathBuf]),
+    (second_harness, second_dir, second_files): (Harness, &Path, &[PathBuf]),
 ) -> Result<bool, ImportError> {
-    if c_files != a_files {
+    if first_files != second_files {
         return Ok(false);
     }
-    for rel in c_files {
-        let c_path = c_dir.join(rel);
-        let a_path = a_dir.join(rel);
+    for rel in first_files {
+        let first_path = first_dir.join(rel);
+        let second_path = second_dir.join(rel);
         if rel == Path::new("SKILL.md") {
-            let (Some(c_raw), Some(a_raw)) = (read_utf8(&c_path)?, read_utf8(&a_path)?) else {
+            let (Some(first_raw), Some(second_raw)) =
+                (read_utf8(&first_path)?, read_utf8(&second_path)?)
+            else {
                 return Ok(false);
             };
-            let c_norm = convert_markdown(
-                &c_path,
-                &c_raw,
+            let first_norm = convert_markdown(
+                &first_path,
+                &first_raw,
                 &MarkdownImportOptions {
-                    harness: Harness::Claude,
+                    harness: first_harness,
                     is_root: false,
-                    tag_claude_only: false,
                     force_harness_tag: None,
                     native_name: None,
                 },
             )?;
-            let a_norm = convert_markdown(
-                &a_path,
-                &a_raw,
+            let second_norm = convert_markdown(
+                &second_path,
+                &second_raw,
                 &MarkdownImportOptions {
-                    harness: Harness::Agy,
+                    harness: second_harness,
                     is_root: false,
-                    tag_claude_only: false,
                     force_harness_tag: None,
                     native_name: None,
                 },
             )?;
-            if c_norm != a_norm {
+            if first_norm != second_norm {
                 return Ok(false);
             }
         } else {
-            let Some(c_bytes) =
-                read_bounded_bytes(&c_path, MAX_STORE_FILE_BYTES).map_err(|source| {
+            let Some(first_bytes) =
+                read_bounded_bytes(&first_path, MAX_STORE_FILE_BYTES).map_err(|source| {
                     ImportError::ReadFile {
-                        path: c_path,
+                        path: first_path,
                         source,
                     }
                 })?
             else {
                 return Ok(false);
             };
-            let Some(a_bytes) =
-                read_bounded_bytes(&a_path, MAX_STORE_FILE_BYTES).map_err(|source| {
-                    ImportError::ReadFile {
-                        path: a_path,
-                        source,
-                    }
+            let Some(second_bytes) = read_bounded_bytes(&second_path, MAX_STORE_FILE_BYTES)
+                .map_err(|source| ImportError::ReadFile {
+                    path: second_path,
+                    source,
                 })?
             else {
                 return Ok(false);
             };
-            if c_bytes != a_bytes {
+            if first_bytes != second_bytes {
                 return Ok(false);
             }
         }
@@ -474,7 +457,7 @@ fn is_denylisted_skill_component(name: &str) -> bool {
         })
 }
 
-fn is_denylisted_skill_rel_path(rel_path: &Path) -> bool {
+pub(in crate::import) fn is_denylisted_skill_rel_path(rel_path: &Path) -> bool {
     rel_path.components().any(|comp| {
         matches!(
             comp,

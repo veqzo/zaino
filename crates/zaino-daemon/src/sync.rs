@@ -1,6 +1,8 @@
 //! Peer-to-peer Store synchronization across Machines via system `git`, plus `sync.status` / `sync.run` RPC support.
 
 use std::fmt;
+use std::fs::{File, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -10,10 +12,11 @@ use zaino_protocol::{SyncRunResult, SyncStatusResult};
 use crate::generate::{GenerateError, GenerateOptions, GenerateReport, run_generate_with_options};
 use crate::git::{
     DEFAULT_GIT_TIMEOUT, GitError, is_local_repo, redact_git_arg, redact_git_text, run_git,
-    run_git_raw, run_git_raw_with_protocol, run_git_with_protocol,
+    run_git_raw, run_git_raw_with_protocol, run_git_with_protocol, with_git_cancellation,
 };
 use crate::identity::{MachineIdentityError, load_local_settings, resolve_machine_role};
-use crate::paths::DaemonPaths;
+use crate::paths::{DaemonPaths, create_private_dir_all};
+use crate::programs::ProgramTable;
 
 /// Summary returned by [`run_sync`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +42,18 @@ pub struct SyncReport {
 /// Errors produced while inspecting or synchronizing `~/.zaino` across Machines.
 #[derive(Debug, Error)]
 pub enum SyncError {
+    /// Another CLI or Daemon process is synchronizing on this Machine.
+    #[error("another sync is already running on this Machine")]
+    AlreadyRunning,
+    /// The Machine-local sync lock could not be opened or acquired.
+    #[error("cannot lock Machine-local sync file `{path}`: {source}")]
+    Lock {
+        /// Machine-local lock file path.
+        path: PathBuf,
+        /// Underlying OS error.
+        #[source]
+        source: io::Error,
+    },
     /// Resolving or loading Machine-local settings failed.
     #[error(transparent)]
     Identity(#[from] MachineIdentityError),
@@ -175,20 +190,22 @@ pub fn sync_status(paths: &DaemonPaths) -> Result<SyncStatusResult, SyncError> {
         });
     }
 
-    let branch = current_branch_opt(store)?;
+    let programs = paths.programs();
+    let branch = current_branch_opt(programs, store)?;
 
     let status_out = run_git_raw(
+        programs,
         Some(store),
         ["--no-optional-locks", "status", "--porcelain"],
         DEFAULT_GIT_TIMEOUT,
     )?;
     let dirty = status_out.status.success() && !status_out.stdout_lossy().trim().is_empty();
 
-    let git_remote = git_origin_url(store)?.map(|url| redact_git_arg(&url));
+    let git_remote = git_origin_url(programs, store)?.map(|url| redact_git_arg(&url));
     let remote = git_remote.or(configured_remote);
 
     let (ahead, behind) = if remote.is_some() {
-        read_ahead_behind(store)
+        read_ahead_behind(programs, store)
     } else {
         (0, 0)
     };
@@ -224,6 +241,7 @@ pub fn run_sync(
     machine: &MachineName,
     env_role: Option<&str>,
 ) -> Result<SyncReport, SyncError> {
+    let _lock = lock_sync(paths)?;
     let store_root = paths.store_root().as_path();
     if !store_root.is_dir() {
         return Err(SyncError::MissingStore {
@@ -237,7 +255,7 @@ pub fn run_sync(
             machine: machine.clone(),
         })?;
 
-    ensure_store_git_repo(store_root, &remote)?;
+    ensure_store_git_repo(paths.programs(), store_root, &remote)?;
     let outcome = run_sync_inner(paths, machine, Some(&remote), env_role)?;
     Ok(outcome.report)
 }
@@ -251,6 +269,7 @@ pub fn run_sync_rpc(
     machine: &MachineName,
     env_role: Option<&str>,
 ) -> Result<SyncRunResult, SyncError> {
+    let _lock = lock_sync(paths)?;
     let store_root = paths.store_root().as_path();
     if !store_root.is_dir() {
         return Err(SyncError::MissingStore {
@@ -258,9 +277,10 @@ pub fn run_sync_rpc(
         });
     }
 
+    let programs = paths.programs();
     let configured_remote = load_local_settings(paths)?.and_then(|settings| settings.remote);
     let remote = if let Some(url) = configured_remote {
-        ensure_store_git_repo(store_root, &url)?;
+        ensure_store_git_repo(programs, store_root, &url)?;
         Some(url)
     } else {
         if !store_root.join(".git").exists() {
@@ -268,7 +288,7 @@ pub fn run_sync_rpc(
                 path: store_root.to_path_buf(),
             });
         }
-        git_origin_url(store_root)?
+        git_origin_url(programs, store_root)?
             .as_deref()
             .map(validate_remote_url)
             .transpose()?
@@ -279,6 +299,7 @@ pub fn run_sync_rpc(
     let rebased = outcome.head_moved;
     let pushed = outcome.report.pushed;
     let generated_files = outcome.report.generate.written_files.len();
+    let pending_approvals = outcome.report.generate.pending_approvals;
     let message = format!(
         "sync complete (committed={committed}, rebased={rebased}, pushed={pushed}, generated={generated_files})"
     );
@@ -288,8 +309,32 @@ pub fn run_sync_rpc(
         rebased,
         pushed,
         generated_files,
+        pending_approvals,
         message,
     })
+}
+
+fn lock_sync(paths: &DaemonPaths) -> Result<File, SyncError> {
+    let path = paths.data_dir().join("sync.lock");
+    let file = create_private_dir_all(paths.data_dir())
+        .and_then(|()| {
+            File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+        })
+        .map_err(|source| SyncError::Lock {
+            path: path.clone(),
+            source,
+        })?;
+    // Keep the file in place. Removing it could let two processes lock different files.
+    // The OS releases the lock when the handle closes, including on process exit.
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(SyncError::AlreadyRunning),
+        Err(TryLockError::Error(source)) => Err(SyncError::Lock { path, source }),
+    }
 }
 
 fn run_sync_inner(
@@ -299,21 +344,23 @@ fn run_sync_inner(
     env_role: Option<&str>,
 ) -> Result<SyncOutcome, SyncError> {
     let store_root = paths.store_root().as_path();
-    if is_rebase_in_progress(store_root)? {
+    let programs = paths.programs();
+    if is_rebase_in_progress(programs, store_root)? {
         return Err(SyncError::RebaseInProgress {
             store_root: store_root.to_path_buf(),
         });
     }
     load_store(paths.store_root()).map_err(|source| SyncError::InvalidStore(Box::new(source)))?;
 
-    let pre_sync_head = rev_parse_head_opt(store_root)?;
-    let mut branch = current_branch(store_root)?;
-    validate_branch_name(store_root, &branch)?;
+    let pre_sync_head = rev_parse_head_opt(programs, store_root)?;
+    let mut branch = current_branch(programs, store_root)?;
+    validate_branch_name(programs, store_root, &branch)?;
 
     let mut has_remote_branch = false;
     if let Some(remote_url) = remote {
         let allow_file = is_local_repo(remote_url);
         let fetch_out = run_git_raw_with_protocol(
+            programs,
             Some(store_root),
             ["fetch", "origin"],
             DEFAULT_GIT_TIMEOUT,
@@ -326,14 +373,24 @@ fn run_sync_inner(
             });
         }
 
-        has_remote_branch = ref_exists(store_root, &format!("refs/remotes/origin/{branch}"))?;
+        has_remote_branch = ref_exists(
+            programs,
+            store_root,
+            &format!("refs/remotes/origin/{branch}"),
+        )?;
         if !has_remote_branch
             && pre_sync_head.is_none()
-            && let Some(remote_default) = detect_remote_default_branch(store_root, allow_file)?
+            && let Some(remote_default) =
+                detect_remote_default_branch(programs, store_root, allow_file)?
         {
-            validate_branch_name(store_root, &remote_default)?;
-            if ref_exists(store_root, &format!("refs/remotes/origin/{remote_default}"))? {
+            validate_branch_name(programs, store_root, &remote_default)?;
+            if ref_exists(
+                programs,
+                store_root,
+                &format!("refs/remotes/origin/{remote_default}"),
+            )? {
                 run_git(
+                    programs,
                     Some(store_root),
                     [
                         "symbolic-ref",
@@ -347,14 +404,14 @@ fn run_sync_inner(
         }
     }
 
-    let (committed_paths, commit_sha) = auto_commit_pending_changes(store_root, machine)?;
+    let (committed_paths, commit_sha) = auto_commit_pending_changes(programs, store_root, machine)?;
     let created_commit = commit_sha.is_some();
 
     let mut pulled_rebased = false;
     let mut head_moved = false;
     if has_remote_branch && let Some(remote_url) = remote {
         let allow_file = is_local_repo(remote_url);
-        let head_before_pull = rev_parse_head_opt(store_root)?;
+        let head_before_pull = rev_parse_head_opt(programs, store_root)?;
         let pull_refspec = format!("refs/heads/{branch}");
         let pull_args = [
             "-c",
@@ -366,6 +423,7 @@ fn run_sync_inner(
             pull_refspec.as_str(),
         ];
         let pull_out = match run_git_raw_with_protocol(
+            programs,
             Some(store_root),
             pull_args,
             DEFAULT_GIT_TIMEOUT,
@@ -374,6 +432,7 @@ fn run_sync_inner(
             Ok(output) => output,
             Err(err) => {
                 return Err(rollback_or(
+                    programs,
                     store_root,
                     pre_sync_head.as_deref(),
                     created_commit,
@@ -382,11 +441,12 @@ fn run_sync_inner(
             }
         };
         if !pull_out.status.success() {
-            let (in_rebase, unmerged) = match is_rebase_in_progress(store_root) {
-                Ok(in_rebase) => match list_unmerged_files(store_root) {
+            let (in_rebase, unmerged) = match is_rebase_in_progress(programs, store_root) {
+                Ok(in_rebase) => match list_unmerged_files(programs, store_root) {
                     Ok(unmerged) => (in_rebase, unmerged),
                     Err(err) => {
                         return Err(rollback_or(
+                            programs,
                             store_root,
                             pre_sync_head.as_deref(),
                             created_commit,
@@ -396,6 +456,7 @@ fn run_sync_inner(
                 },
                 Err(err) => {
                     return Err(rollback_or(
+                        programs,
                         store_root,
                         pre_sync_head.as_deref(),
                         created_commit,
@@ -420,23 +481,25 @@ fn run_sync_inner(
                 })
             };
             return Err(rollback_or(
+                programs,
                 store_root,
                 pre_sync_head.as_deref(),
                 created_commit,
                 cause,
             ));
         }
-        let head_after_pull = rev_parse_head_opt(store_root)?;
+        let head_after_pull = rev_parse_head_opt(programs, store_root)?;
         head_moved = head_before_pull != head_after_pull;
         pulled_rebased = true;
     }
 
     let pushed = if let Some(remote_url) = remote
-        && rev_parse_head_opt(store_root)?.is_some()
+        && rev_parse_head_opt(programs, store_root)?.is_some()
     {
         let allow_file = is_local_repo(remote_url);
         let push_refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
         run_git_with_protocol(
+            programs,
             Some(store_root),
             ["push", "-u", "origin", "--", push_refspec.as_str()],
             allow_file,
@@ -471,27 +534,37 @@ fn run_sync_inner(
     })
 }
 
-fn ensure_store_git_repo(store_root: &Path, remote: &str) -> Result<(), SyncError> {
+fn ensure_store_git_repo(
+    programs: &ProgramTable,
+    store_root: &Path,
+    remote: &str,
+) -> Result<(), SyncError> {
     if !store_root.join(".git").exists() {
-        run_git(Some(store_root), ["init", "-b", "main"])?;
+        run_git(programs, Some(store_root), ["init", "-b", "main"])?;
     }
 
-    let existing = git_origin_url(store_root)?;
+    let existing = git_origin_url(programs, store_root)?;
     if let Some(existing_url) = existing {
         if existing_url != remote {
             run_git(
+                programs,
                 Some(store_root),
                 ["remote", "set-url", "origin", "--", remote],
             )?;
         }
     } else {
-        run_git(Some(store_root), ["remote", "add", "origin", "--", remote])?;
+        run_git(
+            programs,
+            Some(store_root),
+            ["remote", "add", "origin", "--", remote],
+        )?;
     }
     Ok(())
 }
 
-fn git_origin_url(store_root: &Path) -> Result<Option<String>, GitError> {
+fn git_origin_url(programs: &ProgramTable, store_root: &Path) -> Result<Option<String>, GitError> {
     let out = run_git_raw(
+        programs,
         Some(store_root),
         ["remote", "get-url", "origin"],
         DEFAULT_GIT_TIMEOUT,
@@ -508,8 +581,12 @@ fn git_origin_url(store_root: &Path) -> Result<Option<String>, GitError> {
     }
 }
 
-fn rev_parse_head_opt(store_root: &Path) -> Result<Option<String>, GitError> {
+fn rev_parse_head_opt(
+    programs: &ProgramTable,
+    store_root: &Path,
+) -> Result<Option<String>, GitError> {
     let out = run_git_raw(
+        programs,
         Some(store_root),
         ["rev-parse", "--verify", "HEAD"],
         DEFAULT_GIT_TIMEOUT,
@@ -521,14 +598,18 @@ fn rev_parse_head_opt(store_root: &Path) -> Result<Option<String>, GitError> {
     }
 }
 
-fn current_branch(store_root: &Path) -> Result<String, SyncError> {
-    current_branch_opt(store_root)?.ok_or_else(|| SyncError::DetachedHead {
+fn current_branch(programs: &ProgramTable, store_root: &Path) -> Result<String, SyncError> {
+    current_branch_opt(programs, store_root)?.ok_or_else(|| SyncError::DetachedHead {
         store_root: store_root.to_path_buf(),
     })
 }
 
-fn current_branch_opt(store_root: &Path) -> Result<Option<String>, GitError> {
+fn current_branch_opt(
+    programs: &ProgramTable,
+    store_root: &Path,
+) -> Result<Option<String>, GitError> {
     let out = run_git_raw(
+        programs,
         Some(store_root),
         ["symbolic-ref", "--short", "HEAD"],
         DEFAULT_GIT_TIMEOUT,
@@ -545,8 +626,9 @@ fn current_branch_opt(store_root: &Path) -> Result<Option<String>, GitError> {
     }
 }
 
-fn read_ahead_behind(store: &Path) -> (u32, u32) {
+fn read_ahead_behind(programs: &ProgramTable, store: &Path) -> (u32, u32) {
     let Ok(out) = run_git_raw(
+        programs,
         Some(store),
         ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
         DEFAULT_GIT_TIMEOUT,
@@ -569,8 +651,13 @@ fn read_ahead_behind(store: &Path) -> (u32, u32) {
     (ahead, behind)
 }
 
-fn ref_exists(store_root: &Path, full_ref: &str) -> Result<bool, GitError> {
+fn ref_exists(
+    programs: &ProgramTable,
+    store_root: &Path,
+    full_ref: &str,
+) -> Result<bool, GitError> {
     let out = run_git_raw(
+        programs,
         Some(store_root),
         ["rev-parse", "--verify", "--quiet", full_ref],
         DEFAULT_GIT_TIMEOUT,
@@ -578,13 +665,18 @@ fn ref_exists(store_root: &Path, full_ref: &str) -> Result<bool, GitError> {
     Ok(out.status.success())
 }
 
-fn validate_branch_name(store_root: &Path, branch: &str) -> Result<(), SyncError> {
+fn validate_branch_name(
+    programs: &ProgramTable,
+    store_root: &Path,
+    branch: &str,
+) -> Result<(), SyncError> {
     if branch.starts_with('+') || branch.starts_with('-') {
         return Err(SyncError::InvalidRemoteBranch {
             branch: branch.to_owned(),
         });
     }
     let out = run_git_raw(
+        programs,
         Some(store_root),
         ["check-ref-format", "--branch", branch],
         DEFAULT_GIT_TIMEOUT,
@@ -598,10 +690,12 @@ fn validate_branch_name(store_root: &Path, branch: &str) -> Result<(), SyncError
 }
 
 fn detect_remote_default_branch(
+    programs: &ProgramTable,
     store_root: &Path,
     allow_file: bool,
 ) -> Result<Option<String>, GitError> {
     let out = run_git_raw_with_protocol(
+        programs,
         Some(store_root),
         ["ls-remote", "--symref", "origin", "HEAD"],
         DEFAULT_GIT_TIMEOUT,
@@ -622,17 +716,30 @@ fn detect_remote_default_branch(
 }
 
 fn auto_commit_pending_changes(
+    programs: &ProgramTable,
     store_root: &Path,
     machine: &MachineName,
 ) -> Result<(Vec<PathBuf>, Option<String>), SyncError> {
-    let status = run_git(Some(store_root), ["status", "--porcelain=v1", "-z"])?;
+    let status = run_git(
+        programs,
+        Some(store_root),
+        ["status", "--porcelain=v1", "-z"],
+    )?;
     if status.stdout.is_empty() {
         return Ok((Vec::new(), None));
     }
 
     // Keep auto-committed worktree bytes so rebasing can restore the same line endings.
-    run_git(Some(store_root), ["-c", "core.autocrlf=false", "add", "-A"])?;
-    let staged_out = run_git(Some(store_root), ["diff", "--cached", "--name-only", "-z"])?;
+    run_git(
+        programs,
+        Some(store_root),
+        ["-c", "core.autocrlf=false", "add", "-A"],
+    )?;
+    let staged_out = run_git(
+        programs,
+        Some(store_root),
+        ["diff", "--cached", "--name-only", "-z"],
+    )?;
     let staged_paths = parse_nul_paths(&staged_out.stdout);
     if staged_paths.is_empty() {
         return Ok((Vec::new(), None));
@@ -640,8 +747,12 @@ fn auto_commit_pending_changes(
 
     let subject = format_commit_subject(machine, &staged_paths);
     let body = format_commit_body(machine, &staged_paths);
-    run_git(Some(store_root), ["commit", "-m", &subject, "-m", &body])?;
-    let sha = rev_parse_head_opt(store_root)?;
+    run_git(
+        programs,
+        Some(store_root),
+        ["commit", "-m", &subject, "-m", &body],
+    )?;
+    let sha = rev_parse_head_opt(programs, store_root)?;
     Ok((staged_paths, sha))
 }
 
@@ -673,8 +784,9 @@ fn parse_nul_paths(bytes: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn is_rebase_in_progress(store_root: &Path) -> Result<bool, GitError> {
+fn is_rebase_in_progress(programs: &ProgramTable, store_root: &Path) -> Result<bool, GitError> {
     let git_dir_out = run_git_raw(
+        programs,
         Some(store_root),
         ["rev-parse", "--git-dir"],
         DEFAULT_GIT_TIMEOUT,
@@ -692,8 +804,12 @@ fn is_rebase_in_progress(store_root: &Path) -> Result<bool, GitError> {
     Ok(git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists())
 }
 
-fn list_unmerged_files(store_root: &Path) -> Result<Vec<PathBuf>, GitError> {
+fn list_unmerged_files(
+    programs: &ProgramTable,
+    store_root: &Path,
+) -> Result<Vec<PathBuf>, GitError> {
     let out = run_git(
+        programs,
         Some(store_root),
         ["diff", "--name-only", "--diff-filter=U", "-z"],
     )?;
@@ -701,12 +817,16 @@ fn list_unmerged_files(store_root: &Path) -> Result<Vec<PathBuf>, GitError> {
 }
 
 fn rollback_or(
+    programs: &ProgramTable,
     store_root: &Path,
     pre_sync_head: Option<&str>,
     created_commit: bool,
     cause: SyncError,
 ) -> SyncError {
-    match cleanup_failed_sync(store_root, pre_sync_head, created_commit) {
+    // A cancelled pull can leave a rebase in progress. Finish rollback before releasing the lock.
+    match with_git_cancellation(None, || {
+        cleanup_failed_sync(programs, store_root, pre_sync_head, created_commit)
+    }) {
         Ok(()) => cause,
         Err(source) => SyncError::RollbackFailed {
             store_root: store_root.to_path_buf(),
@@ -717,28 +837,34 @@ fn rollback_or(
 }
 
 fn cleanup_failed_sync(
+    programs: &ProgramTable,
     store_root: &Path,
     pre_sync_head: Option<&str>,
     created_commit: bool,
 ) -> Result<(), GitError> {
-    if is_rebase_in_progress(store_root)? {
+    if is_rebase_in_progress(programs, store_root)? {
         run_git(
+            programs,
             Some(store_root),
             ["-c", "core.autocrlf=false", "rebase", "--abort"],
         )?;
     }
     if created_commit {
-        restore_pre_sync_head(store_root, pre_sync_head)?;
+        restore_pre_sync_head(programs, store_root, pre_sync_head)?;
     }
     Ok(())
 }
 
-fn restore_pre_sync_head(store_root: &Path, pre_sync_head: Option<&str>) -> Result<(), GitError> {
+fn restore_pre_sync_head(
+    programs: &ProgramTable,
+    store_root: &Path,
+    pre_sync_head: Option<&str>,
+) -> Result<(), GitError> {
     if let Some(sha) = pre_sync_head {
-        run_git(Some(store_root), ["reset", "--mixed", sha, "--"])?;
+        run_git(programs, Some(store_root), ["reset", "--mixed", sha, "--"])?;
     } else {
-        run_git(Some(store_root), ["update-ref", "-d", "HEAD"])?;
-        run_git(Some(store_root), ["read-tree", "--empty"])?;
+        run_git(programs, Some(store_root), ["update-ref", "-d", "HEAD"])?;
+        run_git(programs, Some(store_root), ["read-tree", "--empty"])?;
     }
     Ok(())
 }
@@ -753,14 +879,15 @@ mod tests {
     fn validate_branch_name_rejects_option_like_and_invalid_names()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::TempDir::new()?;
-        run_git(Some(tmp.path()), ["init"])?;
+        let programs = ProgramTable::default();
+        run_git(&programs, Some(tmp.path()), ["init"])?;
 
-        assert!(validate_branch_name(tmp.path(), "main").is_ok());
-        assert!(validate_branch_name(tmp.path(), "feature/x").is_ok());
+        assert!(validate_branch_name(&programs, tmp.path(), "main").is_ok());
+        assert!(validate_branch_name(&programs, tmp.path(), "feature/x").is_ok());
         for bad in ["-evil", "+evil", "bad..name", "bad name", ""] {
             assert!(
                 matches!(
-                    validate_branch_name(tmp.path(), bad),
+                    validate_branch_name(&programs, tmp.path(), bad),
                     Err(SyncError::InvalidRemoteBranch { .. })
                 ),
                 "expected `{bad}` to be rejected"
@@ -774,10 +901,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::TempDir::new()?;
         let root = tmp.path();
-        run_git(Some(root), ["init", "-b", "main"])?;
+        let programs = ProgramTable::default();
+        run_git(&programs, Some(root), ["init", "-b", "main"])?;
         fs::write(root.join("a.txt"), b"one\n")?;
-        run_git(Some(root), ["add", "-A"])?;
+        run_git(&programs, Some(root), ["add", "-A"])?;
         run_git(
+            &programs,
             Some(root),
             [
                 "-c",
@@ -789,11 +918,12 @@ mod tests {
                 "one",
             ],
         )?;
-        let pre_sync_head = rev_parse_head_opt(root)?.expect("first commit");
+        let pre_sync_head = rev_parse_head_opt(&programs, root)?.expect("first commit");
 
         fs::write(root.join("b.txt"), b"two\n")?;
-        run_git(Some(root), ["add", "-A"])?;
+        run_git(&programs, Some(root), ["add", "-A"])?;
         run_git(
+            &programs,
             Some(root),
             [
                 "-c",
@@ -807,13 +937,13 @@ mod tests {
         )?;
         assert_ne!(
             pre_sync_head,
-            rev_parse_head_opt(root)?.expect("second commit")
+            rev_parse_head_opt(&programs, root)?.expect("second commit")
         );
 
-        cleanup_failed_sync(root, Some(&pre_sync_head), true)?;
+        cleanup_failed_sync(&programs, root, Some(&pre_sync_head), true)?;
 
         assert_eq!(
-            rev_parse_head_opt(root)?.expect("restored HEAD"),
+            rev_parse_head_opt(&programs, root)?.expect("restored HEAD"),
             pre_sync_head
         );
         assert!(
@@ -827,11 +957,12 @@ mod tests {
     fn restore_pre_sync_head_reports_failed_unborn_head_deletion()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::TempDir::new()?;
-        run_git(Some(tmp.path()), ["init"])?;
+        let programs = ProgramTable::default();
+        run_git(&programs, Some(tmp.path()), ["init"])?;
         // An existing lock file makes `git update-ref -d HEAD` exit non-zero.
         fs::write(tmp.path().join(".git").join("HEAD.lock"), b"locked")?;
 
-        let result = restore_pre_sync_head(tmp.path(), None);
+        let result = restore_pre_sync_head(&programs, tmp.path(), None);
 
         assert!(matches!(result, Err(GitError::CommandFailed { .. })));
         Ok(())
@@ -842,10 +973,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::TempDir::new()?;
         let root = tmp.path();
-        run_git(Some(root), ["init", "-b", "main"])?;
+        let programs = ProgramTable::default();
+        run_git(&programs, Some(root), ["init", "-b", "main"])?;
         fs::write(root.join("a.txt"), b"one\n")?;
-        run_git(Some(root), ["add", "-A"])?;
+        run_git(&programs, Some(root), ["add", "-A"])?;
         run_git(
+            &programs,
             Some(root),
             [
                 "-c",
@@ -857,11 +990,12 @@ mod tests {
                 "one",
             ],
         )?;
-        let pre_sync_head = rev_parse_head_opt(root)?.expect("first commit");
+        let pre_sync_head = rev_parse_head_opt(&programs, root)?.expect("first commit");
 
         fs::write(root.join("b.txt"), b"two\n")?;
-        run_git(Some(root), ["add", "-A"])?;
+        run_git(&programs, Some(root), ["add", "-A"])?;
         run_git(
+            &programs,
             Some(root),
             [
                 "-c",
@@ -875,7 +1009,7 @@ mod tests {
         )?;
 
         fs::write(root.join(".git").join("index.lock"), b"locked")?;
-        let result = cleanup_failed_sync(root, Some(&pre_sync_head), true);
+        let result = cleanup_failed_sync(&programs, root, Some(&pre_sync_head), true);
 
         assert!(matches!(result, Err(GitError::CommandFailed { .. })));
         Ok(())
@@ -885,10 +1019,12 @@ mod tests {
     fn rollback_failed_reports_original_cause() -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::TempDir::new()?;
         let root = tmp.path();
-        run_git(Some(root), ["init", "-b", "main"])?;
+        let programs = ProgramTable::default();
+        run_git(&programs, Some(root), ["init", "-b", "main"])?;
         fs::write(root.join("a.txt"), b"one\n")?;
-        run_git(Some(root), ["add", "-A"])?;
+        run_git(&programs, Some(root), ["add", "-A"])?;
         run_git(
+            &programs,
             Some(root),
             [
                 "-c",
@@ -900,7 +1036,7 @@ mod tests {
                 "one",
             ],
         )?;
-        let pre_sync_head = rev_parse_head_opt(root)?.expect("first commit");
+        let pre_sync_head = rev_parse_head_opt(&programs, root)?.expect("first commit");
         fs::write(root.join(".git").join("index.lock"), b"locked")?;
 
         let cause = SyncError::RemoteUnreachable {
@@ -908,7 +1044,7 @@ mod tests {
             detail: "connection refused".to_owned(),
         };
         let cause_message = cause.to_string();
-        let err = rollback_or(root, Some(&pre_sync_head), true, cause);
+        let err = rollback_or(&programs, root, Some(&pre_sync_head), true, cause);
 
         let SyncError::RollbackFailed {
             cause,
@@ -937,8 +1073,10 @@ mod tests {
         let tmp = tempfile::TempDir::new()?;
         let store = tmp.path().join("store");
         fs::create_dir_all(&store)?;
-        run_git(Some(&store), ["init", "-b", "main"])?;
+        let programs = ProgramTable::default();
+        run_git(&programs, Some(&store), ["init", "-b", "main"])?;
         run_git(
+            &programs,
             Some(&store),
             ["remote", "add", "origin", "git://example.test/store.git"],
         )?;

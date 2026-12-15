@@ -90,9 +90,36 @@ pub fn save_local_settings(
     })?;
 
     let path = paths.local_settings_path();
-    let serialized = settings.to_toml_string()?;
+    let serialized = serialize_settings_preserving_programs(&path, settings)?;
     write_bytes_atomic_nofollow(&path, serialized.as_bytes(), FilePermissions::UserOnly)
         .map_err(|err| MachineIdentityError::WriteSettings { path, source: err })
+}
+
+/// Serializes local settings while keeping any existing `[programs]` table from `daemon.toml`.
+fn serialize_settings_preserving_programs(
+    path: &std::path::Path,
+    settings: &LocalSettings,
+) -> Result<String, MachineIdentityError> {
+    let existing_programs = match std::fs::read_to_string(path) {
+        Ok(raw) => toml::from_str::<toml::Value>(&raw)
+            .ok()
+            .and_then(|value| value.get("programs").cloned()),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(MachineIdentityError::ReadSettings {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let Some(programs) = existing_programs else {
+        return Ok(settings.to_toml_string()?);
+    };
+    let mut root = toml::Value::try_from(settings).map_err(LocalSettingsError::Serialize)?;
+    if let Some(table) = root.as_table_mut() {
+        table.insert("programs".to_owned(), programs);
+    }
+    Ok(toml::to_string_pretty(&root).map_err(LocalSettingsError::Serialize)?)
 }
 
 /// Resolves the active Machine identity, giving `ZAINO_MACHINE` precedence over local settings.
@@ -242,4 +269,51 @@ pub fn save_preferences(
         })?;
     write_bytes_atomic_nofollow(&path, serialized.as_bytes(), FilePermissions::UserOnly)
         .map_err(|err| MachineIdentityError::WriteSettings { path, source: err })
+}
+
+#[cfg(test)]
+mod tests {
+    use zaino_config::MachineName;
+
+    use super::*;
+    use crate::paths::{DaemonPaths, PathOverrides};
+
+    #[test]
+    fn saving_local_settings_preserves_existing_programs_table() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = DaemonPaths::resolve(&PathOverrides {
+            home_dir: Some(tmp.path().to_path_buf()),
+            store_dir: Some(tmp.path().join("store")),
+            config_dir: Some(tmp.path().join("config")),
+            data_dir: Some(tmp.path().join("data")),
+            ..PathOverrides::default()
+        })
+        .expect("resolve paths");
+        let path = paths.local_settings_path();
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create config dir");
+        std::fs::write(
+            &path,
+            "machine = \"old\"\n\n[programs.git]\ncommand = \"/opt/git-wrapper\"\nargs = [\"--fixed\"]\n",
+        )
+        .expect("write daemon.toml");
+
+        save_local_settings(
+            &paths,
+            &LocalSettings {
+                machine: MachineName::new("new").expect("machine"),
+                remote: None,
+                role: None,
+            },
+        )
+        .expect("save settings");
+
+        let raw = std::fs::read_to_string(&path).expect("read daemon.toml");
+        assert!(
+            raw.contains("machine = \"new\"") || raw.contains("machine = 'new'"),
+            "{raw}"
+        );
+        assert!(raw.contains("[programs.git]"), "{raw}");
+        assert!(raw.contains("command = \"/opt/git-wrapper\""), "{raw}");
+        assert!(raw.contains("args = [\"--fixed\"]"), "{raw}");
+    }
 }

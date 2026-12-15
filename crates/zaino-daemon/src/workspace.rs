@@ -11,6 +11,7 @@ use thiserror::Error;
 use zaino_protocol::WorkspaceDto;
 
 use crate::git::{GitError, run_git_raw};
+use crate::programs::ProgramTable;
 
 const WORKSPACE_GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -115,7 +116,11 @@ impl WorkspaceManager {
     }
 
     /// Validates that `raw_path` is an existing git repository and registers it.
-    pub(crate) fn add(&self, raw_path: &str) -> Result<WorkspaceDto, WorkspaceError> {
+    pub(crate) fn add(
+        &self,
+        programs: &ProgramTable,
+        raw_path: &str,
+    ) -> Result<WorkspaceDto, WorkspaceError> {
         let trimmed = raw_path.trim();
         let path = Path::new(trimmed);
         if !path.is_dir() {
@@ -132,6 +137,7 @@ impl WorkspaceManager {
         let canonical_str = canonical.display().to_string();
 
         let git_check = run_git_raw(
+            programs,
             Some(&canonical),
             ["rev-parse", "--is-inside-work-tree"],
             WORKSPACE_GIT_TIMEOUT,
@@ -154,7 +160,7 @@ impl WorkspaceManager {
             });
         }
 
-        let branch = read_current_branch(&canonical);
+        let branch = read_current_branch(programs, &canonical);
         let name = canonical
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -232,8 +238,9 @@ impl WorkspaceManager {
     }
 }
 
-fn read_current_branch(repo_dir: &Path) -> Option<String> {
+fn read_current_branch(programs: &ProgramTable, repo_dir: &Path) -> Option<String> {
     if let Ok(output) = run_git_raw(
+        programs,
         Some(repo_dir),
         ["rev-parse", "--abbrev-ref", "HEAD"],
         WORKSPACE_GIT_TIMEOUT,
@@ -246,6 +253,7 @@ fn read_current_branch(repo_dir: &Path) -> Option<String> {
     }
 
     let output = run_git_raw(
+        programs,
         Some(repo_dir),
         ["symbolic-ref", "--short", "HEAD"],
         WORKSPACE_GIT_TIMEOUT,

@@ -12,8 +12,8 @@ use zaino_config::{
     parse_markdown_document, sha256_hex,
 };
 use zaino_harness::{
-    NativeTargetKind, allowed_partial_json_targets, classify_native_path, native_scan_dirs,
-    native_scan_files,
+    NativeTarget, NativeTargetKind, allowed_partial_json_targets, classify_native_path,
+    native_scan_dirs, native_scan_files,
 };
 
 use crate::generate::{
@@ -21,7 +21,7 @@ use crate::generate::{
 };
 use crate::identity::{MachineIdentityError, read_env_machine, resolve_machine_identity};
 use crate::import::ImportReport;
-use crate::paths::{DaemonPaths, paths_lexically_equal};
+use crate::paths::{DaemonPaths, paths_lexically_equal, strip_root_prefix};
 
 type OwnedSubEntries = BTreeMap<String, BTreeMap<String, ManifestSubEntry>>;
 
@@ -218,8 +218,8 @@ fn detect_drift_with_manifest(
         }
         let canonical_home = canonicalize_if_exists(paths.home_dir())?
             .unwrap_or_else(|| paths.home_dir().to_path_buf());
-        let canonical_claude = paths.claude_paths();
-        let harness = classify_native_path(&canonical_home, &canonical_claude, &native_path)
+        let native_paths = paths.native_override_paths();
+        let harness = classify_native_path(&canonical_home, &native_paths, &native_path)
             .map(|kind| harness_for_kind(&kind).to_owned());
         report.unmanaged.push(NativeFileStatus {
             path: native_path,
@@ -239,6 +239,7 @@ pub struct DriftedStoreTarget {
     pub native_path: PathBuf,
     /// `true` when one Store file maps to this native file without concatenation or partial JSON.
     pub one_to_one: bool,
+    pub adopt_into_source: bool,
 }
 
 /// Maps each Store-relative path with Drift to its native target and Adopt capability.
@@ -268,12 +269,14 @@ pub fn drifted_store_targets(
             continue;
         };
         let one_to_one = one_to_one_store_path(paths, &status.path, entry)?.is_some();
+        let adopt_into_source = crate::import::can_adopt_into_source(paths, &status.path, entry);
         for source in &entry.sources {
             targets
                 .entry(source.clone())
                 .or_insert_with(|| DriftedStoreTarget {
                     native_path: status.path.clone(),
                     one_to_one,
+                    adopt_into_source,
                 });
         }
         if let Some(sub_entries) = &entry.owned_sub_entries {
@@ -284,6 +287,7 @@ pub fn drifted_store_targets(
                         .or_insert_with(|| DriftedStoreTarget {
                             native_path: status.path.clone(),
                             one_to_one,
+                            adopt_into_source,
                         });
                 }
             }
@@ -308,15 +312,18 @@ pub(crate) fn one_to_one_store_path(
     };
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.claude_paths();
-    let Some(kind) = classify_native_path(&canonical_home, &canonical_claude, native_path) else {
+    let native_paths = paths.native_override_paths();
+    let Some(kind) = classify_native_path(&canonical_home, &native_paths, native_path) else {
         return Ok(None);
     };
     let Some(expected) = one_to_one_destination(&kind) else {
         return Ok(None);
     };
-    let rule_alias = match &kind {
-        NativeTargetKind::AgyTopicRule { file_name } if &expected != source => {
+    let rule_alias = match &kind.kind {
+        NativeTargetKind::TopicRule {
+            file_name,
+            allows_alias: true,
+        } if &expected != source => {
             let source_path = Path::new(source);
             if source_path.parent() != Some(Path::new("rules"))
                 || source_path.extension() != Some(std::ffi::OsStr::new("md"))
@@ -334,9 +341,8 @@ pub(crate) fn one_to_one_store_path(
         return Ok(None);
     }
     if matches!(
-        &kind,
-        NativeTargetKind::ClaudeSkill { rel_path, .. }
-            | NativeTargetKind::AgySkill { rel_path, .. }
+        &kind.kind,
+        NativeTargetKind::Skill { rel_path, .. }
             if rel_path.as_path() != Path::new("SKILL.md")
     ) {
         // Supporting skill files only need the secret scan, so they need no Markdown parsing.
@@ -375,30 +381,26 @@ pub(crate) fn one_to_one_store_path(
     Ok(Some(source.clone()))
 }
 
-fn one_to_one_destination(kind: &NativeTargetKind) -> Option<String> {
-    match kind {
-        NativeTargetKind::ClaudeTopicRule { file_name }
-        | NativeTargetKind::AgyTopicRule { file_name } => Some(format!("rules/{file_name}")),
-        NativeTargetKind::ClaudeSkill {
-            skill_name,
-            rel_path,
-        }
-        | NativeTargetKind::AgySkill {
+fn one_to_one_destination(target: &NativeTarget) -> Option<String> {
+    match &target.kind {
+        NativeTargetKind::TopicRule { file_name, .. } => Some(format!("rules/{file_name}")),
+        NativeTargetKind::Skill {
             skill_name,
             rel_path,
         } => Some(format!(
             "skills/{skill_name}/{}",
             rel_path.to_string_lossy().replace('\\', "/")
         )),
-        NativeTargetKind::ClaudeCommand { file_name } => Some(format!("commands/{file_name}")),
-        NativeTargetKind::ClaudeAgent { file_name } => Some(format!("agents/{file_name}")),
-        NativeTargetKind::ClaudeRootRule
-        | NativeTargetKind::ClaudeMcpConfig
-        | NativeTargetKind::ClaudeSettings
-        | NativeTargetKind::AgyRootRule
-        | NativeTargetKind::AgyMcpConfig
-        | NativeTargetKind::AgyHooks
-        | NativeTargetKind::AgySettings => None,
+        NativeTargetKind::RoutedMarkdown {
+            store_dir,
+            file_name,
+        } => Some(format!("{store_dir}/{file_name}")),
+        NativeTargetKind::RootRule { .. }
+        | NativeTargetKind::SharedMcpConfig
+        | NativeTargetKind::McpConfig
+        | NativeTargetKind::SettingsWithGuards
+        | NativeTargetKind::Hooks
+        | NativeTargetKind::Settings => None,
     }
 }
 
@@ -586,22 +588,22 @@ pub(crate) fn record_adopted_path(
     };
     let original = manifest.clone();
 
-    let matched_key = find_manifest_key(&manifest, abs_path)?;
+    let default_key = lexical_native_path(paths, abs_path)?;
+    let matched_key = find_manifest_slot(&manifest, &default_key).map(|(key, _)| key.clone());
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.claude_paths();
-    let kind = classify_native_path(&canonical_home, &canonical_claude, abs_path);
-    let partial_targets = allowed_partial_json_targets(paths.home_dir(), &paths.claude_paths());
-    let default_key = dunce::simplified(abs_path);
+    let native_paths = paths.native_override_paths();
+    let kind = classify_native_path(&canonical_home, &native_paths, abs_path);
+    let partial_targets = allowed_partial_json_targets(paths.home_dir(), &native_paths);
     let is_partial = partial_targets.iter().any(|target| {
-        paths_lexically_equal(target, abs_path)
+        paths_lexically_equal(target, &default_key)
             || matched_key
                 .as_ref()
                 .is_some_and(|key| paths_lexically_equal(target, key))
     });
 
     if is_partial {
-        let key = matched_key.unwrap_or_else(|| default_key.to_path_buf());
+        let key = matched_key.unwrap_or_else(|| default_key.clone());
         let disk_obj = parse_json_object(abs_path, disk_bytes)?;
         let entry = manifest
             .entries
@@ -631,7 +633,7 @@ pub(crate) fn record_adopted_path(
         }
     } else if let Some(kind) = kind {
         manifest.entries.insert(
-            default_key.to_path_buf(),
+            default_key,
             ManifestEntry {
                 harness: harness_for_kind(&kind).to_owned(),
                 sources: store_sources(paths, report),
@@ -644,6 +646,23 @@ pub(crate) fn record_adopted_path(
 
     save_manifest_if_changed(paths, &manifest, &original, created)?;
     Ok(())
+}
+
+/// Maps a canonical import path back to the lexical native path that `generate` records.
+///
+/// A symlinked ancestor such as macOS `/var` makes the canonical form differ from the
+/// native roots, so manifest keys must keep the lexical form. Only the canonical prefix of a
+/// native root is swapped back. Matching by file identity would merge sibling Harness paths
+/// that are symlinks to one file.
+fn lexical_native_path(paths: &DaemonPaths, abs_path: &Path) -> Result<PathBuf, DriftError> {
+    let native_paths = paths.native_override_paths();
+    for root in [native_paths.root_dir.as_path(), paths.home_dir()] {
+        let canonical = canonicalize_if_exists(root)?;
+        if let Some(rel) = strip_root_prefix(abs_path, root, canonical.as_deref()) {
+            return Ok(root.join(rel));
+        }
+    }
+    Ok(dunce::simplified(abs_path).to_path_buf())
 }
 
 fn save_manifest_if_changed(
@@ -675,7 +694,7 @@ fn update_partial_json_entry(
     path: &Path,
     entry: &mut ManifestEntry,
     disk_obj: &Map<String, Value>,
-    kind: Option<&NativeTargetKind>,
+    kind: Option<&NativeTarget>,
 ) -> Result<(), DriftError> {
     let mut section_keys: BTreeSet<String> = entry
         .owned_sections
@@ -720,9 +739,9 @@ fn update_partial_json_entry(
     Ok(())
 }
 
-fn managed_partial_sections(kind: Option<&NativeTargetKind>) -> Option<BTreeSet<String>> {
-    match kind {
-        Some(NativeTargetKind::ClaudeMcpConfig) => Some(BTreeSet::from(["mcpServers".to_owned()])),
+fn managed_partial_sections(kind: Option<&NativeTarget>) -> Option<BTreeSet<String>> {
+    match kind.map(|target| &target.kind) {
+        Some(NativeTargetKind::SharedMcpConfig) => Some(BTreeSet::from(["mcpServers".to_owned()])),
         _ => None,
     }
 }
@@ -926,29 +945,52 @@ fn find_manifest_entry<'a>(
     Ok(None)
 }
 
-pub(crate) fn find_manifest_key(
-    manifest: &StateManifest,
+/// Finds the manifest slot that tracks the lexical native path `key`.
+///
+/// It matches by path, never by file identity, so symlinked sibling Harness paths keep their
+/// own entries.
+fn find_manifest_slot<'a>(
+    manifest: &'a StateManifest,
+    key: &Path,
+) -> Option<(&'a PathBuf, &'a ManifestEntry)> {
+    manifest.entries.get_key_value(key).or_else(|| {
+        manifest
+            .entries
+            .iter()
+            .find(|(tracked, _)| paths_lexically_equal(tracked, key))
+    })
+}
+
+/// Match an Adopt request through an ancestor alias without resolving the final component.
+/// Callers validate and use the recorded path so a redirected tracked file is still refused.
+pub(crate) fn adopt_manifest_slot<'a>(
+    manifest: &'a StateManifest,
+    native: &Path,
+) -> Option<(&'a PathBuf, &'a ManifestEntry)> {
+    find_manifest_slot(manifest, native).or_else(|| {
+        let name = native.file_name()?;
+        let parent = native.parent()?.canonicalize().ok()?;
+        let mut matches = manifest.entries.iter().filter(|(tracked, _)| {
+            tracked.file_name() == Some(name)
+                && tracked
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .as_ref()
+                    == Some(&parent)
+        });
+        let entry = matches.next()?;
+        matches.next().is_none().then_some(entry)
+    })
+}
+
+/// Returns the manifest entry that tracks `abs_path`, which may be in canonical form.
+pub(crate) fn tracked_manifest_entry<'a>(
+    paths: &DaemonPaths,
+    manifest: &'a StateManifest,
     abs_path: &Path,
-) -> Result<Option<PathBuf>, DriftError> {
-    if manifest.entries.contains_key(abs_path) {
-        return Ok(Some(abs_path.to_path_buf()));
-    }
-    for path in manifest.entries.keys() {
-        if paths_lexically_equal(path, abs_path) {
-            return Ok(Some(path.clone()));
-        }
-    }
-    let Some(target_canon) = canonicalize_if_exists(abs_path)? else {
-        return Ok(None);
-    };
-    for path in manifest.entries.keys() {
-        if let Some(entry_canon) = canonicalize_if_exists(path)?
-            && entry_canon == target_canon
-        {
-            return Ok(Some(path.clone()));
-        }
-    }
-    Ok(None)
+) -> Result<Option<&'a ManifestEntry>, DriftError> {
+    let key = lexical_native_path(paths, abs_path)?;
+    Ok(find_manifest_slot(manifest, &key).map(|(_, entry)| entry))
 }
 
 fn resolve_cli_path(path: &Path) -> PathBuf {
@@ -1020,14 +1062,14 @@ impl From<GenerateError> for DriftError {
 }
 
 fn collect_existing_native_files(paths: &DaemonPaths) -> Result<Vec<PathBuf>, DriftError> {
-    let claude = paths.claude_paths();
+    let native_paths = paths.native_override_paths();
     let mut out = Vec::new();
-    for candidate in native_scan_files(paths.home_dir(), &claude) {
+    for candidate in native_scan_files(paths.home_dir(), &native_paths) {
         if path_exists_on_disk(&candidate)? {
             out.push(candidate);
         }
     }
-    for dir in native_scan_dirs(paths.home_dir(), &claude) {
+    for dir in native_scan_dirs(paths.home_dir(), &native_paths) {
         collect_files_recursive(&dir, &mut out)?;
     }
     out.sort();
@@ -1064,20 +1106,6 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Dri
     Ok(())
 }
 
-const fn harness_for_kind(kind: &NativeTargetKind) -> &'static str {
-    match kind {
-        NativeTargetKind::ClaudeRootRule
-        | NativeTargetKind::ClaudeTopicRule { .. }
-        | NativeTargetKind::ClaudeSkill { .. }
-        | NativeTargetKind::ClaudeCommand { .. }
-        | NativeTargetKind::ClaudeAgent { .. }
-        | NativeTargetKind::ClaudeMcpConfig
-        | NativeTargetKind::ClaudeSettings => "claude",
-        NativeTargetKind::AgyRootRule
-        | NativeTargetKind::AgyTopicRule { .. }
-        | NativeTargetKind::AgySkill { .. }
-        | NativeTargetKind::AgyMcpConfig
-        | NativeTargetKind::AgyHooks
-        | NativeTargetKind::AgySettings => "agy",
-    }
+const fn harness_for_kind(target: &NativeTarget) -> &'static str {
+    target.harness.as_str()
 }

@@ -3,153 +3,202 @@
 use std::path::{Component, Path, PathBuf};
 
 use zaino_config::{
-    Frontmatter, FrontmatterError, HookTool, PolicyMode, convert_legacy_conditionals,
+    Frontmatter, FrontmatterError, HookEvent, HookTool, convert_legacy_conditionals,
     parse_markdown_document,
 };
 
-use crate::{Harness, agy};
+use crate::Harness;
 
-/// Classified native Harness file path relative to a user home directory.
+/// A classified file together with the Harness that owns its native format.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NativeTargetKind {
-    /// `~/.claude/CLAUDE.md`
-    ClaudeRootRule,
-    /// `~/.claude/rules/<file_name>`
-    ClaudeTopicRule {
-        /// File name inside `rules/`.
-        file_name: String,
-    },
-    /// `~/.claude/skills/<skill_name>/<rel_path>`
-    ClaudeSkill {
-        /// Skill directory name.
-        skill_name: String,
-        /// Path relative to the skill directory (`SKILL.md`, `references/...`, etc.).
-        rel_path: PathBuf,
-    },
-    /// `~/.claude/commands/<file_name>`
-    ClaudeCommand {
-        /// File name inside `commands/`.
-        file_name: String,
-    },
-    /// `~/.claude/agents/<file_name>`
-    ClaudeAgent {
-        /// File name inside `agents/`.
-        file_name: String,
-    },
-    /// `~/.claude.json` (`mcpServers` map)
-    ClaudeMcpConfig,
-    /// `~/.claude/settings.json` (`permissions`, `hooks`, and settings keys)
-    ClaudeSettings,
-    /// `~/.gemini/config/AGENTS.md`
-    AgyRootRule,
-    /// `~/.gemini/config/rules/<file_name>`
-    AgyTopicRule {
-        /// File name inside `rules/`.
-        file_name: String,
-    },
-    /// `~/.gemini/config/skills/<skill_name>/<rel_path>`
-    AgySkill {
-        /// Skill directory name.
-        skill_name: String,
-        /// Path relative to the skill directory.
-        rel_path: PathBuf,
-    },
-    /// `~/.gemini/config/mcp_config.json`
-    AgyMcpConfig,
-    /// `~/.gemini/config/hooks.json`
-    AgyHooks,
-    /// `~/.gemini/config/config.json`
-    AgySettings,
+pub struct NativeTarget {
+    /// Source Harness.
+    pub harness: Harness,
+    /// Import format identified by the adapter.
+    pub kind: NativeTargetKind,
 }
 
-impl NativeTargetKind {
-    /// Returns `true` for root and topic rule targets under `rules/`.
-    #[must_use]
+impl NativeTarget {
+    /// Returns whether this target is imported as a rule.
     pub const fn is_rule(&self) -> bool {
         matches!(
-            self,
-            Self::ClaudeRootRule
-                | Self::ClaudeTopicRule { .. }
-                | Self::AgyRootRule
-                | Self::AgyTopicRule { .. }
+            self.kind,
+            NativeTargetKind::RootRule { .. } | NativeTargetKind::TopicRule { .. }
         )
     }
 }
 
-/// Classifies `path` if it matches a known Claude Code or `agy` native config location.
+/// Import formats shared by native adapters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeTargetKind {
+    /// Root rule, stored separately for each Harness on single-file import.
+    RootRule {
+        /// Default Store filename.
+        store_name: &'static str,
+    },
+    /// A topic rule under the native rules directory.
+    TopicRule {
+        /// File name within the directory.
+        file_name: String,
+        /// Whether Drift can resolve this rule through a Store native-name override.
+        allows_alias: bool,
+    },
+    /// Skill Markdown or one of its supporting files.
+    Skill {
+        /// Native skill directory name.
+        skill_name: String,
+        /// Path relative to the skill directory.
+        rel_path: PathBuf,
+    },
+    /// A custom command or custom subagent.
+    RoutedMarkdown {
+        /// Store directory for the entry.
+        store_dir: &'static str,
+        /// Native filename.
+        file_name: String,
+    },
+    /// MCP servers stored within a shared native JSON file.
+    SharedMcpConfig,
+    /// A dedicated native MCP config file.
+    McpConfig,
+    /// Native settings with embedded hooks and permission policies.
+    SettingsWithGuards,
+    /// Dedicated native hooks file.
+    Hooks,
+    /// Native settings file with no embedded Guards.
+    Settings,
+}
+
+/// Native inputs for a bulk Store import.
+pub struct ImportLayout {
+    /// Native root rule.
+    pub root_rule: PathBuf,
+    /// Store filename for an unmerged root rule.
+    pub root_store_name: &'static str,
+    /// Native topic rules directory.
+    pub rules_dir: PathBuf,
+    /// Native skills directory.
+    pub skills_dir: PathBuf,
+    /// Directories that contain Harness-routed Markdown and their Store names.
+    pub routed_markdown: Vec<(&'static str, PathBuf)>,
+    /// Native MCP server config file.
+    pub mcp_config: PathBuf,
+    /// Native settings path and format.
+    pub settings: (PathBuf, NativeTargetKind),
+    /// Dedicated native hook file, when used.
+    pub hooks: Option<PathBuf>,
+}
+
+/// Native paths and traversal policy for Effective config discovery.
+#[derive(Clone, Copy)]
+pub enum ProjectLayout {
+    /// Walk to the filesystem root and resolve instruction imports.
+    Ancestors(AncestorProjectLayout),
+    /// Walk to the repository root, or inspect only the target outside git.
+    Repository {
+        /// Instructions relative to each directory.
+        instructions: &'static [&'static str],
+        /// Additional instructions loaded only in the target directory.
+        local_instructions: &'static [&'static str],
+        /// Topic rule directory relative to each directory.
+        rules: [&'static str; 2],
+        /// Skills directory relative to each directory.
+        skills: [&'static str; 2],
+    },
+}
+
+/// Native input paths for a Harness that traverses all ancestors.
+#[derive(Clone, Copy)]
+pub struct AncestorProjectLayout {
+    /// Root instructions relative to each ancestor.
+    pub instructions: &'static [&'static str],
+    /// Native configuration directory under each ancestor.
+    pub config_dir: &'static str,
+    /// Nested instruction file in the configuration directory.
+    pub nested_instruction: &'static str,
+    /// Settings files in the configuration directory.
+    pub settings: &'static [&'static str],
+    /// Project MCP configuration relative to each ancestor.
+    pub mcp_config: &'static str,
+    /// Reason shown for global files discovered through the home ancestor.
+    pub leak_reason: &'static str,
+}
+
+pub(crate) fn standard_hook_event(raw: &str) -> Option<HookEvent> {
+    match raw {
+        "SessionStart" => Some(HookEvent::SessionStart),
+        "SessionEnd" => Some(HookEvent::SessionEnd),
+        "PreToolUse" => Some(HookEvent::PreToolUse),
+        "PostToolUse" => Some(HookEvent::PostToolUse),
+        _ => None,
+    }
+}
+
+impl Harness {
+    /// Whether a filename identifies an adapter’s root instruction file.
+    pub fn is_root_instruction_name(self, file_name: &str) -> bool {
+        file_name.eq_ignore_ascii_case(self.adapter().root_instruction_name)
+    }
+
+    /// Interprets a recognized native permission mode.
+    pub fn import_policy_mode(self, mode: &str) -> Option<zaino_config::PolicyMode> {
+        self.adapter()
+            .import_policy_mode
+            .and_then(|parse| parse(mode))
+    }
+
+    /// Interprets an event name found in native hook configuration.
+    pub fn import_hook_event(self, raw: &str) -> Option<HookEvent> {
+        (self.adapter().import_hook_event)(raw)
+    }
+
+    /// Describes project discovery for this native format.
+    pub const fn project_layout(self) -> ProjectLayout {
+        self.adapter().project_layout
+    }
+
+    /// Returns whether a native rule loads on demand.
+    pub fn rule_is_on_demand(self, frontmatter: &Frontmatter) -> bool {
+        (self.adapter().rule_is_on_demand)(frontmatter)
+    }
+
+    /// Resolves the native inputs for bulk import.
+    pub fn import_layout(
+        self,
+        home: &Path,
+        override_paths: &crate::NativeOverridePaths,
+    ) -> ImportLayout {
+        (self.adapter().import_layout)(home, override_paths)
+    }
+}
+
+pub(crate) enum PathClassification {
+    OutsideRoot,
+    InsideRoot(Option<NativeTargetKind>),
+}
+
+/// Classifies a path using the native layout of each Harness.
 pub fn classify_native_path(
     home_dir: &Path,
-    claude: &crate::ClaudePaths,
+    native_paths: &crate::NativeOverridePaths,
     path: &Path,
-) -> Option<NativeTargetKind> {
-    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let canonical_claude_mcp = std::fs::canonicalize(&claude.mcp_config_path)
-        .unwrap_or_else(|_| claude.mcp_config_path.clone());
-    if canonical_path == canonical_claude_mcp {
-        return Some(NativeTargetKind::ClaudeMcpConfig);
+) -> Option<NativeTarget> {
+    let canonical_path = canonical_or_raw(path);
+    for harness in Harness::ALL {
+        if let PathClassification::InsideRoot(target) =
+            (harness.adapter().classify)(home_dir, native_paths, &canonical_path)
+        {
+            return target.map(|kind| NativeTarget { harness, kind });
+        }
     }
-
-    let claude_root =
-        std::fs::canonicalize(&claude.root_dir).unwrap_or_else(|_| claude.root_dir.clone());
-    if let Ok(rel) = canonical_path.strip_prefix(&claude_root) {
-        return classify_claude_rel(rel);
-    }
-
-    let agy_root_raw = agy::root_dir(home_dir);
-    let agy_root = std::fs::canonicalize(&agy_root_raw).unwrap_or(agy_root_raw);
-    if let Ok(rel) = canonical_path.strip_prefix(&agy_root) {
-        return classify_agy_rel(rel);
-    }
-
     None
 }
 
-fn classify_claude_rel(rel: &Path) -> Option<NativeTargetKind> {
-    let mut comps = rel.components();
-    let first = comps.next()?.as_os_str().to_str()?;
-    match first {
-        "CLAUDE.md" if comps.next().is_none() => Some(NativeTargetKind::ClaudeRootRule),
-        "settings.json" if comps.next().is_none() => Some(NativeTargetKind::ClaudeSettings),
-        "rules" => single_md_filename(comps)
-            .map(|file_name| NativeTargetKind::ClaudeTopicRule { file_name }),
-        "commands" => {
-            single_md_filename(comps).map(|file_name| NativeTargetKind::ClaudeCommand { file_name })
-        }
-        "agents" => {
-            single_md_filename(comps).map(|file_name| NativeTargetKind::ClaudeAgent { file_name })
-        }
-        "skills" => {
-            skill_rel_parts(comps).map(|(skill_name, rel_path)| NativeTargetKind::ClaudeSkill {
-                skill_name,
-                rel_path,
-            })
-        }
-        _ => None,
-    }
+pub(crate) fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn classify_agy_rel(rel: &Path) -> Option<NativeTargetKind> {
-    let mut comps = rel.components();
-    let first = comps.next()?.as_os_str().to_str()?;
-    match first {
-        "AGENTS.md" if comps.next().is_none() => Some(NativeTargetKind::AgyRootRule),
-        "mcp_config.json" if comps.next().is_none() => Some(NativeTargetKind::AgyMcpConfig),
-        "hooks.json" if comps.next().is_none() => Some(NativeTargetKind::AgyHooks),
-        "config.json" if comps.next().is_none() => Some(NativeTargetKind::AgySettings),
-        "rules" => {
-            single_md_filename(comps).map(|file_name| NativeTargetKind::AgyTopicRule { file_name })
-        }
-        "skills" => {
-            skill_rel_parts(comps).map(|(skill_name, rel_path)| NativeTargetKind::AgySkill {
-                skill_name,
-                rel_path,
-            })
-        }
-        _ => None,
-    }
-}
-
-fn single_md_filename(mut comps: std::path::Components<'_>) -> Option<String> {
+pub(crate) fn single_md_filename(mut comps: std::path::Components<'_>) -> Option<String> {
     let Component::Normal(os_name) = comps.next()? else {
         return None;
     };
@@ -164,7 +213,7 @@ fn single_md_filename(mut comps: std::path::Components<'_>) -> Option<String> {
     Some(name)
 }
 
-fn skill_rel_parts(mut comps: std::path::Components<'_>) -> Option<(String, PathBuf)> {
+pub(crate) fn skill_rel_parts(mut comps: std::path::Components<'_>) -> Option<(String, PathBuf)> {
     let Component::Normal(os_skill) = comps.next()? else {
         return None;
     };
@@ -188,12 +237,10 @@ fn skill_rel_parts(mut comps: std::path::Components<'_>) -> Option<(String, Path
 /// Options controlling how a native Markdown document is normalized into Store format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkdownImportOptions {
-    /// Source Harness (`Claude` or `Agy`).
+    /// Source Harness.
     pub harness: Harness,
-    /// Whether this document is a root rule (`CLAUDE.md` / `AGENTS.md`).
+    /// Whether this document is a root rule.
     pub is_root: bool,
-    /// Whether this document is a Claude command or custom subagent (tagged `harnesses: [claude]`).
-    pub tag_claude_only: bool,
     /// Optional explicit `harnesses` tag to set on the imported frontmatter.
     pub force_harness_tag: Option<Harness>,
     /// Optional native file stem (rules) or directory name (skills) when disambiguated in Store.
@@ -209,15 +256,11 @@ pub fn convert_markdown_for_store(
     let converted_body = convert_legacy_conditionals(&doc.body);
 
     let mut fm = doc.frontmatter;
-    if opts.harness == Harness::Agy && !opts.is_root {
-        fm = fm.without_keys(&["trigger"]);
-    }
+    fm = (opts.harness.adapter().import_frontmatter)(fm, opts.is_root);
     if opts.is_root && !fm.contains_key("root") {
         fm = prepend_root_true(&fm)?;
     }
-    if opts.tag_claude_only {
-        fm = fm.with_string_list("harnesses", &[Harness::Claude.as_str()]);
-    } else if let Some(harness) = opts.force_harness_tag {
+    if let Some(harness) = opts.force_harness_tag {
         fm = fm.with_string_list("harnesses", &[harness.as_str()]);
     }
     if let Some(native_name) = opts.native_name.as_deref() {
@@ -252,25 +295,7 @@ pub fn is_legacy_sync_command_text(cmd: &str) -> bool {
 
 /// Maps a native hook matcher pattern back to Zaino's abstract [`HookTool`] when exact.
 pub fn reverse_map_hook_tool(harness: Harness, raw_matcher: &str) -> Option<HookTool> {
-    match (harness, raw_matcher) {
-        (Harness::Claude, "Bash|PowerShell") | (Harness::Agy, "run_command") => {
-            Some(HookTool::Shell)
-        }
-        (Harness::Claude, "Edit|Write")
-        | (Harness::Agy, "write_to_file|replace_file_content|multi_replace_file_content") => {
-            Some(HookTool::Edit)
-        }
-        (Harness::Claude, "Agent|Task") => Some(HookTool::Subagent),
-        _ => None,
-    }
-}
-
-/// Maps a native Claude `permissions.defaultMode` string to Zaino's [`PolicyMode`].
-pub fn parse_claude_policy_mode(raw: &str) -> PolicyMode {
-    match raw {
-        "default" => PolicyMode::Default,
-        "acceptEdits" => PolicyMode::AcceptEdits,
-        "plan" => PolicyMode::Plan,
-        _ => PolicyMode::Auto,
-    }
+    [HookTool::Shell, HookTool::Edit, HookTool::Subagent]
+        .into_iter()
+        .find(|tool| (harness.adapter().hook_matcher)(*tool) == Some(raw_matcher))
 }

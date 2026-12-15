@@ -99,6 +99,7 @@ mod tests {
         assert!(!state.begin_retry());
 
         state.mark_connected(InitializeResult {
+            daemon_proof: None,
             protocol_version: ProtocolVersion::CURRENT,
             daemon_version: "0.1.0".to_owned(),
             machine: Some("workstation".to_owned()),

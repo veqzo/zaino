@@ -404,6 +404,125 @@ fn gpui_check_rejects_direct_work_and_accepts_off_thread_work() {
     );
 }
 
+// These exact lines preserve the Phase 1 Store schema, collision rules, and
+// legacy Markdown directives. Each entry covers one line, including duplicates.
+const STORE_FORMAT_HARNESS_NAMES: &[(&str, &str)] = &[
+    (
+        "zaino-config/src/conditionals.rs",
+        r#""claude-only" => Some("<!-- harness: claude -->"),"#,
+    ),
+    (
+        "zaino-config/src/conditionals.rs",
+        r#""/claude-only" => Some("<!-- /harness -->"),"#,
+    ),
+    (
+        "zaino-config/src/markdown_store.rs",
+        r#"for (harness, needs_implicit_invocation) in [("claude", false), ("agy", true)] {"#,
+    ),
+    (
+        "zaino-config/src/structured_store/settings.rs",
+        r#"const GUARDED_SECTION: &str = "claude";"#,
+    ),
+    (
+        "zaino-config/src/structured_store/settings.rs",
+        r#"#[serde(default, rename = "claude")]"#,
+    ),
+    (
+        "zaino-config/src/structured_store/settings.rs",
+        r#"#[serde(default, rename = "agy")]"#,
+    ),
+    (
+        "zaino-config/src/structured_store/settings.rs",
+        r#"#[serde(default, rename = "claude")]"#,
+    ),
+    (
+        "zaino-config/src/structured_store/settings.rs",
+        r#"#[serde(default, rename = "agy")]"#,
+    ),
+    (
+        "zaino-daemon/src/import/structured/settings.rs",
+        r#"#[serde(default, rename = "claude", skip_serializing_if = "BTreeMap::is_empty")]"#,
+    ),
+    (
+        "zaino-daemon/src/import/structured/settings.rs",
+        r#"#[serde(default, rename = "agy", skip_serializing_if = "BTreeMap::is_empty")]"#,
+    ),
+];
+
+fn harness_name_lines(src: &str) -> impl Iterator<Item = usize> + '_ {
+    src.lines().enumerate().filter_map(|(idx, line)| {
+        let lower = line.to_ascii_lowercase();
+        zaino_harness::Harness::ALL
+            .iter()
+            .any(|harness| lower.contains(harness.as_str()))
+            .then_some(idx + 1)
+    })
+}
+
+#[test]
+fn shared_source_adds_no_harness_names() {
+    let crates = workspace_root().join("crates");
+    let mut files = Vec::new();
+    for (name, _) in DEPENDENCY_DIRECTIONS {
+        collect_rs_files(&crates.join(name).join("src"), &mut files).expect("walk crate source");
+    }
+    files.sort();
+    let mut violations = Vec::new();
+    let mut exceptions = STORE_FORMAT_HARNESS_NAMES.to_vec();
+    for file in files {
+        let relative = file
+            .strip_prefix(&crates)
+            .expect("file under crates/")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if matches!(
+            relative.as_str(),
+            "zaino-protocol/src/harness_kind.rs"
+                | "zaino-harness/src/agy.rs"
+                | "zaino-harness/src/claude.rs"
+                | "zaino-harness/src/harness.rs"
+                | "zaino-harness/src/lib.rs"
+        ) || relative.starts_with("zaino-harness/src/claude/")
+        {
+            continue;
+        }
+        let src = fs::read_to_string(&file).expect("read Rust source");
+        for (line, content) in src.lines().enumerate() {
+            if harness_name_lines(content).next().is_none() {
+                continue;
+            }
+            if let Some(index) = exceptions
+                .iter()
+                .position(|&(path, expected)| relative == path && content.trim() == expected)
+            {
+                exceptions.swap_remove(index);
+            } else {
+                violations.push(format!("{relative}:{}: {content}", line + 1));
+            }
+        }
+    }
+    assert!(
+        exceptions.is_empty(),
+        "remove unused Store format exceptions: {exceptions:?}"
+    );
+    assert!(
+        violations.is_empty(),
+        "use Harness adapter dispatch:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn harness_name_check_catches_variants_identifiers_and_literals() {
+    let source = r#"
+        Harness::Claude
+        let config = ".agy";
+        let native = CLAUDE_CONFIG_DIR;
+        adapter.phase2()
+    "#;
+    assert_eq!(harness_name_lines(source).collect::<Vec<_>>(), [2, 3, 4]);
+}
+
 #[test]
 fn workspace_is_tidy() {
     let crates_dir = workspace_root().join("crates");

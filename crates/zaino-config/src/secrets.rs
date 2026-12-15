@@ -31,7 +31,7 @@ pub fn is_valid_var_name(name: &str) -> bool {
 pub enum SecretSource {
     /// Inherited or configured process environment variable (also visible to child processes).
     ProcessEnv,
-    /// Machine-local Zaino `.env` file (not loaded automatically by Claude Code).
+    /// Machine-local Zaino `.env` file.
     Dotenv,
 }
 
@@ -136,6 +136,14 @@ impl SecretMap {
         self.get_with_source(key).is_some()
     }
 
+    /// Checks whether text contains a nonempty value from either local secret source.
+    pub fn contains_value_in(&self, text: &str) -> bool {
+        self.env_vars
+            .values()
+            .chain(self.dotenv_vars.values())
+            .any(|value| !value.is_empty() && text.contains(value))
+    }
+
     /// Returns the number of distinct addressable variables across process env and `.env`.
     pub fn len(&self) -> usize {
         let dotenv_only = self
@@ -172,7 +180,7 @@ impl fmt::Debug for SecretMap {
 /// Controls whether valid `${VAR}` placeholders stay intact or are replaced with values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpansionMode {
-    /// Validate that every referenced variable exists, but emit `${VAR}` unchanged (`~/.claude.json`).
+    /// Validate that every referenced variable exists, but emit `${VAR}` unchanged.
     PassThrough,
     /// Replace every referenced `${VAR}` with its resolved value.
     Substitute,

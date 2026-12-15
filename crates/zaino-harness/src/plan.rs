@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zaino_config::{
     ConditionalError, FrontmatterError, HookEntry, HookTool, MachineName, McpServerEntry,
@@ -12,70 +11,13 @@ use zaino_config::{
     StoreRoot, StoreSnapshot,
 };
 
-use crate::agy;
-use crate::claude;
+use crate::Harness;
 use crate::json_merge::{PlannedJsonPatch, StandaloneJsonCarryover};
 
-/// Supported coding-agent Harnesses in Phase 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Harness {
-    /// Claude Code CLI.
-    Claude,
-    /// Antigravity (`agy`) CLI.
-    Agy,
-}
-
-impl Harness {
-    /// All Phase 1 Harnesses in canonical display order.
-    pub const ALL: [Self; 2] = [Self::Claude, Self::Agy];
-
-    /// Returns the lowercase config identifier used in Store routing keys.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Agy => "agy",
-        }
-    }
-
-    /// Returns the human-facing Harness name.
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Agy => "agy",
-        }
-    }
-
-    /// Returns the ACP subprocess launch specification for this Harness.
-    pub fn acp_launch_spec(self) -> AcpLaunchSpec {
-        match self {
-            Self::Claude => claude::acp_launch_spec(),
-            Self::Agy => agy::acp_launch_spec(),
-        }
-    }
-}
-
-/// Pure ACP subprocess launch specification produced by a Harness adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AcpLaunchSpec {
-    /// Executable program name or path.
-    pub program: PathBuf,
-    /// Command-line arguments passed directly to the program.
-    pub args: Vec<String>,
-    /// Additional environment variables required by the Harness adapter.
-    pub env: BTreeMap<String, String>,
-}
-
-impl fmt::Display for Harness {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Host operating system family controlling command quoting and `agy` hook wrapping.
+/// Host operating system family controlling native command formatting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetPlatform {
-    /// Windows (`agy` wraps hooks in PowerShell `-EncodedCommand`).
+    /// Windows.
     Windows,
     /// Unix / macOS / Linux (`sh`-compatible hook execution).
     Unix,
@@ -112,17 +54,19 @@ pub struct GenerationContext<'a> {
     pub store: &'a StoreSnapshot,
     /// Store root path used to resolve `hooks/scripts/` paths.
     pub store_root: &'a StoreRoot,
+    /// Machine-local directory for copies of approved hook scripts.
+    pub hook_script_dir: Option<&'a Path>,
     /// Active Machine identity.
     pub machine: &'a MachineName,
     /// Active Machine Role (`None` generates the shared `Default` config).
     pub role: Option<&'a RoleEntry>,
-    /// User home directory containing `.gemini/config` (and default `.claude` / `.claude.json`).
+    /// User home directory used to resolve default native paths.
     pub home_dir: &'a Path,
-    /// Resolved Claude Code native paths (`$CLAUDE_CONFIG_DIR` or `<home>/.claude`).
-    pub claude_paths: &'a crate::ClaudePaths,
+    /// Resolved native config paths after applying the environment override.
+    pub native_paths: &'a crate::NativeOverridePaths,
     /// Resolved environment and `.env` variables for `${VAR}` validation/substitution.
     pub secrets: &'a SecretMap,
-    /// Target OS family for command formatting and `agy` Windows PowerShell wrapping.
+    /// Target OS family for native command formatting.
     pub platform: TargetPlatform,
 }
 
@@ -159,17 +103,21 @@ impl fmt::Debug for PlannedFile {
 /// Non-fatal generation warnings surfaced on `stderr`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerationWarning {
-    /// `agy` always-on rules (`AGENTS.md` + `trigger: always_on`) approach or exceed 20,000 tokens.
-    AgyAlwaysOnBudget {
+    /// Always-on rules are approaching or exceeding the native budget.
+    AlwaysOnBudget {
+        /// Harness that reported this condition.
+        harness: Harness,
         /// Estimated total always-on tokens (`chars / 4`).
         tokens: usize,
         /// Warning threshold (`16_000`).
         warn_threshold: usize,
-        /// Configured `agy` always-on budget (`20_000`).
+        /// Configured always-on token budget.
         budget: usize,
     },
-    /// Legacy SSE MCP transport is unsupported by `agy` and was skipped cleanly.
-    AgyUnsupportedMcpTransport {
+    /// An unsupported MCP transport was skipped.
+    UnsupportedMcpTransport {
+        /// Harness that reported this condition.
+        harness: Harness,
         /// Store-relative MCP file path.
         store_path: String,
         /// MCP server identifier.
@@ -177,8 +125,10 @@ pub enum GenerationWarning {
         /// Unsupported MCP transport variant.
         transport: McpTransport,
     },
-    /// Abstract hook tool category is unsupported by `agy` when explicitly routed to `agy`.
-    AgyUnsupportedHookTool {
+    /// An explicitly routed hook targets an unsupported tool category.
+    UnsupportedHookTool {
+        /// Harness that reported this condition.
+        harness: Harness,
         /// Store-relative hook file path.
         store_path: String,
         /// Hook identifier.
@@ -191,8 +141,10 @@ pub enum GenerationWarning {
         /// Store-relative hook file path.
         store_path: String,
     },
-    /// Claude `mcpServers` pass-through `${VAR}` resolved only from `.env` and not process env.
-    ClaudeMcpDotenvOnlyVar {
+    /// A pass-through MCP variable resolved only from Zaino’s `.env` file.
+    McpDotenvOnlyVar {
+        /// Harness that reported this condition.
+        harness: Harness,
         /// Store-relative MCP file path.
         store_path: String,
         /// MCP server identifier.
@@ -216,7 +168,8 @@ pub enum GenerationWarning {
 impl fmt::Display for GenerationWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AgyAlwaysOnBudget {
+            Self::AlwaysOnBudget {
+                harness,
                 tokens,
                 warn_threshold,
                 budget,
@@ -224,16 +177,17 @@ impl fmt::Display for GenerationWarning {
                 if *tokens > *budget {
                     write!(
                         f,
-                        "agy always-on rules use ≈{tokens} tokens, exceeding the {budget}-token always-on budget"
+                        "{harness} always-on rules use ≈{tokens} tokens, exceeding the {budget}-token always-on budget"
                     )
                 } else {
                     write!(
                         f,
-                        "agy always-on rules use ≈{tokens} tokens, approaching the {budget}-token always-on budget (warning threshold: {warn_threshold})"
+                        "{harness} always-on rules use ≈{tokens} tokens, approaching the {budget}-token always-on budget (warning threshold: {warn_threshold})"
                     )
                 }
             }
-            Self::AgyUnsupportedMcpTransport {
+            Self::UnsupportedMcpTransport {
+                harness,
                 store_path,
                 server_name,
                 transport,
@@ -245,10 +199,11 @@ impl fmt::Display for GenerationWarning {
                 };
                 write!(
                     f,
-                    "skipping MCP server `{server_name}` ({store_path}) for agy: legacy `{name}` transport is unsupported"
+                    "skipping MCP server `{server_name}` ({store_path}) for {harness}: legacy `{name}` transport is unsupported"
                 )
             }
-            Self::AgyUnsupportedHookTool {
+            Self::UnsupportedHookTool {
+                harness,
                 store_path,
                 hook_name,
                 tool,
@@ -260,7 +215,7 @@ impl fmt::Display for GenerationWarning {
                 };
                 write!(
                     f,
-                    "skipping hook `{hook_name}` ({store_path}) for agy: abstract tool `{tool_name}` is unsupported"
+                    "skipping hook `{hook_name}` ({store_path}) for {harness}: abstract tool `{tool_name}` is unsupported"
                 )
             }
             Self::SkippedLegacySyncHook { store_path } => {
@@ -269,14 +224,16 @@ impl fmt::Display for GenerationWarning {
                     "skipping legacy git-sync hook `{store_path}`; use `zaino-daemon sync` instead"
                 )
             }
-            Self::ClaudeMcpDotenvOnlyVar {
+            Self::McpDotenvOnlyVar {
+                harness,
                 store_path,
                 server_name,
                 var_name,
             } => {
                 write!(
                     f,
-                    "MCP server `{server_name}` ({store_path}) for claude references `${{{var_name}}}` defined only in `.env`; Claude Code does not read Zaino's `.env`"
+                    "MCP server `{server_name}` ({store_path}) for {harness} references `${{{var_name}}}` defined only in `.env`; {} does not read Zaino's `.env`",
+                    harness.display_name()
                 )
             }
             Self::InlineHookVarSubstitution {
@@ -304,7 +261,7 @@ pub struct EntryGenerationError {
     pub harness: Harness,
     /// Store-relative file path defining this entry.
     pub store_path: String,
-    /// Target section or entry identifier (for example `"mcpServers.github"` or `"claude.env.TOKEN"`).
+    /// Target section or entry identifier (for example `"mcpServers.github"`).
     pub entry: String,
     /// Underlying missing-variable error (never contains secret values).
     #[source]
@@ -316,6 +273,8 @@ pub struct EntryGenerationError {
 pub struct GenerationPlan {
     /// Standalone native files to write.
     pub files: Vec<PlannedFile>,
+    /// Content-addressed script tree needed by an approved hook.
+    pub hook_scripts: Option<crate::hooks::HookScriptSnapshot>,
     /// Partial-key updates to merge into shared native JSON files.
     pub json_patches: Vec<PlannedJsonPatch>,
     /// Non-fatal budget or policy warnings.
@@ -351,11 +310,13 @@ pub enum HarnessGenerationError {
         #[source]
         source: FrontmatterError,
     },
-    /// Rendered `agy` rule exceeded the 24 KB per-file limit.
+    /// A rendered rule exceeded the native per-file limit.
     #[error(
-        "agy rule `{store_path}` ({bytes} bytes -> `{target_path}`) exceeds the {max_bytes}-byte (24 KB) per-file limit"
+        "{harness} rule `{store_path}` ({bytes} bytes -> `{target_path}`) exceeds the {max_bytes}-byte (24 KB) per-file limit"
     )]
-    AgyRuleTooLarge {
+    RuleTooLarge {
+        /// Harness that reported this condition.
+        harness: Harness,
         /// Store-relative source path(s).
         store_path: String,
         /// Target native path (`AGENTS.md` or `rules/<name>.md`).
@@ -380,6 +341,15 @@ pub enum HarnessGenerationError {
         store_path: String,
         /// Relative script path inside `hooks/scripts/`.
         script: String,
+    },
+    /// Reading a Store hook script failed before approval.
+    #[error("failed to read hook script `{path}`: {source}")]
+    ReadHookScript {
+        /// Store script path.
+        path: PathBuf,
+        /// Filesystem error.
+        #[source]
+        source: std::io::Error,
     },
     /// A hook entry omitted `command.runtime` for a script whose file extension has no default interpreter.
     #[error(
@@ -489,15 +459,50 @@ pub(crate) fn selects_routing(
     }
 }
 
+/// What a [`PlannedCommand`] renders as in its native Harness file.
+///
+/// The kind decides which approval identity and preview the command gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind<'a> {
+    /// An MCP server entry.
+    McpServer,
+    /// A top-level setting that requires approval.
+    GuardedSetting,
+    /// A hook entry.
+    Hook {
+        /// Native hook event name, or empty when the native entry has its own name.
+        event: &'a str,
+        /// Native hook matcher used to match approval records, when one applies.
+        matcher: Option<&'a str>,
+        /// SHA-256 of the referenced Store script bytes when the hook runs a
+        /// script, or `None` when the hook runs an inline command.
+        script_hash: Option<&'a str>,
+    },
+}
+
+/// A rendered command entry before it is added to a native generation plan.
+pub struct PlannedCommand<'a> {
+    /// Harness that will interpret the command.
+    pub harness: Harness,
+    /// Store-relative source path.
+    pub store_path: &'a str,
+    /// Native entry name, or Store name when the native format has no name.
+    pub name: &'a str,
+    /// What this command renders as.
+    pub kind: CommandKind<'a>,
+    /// Command definition with original variable templates.
+    pub value: &'a serde_json::Value,
+}
+
+pub(crate) type CommandFilter<'a> = dyn FnMut(PlannedCommand<'_>) -> bool + 'a;
+
 fn plan_harness_into(
     harness: Harness,
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
-    match harness {
-        Harness::Claude => claude::plan(ctx, plan),
-        Harness::Agy => agy::plan(ctx, plan),
-    }
+    (harness.adapter().plan)(ctx, plan, allow)
 }
 
 /// Plans native generation for a single [`Harness`] without touching the filesystem.
@@ -506,7 +511,7 @@ pub fn plan_harness_generation(
     ctx: &GenerationContext<'_>,
 ) -> Result<GenerationPlan, HarnessGenerationError> {
     let mut plan = GenerationPlan::default();
-    plan_harness_into(harness, ctx, &mut plan)?;
+    plan_harness_into(harness, ctx, &mut plan, &mut |_| true)?;
     Ok(plan)
 }
 
@@ -514,70 +519,72 @@ pub fn plan_harness_generation(
 pub fn plan_generation(
     ctx: &GenerationContext<'_>,
 ) -> Result<GenerationPlan, HarnessGenerationError> {
+    plan_generation_with_command_filter(ctx, &mut |_| true)
+}
+
+/// Plans generation with an entry filter. Rejected entries use the same native
+/// carryover rules as entries with missing variables.
+pub fn plan_generation_with_command_filter(
+    ctx: &GenerationContext<'_>,
+    allow: &mut dyn FnMut(PlannedCommand<'_>) -> bool,
+) -> Result<GenerationPlan, HarnessGenerationError> {
     let mut combined = GenerationPlan::default();
     for harness in Harness::ALL {
-        plan_harness_into(harness, ctx, &mut combined)?;
+        plan_harness_into(harness, ctx, &mut combined, allow)?;
     }
     Ok(combined)
 }
 
 /// Returns native target directories above which stale empty-directory pruning must stop.
-pub fn native_cleanup_boundaries(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
-    let mut boundaries = Vec::new();
-    for harness in Harness::ALL {
-        let mut dirs = match harness {
-            Harness::Claude => claude::cleanup_boundaries(claude),
-            Harness::Agy => agy::cleanup_boundaries(home_dir),
-        };
-        boundaries.append(&mut dirs);
-    }
-    boundaries
+pub fn native_cleanup_boundaries(
+    home_dir: &Path,
+    native_paths: &crate::NativeOverridePaths,
+) -> Vec<PathBuf> {
+    Harness::ALL
+        .into_iter()
+        .flat_map(|harness| (harness.adapter().cleanup_boundaries)(home_dir, native_paths))
+        .collect()
 }
 
 /// Returns the shared native JSON files subject to partial-key ownership.
 ///
 /// Stale cleanup must never delete these files as a whole.
-pub fn allowed_partial_json_targets(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
-    vec![
-        claude.mcp_config_path.clone(),
-        claude.settings_path(),
-        agy::config_path(home_dir),
-    ]
+pub fn allowed_partial_json_targets(
+    home_dir: &Path,
+    native_paths: &crate::NativeOverridePaths,
+) -> Vec<PathBuf> {
+    Harness::ALL
+        .into_iter()
+        .flat_map(|harness| (harness.adapter().partial_json_targets)(home_dir, native_paths))
+        .collect()
 }
 
 /// Returns shared native JSON files whose Zaino-owned keys use pass-through `${VAR}` syntax
 /// rather than substituted secret values.
-pub fn passthrough_partial_json_targets(claude: &crate::ClaudePaths) -> Vec<PathBuf> {
-    vec![claude.mcp_config_path.clone()]
+pub fn passthrough_partial_json_targets(native_paths: &crate::NativeOverridePaths) -> Vec<PathBuf> {
+    vec![native_paths.mcp_config_path.clone()]
 }
 
 /// Returns the individually managed native Harness config files to inspect for Drift.
-pub fn native_scan_files(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
-    let claude_root = &claude.root_dir;
-    let agy_root = agy::root_dir(home_dir);
-    vec![
-        claude.mcp_config_path.clone(),
-        claude_root.join("CLAUDE.md"),
-        claude.settings_path(),
-        agy_root.join("AGENTS.md"),
-        agy::mcp_config_path(home_dir),
-        agy::hooks_path(home_dir),
-        agy::config_path(home_dir),
-    ]
+pub fn native_scan_files(
+    home_dir: &Path,
+    native_paths: &crate::NativeOverridePaths,
+) -> Vec<PathBuf> {
+    Harness::ALL
+        .into_iter()
+        .flat_map(|harness| (harness.adapter().scan_files)(home_dir, native_paths))
+        .collect()
 }
 
 /// Returns native Harness directories whose files are individually managed.
-pub fn native_scan_dirs(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
-    let claude_root = &claude.root_dir;
-    let agy_root = agy::root_dir(home_dir);
-    vec![
-        claude_root.join("rules"),
-        claude_root.join("commands"),
-        claude_root.join("agents"),
-        claude_root.join("skills"),
-        agy_root.join("rules"),
-        agy_root.join("skills"),
-    ]
+pub fn native_scan_dirs(
+    home_dir: &Path,
+    native_paths: &crate::NativeOverridePaths,
+) -> Vec<PathBuf> {
+    Harness::ALL
+        .into_iter()
+        .flat_map(|harness| (harness.adapter().scan_dirs)(home_dir, native_paths))
+        .collect()
 }
 
 pub(crate) fn serialize_json_pretty(
@@ -592,4 +599,14 @@ pub(crate) fn serialize_json_pretty(
     })?;
     bytes.push(b'\n');
     Ok(bytes)
+}
+
+pub(crate) fn json_entries(
+    value: &serde_json::Value,
+) -> impl Iterator<Item = (&str, &serde_json::Value)> {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (key.as_str(), value))
 }

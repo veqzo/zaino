@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -19,7 +20,7 @@ use zaino_daemon::{
     start_server,
 };
 use zaino_protocol::{
-    DOMAIN_ERROR, INCOMPATIBLE_VERSION, METHOD_INITIALIZE, METHOD_SESSION_ARCHIVE,
+    DOMAIN_ERROR, DaemonAuth, INCOMPATIBLE_VERSION, METHOD_INITIALIZE, METHOD_SESSION_ARCHIVE,
     METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST,
     METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE,
     METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_SESSION_EVENT, PROTOCOL_VERSION,
@@ -81,9 +82,14 @@ impl SessionTestHarness {
     async fn connect(&self) -> anyhow::Result<WsClient> {
         let url = format!("ws://{}", self.handle.local_addr);
         let mut req = url.into_client_request()?;
+        let key = req
+            .headers()
+            .get(http::header::SEC_WEBSOCKET_KEY)
+            .context("WebSocket key")?;
+        let credential = DaemonAuth::new(self.token.trim()).upgrade_token(key.as_bytes());
         req.headers_mut().insert(
             http::header::AUTHORIZATION,
-            format!("Bearer {}", self.token).parse()?,
+            format!("Bearer {credential}").parse()?,
         );
         let (ws, _) = connect_async(req).await?;
         Ok(ws)
@@ -126,6 +132,7 @@ async fn initialize_v3(ws: &mut WsClient, id: i64) -> anyhow::Result<Value> {
         METHOD_INITIALIZE,
         Some(json!({
             "protocol_version": PROTOCOL_VERSION,
+            "nonce": ([42_u8; 32]),
             "client_name": "zaino-sessions-test",
             "client_version": "0.1.0",
             "capabilities": { "live_notifications": true }

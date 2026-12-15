@@ -1,5 +1,6 @@
 //! Phase 1 RPC method names, parameter schemas, result schemas, and live notifications.
 
+use crate::HarnessKind;
 use serde::{Deserialize, Serialize};
 
 use crate::ProtocolVersion;
@@ -10,12 +11,16 @@ pub const METHOD_INITIALIZE: &str = "initialize";
 pub const METHOD_DAEMON_STATUS: &str = "daemon.status";
 /// Method name for requesting a graceful Daemon restart.
 pub const METHOD_DAEMON_RESTART: &str = "daemon.restart";
+/// Request graceful Daemon shutdown.
+pub const METHOD_DAEMON_SHUTDOWN: &str = "daemon.shutdown";
 /// Method name for listing Store entries.
 pub const METHOD_CONFIG_LIST: &str = "config.list";
 /// Method name for reading a single Store file.
 pub const METHOD_CONFIG_READ: &str = "config.read";
 /// Method name for adopting an external/native file into the Store.
 pub const METHOD_CONFIG_ADOPT: &str = "config.adopt";
+/// Write a drifted native file back to its recorded Store source.
+pub const METHOD_CONFIG_ADOPT_INTO_SOURCE: &str = "config.adopt_into_source";
 /// Method name for regenerating native Harness Agent config from the Store.
 pub const METHOD_CONFIG_REGENERATE: &str = "config.regenerate";
 /// Method name for importing a file into the Store.
@@ -74,21 +79,11 @@ pub const NOTIFY_PACKAGES_CHANGED: &str = "packages.changed";
 /// Notification emitted when a Session produces a live event.
 pub const NOTIFY_SESSION_EVENT: &str = "session.event";
 
-/// Wire identifier for a supported Phase 1 Harness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessKind {
-    /// Anthropic Claude Code.
-    Claude,
-    /// Antigravity (`agy`).
-    Agy,
-}
-
 /// Wire identifier for an Agent config category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigCategoryKind {
-    /// Rules (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `rules/*.md`, Role instructions).
+    /// Rules (project instructions, `rules/*.md`, and Role instructions).
     Rules,
     /// Skills (`skills/*/SKILL.md`).
     Skills,
@@ -143,6 +138,8 @@ pub struct DaemonCapabilities {
 pub struct InitializeParams {
     /// Integer protocol version spoken by the Client.
     pub protocol_version: ProtocolVersion,
+    /// Fresh Client challenge. Absent only when decoding an older Client request.
+    pub nonce: Option<[u8; 32]>,
     /// Human-readable Client name (e.g. `"zaino"`).
     pub client_name: String,
     /// Client semantic version.
@@ -157,6 +154,8 @@ pub struct InitializeParams {
 pub struct InitializeResult {
     /// Negotiated integer protocol version.
     pub protocol_version: ProtocolVersion,
+    /// Daemon proof of possession, checked before the Client trusts the result.
+    pub daemon_proof: Option<[u8; 32]>,
     /// Daemon crate version.
     pub daemon_version: String,
     /// Configured Machine name, if any.
@@ -195,6 +194,13 @@ pub struct DaemonRestartResult {
     pub message: String,
 }
 
+/// Result returned by `daemon.shutdown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonShutdownResult {
+    /// Whether the Daemon accepted the shutdown request.
+    pub accepted: bool,
+}
+
 /// Parameters for `config.list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigListParams {
@@ -224,6 +230,9 @@ pub struct StoreEntrySummary {
     /// Whether the native target maps 1:1 to this Store file and can be adopted.
     #[serde(default)]
     pub one_to_one: bool,
+    /// Whether Adopt into existing source is available for this native target.
+    #[serde(default)]
+    pub adopt_into_source: bool,
 }
 
 /// Result returned by `config.list`.
@@ -249,7 +258,7 @@ pub struct ConfigReadResult {
     pub content: String,
 }
 
-/// Parameters for `config.adopt`.
+/// Parameters for `config.adopt` and `config.adopt_into_source`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigAdoptParams {
     /// Absolute path to an existing native or project file to adopt into the Store.
@@ -258,7 +267,7 @@ pub struct ConfigAdoptParams {
     pub store_path: String,
 }
 
-/// Result returned by `config.adopt`.
+/// Result returned by `config.adopt` and `config.adopt_into_source`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigAdoptResult {
     /// Store-relative destination path written.
@@ -310,6 +319,9 @@ pub struct ConfigRegenerateParams {
     pub overwrite: Vec<String>,
 }
 
+/// Method name for listing pending commands or granting Machine-local approval.
+pub const METHOD_CONFIG_APPROVE: &str = "config.approve";
+
 /// Result returned by `config.regenerate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigRegenerateResult {
@@ -325,6 +337,42 @@ pub struct ConfigRegenerateResult {
     pub warnings: Vec<String>,
     /// Per-entry generation errors.
     pub entry_errors: Vec<String>,
+    /// Commands withheld until approved on this Machine.
+    #[serde(default)]
+    pub pending_approvals: Vec<PendingApproval>,
+}
+
+/// A withheld command and its redacted native command previews.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    /// Stable identifier for this normalized command entry.
+    pub id: String,
+    /// Harness that would receive the command.
+    pub harness: String,
+    /// Store-relative source of the command.
+    pub store_path: String,
+    /// Previous native command, when identifiable.
+    pub old: Option<String>,
+    /// Proposed native command.
+    pub new: String,
+}
+
+/// Parameters for `config.approve`. An empty list requests pending commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigApproveParams {
+    /// Pending IDs the caller has reviewed.
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// Result returned by `config.approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigApproveResult {
+    /// Number of approvals recorded.
+    pub approved: usize,
+    /// Commands still pending.
+    pub pending_approvals: Vec<PendingApproval>,
 }
 
 /// Parameters for `effective.compute`.
@@ -332,7 +380,7 @@ pub struct ConfigRegenerateResult {
 pub struct EffectiveComputeParams {
     /// Target directory to inspect.
     pub dir: String,
-    /// Target Harness (`"claude"` or `"agy"`).
+    /// Target Harness.
     pub harness: HarnessKind,
     /// Optional Role identifier for Role preview.
     #[serde(default)]
@@ -369,7 +417,7 @@ pub enum ItemSourceDto {
     Project,
     /// Native Harness file/entry not managed by Zaino.
     Unmanaged,
-    /// `~/.claude/` discovered as a parent directory under `$HOME` for Claude Code.
+    /// Home Harness configuration discovered as a parent directory.
     Leak {
         /// Why this item loads.
         reason: String,
@@ -725,6 +773,9 @@ pub struct SyncRunResult {
     pub pushed: bool,
     /// Number of native files written by post-sync `generate`.
     pub generated_files: usize,
+    /// Commands withheld until approved on this Machine.
+    #[serde(default)]
+    pub pending_approvals: Vec<PendingApproval>,
     /// Human-readable summary message.
     pub message: String,
 }
@@ -1005,7 +1056,7 @@ pub enum SessionEventKind {
 pub struct SessionCreateParams {
     /// Target Workspace identifier.
     pub workspace_id: String,
-    /// Harness identifier (e.g. `"claude"`, `"agy"`).
+    /// Harness identifier (matching `HarnessKind`).
     pub harness: String,
     /// Optional Role name.
     #[serde(default)]

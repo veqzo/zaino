@@ -9,7 +9,7 @@ use super::StructuredStoreError;
 /// One Role assignment inside a [`LineupEntry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineupRoleAssignment {
-    /// Target Harness identifier (for example `"claude"` or `"agy"`).
+    /// Target Harness identifier.
     pub harness: String,
     /// Optional model identifier for this Role in the Lineup.
     pub model: Option<String>,

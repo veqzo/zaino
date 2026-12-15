@@ -14,10 +14,12 @@ use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 use zaino_config::MachineName;
 use zaino_protocol::{
-    ConfigChangedNotification, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, METHOD_CONFIG_ADOPT, METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST,
-    METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS,
-    METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
+    ConfigChangedNotification, DaemonAuth, DaemonShutdownResult, JSONRPC_VERSION, JsonRpcError,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_CONFIG_ADOPT,
+    METHOD_CONFIG_ADOPT_INTO_SOURCE, METHOD_CONFIG_APPROVE, METHOD_CONFIG_IMPORT_FILE,
+    METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART,
+    METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
+    METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
     METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
@@ -27,14 +29,15 @@ use zaino_protocol::{
     PackagesChangedNotification, SyncStatusChangedNotification,
 };
 
+use crate::git::with_git_cancellation;
 use crate::identity::{read_env_machine, resolve_machine_identity};
 use crate::paths::DaemonPaths;
 use crate::session::SessionManager;
 use crate::workspace::WorkspaceManager;
 
 use config::{
-    handle_config_adopt, handle_config_import_file, handle_config_list, handle_config_read,
-    handle_config_regenerate,
+    handle_config_adopt, handle_config_adopt_into_source, handle_config_approve,
+    handle_config_import_file, handle_config_list, handle_config_read, handle_config_regenerate,
 };
 use packages::{
     handle_packages_add, handle_packages_check_updates, handle_packages_discover,
@@ -54,6 +57,7 @@ use workspace::{handle_workspace_add, handle_workspace_list};
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
+    pub(crate) auth: DaemonAuth,
     pub(crate) paths: DaemonPaths,
     pub(crate) env_role: Option<String>,
     pub(crate) notifications: broadcast::Sender<JsonRpcNotification>,
@@ -68,11 +72,14 @@ pub(crate) async fn dispatch_request(
     initialized: &mut bool,
     req: JsonRpcRequest,
     cancellation: CancellationToken,
-) -> Option<JsonRpcResponse> {
+) -> Option<(JsonRpcResponse, bool)> {
     if req.jsonrpc != JSONRPC_VERSION || req.method.trim().is_empty() {
-        return Some(JsonRpcResponse::err(
-            req.id,
-            JsonRpcError::invalid_request("invalid JSON-RPC 2.0 request envelope"),
+        return Some((
+            JsonRpcResponse::err(
+                req.id,
+                JsonRpcError::invalid_request("invalid JSON-RPC 2.0 request envelope"),
+            ),
+            false,
         ));
     }
 
@@ -80,9 +87,9 @@ pub(crate) async fn dispatch_request(
     let id = req.id?;
 
     if req.method != METHOD_INITIALIZE && !*initialized {
-        return Some(JsonRpcResponse::err(
-            Some(id),
-            JsonRpcError::not_initialized(),
+        return Some((
+            JsonRpcResponse::err(Some(id), JsonRpcError::not_initialized()),
+            false,
         ));
     }
 
@@ -90,21 +97,29 @@ pub(crate) async fn dispatch_request(
         METHOD_INITIALIZE => handle_initialize(state, initialized, req.params).await,
         METHOD_DAEMON_STATUS => handle_daemon_status(state, req.params).await,
         METHOD_DAEMON_RESTART => handle_daemon_restart(state, req.params),
+        METHOD_DAEMON_SHUTDOWN => reject_unexpected_params(req.params)
+            .and_then(|()| to_json(&DaemonShutdownResult { accepted: true })),
         METHOD_CONFIG_LIST => handle_config_list(state, req.params).await,
         METHOD_CONFIG_READ => handle_config_read(state, req.params).await,
         METHOD_CONFIG_ADOPT => handle_config_adopt(state, req.params).await,
+        METHOD_CONFIG_ADOPT_INTO_SOURCE => {
+            handle_config_adopt_into_source(state, req.params, cancellation).await
+        }
         METHOD_CONFIG_REGENERATE => handle_config_regenerate(state, req.params).await,
+        METHOD_CONFIG_APPROVE => handle_config_approve(state, req.params).await,
         METHOD_CONFIG_IMPORT_FILE => handle_config_import_file(state, req.params).await,
         METHOD_EFFECTIVE_COMPUTE => handle_effective_compute(state, req.params, cancellation).await,
         METHOD_DIRECTORIES_SUGGEST => handle_directories_suggest(state, req.params).await,
-        METHOD_PACKAGES_LIST => handle_packages_list(state, req.params).await,
-        METHOD_PACKAGES_DISCOVER => handle_packages_discover(state, req.params).await,
-        METHOD_PACKAGES_ADD => handle_packages_add(state, req.params).await,
-        METHOD_PACKAGES_CHECK_UPDATES => handle_packages_check_updates(state, req.params).await,
-        METHOD_PACKAGES_UPDATE => handle_packages_update(state, req.params).await,
-        METHOD_PACKAGES_REMOVE => handle_packages_remove(state, req.params).await,
-        METHOD_SYNC_STATUS => handle_sync_status(state, req.params).await,
-        METHOD_SYNC_RUN => handle_sync_run(state, req.params).await,
+        METHOD_PACKAGES_LIST => handle_packages_list(state, req.params, cancellation).await,
+        METHOD_PACKAGES_DISCOVER => handle_packages_discover(state, req.params, cancellation).await,
+        METHOD_PACKAGES_ADD => handle_packages_add(state, req.params, cancellation).await,
+        METHOD_PACKAGES_CHECK_UPDATES => {
+            handle_packages_check_updates(state, req.params, cancellation).await
+        }
+        METHOD_PACKAGES_UPDATE => handle_packages_update(state, req.params, cancellation).await,
+        METHOD_PACKAGES_REMOVE => handle_packages_remove(state, req.params, cancellation).await,
+        METHOD_SYNC_STATUS => handle_sync_status(state, req.params, cancellation).await,
+        METHOD_SYNC_RUN => handle_sync_run(state, req.params, cancellation).await,
         METHOD_SETTINGS_GET => handle_settings_get(state, req.params).await,
         METHOD_SETTINGS_UPDATE => handle_settings_update(state, req.params).await,
         METHOD_WORKSPACE_ADD => handle_workspace_add(state, req.params).await,
@@ -120,10 +135,12 @@ pub(crate) async fn dispatch_request(
         other => Err(JsonRpcError::method_not_found(other)),
     };
 
-    Some(match result {
+    let stop = result.is_ok() && req.method == METHOD_DAEMON_SHUTDOWN;
+    let response = match result {
         Ok(val) => JsonRpcResponse::ok(id, val),
         Err(err) => JsonRpcResponse::err(Some(id), err),
-    })
+    };
+    Some((response, stop))
 }
 
 fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, JsonRpcError> {
@@ -156,6 +173,20 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|err| JsonRpcError::internal_error(format!("worker task failed: {err}")))?
+}
+
+async fn run_git_blocking<F, T>(cancellation: CancellationToken, f: F) -> Result<T, JsonRpcError>
+where
+    F: FnOnce() -> Result<T, JsonRpcError> + Send + 'static,
+    T: Send + 'static,
+{
+    run_blocking(move || {
+        if cancellation.is_cancelled() {
+            return Err(JsonRpcError::domain_error("request cancelled"));
+        }
+        with_git_cancellation(Some(cancellation), f)
+    })
+    .await
 }
 
 fn resolve_optional_machine(paths: &DaemonPaths) -> Option<String> {

@@ -1,5 +1,6 @@
 //! Agent config Files mode split view (`DESIGN.md` §4.8, §12, §15.1).
 
+use crate::ui::KeyboardControl as _;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -347,8 +348,13 @@ impl AgentConfigFiles {
         .detach();
     }
 
-    fn adopt(&mut self, cx: &mut Context<Self>) {
-        let Some(params) = self.model.adopt_params() else {
+    fn adopt(&mut self, into_source: bool, cx: &mut Context<Self>) {
+        let params = if into_source {
+            self.model.adopt_into_source_params()
+        } else {
+            self.model.adopt_params()
+        };
+        let Some(params) = params else {
             return;
         };
         let Some(client) = self.client.clone() else {
@@ -358,9 +364,13 @@ impl AgentConfigFiles {
         };
         self.model.begin_action(FilesAction::Adopt);
 
-        let task = self
-            .runtime
-            .spawn(async move { client.config_adopt(params).await });
+        let task = self.runtime.spawn(async move {
+            if into_source {
+                client.config_adopt_into_source(params).await
+            } else {
+                client.config_adopt(params).await
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             drop(this.update(cx, |view, cx| {
@@ -500,6 +510,7 @@ impl AgentConfigFiles {
                     colors::TEXT_2.to_hsla()
                 })
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .keyboard_control()
                 .on_click(cx.listener(|view, _, _, cx| view.open_selected_in_editor(cx)))
                 .child(if self.editor_busy {
                     "Opening…"
@@ -620,7 +631,13 @@ impl AgentConfigFiles {
             "drift-adopt",
             "Adopt",
             !running && row.one_to_one,
-            cx.listener(|view, _, _, cx| view.adopt(cx)),
+            cx.listener(|view, _, _, cx| view.adopt(false, cx)),
+        );
+        let adopt_into_source = action_button(
+            "drift-adopt-into-source",
+            "Adopt into existing source",
+            !running && row.adopt_into_source,
+            cx.listener(|view, _, _, cx| view.adopt(true, cx)),
         );
 
         card = card.child(
@@ -630,6 +647,7 @@ impl AgentConfigFiles {
                 .gap(px(8.0))
                 .child(regenerate)
                 .child(adopt)
+                .child(adopt_into_source)
                 .child(self.pixel_bar.clone()),
         );
         if let Some(reason) = self.model.adopt_blocked_reason() {
@@ -684,6 +702,7 @@ fn render_file_row(
             colors::TRANSPARENT.to_hsla()
         })
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+        .keyboard_control()
         .on_click(cx.listener(move |view, _, _, cx| view.load_file(&path, cx)))
         .child(div().size(px(6.0)).rounded_full().bg(if row.drifted {
             colors::WARNING.to_hsla()
@@ -778,6 +797,7 @@ fn action_button(
         button
             .cursor_pointer()
             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+            .keyboard_control()
             .on_click(on_click)
     } else {
         button

@@ -111,11 +111,13 @@ badAgyKey = "${MISSING_AGY_VAR}"
     assert!(env_file.exists());
 
     // Process env overrides SHARED_VAR while DOTENV_ONLY comes from .env.
-    let out = daemon_cmd(&tmp)
-        .env("SHARED_VAR", "proc-override-secret")
-        .arg("generate")
-        .output()
-        .expect("run generate with partial missing vars");
+    let out = crate::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .env("SHARED_VAR", "proc-override-secret")
+            .arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run generate with partial missing vars");
 
     assert!(
         !out.status.success(),
@@ -367,12 +369,14 @@ agyB = "${VAR_B}"
     .expect("write settings.toml");
 
     // Run 1: both VAR_A and VAR_B set -> all entries generated cleanly.
-    let run1 = daemon_cmd(&tmp)
-        .env("VAR_A", "a1")
-        .env("VAR_B", "b1")
-        .arg("generate")
-        .output()
-        .expect("run1 generate");
+    let run1 = crate::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .env("VAR_A", "a1")
+            .env("VAR_B", "b1")
+            .arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run1 generate");
     assert!(run1.status.success(), "{}", stderr_text(&run1));
 
     // Update mcp/a.toml so ~/.claude.json pass-through visibly updates A on Run 2.
@@ -390,12 +394,14 @@ TOK = "${VAR_A}"
     .expect("update mcp a");
 
     // Run 2: VAR_A updated, VAR_B unset -> A updates, B's previous native entries survive.
-    let run2 = daemon_cmd(&tmp)
-        .env("VAR_A", "a2")
-        .env_remove("VAR_B")
-        .arg("generate")
-        .output()
-        .expect("run2 generate");
+    let run2 = crate::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .env("VAR_A", "a2")
+            .env_remove("VAR_B")
+            .arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run2 generate");
     assert!(!run2.status.success(), "run2 must fail when VAR_B missing");
     let run2_err = stderr_text(&run2);
     assert!(
@@ -518,12 +524,14 @@ TOK = "${VAR_A}"
     assert!(agy_mcp_entry.sources.contains(&"mcp/b.toml".to_owned()));
 
     // Run 3: VAR_B STILL unset across repeated failing runs -> B still preserved!
-    let run3 = daemon_cmd(&tmp)
-        .env("VAR_A", "a3")
-        .env_remove("VAR_B")
-        .arg("generate")
-        .output()
-        .expect("run3 generate");
+    let run3 = crate::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .env("VAR_A", "a3")
+            .env_remove("VAR_B")
+            .arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run3 generate");
     assert!(!run3.status.success());
     let settings_run3: Value = serde_json::from_str(
         &fs::read_to_string(tmp.path().join(".claude").join("settings.json"))
@@ -542,12 +550,14 @@ TOK = "${VAR_A}"
     assert!(pre_cmds_run3.contains(&"echo b-b1"));
 
     // Run 4: restore VAR_B -> B updates cleanly with no duplicate hook handlers.
-    let run4 = daemon_cmd(&tmp)
-        .env("VAR_A", "a3")
-        .env("VAR_B", "b2")
-        .arg("generate")
-        .output()
-        .expect("run4 generate");
+    let run4 = crate::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .env("VAR_A", "a3")
+            .env("VAR_B", "b2")
+            .arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run4 generate");
     assert!(run4.status.success(), "{}", stderr_text(&run4));
     let settings_run4: Value = serde_json::from_str(
         &fs::read_to_string(tmp.path().join(".claude").join("settings.json"))
@@ -587,11 +597,11 @@ fn warns_when_claude_mcp_passthrough_uses_dotenv_only_variable() {
     )
     .expect("write .env");
 
-    let out = daemon_cmd(&tmp)
-        .env_remove("DOTENV_TOKEN")
-        .arg("generate")
-        .output()
-        .expect("run generate");
+    let out = crate::with_fixture_approval(
+        daemon_cmd(&tmp).env_remove("DOTENV_TOKEN").arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run generate");
     assert!(out.status.success(), "{}", stderr_text(&out));
 
     let err = stderr_text(&out);
@@ -631,11 +641,13 @@ fn warns_when_inline_hook_substitutes_var_via_cli() {
     )
     .expect("write inline hook");
 
-    let out = daemon_cmd(&tmp)
-        .env("HOOK_VAR", "inline-hook-payload")
-        .arg("generate")
-        .output()
-        .expect("run generate");
+    let out = crate::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .env("HOOK_VAR", "inline-hook-payload")
+            .arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run generate");
     assert!(out.status.success(), "{}", stderr_text(&out));
 
     let err = stderr_text(&out);
@@ -694,11 +706,13 @@ badCaseDotenv = "${EXACTDOTENVVAR}"
     )
     .expect("write .env");
 
-    let out = daemon_cmd(&tmp)
-        .env("MixedCaseProcVar", "proc-case-value")
-        .arg("generate")
-        .output()
-        .expect("run generate");
+    let out = crate::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .env("MixedCaseProcVar", "proc-case-value")
+            .arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run generate");
     assert!(!out.status.success(), "wrong dotenv case must fail");
     let err = stderr_text(&out);
     assert!(

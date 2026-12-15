@@ -119,6 +119,8 @@ pub(crate) struct Adapter {
     pub(crate) rule_frontmatter: RuleFrontmatter,
     pub(crate) project_layout: crate::import::ProjectLayout,
     pub(crate) rule_is_on_demand: fn(&Frontmatter) -> bool,
+    pub(crate) import_policy_mode: Option<fn(&str) -> zaino_config::PolicyMode>,
+    pub(crate) import_hook_event: fn(&str) -> Option<zaino_config::HookEvent>,
     pub(crate) import_layout: fn(&Path, &ClaudePaths) -> crate::import::ImportLayout,
     pub(crate) supports_mcp: fn(&zaino_config::McpServerConfig) -> bool,
     pub(crate) supports_skill: fn(&zaino_config::SkillEntry) -> bool,

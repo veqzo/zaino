@@ -10,11 +10,11 @@ use std::path::Path;
 use serde_json::Value;
 use zaino_harness::{Harness, ImportLayout, NativeTargetKind};
 
-use self::hooks::import_agy_hooks_str;
+use self::hooks::import_named_hooks;
 use self::mcp::import_all_mcp;
 pub(super) use self::mcp::import_mcp_file;
 use self::settings::{
-    import_agy_settings_str, import_claude_settings_value, load_existing_settings,
+    import_settings_with_guards, import_standalone_settings, load_existing_settings,
     write_settings_if_nonempty,
 };
 use super::markdown::read_optional_utf8;
@@ -41,16 +41,17 @@ pub(super) fn import_all_structured(
     import_all_mcp(imports, store_root, overwrite, prompter, report)?;
 
     let mut settings_file = load_existing_settings(store_root)?;
-    for (_, layout) in imports {
+    for &(harness, ref layout) in imports {
         if let Some(path) = &layout.hooks
             && let Some(raw) = read_optional_utf8(path)?
         {
-            import_agy_hooks_str(path, &raw, store_root, overwrite, prompter, report)?;
+            import_named_hooks(harness, path, &raw, store_root, overwrite, prompter, report)?;
         }
         let (path, kind) = &layout.settings;
         if let Some(raw) = read_optional_utf8(path)? {
             if matches!(kind, NativeTargetKind::SettingsWithGuards) {
-                import_claude_settings_value(
+                import_settings_with_guards(
+                    harness,
                     path,
                     &raw,
                     store_root,
@@ -60,7 +61,8 @@ pub(super) fn import_all_structured(
                     report,
                 )?;
             } else {
-                import_agy_settings_str(
+                import_standalone_settings(
+                    harness,
                     path,
                     &raw,
                     &mut settings_file,
@@ -76,7 +78,8 @@ pub(super) fn import_all_structured(
     Ok(())
 }
 
-pub(super) fn import_claude_settings_file(
+pub(super) fn import_settings_with_guards_file(
+    harness: Harness,
     source: ImportSource<'_>,
     store_root: &Path,
     prompter: &mut dyn SecretPrompter,
@@ -84,8 +87,9 @@ pub(super) fn import_claude_settings_file(
 ) -> Result<(), ImportError> {
     let raw = source.text()?;
     let mut settings_file = load_existing_settings(store_root)?;
-    settings_file.claude.clear();
-    import_claude_settings_value(
+    settings_file.settings_with_guards.clear();
+    import_settings_with_guards(
+        harness,
         source.path,
         raw,
         store_root,
@@ -98,14 +102,16 @@ pub(super) fn import_claude_settings_file(
     Ok(())
 }
 
-pub(super) fn import_agy_hooks_file(
+pub(super) fn import_named_hooks_file(
+    harness: Harness,
     source: ImportSource<'_>,
     store_root: &Path,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let raw = source.text()?;
-    import_agy_hooks_str(
+    import_named_hooks(
+        harness,
         source.path,
         raw,
         store_root,
@@ -115,7 +121,8 @@ pub(super) fn import_agy_hooks_file(
     )
 }
 
-pub(super) fn import_agy_settings_file(
+pub(super) fn import_standalone_settings_file(
+    harness: Harness,
     source: ImportSource<'_>,
     store_root: &Path,
     prompter: &mut dyn SecretPrompter,
@@ -123,8 +130,9 @@ pub(super) fn import_agy_settings_file(
 ) -> Result<(), ImportError> {
     let raw = source.text()?;
     let mut settings_file = load_existing_settings(store_root)?;
-    settings_file.agy.clear();
-    import_agy_settings_str(
+    settings_file.standalone_settings.clear();
+    import_standalone_settings(
+        harness,
         source.path,
         raw,
         &mut settings_file,

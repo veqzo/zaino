@@ -26,8 +26,8 @@ use crate::paths::DaemonPaths;
 
 use markdown::{import_all_markdown, import_single_skill_file, sanitize_markdown_secrets};
 use structured::{
-    import_agy_hooks_file, import_agy_settings_file, import_all_structured,
-    import_claude_settings_file, import_mcp_file,
+    import_all_structured, import_mcp_file, import_named_hooks_file,
+    import_settings_with_guards_file, import_standalone_settings_file,
 };
 
 pub(crate) const MAX_STORE_FILE_BYTES: u64 = zaino_protocol::MAX_FRAME_SIZE_BYTES as u64;
@@ -630,13 +630,25 @@ pub(crate) fn import_path_with_source_and_machine(
                 import_mcp_file(source, store_root, harness, prompter, &mut report)?;
             }
             NativeTargetKind::SettingsWithGuards => {
-                import_claude_settings_file(source, store_root, prompter, &mut report)?;
+                import_settings_with_guards_file(
+                    target.harness,
+                    source,
+                    store_root,
+                    prompter,
+                    &mut report,
+                )?;
             }
             NativeTargetKind::Hooks => {
-                import_agy_hooks_file(source, store_root, prompter, &mut report)?;
+                import_named_hooks_file(target.harness, source, store_root, prompter, &mut report)?;
             }
             NativeTargetKind::Settings => {
-                import_agy_settings_file(source, store_root, prompter, &mut report)?;
+                import_standalone_settings_file(
+                    target.harness,
+                    source,
+                    store_root,
+                    prompter,
+                    &mut report,
+                )?;
             }
         }
     } else {

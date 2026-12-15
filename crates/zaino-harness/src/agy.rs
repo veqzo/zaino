@@ -400,7 +400,7 @@ fn plan_config_json(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
         return;
     };
     let resolved = settings.resolve_for_machine(ctx.machine);
-    if resolved.agy.is_empty() {
+    if resolved.standalone_settings.is_empty() {
         return;
     }
 
@@ -413,7 +413,7 @@ fn plan_config_json(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
         ..PatchCarryover::default()
     };
 
-    for (key, val) in resolved.agy {
+    for (key, val) in resolved.standalone_settings {
         match expand_json_value(&val, ctx.secrets, ExpansionMode::Substitute) {
             Ok((expanded, sub)) => {
                 any_substituted |= sub;
@@ -616,6 +616,14 @@ pub(crate) const ADAPTER: Adapter = Adapter {
                 .is_some_and(|paths| !paths.is_empty())
         });
         trigger == "model_decision" || (trigger.is_empty() && has_paths)
+    },
+    import_policy_mode: None,
+    import_hook_event: |event| {
+        if event == "Stop" {
+            Some(HookEvent::SessionEnd)
+        } else {
+            crate::import::standard_hook_event(event)
+        }
     },
     import_layout,
     supports_mcp,

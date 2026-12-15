@@ -3,7 +3,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use zaino_config::{
-    Frontmatter, FrontmatterError, HookTool, convert_legacy_conditionals, parse_markdown_document,
+    Frontmatter, FrontmatterError, HookEvent, HookTool, convert_legacy_conditionals,
+    parse_markdown_document,
 };
 
 use crate::Harness;
@@ -123,7 +124,28 @@ pub struct AncestorProjectLayout {
     pub leak_reason: &'static str,
 }
 
+pub(crate) fn standard_hook_event(raw: &str) -> Option<HookEvent> {
+    match raw {
+        "SessionStart" => Some(HookEvent::SessionStart),
+        "SessionEnd" => Some(HookEvent::SessionEnd),
+        "PreToolUse" => Some(HookEvent::PreToolUse),
+        "PostToolUse" => Some(HookEvent::PostToolUse),
+        _ => None,
+    }
+}
+
 impl Harness {
+    /// Interprets the native permission mode, defaulting to Auto where no mode is supplied.
+    pub fn import_policy_mode(self, mode: Option<&str>) -> zaino_config::PolicyMode {
+        mode.zip(self.adapter().import_policy_mode)
+            .map_or(zaino_config::PolicyMode::Auto, |(raw, parse)| parse(raw))
+    }
+
+    /// Interprets an event name found in native hook configuration.
+    pub fn import_hook_event(self, raw: &str) -> Option<HookEvent> {
+        (self.adapter().import_hook_event)(raw)
+    }
+
     /// Describes project discovery for this native format.
     pub const fn project_layout(self) -> ProjectLayout {
         self.adapter().project_layout

@@ -314,7 +314,7 @@ fn plan_settings_json(
     plan_claude_hooks(ctx, &mut settings, plan)?;
 
     if let Some(resolved) = resolved_settings {
-        for (key, val) in resolved.claude {
+        for (key, val) in resolved.settings_with_guards {
             if key == "env" {
                 if let Some(env_obj) = val.as_object() {
                     let mut valid_env = Map::new();
@@ -891,6 +891,8 @@ pub(crate) const ADAPTER: Adapter = Adapter {
             .flatten()
             .is_some_and(|paths| !paths.is_empty())
     },
+    import_policy_mode: Some(parse_claude_policy_mode),
+    import_hook_event: crate::import::standard_hook_event,
     import_layout,
     supports_mcp: |_| true,
     supports_skill: |_| true,

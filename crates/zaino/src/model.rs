@@ -1,4 +1,5 @@
 //! Pure Client state models (headless, zero GPUI dependencies).
+pub(crate) mod workspaces;
 
 pub mod agent_config;
 pub mod connection;

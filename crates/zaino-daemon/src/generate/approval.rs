@@ -72,6 +72,10 @@ fn load(paths: &DaemonPaths) -> Result<Option<Record>, GenerateError> {
 pub(crate) struct ApprovedCommands(BTreeSet<String>);
 
 impl ApprovedCommands {
+    pub(crate) fn contains(&self, command: &PlannedCommand<'_>) -> bool {
+        self.0.contains(&NormalizedEntry::from(command).id())
+    }
+
     pub(crate) fn read(paths: &DaemonPaths) -> Result<Self, GenerateError> {
         Ok(Self(load(paths)?.unwrap_or_default().approved))
     }
@@ -85,10 +89,6 @@ impl ApprovedCommands {
             value: &mcp_approval_template(&server.config),
         };
         self.contains(&candidate)
-    }
-
-    pub(crate) fn contains(&self, candidate: &PlannedCommand<'_>) -> bool {
-        self.0.contains(&NormalizedEntry::from(candidate).id())
     }
 }
 

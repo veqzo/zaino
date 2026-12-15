@@ -1,7 +1,8 @@
-//! Root Phase 1 GPUI window shell (`DESIGN.md` §3, §15.1).
+//! Root GPUI window shell (`DESIGN.md` §3, §15.1).
 
 mod packages;
 mod quit;
+mod workspaces;
 
 use crate::ui::KeyboardControl as _;
 use std::sync::Arc;
@@ -24,7 +25,6 @@ use crate::model::{
     AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
     SyncToast, SyncViewModel,
 };
-use crate::motion::Tween;
 use crate::theme::{colors, layout};
 use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
@@ -40,11 +40,12 @@ gpui::actions!(zaino, [FocusNext, FocusPrev]);
 
 const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
 
-/// Root Phase 1 GPUI view owning shell state, daemon connection, and keyboard focus.
+/// Root GPUI view owning shell state, daemon connection, and keyboard focus.
 pub struct ZainoShell {
     tokio_rt: Arc<Runtime>,
     fonts: FontFamilies,
     state: ShellState,
+    workspace_shell: workspaces::WorkspaceShell,
     connection: ConnectionState,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
@@ -59,7 +60,6 @@ pub struct ZainoShell {
     skill_packages: SkillPackagesViewModel,
     retry_focus: FocusHandle,
     retry_focus_pending: bool,
-    view_rise: Tween,
     mode_highlight: SlidingHighlight,
     sync: SyncViewModel,
     sync_pulse: gpui::Entity<SyncPulseRing>,
@@ -72,12 +72,17 @@ pub struct ZainoShell {
 }
 
 impl ZainoShell {
-    /// Creates the Phase 1 shell and starts connecting / auto-launching `zaino-daemon` in the background.
+    /// Creates the shell and starts connecting / auto-launching `zaino-daemon` in the background.
     pub fn new(tokio_rt: Arc<Runtime>, fonts: FontFamilies, cx: &mut Context<Self>) -> Self {
         let settings_path = crate::model::client_settings_path().ok();
+        let tabs_path = settings_path
+            .as_ref()
+            .map(|path| path.with_file_name("workspace-tabs.json"));
         let settings_page =
             cx.new(|cx| SettingsPage::new(Arc::clone(&tokio_rt), settings_path, cx));
         let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
+        shell.state.navigate(NavRoute::Workspace);
+        shell.workspace_shell.path = tabs_path;
         shell.start_daemon_connection(cx);
         shell
     }
@@ -128,6 +133,7 @@ impl ZainoShell {
                 reduce_motion,
                 ..ShellState::default()
             },
+            workspace_shell: workspaces::WorkspaceShell::default(),
             connection: ConnectionState::Connecting,
             client: None,
             managed_daemon: None,
@@ -142,7 +148,6 @@ impl ZainoShell {
             skill_packages: SkillPackagesViewModel::new(),
             retry_focus: cx.focus_handle().tab_stop(true),
             retry_focus_pending: false,
-            view_rise: Tween::settled(0.0, Duration::from_millis(180), reduce_motion),
             mode_highlight: SlidingHighlight::new(&MODE_SWITCH_WIDTHS, 0, reduce_motion),
             sync: SyncViewModel::new(),
             sync_pulse,
@@ -222,6 +227,7 @@ impl ZainoShell {
         process: Option<ManagedDaemonProcess>,
         cx: &mut Context<Self>,
     ) {
+        let sessions_supported = init.capabilities.sessions;
         self.connection.mark_connected(init);
         self.client = Some(Arc::clone(&client));
         self.managed_daemon = process;
@@ -231,6 +237,11 @@ impl ZainoShell {
             .update(cx, |view, cx| view.attach_client(&client, cx));
         self.load_sync_status(cx);
         self.listen_for_daemon_notifications(cx);
+        if sessions_supported && !self.quitting {
+            self.watch_workspaces(Arc::clone(&client), cx);
+        } else if self.state.route == NavRoute::Workspace {
+            self.state.navigate(NavRoute::default());
+        }
         if self.state.route == NavRoute::SkillPackages {
             self.reload_skill_packages(cx);
         }
@@ -267,6 +278,7 @@ impl ZainoShell {
                             shell.refresh_sync_state(cx);
                             if was_connected && shell.connection.is_offline() {
                                 shell.client = None;
+                                shell.workspace_shell.watch = None;
                                 if shell.restart_pending {
                                     shell.restart_pending = false;
                                     shell.retry_daemon(cx);
@@ -432,7 +444,6 @@ impl ZainoShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prev_route = self.state.route;
         if item == SidebarItem::SyncRow {
             match self.sync.action() {
                 SyncAction::RunSync => self.run_sync(cx),
@@ -442,11 +453,6 @@ impl ZainoShell {
             }
         } else {
             self.state.activate_sidebar_item(item);
-        }
-        if self.state.route != prev_route {
-            self.view_rise =
-                Tween::settled(8.0, Duration::from_millis(180), self.state.reduce_motion);
-            self.view_rise.retarget(0.0);
         }
         if item == SidebarItem::SkillPackages && self.connection.is_connected() {
             self.reload_skill_packages(cx);
@@ -458,8 +464,6 @@ impl ZainoShell {
         self.state.open_store_file(path);
         self.files_view
             .update(cx, |view, cx| view.open_store_path(path, cx));
-        self.view_rise = Tween::settled(8.0, Duration::from_millis(180), self.state.reduce_motion);
-        self.view_rise.retarget(0.0);
         cx.notify();
     }
 
@@ -468,8 +472,6 @@ impl ZainoShell {
             return;
         }
         self.state.navigate(NavRoute::AgentConfig(mode));
-        self.view_rise = Tween::settled(8.0, Duration::from_millis(180), self.state.reduce_motion);
-        self.view_rise.retarget(0.0);
         if mode == AgentConfigMode::Effective {
             self.effective_view.update(cx, EffectiveConfigView::refresh);
         }
@@ -486,24 +488,11 @@ impl ZainoShell {
             AgentConfigMode::Effective => self.effective_view.clone().into_any_element(),
         };
         div()
-            .flex_1()
-            .h_full()
-            .pt(px(layout::MAIN_PANEL_MARGIN))
-            .pr(px(layout::MAIN_PANEL_MARGIN))
-            .pb(px(layout::MAIN_PANEL_MARGIN))
-            .child(
-                div()
-                    .size_full()
-                    .rounded(px(layout::PANEL_RADIUS))
-                    .border_1()
-                    .border_color(colors::BORDER_FAINT.to_hsla())
-                    .bg(colors::BG_SURFACE.to_hsla())
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(self.render_mode_switch(cx, now))
-                    .child(div().flex_1().min_h(px(0.0)).child(content)),
-            )
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.render_mode_switch(cx, now))
+            .child(div().flex_1().min_h(px(0.0)).child(content))
     }
 
     fn render_mode_switch(&mut self, cx: &mut Context<Self>, now: Instant) -> gpui::Div {
@@ -583,6 +572,21 @@ impl ZainoShell {
             return;
         }
 
+        let modifiers = event.keystroke.modifiers;
+        if event.keystroke.key == "n"
+            && if cfg!(target_os = "macos") {
+                modifiers.platform
+            } else {
+                modifiers.control
+            }
+            && !modifiers.shift
+            && !modifiers.alt
+        {
+            self.open_new_session_tab(cx);
+            cx.stop_propagation();
+            return;
+        }
+
         match event.keystroke.key.as_str() {
             "down" => {
                 let next = self
@@ -626,12 +630,6 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> gpui::Div {
-        let rise_offset = if self.state.reduce_motion {
-            0.0
-        } else {
-            self.view_rise.value_at(now)
-        };
-
         let content = match &self.connection {
             ConnectionState::Connecting | ConnectionState::Retrying => div()
                 .size_full()
@@ -684,98 +682,24 @@ impl ZainoShell {
                         .on_click(cx.listener(|this, _, _, cx| this.retry_daemon(cx)))
                         .child("Retry"),
                 ),
-            ConnectionState::Connected { .. } if self.state.route == NavRoute::SkillPackages => {
-                skill_packages::render_skill_packages_page(
+            ConnectionState::Connected { .. } => match self.state.route {
+                NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
+                NavRoute::Settings => div().size_full().child(self.settings_page.clone()),
+                NavRoute::Workspace => self.render_workspace_content(),
+                NavRoute::Lineups => div().p(px(24.0)).child("Lineups"),
+                NavRoute::SkillPackages => skill_packages::render_skill_packages_page(
                     &self.skill_packages,
                     &self.fonts,
                     &self.packages_focus,
                     window,
                     cx,
-                )
-            }
-            ConnectionState::Connected {
-                daemon_version,
-                machine,
-                ..
-            } => {
-                if matches!(self.state.route, NavRoute::AgentConfig(_)) {
-                    return self.render_agent_config_page(cx, now);
-                }
-                if self.state.route == NavRoute::Settings {
-                    return div()
-                        .flex_1()
-                        .h_full()
-                        .pt(px(layout::MAIN_PANEL_MARGIN))
-                        .pr(px(layout::MAIN_PANEL_MARGIN))
-                        .pb(px(layout::MAIN_PANEL_MARGIN))
-                        .child(
-                            div()
-                                .size_full()
-                                .rounded(px(layout::PANEL_RADIUS))
-                                .border_1()
-                                .border_color(colors::BORDER_FAINT.to_hsla())
-                                .bg(colors::BG_SURFACE.to_hsla())
-                                .overflow_hidden()
-                                .child(self.settings_page.clone()),
-                        );
-                }
-                let (title, subtitle, subtitle_mono) = match self.state.route {
-                    NavRoute::AgentConfig(AgentConfigMode::Files) => {
-                        match &self.state.selected_store_file {
-                            Some(path) => ("Agent config", path.clone(), true),
-                            None => (
-                                "Agent config",
-                                format!("Connected to zaino-daemon {daemon_version}"),
-                                false,
-                            ),
-                        }
-                    }
-                    NavRoute::AgentConfig(AgentConfigMode::Effective) => (
-                        "Agent config · Effective",
-                        format!("Machine: {}", machine.as_deref().unwrap_or("unconfigured")),
-                        false,
-                    ),
-                    NavRoute::SkillPackages => ("Skill packages", String::new(), false),
-                    NavRoute::Settings => (
-                        "Settings",
-                        format!(
-                            "Daemon {daemon_version} · Machine {}",
-                            machine.as_deref().unwrap_or("unconfigured")
-                        ),
-                        false,
-                    ),
-                };
-
-                div()
-                    .size_full()
-                    .p(px(24.0))
-                    .pt(px(24.0 + rise_offset))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_size(px(22.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors::TEXT.to_hsla())
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .font_family(if subtitle_mono {
-                                self.fonts.mono.clone()
-                            } else {
-                                self.fonts.ui.clone()
-                            })
-                            .text_size(px(13.0))
-                            .text_color(colors::TEXT_3.to_hsla())
-                            .child(subtitle),
-                    )
-            }
+                ),
+            },
         };
 
         div()
             .flex_1()
+            .min_w(px(0.0))
             .h_full()
             .pt(px(layout::MAIN_PANEL_MARGIN))
             .pr(px(layout::MAIN_PANEL_MARGIN))
@@ -788,7 +712,12 @@ impl ZainoShell {
                     .border_color(colors::BORDER_FAINT.to_hsla())
                     .bg(colors::BG_SURFACE.to_hsla())
                     .overflow_hidden()
-                    .child(content),
+                    .flex()
+                    .flex_col()
+                    .when(self.connection.is_connected(), |panel| {
+                        panel.child(self.render_tabs(window, cx, now))
+                    })
+                    .child(div().flex_1().min_h(px(0.0)).child(content)),
             )
     }
     fn render_conflict_popover(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -924,14 +853,10 @@ impl Render for ZainoShell {
         let reduce_motion = self.settings_page.read(cx).reduce_motion();
         if self.state.reduce_motion != reduce_motion {
             self.state.reduce_motion = reduce_motion;
-            self.view_rise.set_reduce_motion(reduce_motion);
             self.mode_highlight.set_reduce_motion(reduce_motion);
         }
 
         let now = Instant::now();
-        if !self.state.reduce_motion && self.view_rise.active_at(now) {
-            window.request_animation_frame();
-        }
 
         self.state.drift_count = self.files_view.read(cx).drift_count();
         let editor_template = self.settings_page.read(cx).editor_template();
@@ -944,11 +869,13 @@ impl Render for ZainoShell {
             view.set_editor_template(editor_template.clone());
         });
 
+        let workspace_rows = self.render_workspace_rows(cx);
         let sidebar = render_sidebar(
             &self.state,
             &self.sidebar_focus,
             self.connection.is_connected(),
             &self.sync_pulse,
+            workspace_rows,
             cx,
             Self::activate_sidebar,
         );

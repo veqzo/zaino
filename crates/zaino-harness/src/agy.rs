@@ -587,26 +587,68 @@ pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
     }
 }
 
-fn session_launch(dir: &Path) -> std::io::Result<crate::AcpLaunchSpec> {
+fn session_launch(dir: &Path) -> std::io::Result<crate::SessionConfigLaunch> {
     let path = dir.to_str().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Session path must be UTF-8",
         )
     })?;
-    let mut spec = acp_launch_spec();
-    spec.args
+    let mut launch = acp_launch_spec();
+    launch
+        .args
         .extend(["--gemini-dir".to_owned(), path.to_owned()]);
-    Ok(spec)
+    Ok(crate::SessionConfigLaunch {
+        launch,
+        metadata: Value::Null,
+    })
 }
 
 fn session_plan(
     ctx: &GenerationContext<'_>,
     dir: &Path,
     allow: &mut CommandFilter<'_>,
-) -> Result<crate::SessionConfigPlan, HarnessGenerationError> {
+) -> Result<crate::SessionConfigFiles, crate::SessionConfigError> {
     let mut generation = GenerationPlan::default();
-    plan_at(ctx, &dir.join("config"), true, &mut generation, allow)?;
+    let mut pending = BTreeSet::new();
+    plan_at(
+        ctx,
+        &dir.join("config"),
+        true,
+        &mut generation,
+        &mut |command| {
+            let path = command.store_path.to_owned();
+            if allow(command) {
+                true
+            } else {
+                pending.insert(path);
+                false
+            }
+        },
+    )?;
+    if !pending.is_empty() {
+        return Err(crate::SessionConfigError::Unapproved(
+            pending.into_iter().collect::<Vec<_>>().join(", "),
+        ));
+    }
+    if let Some(error) = generation.entry_errors.into_iter().next() {
+        return Err(error.into());
+    }
+    let mut files: Vec<_> = generation
+        .files
+        .into_iter()
+        .map(|file| crate::SessionConfigFile {
+            path: file.target_path,
+            contents: file.contents,
+        })
+        .collect();
+    for patch in generation.json_patches {
+        let merged = crate::apply_json_patch(None, &patch, None, &BTreeSet::new())?;
+        files.push(crate::SessionConfigFile {
+            path: patch.target_path,
+            contents: merged.bytes,
+        });
+    }
 
     // Linux uses a file login. Windows and macOS use the native keyring.
     let credential_links = if cfg!(target_os = "linux") {
@@ -618,8 +660,9 @@ fn session_plan(
     } else {
         Vec::new()
     };
-    Ok(crate::SessionConfigPlan {
-        generation,
+    Ok(crate::SessionConfigFiles {
+        files,
+        hook_scripts: generation.hook_scripts,
         credential_links,
     })
 }
@@ -703,11 +746,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     partial_json_targets,
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher,
-    phase2: Phase2Slots {
-        launch: true,
-        session_config_plan: true,
-        ..Phase2Slots::NOT_SUPPORTED_YET
-    },
+    phase2: Phase2Slots::NOT_SUPPORTED_YET,
     cleanup_boundaries: |home, _| cleanup_boundaries(home),
     project_layout: crate::ProjectLayout::Repository {
         instructions: &["AGENTS.md", "GEMINI.md"],
@@ -751,7 +790,8 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     },
     carry_over_hooks: None,
     acp_launch_spec,
-    session: Some(crate::SessionAdapter {
+    session_config: Some(crate::harness::SessionConfigSlot {
+        login_var: None,
         launch: session_launch,
         plan: session_plan,
     }),

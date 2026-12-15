@@ -73,6 +73,15 @@ pub mod colors {
     pub const BG_RAISED: ColorToken = ColorToken::opaque(0x16_16_18);
     /// Popover and menu background (`#19191c`).
     pub const BG_POPOVER: ColorToken = ColorToken::opaque(0x19_19_1c);
+    /// Identity colors assigned to Workspaces by their stable IDs.
+    pub const WORKSPACE_PALETTE: [ColorToken; 4] = [
+        ColorToken::opaque(0xff_7a_b8),
+        ColorToken::opaque(0xb3_a8_ff),
+        INFO,
+        SUCCESS,
+    ];
+    /// Selected Workspace header.
+    pub const WORKSPACE_CURRENT: ColorToken = ColorToken::opaque(0x17_17_1a);
     /// Hover and active nav background (`#1d1d20`).
     pub const BG_HOVER: ColorToken = ColorToken::opaque(0x1d_1d_20);
     /// Selected session row background (`#222226`).

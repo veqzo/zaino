@@ -208,6 +208,7 @@ pub(crate) async fn start_server_with_read_timeout(
     let sessions = Arc::new(
         SessionManager::load_or_new(
             config.paths.clone(),
+            config.env_role.clone(),
             notif_tx.clone(),
             Arc::clone(&harnesses),
             Arc::clone(&workspaces),

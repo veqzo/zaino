@@ -5,6 +5,7 @@ mod hooks;
 mod paths;
 mod permissions;
 mod plan;
+mod session;
 mod settings;
 
 use std::collections::BTreeMap;
@@ -144,7 +145,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     import_frontmatter: |frontmatter, _| frontmatter,
     carry_over_hooks: Some(carry_over_hooks),
     acp_launch_spec,
-    session: None,
+    session_config: Some(session::CONFIG_SLOT),
 };
 impl NativeTargetKind {
     /// Compatibility pattern used by the shared MCP import regression tests.

@@ -34,6 +34,16 @@ impl SessionDiskStore {
         self.sessions_root.join(session_id)
     }
 
+    pub(crate) fn config_dir(&self, session_id: &str) -> std::io::Result<PathBuf> {
+        let valid = session_id
+            .strip_prefix("sess-")
+            .is_some_and(|seq| !seq.is_empty() && seq.bytes().all(|byte| byte.is_ascii_digit()));
+        if !valid {
+            return Err(std::io::Error::other("invalid persisted Session ID"));
+        }
+        Ok(self.session_dir(session_id).join("config"))
+    }
+
     /// Atomically writes `meta.json` for a Session.
     pub(crate) fn save_meta(&self, meta: &PersistedSessionMeta) -> std::io::Result<()> {
         let dir = self.session_dir(&meta.dto.id);

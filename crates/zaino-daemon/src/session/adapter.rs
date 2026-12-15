@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use zaino_harness::{AcpLaunchSpec, Harness, SessionAdapter};
+use zaino_harness::{AcpLaunchSpec, Harness};
 
 /// Adapter boundary supplying Harness-specific launch details behind the generic Session path.
 pub trait SessionHarnessAdapter: Send + Sync {
@@ -14,8 +14,8 @@ pub trait SessionHarnessAdapter: Send + Sync {
     /// Returns the subprocess command, arguments, and environment for a Session in `cwd`.
     fn launch_spec(&self, cwd: &Path) -> AcpLaunchSpec;
 
-    /// Returns private configuration planning operations when supported.
-    fn session_adapter(&self) -> Option<SessionAdapter> {
+    /// Returns the built-in Harness that supplies this adapter's config plan.
+    fn config_harness(&self) -> Option<Harness> {
         None
     }
 }
@@ -33,8 +33,8 @@ impl SessionHarnessAdapter for BuiltInHarnessAdapter {
         self.0.acp_launch_spec()
     }
 
-    fn session_adapter(&self) -> Option<SessionAdapter> {
-        self.0.session_adapter()
+    fn config_harness(&self) -> Option<Harness> {
+        Some(self.0)
     }
 }
 

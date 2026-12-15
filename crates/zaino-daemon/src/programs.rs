@@ -61,19 +61,23 @@ impl ProgramSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProgramTable {
     git: ProgramSpec,
-    harnesses: BTreeMap<String, ProgramSpec>,
+    session: BTreeMap<String, ProgramSpec>,
 }
 
 impl Default for ProgramTable {
     fn default() -> Self {
         Self {
             git: ProgramSpec::new("git", Vec::<OsString>::new()),
-            harnesses: BTreeMap::new(),
+            session: BTreeMap::new(),
         }
     }
 }
 
 impl ProgramTable {
+    pub(crate) fn session_override(&self, program: &Path) -> Option<&ProgramSpec> {
+        self.session.get(program.to_str()?)
+    }
+
     /// Returns the command specification for `program`.
     pub(crate) fn get(&self, program: ExternalProgram) -> &ProgramSpec {
         match program {
@@ -81,8 +85,10 @@ impl ProgramTable {
         }
     }
 
-    pub(crate) fn harness(&self, id: &str) -> Option<&ProgramSpec> {
-        self.harnesses.get(id)
+    fn set(&mut self, program: ExternalProgram, spec: ProgramSpec) {
+        match program {
+            ExternalProgram::Git => self.git = spec,
+        }
     }
 
     /// Loads the table from `daemon.toml`, keeping defaults for entries without an override.
@@ -106,8 +112,8 @@ impl ProgramTable {
             let program = ExternalProgram::from_settings_key(&key);
             if program.is_none()
                 && !zaino_harness::Harness::ALL
-                    .iter()
-                    .any(|h| h.as_str() == key)
+                    .into_iter()
+                    .any(|harness| harness.acp_launch_spec().program == Path::new(&key))
             {
                 return Err(ProgramFileError::UnknownProgram { program: key });
             }
@@ -127,11 +133,10 @@ impl ProgramTable {
                 });
             }
             let spec = ProgramSpec::new(entry.command, entry.args);
-            match program {
-                Some(ExternalProgram::Git) => table.git = spec,
-                None => {
-                    table.harnesses.insert(key, spec);
-                }
+            if let Some(program) = program {
+                table.set(program, spec);
+            } else {
+                table.session.insert(key, spec);
             }
         }
         Ok(table)

@@ -25,6 +25,7 @@ use crate::workspace::{WorkspaceError, WorkspaceManager};
 
 use acp::{AcpClient, AcpError, AcpIncoming};
 use adapter::{HarnessRegistry, SessionHarnessAdapter};
+use config::PreparedLaunch;
 use store::{PersistedSessionMeta, SessionDiskStore};
 
 /// Errors produced by Session lifecycle operations.
@@ -90,9 +91,9 @@ pub(crate) enum SessionError {
     /// Underlying ACP transport error.
     #[error("{0}")]
     Acp(#[from] AcpError),
-    /// Private Session config could not be prepared or removed.
-    #[error("Session config: {0:#}")]
-    Config(#[from] anyhow::Error),
+    /// Session configuration could not be prepared or removed.
+    #[error("Session config: {0}")]
+    Config(#[source] anyhow::Error),
 }
 
 struct PendingPermission {
@@ -127,12 +128,14 @@ pub(crate) struct SessionManager {
     workspaces: Arc<WorkspaceManager>,
     store: SessionDiskStore,
     paths: DaemonPaths,
+    env_role: Option<String>,
 }
 
 impl SessionManager {
     /// Creates a [`SessionManager`] and loads any persisted Sessions from `<data_dir>/sessions`.
     pub(crate) fn load_or_new(
         paths: DaemonPaths,
+        env_role: Option<String>,
         notifications: broadcast::Sender<JsonRpcNotification>,
         harnesses: Arc<HarnessRegistry>,
         workspaces: Arc<WorkspaceManager>,
@@ -178,7 +181,39 @@ impl SessionManager {
             workspaces,
             store,
             paths,
+            env_role,
         })
+    }
+
+    async fn prepare_launch(
+        &self,
+        adapter: Arc<dyn SessionHarnessAdapter>,
+        cwd: &Path,
+        session_id: &str,
+        role: Option<String>,
+        resume: bool,
+    ) -> Result<PreparedLaunch, SessionError> {
+        let paths = self.paths.clone();
+        let cwd = cwd.to_owned();
+        let root = self
+            .store
+            .config_dir(session_id)
+            .map_err(|error| SessionError::Config(error.into()))?;
+        let env_role = self.env_role.clone();
+        tokio::task::spawn_blocking(move || {
+            config::prepare(
+                adapter.as_ref(),
+                &paths,
+                &cwd,
+                &root,
+                role,
+                env_role.as_deref(),
+                resume,
+            )
+        })
+        .await
+        .map_err(|error| SessionError::Config(error.into()))?
+        .map_err(SessionError::Config)
     }
 
     /// Creates a Session in a Workspace, spawns its ACP Harness subprocess, and completes handshake.
@@ -196,16 +231,10 @@ impl SessionManager {
         let cwd = PathBuf::from(&workspace.path);
         let seq_num = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("sess-{seq_num}");
-        let (launch_spec, config) = self
-            .prepare_launch(
-                adapter.as_ref(),
-                &cwd,
-                &session_id,
-                params.role.clone(),
-                false,
-            )
+        let mut launch = self
+            .prepare_launch(Arc::clone(&adapter), &cwd, &session_id, params.role, false)
             .await?;
-        let (acp, in_rx) = AcpClient::spawn(&launch_spec, &cwd)?;
+        let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take())?;
         let acp = Arc::new(acp);
 
         let supports_load_session = match acp.initialize().await {
@@ -215,7 +244,7 @@ impl SessionManager {
                 return Err(err.into());
             }
         };
-        let agent_session_id = match acp.new_session(&cwd).await {
+        let agent_session_id = match acp.new_session(&cwd, &launch.metadata).await {
             Ok(id) => id,
             Err(err) => {
                 acp.kill_and_reap().await;
@@ -228,7 +257,7 @@ impl SessionManager {
             id: session_id.clone(),
             workspace_id: workspace.id,
             harness: adapter.id().to_owned(),
-            role: params.role,
+            role: launch.role.take(),
             title: params.title,
             state: SessionStateKind::Idle,
             error: None,
@@ -269,46 +298,10 @@ impl SessionManager {
         });
         sessions.insert(session_id.clone(), Arc::clone(&entry));
         drop(sessions);
-        if let Some(config) = config {
-            config.commit();
-        }
 
         self.spawn_incoming_pump(session_id, entry, acp, in_rx);
+        launch.keep_config();
         Ok(final_dto)
-    }
-
-    async fn prepare_launch(
-        &self,
-        adapter: &dyn SessionHarnessAdapter,
-        cwd: &Path,
-        id: &str,
-        role: Option<String>,
-        resume: bool,
-    ) -> anyhow::Result<(
-        zaino_harness::AcpLaunchSpec,
-        Option<config::UncommittedConfig>,
-    )> {
-        let (mut spec, config) = if let Some(session) = adapter.session_adapter() {
-            let dir = config::path(&self.paths, id)?;
-            let spec = (session.launch)(&dir)?;
-            let paths = self.paths.clone();
-            let config = tokio::task::spawn_blocking(move || {
-                config::prepare(&paths, session, &dir, role.as_deref(), resume)
-            })
-            .await??;
-            (spec, Some(config))
-        } else {
-            (adapter.launch_spec(cwd), None)
-        };
-        if let Some(program) = self.paths.programs().harness(adapter.id()) {
-            spec.program = program.command().into();
-            let leading = program
-                .leading_args()
-                .iter()
-                .map(|arg| arg.to_string_lossy().into_owned());
-            spec.args.splice(..0, leading);
-        }
-        Ok((spec, config))
     }
 
     /// Lists Sessions filtered by optional `workspace_id` and `include_archived`.
@@ -497,10 +490,10 @@ impl SessionManager {
                 .ok_or_else(|| SessionError::UnknownHarness {
                     harness: harness_id.clone(),
                 })?;
-        let (launch_spec, config) = self
-            .prepare_launch(adapter.as_ref(), &cwd, session_id, role, true)
+        let mut launch = self
+            .prepare_launch(adapter, &cwd, session_id, role, true)
             .await?;
-        let (acp, in_rx) = AcpClient::spawn(&launch_spec, &cwd)?;
+        let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take())?;
         let acp = Arc::new(acp);
 
         let supports_load_session = match acp.initialize().await {
@@ -533,10 +526,14 @@ impl SessionManager {
             });
         }
 
-        if let Err(err) = acp.load_session(&agent_session_id, &cwd).await {
+        if let Err(err) = acp
+            .load_session(&agent_session_id, &cwd, &launch.metadata)
+            .await
+        {
             acp.kill_and_reap().await;
             return Err(err.into());
         }
+        launch.keep_config();
 
         {
             let mut guard = entry.record.lock().await;
@@ -555,9 +552,6 @@ impl SessionManager {
             }
         }
 
-        if let Some(config) = config {
-            config.commit();
-        }
         self.spawn_incoming_pump(
             session_id.to_owned(),
             Arc::clone(entry),
@@ -671,6 +665,10 @@ impl SessionManager {
     pub(crate) async fn archive(&self, session_id: &str) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
         let _lifecycle = entry.lifecycle.lock().await;
+        let config_dir = self
+            .store
+            .config_dir(session_id)
+            .map_err(|error| SessionError::Config(error.into()))?;
         let acp_to_kill = {
             let mut guard = entry.record.lock().await;
             guard.archiving = true;
@@ -683,10 +681,9 @@ impl SessionManager {
             acp.kill_and_reap().await;
         }
 
-        let dir = config::path(&self.paths, session_id).map_err(anyhow::Error::from)?;
-        let removed = tokio::task::spawn_blocking(move || config::remove(&dir))
-            .await
-            .map_err(anyhow::Error::from)?;
+        let paths = self.paths.clone();
+        let removed =
+            tokio::task::spawn_blocking(move || config::archive(&paths, &config_dir)).await;
         let mut guard = entry.record.lock().await;
         set_state(
             &mut guard,
@@ -695,7 +692,9 @@ impl SessionManager {
             Some("archived".to_owned()),
             None,
         );
-        removed.map_err(anyhow::Error::from)?;
+        removed
+            .map_err(|error| SessionError::Config(error.into()))?
+            .map_err(SessionError::Config)?;
         Ok(guard.dto.clone())
     }
 

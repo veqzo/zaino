@@ -16,7 +16,11 @@ use zaino_protocol::{
     EffectiveComputeResult, InitializeResult, PackagesAddParams, PackagesAddResult,
     PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
     PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
-    PackagesUpdateParams, PackagesUpdateResult, SettingsGetResult, SettingsUpdateParams,
+    PackagesUpdateParams, PackagesUpdateResult, SessionArchiveParams, SessionArchiveResult,
+    SessionCancelParams, SessionCancelResult, SessionCreateParams, SessionCreateResult,
+    SessionEventEnvelope, SessionGetParams, SessionGetResult, SessionListParams, SessionListResult,
+    SessionPermissionParams, SessionPermissionResult, SessionPromptParams, SessionPromptResult,
+    SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
     SyncRunResult, SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams,
     WorkspaceAddResult, WorkspaceListResult,
 };
@@ -29,7 +33,7 @@ pub type ClientFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, DaemonClientError>> + Send + 'a>>;
 
 /// Notifications forwarded by a [`DaemonClient`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DaemonNotification {
     /// Store or native config files changed (`config.changed`).
     ConfigChanged(ConfigChangedNotification),
@@ -37,6 +41,8 @@ pub enum DaemonNotification {
     SyncStatusChanged(SyncStatusChangedNotification),
     /// Installed Skill packages changed (`packages.changed`).
     PackagesChanged(PackagesChangedNotification),
+    /// A Session produced a live sequenced event (`session.event`).
+    SessionEvent(SessionEventEnvelope),
     /// The WebSocket transport closed; the Client must enter the offline state.
     ConnectionClosed {
         /// Reason for the close (never contains auth tokens).
@@ -208,6 +214,39 @@ pub trait DaemonClient: Send + Sync {
 
     /// Lists registered Workspaces via `workspace.list`.
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult>;
+
+    /// Creates and starts a Session via `session.create`.
+    fn session_create(&self, params: SessionCreateParams) -> ClientFuture<'_, SessionCreateResult>;
+
+    /// Lists Sessions via `session.list`.
+    fn session_list(&self, params: SessionListParams) -> ClientFuture<'_, SessionListResult>;
+
+    /// Fetches a single Session via `session.get`.
+    fn session_get(&self, params: SessionGetParams) -> ClientFuture<'_, SessionGetResult>;
+
+    /// Submits a prompt to a Session via `session.prompt`.
+    fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult>;
+
+    /// Cancels an active turn in a Session via `session.cancel`.
+    fn session_cancel(&self, params: SessionCancelParams) -> ClientFuture<'_, SessionCancelResult>;
+
+    /// Answers a pending permission request via `session.permission`.
+    fn session_permission(
+        &self,
+        params: SessionPermissionParams,
+    ) -> ClientFuture<'_, SessionPermissionResult>;
+
+    /// Archives a Session and terminates its agent process via `session.archive`.
+    fn session_archive(
+        &self,
+        params: SessionArchiveParams,
+    ) -> ClientFuture<'_, SessionArchiveResult>;
+
+    /// Subscribes to a Session and replays missed events via `session.subscribe`.
+    fn session_subscribe(
+        &self,
+        params: SessionSubscribeParams,
+    ) -> ClientFuture<'_, SessionSubscribeResult>;
 
     /// Subscribes to live server-push notifications (`config.changed`, etc.).
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification>;

@@ -2,6 +2,7 @@
 
 mod config;
 mod packages;
+mod session;
 mod status;
 mod workspace;
 
@@ -18,7 +19,9 @@ use zaino_protocol::{
     METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS,
     METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
-    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
+    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
+    METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
     METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
     NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED,
     PackagesChangedNotification, SyncStatusChangedNotification,
@@ -26,7 +29,7 @@ use zaino_protocol::{
 
 use crate::identity::{read_env_machine, resolve_machine_identity};
 use crate::paths::DaemonPaths;
-use crate::session::adapter::HarnessRegistry;
+use crate::session::SessionManager;
 use crate::workspace::WorkspaceManager;
 
 use config::{
@@ -36,6 +39,11 @@ use config::{
 use packages::{
     handle_packages_add, handle_packages_check_updates, handle_packages_discover,
     handle_packages_list, handle_packages_remove, handle_packages_update,
+};
+use session::{
+    handle_session_archive, handle_session_cancel, handle_session_create, handle_session_get,
+    handle_session_list, handle_session_permission, handle_session_prompt,
+    handle_session_subscribe,
 };
 use status::{
     handle_daemon_restart, handle_daemon_status, handle_directories_suggest,
@@ -52,8 +60,7 @@ pub(crate) struct ServerState {
     pub(crate) shutdown: CancellationToken,
     pub(crate) mutation_lock: Arc<Mutex<()>>,
     pub(crate) workspaces: Arc<WorkspaceManager>,
-    #[expect(dead_code, reason = "used by Session handlers in the next step")]
-    pub(crate) harnesses: Arc<HarnessRegistry>,
+    pub(crate) sessions: Arc<SessionManager>,
 }
 
 pub(crate) async fn dispatch_request(
@@ -102,6 +109,14 @@ pub(crate) async fn dispatch_request(
         METHOD_SETTINGS_UPDATE => handle_settings_update(state, req.params).await,
         METHOD_WORKSPACE_ADD => handle_workspace_add(state, req.params).await,
         METHOD_WORKSPACE_LIST => handle_workspace_list(state, req.params).await,
+        METHOD_SESSION_CREATE => handle_session_create(state, req.params).await,
+        METHOD_SESSION_LIST => handle_session_list(state, req.params).await,
+        METHOD_SESSION_GET => handle_session_get(state, req.params).await,
+        METHOD_SESSION_PROMPT => handle_session_prompt(state, req.params).await,
+        METHOD_SESSION_CANCEL => handle_session_cancel(state, req.params).await,
+        METHOD_SESSION_PERMISSION => handle_session_permission(state, req.params).await,
+        METHOD_SESSION_ARCHIVE => handle_session_archive(state, req.params).await,
+        METHOD_SESSION_SUBSCRIBE => handle_session_subscribe(state, req.params).await,
         other => Err(JsonRpcError::method_not_found(other)),
     };
 

@@ -160,7 +160,6 @@ impl WorkspaceManager {
     }
 
     /// Looks up a registered Workspace by ID.
-    #[expect(dead_code, reason = "used by Session creation in the next step")]
     pub(crate) fn get(&self, id: &str) -> Result<WorkspaceDto, WorkspaceError> {
         let guard = self
             .inner

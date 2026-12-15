@@ -1,0 +1,449 @@
+//! Generic stdio JSON-RPC 2.0 client for ACP (Agent Client Protocol) subprocesses.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use zaino_harness::AcpLaunchSpec;
+
+const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+type PendingResponses = Arc<StdMutex<HashMap<i64, oneshot::Sender<Result<Value, (i64, String)>>>>>;
+
+/// Incoming asynchronous messages from an ACP subprocess.
+#[derive(Debug)]
+pub(crate) enum AcpIncoming {
+    /// Agent emitted `session/update`.
+    Update(Value),
+    /// Agent sent `session/request_permission`.
+    PermissionRequest {
+        /// Raw JSON-RPC request ID to echo in the response.
+        id: Value,
+        /// Raw JSON-RPC params object.
+        params: Value,
+    },
+    /// Agent stdout closed (process exited or crashed).
+    Exited,
+}
+
+/// Errors produced by the ACP stdio transport.
+#[derive(Debug, Error)]
+pub(crate) enum AcpError {
+    /// Failed to spawn the ACP subprocess.
+    #[error("failed to spawn ACP agent `{program}`: {source}")]
+    Spawn {
+        /// Program path.
+        program: String,
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Subprocess stdio pipe was unavailable.
+    #[error("ACP agent stdio pipe unavailable")]
+    MissingPipe,
+    /// Writing to ACP agent stdin failed.
+    #[error("failed to write to ACP agent: {0}")]
+    Write(String),
+    /// ACP RPC timed out.
+    #[error("ACP `{method}` timed out after {secs}s")]
+    Timeout {
+        /// ACP method name.
+        method: &'static str,
+        /// Timeout duration in seconds.
+        secs: u64,
+    },
+    /// ACP agent closed its connection before replying.
+    #[error("ACP agent closed before responding to `{method}`")]
+    Closed {
+        /// ACP method name.
+        method: &'static str,
+    },
+    /// ACP agent returned a JSON-RPC error.
+    #[error("ACP `{method}` failed ({code}): {message}")]
+    Rpc {
+        /// ACP method name.
+        method: &'static str,
+        /// JSON-RPC error code.
+        code: i64,
+        /// JSON-RPC error message.
+        message: String,
+    },
+    /// ACP agent returned an unexpected payload.
+    #[error("invalid ACP `{method}` response: {detail}")]
+    InvalidResponse {
+        /// ACP method name.
+        method: &'static str,
+        /// Reason the payload was rejected.
+        detail: String,
+    },
+}
+
+/// Running ACP agent subprocess and JSON-RPC 2.0 stdio transport.
+pub(crate) struct AcpClient {
+    next_id: AtomicI64,
+    outbound: mpsc::UnboundedSender<String>,
+    pending: PendingResponses,
+    child: Arc<Mutex<Option<Child>>>,
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "pid is used for Unix process-group kill")
+    )]
+    pid: Option<u32>,
+}
+
+impl AcpClient {
+    /// Spawns the ACP subprocess described by `spec` in `cwd` and starts its stdio pumps.
+    pub(crate) fn spawn(
+        spec: &AcpLaunchSpec,
+        cwd: &Path,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<AcpIncoming>), AcpError> {
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .current_dir(cwd)
+            .envs(&spec.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        #[cfg(windows)]
+        {
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
+
+        let mut child = cmd.spawn().map_err(|source| AcpError::Spawn {
+            program: spec.program.display().to_string(),
+            source,
+        })?;
+        let pid = child.id();
+
+        let stdin = child.stdin.take().ok_or(AcpError::MissingPipe)?;
+        let stdout = child.stdout.take().ok_or(AcpError::MissingPipe)?;
+        let stderr = child.stderr.take().ok_or(AcpError::MissingPipe)?;
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let mut stdin = stdin;
+            while let Some(line) = out_rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err()
+                    || stdin.write_all(b"\n").await.is_err()
+                    || stdin.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tracing::debug!(acp_stderr = %line, "ACP agent stderr");
+            }
+        });
+
+        let pending: PendingResponses = Arc::new(StdMutex::new(HashMap::new()));
+        let (in_tx, in_rx) = mpsc::unbounded_channel::<AcpIncoming>();
+        let reader_pending = Arc::clone(&pending);
+
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    tracing::debug!(line = trimmed, "ignoring non-JSON line from ACP agent");
+                    continue;
+                };
+
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    if let Some(req_id) = msg.get("id").cloned() {
+                        if method == "session/request_permission" {
+                            drop(in_tx.send(AcpIncoming::PermissionRequest { id: req_id, params }));
+                        }
+                    } else if method == "session/update" {
+                        drop(in_tx.send(AcpIncoming::Update(params)));
+                    }
+                    continue;
+                }
+
+                if let Some(resp_id) = msg.get("id").and_then(Value::as_i64)
+                    && let Ok(mut guard) = reader_pending.lock()
+                    && let Some(tx) = guard.remove(&resp_id)
+                {
+                    if let Some(err_obj) = msg.get("error") {
+                        let code = err_obj
+                            .get("code")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(-32603);
+                        let message = err_obj
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ACP error")
+                            .to_owned();
+                        drop(tx.send(Err((code, message))));
+                    } else {
+                        let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                        drop(tx.send(Ok(result)));
+                    }
+                }
+            }
+
+            if let Ok(mut guard) = reader_pending.lock() {
+                guard.clear();
+            }
+            drop(in_tx.send(AcpIncoming::Exited));
+        });
+
+        Ok((
+            Self {
+                next_id: AtomicI64::new(1),
+                outbound: out_tx,
+                pending,
+                child: Arc::new(Mutex::new(Some(child))),
+                pid,
+            },
+            in_rx,
+        ))
+    }
+
+    async fn request(
+        &self,
+        method: &'static str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, AcpError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.insert(id, tx);
+        }
+
+        let payload = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|err| AcpError::Write(err.to_string()))?;
+
+        if self.outbound.send(payload).is_err() {
+            if let Ok(mut guard) = self.pending.lock() {
+                guard.remove(&id);
+            }
+            return Err(AcpError::Closed { method });
+        }
+
+        let response = match timeout {
+            Some(dur) => {
+                if let Ok(res) = tokio::time::timeout(dur, rx).await {
+                    res
+                } else {
+                    if let Ok(mut guard) = self.pending.lock() {
+                        guard.remove(&id);
+                    }
+                    return Err(AcpError::Timeout {
+                        method,
+                        secs: dur.as_secs(),
+                    });
+                }
+            }
+            None => rx.await,
+        };
+
+        match response {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err((code, message))) => Err(AcpError::Rpc {
+                method,
+                code,
+                message,
+            }),
+            Err(_) => Err(AcpError::Closed { method }),
+        }
+    }
+
+    fn notify(&self, method: &str, params: &Value) -> Result<(), AcpError> {
+        let payload = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|err| AcpError::Write(err.to_string()))?;
+        self.outbound
+            .send(payload)
+            .map_err(|_| AcpError::Write("ACP stdin channel closed".to_owned()))
+    }
+
+    /// Runs ACP `initialize` and returns whether `agentCapabilities.loadSession` is advertised.
+    pub(crate) async fn initialize(&self) -> Result<bool, AcpError> {
+        let result = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "zaino-daemon",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+                Some(ACP_HANDSHAKE_TIMEOUT),
+            )
+            .await?;
+        let supports_load = result
+            .get("agentCapabilities")
+            .and_then(|caps| caps.get("loadSession"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(supports_load)
+    }
+
+    /// Creates a new ACP session and returns the agent-assigned `sessionId`.
+    pub(crate) async fn new_session(&self, cwd: &Path) -> Result<String, AcpError> {
+        let result = self
+            .request(
+                "session/new",
+                json!({
+                    "cwd": cwd.display().to_string(),
+                    "mcpServers": []
+                }),
+                Some(ACP_HANDSHAKE_TIMEOUT),
+            )
+            .await?;
+        result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| AcpError::InvalidResponse {
+                method: "session/new",
+                detail: "missing `sessionId` string".to_owned(),
+            })
+    }
+
+    /// Resumes an existing ACP session via `session/load`.
+    #[expect(dead_code, reason = "used by session/load in #150")]
+    pub(crate) async fn load_session(
+        &self,
+        agent_session_id: &str,
+        cwd: &Path,
+    ) -> Result<(), AcpError> {
+        self.request(
+            "session/load",
+            json!({
+                "sessionId": agent_session_id,
+                "cwd": cwd.display().to_string(),
+                "mcpServers": []
+            }),
+            Some(ACP_HANDSHAKE_TIMEOUT),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Sends `session/prompt` and returns the ACP `stopReason`.
+    pub(crate) async fn prompt(
+        &self,
+        agent_session_id: &str,
+        text: &str,
+    ) -> Result<String, AcpError> {
+        let result = self
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId": agent_session_id,
+                    "prompt": [{ "type": "text", "text": text }]
+                }),
+                None,
+            )
+            .await?;
+        Ok(result
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("end_turn")
+            .to_owned())
+    }
+
+    /// Sends `session/cancel` notification for an active turn.
+    pub(crate) fn cancel(&self, agent_session_id: &str) -> Result<(), AcpError> {
+        self.notify(
+            "session/cancel",
+            &json!({
+                "sessionId": agent_session_id
+            }),
+        )
+    }
+
+    /// Sends a JSON-RPC response to `session/request_permission`.
+    pub(crate) fn respond_permission(
+        &self,
+        acp_request_id: &Value,
+        option_id: Option<&str>,
+    ) -> Result<(), AcpError> {
+        let outcome = match option_id {
+            Some(opt) => json!({ "outcome": "selected", "optionId": opt }),
+            None => json!({ "outcome": "cancelled" }),
+        };
+        let payload = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": acp_request_id,
+            "result": {
+                "outcome": outcome
+            }
+        }))
+        .map_err(|err| AcpError::Write(err.to_string()))?;
+        self.outbound
+            .send(payload)
+            .map_err(|_| AcpError::Write("ACP stdin channel closed".to_owned()))
+    }
+
+    /// Waits for the child process to exit (reaping it).
+    pub(crate) async fn wait_exit(&self) -> Option<ExitStatus> {
+        let mut child_opt = self.child.lock().await;
+        let child = child_opt.as_mut()?;
+        match child.wait().await {
+            Ok(status) => {
+                *child_opt = None;
+                Some(status)
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to wait on ACP child");
+                None
+            }
+        }
+    }
+
+    /// Kills and reaps the ACP subprocess (and its process group on Unix).
+    pub(crate) async fn kill_and_reap(&self) -> Option<ExitStatus> {
+        let mut child_opt = self.child.lock().await;
+        let mut child = child_opt.take()?;
+
+        #[cfg(unix)]
+        if let Some(pid) = self.pid
+            && let Ok(raw_pid) = i32::try_from(pid)
+            && raw_pid > 0
+            && let Err(err) = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(-raw_pid),
+                nix::sys::signal::Signal::SIGKILL,
+            )
+        {
+            tracing::debug!(?err, "failed to kill ACP process group");
+        }
+
+        drop(child.kill().await);
+        child.wait().await.ok()
+    }
+}

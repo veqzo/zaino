@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -13,11 +15,14 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tokio_util::sync::CancellationToken;
 use zaino_config::{LocalSettings, MachineName, init_store};
 use zaino_daemon::{
-    DaemonPaths, PathOverrides, ServeConfig, ServeHandle, save_local_settings, start_server,
+    DaemonPaths, FakeHarnessAdapter, PathOverrides, ServeConfig, ServeHandle, save_local_settings,
+    start_server,
 };
 use zaino_protocol::{
-    DOMAIN_ERROR, INCOMPATIBLE_VERSION, METHOD_INITIALIZE, METHOD_WORKSPACE_ADD,
-    METHOD_WORKSPACE_LIST, PROTOCOL_VERSION,
+    DOMAIN_ERROR, INCOMPATIBLE_VERSION, METHOD_INITIALIZE, METHOD_SESSION_ARCHIVE,
+    METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST,
+    METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
+    NOTIFY_SESSION_EVENT, PROTOCOL_VERSION,
 };
 
 type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -282,5 +287,439 @@ fn fake_acp_agent_records_argv_cwd_and_env_names_without_values() -> anyhow::Res
     let env_names = recorded["env_names"].as_array().expect("env_names array");
     assert!(env_names.iter().any(|v| v == "ZAINO_FAKE_TEST_SECRET"));
 
+    Ok(())
+}
+
+fn register_fake_harness(
+    handle: &ServeHandle,
+    scenario: &str,
+    record_path: Option<&Path>,
+    extra_args: Vec<String>,
+) {
+    let mut env = BTreeMap::new();
+    env.insert("ZAINO_FAKE_ACP_SCENARIO".to_owned(), scenario.to_owned());
+    env.insert(
+        "ZAINO_FAKE_TEST_ENV_KEY".to_owned(),
+        "fake-env-secret-value".to_owned(), // secret-scan:allow
+    );
+    if let Some(path) = record_path {
+        env.insert(
+            "ZAINO_FAKE_ACP_RECORD_PATH".to_owned(),
+            path.display().to_string(),
+        );
+    }
+    let adapter = FakeHarnessAdapter::new(env!("CARGO_BIN_EXE_fake-acp-agent"))
+        .with_args(extra_args)
+        .with_env(env);
+    handle.register_test_harness(Arc::new(adapter));
+}
+
+async fn next_session_event(ws: &mut WsClient) -> anyhow::Result<Value> {
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("ws stream closed"))??;
+        if let Message::Text(text) = msg {
+            let val: Value = serde_json::from_str(&text)?;
+            if val.get("method").and_then(Value::as_str) == Some(NOTIFY_SESSION_EVENT) {
+                return Ok(val["params"].clone());
+            }
+        }
+    }
+}
+
+async fn wait_for_event<F>(ws: &mut WsClient, mut pred: F) -> anyhow::Result<(Value, Vec<Value>)>
+where
+    F: FnMut(&Value) -> bool,
+{
+    let mut seen = Vec::new();
+    loop {
+        let ev = next_session_event(ws).await?;
+        let matched = pred(&ev);
+        seen.push(ev.clone());
+        if matched {
+            return Ok((ev, seen));
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_create_prompt_cancel_and_archive_over_fake_acp_agent() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let record_path = harness.tmp.path().join("session-launch.json");
+    register_fake_harness(
+        &harness.handle,
+        "slow_reply",
+        Some(&record_path),
+        vec!["--session-arg".to_owned()],
+    );
+
+    let repo_dir = harness.tmp.path().join("repo");
+    init_git_repo(&repo_dir)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let ws_added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = ws_added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_owned();
+
+    // Create Session -> Idle
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id": workspace_id,
+            "harness": "fake",
+            "title": "Test session"
+        })),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "create failed: {created}");
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    assert_eq!(created["result"]["session"]["state"], "idle");
+
+    // Verify fake agent recorded argv, cwd, and env names (never values).
+    let recorded_raw = std::fs::read_to_string(&record_path)?;
+    assert!(!recorded_raw.contains("fake-env-secret-value"));
+    let recorded: Value = serde_json::from_str(&recorded_raw)?;
+    assert!(
+        recorded["argv"]
+            .as_array()
+            .expect("argv")
+            .iter()
+            .any(|v| v == "--session-arg")
+    );
+    assert!(
+        recorded["env_names"]
+            .as_array()
+            .expect("env_names")
+            .iter()
+            .any(|v| v == "ZAINO_FAKE_TEST_ENV_KEY")
+    );
+
+    // Drain initial StateChanged(Idle) event and verify session_id + seq.
+    let (created_ev, _) = wait_for_event(&mut ws, |ev| {
+        ev["event"]["kind"] == "state_changed" && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    assert_eq!(created_ev["session_id"], session_id);
+    assert_eq!(created_ev["seq"], 1);
+
+    // Send prompt -> WaitingForReply -> Running -> Idle
+    let prompted = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": session_id,
+            "text": "hello agent"
+        })),
+    )
+    .await?;
+    assert_eq!(prompted["result"]["session"]["state"], "waiting_for_reply");
+
+    let (_, turn_events) = wait_for_event(&mut ws, |ev| {
+        ev["event"]["kind"] == "state_changed" && ev["event"]["state"] == "idle"
+    })
+    .await?;
+
+    // Check monotonic per-Session sequence numbers and state transitions.
+    let mut prev_seq = 1_u64;
+    let mut saw_waiting = false;
+    let mut saw_running = false;
+    let mut saw_chunk = false;
+    for ev in &turn_events {
+        assert_eq!(ev["session_id"], session_id);
+        let seq = ev["seq"].as_u64().expect("seq");
+        assert!(seq > prev_seq, "expected seq > {prev_seq}, got {seq}");
+        prev_seq = seq;
+
+        if ev["event"]["kind"] == "state_changed" && ev["event"]["state"] == "waiting_for_reply" {
+            saw_waiting = true;
+        }
+        if ev["event"]["kind"] == "state_changed" && ev["event"]["state"] == "running" {
+            saw_running = true;
+        }
+        if ev["event"]["kind"] == "agent_message_chunk" {
+            saw_chunk = true;
+        }
+    }
+    assert!(saw_waiting, "expected waiting_for_reply state");
+    assert!(saw_running, "expected running state");
+    assert!(saw_chunk, "expected agent_message_chunk event");
+
+    // Test cancel on a hold_open scenario.
+    register_fake_harness(&harness.handle, "hold_open", None, Vec::new());
+    let created2 = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id": workspace_id,
+            "harness": "fake"
+        })),
+    )
+    .await?;
+    let cancel_session_id = created2["result"]["session"]["id"]
+        .as_str()
+        .expect("cancel session id")
+        .to_owned();
+
+    send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_PROMPT,
+        Some(json!({
+            "session_id": cancel_session_id,
+            "text": "hold"
+        })),
+    )
+    .await?;
+    wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == cancel_session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "running"
+    })
+    .await?;
+
+    let cancelled = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_CANCEL,
+        Some(json!({ "session_id": cancel_session_id })),
+    )
+    .await?;
+    assert!(cancelled["error"].is_null(), "cancel failed: {cancelled}");
+    wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == cancel_session_id
+            && ev["event"]["kind"] == "turn_completed"
+            && ev["event"]["stop_reason"] == "cancelled"
+    })
+    .await?;
+
+    // Archive kills and reaps the agent process and excludes from default list.
+    let archived = send_rpc(
+        &mut ws,
+        8,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({ "session_id": cancel_session_id })),
+    )
+    .await?;
+    assert_eq!(archived["result"]["session"]["archived"], true);
+
+    let active_list = send_rpc(&mut ws, 9, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    let active = active_list["result"]["sessions"]
+        .as_array()
+        .expect("sessions");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["id"], session_id);
+
+    let all_list = send_rpc(
+        &mut ws,
+        10,
+        METHOD_SESSION_LIST,
+        Some(json!({ "include_archived": true })),
+    )
+    .await?;
+    assert_eq!(
+        all_list["result"]["sessions"]
+            .as_array()
+            .expect("all sessions")
+            .len(),
+        2
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_permission_round_trip_allow_and_deny_covers_needs_you_state() -> anyhow::Result<()>
+{
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "permission_allow_deny", None, Vec::new());
+
+    let repo_dir = harness.tmp.path().join("perm-repo");
+    init_git_repo(&repo_dir)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let ws_added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = ws_added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_owned();
+
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake" })),
+    )
+    .await?;
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    for (rpc_base, decision, expected_text) in [
+        (10, "allow", "permission:allow_once"),
+        (20, "deny", "permission:reject_once"),
+    ] {
+        send_rpc(
+            &mut ws,
+            rpc_base,
+            METHOD_SESSION_PROMPT,
+            Some(json!({ "session_id": session_id, "text": "run" })),
+        )
+        .await?;
+
+        let (perm_ev, _) = wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == session_id && ev["event"]["kind"] == "permission_requested"
+        })
+        .await?;
+        let req_id = perm_ev["event"]["request_id"]
+            .as_str()
+            .expect("request_id")
+            .to_owned();
+
+        wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == session_id
+                && ev["event"]["kind"] == "state_changed"
+                && ev["event"]["state"] == "needs_you"
+        })
+        .await?;
+
+        let current = send_rpc(
+            &mut ws,
+            rpc_base + 1,
+            METHOD_SESSION_GET,
+            Some(json!({ "session_id": session_id })),
+        )
+        .await?;
+        assert_eq!(current["result"]["session"]["state"], "needs_you");
+
+        let answered = send_rpc(
+            &mut ws,
+            rpc_base + 2,
+            METHOD_SESSION_PERMISSION,
+            Some(json!({
+                "session_id": session_id,
+                "request_id": req_id,
+                "decision": decision
+            })),
+        )
+        .await?;
+        assert!(answered["error"].is_null(), "permission failed: {answered}");
+
+        let (_, after) = wait_for_event(&mut ws, |ev| {
+            ev["session_id"] == session_id
+                && ev["event"]["kind"] == "state_changed"
+                && ev["event"]["state"] == "idle"
+        })
+        .await?;
+        assert!(
+            after.iter().any(|ev| {
+                ev["event"]["kind"] == "agent_message_chunk" && ev["event"]["text"] == expected_text
+            }),
+            "expected `{expected_text}` chunk in {after:?}"
+        );
+    }
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "crash", None, Vec::new());
+
+    let repo_dir = harness.tmp.path().join("crash-repo");
+    init_git_repo(&repo_dir)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let ws_added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = ws_added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_owned();
+
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake" })),
+    )
+    .await?;
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": session_id, "text": "boom" })),
+    )
+    .await?;
+
+    let (err_ev, _) = wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "error"
+    })
+    .await?;
+    let err_msg = err_ev["event"]["error"]
+        .as_str()
+        .expect("error state message");
+    assert!(
+        err_msg.contains("42"),
+        "expected exit status 42 in error message, got: {err_msg}"
+    );
+
+    let got = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_GET,
+        Some(json!({ "session_id": session_id })),
+    )
+    .await?;
+    assert_eq!(got["result"]["session"]["state"], "error");
+    assert!(
+        got["result"]["session"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("42")
+    );
+
+    harness.handle.shutdown().await;
     Ok(())
 }

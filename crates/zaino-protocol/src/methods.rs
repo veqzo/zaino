@@ -48,6 +48,22 @@ pub const METHOD_SETTINGS_UPDATE: &str = "settings.update";
 pub const METHOD_WORKSPACE_ADD: &str = "workspace.add";
 /// Method name for listing registered Workspaces.
 pub const METHOD_WORKSPACE_LIST: &str = "workspace.list";
+/// Method name for creating a Session in a Workspace.
+pub const METHOD_SESSION_CREATE: &str = "session.create";
+/// Method name for listing Sessions.
+pub const METHOD_SESSION_LIST: &str = "session.list";
+/// Method name for fetching a single Session.
+pub const METHOD_SESSION_GET: &str = "session.get";
+/// Method name for sending a prompt to a Session.
+pub const METHOD_SESSION_PROMPT: &str = "session.prompt";
+/// Method name for cancelling an active Session turn.
+pub const METHOD_SESSION_CANCEL: &str = "session.cancel";
+/// Method name for answering a pending Session permission request.
+pub const METHOD_SESSION_PERMISSION: &str = "session.permission";
+/// Method name for archiving a Session and terminating its agent process.
+pub const METHOD_SESSION_ARCHIVE: &str = "session.archive";
+/// Method name for subscribing to a Session and replaying missed events.
+pub const METHOD_SESSION_SUBSCRIBE: &str = "session.subscribe";
 
 /// Notification emitted when Store or native config files change.
 pub const NOTIFY_CONFIG_CHANGED: &str = "config.changed";
@@ -55,6 +71,8 @@ pub const NOTIFY_CONFIG_CHANGED: &str = "config.changed";
 pub const NOTIFY_SYNC_STATUS_CHANGED: &str = "sync.status_changed";
 /// Notification emitted when installed Skill packages change.
 pub const NOTIFY_PACKAGES_CHANGED: &str = "packages.changed";
+/// Notification emitted when a Session produces a live event.
+pub const NOTIFY_SESSION_EVENT: &str = "session.event";
 
 /// Wire identifier for a supported Phase 1 Harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -837,6 +855,289 @@ pub struct WorkspaceAddResult {
 pub struct WorkspaceListResult {
     /// Registered Workspaces in insertion/sorted order.
     pub workspaces: Vec<WorkspaceDto>,
+}
+
+/// Daemon-reported Session state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStateKind {
+    /// Agent requested permission and is waiting for the user.
+    NeedsYou,
+    /// Agent is actively streaming a turn.
+    Running,
+    /// Prompt was submitted and Daemon is waiting for the agent's first reply.
+    WaitingForReply,
+    /// Agent crashed or failed.
+    Error,
+    /// Session is idle and ready for the next prompt.
+    Idle,
+}
+
+/// User decision for a pending Session permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    /// Allow the requested tool call.
+    Allow,
+    /// Deny the requested tool call.
+    Deny,
+}
+
+/// Option presented by an ACP agent in `session/request_permission`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionOptionDto {
+    /// ACP option identifier.
+    pub option_id: String,
+    /// Human-readable option label.
+    pub name: String,
+    /// ACP option kind (e.g. `"allow_once"`, `"reject_once"`).
+    pub kind: String,
+}
+
+/// Wire representation of a Daemon Session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDto {
+    /// Daemon-assigned Session identifier.
+    pub id: String,
+    /// Parent Workspace identifier.
+    pub workspace_id: String,
+    /// Harness identifier used by this Session.
+    pub harness: String,
+    /// Optional Role name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Optional Session title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Current Daemon-reported Session state.
+    pub state: SessionStateKind,
+    /// Error summary when `state` is `Error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// True when the Session cannot accept prompts (for example, agent lacks `session/load`).
+    #[serde(default)]
+    pub read_only: bool,
+    /// Reason why the Session is read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_reason: Option<String>,
+    /// True when the Session has been archived.
+    #[serde(default)]
+    pub archived: bool,
+    /// Latest per-Session event sequence number.
+    pub latest_seq: u64,
+    /// Unix epoch milliseconds when the Session was created.
+    pub created_at_ms: u64,
+    /// Unix epoch milliseconds when the Session was last updated.
+    pub updated_at_ms: u64,
+}
+
+/// Sequenced event envelope emitted for a Session (`session.event` and replay).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionEventEnvelope {
+    /// Daemon Session identifier.
+    pub session_id: String,
+    /// Monotonically increasing per-Session sequence number (1-based).
+    pub seq: u64,
+    /// Unix epoch milliseconds when the event was recorded.
+    pub timestamp_ms: u64,
+    /// Event payload.
+    pub event: SessionEventKind,
+}
+
+/// Event variants carried inside [`SessionEventEnvelope`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionEventKind {
+    /// Session state transitioned.
+    StateChanged {
+        /// New Session state.
+        state: SessionStateKind,
+        /// Optional transition reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Optional error detail when `state == Error`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// User prompt was submitted to the agent.
+    PromptSubmitted {
+        /// Prompt text.
+        text: String,
+    },
+    /// Agent streamed a text chunk.
+    AgentMessageChunk {
+        /// Text chunk content.
+        text: String,
+    },
+    /// Agent requested user permission for a tool call.
+    PermissionRequested {
+        /// Daemon permission request identifier.
+        request_id: String,
+        /// Optional ACP tool call identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        /// Human-readable description of the requested action.
+        title: String,
+        /// Available decision options.
+        options: Vec<PermissionOptionDto>,
+    },
+    /// Pending permission request was answered.
+    PermissionResolved {
+        /// Daemon permission request identifier.
+        request_id: String,
+        /// User decision.
+        decision: PermissionDecision,
+    },
+    /// Agent completed the current prompt turn.
+    TurnCompleted {
+        /// ACP stop reason (e.g. `"end_turn"`, `"cancelled"`).
+        stop_reason: String,
+    },
+    /// Generic ACP `session/update` payload.
+    AgentUpdate {
+        /// Raw ACP update object.
+        update: serde_json::Value,
+    },
+}
+
+/// Parameters for `session.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCreateParams {
+    /// Target Workspace identifier.
+    pub workspace_id: String,
+    /// Harness identifier (e.g. `"claude"`, `"agy"`).
+    pub harness: String,
+    /// Optional Role name.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Optional Session title.
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// Result returned by `session.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCreateResult {
+    /// Created Session metadata.
+    pub session: SessionDto,
+}
+
+/// Parameters for `session.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListParams {
+    /// Optional Workspace filter.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Whether to include archived Sessions.
+    #[serde(default)]
+    pub include_archived: bool,
+}
+
+/// Result returned by `session.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListResult {
+    /// Matching Sessions.
+    pub sessions: Vec<SessionDto>,
+}
+
+/// Parameters for `session.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGetParams {
+    /// Target Session identifier.
+    pub session_id: String,
+}
+
+/// Result returned by `session.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGetResult {
+    /// Session metadata.
+    pub session: SessionDto,
+}
+
+/// Parameters for `session.prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPromptParams {
+    /// Target Session identifier.
+    pub session_id: String,
+    /// Prompt text to send to the agent.
+    pub text: String,
+}
+
+/// Result returned by `session.prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPromptResult {
+    /// Updated Session metadata.
+    pub session: SessionDto,
+}
+
+/// Parameters for `session.cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCancelParams {
+    /// Target Session identifier.
+    pub session_id: String,
+}
+
+/// Result returned by `session.cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCancelResult {
+    /// Updated Session metadata.
+    pub session: SessionDto,
+}
+
+/// Parameters for `session.permission`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPermissionParams {
+    /// Target Session identifier.
+    pub session_id: String,
+    /// Permission request identifier from [`SessionEventKind::PermissionRequested`].
+    pub request_id: String,
+    /// Allow or deny decision.
+    pub decision: PermissionDecision,
+    /// Optional explicit ACP `option_id` override.
+    #[serde(default)]
+    pub option_id: Option<String>,
+}
+
+/// Result returned by `session.permission`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPermissionResult {
+    /// Updated Session metadata.
+    pub session: SessionDto,
+}
+
+/// Parameters for `session.archive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionArchiveParams {
+    /// Target Session identifier.
+    pub session_id: String,
+}
+
+/// Result returned by `session.archive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionArchiveResult {
+    /// Updated Session metadata.
+    pub session: SessionDto,
+}
+
+/// Parameters for `session.subscribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSubscribeParams {
+    /// Target Session identifier.
+    pub session_id: String,
+    /// Replay events strictly after this sequence number (`None` replays from start).
+    #[serde(default)]
+    pub after_seq: Option<u64>,
+}
+
+/// Result returned by `session.subscribe`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSubscribeResult {
+    /// Current Session metadata.
+    pub session: SessionDto,
+    /// Replayed events after `after_seq`.
+    pub events: Vec<SessionEventEnvelope>,
+    /// Highest sequence number included in this snapshot.
+    pub latest_seq: u64,
 }
 
 #[cfg(test)]

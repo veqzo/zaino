@@ -1,3 +1,739 @@
-//! Generic ACP Session orchestration and Harness adapter dispatch.
+//! Generic ACP Session lifecycle, state machine, and event streaming.
 
+pub(crate) mod acp;
 pub(crate) mod adapter;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use zaino_protocol::{
+    JsonRpcNotification, NOTIFY_SESSION_EVENT, PermissionDecision, PermissionOptionDto,
+    SessionCreateParams, SessionDto, SessionEventEnvelope, SessionEventKind, SessionListParams,
+    SessionPermissionParams, SessionStateKind, SessionSubscribeResult,
+};
+
+use crate::workspace::{WorkspaceError, WorkspaceManager};
+
+use acp::{AcpClient, AcpError, AcpIncoming};
+use adapter::HarnessRegistry;
+
+/// Errors produced by Session lifecycle operations.
+#[derive(Debug, Error)]
+pub(crate) enum SessionError {
+    /// Workspace lookup failed.
+    #[error("{0}")]
+    Workspace(#[from] WorkspaceError),
+    /// Requested Harness is not registered.
+    #[error("unknown harness `{harness}`")]
+    UnknownHarness {
+        /// Requested Harness identifier.
+        harness: String,
+    },
+    /// Session identifier was not found.
+    #[error("session `{id}` not found")]
+    NotFound {
+        /// Requested Session ID.
+        id: String,
+    },
+    /// Session is archived and cannot accept operations.
+    #[error("session `{id}` is archived")]
+    Archived {
+        /// Session ID.
+        id: String,
+    },
+    /// Session is read-only and cannot accept prompts.
+    #[error("session `{id}` is read-only: {reason}")]
+    ReadOnly {
+        /// Session ID.
+        id: String,
+        /// Reason the Session is read-only.
+        reason: String,
+    },
+    /// Session is busy with another turn.
+    #[error("session `{id}` is busy ({state:?})")]
+    Busy {
+        /// Session ID.
+        id: String,
+        /// Current state.
+        state: SessionStateKind,
+    },
+    /// No active turn to cancel.
+    #[error("session `{id}` has no active turn to cancel")]
+    NoActiveTurn {
+        /// Session ID.
+        id: String,
+    },
+    /// Requested permission ID was not found or already resolved.
+    #[error("permission request `{request_id}` is not pending on session `{session_id}`")]
+    PermissionNotFound {
+        /// Session ID.
+        session_id: String,
+        /// Permission request ID.
+        request_id: String,
+    },
+    /// No matching permission option was available.
+    #[error("no matching permission option for decision {decision:?}")]
+    NoMatchingPermissionOption {
+        /// Requested decision.
+        decision: PermissionDecision,
+    },
+    /// Underlying ACP transport error.
+    #[error("{0}")]
+    Acp(#[from] AcpError),
+}
+
+struct PendingPermission {
+    acp_request_id: Value,
+    options: Vec<PermissionOptionDto>,
+}
+
+struct SessionRecord {
+    dto: SessionDto,
+    #[expect(dead_code, reason = "used by session/load in #150")]
+    cwd: PathBuf,
+    agent_session_id: Option<String>,
+    #[expect(dead_code, reason = "used by session/load in #150")]
+    supports_load_session: bool,
+    events: Vec<SessionEventEnvelope>,
+    pending_permissions: HashMap<String, PendingPermission>,
+    acp: Option<Arc<AcpClient>>,
+    archiving: bool,
+}
+
+pub(crate) struct SessionEntry {
+    record: Mutex<SessionRecord>,
+}
+
+/// Manages active and persisted Sessions across Workspaces.
+pub(crate) struct SessionManager {
+    sessions: RwLock<BTreeMap<String, Arc<SessionEntry>>>,
+    next_session_seq: AtomicU64,
+    next_perm_seq: AtomicU64,
+    notifications: broadcast::Sender<JsonRpcNotification>,
+    harnesses: Arc<HarnessRegistry>,
+    workspaces: Arc<WorkspaceManager>,
+}
+
+impl SessionManager {
+    /// Creates a new [`SessionManager`] backed by the shared Harness registry and Workspace registry.
+    pub(crate) fn new(
+        notifications: broadcast::Sender<JsonRpcNotification>,
+        harnesses: Arc<HarnessRegistry>,
+        workspaces: Arc<WorkspaceManager>,
+    ) -> Self {
+        Self {
+            sessions: RwLock::new(BTreeMap::new()),
+            next_session_seq: AtomicU64::new(1),
+            next_perm_seq: AtomicU64::new(1),
+            notifications,
+            harnesses,
+            workspaces,
+        }
+    }
+
+    /// Creates a Session in a Workspace, spawns its ACP Harness subprocess, and completes handshake.
+    pub(crate) async fn create(
+        self: &Arc<Self>,
+        params: SessionCreateParams,
+    ) -> Result<SessionDto, SessionError> {
+        let workspace = self.workspaces.get(&params.workspace_id)?;
+        let adapter = self.harnesses.resolve(&params.harness).ok_or_else(|| {
+            SessionError::UnknownHarness {
+                harness: params.harness.clone(),
+            }
+        })?;
+
+        let cwd = PathBuf::from(&workspace.path);
+        let launch_spec = adapter.launch_spec(&cwd);
+        let (acp, in_rx) = AcpClient::spawn(&launch_spec, &cwd)?;
+        let acp = Arc::new(acp);
+
+        let supports_load_session = match acp.initialize().await {
+            Ok(supports) => supports,
+            Err(err) => {
+                acp.kill_and_reap().await;
+                return Err(err.into());
+            }
+        };
+        let agent_session_id = match acp.new_session(&cwd).await {
+            Ok(id) => id,
+            Err(err) => {
+                acp.kill_and_reap().await;
+                return Err(err.into());
+            }
+        };
+
+        let seq_num = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("sess-{seq_num}");
+        let now = now_epoch_ms();
+        let dto = SessionDto {
+            id: session_id.clone(),
+            workspace_id: workspace.id,
+            harness: adapter.id().to_owned(),
+            role: params.role,
+            title: params.title,
+            state: SessionStateKind::Idle,
+            error: None,
+            read_only: false,
+            read_only_reason: None,
+            archived: false,
+            latest_seq: 0,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+
+        let mut record = SessionRecord {
+            dto: dto.clone(),
+            cwd,
+            agent_session_id: Some(agent_session_id),
+            supports_load_session,
+            events: Vec::new(),
+            pending_permissions: HashMap::new(),
+            acp: Some(Arc::clone(&acp)),
+            archiving: false,
+        };
+        record_and_emit(
+            &mut record,
+            &self.notifications,
+            SessionEventKind::StateChanged {
+                state: SessionStateKind::Idle,
+                reason: Some("created".to_owned()),
+                error: None,
+            },
+        );
+        let final_dto = record.dto.clone();
+
+        let entry = Arc::new(SessionEntry {
+            record: Mutex::new(record),
+        });
+        self.sessions
+            .write()
+            .await
+            .insert(session_id.clone(), Arc::clone(&entry));
+
+        self.spawn_incoming_pump(session_id, entry, acp, in_rx);
+        Ok(final_dto)
+    }
+
+    /// Lists Sessions filtered by optional `workspace_id` and `include_archived`.
+    pub(crate) async fn list(
+        &self,
+        params: SessionListParams,
+    ) -> Result<Vec<SessionDto>, SessionError> {
+        let entries: Vec<Arc<SessionEntry>> =
+            self.sessions.read().await.values().cloned().collect();
+        let mut out = Vec::new();
+        for entry in entries {
+            let guard = entry.record.lock().await;
+            if !params.include_archived && guard.dto.archived {
+                continue;
+            }
+            if let Some(ref ws_id) = params.workspace_id
+                && &guard.dto.workspace_id != ws_id
+            {
+                continue;
+            }
+            out.push(guard.dto.clone());
+        }
+        Ok(out)
+    }
+
+    /// Returns a single Session by ID.
+    pub(crate) async fn get(&self, session_id: &str) -> Result<SessionDto, SessionError> {
+        let entry = self.lookup(session_id).await?;
+        let guard = entry.record.lock().await;
+        Ok(guard.dto.clone())
+    }
+
+    /// Submits a prompt to the Session, transitioning it to `WaitingForReply`.
+    pub(crate) async fn prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+    ) -> Result<SessionDto, SessionError> {
+        let entry = self.lookup(session_id).await?;
+        let (acp, agent_session_id, dto_snapshot) = {
+            let mut guard = entry.record.lock().await;
+            if guard.dto.archived {
+                return Err(SessionError::Archived {
+                    id: session_id.to_owned(),
+                });
+            }
+            if guard.dto.read_only {
+                return Err(SessionError::ReadOnly {
+                    id: session_id.to_owned(),
+                    reason: guard
+                        .dto
+                        .read_only_reason
+                        .clone()
+                        .unwrap_or_else(|| "session is read-only".to_owned()),
+                });
+            }
+            if matches!(
+                guard.dto.state,
+                SessionStateKind::Running
+                    | SessionStateKind::WaitingForReply
+                    | SessionStateKind::NeedsYou
+            ) {
+                return Err(SessionError::Busy {
+                    id: session_id.to_owned(),
+                    state: guard.dto.state,
+                });
+            }
+
+            let Some(acp) = guard.acp.clone() else {
+                return Err(SessionError::ReadOnly {
+                    id: session_id.to_owned(),
+                    reason: "no live agent process".to_owned(),
+                });
+            };
+            let Some(agent_session_id) = guard.agent_session_id.clone() else {
+                return Err(SessionError::ReadOnly {
+                    id: session_id.to_owned(),
+                    reason: "missing agent session ID".to_owned(),
+                });
+            };
+
+            record_and_emit(
+                &mut guard,
+                &self.notifications,
+                SessionEventKind::PromptSubmitted { text: text.clone() },
+            );
+            set_state(
+                &mut guard,
+                &self.notifications,
+                SessionStateKind::WaitingForReply,
+                Some("prompt_submitted".to_owned()),
+                None,
+            );
+            (acp, agent_session_id, guard.dto.clone())
+        };
+
+        let notifications = self.notifications.clone();
+        let entry_bg = Arc::clone(&entry);
+        tokio::spawn(async move {
+            let result = acp.prompt(&agent_session_id, &text).await;
+            let mut guard = entry_bg.record.lock().await;
+            if guard.dto.archived || guard.dto.state == SessionStateKind::Error {
+                return;
+            }
+            match result {
+                Ok(stop_reason) => {
+                    record_and_emit(
+                        &mut guard,
+                        &notifications,
+                        SessionEventKind::TurnCompleted { stop_reason },
+                    );
+                    set_state(
+                        &mut guard,
+                        &notifications,
+                        SessionStateKind::Idle,
+                        Some("turn_completed".to_owned()),
+                        None,
+                    );
+                }
+                Err(err) => {
+                    if guard.dto.state != SessionStateKind::Error {
+                        set_state(
+                            &mut guard,
+                            &notifications,
+                            SessionStateKind::Error,
+                            Some("prompt_failed".to_owned()),
+                            Some(err.to_string()),
+                        );
+                    }
+                }
+            }
+        });
+
+        Ok(dto_snapshot)
+    }
+
+    /// Sends `session/cancel` to an active turn.
+    pub(crate) async fn cancel(&self, session_id: &str) -> Result<SessionDto, SessionError> {
+        let entry = self.lookup(session_id).await?;
+        let (acp, agent_session_id, dto) = {
+            let guard = entry.record.lock().await;
+            if guard.dto.archived {
+                return Err(SessionError::Archived {
+                    id: session_id.to_owned(),
+                });
+            }
+            if !matches!(
+                guard.dto.state,
+                SessionStateKind::Running
+                    | SessionStateKind::WaitingForReply
+                    | SessionStateKind::NeedsYou
+            ) {
+                return Err(SessionError::NoActiveTurn {
+                    id: session_id.to_owned(),
+                });
+            }
+            let acp = guard
+                .acp
+                .clone()
+                .ok_or_else(|| SessionError::NoActiveTurn {
+                    id: session_id.to_owned(),
+                })?;
+            let agent_session_id =
+                guard
+                    .agent_session_id
+                    .clone()
+                    .ok_or_else(|| SessionError::NoActiveTurn {
+                        id: session_id.to_owned(),
+                    })?;
+            (acp, agent_session_id, guard.dto.clone())
+        };
+
+        acp.cancel(&agent_session_id)?;
+        Ok(dto)
+    }
+
+    /// Answers a pending `session/request_permission` request.
+    pub(crate) async fn respond_permission(
+        &self,
+        params: SessionPermissionParams,
+    ) -> Result<SessionDto, SessionError> {
+        let entry = self.lookup(&params.session_id).await?;
+        let mut guard = entry.record.lock().await;
+        if guard.dto.archived {
+            return Err(SessionError::Archived {
+                id: params.session_id,
+            });
+        }
+        let Some(pending) = guard.pending_permissions.remove(&params.request_id) else {
+            return Err(SessionError::PermissionNotFound {
+                session_id: params.session_id,
+                request_id: params.request_id,
+            });
+        };
+
+        let chosen_option_id = match params.option_id {
+            Some(explicit) => Some(explicit),
+            None => pick_permission_option(&pending.options, params.decision),
+        };
+        let Some(option_id) = chosen_option_id else {
+            guard.pending_permissions.insert(params.request_id, pending);
+            return Err(SessionError::NoMatchingPermissionOption {
+                decision: params.decision,
+            });
+        };
+
+        let Some(acp) = guard.acp.clone() else {
+            return Err(SessionError::ReadOnly {
+                id: params.session_id,
+                reason: "no live agent process".to_owned(),
+            });
+        };
+
+        acp.respond_permission(&pending.acp_request_id, Some(&option_id))?;
+
+        record_and_emit(
+            &mut guard,
+            &self.notifications,
+            SessionEventKind::PermissionResolved {
+                request_id: params.request_id,
+                decision: params.decision,
+            },
+        );
+        if guard.pending_permissions.is_empty() && guard.dto.state == SessionStateKind::NeedsYou {
+            set_state(
+                &mut guard,
+                &self.notifications,
+                SessionStateKind::Running,
+                Some("permission_resolved".to_owned()),
+                None,
+            );
+        }
+
+        Ok(guard.dto.clone())
+    }
+
+    /// Archives a Session and kills + reaps its agent subprocess.
+    pub(crate) async fn archive(&self, session_id: &str) -> Result<SessionDto, SessionError> {
+        let entry = self.lookup(session_id).await?;
+        let acp_to_kill = {
+            let mut guard = entry.record.lock().await;
+            guard.archiving = true;
+            guard.dto.archived = true;
+            guard.pending_permissions.clear();
+            guard.acp.take()
+        };
+
+        if let Some(acp) = acp_to_kill {
+            acp.kill_and_reap().await;
+        }
+
+        let mut guard = entry.record.lock().await;
+        set_state(
+            &mut guard,
+            &self.notifications,
+            SessionStateKind::Idle,
+            Some("archived".to_owned()),
+            None,
+        );
+        Ok(guard.dto.clone())
+    }
+
+    /// Returns Session metadata and all events strictly after `after_seq`.
+    pub(crate) async fn subscribe(
+        &self,
+        session_id: &str,
+        after_seq: Option<u64>,
+    ) -> Result<SessionSubscribeResult, SessionError> {
+        let entry = self.lookup(session_id).await?;
+        let guard = entry.record.lock().await;
+        let min_seq = after_seq.unwrap_or(0);
+        let events = guard
+            .events
+            .iter()
+            .filter(|ev| ev.seq > min_seq)
+            .cloned()
+            .collect();
+        Ok(SessionSubscribeResult {
+            session: guard.dto.clone(),
+            events,
+            latest_seq: guard.dto.latest_seq,
+        })
+    }
+
+    /// Kills and reaps all running ACP subprocesses (used on Daemon shutdown).
+    pub(crate) async fn shutdown_all(&self) {
+        let entries: Vec<Arc<SessionEntry>> =
+            self.sessions.read().await.values().cloned().collect();
+        for entry in entries {
+            let acp = {
+                let mut guard = entry.record.lock().await;
+                guard.archiving = true;
+                guard.acp.take()
+            };
+            if let Some(acp) = acp {
+                acp.kill_and_reap().await;
+            }
+        }
+    }
+
+    async fn lookup(&self, session_id: &str) -> Result<Arc<SessionEntry>, SessionError> {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| SessionError::NotFound {
+                id: session_id.to_owned(),
+            })
+    }
+
+    fn spawn_incoming_pump(
+        self: &Arc<Self>,
+        session_id: String,
+        entry: Arc<SessionEntry>,
+        acp: Arc<AcpClient>,
+        mut in_rx: mpsc::UnboundedReceiver<AcpIncoming>,
+    ) {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(msg) = in_rx.recv().await {
+                match msg {
+                    AcpIncoming::Update(params) => {
+                        let mut guard = entry.record.lock().await;
+                        if guard.dto.archived {
+                            continue;
+                        }
+                        if guard.dto.state == SessionStateKind::WaitingForReply {
+                            set_state(
+                                &mut guard,
+                                &manager.notifications,
+                                SessionStateKind::Running,
+                                Some("agent_streaming".to_owned()),
+                                None,
+                            );
+                        }
+                        let event = parse_acp_update(&params);
+                        record_and_emit(&mut guard, &manager.notifications, event);
+                    }
+                    AcpIncoming::PermissionRequest { id, params } => {
+                        let perm_seq = manager.next_perm_seq.fetch_add(1, Ordering::Relaxed);
+                        let request_id = format!("perm-{session_id}-{perm_seq}");
+                        let (tool_call_id, title, options) = parse_permission_request(&params);
+
+                        let mut guard = entry.record.lock().await;
+                        if guard.dto.archived {
+                            continue;
+                        }
+                        guard.pending_permissions.insert(
+                            request_id.clone(),
+                            PendingPermission {
+                                acp_request_id: id,
+                                options: options.clone(),
+                            },
+                        );
+                        record_and_emit(
+                            &mut guard,
+                            &manager.notifications,
+                            SessionEventKind::PermissionRequested {
+                                request_id,
+                                tool_call_id,
+                                title,
+                                options,
+                            },
+                        );
+                        set_state(
+                            &mut guard,
+                            &manager.notifications,
+                            SessionStateKind::NeedsYou,
+                            Some("permission_requested".to_owned()),
+                            None,
+                        );
+                    }
+                    AcpIncoming::Exited => {
+                        let status = acp.wait_exit().await;
+                        let mut guard = entry.record.lock().await;
+                        if guard.archiving || guard.dto.archived {
+                            break;
+                        }
+                        guard.acp = None;
+                        guard.pending_permissions.clear();
+                        let exit_detail = match status {
+                            Some(st) => format!("agent exited with status {st}"),
+                            None => "agent exited unexpectedly".to_owned(),
+                        };
+                        set_state(
+                            &mut guard,
+                            &manager.notifications,
+                            SessionStateKind::Error,
+                            Some("agent_exited".to_owned()),
+                            Some(exit_detail),
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn parse_acp_update(params: &Value) -> SessionEventKind {
+    let update = params
+        .get("update")
+        .cloned()
+        .unwrap_or_else(|| params.clone());
+    if update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
+        && let Some(text) = update
+            .get("content")
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+    {
+        return SessionEventKind::AgentMessageChunk {
+            text: text.to_owned(),
+        };
+    }
+    SessionEventKind::AgentUpdate { update }
+}
+
+fn parse_permission_request(params: &Value) -> (Option<String>, String, Vec<PermissionOptionDto>) {
+    let tool_call = params.get("toolCall");
+    let tool_call_id = tool_call
+        .and_then(|tc| tc.get("toolCallId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let title = tool_call
+        .and_then(|tc| tc.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("Permission requested")
+        .to_owned();
+
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|opt| {
+                    let option_id = opt.get("optionId").and_then(Value::as_str)?.to_owned();
+                    let name = opt
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&option_id)
+                        .to_owned();
+                    let kind = opt
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    Some(PermissionOptionDto {
+                        option_id,
+                        name,
+                        kind,
+                    })
+                })
+                .collect()
+        });
+
+    (tool_call_id, title, options)
+}
+
+fn pick_permission_option(
+    options: &[PermissionOptionDto],
+    decision: PermissionDecision,
+) -> Option<String> {
+    let prefix = match decision {
+        PermissionDecision::Allow => "allow",
+        PermissionDecision::Deny => "reject",
+    };
+    options
+        .iter()
+        .find(|opt| opt.kind.starts_with(prefix) || opt.option_id.starts_with(prefix))
+        .map(|opt| opt.option_id.clone())
+}
+
+fn set_state(
+    record: &mut SessionRecord,
+    notifications: &broadcast::Sender<JsonRpcNotification>,
+    state: SessionStateKind,
+    reason: Option<String>,
+    error: Option<String>,
+) {
+    record.dto.state = state;
+    record.dto.error.clone_from(&error);
+    record_and_emit(
+        record,
+        notifications,
+        SessionEventKind::StateChanged {
+            state,
+            reason,
+            error,
+        },
+    );
+}
+
+fn record_and_emit(
+    record: &mut SessionRecord,
+    notifications: &broadcast::Sender<JsonRpcNotification>,
+    event: SessionEventKind,
+) {
+    record.dto.latest_seq += 1;
+    let now = now_epoch_ms();
+    record.dto.updated_at_ms = now;
+    let envelope = SessionEventEnvelope {
+        session_id: record.dto.id.clone(),
+        seq: record.dto.latest_seq,
+        timestamp_ms: now,
+        event,
+    };
+    record.events.push(envelope.clone());
+    if let Ok(payload) = serde_json::to_value(&envelope) {
+        drop(notifications.send(JsonRpcNotification::new(NOTIFY_SESSION_EVENT, payload)));
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}

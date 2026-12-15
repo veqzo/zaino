@@ -114,7 +114,6 @@ impl HarnessRegistry {
     }
 
     /// Resolves a Harness adapter by identifier without naming any concrete Harness.
-    #[expect(dead_code, reason = "used by Session creation in the next step")]
     pub(crate) fn resolve(&self, id: &str) -> Option<Arc<dyn SessionHarnessAdapter>> {
         self.adapters.read().ok()?.get(id).cloned()
     }

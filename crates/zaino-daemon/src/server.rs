@@ -26,6 +26,7 @@ use zaino_protocol::{
 
 use crate::identity::{MachineIdentityError, read_env_role};
 use crate::paths::DaemonPaths;
+use crate::session::SessionManager;
 use crate::session::adapter::HarnessRegistry;
 use crate::workspace::WorkspaceManager;
 
@@ -170,14 +171,20 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
 
     let (notif_tx, _) = broadcast::channel::<JsonRpcNotification>(NOTIFICATION_CHANNEL_CAPACITY);
     let harnesses = Arc::new(HarnessRegistry::with_builtins());
+    let workspaces = Arc::new(WorkspaceManager::new());
+    let sessions = Arc::new(SessionManager::new(
+        notif_tx.clone(),
+        Arc::clone(&harnesses),
+        Arc::clone(&workspaces),
+    ));
     let state = ServerState {
         paths: config.paths.clone(),
         env_role: config.env_role.clone(),
         notifications: notif_tx.clone(),
         shutdown: config.shutdown.clone(),
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
-        workspaces: Arc::new(WorkspaceManager::new()),
-        harnesses: harnesses.clone(),
+        workspaces,
+        sessions: Arc::clone(&sessions),
     };
 
     let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone());
@@ -233,8 +240,9 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
             }
         }
 
-        // Wait for connection tasks and watcher to finish cleanly.
+        // Wait for connection tasks, active ACP sessions, and watcher to finish cleanly.
         while conn_tasks.join_next().await.is_some() {}
+        sessions.shutdown_all().await;
         if let Err(err) = watcher_task.await {
             tracing::debug!(?err, "watcher task ended with join error");
         }

@@ -64,7 +64,9 @@ async fn lineup_switch_preserves_running_sessions_and_applies_to_new_sessions() 
     let program = toml::Value::String(env!("CARGO_BIN_EXE_fake-acp-agent").to_owned());
     std::fs::write(
         settings,
-        format!("{existing}\n[programs.claude-agent-acp]\ncommand = {program}\n"),
+        format!(
+            "{existing}\n[programs.claude-agent-acp]\ncommand = {program}\nargs = [\"--scenario\", \"config_options\"]\n"
+        ),
     )?;
     std::fs::write(
         home.join("config/.env"),
@@ -77,7 +79,7 @@ async fn lineup_switch_preserves_running_sessions_and_applies_to_new_sessions() 
     )?;
     std::fs::write(
         lineups.join("claude-only.toml"),
-        "[roles.Default]\nharness = 'claude'\nmodel = 'fixture-model'\n",
+        "[roles.Default]\nharness = 'claude'\nmodel = 'deep'\n",
     )?;
 
     let daemon = daemon.restart().await?;
@@ -107,7 +109,7 @@ async fn lineup_switch_preserves_running_sessions_and_applies_to_new_sessions() 
     )
     .await?;
     assert_eq!(switch["result"]["active_id"], "claude-only");
-    let after_switch = send_rpc(&mut ws, 5, METHOD_SESSION_CREATE, Some(params)).await?;
+    let after_switch = send_rpc(&mut ws, 5, METHOD_SESSION_CREATE, Some(params.clone())).await?;
     assert_eq!(
         after_switch["result"]["session"]["harness"], "claude",
         "{after_switch}"
@@ -116,7 +118,18 @@ async fn lineup_switch_preserves_running_sessions_and_applies_to_new_sessions() 
         after_switch["result"]["session"]["lineup_id"],
         "claude-only"
     );
-    assert_eq!(after_switch["result"]["session"]["model"], "fixture-model");
+    assert_eq!(
+        after_switch["result"]["session"]["model"]["current_id"],
+        "deep"
+    );
+
+    params["model"] = json!("fast");
+    let overridden = send_rpc(&mut ws, 8, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert_eq!(
+        overridden["result"]["session"]["model"]["current_id"],
+        "fast"
+    );
+    assert_eq!(overridden["result"]["session"]["lineup_id"], "claude-only");
 
     let old_session = send_rpc(
         &mut ws,

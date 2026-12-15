@@ -24,10 +24,11 @@ use zaino_protocol::{
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
     METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
-    METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
-    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED,
-    PackagesChangedNotification, SyncStatusChangedNotification,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL,
+    METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN,
+    METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_CONFIG_CHANGED,
+    NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PackagesChangedNotification,
+    SyncStatusChangedNotification,
 };
 use zaino_protocol::{METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST};
 
@@ -47,8 +48,8 @@ use packages::{
 };
 use session::{
     handle_session_archive, handle_session_cancel, handle_session_create, handle_session_get,
-    handle_session_list, handle_session_permission, handle_session_prompt,
-    handle_session_subscribe,
+    handle_session_list, handle_session_permission, handle_session_prompt, handle_session_set_mode,
+    handle_session_set_model, handle_session_subscribe,
 };
 use status::{
     handle_daemon_restart, handle_daemon_status, handle_directories_suggest,
@@ -133,6 +134,8 @@ pub(crate) async fn dispatch_request(
         METHOD_SESSION_GET => handle_session_get(state, req.params).await,
         METHOD_SESSION_PROMPT => handle_session_prompt(state, req.params).await,
         METHOD_SESSION_CANCEL => handle_session_cancel(state, req.params).await,
+        METHOD_SESSION_SET_MODEL => handle_session_set_model(state, req.params).await,
+        METHOD_SESSION_SET_MODE => handle_session_set_mode(state, req.params).await,
         METHOD_SESSION_PERMISSION => handle_session_permission(state, req.params).await,
         METHOD_SESSION_ARCHIVE => handle_session_archive(state, req.params).await,
         METHOD_SESSION_SUBSCRIBE => handle_session_subscribe(state, req.params).await,

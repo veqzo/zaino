@@ -86,10 +86,25 @@ fn extract_prompt_text(params: Option<&Value>) -> String {
         .to_owned()
 }
 
+fn config_options(current: &str) -> Value {
+    json!([{
+        "id": "agent-model", "category": "model", "type": "select",
+        "name": "Model", "currentValue": current,
+        "options": [
+            {"value": "fast", "name": "Fast"},
+            {"value": "deep", "name": "Deep"}
+        ]
+    }])
+}
+
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     record_launch()?;
 
-    let scenario = std::env::var("ZAINO_FAKE_ACP_SCENARIO").unwrap_or_else(|_| "echo".to_owned());
+    let scenario = std::env::args()
+        .skip_while(|arg| arg != "--scenario")
+        .nth(1)
+        .or_else(|| std::env::var("ZAINO_FAKE_ACP_SCENARIO").ok())
+        .unwrap_or_else(|| "echo".to_owned());
     let (tx, rx) = mpsc::channel::<Option<Value>>();
 
     std::thread::spawn(move || {
@@ -143,34 +158,70 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             "session/new" => {
                 if let Some(req_id) = id {
+                    let mut result = json!({"sessionId": session_id});
+                    if scenario == "config_options" {
+                        result["configOptions"] = config_options("fast");
+                    }
+                    if scenario == "model_mode" {
+                        result["models"] = json!({
+                            "currentModelId": "fast",
+                            "availableModels": [
+                                {"modelId": "fast", "name": "Fast"},
+                                {"modelId": "deep", "name": "Deep"},
+                                {"modelId": "unavailable", "name": "Unavailable"}
+                            ]
+                        });
+                        result["modes"] = json!({
+                            "currentModeId": "default",
+                            "availableModes": [
+                                {"id": "default", "name": "Default"},
+                                {"id": "plan", "name": "Plan"}
+                            ]
+                        });
+                    }
                     send_json(
                         &mut stdout,
                         &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "sessionId": session_id,
-                                "configOptions": [{ "id": "test-model", "category": "model", "type": "select", "currentValue": "default" }]
-                            }
+                            "jsonrpc": "2.0", "id": req_id, "result": result
                         }),
                     )?;
                 }
             }
-            "session/set_config_option" => {
+            "session/set_model" | "session/set_mode" if scenario == "model_mode" => {
                 if let Some(req_id) = id {
-                    let valid = params.is_some_and(|params| {
+                    let accepted = params.is_some_and(|params| {
                         params["sessionId"] == session_id
-                            && params["configId"] == "test-model"
-                            && params["value"].as_str().is_some_and(|value| {
-                                matches!(value, "fixture-model" | "override-model")
-                            })
+                            && match method {
+                                "session/set_model" => {
+                                    matches!(params["modelId"].as_str(), Some("fast" | "deep"))
+                                }
+                                _ => matches!(params["modeId"].as_str(), Some("default" | "plan")),
+                            }
                     });
-                    let payload = if valid {
-                        json!({"jsonrpc": "2.0", "id": req_id, "result": {}})
+                    let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
+                    if accepted {
+                        reply["result"] = json!({});
                     } else {
-                        json!({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "unknown fixture model"}})
-                    };
-                    send_json(&mut stdout, &payload)?;
+                        reply["error"] =
+                            json!({"code": -32602, "message": "selection rejected by fake agent"});
+                    }
+                    send_json(&mut stdout, &reply)?;
+                }
+            }
+            "session/set_config_option" if scenario == "config_options" => {
+                if let Some(req_id) = id {
+                    let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
+                    if params.is_some_and(|p| {
+                        p["sessionId"] == session_id
+                            && p["configId"] == "agent-model"
+                            && p["value"] == "deep"
+                    }) {
+                        reply["result"] = json!({"configOptions": config_options("deep")});
+                    } else {
+                        reply["error"] =
+                            json!({"code": -32602, "message": "invalid config option"});
+                    }
+                    send_json(&mut stdout, &reply)?;
                 }
             }
             "session/load" => {

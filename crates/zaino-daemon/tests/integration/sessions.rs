@@ -24,8 +24,9 @@ use zaino_daemon::{
 use zaino_protocol::{
     DOMAIN_ERROR, DaemonAuth, INCOMPATIBLE_VERSION, METHOD_INITIALIZE, METHOD_SESSION_ARCHIVE,
     METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST,
-    METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE,
-    METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_SESSION_EVENT, PROTOCOL_VERSION,
+    METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE,
+    METHOD_SESSION_SET_MODEL, METHOD_SESSION_SUBSCRIBE, METHOD_WORKSPACE_ADD,
+    METHOD_WORKSPACE_LIST, NOTIFY_SESSION_EVENT, PROTOCOL_VERSION,
 };
 
 type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -1595,6 +1596,189 @@ async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow:
             .contains("session/load")
     );
 
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_switches_model_advertised_as_config_option() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("config_options").await?;
+    assert_eq!(session["model"]["current_id"], "fast");
+    assert!(session["mode"].is_null());
+    let reply = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": session["id"], "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        reply["result"]["session"]["model"]["current_id"], "deep",
+        "{reply}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+async fn start_switch_session(
+    scenario: &str,
+) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, scenario, None, Vec::new());
+    let repo_dir = harness.tmp.path().join("repo");
+    init_git_repo(&repo_dir)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_dir})),
+    )
+    .await?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id": added["result"]["workspace"]["id"], "harness": "fake"})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    Ok((harness, ws, created["result"]["session"].clone()))
+}
+
+#[tokio::test]
+async fn session_switches_advertised_model_and_mode() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("model_mode").await?;
+    let id = &session["id"];
+    assert_eq!(session["model"]["current_id"], "fast");
+    assert_eq!(session["mode"]["current_id"], "default");
+    assert_eq!(session["model"]["available"][1]["id"], "deep");
+    assert_eq!(session["mode"]["available"][1]["id"], "plan");
+    let mut listener = harness.connect().await?;
+    initialize_v3(&mut listener, 1).await?;
+    let subscribed = send_rpc(
+        &mut listener,
+        2,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": session["latest_seq"]})),
+    )
+    .await?;
+    assert!(subscribed["error"].is_null(), "{subscribed}");
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        model["result"]["session"]["model"]["current_id"], "deep",
+        "{model}"
+    );
+    let mode = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_SET_MODE,
+        Some(json!({"session_id": id, "mode_id": "plan"})),
+    )
+    .await?;
+    assert_eq!(
+        mode["result"]["session"]["mode"]["current_id"], "plan",
+        "{mode}"
+    );
+    let (model, _) = wait_for_event(&mut listener, |event| {
+        event["event"]["kind"] == "model_mode_changed"
+    })
+    .await?;
+    let (mode, _) = wait_for_event(&mut listener, |event| {
+        event["event"]["kind"] == "model_mode_changed"
+    })
+    .await?;
+    assert_eq!(model["event"]["model"]["current_id"], "deep");
+    assert_eq!(mode["event"]["mode"]["current_id"], "plan");
+    assert_eq!(
+        mode["seq"].as_u64(),
+        model["seq"].as_u64().map(|seq| seq + 1)
+    );
+    for (request, requested, reason) in [
+        (6, "unknown", "did not advertise"),
+        (7, "unavailable", "selection rejected by fake agent"),
+    ] {
+        let reply = send_rpc(
+            &mut ws,
+            request,
+            METHOD_SESSION_SET_MODEL,
+            Some(json!({"session_id": id, "model_id": requested})),
+        )
+        .await?;
+        assert_eq!(reply["error"]["code"], DOMAIN_ERROR);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(reason),
+            "{reply}"
+        );
+    }
+    let persisted = harness.restart().await?;
+    let mut ws = persisted.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let reply = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    let stored = &reply["result"]["session"];
+    assert_eq!(stored["latest_seq"], mode["seq"]);
+    assert_eq!(
+        stored["model"],
+        json!({"current_id": "deep", "available": []})
+    );
+    assert_eq!(
+        stored["mode"],
+        json!({"current_id": "plan", "available": []})
+    );
+    let subscription = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": model["seq"]})),
+    )
+    .await?;
+    assert_eq!(subscription["result"]["events"], json!([mode]));
+    persisted.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_switches_only_when_harness_advertises_choices() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("basic").await?;
+    assert!(session["model"].is_null());
+    assert!(session["mode"].is_null());
+    for (request, method, params, kind) in [
+        (
+            4,
+            METHOD_SESSION_SET_MODEL,
+            json!({"session_id": session["id"], "model_id": "deep"}),
+            "model",
+        ),
+        (
+            5,
+            METHOD_SESSION_SET_MODE,
+            json!({"session_id": session["id"], "mode_id": "plan"}),
+            "mode",
+        ),
+    ] {
+        let reply = send_rpc(&mut ws, request, method, Some(params)).await?;
+        assert_eq!(reply["error"]["code"], DOMAIN_ERROR);
+        assert_eq!(
+            reply["error"]["message"],
+            format!("Harness did not advertise the requested {kind}")
+        );
+    }
     harness.handle.shutdown().await;
     Ok(())
 }

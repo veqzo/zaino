@@ -309,7 +309,7 @@ impl ZainoShell {
                             {
                                 match &notification {
                                     DaemonNotification::LineupChanged => {
-                                        shell.update_lineups(None, cx)
+                                        shell.update_lineups(None, cx);
                                     }
                                     DaemonNotification::ConfigChanged(changed)
                                         if changed.paths.is_empty()
@@ -725,7 +725,7 @@ impl ZainoShell {
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
                 NavRoute::Settings => div().size_full().child(self.settings_page.clone()),
-                NavRoute::Workspace => self.render_workspace_content(),
+                NavRoute::Workspace => self.render_workspace_content(cx),
                 NavRoute::Lineups => self.render_lineups(window, cx, now),
                 NavRoute::SkillPackages => skill_packages::render_skill_packages_page(
                     &self.skill_packages,

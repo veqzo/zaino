@@ -17,13 +17,13 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use zaino_protocol::{
     JsonRpcNotification, NOTIFY_SESSION_EVENT, PermissionDecision, PermissionOptionDto,
     SessionCreateParams, SessionDto, SessionEventEnvelope, SessionEventKind, SessionListParams,
-    SessionPermissionParams, SessionStateKind, SessionSubscribeResult,
+    SessionPermissionParams, SessionSelection, SessionStateKind, SessionSubscribeResult,
 };
 
 use crate::paths::DaemonPaths;
 use crate::workspace::{WorkspaceError, WorkspaceManager};
 
-use acp::{AcpClient, AcpError, AcpIncoming};
+use acp::{AcpClient, AcpError, AcpIncoming, SelectionKind, SelectionUpdate};
 use adapter::{HarnessRegistry, SessionHarnessAdapter};
 use config::PreparedLaunch;
 use store::{PersistedSessionMeta, SessionDiskStore};
@@ -88,6 +88,12 @@ pub(crate) enum SessionError {
         /// Requested decision.
         decision: PermissionDecision,
     },
+    /// A model or mode can only be changed through a live ACP connection.
+    #[error("session `{id}` has no running Harness")]
+    NotRunning { id: String },
+    /// The live Harness did not advertise a switch or the requested choice.
+    #[error("Harness did not advertise the requested {0}")]
+    SelectionNotAdvertised(&'static str),
     /// Underlying ACP transport error.
     #[error("{0}")]
     Acp(#[from] AcpError),
@@ -109,6 +115,7 @@ struct SessionRecord {
     events: Vec<SessionEventEnvelope>,
     pending_permissions: HashMap<String, PendingPermission>,
     acp: Option<Arc<AcpClient>>,
+    config_options: HashMap<SelectionKind, String>,
     archiving: bool,
     store: SessionDiskStore,
 }
@@ -165,6 +172,7 @@ impl SessionManager {
                     events,
                     pending_permissions: HashMap::new(),
                     acp: None,
+                    config_options: HashMap::new(),
                     archiving: false,
                     store: store.clone(),
                 }),
@@ -266,7 +274,7 @@ impl SessionManager {
                 return Err(err.into());
             }
         };
-        let agent_session_id = match acp
+        let (agent_session_id, advertised) = match acp
             .new_session(&cwd, &launch.metadata, params.model.as_deref())
             .await
         {
@@ -283,9 +291,10 @@ impl SessionManager {
             workspace_id: workspace.id,
             harness: adapter.id().to_owned(),
             lineup_id,
-            model: params.model,
             role: launch.role.take(),
             title: params.title,
+            model: None,
+            mode: None,
             state: SessionStateKind::Idle,
             error: None,
             read_only: false,
@@ -304,9 +313,11 @@ impl SessionManager {
             events: Vec::new(),
             pending_permissions: HashMap::new(),
             acp: Some(Arc::clone(&acp)),
+            config_options: HashMap::new(),
             archiving: false,
             store: self.store.clone(),
         };
+        apply_advertisement(&mut record, &advertised);
         let mut sessions = self.sessions.write().await;
         record_and_emit(
             &mut record,
@@ -317,6 +328,9 @@ impl SessionManager {
                 error: None,
             },
         );
+        if record.dto.model.is_some() || record.dto.mode.is_some() {
+            emit_selections(&mut record, &self.notifications);
+        }
         let final_dto = record.dto.clone();
 
         let entry = Arc::new(SessionEntry {
@@ -553,13 +567,16 @@ impl SessionManager {
             });
         }
 
-        if let Err(err) = acp
+        let advertised = match acp
             .load_session(&agent_session_id, &cwd, &launch.metadata)
             .await
         {
-            acp.kill_and_reap().await;
-            return Err(err.into());
-        }
+            Ok(advertised) => advertised,
+            Err(err) => {
+                acp.kill_and_reap().await;
+                return Err(err.into());
+            }
+        };
         launch.keep_config();
 
         {
@@ -568,6 +585,9 @@ impl SessionManager {
             guard.supports_load_session = true;
             guard.archiving = false;
             guard.dto.error = None;
+            if apply_advertisement(&mut guard, &advertised) {
+                emit_selections(&mut guard, &self.notifications);
+            }
             let meta = PersistedSessionMeta {
                 dto: guard.dto.clone(),
                 cwd: guard.cwd.clone(),
@@ -586,6 +606,46 @@ impl SessionManager {
             in_rx,
         );
         Ok((acp, agent_session_id))
+    }
+
+    /// Switches an advertised choice on a live ACP Session.
+    pub(crate) async fn switch_selection(
+        &self,
+        session_id: &str,
+        kind: SelectionKind,
+        id: String,
+    ) -> Result<SessionDto, SessionError> {
+        let entry = self.lookup(session_id).await?;
+        let _lifecycle = entry.lifecycle.lock().await;
+        let (acp, agent_session_id, config_id) = {
+            let mut record = entry.record.lock().await;
+            if record.dto.archived {
+                return Err(SessionError::Archived {
+                    id: session_id.to_owned(),
+                });
+            }
+            let (Some(acp), Some(agent_session_id)) =
+                (record.acp.clone(), record.agent_session_id.clone())
+            else {
+                return Err(SessionError::NotRunning {
+                    id: session_id.to_owned(),
+                });
+            };
+            let advertised = selection_mut(&mut record.dto, kind)
+                .as_ref()
+                .is_some_and(|selection| selection.available.iter().any(|option| option.id == id));
+            if !advertised {
+                return Err(SessionError::SelectionNotAdvertised(kind.name()));
+            }
+            (
+                acp,
+                agent_session_id,
+                record.config_options.get(&kind).cloned(),
+            )
+        };
+        Ok(acp
+            .switch_selection(&agent_session_id, kind, id, config_id)
+            .await?)
     }
 
     /// Sends `session/cancel` to an active turn.
@@ -701,6 +761,7 @@ impl SessionManager {
             guard.archiving = true;
             guard.dto.archived = true;
             guard.pending_permissions.clear();
+            clear_live_selections(&mut guard, &self.notifications);
             guard.acp.take()
         };
 
@@ -791,6 +852,25 @@ impl SessionManager {
                         if guard.dto.archived {
                             continue;
                         }
+                        let update = &params["update"];
+                        if update["sessionUpdate"] == "config_option_update" {
+                            if params["sessionId"].as_str() == guard.agent_session_id.as_deref()
+                                && update["configOptions"].is_array()
+                                && apply_advertisement(&mut guard, update)
+                            {
+                                emit_selections(&mut guard, &manager.notifications);
+                            }
+                            continue;
+                        }
+                        if let Some((kind, id)) = SelectionKind::from_update(&params) {
+                            if params.get("sessionId").and_then(Value::as_str)
+                                == guard.agent_session_id.as_deref()
+                                && !guard.config_options.contains_key(&kind)
+                            {
+                                update_selection(&mut guard, &manager.notifications, kind, id);
+                            }
+                            continue;
+                        }
                         if guard.dto.state == SessionStateKind::WaitingForReply {
                             set_state(
                                 &mut guard,
@@ -802,6 +882,25 @@ impl SessionManager {
                         }
                         let event = parse_acp_update(&params);
                         record_and_emit(&mut guard, &manager.notifications, event);
+                    }
+                    AcpIncoming::SelectionChanged(change) => {
+                        let mut guard = entry.record.lock().await;
+                        if !guard.dto.archived {
+                            match change.update {
+                                SelectionUpdate::Current(kind, id) => {
+                                    update_selection(&mut guard, &manager.notifications, kind, &id);
+                                }
+                                SelectionUpdate::ConfigOptions(options) => {
+                                    if apply_advertisement(
+                                        &mut guard,
+                                        &serde_json::json!({"configOptions": options}),
+                                    ) {
+                                        emit_selections(&mut guard, &manager.notifications);
+                                    }
+                                }
+                            }
+                            drop(change.applied.send(guard.dto.clone()));
+                        }
                     }
                     AcpIncoming::PermissionRequest { id, params } => {
                         let perm_seq = manager.next_perm_seq.fetch_add(1, Ordering::Relaxed);
@@ -845,6 +944,7 @@ impl SessionManager {
                         }
                         guard.acp = None;
                         guard.pending_permissions.clear();
+                        clear_live_selections(&mut guard, &manager.notifications);
                         let exit_detail = match status {
                             Some(st) => format!("agent exited with status {st}"),
                             None => "agent exited unexpectedly".to_owned(),
@@ -862,6 +962,91 @@ impl SessionManager {
             }
         });
     }
+}
+
+// Retain the last known ID when a live connection stops advertising a choice.
+fn apply_advertisement(record: &mut SessionRecord, result: &Value) -> bool {
+    let mut changed = false;
+    record.config_options.clear();
+    for kind in [SelectionKind::Model, SelectionKind::Mode] {
+        let advertised = if result["configOptions"].is_array() {
+            kind.config_option(&result["configOptions"])
+                .map(|(id, selection)| {
+                    record.config_options.insert(kind, id);
+                    selection
+                })
+        } else {
+            kind.advertised(result)
+        };
+        let current = selection_mut(&mut record.dto, kind);
+        if let Some(advertised) = advertised {
+            changed |= current.as_ref() != Some(&advertised);
+            *current = Some(advertised);
+        } else if let Some(current) = current {
+            changed |= !current.available.is_empty();
+            current.available.clear();
+        }
+    }
+    changed
+}
+
+fn selection_mut(dto: &mut SessionDto, kind: SelectionKind) -> &mut Option<SessionSelection> {
+    match kind {
+        SelectionKind::Model => &mut dto.model,
+        SelectionKind::Mode => &mut dto.mode,
+    }
+}
+
+fn update_selection(
+    record: &mut SessionRecord,
+    notifications: &broadcast::Sender<JsonRpcNotification>,
+    kind: SelectionKind,
+    id: &str,
+) {
+    let selection = selection_mut(&mut record.dto, kind);
+    if selection
+        .as_ref()
+        .is_some_and(|value| value.current_id == id)
+    {
+        return;
+    }
+    if let Some(selection) = selection {
+        id.clone_into(&mut selection.current_id);
+    } else {
+        *selection = Some(SessionSelection {
+            current_id: id.to_owned(),
+            available: Vec::new(),
+        });
+    }
+    emit_selections(record, notifications);
+}
+
+fn clear_live_selections(
+    record: &mut SessionRecord,
+    notifications: &broadcast::Sender<JsonRpcNotification>,
+) {
+    let mut changed = false;
+    for selection in [&mut record.dto.model, &mut record.dto.mode]
+        .into_iter()
+        .flatten()
+    {
+        changed |= !selection.available.is_empty();
+        selection.available.clear();
+    }
+    if changed {
+        emit_selections(record, notifications);
+    }
+}
+
+fn emit_selections(
+    record: &mut SessionRecord,
+    notifications: &broadcast::Sender<JsonRpcNotification>,
+) {
+    let event = SessionEventKind::ModelModeChanged {
+        model: record.dto.model.clone(),
+        mode: record.dto.mode.clone(),
+    };
+    record_and_emit(record, notifications, event);
 }
 
 fn parse_acp_update(params: &Value) -> SessionEventKind {

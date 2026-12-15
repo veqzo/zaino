@@ -5,8 +5,11 @@ use zaino_protocol::{
     JsonRpcError, SessionArchiveParams, SessionArchiveResult, SessionCancelParams,
     SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionGetParams,
     SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
-    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionSubscribeParams,
+    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionSetModeParams,
+    SessionSetModeResult, SessionSetModelParams, SessionSetModelResult, SessionSubscribeParams,
 };
+
+use crate::session::acp::SelectionKind;
 
 use super::{ServerState, parse_params, parse_required_params, to_json};
 
@@ -73,6 +76,32 @@ pub(super) async fn handle_session_cancel(
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     to_json(&SessionCancelResult { session })
+}
+
+pub(super) async fn handle_session_set_model(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionSetModelParams = parse_required_params(params)?;
+    let session = state
+        .sessions
+        .switch_selection(&parsed.session_id, SelectionKind::Model, parsed.model_id)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&SessionSetModelResult { session })
+}
+
+pub(super) async fn handle_session_set_mode(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionSetModeParams = parse_required_params(params)?;
+    let session = state
+        .sessions
+        .switch_selection(&parsed.session_id, SelectionKind::Mode, parsed.mode_id)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&SessionSetModeResult { session })
 }
 
 pub(super) async fn handle_session_permission(

@@ -231,7 +231,7 @@ impl ZainoShell {
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                         .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.update_lineups(Some(target.clone()), cx)
+                            shell.update_lineups(Some(target.clone()), cx);
                         }))
                 })
                 .child(lineup.name.clone());

@@ -29,7 +29,7 @@ pub(super) fn plan_settings_json(
     plan: &mut GenerationPlan,
     allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
-    let target = ctx.claude_paths.settings_path();
+    let target = ctx.native_paths.settings_path();
     let resolved_settings = ctx
         .store
         .structured
@@ -95,7 +95,7 @@ pub(super) fn plan_settings_json(
     plan_claude_hooks(ctx, &mut settings, plan, allow)?;
 
     if let Some(resolved) = resolved_settings {
-        for (key, val) in resolved.claude {
+        for (key, val) in resolved.settings_with_guards {
             if key == "env" {
                 if let Some(env_obj) = val.as_object() {
                     let mut valid_env = Map::new();
@@ -203,7 +203,7 @@ fn approve_claude_setting(
             harness: Harness::Claude,
             store_path: "settings.toml",
             name: key,
-            kind: CommandKind::ClaudeSetting,
+            kind: CommandKind::GuardedSetting,
             value,
         })
     {
@@ -220,4 +220,43 @@ fn approve_claude_setting(
 /// Requires approval unless the setting is a documented display-only toggle.
 pub fn claude_setting_requires_approval(key: &str, value: &Value) -> bool {
     !(key == "spinnerTipsEnabled" && value.is_boolean())
+}
+
+pub(crate) fn visit_native_guards<'a>(
+    kind: &crate::NativeTargetKind,
+    value: &'a Value,
+    visit: &mut dyn FnMut(PlannedCommand<'a>),
+) {
+    if *kind != crate::NativeTargetKind::SettingsWithGuards {
+        return;
+    }
+    for (event, groups) in crate::plan::json_entries(&value["hooks"]) {
+        for group in groups.as_array().into_iter().flatten() {
+            for handler in group["hooks"].as_array().into_iter().flatten() {
+                visit(PlannedCommand {
+                    harness: Harness::Claude,
+                    store_path: "",
+                    name: "",
+                    kind: CommandKind::Hook {
+                        event,
+                        matcher: group["matcher"].as_str(),
+                        script_hash: None,
+                    },
+                    value: handler,
+                });
+            }
+        }
+    }
+    for (key, setting) in crate::plan::json_entries(value) {
+        if !matches!(key, "permissions" | "hooks") && claude_setting_requires_approval(key, setting)
+        {
+            visit(PlannedCommand {
+                harness: Harness::Claude,
+                store_path: "",
+                name: key,
+                kind: CommandKind::GuardedSetting,
+                value: setting,
+            });
+        }
+    }
 }

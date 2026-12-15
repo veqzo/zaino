@@ -492,7 +492,7 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
-/// Parses a `mcpServers.<name>` JSON object (from `.mcp.json` or `~/.claude.json`) into [`McpProbeTarget`].
+/// Parses a `mcpServers.<name>` JSON object into [`McpProbeTarget`].
 pub(crate) fn probe_target_from_json(val: &Value) -> Option<McpProbeTarget> {
     let obj = val.as_object()?;
     if let Some(command) = obj.get("command").and_then(Value::as_str) {

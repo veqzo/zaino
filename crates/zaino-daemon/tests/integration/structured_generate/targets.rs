@@ -402,7 +402,7 @@ fn partial_json_ownership_preserves_unrelated_keys_and_never_deletes_shared_file
         .expect("run init");
     assert!(init_out.status.success());
 
-    let claude_json_path = tmp.path().join(".claude.json");
+    let native_user_json = tmp.path().join(".claude.json");
     let claude_settings_path = tmp.path().join(".claude").join("settings.json");
     let agy_config_path = tmp
         .path()
@@ -411,7 +411,7 @@ fn partial_json_ownership_preserves_unrelated_keys_and_never_deletes_shared_file
         .join("config.json");
 
     fs::write(
-        &claude_json_path,
+        &native_user_json,
         "{\n  \"numStartups\": 99,\n  \"projects\": { \"/repo\": { \"trusted\": true } }\n}\n",
     )
     .expect("seed .claude.json");
@@ -446,7 +446,7 @@ fn partial_json_ownership_preserves_unrelated_keys_and_never_deletes_shared_file
     );
 
     let c_json: Value =
-        serde_json::from_str(&fs::read_to_string(&claude_json_path).expect("read .claude.json"))
+        serde_json::from_str(&fs::read_to_string(&native_user_json).expect("read .claude.json"))
             .expect("parse .claude.json");
     assert_eq!(c_json["numStartups"], json!(99));
     assert_eq!(c_json["projects"], json!({ "/repo": { "trusted": true } }));
@@ -488,7 +488,7 @@ fn partial_json_ownership_preserves_unrelated_keys_and_never_deletes_shared_file
     assert!(
         manifest
             .entries
-            .get(&claude_json_path)
+            .get(&native_user_json)
             .and_then(|e| e.owned_sections.as_ref())
             .is_some_and(|s| s.contains_key("mcpServers"))
     );
@@ -534,7 +534,7 @@ fn partial_json_ownership_preserves_unrelated_keys_and_never_deletes_shared_file
     );
 
     // Shared JSON files were NEVER deleted; non-drifted owned keys removed; drifted `model` preserved.
-    assert!(claude_json_path.exists());
+    assert!(native_user_json.exists());
     assert!(claude_settings_path.exists());
     assert!(agy_config_path.exists());
     assert!(
@@ -547,7 +547,7 @@ fn partial_json_ownership_preserves_unrelated_keys_and_never_deletes_shared_file
     );
 
     let after_clean_cjson: Value =
-        serde_json::from_str(&fs::read_to_string(&claude_json_path).expect("read .claude.json"))
+        serde_json::from_str(&fs::read_to_string(&native_user_json).expect("read .claude.json"))
             .expect("parse .claude.json");
     assert!(after_clean_cjson.get("mcpServers").is_none());
     assert_eq!(after_clean_cjson["numStartups"], json!(99));
@@ -651,7 +651,7 @@ fn generate_preserves_unowned_json_key_order_and_float_values() {
         "}\n"
     );
 
-    let claude_json_path = tmp.path().join(".claude.json");
+    let native_user_json = tmp.path().join(".claude.json");
     let claude_settings_path = tmp.path().join(".claude").join("settings.json");
     let agy_config_path = tmp
         .path()
@@ -659,7 +659,7 @@ fn generate_preserves_unowned_json_key_order_and_float_values() {
         .join("config")
         .join("config.json");
 
-    fs::write(&claude_json_path, seeded_body).expect("seed .claude.json");
+    fs::write(&native_user_json, seeded_body).expect("seed .claude.json");
     fs::create_dir_all(claude_settings_path.parent().expect("parent")).expect("mkdir .claude");
     fs::write(&claude_settings_path, seeded_body).expect("seed claude settings.json");
     fs::create_dir_all(agy_config_path.parent().expect("parent")).expect("mkdir .gemini/config");
@@ -680,7 +680,7 @@ fn generate_preserves_unowned_json_key_order_and_float_values() {
         .expect("run generate");
     assert!(out.status.success(), "{}", stderr_text(&out));
 
-    for path in [&claude_json_path, &claude_settings_path, &agy_config_path] {
+    for path in [&native_user_json, &claude_settings_path, &agy_config_path] {
         let raw = fs::read_to_string(path).expect("read regenerated shared json");
         let first_key = raw.find("\"zKey\"").expect("zKey");
         let mid_float = raw.find("\"mFloat\"").expect("mFloat");

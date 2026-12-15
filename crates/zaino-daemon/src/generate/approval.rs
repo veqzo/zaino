@@ -4,13 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zaino_config::{McpServerEntry, SecretMap, StateManifest, canonical_json_hash, sha256_hex};
 use zaino_harness::{
     CommandKind, FilePermissions, Harness, NativeTargetKind, PlannedCommand, classify_native_path,
-    claude_setting_requires_approval, mcp_approval_template, native_scan_files,
+    mcp_approval_template, native_scan_files,
 };
 use zaino_protocol::{ConfigApproveResult, PendingApproval};
 
@@ -183,14 +182,14 @@ impl Approvals {
                 let CommandKind::Hook { event, matcher, .. } = candidate.kind else {
                     return None;
                 };
-                if candidate.harness != Harness::Claude {
+                if !candidate.harness.hooks_are_anonymous() {
                     return None;
                 }
                 let hook = (event, matcher);
-                // Native Claude entries have no names. Without a manifest match,
+                // These native hooks have no names. Without a manifest match,
                 // show the old entry only if the event and matcher identify one.
                 let mut matching = self.native.iter().filter(|entry| {
-                    entry.harness == Harness::Claude && entry.command().hook == Some(hook)
+                    entry.harness == candidate.harness && entry.command().hook == Some(hook)
                 });
                 let first = matching.next()?;
                 matching.next().is_none().then_some(first)
@@ -227,14 +226,14 @@ struct NativeCommand {
     harness: Harness,
     name: String,
     hook: Option<(String, Option<String>)>,
-    claude_setting: bool,
+    guarded_setting: bool,
     value: Value,
 }
 
 impl NativeCommand {
     fn command(&self) -> NormalizedEntry<'_> {
-        let kind = if self.claude_setting {
-            CommandKind::ClaudeSetting
+        let kind = if self.guarded_setting {
+            CommandKind::GuardedSetting
         } else if let Some((event, matcher)) = &self.hook {
             CommandKind::Hook {
                 event,
@@ -255,12 +254,12 @@ impl NativeCommand {
 
     fn matches(&self, candidate: &PlannedCommand<'_>, previous: Option<&StateManifest>) -> bool {
         if self.harness != candidate.harness
-            || self.claude_setting != matches!(candidate.kind, CommandKind::ClaudeSetting)
+            || self.guarded_setting != matches!(candidate.kind, CommandKind::GuardedSetting)
             || self.hook.is_some() != matches!(candidate.kind, CommandKind::Hook { .. })
         {
             return false;
         }
-        if candidate.harness != Harness::Claude
+        if !candidate.harness.hooks_are_anonymous()
             || !matches!(candidate.kind, CommandKind::Hook { .. })
         {
             return self.name == candidate.name;
@@ -282,17 +281,21 @@ impl NativeCommand {
 }
 
 fn read_native_commands(paths: &DaemonPaths) -> Result<Vec<NativeCommand>, GenerateError> {
-    use NativeTargetKind::{AgyHooks, AgyMcpConfig, ClaudeMcpConfig, ClaudeSettings};
+    use NativeTargetKind::{Hooks, McpConfig, SettingsWithGuards, SharedMcpConfig};
 
-    let claude = paths.claude_paths();
+    let native_paths = paths.native_override_paths();
     let home = paths.home_dir();
     let mut commands = Vec::new();
-    for path in native_scan_files(home, &claude) {
-        let Some(kind @ (ClaudeMcpConfig | ClaudeSettings | AgyMcpConfig | AgyHooks)) =
-            classify_native_path(home, &claude, &path)
-        else {
+    for path in native_scan_files(home, &native_paths) {
+        let Some(target) = classify_native_path(home, &native_paths, &path) else {
             continue;
         };
+        if !matches!(
+            target.kind,
+            Hooks | McpConfig | SettingsWithGuards | SharedMcpConfig
+        ) {
+            continue;
+        }
         let Some(bytes) = read_optional_bytes(&path)? else {
             continue;
         };
@@ -300,68 +303,42 @@ fn read_native_commands(paths: &DaemonPaths) -> Result<Vec<NativeCommand>, Gener
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        let harness = if matches!(kind, ClaudeMcpConfig | ClaudeSettings) {
-            Harness::Claude
-        } else {
-            Harness::Agy
-        };
-        let mut add = |name: &str, hook: Option<(&str, Option<&str>)>, value: &Value| {
-            if value.get("command").and_then(Value::as_str).is_some()
-                || value.get("url").and_then(Value::as_str).is_some()
+        let mut add = |entry: PlannedCommand<'_>| {
+            let guarded_setting = entry.kind == CommandKind::GuardedSetting;
+            if guarded_setting
+                || entry.value.get("command").and_then(Value::as_str).is_some()
+                || entry.value.get("url").and_then(Value::as_str).is_some()
             {
+                let hook = match entry.kind {
+                    CommandKind::Hook { event, matcher, .. } => {
+                        Some((event.to_owned(), matcher.map(str::to_owned)))
+                    }
+                    CommandKind::McpServer | CommandKind::GuardedSetting => None,
+                };
                 commands.push(NativeCommand {
                     path: path.clone(),
-                    harness,
-                    name: name.to_owned(),
-                    hook: hook
-                        .map(|(event, matcher)| (event.to_owned(), matcher.map(str::to_owned))),
-                    claude_setting: false,
-                    value: value.clone(),
+                    harness: entry.harness,
+                    name: entry.name.to_owned(),
+                    hook,
+                    guarded_setting,
+                    value: entry.value.clone(),
                 });
             }
         };
-        match kind {
-            ClaudeMcpConfig | AgyMcpConfig => {
-                for (name, server) in object(&value["mcpServers"]) {
-                    add(name, None, server);
-                }
+        if matches!(target.kind, McpConfig | SharedMcpConfig) {
+            for (name, server) in object(&value["mcpServers"]) {
+                add(PlannedCommand {
+                    harness: target.harness,
+                    store_path: "",
+                    name,
+                    kind: CommandKind::McpServer,
+                    value: server,
+                });
             }
-            ClaudeSettings => {
-                for (event, groups) in object(&value["hooks"]) {
-                    for group in array(groups) {
-                        for handler in array(&group["hooks"]) {
-                            add("", Some((event, group["matcher"].as_str())), handler);
-                        }
-                    }
-                }
-                for (key, setting) in object(&value) {
-                    if !matches!(key, "permissions" | "hooks")
-                        && claude_setting_requires_approval(key, setting)
-                    {
-                        commands.push(NativeCommand {
-                            path: path.clone(),
-                            harness,
-                            name: key.to_owned(),
-                            hook: None,
-                            claude_setting: true,
-                            value: setting.clone(),
-                        });
-                    }
-                }
-            }
-            AgyHooks => {
-                for (name, spec) in object(&value) {
-                    for (_, groups) in object(spec) {
-                        for group in array(groups) {
-                            add(name, Some(("", None)), group);
-                            for handler in array(&group["hooks"]) {
-                                add(name, Some(("", None)), handler);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
+        } else {
+            target
+                .harness
+                .visit_native_guards(&target.kind, &value, &mut add);
         }
     }
     Ok(commands)
@@ -389,7 +366,7 @@ struct NormalizedEntry<'a> {
     transport: Option<&'a str>,
     env_keys: BTreeSet<&'a str>,
     env: Option<&'a Value>,
-    claude_setting: Option<&'a Value>,
+    guarded_setting: Option<&'a Value>,
     script_hash: Option<&'a str>,
 }
 
@@ -397,9 +374,9 @@ impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
     fn from(entry: &PlannedCommand<'a>) -> Self {
         let value = entry.value;
         let url = value.get("url").and_then(Value::as_str);
-        let (hook, claude_setting, script_hash) = match entry.kind {
+        let (hook, guarded_setting, script_hash) = match entry.kind {
             CommandKind::McpServer => (None, false, None),
-            CommandKind::ClaudeSetting => (None, true, None),
+            CommandKind::GuardedSetting => (None, true, None),
             CommandKind::Hook {
                 event,
                 matcher,
@@ -408,7 +385,7 @@ impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
         };
         Self {
             harness: entry.harness,
-            name: if entry.harness == Harness::Claude && hook.is_some() {
+            name: if entry.harness.hooks_are_anonymous() && hook.is_some() {
                 ""
             } else {
                 entry.name
@@ -425,7 +402,7 @@ impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
                 .map(|(key, _)| key)
                 .collect(),
             env: value.get("env"),
-            claude_setting: claude_setting.then_some(value),
+            guarded_setting: guarded_setting.then_some(value),
             script_hash,
         }
     }
@@ -433,8 +410,12 @@ impl<'a> From<&PlannedCommand<'a>> for NormalizedEntry<'a> {
 
 impl NormalizedEntry<'_> {
     fn id(&self) -> String {
-        if let Some(setting) = self.claude_setting {
-            let mut normalized = json!(["claude-setting-v1", self.name, setting]);
+        if let Some(setting) = self.guarded_setting {
+            let mut normalized = json!([
+                format!("{}-setting-v1", self.harness.as_str()),
+                self.name,
+                setting
+            ]);
             normalized.sort_all_objects();
             return sha256_hex(normalized.to_string().as_bytes());
         }
@@ -466,7 +447,7 @@ impl NormalizedEntry<'_> {
     }
 
     fn preview(&self, native: Option<&Value>, secrets: &SecretMap) -> String {
-        if let Some(setting) = self.claude_setting {
+        if let Some(setting) = self.guarded_setting {
             return json!({ self.name: preview_setting(self.name, setting, secrets) }).to_string();
         }
         let redact = |text: &str| {
@@ -489,7 +470,9 @@ impl NormalizedEntry<'_> {
             fields.insert("script_sha256", json!(script_hash));
         }
         if let Some(command) = self.command {
-            let decoded = decode_agy_hook(self.harness, self.hook.is_some(), command);
+            let decoded = self
+                .hook
+                .and_then(|_| self.harness.decode_hook_preview(command));
             fields.insert(
                 "command",
                 json!(redact(decoded.as_deref().unwrap_or(command))),
@@ -546,21 +529,4 @@ fn url_preview(url: &str) -> String {
     let path = tail.get(authority.len()..).unwrap_or_default();
     let path = path.split(['?', '#']).next().unwrap_or_default();
     format!("{scheme}://{host}{path}")
-}
-
-fn decode_agy_hook(harness: Harness, hook: bool, command: &str) -> Option<String> {
-    if harness != Harness::Agy || !hook {
-        return None;
-    }
-    let encoded =
-        command.strip_prefix("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
-    let (chunks, remainder) = bytes.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return None;
-    }
-    let units: Vec<_> = chunks.iter().copied().map(u16::from_le_bytes).collect();
-    String::from_utf16(&units).ok()
 }

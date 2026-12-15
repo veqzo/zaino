@@ -3040,7 +3040,11 @@ async fn config_regenerate_reports_entry_errors_while_cli_generate_fails() -> an
     );
 
     let settings: Value = serde_json::from_str(&std::fs::read_to_string(
-        harness.paths.claude_root().join("settings.json"),
+        harness
+            .paths
+            .native_override_paths()
+            .root_dir
+            .join("settings.json"),
     )?)?;
     assert_eq!(settings["spinnerTipsEnabled"], true);
     assert!(settings["env"].get("BROKEN").is_none(), "{settings}");
@@ -3123,7 +3127,11 @@ async fn native_harness_file_changes_emit_config_changed() -> anyhow::Result<()>
     let init = initialize_client(&mut ws, 1).await?;
     assert!(init.get("result").is_some(), "{init}");
 
-    let claude_rule = harness.paths.claude_root().join("rules/native.md");
+    let claude_rule = harness
+        .paths
+        .native_override_paths()
+        .root_dir
+        .join("rules/native.md");
     std::fs::write(&claude_rule, "# Native\n")?;
     let created = recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
         params["paths"].as_array().is_some_and(|paths| {
@@ -3168,7 +3176,10 @@ async fn native_harness_file_changes_emit_config_changed() -> anyhow::Result<()>
     .await
     .context("agy native create notification")?;
 
-    std::fs::write(harness.paths.claude_json_path(), "{}\n")?;
+    std::fs::write(
+        harness.paths.native_override_paths().mcp_config_path,
+        "{}\n",
+    )?;
     recv_notification_matching(&mut ws, NOTIFY_CONFIG_CHANGED, |params| {
         params["paths"].as_array().is_some_and(|paths| {
             paths.iter().any(|path| {
@@ -3380,7 +3391,11 @@ async fn sync_run_with_remote_commits_pushes_and_pulls_peer_changes() -> anyhow:
                 .as_str()
                 .is_some_and(|text| text.contains("enabledPlugins"))
     }));
-    let native_settings = harness.paths.claude_root().join("settings.json");
+    let native_settings = harness
+        .paths
+        .native_override_paths()
+        .root_dir
+        .join("settings.json");
     assert!(!native_settings.exists());
     let regenerate = send_rpc(&mut ws, 4, METHOD_CONFIG_REGENERATE, None).await?;
     assert_eq!(
@@ -3388,13 +3403,25 @@ async fn sync_run_with_remote_commits_pushes_and_pulls_peer_changes() -> anyhow:
         second["result"]["pending_approvals"]
     );
     assert!(!native_settings.exists());
-    assert!(!harness.paths.claude_json_path().exists());
+    assert!(
+        !harness
+            .paths
+            .native_override_paths()
+            .mcp_config_path
+            .exists()
+    );
     assert_eq!(
         std::fs::read_to_string(store.join("rules/from-peer.md"))?,
         "# From Peer\n"
     );
     assert_eq!(
-        std::fs::read_to_string(harness.paths.claude_root().join("rules/from-peer.md"))?,
+        std::fs::read_to_string(
+            harness
+                .paths
+                .native_override_paths()
+                .root_dir
+                .join("rules/from-peer.md")
+        )?,
         "# From Peer\n"
     );
 
@@ -3960,7 +3987,7 @@ async fn config_adopt_refuses_a_tracked_native_path_redirected_by_a_link() -> an
 
     let manifest = harness.paths.state_manifest_path();
     let before = std::fs::read(&manifest)?;
-    let native_dir = harness.paths.claude_paths().root_dir.join("rules");
+    let native_dir = harness.paths.native_override_paths().root_dir.join("rules");
     let native = native_dir.join("adopt-demo.md");
     let foreign_dir = harness.tmp.path().join("foreign");
     let foreign = foreign_dir.join("adopt-demo.md");
@@ -4199,7 +4226,7 @@ async fn start_cli_daemon_with_bind(
         .env(zaino_daemon::ENV_DATA_DIR, &data)
         .env(zaino_daemon::ENV_MACHINE, "audit")
         .env_remove(zaino_daemon::ENV_ROLE)
-        .env_remove(zaino_daemon::ENV_CLAUDE_CONFIG_DIR)
+        .env_remove(zaino_daemon::ENV_NATIVE_CONFIG_DIR)
         .env("RUST_LOG", "zaino_daemon=debug")
         .env("NO_COLOR", "1")
         .stderr(logs.reopen()?)

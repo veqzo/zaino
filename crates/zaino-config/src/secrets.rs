@@ -31,7 +31,7 @@ pub fn is_valid_var_name(name: &str) -> bool {
 pub enum SecretSource {
     /// Inherited or configured process environment variable (also visible to child processes).
     ProcessEnv,
-    /// Machine-local Zaino `.env` file (not loaded automatically by Claude Code).
+    /// Machine-local Zaino `.env` file.
     Dotenv,
 }
 
@@ -180,7 +180,7 @@ impl fmt::Debug for SecretMap {
 /// Controls whether valid `${VAR}` placeholders stay intact or are replaced with values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpansionMode {
-    /// Validate that every referenced variable exists, but emit `${VAR}` unchanged (`~/.claude.json`).
+    /// Validate that every referenced variable exists, but emit `${VAR}` unchanged.
     PassThrough,
     /// Replace every referenced `${VAR}` with its resolved value.
     Substitute,

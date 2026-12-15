@@ -61,7 +61,7 @@ pub(super) async fn handle_initialize(
             agent_config: true,
             skill_packages: true,
             store_sync: true,
-            supported_harnesses: vec![HarnessKind::Claude, HarnessKind::Agy],
+            supported_harnesses: HarnessKind::ALL.to_vec(),
         },
     })
 }
@@ -85,7 +85,7 @@ pub(super) async fn handle_daemon_status(
             config_dir: paths.config_dir().display().to_string(),
             data_dir: paths.data_dir().display().to_string(),
             remote,
-            supported_harnesses: vec![HarnessKind::Claude, HarnessKind::Agy],
+            supported_harnesses: HarnessKind::ALL.to_vec(),
         })
     })
     .await?;
@@ -119,10 +119,15 @@ pub(super) async fn handle_effective_compute(
     let result = run_blocking(move || {
         let machine = resolve_required_machine(&paths)?;
         let dir = PathBuf::from(&parsed.dir);
-        let harness = match parsed.harness {
-            HarnessKind::Claude => Harness::Claude,
-            HarnessKind::Agy => Harness::Agy,
-        };
+        let harness = Harness::ALL
+            .into_iter()
+            .find(|harness| harness.as_str() == parsed.harness.as_str())
+            .ok_or_else(|| {
+                JsonRpcError::domain_error(format!(
+                    "unsupported Harness: {}",
+                    parsed.harness.as_str()
+                ))
+            })?;
         let machine_role = resolve_machine_role(&paths, env_role.as_deref())
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         let prober = RequestMcpProber(Some(&cancellation));
@@ -139,13 +144,16 @@ pub(super) async fn handle_effective_compute(
             &prober,
         )
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-        Ok(convert_effective_report(report))
+        Ok(convert_effective_report(report, parsed.harness))
     })
     .await?;
     to_json(&result)
 }
 
-fn convert_effective_report(report: EffectiveConfigReport) -> EffectiveComputeResult {
+fn convert_effective_report(
+    report: EffectiveConfigReport,
+    harness: HarnessKind,
+) -> EffectiveComputeResult {
     let rows = report
         .at_start_rows
         .into_iter()
@@ -191,10 +199,7 @@ fn convert_effective_report(report: EffectiveConfigReport) -> EffectiveComputeRe
 
     EffectiveComputeResult {
         dir: report.dir.display().to_string(),
-        harness: match report.harness {
-            Harness::Claude => HarnessKind::Claude,
-            Harness::Agy => HarnessKind::Agy,
-        },
+        harness,
         machine: report.machine.as_str().to_owned(),
         role_id: report.role_id,
         role_name: report.role_name,

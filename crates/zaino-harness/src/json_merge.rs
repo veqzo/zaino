@@ -10,6 +10,16 @@ use zaino_config::{ManifestEntry, ManifestError, ManifestSubEntry, canonical_jso
 
 use crate::{FilePermissions, Harness, PlannedFile};
 
+pub(crate) type CarryOverHooks = fn(
+    &Path,
+    &Map<String, Value>,
+    Option<&BTreeMap<String, ManifestSubEntry>>,
+    &BTreeMap<String, String>,
+    &mut BTreeMap<String, Value>,
+    &mut BTreeMap<String, BTreeMap<String, ManifestSubEntry>>,
+    &mut BTreeSet<String>,
+) -> Result<bool, JsonMergeError>;
+
 /// Per-section carryover rules preserving previously generated native sub-entries when a Store item fails `${VAR}` lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SectionCarryover {
@@ -38,11 +48,11 @@ pub struct PatchCarryover {
     pub errored_section_sources: BTreeMap<String, Vec<String>>,
     /// Whether preserving any key in `errored_sections` requires `FilePermissions::UserOnly`.
     pub errored_section_requires_user_only: bool,
-    /// Keep a native Claude hook section when rejected commands cannot be mapped safely.
+    /// Keep a native hook section when rejected commands cannot be mapped safely.
     pub protect_unmapped_hooks: bool,
 }
 
-/// Planned partial update to a shared native JSON file (for example `~/.claude.json`).
+/// Planned partial update to a shared native JSON file.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PlannedJsonPatch {
     /// Destination path on the local filesystem.
@@ -270,8 +280,8 @@ impl PatchMergeState {
                     let prev_section = previous_entry
                         .and_then(|entry| entry.owned_sub_entries.as_ref())
                         .and_then(|map| map.get(section_key));
-                    let carried = match harness {
-                        Harness::Claude => crate::claude::carry_over_hooks(
+                    let carried = if let Some(carry_over) = harness.adapter().carry_over_hooks {
+                        carry_over(
                             target_path,
                             existing_root,
                             prev_section,
@@ -279,8 +289,9 @@ impl PatchMergeState {
                             &mut self.resolved_sections,
                             &mut self.effective_sub_entries,
                             &mut self.effective_sources,
-                        )?,
-                        Harness::Agy => false,
+                        )?
+                    } else {
+                        false
                     };
                     if carried {
                         self.effective_permissions = FilePermissions::UserOnly;

@@ -28,7 +28,7 @@ pub(crate) fn plan(
     plan: &mut GenerationPlan,
     allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
-    let root = &ctx.claude_paths.root_dir;
+    let root = &ctx.native_paths.root_dir;
     let md_store = &ctx.store.markdown;
     let cond_ctx = ConditionContext {
         harness: Some(Harness::Claude.as_str()),
@@ -140,12 +140,12 @@ fn plan_mcp(
         ) {
             Ok((expanded, _)) => {
                 for var_name in collect_mcp_dotenv_only_vars(server, ctx.secrets) {
-                    plan.warnings
-                        .push(GenerationWarning::ClaudeMcpDotenvOnlyVar {
-                            store_path: server.store_path.clone(),
-                            server_name: server.name.clone(),
-                            var_name,
-                        });
+                    plan.warnings.push(GenerationWarning::McpDotenvOnlyVar {
+                        harness: Harness::Claude,
+                        store_path: server.store_path.clone(),
+                        server_name: server.name.clone(),
+                        var_name,
+                    });
                 }
                 let rendered = mcp_to_json(expanded, McpJsonFormat::WithRemoteTransportType);
                 if !allow(PlannedCommand {
@@ -160,7 +160,7 @@ fn plan_mcp(
                 }
                 let content_hash = canonical_json_hash(&rendered).map_err(|source| {
                     HarnessGenerationError::ManifestHash {
-                        target_path: ctx.claude_paths.mcp_config_path.clone(),
+                        target_path: ctx.native_paths.mcp_config_path.clone(),
                         source,
                     }
                 })?;
@@ -182,7 +182,7 @@ fn plan_mcp(
         }
     }
 
-    let target = ctx.claude_paths.mcp_config_path.clone();
+    let target = ctx.native_paths.mcp_config_path.clone();
     if !servers.is_empty() || !failed_servers.is_empty() {
         let mut sections = BTreeMap::new();
         if !servers.is_empty() {

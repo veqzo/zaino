@@ -112,7 +112,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
     secrets.insert_env("HTTP_TOKEN".to_owned(), "http-456".to_owned());
 
     // Windows platform plan: check PowerShell -EncodedCommand wrapping for agy hooks.
-    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
+    let native_paths = zaino_harness::ClaudePaths::from_home(home);
     let win_plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
@@ -120,7 +120,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
         machine: &ws,
         role: None,
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::Windows,
     })
@@ -129,11 +129,11 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
 
     assert!(win_plan.warnings.iter().any(|w| matches!(
         w,
-        GenerationWarning::AgyUnsupportedMcpTransport { server_name, .. } if server_name == "03-sse"
+        GenerationWarning::UnsupportedMcpTransport { harness: Harness::Agy, server_name, .. } if server_name == "03-sse"
     )));
     assert!(win_plan.warnings.iter().any(|w| matches!(
         w,
-        GenerationWarning::AgyUnsupportedHookTool { hook_name, .. } if hook_name == "03-subagent"
+        GenerationWarning::UnsupportedHookTool { harness: Harness::Agy, hook_name, .. } if hook_name == "03-subagent"
     )));
     assert!(win_plan.warnings.iter().any(|w| matches!(
         w,
@@ -311,7 +311,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
             machine: &ws,
             role: None,
             home_dir: home,
-            claude_paths: &claude_paths,
+            native_paths: &native_paths,
             secrets: &secrets,
             platform: TargetPlatform::Unix,
         },
@@ -344,7 +344,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
             machine: &vps,
             role: None,
             home_dir: home,
-            claude_paths: &claude_paths,
+            native_paths: &native_paths,
             secrets: &secrets,
             platform: TargetPlatform::Unix,
         },
@@ -388,7 +388,7 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
     let mut secrets = SecretMap::new();
     secrets.insert_env("OK_VAR".to_owned(), "ok-secret".to_owned());
 
-    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
+    let native_paths = zaino_harness::ClaudePaths::from_home(home);
     let plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
@@ -396,7 +396,7 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
         machine: &ws,
         role: None,
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::Unix,
     })
@@ -458,7 +458,7 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
         machine: &ws,
         role: None,
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::Unix,
     })
@@ -490,7 +490,7 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
         machine: &ws,
         role: None,
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::Unix,
     })
@@ -546,7 +546,7 @@ fn role_policy_sources_and_errors_name_the_role_file() {
         .expect("resolve planner");
     let machine = MachineName::new("workstation").expect("valid machine");
     let secrets = SecretMap::new();
-    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
+    let native_paths = zaino_harness::ClaudePaths::from_home(home);
     let plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
@@ -554,13 +554,13 @@ fn role_policy_sources_and_errors_name_the_role_file() {
         machine: &machine,
         role: Some(role),
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::Unix,
     })
     .expect("plan generation");
     let settings_patch =
-        find_patch(&plan, &claude_paths.settings_path()).expect("settings.json patch");
+        find_patch(&plan, &native_paths.settings_path()).expect("settings.json patch");
     assert!(
         settings_patch
             .sources
@@ -595,7 +595,7 @@ fn role_policy_sources_and_errors_name_the_role_file() {
         machine: &machine,
         role: Some(broken_role),
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::Unix,
     })

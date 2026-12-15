@@ -15,3 +15,22 @@ fn harness_identifiers_and_serde_round_trip() {
         assert_eq!(decoded, harness);
     }
 }
+
+#[test]
+fn phase_one_adapters_report_each_pending_session_slot() {
+    use zaino_harness::{NotSupportedYet, Phase2Slots};
+
+    for harness in Harness::ALL {
+        assert_eq!(
+            harness.phase2(),
+            Phase2Slots {
+                launch: NotSupportedYet,
+                session_config_plan: NotSupportedYet,
+                login_check: NotSupportedYet,
+                usage_reader: NotSupportedYet,
+                limit_signal: NotSupportedYet,
+                guards: NotSupportedYet,
+            },
+        );
+    }
+}

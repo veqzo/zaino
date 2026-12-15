@@ -34,7 +34,8 @@ use crate::ui::text_input::{
     field_content, focus_field, select_all, take_selection, text_from_key_down,
 };
 
-const HARNESS_WIDTHS: [f32; 2] = [104.0, 68.0];
+// Keep one width per HarnessKind::ALL entry, in the same display order.
+const HARNESS_WIDTHS: [f32; HarnessKind::ALL.len()] = [104.0, 68.0];
 
 /// Events sent from the Effective mode view to the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -657,7 +658,7 @@ impl EffectiveConfigView {
         let highlight = self.harness_highlight.span_at(now);
 
         let mut cells = Vec::with_capacity(HARNESS_WIDTHS.len());
-        for (index, harness) in HarnessKind::ALL.into_iter().enumerate() {
+        for (harness, width) in HarnessKind::ALL.into_iter().zip(HARNESS_WIDTHS) {
             let active = selected == harness;
             let mut cell =
                 div()
@@ -665,7 +666,7 @@ impl EffectiveConfigView {
                         "effective-harness-{}",
                         harness.as_str()
                     )))
-                    .w(px(HARNESS_WIDTHS[index]))
+                    .w(px(width))
                     .h(px(SEGMENT_HEIGHT))
                     .flex_shrink_0()
                     .rounded(px(SEGMENT_RADIUS))

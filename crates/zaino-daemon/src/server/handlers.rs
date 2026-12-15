@@ -26,6 +26,7 @@ use zaino_protocol::{
 
 use crate::identity::{read_env_machine, resolve_machine_identity};
 use crate::paths::DaemonPaths;
+use crate::session::adapter::HarnessRegistry;
 use crate::workspace::WorkspaceManager;
 
 use config::{
@@ -51,6 +52,8 @@ pub(crate) struct ServerState {
     pub(crate) shutdown: CancellationToken,
     pub(crate) mutation_lock: Arc<Mutex<()>>,
     pub(crate) workspaces: Arc<WorkspaceManager>,
+    #[expect(dead_code, reason = "used by Session handlers in the next step")]
+    pub(crate) harnesses: Arc<HarnessRegistry>,
 }
 
 pub(crate) async fn dispatch_request(

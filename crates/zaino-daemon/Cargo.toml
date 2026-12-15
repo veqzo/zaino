@@ -10,6 +10,14 @@ repository.workspace = true
 # Test-only seams. Enabled for integration tests; never enable it in a shipped build.
 test-support = []
 
+[[bin]]
+name = "zaino-daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "fake-acp-agent"
+path = "src/bin/fake_acp_agent.rs"
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true

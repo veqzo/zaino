@@ -26,6 +26,7 @@ use zaino_protocol::{
 
 use crate::identity::{MachineIdentityError, read_env_role};
 use crate::paths::DaemonPaths;
+use crate::session::adapter::HarnessRegistry;
 use crate::workspace::WorkspaceManager;
 
 use auth::AuthToken;
@@ -107,10 +108,18 @@ pub struct ServeHandle {
     pub token_path: PathBuf,
     /// Cancellation token that stops the server when cancelled.
     pub shutdown: CancellationToken,
+    #[cfg(feature = "test-support")]
+    harnesses: Arc<HarnessRegistry>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl ServeHandle {
+    /// Registers a test-only Harness adapter (such as `"fake"`) on the running server.
+    #[cfg(feature = "test-support")]
+    pub fn register_test_harness(&self, adapter: Arc<dyn crate::SessionHarnessAdapter>) {
+        self.harnesses.register(adapter);
+    }
+
     /// Signals shutdown and waits for the server task to exit.
     pub async fn shutdown(self) {
         self.shutdown.cancel();
@@ -160,6 +169,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
     let token_path = config.paths.auth_token_path();
 
     let (notif_tx, _) = broadcast::channel::<JsonRpcNotification>(NOTIFICATION_CHANNEL_CAPACITY);
+    let harnesses = Arc::new(HarnessRegistry::with_builtins());
     let state = ServerState {
         paths: config.paths.clone(),
         env_role: config.env_role.clone(),
@@ -167,6 +177,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
         shutdown: config.shutdown.clone(),
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         workspaces: Arc::new(WorkspaceManager::new()),
+        harnesses: harnesses.clone(),
     };
 
     let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone());
@@ -233,6 +244,8 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
         local_addr,
         token_path,
         shutdown: config.shutdown,
+        #[cfg(feature = "test-support")]
+        harnesses,
         task,
     })
 }

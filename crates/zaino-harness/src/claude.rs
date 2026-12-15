@@ -775,3 +775,11 @@ fn insert_claude_hook(
     groups.push(Value::Object(new_group));
     Ok(())
 }
+
+pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
+    crate::AcpLaunchSpec {
+        program: PathBuf::from("claude-agent-acp"),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+    }
+}

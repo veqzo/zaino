@@ -45,6 +45,25 @@ impl Harness {
             Self::Agy => "agy",
         }
     }
+
+    /// Returns the ACP subprocess launch specification for this Harness.
+    pub fn acp_launch_spec(self) -> AcpLaunchSpec {
+        match self {
+            Self::Claude => claude::acp_launch_spec(),
+            Self::Agy => agy::acp_launch_spec(),
+        }
+    }
+}
+
+/// Pure ACP subprocess launch specification produced by a Harness adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpLaunchSpec {
+    /// Executable program name or path.
+    pub program: PathBuf,
+    /// Command-line arguments passed directly to the program.
+    pub args: Vec<String>,
+    /// Additional environment variables required by the Harness adapter.
+    pub env: BTreeMap<String, String>,
 }
 
 impl fmt::Display for Harness {

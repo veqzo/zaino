@@ -1,0 +1,352 @@
+//! Scripted fake ACP agent binary used by `zaino-daemon` integration tests.
+
+use std::collections::BTreeSet;
+use std::io::{BufRead as _, BufReader};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+#[derive(Serialize)]
+struct LaunchRecord {
+    argv: Vec<String>,
+    cwd: String,
+    env_names: Vec<String>,
+}
+
+fn record_launch() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(record_path) = std::env::var_os("ZAINO_FAKE_ACP_RECORD_PATH") else {
+        return Ok(());
+    };
+    let path = PathBuf::from(record_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let argv: Vec<String> = std::env::args().collect();
+    let cwd = std::env::current_dir()?.display().to_string();
+    let env_names: BTreeSet<String> = std::env::vars_os()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
+
+    let payload = LaunchRecord {
+        argv,
+        cwd,
+        env_names: env_names.into_iter().collect(),
+    };
+    std::fs::write(path, serde_json::to_vec_pretty(&payload)?)?;
+    Ok(())
+}
+
+fn send_json(stdout: &mut impl std::io::Write, value: &Value) -> std::io::Result<()> {
+    let line = serde_json::to_string(value).map_err(std::io::Error::other)?;
+    writeln!(stdout, "{line}")?;
+    stdout.flush()
+}
+
+fn send_update(
+    stdout: &mut impl std::io::Write,
+    session_id: &str,
+    text: &str,
+) -> std::io::Result<()> {
+    send_json(
+        stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": text
+                    }
+                }
+            }
+        }),
+    )
+}
+
+fn extract_prompt_text(params: Option<&Value>) -> String {
+    params
+        .and_then(|p| p.get("prompt"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    record_launch()?;
+
+    let scenario = std::env::var("ZAINO_FAKE_ACP_SCENARIO").unwrap_or_else(|_| "echo".to_owned());
+    let (tx, rx) = mpsc::channel::<Option<Value>>();
+
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let reader = BufReader::new(stdin.lock());
+        for line in reader.lines() {
+            match line {
+                Ok(raw) if raw.trim().is_empty() => {}
+                Ok(raw) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw)
+                        && tx.send(Some(val)).is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        drop(tx.send(None));
+    });
+
+    let stdout_handle = std::io::stdout();
+    let mut stdout = stdout_handle.lock();
+    let session_id = "fake-session-1".to_owned();
+
+    while let Ok(Some(msg)) = rx.recv() {
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            continue;
+        };
+        let id = msg.get("id").cloned();
+        let params = msg.get("params");
+
+        match method {
+            "initialize" => {
+                let supports_load = scenario != "no_load_session";
+                if let Some(req_id) = id {
+                    send_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": {
+                                    "loadSession": supports_load
+                                }
+                            }
+                        }),
+                    )?;
+                }
+            }
+            "session/new" => {
+                if let Some(req_id) = id {
+                    send_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "sessionId": session_id
+                            }
+                        }),
+                    )?;
+                }
+            }
+            "session/load" => {
+                if let Some(req_id) = id {
+                    if scenario == "no_load_session" {
+                        send_json(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": "session/load is not supported"
+                                }
+                            }),
+                        )?;
+                    } else {
+                        send_json(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {}
+                            }),
+                        )?;
+                    }
+                }
+            }
+            "session/prompt" => {
+                let prompt_text = extract_prompt_text(params);
+                let Some(req_id) = id else {
+                    continue;
+                };
+
+                let stop_reason = match scenario.as_str() {
+                    "crash" => {
+                        send_update(&mut stdout, &session_id, "about to crash")?;
+                        return Ok(ExitCode::from(42));
+                    }
+                    "slow_reply" => {
+                        let cancelled_early = wait_or_cancel(&rx, Duration::from_millis(250));
+                        if cancelled_early {
+                            "cancelled"
+                        } else {
+                            send_update(&mut stdout, &session_id, "working...")?;
+                            if wait_or_cancel(&rx, Duration::from_millis(250)) {
+                                "cancelled"
+                            } else {
+                                "end_turn"
+                            }
+                        }
+                    }
+                    "hold_open" => {
+                        send_update(&mut stdout, &session_id, "holding open")?;
+                        while let Ok(Some(next_msg)) = rx.recv() {
+                            if next_msg.get("method").and_then(Value::as_str)
+                                == Some("session/cancel")
+                            {
+                                break;
+                            }
+                        }
+                        "cancelled"
+                    }
+                    "permission_allow_deny" => {
+                        send_update(&mut stdout, &session_id, "requesting permission")?;
+                        let perm_id = 9001;
+                        send_json(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": perm_id,
+                                "method": "session/request_permission",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "toolCall": {
+                                        "toolCallId": "tc-1",
+                                        "title": "Run shell command"
+                                    },
+                                    "options": [
+                                        {
+                                            "optionId": "allow_once",
+                                            "name": "Allow once",
+                                            "kind": "allow_once"
+                                        },
+                                        {
+                                            "optionId": "reject_once",
+                                            "name": "Deny",
+                                            "kind": "reject_once"
+                                        }
+                                    ]
+                                }
+                            }),
+                        )?;
+
+                        let decision = wait_for_permission_reply(&rx, perm_id);
+                        send_update(&mut stdout, &session_id, &format!("permission:{decision}"))?;
+                        "end_turn"
+                    }
+                    "multi_chunk" => {
+                        for idx in 1..=5 {
+                            send_update(&mut stdout, &session_id, &format!("chunk-{idx}"))?;
+                            if wait_or_cancel(&rx, Duration::from_millis(30)) {
+                                send_json(
+                                    &mut stdout,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": { "stopReason": "cancelled" }
+                                    }),
+                                )?;
+                                return Ok(ExitCode::SUCCESS);
+                            }
+                        }
+                        "end_turn"
+                    }
+                    _ => {
+                        send_update(&mut stdout, &session_id, &format!("echo:{prompt_text}"))?;
+                        "end_turn"
+                    }
+                };
+
+                send_json(
+                    &mut stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "stopReason": stop_reason
+                        }
+                    }),
+                )?;
+            }
+            "session/cancel" => {}
+            _ => {
+                if let Some(req_id) = id {
+                    send_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": format!("unknown method: {method}")
+                            }
+                        }),
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn wait_or_cancel(rx: &mpsc::Receiver<Option<Value>>, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(Some(msg)) => {
+                if msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
+                    return true;
+                }
+            }
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+            Err(mpsc::RecvTimeoutError::Timeout) => return false,
+        }
+    }
+}
+
+fn wait_for_permission_reply(rx: &mpsc::Receiver<Option<Value>>, expected_id: i64) -> String {
+    while let Ok(Some(msg)) = rx.recv() {
+        if msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
+            return "cancelled".to_owned();
+        }
+        if msg.get("id").and_then(Value::as_i64) == Some(expected_id) {
+            let outcome = msg.get("result").and_then(|r| r.get("outcome"));
+            if let Some(option_id) = outcome
+                .and_then(|o| o.get("optionId"))
+                .and_then(Value::as_str)
+            {
+                return option_id.to_owned();
+            }
+            return outcome
+                .and_then(|o| o.get("outcome"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+        }
+    }
+    "disconnected".to_owned()
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(_) => ExitCode::FAILURE,
+    }
+}

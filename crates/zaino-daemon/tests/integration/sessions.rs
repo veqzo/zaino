@@ -217,3 +217,70 @@ async fn workspace_add_and_list_accept_git_repo_and_refuse_non_git_dir() -> anyh
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[test]
+fn fake_acp_agent_records_argv_cwd_and_env_names_without_values() -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new()?;
+    let work_dir = tmp.path().join("agent-cwd");
+    std::fs::create_dir_all(&work_dir)?;
+    let record_path = tmp.path().join("launch-record.json");
+    let secret_value = "super-secret-value-never-record"; // secret-scan:allow
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fake-acp-agent"))
+        .args(["--fake-flag", "alpha"])
+        .current_dir(&work_dir)
+        .env("ZAINO_FAKE_ACP_RECORD_PATH", &record_path)
+        .env("ZAINO_FAKE_TEST_SECRET", secret_value)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+
+    {
+        let mut stdin = child.stdin.take().expect("fake agent stdin");
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": 1 }
+            })
+        )?;
+    }
+
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "fake agent exited: {}",
+        output.status
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    let init_resp: Value = serde_json::from_str(stdout.trim())?;
+    assert_eq!(init_resp["id"], 1);
+    assert_eq!(
+        init_resp["result"]["agentCapabilities"]["loadSession"],
+        true
+    );
+
+    let recorded_raw = std::fs::read_to_string(&record_path)?;
+    assert!(
+        !recorded_raw.contains(secret_value),
+        "launch record must never contain env values: {recorded_raw}"
+    );
+    let recorded: Value = serde_json::from_str(&recorded_raw)?;
+    let argv = recorded["argv"].as_array().expect("argv array");
+    assert!(argv.iter().any(|v| v == "--fake-flag"));
+    assert!(argv.iter().any(|v| v == "alpha"));
+    assert_eq!(
+        recorded["cwd"].as_str().map(Path::new),
+        Some(work_dir.as_path())
+    );
+    let env_names = recorded["env_names"].as_array().expect("env_names array");
+    assert!(env_names.iter().any(|v| v == "ZAINO_FAKE_TEST_SECRET"));
+
+    Ok(())
+}

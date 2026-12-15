@@ -28,15 +28,15 @@ fn harness_acp_launch_specs_are_defined_per_adapter() {
 }
 
 #[test]
-fn phase_one_adapters_report_each_pending_session_slot() {
+fn adapters_report_supported_and_pending_session_slots() {
     use zaino_harness::{NotSupportedYet, Phase2Slots};
 
     for harness in Harness::ALL {
         assert_eq!(
             harness.phase2(),
             Phase2Slots {
-                launch: NotSupportedYet,
-                session_config_plan: NotSupportedYet,
+                launch: harness == Harness::Agy,
+                session_config_plan: harness == Harness::Agy,
                 login_check: NotSupportedYet,
                 usage_reader: NotSupportedYet,
                 limit_signal: NotSupportedYet,

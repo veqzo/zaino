@@ -115,6 +115,42 @@ impl Harness {
     pub fn acp_launch_spec(self) -> AcpLaunchSpec {
         (self.adapter().acp_launch_spec)()
     }
+
+    /// Returns the private Session configuration adapter, when supported.
+    pub fn session_adapter(self) -> Option<SessionAdapter> {
+        self.adapter().session
+    }
+}
+
+/// Pure planning operations for a Harness that uses a private Session directory.
+#[derive(Clone, Copy)]
+pub struct SessionAdapter {
+    /// Builds the launch command for the prepared directory.
+    pub launch: fn(&Path) -> std::io::Result<AcpLaunchSpec>,
+    /// Selects native files and links without accessing the filesystem.
+    pub plan: SessionPlan,
+}
+
+type SessionPlan = fn(
+    &GenerationContext<'_>,
+    &Path,
+    &mut crate::plan::CommandFilter<'_>,
+) -> Result<SessionConfigPlan, HarnessGenerationError>;
+
+/// Native outputs for a new Session, with no carryover from the global config.
+pub struct SessionConfigPlan {
+    /// Files and JSON sections selected from the Store.
+    pub generation: GenerationPlan,
+    /// Shared credential links to install alongside the generated files.
+    pub credential_links: Vec<CredentialLink>,
+}
+
+/// A required native credential file linked into a Session without copying it.
+pub struct CredentialLink {
+    /// Existing file owned by the user's native installation.
+    pub source: PathBuf,
+    /// Destination inside the Session directory.
+    pub destination: PathBuf,
 }
 
 /// Pure ACP subprocess launch specification produced by a Harness adapter.
@@ -137,9 +173,9 @@ pub struct NotSupportedYet;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Phase2Slots {
     /// ACP executable and leading arguments.
-    pub launch: NotSupportedYet,
+    pub launch: bool,
     /// Native files, environment, and overrides for a Session.
-    pub session_config_plan: NotSupportedYet,
+    pub session_config_plan: bool,
     /// Login prerequisite check.
     pub login_check: NotSupportedYet,
     /// Sessionless usage reader and refresh rule.
@@ -152,8 +188,8 @@ pub struct Phase2Slots {
 
 impl Phase2Slots {
     pub(crate) const NOT_SUPPORTED_YET: Self = Self {
-        launch: NotSupportedYet,
-        session_config_plan: NotSupportedYet,
+        launch: false,
+        session_config_plan: false,
         login_check: NotSupportedYet,
         usage_reader: NotSupportedYet,
         limit_signal: NotSupportedYet,
@@ -190,4 +226,5 @@ pub(crate) struct Adapter {
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
     pub(crate) phase2: Phase2Slots,
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
+    pub(crate) session: Option<SessionAdapter>,
 }

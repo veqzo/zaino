@@ -2,8 +2,8 @@
 
 pub(crate) mod approval;
 pub(crate) mod atomic_write;
-mod execute;
-mod prepare;
+pub(crate) mod execute;
+pub(crate) mod prepare;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

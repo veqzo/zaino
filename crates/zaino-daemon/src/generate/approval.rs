@@ -84,7 +84,11 @@ impl ApprovedCommands {
             kind: CommandKind::McpServer,
             value: &mcp_approval_template(&server.config),
         };
-        self.0.contains(&NormalizedEntry::from(&candidate).id())
+        self.contains(&candidate)
+    }
+
+    pub(crate) fn contains(&self, candidate: &PlannedCommand<'_>) -> bool {
+        self.0.contains(&NormalizedEntry::from(candidate).id())
     }
 }
 

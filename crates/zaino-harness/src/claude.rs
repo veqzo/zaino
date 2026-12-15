@@ -144,6 +144,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     import_frontmatter: |frontmatter, _| frontmatter,
     carry_over_hooks: Some(carry_over_hooks),
     acp_launch_spec,
+    session: None,
 };
 impl NativeTargetKind {
     /// Compatibility pattern used by the shared MCP import regression tests.

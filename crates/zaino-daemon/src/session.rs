@@ -2,6 +2,7 @@
 
 pub(crate) mod acp;
 pub(crate) mod adapter;
+mod config;
 pub(crate) mod store;
 
 use std::collections::{BTreeMap, HashMap};
@@ -19,10 +20,11 @@ use zaino_protocol::{
     SessionPermissionParams, SessionStateKind, SessionSubscribeResult,
 };
 
+use crate::paths::DaemonPaths;
 use crate::workspace::{WorkspaceError, WorkspaceManager};
 
 use acp::{AcpClient, AcpError, AcpIncoming};
-use adapter::HarnessRegistry;
+use adapter::{HarnessRegistry, SessionHarnessAdapter};
 use store::{PersistedSessionMeta, SessionDiskStore};
 
 /// Errors produced by Session lifecycle operations.
@@ -88,6 +90,9 @@ pub(crate) enum SessionError {
     /// Underlying ACP transport error.
     #[error("{0}")]
     Acp(#[from] AcpError),
+    /// Private Session config could not be prepared or removed.
+    #[error("Session config: {0:#}")]
+    Config(#[from] anyhow::Error),
 }
 
 struct PendingPermission {
@@ -109,6 +114,7 @@ struct SessionRecord {
 
 pub(crate) struct SessionEntry {
     record: Mutex<SessionRecord>,
+    lifecycle: Mutex<()>,
 }
 
 /// Manages active and persisted Sessions across Workspaces.
@@ -120,17 +126,18 @@ pub(crate) struct SessionManager {
     harnesses: Arc<HarnessRegistry>,
     workspaces: Arc<WorkspaceManager>,
     store: SessionDiskStore,
+    paths: DaemonPaths,
 }
 
 impl SessionManager {
     /// Creates a [`SessionManager`] and loads any persisted Sessions from `<data_dir>/sessions`.
     pub(crate) fn load_or_new(
-        data_dir: &Path,
+        paths: DaemonPaths,
         notifications: broadcast::Sender<JsonRpcNotification>,
         harnesses: Arc<HarnessRegistry>,
         workspaces: Arc<WorkspaceManager>,
     ) -> Result<Self, std::io::Error> {
-        let store = SessionDiskStore::new(data_dir);
+        let store = SessionDiskStore::new(paths.data_dir());
         let loaded = store.load_all()?;
         let mut sessions = BTreeMap::new();
         let mut max_seq_num = 0_u64;
@@ -146,6 +153,7 @@ impl SessionManager {
             }
             let id = meta.dto.id.clone();
             let entry = Arc::new(SessionEntry {
+                lifecycle: Mutex::new(()),
                 record: Mutex::new(SessionRecord {
                     dto: meta.dto,
                     cwd: meta.cwd,
@@ -169,6 +177,7 @@ impl SessionManager {
             harnesses,
             workspaces,
             store,
+            paths,
         })
     }
 
@@ -185,7 +194,17 @@ impl SessionManager {
         })?;
 
         let cwd = PathBuf::from(&workspace.path);
-        let launch_spec = adapter.launch_spec(&cwd);
+        let seq_num = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("sess-{seq_num}");
+        let (launch_spec, config) = self
+            .prepare_launch(
+                adapter.as_ref(),
+                &cwd,
+                &session_id,
+                params.role.clone(),
+                false,
+            )
+            .await?;
         let (acp, in_rx) = AcpClient::spawn(&launch_spec, &cwd)?;
         let acp = Arc::new(acp);
 
@@ -204,8 +223,6 @@ impl SessionManager {
             }
         };
 
-        let seq_num = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
-        let session_id = format!("sess-{seq_num}");
         let now = now_epoch_ms();
         let dto = SessionDto {
             id: session_id.clone(),
@@ -234,6 +251,7 @@ impl SessionManager {
             archiving: false,
             store: self.store.clone(),
         };
+        let mut sessions = self.sessions.write().await;
         record_and_emit(
             &mut record,
             &self.notifications,
@@ -247,14 +265,50 @@ impl SessionManager {
 
         let entry = Arc::new(SessionEntry {
             record: Mutex::new(record),
+            lifecycle: Mutex::new(()),
         });
-        self.sessions
-            .write()
-            .await
-            .insert(session_id.clone(), Arc::clone(&entry));
+        sessions.insert(session_id.clone(), Arc::clone(&entry));
+        drop(sessions);
+        if let Some(config) = config {
+            config.commit();
+        }
 
         self.spawn_incoming_pump(session_id, entry, acp, in_rx);
         Ok(final_dto)
+    }
+
+    async fn prepare_launch(
+        &self,
+        adapter: &dyn SessionHarnessAdapter,
+        cwd: &Path,
+        id: &str,
+        role: Option<String>,
+        resume: bool,
+    ) -> anyhow::Result<(
+        zaino_harness::AcpLaunchSpec,
+        Option<config::UncommittedConfig>,
+    )> {
+        let (mut spec, config) = if let Some(session) = adapter.session_adapter() {
+            let dir = config::path(&self.paths, id)?;
+            let spec = (session.launch)(&dir)?;
+            let paths = self.paths.clone();
+            let config = tokio::task::spawn_blocking(move || {
+                config::prepare(&paths, session, &dir, role.as_deref(), resume)
+            })
+            .await??;
+            (spec, Some(config))
+        } else {
+            (adapter.launch_spec(cwd), None)
+        };
+        if let Some(program) = self.paths.programs().harness(adapter.id()) {
+            spec.program = program.command().into();
+            let leading = program
+                .leading_args()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned());
+            spec.args.splice(..0, leading);
+        }
+        Ok((spec, config))
     }
 
     /// Lists Sessions filtered by optional `workspace_id` and `include_archived`.
@@ -388,7 +442,8 @@ impl SessionManager {
         session_id: &str,
         entry: &Arc<SessionEntry>,
     ) -> Result<(Arc<AcpClient>, String), SessionError> {
-        let (harness_id, cwd, agent_session_id) = {
+        let _lifecycle = entry.lifecycle.lock().await;
+        let (harness_id, cwd, agent_session_id, role) = {
             let guard = entry.record.lock().await;
             if guard.dto.archived {
                 return Err(SessionError::Archived {
@@ -432,6 +487,7 @@ impl SessionManager {
                 guard.dto.harness.clone(),
                 guard.cwd.clone(),
                 agent_session_id,
+                guard.dto.role.clone(),
             )
         };
 
@@ -441,7 +497,9 @@ impl SessionManager {
                 .ok_or_else(|| SessionError::UnknownHarness {
                     harness: harness_id.clone(),
                 })?;
-        let launch_spec = adapter.launch_spec(&cwd);
+        let (launch_spec, config) = self
+            .prepare_launch(adapter.as_ref(), &cwd, session_id, role, true)
+            .await?;
         let (acp, in_rx) = AcpClient::spawn(&launch_spec, &cwd)?;
         let acp = Arc::new(acp);
 
@@ -497,6 +555,9 @@ impl SessionManager {
             }
         }
 
+        if let Some(config) = config {
+            config.commit();
+        }
         self.spawn_incoming_pump(
             session_id.to_owned(),
             Arc::clone(entry),
@@ -609,6 +670,7 @@ impl SessionManager {
     /// Archives a Session and kills + reaps its agent subprocess.
     pub(crate) async fn archive(&self, session_id: &str) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
+        let _lifecycle = entry.lifecycle.lock().await;
         let acp_to_kill = {
             let mut guard = entry.record.lock().await;
             guard.archiving = true;
@@ -621,6 +683,10 @@ impl SessionManager {
             acp.kill_and_reap().await;
         }
 
+        let dir = config::path(&self.paths, session_id).map_err(anyhow::Error::from)?;
+        let removed = tokio::task::spawn_blocking(move || config::remove(&dir))
+            .await
+            .map_err(anyhow::Error::from)?;
         let mut guard = entry.record.lock().await;
         set_state(
             &mut guard,
@@ -629,6 +695,7 @@ impl SessionManager {
             Some("archived".to_owned()),
             None,
         );
+        removed.map_err(anyhow::Error::from)?;
         Ok(guard.dto.clone())
     }
 
@@ -659,6 +726,7 @@ impl SessionManager {
         let entries: Vec<Arc<SessionEntry>> =
             self.sessions.read().await.values().cloned().collect();
         for entry in entries {
+            let _lifecycle = entry.lifecycle.lock().await;
             let acp = {
                 let mut guard = entry.record.lock().await;
                 guard.archiving = true;

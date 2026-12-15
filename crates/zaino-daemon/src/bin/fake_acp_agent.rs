@@ -18,10 +18,13 @@ struct LaunchRecord {
 }
 
 fn record_launch() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(record_path) = std::env::var_os("ZAINO_FAKE_ACP_RECORD_PATH") else {
-        return Ok(());
+    let path = match std::env::var_os("ZAINO_FAKE_ACP_RECORD_PATH") {
+        Some(path) => PathBuf::from(path),
+        None if std::env::args().nth(1).as_deref() == Some("--record-launch") => {
+            std::env::current_dir()?.join("launch-record.json")
+        }
+        None => return Ok(()),
     };
-    let path = PathBuf::from(record_path);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

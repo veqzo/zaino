@@ -61,12 +61,14 @@ impl ProgramSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProgramTable {
     git: ProgramSpec,
+    harnesses: BTreeMap<String, ProgramSpec>,
 }
 
 impl Default for ProgramTable {
     fn default() -> Self {
         Self {
             git: ProgramSpec::new("git", Vec::<OsString>::new()),
+            harnesses: BTreeMap::new(),
         }
     }
 }
@@ -79,10 +81,8 @@ impl ProgramTable {
         }
     }
 
-    fn set(&mut self, program: ExternalProgram, spec: ProgramSpec) {
-        match program {
-            ExternalProgram::Git => self.git = spec,
-        }
+    pub(crate) fn harness(&self, id: &str) -> Option<&ProgramSpec> {
+        self.harnesses.get(id)
     }
 
     /// Loads the table from `daemon.toml`, keeping defaults for entries without an override.
@@ -103,9 +103,14 @@ impl ProgramTable {
         let settings: ProgramSettingsFile = toml::from_str(&raw)?;
         let mut table = Self::default();
         for (key, entry) in settings.programs {
-            let Some(program) = ExternalProgram::from_settings_key(&key) else {
+            let program = ExternalProgram::from_settings_key(&key);
+            if program.is_none()
+                && !zaino_harness::Harness::ALL
+                    .iter()
+                    .any(|h| h.as_str() == key)
+            {
                 return Err(ProgramFileError::UnknownProgram { program: key });
-            };
+            }
             if entry.command.trim().is_empty() {
                 return Err(ProgramFileError::EmptyCommand { program: key });
             }
@@ -121,7 +126,13 @@ impl ProgramTable {
                     field: "args",
                 });
             }
-            table.set(program, ProgramSpec::new(entry.command, entry.args));
+            let spec = ProgramSpec::new(entry.command, entry.args);
+            match program {
+                Some(ExternalProgram::Git) => table.git = spec,
+                None => {
+                    table.harnesses.insert(key, spec);
+                }
+            }
         }
         Ok(table)
     }

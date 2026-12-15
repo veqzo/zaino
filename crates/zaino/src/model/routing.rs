@@ -1,4 +1,4 @@
-//! Phase 1 navigation routes, cross-view selection routing, and sidebar focus order.
+//! Navigation routes, cross-view selection routing, and sidebar focus order.
 
 /// Active mode inside the Agent config page (`DESIGN.md` §14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -10,9 +10,13 @@ pub enum AgentConfigMode {
     Effective,
 }
 
-/// Top-level Phase 1 Client routes (`DESIGN.md` §15.1).
+/// Top-level Client routes (`DESIGN.md` §15.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavRoute {
+    /// Work in the current Workspace tab set.
+    Workspace,
+    /// Lineups page.
+    Lineups,
     /// Agent config page (Files or Effective mode).
     AgentConfig(AgentConfigMode),
     /// Skill packages page (`DESIGN.md` §15.2).
@@ -27,9 +31,11 @@ impl Default for NavRoute {
     }
 }
 
-/// Ordered interactive items in the Phase 1 sidebar (`DESIGN.md` §15.1).
+/// Ordered page and footer items in the sidebar (`DESIGN.md` §15.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarItem {
+    /// Lineups navigation row.
+    Lineups,
     /// Primary Agent config navigation row.
     AgentConfig,
     /// Skill packages navigation row.
@@ -42,9 +48,10 @@ pub enum SidebarItem {
 
 impl SidebarItem {
     /// Fixed keyboard navigation order from top to bottom.
-    pub const ORDER: [Self; 4] = [
+    pub const ORDER: [Self; 5] = [
         Self::AgentConfig,
         Self::SkillPackages,
+        Self::Lineups,
         Self::SyncRow,
         Self::Settings,
     ];
@@ -54,7 +61,8 @@ impl SidebarItem {
     pub const fn next(self) -> Self {
         match self {
             Self::AgentConfig => Self::SkillPackages,
-            Self::SkillPackages => Self::SyncRow,
+            Self::SkillPackages => Self::Lineups,
+            Self::Lineups => Self::SyncRow,
             Self::SyncRow => Self::Settings,
             Self::Settings => Self::AgentConfig,
         }
@@ -66,7 +74,8 @@ impl SidebarItem {
         match self {
             Self::AgentConfig => Self::Settings,
             Self::SkillPackages => Self::AgentConfig,
-            Self::SyncRow => Self::SkillPackages,
+            Self::SyncRow => Self::Lineups,
+            Self::Lineups => Self::SkillPackages,
             Self::Settings => Self::SyncRow,
         }
     }
@@ -151,6 +160,7 @@ impl ShellState {
             SidebarItem::SkillPackages => {
                 self.route = NavRoute::SkillPackages;
             }
+            SidebarItem::Lineups => self.route = NavRoute::Lineups,
             SidebarItem::Settings => {
                 self.route = NavRoute::Settings;
             }
@@ -196,7 +206,8 @@ mod tests {
     #[test]
     fn sidebar_keyboard_order_wraps_cleanly_in_both_directions() {
         assert_eq!(SidebarItem::AgentConfig.next(), SidebarItem::SkillPackages);
-        assert_eq!(SidebarItem::SkillPackages.next(), SidebarItem::SyncRow);
+        assert_eq!(SidebarItem::SkillPackages.next(), SidebarItem::Lineups);
+        assert_eq!(SidebarItem::Lineups.next(), SidebarItem::SyncRow);
         assert_eq!(SidebarItem::SyncRow.next(), SidebarItem::Settings);
         assert_eq!(SidebarItem::Settings.next(), SidebarItem::AgentConfig);
 

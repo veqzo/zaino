@@ -369,8 +369,9 @@ mod tests {
         app.run_until_parked();
         press(app, "tab", Some(SidebarItem::AgentConfig));
         press(app, "tab", Some(SidebarItem::SkillPackages));
+        press(app, "tab", Some(SidebarItem::Lineups));
         press(app, "tab", Some(SidebarItem::SyncRow));
-        press(app, "shift-tab", Some(SidebarItem::SkillPackages));
+        press(app, "shift-tab", Some(SidebarItem::Lineups));
         press(app, "tab tab", Some(SidebarItem::Settings));
         press(app, "tab", None);
         app.simulate_keystrokes(window.into(), "enter");

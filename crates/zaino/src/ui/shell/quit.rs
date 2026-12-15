@@ -36,6 +36,8 @@ impl ZainoShell {
             shell.quitting = true;
             // A quit during startup must also collect the child the launcher is still starting.
             let connecting = shell.connecting.take();
+            shell.workspace_shell.watch = None;
+            let workspace_save = shell.workspace_shell.save.take();
             cx.spawn(async move |this, cx| {
                 if let Some(connecting) = connecting {
                     connecting.await;
@@ -49,6 +51,11 @@ impl ZainoShell {
                     && completion.await.is_err()
                 {
                     tracing::warn!("Daemon shutdown worker stopped unexpectedly");
+                }
+                if let Some(save) = workspace_save
+                    && let Err(err) = save.await
+                {
+                    tracing::warn!(%err, "Workspace tab writer stopped during quit");
                 }
                 cx.update(|cx| cx.quit());
             })

@@ -61,17 +61,23 @@ impl ProgramSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProgramTable {
     git: ProgramSpec,
+    session: BTreeMap<String, ProgramSpec>,
 }
 
 impl Default for ProgramTable {
     fn default() -> Self {
         Self {
             git: ProgramSpec::new("git", Vec::<OsString>::new()),
+            session: BTreeMap::new(),
         }
     }
 }
 
 impl ProgramTable {
+    pub(crate) fn session_override(&self, program: &Path) -> Option<&ProgramSpec> {
+        self.session.get(program.to_str()?)
+    }
+
     /// Returns the command specification for `program`.
     pub(crate) fn get(&self, program: ExternalProgram) -> &ProgramSpec {
         match program {
@@ -103,9 +109,14 @@ impl ProgramTable {
         let settings: ProgramSettingsFile = toml::from_str(&raw)?;
         let mut table = Self::default();
         for (key, entry) in settings.programs {
-            let Some(program) = ExternalProgram::from_settings_key(&key) else {
+            let program = ExternalProgram::from_settings_key(&key);
+            if program.is_none()
+                && !zaino_harness::Harness::ALL
+                    .into_iter()
+                    .any(|harness| harness.acp_launch_spec().program == Path::new(&key))
+            {
                 return Err(ProgramFileError::UnknownProgram { program: key });
-            };
+            }
             if entry.command.trim().is_empty() {
                 return Err(ProgramFileError::EmptyCommand { program: key });
             }
@@ -121,7 +132,12 @@ impl ProgramTable {
                     field: "args",
                 });
             }
-            table.set(program, ProgramSpec::new(entry.command, entry.args));
+            let spec = ProgramSpec::new(entry.command, entry.args);
+            if let Some(program) = program {
+                table.set(program, spec);
+            } else {
+                table.session.insert(key, spec);
+            }
         }
         Ok(table)
     }

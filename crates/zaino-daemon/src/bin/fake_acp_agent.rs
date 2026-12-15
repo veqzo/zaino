@@ -18,7 +18,11 @@ struct LaunchRecord {
 }
 
 fn record_launch() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(record_path) = std::env::var_os("ZAINO_FAKE_ACP_RECORD_PATH") else {
+    let record_arg = std::env::args_os()
+        .skip_while(|arg| arg != "--record-launch")
+        .nth(1);
+    let Some(record_path) = record_arg.or_else(|| std::env::var_os("ZAINO_FAKE_ACP_RECORD_PATH"))
+    else {
         return Ok(());
     };
     let path = PathBuf::from(record_path);

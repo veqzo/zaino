@@ -104,6 +104,7 @@ impl AcpClient {
     pub(crate) fn spawn(
         spec: &AcpLaunchSpec,
         cwd: &Path,
+        secrets: Option<zaino_config::SecretMap>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpIncoming>), AcpError> {
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
@@ -111,7 +112,8 @@ impl AcpClient {
             .envs(&spec.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            // The subprocess may emit credentials from its environment or native config.
+            .stderr(Stdio::null())
             .kill_on_drop(true);
 
         #[cfg(unix)]
@@ -131,7 +133,6 @@ impl AcpClient {
 
         let stdin = child.stdin.take().ok_or(AcpError::MissingPipe)?;
         let stdout = child.stdout.take().ok_or(AcpError::MissingPipe)?;
-        let stderr = child.stderr.take().ok_or(AcpError::MissingPipe)?;
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
@@ -146,16 +147,15 @@ impl AcpClient {
             }
         });
 
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!(acp_stderr = %line, "ACP agent stderr");
-            }
-        });
-
         let pending: PendingResponses = Arc::new(StdMutex::new(HashMap::new()));
         let (in_tx, in_rx) = mpsc::unbounded_channel::<AcpIncoming>();
         let reader_pending = Arc::clone(&pending);
+        let launch_values: Vec<_> = spec
+            .env
+            .values()
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .collect();
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -165,7 +165,7 @@ impl AcpClient {
                     continue;
                 }
                 let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                    tracing::debug!(line = trimmed, "ignoring non-JSON line from ACP agent");
+                    tracing::debug!("ignoring non-JSON line from ACP agent");
                     continue;
                 };
 
@@ -193,9 +193,17 @@ impl AcpClient {
                         let message = err_obj
                             .get("message")
                             .and_then(Value::as_str)
-                            .unwrap_or("ACP error")
-                            .to_owned();
-                        drop(tx.send(Err((code, message))));
+                            .unwrap_or("ACP error");
+                        let message = if secrets
+                            .as_ref()
+                            .is_some_and(|vars| vars.contains_value_in(message))
+                            || launch_values.iter().any(|value| message.contains(value))
+                        {
+                            "ACP error contained a local configuration value"
+                        } else {
+                            message
+                        };
+                        drop(tx.send(Err((code, message.to_owned()))));
                     } else {
                         let result = msg.get("result").cloned().unwrap_or(Value::Null);
                         drop(tx.send(Ok(result)));
@@ -313,16 +321,17 @@ impl AcpClient {
     }
 
     /// Creates a new ACP session and returns the agent-assigned `sessionId`.
-    pub(crate) async fn new_session(&self, cwd: &Path) -> Result<String, AcpError> {
+    pub(crate) async fn new_session(
+        &self,
+        cwd: &Path,
+        metadata: &Value,
+    ) -> Result<String, AcpError> {
+        let mut params = json!({"cwd": cwd.display().to_string(), "mcpServers": []});
+        if !metadata.is_null() {
+            params["_meta"] = metadata.clone();
+        }
         let result = self
-            .request(
-                "session/new",
-                json!({
-                    "cwd": cwd.display().to_string(),
-                    "mcpServers": []
-                }),
-                Some(ACP_HANDSHAKE_TIMEOUT),
-            )
+            .request("session/new", params, Some(ACP_HANDSHAKE_TIMEOUT))
             .await?;
         result
             .get("sessionId")
@@ -339,17 +348,18 @@ impl AcpClient {
         &self,
         agent_session_id: &str,
         cwd: &Path,
+        metadata: &Value,
     ) -> Result<(), AcpError> {
-        self.request(
-            "session/load",
-            json!({
-                "sessionId": agent_session_id,
-                "cwd": cwd.display().to_string(),
-                "mcpServers": []
-            }),
-            Some(ACP_HANDSHAKE_TIMEOUT),
-        )
-        .await?;
+        let mut params = json!({
+            "sessionId": agent_session_id,
+            "cwd": cwd.display().to_string(),
+            "mcpServers": []
+        });
+        if !metadata.is_null() {
+            params["_meta"] = metadata.clone();
+        }
+        self.request("session/load", params, Some(ACP_HANDSHAKE_TIMEOUT))
+            .await?;
         Ok(())
     }
 

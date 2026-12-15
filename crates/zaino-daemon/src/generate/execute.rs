@@ -213,7 +213,11 @@ pub(super) fn execute_prepared_run(
     })
 }
 
-fn install_hook_script(paths: &DaemonPaths, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn install_hook_script(
+    paths: &DaemonPaths,
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
     let refuse = || std::io::Error::other("expected an unmodified private hook script snapshot");
     let root = paths.data_dir().canonicalize()?;
     let store = paths.store_root().as_path().canonicalize()?;

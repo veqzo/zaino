@@ -1,6 +1,7 @@
 //! Closed Harness dispatch and the adapter contract.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
 };
@@ -109,6 +110,22 @@ impl Harness {
     pub const fn phase2(self) -> Phase2Slots {
         self.adapter().phase2
     }
+
+    /// Returns the ACP subprocess launch specification for this Harness.
+    pub fn acp_launch_spec(self) -> AcpLaunchSpec {
+        (self.adapter().acp_launch_spec)()
+    }
+}
+
+/// Pure ACP subprocess launch specification produced by a Harness adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpLaunchSpec {
+    /// Executable program name or path.
+    pub program: PathBuf,
+    /// Command-line arguments passed directly to the program.
+    pub args: Vec<String>,
+    /// Additional environment variables required by the Harness adapter.
+    pub env: BTreeMap<String, String>,
 }
 
 /// A Phase 2 slot whose implementation is pending.
@@ -172,4 +189,5 @@ pub(crate) struct Adapter {
     pub(crate) hook_matcher: fn(HookTool) -> Option<&'static str>,
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
     pub(crate) phase2: Phase2Slots,
+    pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
 }

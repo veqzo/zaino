@@ -27,6 +27,9 @@ use zaino_protocol::{
 
 use crate::identity::{MachineIdentityError, read_env_role};
 use crate::paths::DaemonPaths;
+use crate::session::SessionManager;
+use crate::session::adapter::HarnessRegistry;
+use crate::workspace::WorkspaceManager;
 
 use auth::publish_token;
 use handlers::{ServerState, dispatch_request};
@@ -98,6 +101,9 @@ pub enum ServerError {
     /// Failed to read `ZAINO_ROLE` at startup.
     #[error("failed to read ZAINO_ROLE: {0}")]
     EnvRole(#[from] MachineIdentityError),
+    /// Failed to load persisted Workspace or Session state from the Daemon data directory.
+    #[error("failed to load persisted Daemon state: {0}")]
+    StateLoad(String),
 }
 
 /// Configuration for [`start_server`].
@@ -121,10 +127,18 @@ pub struct ServeHandle {
     pub token_path: PathBuf,
     /// Cancellation token that stops the server when cancelled.
     pub shutdown: CancellationToken,
+    #[cfg(feature = "test-support")]
+    harnesses: Arc<HarnessRegistry>,
     task: tokio::task::JoinHandle<Result<(), ServerError>>,
 }
 
 impl ServeHandle {
+    /// Registers a test-only Harness adapter (such as `"fake"`) on the running server.
+    #[cfg(feature = "test-support")]
+    pub fn register_test_harness(&self, adapter: Arc<dyn crate::SessionHarnessAdapter>) {
+        self.harnesses.register(adapter);
+    }
+
     /// Signals shutdown and waits for the server task to exit.
     pub async fn shutdown(self) {
         self.shutdown.cancel();
@@ -186,6 +200,20 @@ pub(crate) async fn start_server_with_read_timeout(
     let cleanup_path = token_path.clone();
 
     let (notif_tx, _) = broadcast::channel::<JsonRpcNotification>(NOTIFICATION_CHANNEL_CAPACITY);
+    let harnesses = Arc::new(HarnessRegistry::with_builtins());
+    let workspaces = Arc::new(
+        WorkspaceManager::load_or_new(config.paths.data_dir())
+            .map_err(|err| ServerError::StateLoad(err.to_string()))?,
+    );
+    let sessions = Arc::new(
+        SessionManager::load_or_new(
+            config.paths.data_dir(),
+            notif_tx.clone(),
+            Arc::clone(&harnesses),
+            Arc::clone(&workspaces),
+        )
+        .map_err(|err| ServerError::StateLoad(err.to_string()))?,
+    );
     let state = ServerState {
         auth,
         paths: config.paths.clone(),
@@ -193,6 +221,8 @@ pub(crate) async fn start_server_with_read_timeout(
         notifications: notif_tx.clone(),
         shutdown: config.shutdown.clone(),
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+        workspaces,
+        sessions: Arc::clone(&sessions),
     };
 
     let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone()).await;
@@ -247,8 +277,9 @@ pub(crate) async fn start_server_with_read_timeout(
             }
         }
 
-        // Wait for connection tasks and watcher to finish cleanly.
+        // Wait for connection tasks, active ACP sessions, and watcher to finish cleanly.
         while conn_tasks.join_next().await.is_some() {}
+        sessions.shutdown_all().await;
         if let Err(err) = watcher_task.await {
             tracing::debug!(?err, "watcher task ended with join error");
         }
@@ -272,6 +303,8 @@ pub(crate) async fn start_server_with_read_timeout(
         local_addr,
         token_path,
         shutdown: config.shutdown,
+        #[cfg(feature = "test-support")]
+        harnesses,
         task,
     })
 }

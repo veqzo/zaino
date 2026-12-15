@@ -17,6 +17,17 @@ fn harness_identifiers_and_serde_round_trip() {
 }
 
 #[test]
+fn harness_acp_launch_specs_are_defined_per_adapter() {
+    let claude = Harness::Claude.acp_launch_spec();
+    assert_eq!(claude.program.to_string_lossy(), "claude-agent-acp");
+    assert_eq!(claude.args, Vec::<String>::new());
+
+    let agy = Harness::Agy.acp_launch_spec();
+    assert_eq!(agy.program.to_string_lossy(), "agy");
+    assert_eq!(agy.args, vec!["acp"]);
+}
+
+#[test]
 fn phase_one_adapters_report_each_pending_session_slot() {
     use zaino_harness::{NotSupportedYet, Phase2Slots};
 

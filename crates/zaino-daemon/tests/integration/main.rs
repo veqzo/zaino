@@ -10,6 +10,7 @@ mod machine_role;
 mod packages;
 mod paths;
 mod programs;
+mod sessions;
 mod status;
 mod structured_generate;
 mod sync;

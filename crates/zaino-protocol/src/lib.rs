@@ -31,20 +31,29 @@ pub use methods::{
     METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
     METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
-    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
+    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
+    METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
+    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
+    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SESSION_EVENT,
     NOTIFY_SYNC_STATUS_CHANGED, PACKAGE_UPDATE_MERGE_CONFLICT_KIND, PackageListItemDto,
     PackageSkillPatchDto, PackageUpdateCheckDto, PackageUpdateConflictData,
     PackageUpdateOutcomeDto, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
     PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
     PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    PendingApproval, SettingsGetResult, SettingsUpdateParams, StoreEntrySummary,
-    SuggestedDirectory, SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
-    TokenEstimateDto, UpstreamStatusDto,
+    PendingApproval, PermissionDecision, PermissionOptionDto, SessionArchiveParams,
+    SessionArchiveResult, SessionCancelParams, SessionCancelResult, SessionCreateParams,
+    SessionCreateResult, SessionDto, SessionEventEnvelope, SessionEventKind, SessionGetParams,
+    SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
+    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionStateKind,
+    SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
+    StoreEntrySummary, SuggestedDirectory, SyncRunResult, SyncStatusChangedNotification,
+    SyncStatusResult, TokenEstimateDto, UpstreamStatusDto, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceDto, WorkspaceListResult,
 };
 
 /// Current integer wire protocol version negotiated during `initialize`.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Environment variable marking a Daemon that the Client started with a parent-death pipe.
 ///

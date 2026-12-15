@@ -11,8 +11,10 @@ mod package;
 mod paths;
 mod programs;
 mod server;
+mod session;
 mod status;
 mod sync;
+mod workspace;
 
 use zaino_harness::Harness;
 use zaino_protocol::ProtocolVersion;
@@ -51,6 +53,9 @@ pub use status::{
     evaluate_effective_config, format_effective_config,
 };
 pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync, run_sync_rpc, sync_status};
+
+#[cfg(feature = "test-support")]
+pub use session::adapter::{FakeHarnessAdapter, SessionHarnessAdapter};
 
 /// Starts a server with a short read timeout for socket integration tests.
 #[cfg(feature = "test-support")]

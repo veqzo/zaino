@@ -30,13 +30,21 @@ use zaino_protocol::{
     METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
     METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
-    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
+    METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
+    METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
+    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
+    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SESSION_EVENT,
     NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
     PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
     PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    ProtocolVersion, RequestId, SettingsGetResult, SettingsUpdateParams, SyncRunResult,
-    SyncStatusChangedNotification, SyncStatusResult,
+    ProtocolVersion, RequestId, SessionArchiveParams, SessionArchiveResult, SessionCancelParams,
+    SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionEventEnvelope,
+    SessionGetParams, SessionGetResult, SessionListParams, SessionListResult,
+    SessionPermissionParams, SessionPermissionResult, SessionPromptParams, SessionPromptResult,
+    SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
+    SyncRunResult, SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams,
+    WorkspaceAddResult, WorkspaceListResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -399,6 +407,55 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call(METHOD_PACKAGES_REMOVE, Some(&params)).await })
     }
 
+    fn workspace_add(&self, params: WorkspaceAddParams) -> ClientFuture<'_, WorkspaceAddResult> {
+        Box::pin(async move { self.call(METHOD_WORKSPACE_ADD, Some(&params)).await })
+    }
+
+    fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
+        Box::pin(async move { self.call::<(), _>(METHOD_WORKSPACE_LIST, None).await })
+    }
+
+    fn session_create(&self, params: SessionCreateParams) -> ClientFuture<'_, SessionCreateResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_CREATE, Some(&params)).await })
+    }
+
+    fn session_list(&self, params: SessionListParams) -> ClientFuture<'_, SessionListResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_LIST, Some(&params)).await })
+    }
+
+    fn session_get(&self, params: SessionGetParams) -> ClientFuture<'_, SessionGetResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_GET, Some(&params)).await })
+    }
+
+    fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_PROMPT, Some(&params)).await })
+    }
+
+    fn session_cancel(&self, params: SessionCancelParams) -> ClientFuture<'_, SessionCancelResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_CANCEL, Some(&params)).await })
+    }
+
+    fn session_permission(
+        &self,
+        params: SessionPermissionParams,
+    ) -> ClientFuture<'_, SessionPermissionResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_PERMISSION, Some(&params)).await })
+    }
+
+    fn session_archive(
+        &self,
+        params: SessionArchiveParams,
+    ) -> ClientFuture<'_, SessionArchiveResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_ARCHIVE, Some(&params)).await })
+    }
+
+    fn session_subscribe(
+        &self,
+        params: SessionSubscribeParams,
+    ) -> ClientFuture<'_, SessionSubscribeResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_SUBSCRIBE, Some(&params)).await })
+    }
+
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification> {
         self.notifications.subscribe()
     }
@@ -575,6 +632,13 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
                 }
             }
         }
+        NOTIFY_SESSION_EVENT => match serde_json::from_value::<SessionEventEnvelope>(params) {
+            Ok(event) => Some(DaemonNotification::SessionEvent(event)),
+            Err(err) => {
+                tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
+                None
+            }
+        },
         other => {
             tracing::debug!(method = other, "ignoring unknown Daemon notification");
             None

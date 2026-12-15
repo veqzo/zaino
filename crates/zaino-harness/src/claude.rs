@@ -7,6 +7,7 @@ mod permissions;
 mod plan;
 mod settings;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use zaino_config::{HookTool, PolicyMode};
@@ -142,6 +143,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     supports_skill: |_| true,
     import_frontmatter: |frontmatter, _| frontmatter,
     carry_over_hooks: Some(carry_over_hooks),
+    acp_launch_spec,
 };
 impl NativeTargetKind {
     /// Compatibility pattern used by the shared MCP import regression tests.
@@ -173,3 +175,11 @@ fn import_layout(_: &Path, paths: &ClaudePaths) -> crate::import::ImportLayout {
 }
 
 pub(crate) use settings::visit_native_guards;
+
+pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
+    crate::AcpLaunchSpec {
+        program: PathBuf::from("claude-agent-acp"),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+    }
+}

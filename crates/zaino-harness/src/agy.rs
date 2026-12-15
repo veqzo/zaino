@@ -543,6 +543,14 @@ fn synthesize_model_decision_description(rule_name: &str, body: &str, globs: &[S
     )
 }
 
+pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
+    crate::AcpLaunchSpec {
+        program: PathBuf::from("agy"),
+        args: vec!["acp".to_owned()],
+        env: BTreeMap::new(),
+    }
+}
+
 use crate::NativeTargetKind;
 use crate::harness::{Adapter, Phase2Slots};
 use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
@@ -665,6 +673,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
         }
     },
     carry_over_hooks: None,
+    acp_launch_spec,
 };
 
 fn import_layout(home: &Path, _: &crate::ClaudePaths) -> crate::import::ImportLayout {

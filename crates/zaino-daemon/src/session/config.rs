@@ -203,20 +203,31 @@ fn existing_config_dir<'a>(
     Ok(std::borrow::Cow::Borrowed(root))
 }
 
+pub(super) fn validate_login_file(source: &Path) -> anyhow::Result<()> {
+    let meta = std::fs::metadata(source)
+        .with_context(|| format!("cannot access native login file `{}`", source.display()))?;
+    #[cfg(unix)]
+    let shared = {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o077 != 0
+    };
+    #[cfg(not(unix))]
+    let shared = false;
+    ensure!(
+        meta.is_file() && !shared,
+        "native login file `{}` must be a regular file with user-only permissions",
+        source.display()
+    );
+    Ok(())
+}
+
 fn install_link(root: &Path, link: &zaino_harness::CredentialLink) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::os::unix::fs::symlink;
 
         let source = &link.source;
-        let meta = std::fs::metadata(source)
-            .with_context(|| format!("cannot access native login file `{}`", source.display()))?;
-        let shared = meta.permissions().mode() & 0o077 != 0;
-        ensure!(
-            meta.is_file() && !shared,
-            "native login file `{}` must be a regular file with user-only permissions",
-            source.display()
-        );
+        validate_login_file(source)?;
         let relative = link.destination.strip_prefix(root)?;
         ensure!(
             relative

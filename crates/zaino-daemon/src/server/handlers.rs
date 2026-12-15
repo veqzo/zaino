@@ -1,6 +1,7 @@
 //! JSON-RPC 2.0 method dispatch and Phase 1 Daemon RPC handlers.
 
 mod config;
+mod lineup;
 mod packages;
 mod session;
 mod status;
@@ -28,6 +29,7 @@ use zaino_protocol::{
     NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED,
     PackagesChangedNotification, SyncStatusChangedNotification,
 };
+use zaino_protocol::{METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST};
 
 use crate::git::with_git_cancellation;
 use crate::identity::{read_env_machine, resolve_machine_identity};
@@ -124,6 +126,8 @@ pub(crate) async fn dispatch_request(
         METHOD_SETTINGS_UPDATE => handle_settings_update(state, req.params).await,
         METHOD_WORKSPACE_ADD => handle_workspace_add(state, req.params).await,
         METHOD_WORKSPACE_LIST => handle_workspace_list(state, req.params).await,
+        METHOD_LINEUP_LIST => lineup::list(state, req.params).await,
+        METHOD_LINEUP_ACTIVATE => lineup::activate(state, req.params).await,
         METHOD_SESSION_CREATE => handle_session_create(state, req.params).await,
         METHOD_SESSION_LIST => handle_session_list(state, req.params).await,
         METHOD_SESSION_GET => handle_session_get(state, req.params).await,

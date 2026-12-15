@@ -185,6 +185,13 @@ impl SessionManager {
         })
     }
 
+    pub(crate) fn check_lineup_login(&self, id: &str) -> anyhow::Result<()> {
+        self.harnesses
+            .resolve(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown Harness"))?
+            .check_login(&self.paths)
+    }
+
     async fn prepare_launch(
         &self,
         adapter: Arc<dyn SessionHarnessAdapter>,
@@ -219,9 +226,24 @@ impl SessionManager {
     /// Creates a Session in a Workspace, spawns its ACP Harness subprocess, and completes handshake.
     pub(crate) async fn create(
         self: &Arc<Self>,
-        params: SessionCreateParams,
+        mut params: SessionCreateParams,
     ) -> Result<SessionDto, SessionError> {
         let workspace = self.workspaces.get(&params.workspace_id)?;
+        let paths = self.paths.clone();
+        let requested_role = params.role.clone();
+        let env_role = self.env_role.clone();
+        let selection = tokio::task::spawn_blocking(move || {
+            crate::lineup::select(&paths, requested_role, env_role.as_deref())
+        })
+        .await
+        .map_err(|error| SessionError::Config(error.into()))?
+        .map_err(SessionError::Config)?;
+        let lineup_id = selection.map(|selection| {
+            params.harness = selection.assignment.harness;
+            params.model = params.model.take().or(selection.assignment.model);
+            params.role = Some(selection.role);
+            selection.id
+        });
         let adapter = self.harnesses.resolve(&params.harness).ok_or_else(|| {
             SessionError::UnknownHarness {
                 harness: params.harness.clone(),
@@ -244,7 +266,10 @@ impl SessionManager {
                 return Err(err.into());
             }
         };
-        let agent_session_id = match acp.new_session(&cwd, &launch.metadata).await {
+        let agent_session_id = match acp
+            .new_session(&cwd, &launch.metadata, params.model.as_deref())
+            .await
+        {
             Ok(id) => id,
             Err(err) => {
                 acp.kill_and_reap().await;
@@ -257,6 +282,8 @@ impl SessionManager {
             id: session_id.clone(),
             workspace_id: workspace.id,
             harness: adapter.id().to_owned(),
+            lineup_id,
+            model: params.model,
             role: launch.role.take(),
             title: params.title,
             state: SessionStateKind::Idle,

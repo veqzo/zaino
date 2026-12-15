@@ -63,6 +63,23 @@ exclude_mcp = []
 - **Machine Role:** `zaino-daemon init --role <name>` stores an optional Machine-local Role in `daemon.toml` next to the Machine name. `ZAINO_ROLE` overrides it; an empty value means unset. `init --role ""` or `init --role Default` clears the stored Role. When a Role is set, `generate` and `sync` assemble the global native files for that Role: `roles` filters and `<!-- role: ... -->` blocks apply, and the Role `policy` overrides `default_policy`. `status` without `--role` uses the same Machine Role; `status --role Default` previews the shared Default config. An unknown Role name fails with an error that names it and its source. `zaino-daemon serve` reads `ZAINO_ROLE` only at startup, so restart it after a change.
 - **Phase 1 `Default`:** without a Machine Role, `generate` writes one shared global config (`Default`) to native locations, so it ignores `roles` filters and includes all items matching the current `Machine` and `Harness`. `roles` filters apply in `Effective config` Role preview (`DESIGN.md` §14) and Phase 2 per-session config directories.
 
+### Lineup definition files (`lineups/<id>.toml`)
+
+A Lineup maps Role IDs to Harness IDs and optional model IDs. The filename stem is the Lineup ID. Use `Default` for Sessions that use Default config. With a configured Machine Role, a Session that omits its Role uses that Machine Role.
+
+```toml
+name = "agy only"
+
+[roles.Default]
+harness = "agy"
+
+[roles.implementer]
+harness = "agy"
+model = "agy-fast-2"
+```
+
+The Daemon writes its active Lineup ID to `active-lineup.toml` in the Daemon config directory. `lineup.activate` checks each assigned Harness's local login prerequisites before it replaces that file. A refusal keeps the prior selection. `lineup.list` reports the selected ID and the definitions in the Store. New Sessions take a snapshot of the active Lineup's Role assignment. A missing definition or Role assignment produces an error before a Harness starts.
+
 ## 4. MCP Server Files (`mcp/<name>.toml`)
 
 Each MCP server is one TOML file:

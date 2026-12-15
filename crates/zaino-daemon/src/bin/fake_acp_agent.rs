@@ -149,10 +149,28 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             "jsonrpc": "2.0",
                             "id": req_id,
                             "result": {
-                                "sessionId": session_id
+                                "sessionId": session_id,
+                                "configOptions": [{ "id": "test-model", "category": "model", "type": "select", "currentValue": "default" }]
                             }
                         }),
                     )?;
+                }
+            }
+            "session/set_config_option" => {
+                if let Some(req_id) = id {
+                    let valid = params.is_some_and(|params| {
+                        params["sessionId"] == session_id
+                            && params["configId"] == "test-model"
+                            && params["value"].as_str().is_some_and(|value| {
+                                matches!(value, "fixture-model" | "override-model")
+                            })
+                    });
+                    let payload = if valid {
+                        json!({"jsonrpc": "2.0", "id": req_id, "result": {}})
+                    } else {
+                        json!({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "unknown fixture model"}})
+                    };
+                    send_json(&mut stdout, &payload)?;
                 }
             }
             "session/load" => {

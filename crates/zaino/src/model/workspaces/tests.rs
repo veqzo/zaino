@@ -20,6 +20,7 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
                 workspace_id: workspace.id.clone(),
                 harness: zaino_protocol::HarnessKind::DEFAULT.as_str().to_owned(),
                 role: None,
+                model: None,
                 title: Some(workspace.name),
             })
             .await

@@ -129,6 +129,9 @@ pub struct DaemonCapabilities {
     /// Daemon supports Workspace and ACP Session RPCs.
     #[serde(default)]
     pub sessions: bool,
+    /// Daemon can list and activate Lineups.
+    #[serde(default)]
+    pub lineups: bool,
     /// Harnesses supported by this Daemon build.
     pub supported_harnesses: Vec<HarnessKind>,
 }
@@ -954,6 +957,12 @@ pub struct SessionDto {
     pub workspace_id: String,
     /// Harness identifier used by this Session.
     pub harness: String,
+    /// Lineup selected when this Session started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineup_id: Option<String>,
+    /// Model selected at Session start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Optional Role name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -1056,8 +1065,12 @@ pub enum SessionEventKind {
 pub struct SessionCreateParams {
     /// Target Workspace identifier.
     pub workspace_id: String,
-    /// Harness identifier (matching `HarnessKind`).
+    /// Harness identifier used when the Daemon has no active Lineup.
+    #[serde(default)]
     pub harness: String,
+    /// Optional model override for this Session.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Optional Role name.
     #[serde(default)]
     pub role: Option<String>,

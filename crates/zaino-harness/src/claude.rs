@@ -145,6 +145,8 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     import_frontmatter: |frontmatter, _| frontmatter,
     carry_over_hooks: Some(carry_over_hooks),
     acp_launch_spec,
+    session_login_requires_program: false,
+    session_login_file: |_| None,
     session_config: Some(session::CONFIG_SLOT),
 };
 impl NativeTargetKind {

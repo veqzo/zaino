@@ -4,6 +4,7 @@ mod auth;
 mod bind;
 mod harness_kind;
 mod jsonrpc;
+mod lineup;
 mod methods;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,10 @@ pub use jsonrpc::{
     JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, NOT_INITIALIZED, PARSE_ERROR,
     RequestId, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
     SyncRemoteUnreachableErrorData,
+};
+pub use lineup::{
+    LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, METHOD_LINEUP_ACTIVATE,
+    METHOD_LINEUP_LIST, NOTIFY_LINEUP_CHANGED,
 };
 pub use methods::{
     ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams,

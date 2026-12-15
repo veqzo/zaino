@@ -109,6 +109,7 @@ mod tests {
                 skill_packages: true,
                 store_sync: true,
                 sessions: false,
+                lineups: false,
                 supported_harnesses: Vec::new(),
             },
         });

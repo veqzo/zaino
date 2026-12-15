@@ -325,6 +325,7 @@ impl AcpClient {
         &self,
         cwd: &Path,
         metadata: &Value,
+        model: Option<&str>,
     ) -> Result<String, AcpError> {
         let mut params = json!({"cwd": cwd.display().to_string(), "mcpServers": []});
         if !metadata.is_null() {
@@ -333,14 +334,54 @@ impl AcpClient {
         let result = self
             .request("session/new", params, Some(ACP_HANDSHAKE_TIMEOUT))
             .await?;
-        result
+        let id = result
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| AcpError::InvalidResponse {
                 method: "session/new",
                 detail: "missing `sessionId` string".to_owned(),
-            })
+            })?;
+        if let Some(model) = model {
+            self.select_initial_model(&id, &result, model).await?;
+        }
+        Ok(id)
+    }
+
+    async fn select_initial_model(
+        &self,
+        id: &str,
+        setup: &Value,
+        model: &str,
+    ) -> Result<(), AcpError> {
+        let config = setup["configOptions"].as_array().and_then(|options| {
+            options
+                .iter()
+                .find(|option| option["category"] == "model" && option["type"] == "select")
+        });
+        if let Some(config) = config {
+            if config["currentValue"] != model {
+                self.request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": id, "configId": config["id"], "value": model,
+                    }),
+                    Some(ACP_HANDSHAKE_TIMEOUT),
+                )
+                .await?;
+            }
+        } else if setup["models"]["currentModelId"] != model {
+            // Older ACP agents expose models through the original extension.
+            self.request(
+                "session/set_model",
+                json!({
+                    "sessionId": id, "modelId": model,
+                }),
+                Some(ACP_HANDSHAKE_TIMEOUT),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Resumes an existing ACP session via `session/load`.

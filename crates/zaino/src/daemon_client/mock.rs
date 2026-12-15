@@ -22,6 +22,8 @@ use zaino_protocol::{
     WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
 
+use zaino_protocol::{LineupActivateParams, LineupListResult};
+
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +108,8 @@ pub struct MockDaemonClient {
     sync_status_calls: AtomicUsize,
     workspaces: Mutex<Vec<WorkspaceDto>>,
     sessions: Mutex<Vec<SessionDto>>,
+    lineups: Mutex<LineupListResult>,
+    lineup_refusal: Mutex<Option<String>>,
     sync_run_calls: AtomicUsize,
     settings_update_calls: AtomicUsize,
     restart_calls: AtomicUsize,
@@ -235,6 +239,8 @@ impl MockDaemonClient {
             restart_calls: AtomicUsize::new(0),
             workspaces: Mutex::new(Vec::new()),
             sessions: Mutex::new(Vec::new()),
+            lineups: Mutex::new(LineupListResult::default()),
+            lineup_refusal: Mutex::new(None),
             shutdown_calls: AtomicUsize::new(0),
         }
     }
@@ -438,6 +444,13 @@ impl MockDaemonClient {
         self.shutdown_calls.load(Ordering::SeqCst)
     }
 
+    /// Supplies Store Lineups and optional login refusal for a headless test.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_lineups(&self, result: LineupListResult, refusal: Option<String>) {
+        *self.lineups.lock().expect("mock lock") = result;
+        *self.lineup_refusal.lock().expect("mock lock") = refusal;
+    }
+
     /// Emits a notification to all subscribers.
     pub fn emit_notification(&self, notification: DaemonNotification) {
         drop(self.notifications.send(notification));
@@ -585,6 +598,7 @@ impl DaemonClient for MockDaemonClient {
                     skill_packages: true,
                     store_sync: true,
                     sessions: true,
+                    lineups: true,
                     supported_harnesses: Vec::new(),
                 },
             })
@@ -1006,6 +1020,36 @@ impl DaemonClient for MockDaemonClient {
         })
     }
 
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn lineup_list(&self) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move { Ok(self.lineups.lock().expect("mock lock").clone()) })
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move {
+            let mut lineups = self.lineups.lock().expect("mock lock");
+            let refusal = self.lineup_refusal.lock().expect("mock lock");
+            if let Some(message) = refusal.as_deref() {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.to_owned(),
+                    data: None,
+                });
+            }
+            if !lineups.lineups.iter().any(|lineup| lineup.id == params.id) {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: "unknown Lineup".to_owned(),
+                    data: None,
+                });
+            }
+            lineups.active_id = Some(params.id);
+            self.emit_notification(DaemonNotification::LineupChanged);
+            Ok(lineups.clone())
+        })
+    }
+
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
         Box::pin(async move {
             let guard = self
@@ -1033,6 +1077,8 @@ impl DaemonClient for MockDaemonClient {
                 id,
                 workspace_id: params.workspace_id,
                 harness: params.harness,
+                lineup_id: None,
+                model: params.model,
                 role: params.role,
                 title: params.title,
                 state: SessionStateKind::Idle,

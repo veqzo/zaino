@@ -26,6 +26,8 @@ use zaino_protocol::{
     WorkspaceAddResult, WorkspaceListResult,
 };
 
+use zaino_protocol::{LineupActivateParams, LineupListResult};
+
 #[cfg(any(test, feature = "test-support"))]
 pub use mock::MockDaemonClient;
 pub use ws::{WsDaemonClient, read_auth_token};
@@ -43,6 +45,8 @@ pub enum DaemonNotification {
     SyncStatusChanged(SyncStatusChangedNotification),
     /// Installed Skill packages changed (`packages.changed`).
     PackagesChanged(PackagesChangedNotification),
+    /// A Daemon committed an active Lineup change.
+    LineupChanged,
     /// A Session produced a live sequenced event (`session.event`).
     SessionEvent(SessionEventEnvelope),
     /// The WebSocket transport closed; the Client must enter the offline state.
@@ -236,6 +240,12 @@ pub trait DaemonClient: Send + Sync {
 
     /// Adds an existing git repository as a Workspace via `workspace.add`.
     fn workspace_add(&self, params: WorkspaceAddParams) -> ClientFuture<'_, WorkspaceAddResult>;
+
+    /// Lists Lineups and the active selection.
+    fn lineup_list(&self) -> ClientFuture<'_, LineupListResult>;
+
+    /// Activates a Lineup on this Daemon.
+    fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult>;
 
     /// Lists registered Workspaces via `workspace.list`.
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult>;

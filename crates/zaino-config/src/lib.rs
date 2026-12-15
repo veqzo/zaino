@@ -55,5 +55,5 @@ pub use structured_store::{
     MachineSettingsOverride, McpServerConfig, McpServerEntry, McpTransport, PolicyEntry,
     PolicyMode, ResolvedPolicy, ResolvedSettings, RoleEntry, ScriptHookCommand, SkillsMode,
     StoreSettings, StoreSnapshot, StructuredStore, StructuredStoreError, builtin_policies,
-    load_store, load_structured_store,
+    load_lineups, load_store, load_structured_store,
 };

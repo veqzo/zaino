@@ -49,6 +49,11 @@ use zaino_protocol::{
     WorkspaceListResult,
 };
 
+use zaino_protocol::{
+    LineupActivateParams, LineupListResult, METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST,
+    NOTIFY_LINEUP_CHANGED,
+};
+
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -413,6 +418,14 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call(METHOD_WORKSPACE_ADD, Some(&params)).await })
     }
 
+    fn lineup_list(&self) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move { self.call::<(), _>(METHOD_LINEUP_LIST, None).await })
+    }
+
+    fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move { self.call(METHOD_LINEUP_ACTIVATE, Some(&params)).await })
+    }
+
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
         Box::pin(async move { self.call::<(), _>(METHOD_WORKSPACE_LIST, None).await })
     }
@@ -648,6 +661,7 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
                 }
             }
         }
+        NOTIFY_LINEUP_CHANGED => Some(DaemonNotification::LineupChanged),
         NOTIFY_SESSION_EVENT => match serde_json::from_value::<SessionEventEnvelope>(params) {
             Ok(event) => Some(DaemonNotification::SessionEvent(event)),
             Err(err) => {

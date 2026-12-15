@@ -436,7 +436,7 @@ fn ensure_safe_native_config_dir(dir: &Path, home_dir: &Path) -> Result<(), Daem
     Ok(())
 }
 
-fn ensure_outside_store(
+pub(crate) fn ensure_outside_store(
     kind: &'static str,
     local_dir: &Path,
     store_root: &Path,

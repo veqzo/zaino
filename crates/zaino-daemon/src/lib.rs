@@ -6,6 +6,7 @@ mod generate;
 mod git;
 mod identity;
 mod import;
+mod lineup;
 mod lock_file;
 mod package;
 mod paths;

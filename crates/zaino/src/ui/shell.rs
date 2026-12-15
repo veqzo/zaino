@@ -1,5 +1,6 @@
 //! Root GPUI window shell (`DESIGN.md` §3, §15.1).
 
+mod lineups;
 mod packages;
 mod quit;
 mod workspaces;
@@ -46,6 +47,7 @@ pub struct ZainoShell {
     fonts: FontFamilies,
     state: ShellState,
     workspace_shell: workspaces::WorkspaceShell,
+    lineups: lineups::Lineups,
     connection: ConnectionState,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
@@ -134,6 +136,7 @@ impl ZainoShell {
                 ..ShellState::default()
             },
             workspace_shell: workspaces::WorkspaceShell::default(),
+            lineups: lineups::Lineups::default(),
             connection: ConnectionState::Connecting,
             client: None,
             managed_daemon: None,
@@ -228,6 +231,17 @@ impl ZainoShell {
         cx: &mut Context<Self>,
     ) {
         let sessions_supported = init.capabilities.sessions;
+        let lineup_daemons = if init.capabilities.lineups {
+            vec![(
+                init.machine
+                    .clone()
+                    .unwrap_or_else(|| "Local Daemon".into()),
+                client.clone(),
+            )]
+        } else {
+            Vec::new()
+        };
+        self.lineups.set_daemons(lineup_daemons);
         self.connection.mark_connected(init);
         self.client = Some(Arc::clone(&client));
         self.managed_daemon = process;
@@ -244,6 +258,9 @@ impl ZainoShell {
         }
         if self.state.route == NavRoute::SkillPackages {
             self.reload_skill_packages(cx);
+        }
+        if self.state.route == NavRoute::Lineups {
+            self.update_lineups(None, cx);
         }
         // `connect` takes ownership, so this consumes the last reference.
         self.settings_page
@@ -278,12 +295,31 @@ impl ZainoShell {
                             shell.refresh_sync_state(cx);
                             if was_connected && shell.connection.is_offline() {
                                 shell.client = None;
+                                shell.lineups.set_daemons(Vec::new());
                                 shell.workspace_shell.watch = None;
                                 if shell.restart_pending {
                                     shell.restart_pending = false;
                                     shell.retry_daemon(cx);
                                 } else {
                                     shell.retry_focus_pending = true;
+                                }
+                            }
+                            if shell.connection.is_connected()
+                                && shell.state.route == NavRoute::Lineups
+                            {
+                                match &notification {
+                                    DaemonNotification::LineupChanged => {
+                                        shell.update_lineups(None, cx);
+                                    }
+                                    DaemonNotification::ConfigChanged(changed)
+                                        if changed.paths.is_empty()
+                                            || changed.paths.iter().any(|path| {
+                                                path == "lineups" || path.starts_with("lineups/")
+                                            }) =>
+                                    {
+                                        shell.update_lineups(None, cx);
+                                    }
+                                    _ => {}
                                 }
                             }
                             cx.notify();
@@ -454,8 +490,12 @@ impl ZainoShell {
         } else {
             self.state.activate_sidebar_item(item);
         }
-        if item == SidebarItem::SkillPackages && self.connection.is_connected() {
-            self.reload_skill_packages(cx);
+        if self.connection.is_connected() {
+            match item {
+                SidebarItem::SkillPackages => self.reload_skill_packages(cx),
+                SidebarItem::Lineups => self.update_lineups(None, cx),
+                _ => {}
+            }
         }
         cx.notify();
     }
@@ -626,7 +666,7 @@ impl ZainoShell {
 
     fn render_main_panel(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
         now: Instant,
     ) -> gpui::Div {
@@ -686,7 +726,7 @@ impl ZainoShell {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
                 NavRoute::Settings => div().size_full().child(self.settings_page.clone()),
                 NavRoute::Workspace => self.render_workspace_content(cx),
-                NavRoute::Lineups => div().p(px(24.0)).child("Lineups"),
+                NavRoute::Lineups => self.render_lineups(window, cx, now),
                 NavRoute::SkillPackages => skill_packages::render_skill_packages_page(
                     &self.skill_packages,
                     &self.fonts,

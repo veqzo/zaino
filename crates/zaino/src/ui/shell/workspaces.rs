@@ -735,6 +735,7 @@ mod tests {
                 title: Some("Review changes".into()),
                 harness: zaino_protocol::HarnessKind::DEFAULT.as_str().to_owned(),
                 role: None,
+                model: None,
             })
             .await
             .unwrap()

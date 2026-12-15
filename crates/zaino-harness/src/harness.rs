@@ -136,6 +136,16 @@ impl Harness {
             .and_then(|slot| slot.login_var)
     }
 
+    /// Whether the login check also requires the native executable.
+    pub fn session_login_requires_program(self) -> bool {
+        self.adapter().session_login_requires_program
+    }
+
+    /// Returns the shared native login file, if the adapter uses one on this OS.
+    pub fn session_login_file(self, home: &Path) -> Option<PathBuf> {
+        (self.adapter().session_login_file)(home)
+    }
+
     /// Plans the native files for a private Session directory.
     pub fn plan_session_config(
         self,
@@ -246,8 +256,6 @@ pub struct NotSupportedYet;
 /// Phase 2 adapter slots that are pending implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Phase2Slots {
-    /// Login prerequisite check.
-    pub login_check: NotSupportedYet,
     /// Sessionless usage reader and refresh rule.
     pub usage_reader: NotSupportedYet,
     /// Interpretation of a native limit signal.
@@ -258,7 +266,6 @@ pub struct Phase2Slots {
 
 impl Phase2Slots {
     pub(crate) const NOT_SUPPORTED_YET: Self = Self {
-        login_check: NotSupportedYet,
         usage_reader: NotSupportedYet,
         limit_signal: NotSupportedYet,
         guards: NotSupportedYet,
@@ -294,5 +301,7 @@ pub(crate) struct Adapter {
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
     pub(crate) phase2: Phase2Slots,
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
+    pub(crate) session_login_requires_program: bool,
+    pub(crate) session_login_file: fn(&Path) -> Option<PathBuf>,
     pub(crate) session_config: Option<SessionConfigSlot>,
 }

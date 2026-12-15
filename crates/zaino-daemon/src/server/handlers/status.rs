@@ -62,6 +62,7 @@ pub(super) async fn handle_initialize(
             skill_packages: true,
             store_sync: true,
             sessions: true,
+            lineups: true,
             supported_harnesses: HarnessKind::ALL.to_vec(),
         },
     })

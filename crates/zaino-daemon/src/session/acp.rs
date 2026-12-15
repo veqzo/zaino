@@ -103,6 +103,32 @@ impl SelectionKind {
         })
     }
 
+    fn request(
+        self,
+        session_id: &str,
+        choice: String,
+        config_id: Option<&str>,
+    ) -> (&'static str, Value, SelectionUpdate) {
+        if let Some(config_id) = config_id {
+            return (
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id, "configId": config_id, "value": choice,
+                }),
+                SelectionUpdate::ConfigOptions(Value::Null),
+            );
+        }
+        let (method, key) = match self {
+            Self::Model => ("session/set_model", "modelId"),
+            Self::Mode => ("session/set_mode", "modeId"),
+        };
+        (
+            method,
+            json!({"sessionId": session_id, key: choice}),
+            SelectionUpdate::Current(self, choice),
+        )
+    }
+
     pub(crate) fn from_update(params: &Value) -> Option<(Self, &str)> {
         let update = params.get("update")?;
         match update.get("sessionUpdate")?.as_str()? {
@@ -455,12 +481,13 @@ impl AcpClient {
         &self,
         cwd: &Path,
         metadata: &Value,
+        model: Option<&str>,
     ) -> Result<(String, Value), AcpError> {
         let mut params = json!({"cwd": cwd.display().to_string(), "mcpServers": []});
         if !metadata.is_null() {
             params["_meta"] = metadata.clone();
         }
-        let result = self
+        let mut result = self
             .request("session/new", params, Some(ACP_HANDSHAKE_TIMEOUT))
             .await?;
         let id = result
@@ -471,7 +498,66 @@ impl AcpClient {
                 method: "session/new",
                 detail: "missing `sessionId` string".to_owned(),
             })?;
+        if let Some(model) = model {
+            self.select_initial_model(&id, &mut result, model).await?;
+        }
         Ok((id, result))
+    }
+
+    async fn select_initial_model(
+        &self,
+        id: &str,
+        setup: &mut Value,
+        model: &str,
+    ) -> Result<(), AcpError> {
+        let kind = SelectionKind::Model;
+        let (config_id, selection) = if setup["configOptions"].is_array() {
+            kind.config_option(&setup["configOptions"])
+                .map(|(id, selection)| (Some(id), selection))
+        } else {
+            kind.advertised(setup).map(|selection| (None, selection))
+        }
+        .ok_or_else(|| AcpError::InvalidResponse {
+            method: "session/new",
+            detail: format!("Harness did not advertise model `{model}`"),
+        })?;
+        if selection.current_id == model {
+            return Ok(());
+        }
+        if !selection.available.iter().any(|option| option.id == model) {
+            return Err(AcpError::InvalidResponse {
+                method: "session/new",
+                detail: format!("Harness did not advertise model `{model}`"),
+            });
+        }
+        // Keep the acknowledgement ordered after earlier startup updates.
+        // The Session pump will apply it once the record is published.
+        let (method, params, update) = kind.request(id, model.to_owned(), config_id.as_deref());
+        let (applied, _) = oneshot::channel();
+        let mut reply = self
+            .request_with_selection(
+                method,
+                params,
+                Some(ACP_HANDSHAKE_TIMEOUT),
+                Some(SelectionChange { update, applied }),
+            )
+            .await?;
+        if config_id.is_some() {
+            let options = reply["configOptions"].take();
+            if kind
+                .config_option(&options)
+                .is_none_or(|(_, selected)| selected.current_id != model)
+            {
+                return Err(AcpError::InvalidResponse {
+                    method,
+                    detail: format!("Harness did not select model `{model}`"),
+                });
+            }
+            setup["configOptions"] = options;
+        } else {
+            setup["models"]["currentModelId"] = json!(model);
+        }
+        Ok(())
     }
 
     /// Resumes an existing ACP session via `session/load`.
@@ -500,22 +586,7 @@ impl AcpClient {
         id: String,
         config_id: Option<String>,
     ) -> Result<SessionDto, AcpError> {
-        let (method, key) = match kind {
-            SelectionKind::Model => ("session/set_model", "modelId"),
-            SelectionKind::Mode => ("session/set_mode", "modeId"),
-        };
-        let mut params = json!({"sessionId": agent_session_id});
-        let (method, update) = if let Some(config_id) = config_id {
-            params["configId"] = json!(config_id);
-            params["value"] = json!(id);
-            (
-                "session/set_config_option",
-                SelectionUpdate::ConfigOptions(Value::Null),
-            )
-        } else {
-            params[key] = json!(id);
-            (method, SelectionUpdate::Current(kind, id))
-        };
+        let (method, params, update) = kind.request(agent_session_id, id, config_id.as_deref());
         let (applied, committed) = oneshot::channel();
         self.request_with_selection(
             method,

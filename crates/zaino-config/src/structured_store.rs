@@ -182,6 +182,13 @@ pub fn load_store(root: &StoreRoot) -> Result<StoreSnapshot, StoreLoadError> {
     })
 }
 
+/// Loads only the Store Lineup definitions, in filename order.
+pub fn load_lineups(root: &StoreRoot) -> Result<Vec<LineupEntry>, StoreLoadError> {
+    let root = root.as_path();
+    ensure_store_root_exists(root)?;
+    load_toml_dir(root, "lineups", lineups::parse_lineup_entry)
+}
+
 /// Loads and validates `mcp/*.toml`, `policies/*.toml`, `hooks/*.toml`, `hooks/scripts/`, and `settings.toml`.
 pub fn load_structured_store(root: &StoreRoot) -> Result<StructuredStore, StoreLoadError> {
     let root_path = root.as_path();

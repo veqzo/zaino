@@ -604,6 +604,12 @@ fn session_launch(dir: &Path) -> std::io::Result<crate::SessionConfigLaunch> {
     })
 }
 
+fn session_login_file(home: &Path) -> Option<PathBuf> {
+    cfg!(target_os = "linux").then(|| home.join(".gemini").join(SESSION_LOGIN_FILE))
+}
+
+const SESSION_LOGIN_FILE: &str = "antigravity-cli/antigravity-oauth-token";
+
 fn session_plan(
     ctx: &GenerationContext<'_>,
     dir: &Path,
@@ -651,15 +657,13 @@ fn session_plan(
     }
 
     // Linux uses a file login. Windows and macOS use the native keyring.
-    let credential_links = if cfg!(target_os = "linux") {
-        let token = Path::new("antigravity-cli/antigravity-oauth-token");
-        vec![crate::CredentialLink {
-            source: ctx.home_dir.join(".gemini").join(token),
-            destination: dir.join(token),
-        }]
-    } else {
-        Vec::new()
-    };
+    let credential_links = session_login_file(ctx.home_dir)
+        .map(|source| crate::CredentialLink {
+            source,
+            destination: dir.join(SESSION_LOGIN_FILE),
+        })
+        .into_iter()
+        .collect();
     Ok(crate::SessionConfigFiles {
         files,
         hook_scripts: generation.hook_scripts,
@@ -790,6 +794,8 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     },
     carry_over_hooks: None,
     acp_launch_spec,
+    session_login_requires_program: true,
+    session_login_file,
     session_config: Some(crate::harness::SessionConfigSlot {
         login_var: None,
         launch: session_launch,

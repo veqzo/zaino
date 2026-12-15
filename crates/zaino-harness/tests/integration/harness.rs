@@ -35,7 +35,6 @@ fn phase_one_adapters_report_each_pending_session_slot() {
         assert_eq!(
             harness.phase2(),
             Phase2Slots {
-                login_check: NotSupportedYet,
                 usage_reader: NotSupportedYet,
                 limit_signal: NotSupportedYet,
                 guards: NotSupportedYet,

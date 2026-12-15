@@ -100,7 +100,11 @@ fn config_options(current: &str) -> Value {
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     record_launch()?;
 
-    let scenario = std::env::var("ZAINO_FAKE_ACP_SCENARIO").unwrap_or_else(|_| "echo".to_owned());
+    let scenario = std::env::args()
+        .skip_while(|arg| arg != "--scenario")
+        .nth(1)
+        .or_else(|| std::env::var("ZAINO_FAKE_ACP_SCENARIO").ok())
+        .unwrap_or_else(|| "echo".to_owned());
     let (tx, rx) = mpsc::channel::<Option<Value>>();
 
     std::thread::spawn(move || {

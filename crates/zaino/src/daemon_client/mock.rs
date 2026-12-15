@@ -17,7 +17,8 @@ use zaino_protocol::{
     SessionArchiveResult, SessionCancelParams, SessionCancelResult, SessionCreateParams,
     SessionCreateResult, SessionDto, SessionGetParams, SessionGetResult, SessionListParams,
     SessionListResult, SessionPermissionParams, SessionPermissionResult, SessionPromptParams,
-    SessionPromptResult, SessionStateKind, SessionSubscribeParams, SessionSubscribeResult,
+    SessionPromptResult, SessionSetModeParams, SessionSetModeResult, SessionSetModelParams,
+    SessionSetModelResult, SessionStateKind, SessionSubscribeParams, SessionSubscribeResult,
     SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SyncRunResult, SyncStatusResult,
     WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
@@ -563,6 +564,14 @@ impl MockDaemonClient {
     }
 }
 
+fn selection_not_advertised(kind: &str) -> DaemonClientError {
+    DaemonClientError::Rpc {
+        code: DOMAIN_ERROR,
+        message: format!("Harness did not advertise the requested {kind}"),
+        data: None,
+    }
+}
+
 impl DaemonClient for MockDaemonClient {
     fn initialize(&self) -> ClientFuture<'_, InitializeResult> {
         Box::pin(async move {
@@ -1030,6 +1039,8 @@ impl DaemonClient for MockDaemonClient {
                 })?;
             let id = format!("sess-{}", guard.len() + 1);
             let session = SessionDto {
+                model: None,
+                mode: None,
                 id,
                 workspace_id: params.workspace_id,
                 harness: params.harness,
@@ -1137,6 +1148,20 @@ impl DaemonClient for MockDaemonClient {
                 session: session.clone(),
             })
         })
+    }
+
+    fn session_set_model(
+        &self,
+        _params: SessionSetModelParams,
+    ) -> ClientFuture<'_, SessionSetModelResult> {
+        Box::pin(async { Err(selection_not_advertised("model")) })
+    }
+
+    fn session_set_mode(
+        &self,
+        _params: SessionSetModeParams,
+    ) -> ClientFuture<'_, SessionSetModeResult> {
+        Box::pin(async { Err(selection_not_advertised("mode")) })
     }
 
     fn session_permission(

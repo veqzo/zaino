@@ -32,19 +32,21 @@ use zaino_protocol::{
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
     METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
-    METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
-    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SESSION_EVENT,
-    NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
-    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
-    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    ProtocolVersion, RequestId, SessionArchiveParams, SessionArchiveResult, SessionCancelParams,
-    SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionEventEnvelope,
-    SessionGetParams, SessionGetResult, SessionListParams, SessionListResult,
-    SessionPermissionParams, SessionPermissionResult, SessionPromptParams, SessionPromptResult,
-    SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
-    SyncRunResult, SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams,
-    WorkspaceAddResult, WorkspaceListResult,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL,
+    METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN,
+    METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_CONFIG_CHANGED,
+    NOTIFY_PACKAGES_CHANGED, NOTIFY_SESSION_EVENT, NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams,
+    PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
+    PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams,
+    PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, RequestId,
+    SessionArchiveParams, SessionArchiveResult, SessionCancelParams, SessionCancelResult,
+    SessionCreateParams, SessionCreateResult, SessionEventEnvelope, SessionGetParams,
+    SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
+    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionSetModeParams,
+    SessionSetModeResult, SessionSetModelParams, SessionSetModelResult, SessionSubscribeParams,
+    SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams, SyncRunResult,
+    SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceListResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -433,6 +435,20 @@ impl DaemonClient for WsDaemonClient {
 
     fn session_cancel(&self, params: SessionCancelParams) -> ClientFuture<'_, SessionCancelResult> {
         Box::pin(async move { self.call(METHOD_SESSION_CANCEL, Some(&params)).await })
+    }
+
+    fn session_set_model(
+        &self,
+        params: SessionSetModelParams,
+    ) -> ClientFuture<'_, SessionSetModelResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_SET_MODEL, Some(&params)).await })
+    }
+
+    fn session_set_mode(
+        &self,
+        params: SessionSetModeParams,
+    ) -> ClientFuture<'_, SessionSetModeResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_SET_MODE, Some(&params)).await })
     }
 
     fn session_permission(

@@ -86,6 +86,17 @@ fn extract_prompt_text(params: Option<&Value>) -> String {
         .to_owned()
 }
 
+fn config_options(current: &str) -> Value {
+    json!([{
+        "id": "agent-model", "category": "model", "type": "select",
+        "name": "Model", "currentValue": current,
+        "options": [
+            {"value": "fast", "name": "Fast"},
+            {"value": "deep", "name": "Deep"}
+        ]
+    }])
+}
+
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     record_launch()?;
 
@@ -143,16 +154,70 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             "session/new" => {
                 if let Some(req_id) = id {
+                    let mut result = json!({"sessionId": session_id});
+                    if scenario == "config_options" {
+                        result["configOptions"] = config_options("fast");
+                    }
+                    if scenario == "model_mode" {
+                        result["models"] = json!({
+                            "currentModelId": "fast",
+                            "availableModels": [
+                                {"modelId": "fast", "name": "Fast"},
+                                {"modelId": "deep", "name": "Deep"},
+                                {"modelId": "unavailable", "name": "Unavailable"}
+                            ]
+                        });
+                        result["modes"] = json!({
+                            "currentModeId": "default",
+                            "availableModes": [
+                                {"id": "default", "name": "Default"},
+                                {"id": "plan", "name": "Plan"}
+                            ]
+                        });
+                    }
                     send_json(
                         &mut stdout,
                         &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "sessionId": session_id
-                            }
+                            "jsonrpc": "2.0", "id": req_id, "result": result
                         }),
                     )?;
+                }
+            }
+            "session/set_model" | "session/set_mode" if scenario == "model_mode" => {
+                if let Some(req_id) = id {
+                    let accepted = params.is_some_and(|params| {
+                        params["sessionId"] == session_id
+                            && match method {
+                                "session/set_model" => {
+                                    matches!(params["modelId"].as_str(), Some("fast" | "deep"))
+                                }
+                                _ => matches!(params["modeId"].as_str(), Some("default" | "plan")),
+                            }
+                    });
+                    let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
+                    if accepted {
+                        reply["result"] = json!({});
+                    } else {
+                        reply["error"] =
+                            json!({"code": -32602, "message": "selection rejected by fake agent"});
+                    }
+                    send_json(&mut stdout, &reply)?;
+                }
+            }
+            "session/set_config_option" if scenario == "config_options" => {
+                if let Some(req_id) = id {
+                    let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
+                    if params.is_some_and(|p| {
+                        p["sessionId"] == session_id
+                            && p["configId"] == "agent-model"
+                            && p["value"] == "deep"
+                    }) {
+                        reply["result"] = json!({"configOptions": config_options("deep")});
+                    } else {
+                        reply["error"] =
+                            json!({"code": -32602, "message": "invalid config option"});
+                    }
+                    send_json(&mut stdout, &reply)?;
                 }
             }
             "session/load" => {

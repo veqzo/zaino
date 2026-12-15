@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionStateKind};
+use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind};
 
 /// Persisted metadata for a single Session stored under `<data_dir>/sessions/<id>/meta.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +105,26 @@ impl SessionDiskStore {
             } else {
                 Vec::new()
             };
+
+            // Recover a selection event written before its metadata snapshot.
+            for event in events
+                .iter()
+                .rev()
+                .take_while(|event| event.seq > meta.dto.latest_seq)
+            {
+                if let SessionEventKind::ModelModeChanged { model, mode } = &event.event {
+                    meta.dto.model.clone_from(model);
+                    meta.dto.mode.clone_from(mode);
+                    break;
+                }
+            }
+            // The current selection is historical until a live Harness advertises choices.
+            for selection in [&mut meta.dto.model, &mut meta.dto.mode]
+                .into_iter()
+                .flatten()
+            {
+                selection.available.clear();
+            }
 
             if let Some(last) = events.last() {
                 meta.dto.latest_seq = last.seq;

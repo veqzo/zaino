@@ -190,6 +190,14 @@ impl Workspaces {
         self.snapshot.sessions.get(id)
     }
 
+    pub(crate) fn refresh_session(&mut self, session: SessionDto) {
+        if let Some(current) = self.snapshot.sessions.get_mut(&session.id)
+            && current.latest_seq <= session.latest_seq
+        {
+            *current = session;
+        }
+    }
+
     pub(crate) fn current(&self) -> Option<&str> {
         self.layout.current.as_deref()
     }

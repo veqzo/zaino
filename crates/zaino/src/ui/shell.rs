@@ -685,7 +685,7 @@ impl ZainoShell {
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
                 NavRoute::Settings => div().size_full().child(self.settings_page.clone()),
-                NavRoute::Workspace => self.render_workspace_content(),
+                NavRoute::Workspace => self.render_workspace_content(cx),
                 NavRoute::Lineups => div().p(px(24.0)).child("Lineups"),
                 NavRoute::SkillPackages => skill_packages::render_skill_packages_page(
                     &self.skill_packages,

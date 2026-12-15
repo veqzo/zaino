@@ -19,7 +19,7 @@ const SESSION_SETTINGS: &str = "session-settings.json";
 
 pub(super) const CONFIG_SLOT: SessionConfigSlot = SessionConfigSlot {
     login_var: Some(LOGIN_VAR),
-    launch: launch_session,
+    launch: |root| Ok(launch_session(root)),
     plan: plan_session,
 };
 
@@ -106,6 +106,7 @@ fn plan_session(
             .map(|(path, contents)| SessionConfigFile { path, contents })
             .collect(),
         hook_scripts: plan.hook_scripts,
+        credential_links: Vec::new(),
     })
 }
 

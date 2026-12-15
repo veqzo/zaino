@@ -93,10 +93,11 @@ pub(super) async fn handle_session_archive(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionArchiveParams = parse_required_params(params)?;
-    let session = state
-        .sessions
-        .archive(&parsed.session_id)
+    let sessions = state.sessions.clone();
+    // Archive owns the stopped process and config cleanup once the request starts.
+    let session = tokio::spawn(async move { sessions.archive(&parsed.session_id).await })
         .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     to_json(&SessionArchiveResult { session })
 }

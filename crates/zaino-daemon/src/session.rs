@@ -280,6 +280,7 @@ impl SessionManager {
             archiving: false,
             store: self.store.clone(),
         };
+        let mut sessions = self.sessions.write().await;
         record_and_emit(
             &mut record,
             &self.notifications,
@@ -295,10 +296,8 @@ impl SessionManager {
             record: Mutex::new(record),
             lifecycle: Mutex::new(()),
         });
-        self.sessions
-            .write()
-            .await
-            .insert(session_id.clone(), Arc::clone(&entry));
+        sessions.insert(session_id.clone(), Arc::clone(&entry));
+        drop(sessions);
 
         self.spawn_incoming_pump(session_id, entry, acp, in_rx);
         launch.keep_config();
@@ -726,6 +725,7 @@ impl SessionManager {
         let entries: Vec<Arc<SessionEntry>> =
             self.sessions.read().await.values().cloned().collect();
         for entry in entries {
+            let _lifecycle = entry.lifecycle.lock().await;
             let acp = {
                 let mut guard = entry.record.lock().await;
                 guard.archiving = true;

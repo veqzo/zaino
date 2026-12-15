@@ -5,7 +5,7 @@ Zaino keeps Agent config in its own format and assembles it for each session by 
 | Harness | Session config dir | Login |
 |---|---|---|
 | Claude Code | `CLAUDE_CONFIG_DIR`, plus `claudeMdExcludes` for the home `.claude/` through `--settings` | `CLAUDE_CODE_OAUTH_TOKEN` |
-| agy | `agy acp --gemini-dir` | Windows: OS keyring, shared by all dirs; the Daemon does nothing. Headless Linux: token file `<home>/.gemini/antigravity-cli/antigravity-oauth-token`; the Daemon links it into each session dir |
+| agy | `agy acp --gemini-dir` | Windows and macOS: OS keyring, shared by all dirs; the Daemon does nothing. Headless Linux: token file `<home>/.gemini/antigravity-cli/antigravity-oauth-token`; the Daemon links it into each session dir |
 | Codex | **Exception**: shared `~/.codex`, session config through `codex-acp` `-c` overrides | main `~/.codex` |
 
 Codex cannot keep the subscription login in a second `CODEX_HOME`, and `codex-acp` cannot skip the user-level `AGENTS.md`, `AGENTS.override.md` or `rules/*.rules`. So the Daemon owns these files and writes into them only the part of the Agent config that every Role shares. The Role-specific part goes to a session-level path. Skills, single MCP servers and history writes are switched off by `-c`. When the user sets an `OPENAI_API_KEY`, the Daemon gives each Codex session its own `CODEX_HOME` and isolates it fully, without the subscription.
@@ -23,3 +23,4 @@ Codex cannot keep the subscription login in a second `CODEX_HOME`, and `codex-ac
 - For Codex, the Effective config view marks the shared part as "always loaded".
 - Codex comes after Phase 2. Phase 1 and Phase 2 cover Claude Code and agy (#10, #19). The Codex design above applies when Codex joins.
 - agy on headless Linux: an empty `--gemini-dir` fails at `session/new`. A linked token file works (#37). A token refresh through the link and two Sessions that refresh at the same time are not tested yet.
+- agy 1.5.30 on Debian 12: the Daemon started a Session through ACP with the Linux token link and private `config/AGENTS.md`. The agent answered with the verification word from the Role instructions. Archiving removed the private directory (#152). The macOS Keychain check is tracked in #173.

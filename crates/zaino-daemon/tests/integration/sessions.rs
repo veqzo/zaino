@@ -362,6 +362,210 @@ where
     }
 }
 
+async fn agy_fixture(program: &str) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
+    let harness = SessionTestHarness::start().await?;
+    let home = harness.tmp.path();
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    let program = toml::Value::String(program.to_owned());
+    std::fs::write(
+        settings,
+        format!(
+            "{existing}\n[programs.agy]\ncommand = {program}\nargs = [\"--record-launch\", \"launch-record.json\"]\n"
+        ),
+    )?;
+    let harness = harness.restart().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    let params = json!({
+        "workspace_id": added["result"]["workspace"]["id"],
+        "harness": "agy",
+        "title": "Build"
+    });
+    Ok((harness, ws, params))
+}
+
+fn agy_test_login(home: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let token = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(token.parent().context("token parent")?)?;
+    std::fs::write(&token, b"synthetic fixture")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(token)
+}
+
+#[tokio::test]
+async fn agy_session_isolates_role_config_and_removes_it_on_archive() -> anyhow::Result<()> {
+    let (harness, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    let store = home.join(".zaino");
+    std::fs::create_dir_all(store.join("roles"))?;
+    std::fs::create_dir_all(store.join("rules"))?;
+    std::fs::write(
+        store.join("roles/build.toml"),
+        "name = 'Build'\ninstructions = 'Build instructions.'\n",
+    )?;
+    std::fs::write(
+        store.join("rules/base.md"),
+        "---\nroot: true\nroles: [build]\n---\nShared rule.\n",
+    )?;
+    std::fs::write(
+        store.join("rules/other.md"),
+        "---\nroles: [review]\n---\nReview rule.\n",
+    )?;
+    let token = agy_test_login(home)?;
+    params["role"] = json!("build");
+    let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created["error"].is_null(), "create failed: {created}");
+    let launch: Value =
+        serde_json::from_slice(&std::fs::read(home.join("repo/launch-record.json"))?)?;
+    let argv = launch["argv"].as_array().context("recorded arguments")?;
+    assert_eq!(argv.len(), 6);
+    assert_eq!(
+        &argv[1..5],
+        &[
+            json!("--record-launch"),
+            json!("launch-record.json"),
+            json!("acp"),
+            json!("--gemini-dir")
+        ]
+    );
+    let dir = Path::new(argv[5].as_str().context("Session config dir")?);
+    let rule = dir.join("config/AGENTS.md");
+    let instructions = std::fs::read_to_string(&rule)?;
+    assert!(instructions.contains("Shared rule."));
+    assert!(instructions.contains("Build instructions."));
+    assert!(!dir.join("config/rules/other.md").exists());
+    let link = dir.join("antigravity-cli/antigravity-oauth-token");
+    #[cfg(target_os = "linux")]
+    assert_eq!(std::fs::read_link(link)?, token);
+    #[cfg(not(target_os = "linux"))]
+    assert!(!link.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(dir)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(rule)?.permissions().mode() & 0o777, 0o600);
+    }
+
+    let id = &created["result"]["session"]["id"];
+    // Model an existing Session from before both Harnesses shared a config layout.
+    let old_root = home.join("data/session-configs");
+    std::fs::create_dir(&old_root)?;
+    let legacy_dir = old_root.join(id.as_str().context("Session ID")?);
+    std::fs::rename(dir, &legacy_dir)?;
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "resumed"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "resume failed: {prompt}");
+    wait_for_event(&mut ws, |event| {
+        event["event"]["kind"] == "agent_message_chunk" && event["event"]["text"] == "echo:resumed"
+    })
+    .await?;
+    let resumed: Value = serde_json::from_slice(&std::fs::read(
+        harness.tmp.path().join("repo/launch-record.json"),
+    )?)?;
+    let resumed = resumed["argv"].as_array().context("resumed arguments")?;
+    assert_eq!(&resumed[..5], &argv[..5]);
+    assert_eq!(resumed[5], json!(legacy_dir));
+    let archived = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(archived["result"]["session"]["archived"], true);
+    assert!(!legacy_dir.exists());
+    assert_eq!(std::fs::read(token)?, b"synthetic fixture");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn agy_session_refuses_missing_linux_login_without_leaving_config() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let error = reply["error"]["message"]
+        .as_str()
+        .context("expected a launch error")?;
+    assert!(error.contains("antigravity-oauth-token"), "{error}");
+    assert!(!harness.tmp.path().join("repo/launch-record.json").exists());
+    assert!(
+        !harness
+            .tmp
+            .path()
+            .join("data/sessions/sess-1/config")
+            .exists()
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_session_spawn_failure_removes_config_and_preserves_login() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture("./nonexistent-acp-program").await?;
+    let token = agy_test_login(harness.tmp.path())?;
+    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let error = reply["error"]["message"]
+        .as_str()
+        .context("expected a spawn error")?;
+    assert!(error.contains("nonexistent-acp-program"), "{error}");
+    assert!(
+        !harness
+            .tmp
+            .path()
+            .join("data/sessions/sess-1/config")
+            .exists()
+    );
+    assert_eq!(std::fs::read(token)?, b"synthetic fixture");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_session_refuses_unapproved_commands_before_launch() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    let _token = agy_test_login(home)?;
+    let mcp_path = home.join(".zaino/mcp/example.toml");
+    std::fs::create_dir_all(mcp_path.parent().context("MCP parent")?)?;
+    let original = "command = 'fixture-command'\nharnesses = ['agy']\n";
+    std::fs::write(&mcp_path, original)?;
+
+    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let error = reply["error"]["message"]
+        .as_str()
+        .context("expected an approval error")?;
+    assert!(error.contains("Machine approval"), "{error}");
+    assert!(error.contains("mcp/example.toml"), "{error}");
+    assert!(!home.join("repo/launch-record.json").exists());
+    assert_eq!(std::fs::read_to_string(mcp_path)?, original);
+    assert!(!home.join("data/sessions/sess-1/config").exists());
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn claude_session_reports_missing_login_before_launch() -> anyhow::Result<()> {
     if rerun_without_claude_login("sessions::claude_session_reports_missing_login_before_launch")? {

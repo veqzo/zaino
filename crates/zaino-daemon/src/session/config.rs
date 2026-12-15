@@ -62,10 +62,16 @@ pub(super) fn prepare(
         secrets: None,
         new_dir: None,
     };
+    let root = existing_config_dir(paths, root, resume)?;
     if let Some(harness) = adapter.config_harness()
-        && let Some(native_launch) = harness.session_config_launch(root)
+        && let Some(native_launch) =
+            harness.session_config_launch(&std::path::absolute(root.as_ref())?)?
     {
-        let (secrets, _) = load_secrets(paths)?;
+        let root = root.as_ref();
+        let (secrets, warnings) = load_secrets(paths)?;
+        for warning in warnings {
+            tracing::warn!("{warning}");
+        }
         let login = harness
             .session_login_var()
             .map(|name| {
@@ -125,6 +131,9 @@ pub(super) fn prepare(
                 .context("missing Session config plan")?;
             create_config_dir(root)?;
             launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
+            for link in files.credential_links {
+                install_link(root, &link)?;
+            }
             if let Some(scripts) = files.hook_scripts {
                 for (path, contents) in scripts.into_approved_files() {
                     install_hook_script(paths, &path, &contents).with_context(|| {
@@ -169,6 +178,65 @@ pub(super) fn prepare(
         );
     }
     Ok(launch)
+}
+
+// Sessions created before the shared layout keep their original native data directory.
+fn existing_config_dir<'a>(
+    paths: &DaemonPaths,
+    root: &'a Path,
+    resume: bool,
+) -> std::io::Result<std::borrow::Cow<'a, Path>> {
+    if resume
+        && std::fs::symlink_metadata(root).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+    {
+        let id = root
+            .parent()
+            .and_then(Path::file_name)
+            .ok_or_else(|| std::io::Error::other("missing Session ID"))?;
+        let previous = paths.data_dir().join("session-configs").join(id);
+        match std::fs::symlink_metadata(&previous) {
+            Ok(_) => return Ok(std::borrow::Cow::Owned(previous)),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(std::borrow::Cow::Borrowed(root))
+}
+
+fn install_link(root: &Path, link: &zaino_harness::CredentialLink) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let source = &link.source;
+        let meta = std::fs::metadata(source)
+            .with_context(|| format!("cannot access native login file `{}`", source.display()))?;
+        let shared = meta.permissions().mode() & 0o077 != 0;
+        ensure!(
+            meta.is_file() && !shared,
+            "native login file `{}` must be a regular file with user-only permissions",
+            source.display()
+        );
+        let relative = link.destination.strip_prefix(root)?;
+        ensure!(
+            relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_))),
+            "invalid Session credential link path"
+        );
+        create_private_dir_all(
+            link.destination
+                .parent()
+                .context("missing credential link parent")?,
+        )?;
+        symlink(std::path::absolute(source)?, &link.destination)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, link);
+        anyhow::bail!("native credential links are unsupported on this platform")
+    }
 }
 
 fn validate_location(paths: &DaemonPaths, root: &Path) -> anyhow::Result<()> {
@@ -219,6 +287,8 @@ fn create_config_dir(path: &Path) -> std::io::Result<()> {
 }
 
 pub(super) fn archive(paths: &DaemonPaths, root: &Path) -> anyhow::Result<()> {
+    let root = existing_config_dir(paths, root, true)?;
+    let root = root.as_ref();
     if std::fs::symlink_metadata(root).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
         return Ok(());
     }

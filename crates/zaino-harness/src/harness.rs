@@ -117,11 +117,15 @@ impl Harness {
     }
 
     /// Returns launch overrides for a private Session directory, when supported.
-    pub fn session_config_launch(self, root: &Path) -> Option<SessionConfigLaunch> {
+    pub fn session_config_launch(
+        self,
+        root: &Path,
+    ) -> std::io::Result<Option<SessionConfigLaunch>> {
         self.adapter()
             .session_config
             .as_ref()
             .map(|slot| (slot.launch)(root))
+            .transpose()
     }
 
     /// Returns the required login variable, if any.
@@ -167,8 +171,18 @@ pub struct SessionConfigFile {
 pub struct SessionConfigFiles {
     /// Files owned by the Session.
     pub files: Vec<SessionConfigFile>,
+    /// Native credential files shared by link with the main installation.
+    pub credential_links: Vec<CredentialLink>,
     /// Content-addressed hook scripts shared with Machine generation.
     pub hook_scripts: Option<crate::HookScriptSnapshot>,
+}
+
+/// A credential link to install without copying or changing the native login file.
+pub struct CredentialLink {
+    /// Existing file used by the main installation.
+    pub source: PathBuf,
+    /// Link destination inside the Session directory.
+    pub destination: PathBuf,
 }
 
 /// Failure to plan native files for a Session.
@@ -180,6 +194,14 @@ pub enum SessionConfigError {
     /// A selected entry references an unavailable secret.
     #[error(transparent)]
     Entry(#[from] crate::EntryGenerationError),
+    /// The selected Agent config includes an unapproved command.
+    #[error(
+        "Session config needs Machine approval for {0}. Run generate to review these commands."
+    )]
+    Unapproved(String),
+    /// The selected native JSON sections could not be rendered.
+    #[error(transparent)]
+    Json(#[from] crate::JsonMergeError),
 }
 
 type PlanSession = fn(
@@ -190,7 +212,7 @@ type PlanSession = fn(
 
 pub(crate) struct SessionConfigSlot {
     pub(crate) login_var: Option<&'static str>,
-    pub(crate) launch: fn(&Path) -> SessionConfigLaunch,
+    pub(crate) launch: fn(&Path) -> std::io::Result<SessionConfigLaunch>,
     pub(crate) plan: PlanSession,
 }
 

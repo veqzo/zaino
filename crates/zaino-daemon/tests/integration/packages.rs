@@ -96,6 +96,10 @@ impl BareRepoFixture {
 
     fn commit_and_push(&self, message: &str) -> String {
         run_git_ok(&self.work_dir, &["add", "-A"]);
+        self.commit_index_and_push(message)
+    }
+
+    fn commit_index_and_push(&self, message: &str) -> String {
         run_git_ok(&self.work_dir, &["commit", "-m", message]);
         run_git_ok(&self.work_dir, &["push", "-u", "origin", "main"]);
         run_git_ok(&self.work_dir, &["rev-parse", "HEAD"])
@@ -193,6 +197,8 @@ fn package_add_vendors_selected_skills_copies_licenses_updates_notices_and_cache
     // Pristine upstream cache lives outside ~/.zaino.
     let cache_dir = home.path().join("data/cache/packages/acme-skills");
     assert!(cache_dir.join(".git").is_dir());
+    assert!(!cache_dir.join("skills").exists());
+    assert!(!cache_dir.join("LICENSE").exists());
     assert!(!cache_dir.starts_with(&store));
 
     // No local patches on initial add (even though root LICENSE was copied into skill dir).
@@ -1522,6 +1528,76 @@ fn git_mktree(bare_dir: &Path, entries: &str) -> String {
 }
 
 #[test]
+fn package_update_refuses_windows_path_aliases_without_touching_store() {
+    let home = TempDir::new().expect("create home dir");
+    init_daemon(&home);
+    let fixture = BareRepoFixture::new("windows-path-pack");
+    fixture.write_file(
+        "SKILL.md",
+        "---\nname: windows-path-pack\n---\n\noriginal\n",
+    );
+    fixture.write_file("COM0.txt", "ordinary file\n");
+    let original = fixture.commit_and_push("original");
+    let repo = fixture.repo_arg();
+    let add = daemon_cmd(&home)
+        .args(["package", "add", &repo])
+        .output()
+        .expect("package add");
+    assert!(add.status.success(), "{}", stderr_text(&add));
+
+    let store = home.path().join(".zaino");
+    let manifest = store.join("packages/windows-path-pack.toml");
+    let skill = store.join("skills/windows-path-pack/SKILL.md");
+    let ordinary_file = store.join("skills/windows-path-pack/COM0.txt");
+    assert_eq!(
+        fs::read(&ordinary_file).expect("ordinary file"),
+        b"ordinary file\n"
+    );
+    let original_manifest = fs::read(&manifest).expect("manifest");
+    let original_skill = fs::read(&skill).expect("skill");
+    let blob = run_git_ok(&fixture.bare_dir, &["rev-parse", "HEAD:SKILL.md"]);
+    for bad_path in ["CON", "nul.txt", "AUX", "COM1.md", "LPT²", "name.", "name "] {
+        let tree = git_mktree(
+            &fixture.bare_dir,
+            &format!("100644 blob {blob}\tSKILL.md\n100644 blob {blob}\t{bad_path}\n\n"),
+        );
+        let commit = run_git_ok(
+            &fixture.bare_dir,
+            &["commit-tree", &tree, "-p", &original, "-m", "invalid path"],
+        );
+        run_git_ok(
+            &fixture.bare_dir,
+            &["update-ref", "refs/heads/main", &commit],
+        );
+        let update = daemon_cmd(&home)
+            .args(["package", "update", "windows-path-pack"])
+            .output()
+            .expect("package update");
+        assert!(!update.status.success(), "accepted {bad_path:?}");
+        assert!(
+            stderr_text(&update).contains("unsafe"),
+            "{}",
+            stderr_text(&update)
+        );
+        assert_eq!(
+            fs::read(&manifest).expect("manifest after refusal"),
+            original_manifest
+        );
+        assert_eq!(
+            fs::read(&skill).expect("skill after refusal"),
+            original_skill
+        );
+        assert_eq!(
+            fs::read(&ordinary_file).expect("ordinary file after refusal"),
+            b"ordinary file\n"
+        );
+    }
+
+    let cache = home.path().join("data/cache/packages/windows-path-pack");
+    assert!(!cache.join("SKILL.md").exists());
+}
+
+#[test]
 fn package_update_rejects_hostile_upstream_with_dotdot_and_dotgit_entries() {
     let home = TempDir::new().expect("create home dir");
     init_daemon(&home);
@@ -1612,23 +1688,42 @@ fn package_update_rejects_hostile_upstream_with_dotdot_and_dotgit_entries() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn package_add_and_update_skip_upstream_symlinks() {
+    const V1: &str = "---\nname: alpha\ndescription: Alpha\n---\n\nv1\n";
+    const V2: &str = "---\nname: alpha\ndescription: Alpha\n---\n\nv2\n";
+
     let home = TempDir::new().expect("create home dir");
     init_daemon(&home);
 
     let fixture = BareRepoFixture::new("symlink-upstream-pack");
-    fixture.write_file(
-        "skills/alpha/SKILL.md",
-        "---\nname: alpha\ndescription: Alpha\n---\n\nv1\n",
+    fixture.write_file(".gitattributes", "*.md text eol=crlf\n");
+    fixture.write_file("skills/alpha/SKILL.md", V1);
+    run_git_ok(&fixture.work_dir, &["config", "core.symlinks", "false"]);
+    run_git_ok(&fixture.work_dir, &["add", "-A"]);
+    let target = fixture.bare_dir.join("link-target.txt");
+    fs::write(&target, b"synthetic-target").expect("link target");
+    let link = run_git_ok(
+        &fixture.work_dir,
+        &[
+            "hash-object",
+            "-w",
+            "--no-filters",
+            &target.to_string_lossy(),
+        ],
     );
-    std::os::unix::fs::symlink(
-        "/etc/passwd",
-        fixture.work_dir.join("skills/alpha/leak.txt"),
-    )
-    .expect("create symlink in fixture");
-    fixture.commit_and_push("v1");
+    for path in ["skills/alpha/leak.txt", "skills/dummy/SKILL.md"] {
+        run_git_ok(
+            &fixture.work_dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{link},{path}"),
+            ],
+        );
+    }
+    fixture.commit_index_and_push("v1");
 
     let add_out = daemon_cmd(&home)
         .args(["package", "add", &fixture.repo_arg()])
@@ -1640,17 +1735,23 @@ fn package_add_and_update_skip_upstream_symlinks() {
         stderr_text(&add_out)
     );
     assert!(!home.path().join(".zaino/skills/alpha/leak.txt").exists());
+    assert!(!home.path().join(".zaino/skills/dummy").exists());
+    let skill = home.path().join(".zaino/skills/alpha/SKILL.md");
+    assert_eq!(fs::read(&skill).expect("vendored v1"), V1.as_bytes());
+    let cache = home
+        .path()
+        .join("data/cache/packages/symlink-upstream-pack");
+    let sentinel = cache.join("foreign.txt");
+    fs::write(&sentinel, b"cache-local fixture").expect("cache sentinel");
     assert!(
         stdout_text(&add_out).contains("Skipped symlink: alpha/leak.txt"),
         "stdout: {}",
         stdout_text(&add_out)
     );
 
-    fixture.write_file(
-        "skills/alpha/SKILL.md",
-        "---\nname: alpha\ndescription: Alpha\n---\n\nv2\n",
-    );
-    fixture.commit_and_push("v2");
+    fixture.write_file("skills/alpha/SKILL.md", V2);
+    run_git_ok(&fixture.work_dir, &["add", "--", "skills/alpha/SKILL.md"]);
+    fixture.commit_index_and_push("v2");
 
     let update_out = daemon_cmd(&home)
         .args(["package", "update", "symlink-upstream-pack"])
@@ -1662,6 +1763,12 @@ fn package_add_and_update_skip_upstream_symlinks() {
         stderr_text(&update_out)
     );
     assert!(!home.path().join(".zaino/skills/alpha/leak.txt").exists());
+    assert_eq!(fs::read(&skill).expect("vendored v2"), V2.as_bytes());
+    assert_eq!(
+        fs::read(&sentinel).expect("cache sentinel"),
+        b"cache-local fixture"
+    );
+    assert!(!cache.join("skills").exists());
     assert!(
         stdout_text(&update_out).contains("Skipped symlink: alpha/leak.txt"),
         "stdout: {}",

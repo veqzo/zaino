@@ -8,6 +8,7 @@ use zaino_daemon::{
     ENV_STORE_DIR,
 };
 
+mod approval;
 mod atomic_write;
 mod env_vars;
 mod links;

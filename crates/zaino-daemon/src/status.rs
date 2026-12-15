@@ -13,8 +13,9 @@ use zaino_config::{
     StateManifest, StoreLoadError, estimate_tokens, evaluate_conditionals, expand_str, load_store,
     parse_dotenv, sha256_hex,
 };
-use zaino_harness::Harness;
+use zaino_harness::{Harness, NativeTargetKind};
 
+use crate::generate::approval::ApprovedCommands;
 use crate::identity::{ResolvedMachineRole, RoleSource};
 use crate::paths::DaemonPaths;
 
@@ -263,13 +264,13 @@ pub fn evaluate_effective_config(
 
     let directory_issue = check_directory(request.dir);
     let manifest = load_optional_manifest(paths);
-    let mut cache = McpSchemaCache::load(paths);
-    let mut cache_dirty = false;
+    let (mut cache, mut cache_dirty) = McpSchemaCache::load(paths);
 
     let project_discovery = if directory_issue.is_none() {
         Some(discover_project_items(
             request.dir,
             paths.home_dir(),
+            paths.store_root().as_path(),
             request.harness,
             manifest.as_ref(),
             &mut cache,
@@ -441,42 +442,41 @@ pub fn evaluate_effective_config(
     }
 
     // 4. Active policy and hooks
-    let resolved_settings = store
-        .structured
-        .settings
-        .as_ref()
-        .map_or_default(|s| s.resolve_for_machine(machine));
-    let policy_id = role_entry
-        .and_then(|r| r.policy.as_deref())
-        .or(resolved_settings.default_policy.as_deref())
-        .unwrap_or("standard-dev");
-    let policy =
-        store
+    if native.settings.1 == NativeTargetKind::SettingsWithGuards {
+        let resolved_settings = store
             .structured
-            .resolve_policy(policy_id)
-            .ok_or_else(|| StatusError::UnknownPolicy {
+            .settings
+            .as_ref()
+            .map_or_default(|s| s.resolve_for_machine(machine));
+        let policy_id = role_entry
+            .and_then(|r| r.policy.as_deref())
+            .or(resolved_settings.default_policy.as_deref())
+            .unwrap_or("standard-dev");
+        let policy = store.structured.resolve_policy(policy_id).ok_or_else(|| {
+            StatusError::UnknownPolicy {
                 policy: policy_id.to_owned(),
-            })?;
-    let summary = format!(
-        "mode={:?} allow={:?} ask={:?} deny={:?}",
-        policy.mode, policy.allow, policy.ask, policy.deny
-    );
-    let store_path = policy
-        .store_path
-        .unwrap_or_else(|| format!("builtin:{policy_id}"));
-    let native_policy_path = &native.settings.0;
-    rows.push(EffectiveConfigRow {
-        name: format!("policy:{}", policy.id),
-        path: native_policy_path.display().to_string(),
-        category: ConfigCategory::Policy,
-        timing: LoadTiming::AtStart,
-        source: ItemSource::Zaino {
-            store_path,
-            drifted: false,
-            overridden_by_project: false,
-        },
-        tokens: TokenEstimate::Exact(estimate_tokens(&summary)),
-    });
+            }
+        })?;
+        let summary = format!(
+            "mode={:?} allow={:?} ask={:?} deny={:?}",
+            policy.mode, policy.allow, policy.ask, policy.deny
+        );
+        let store_path = policy
+            .store_path
+            .unwrap_or_else(|| format!("builtin:{policy_id}"));
+        rows.push(EffectiveConfigRow {
+            name: format!("policy:{}", policy.id),
+            path: native.settings.0.display().to_string(),
+            category: ConfigCategory::Policy,
+            timing: LoadTiming::AtStart,
+            source: ItemSource::Zaino {
+                store_path,
+                drifted: false,
+                overridden_by_project: false,
+            },
+            tokens: TokenEstimate::Exact(estimate_tokens(&summary)),
+        });
+    }
 
     for hook in &store.structured.hooks {
         if !hook.enabled {
@@ -508,6 +508,7 @@ pub fn evaluate_effective_config(
     }
 
     // 5. Store MCP servers
+    let approvals = ApprovedCommands::read(paths);
     for mcp in &store.structured.mcp_servers {
         if !mcp.enabled {
             continue;
@@ -526,7 +527,14 @@ pub fn evaluate_effective_config(
         }
         let overridden = project_mcp.contains(&mcp.name);
         let native_mcp_path = &native.mcp_config;
-        let tokens = match build_store_mcp_target(&mcp.config, &secrets) {
+        let target = match &approvals {
+            Ok(approved) if approved.contains_mcp(request.harness, mcp) => {
+                build_store_mcp_target(&mcp.config, &secrets)
+            }
+            Ok(_) => Err("Store MCP server pending approval on this Machine".to_owned()),
+            Err(error) => Err(format!("Store MCP approvals unavailable: {error}")),
+        };
+        let tokens = match target {
             Ok(target) => {
                 let cache_key = format!("store:{}:{}", request.harness.as_str(), mcp.name);
                 match cache.lookup_or_probe(

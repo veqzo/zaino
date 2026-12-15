@@ -24,6 +24,7 @@ use scan::sanitize_support_file_secrets;
 pub(super) use scan::{sanitize_markdown_secrets, shell_command_has_secret};
 pub(super) use skills::import_single_skill_file;
 use skills::import_skills;
+pub(super) use skills::{is_denylisted_skill_rel_path, sanitize_skill_support_bytes};
 
 pub(super) fn import_all_markdown(
     imports: &[(Harness, ImportLayout)],

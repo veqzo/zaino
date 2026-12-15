@@ -68,6 +68,43 @@ impl Harness {
         (self.adapter().supports_mcp)(config)
     }
 
+    /// Returns the native configuration root, including the machine override.
+    pub fn native_root(self, home: &Path, paths: &ClaudePaths) -> PathBuf {
+        match self {
+            Self::Claude => paths.root_dir.clone(),
+            Self::Agy => agy::root_dir(home),
+        }
+    }
+
+    /// Returns whether hooks are identified by their event and matcher in native files.
+    pub const fn hooks_are_anonymous(self) -> bool {
+        match self {
+            Self::Claude => true,
+            Self::Agy => false,
+        }
+    }
+
+    /// Decodes a hook command for its approval preview, when the native format encodes it.
+    pub fn decode_hook_preview(self, command: &str) -> Option<String> {
+        match self {
+            Self::Claude => None,
+            Self::Agy => agy::decode_hook_preview(command),
+        }
+    }
+
+    /// Visits commands that are embedded in native hooks or settings.
+    pub fn visit_native_guards<'a>(
+        self,
+        kind: &crate::NativeTargetKind,
+        value: &'a serde_json::Value,
+        visit: &mut dyn FnMut(crate::PlannedCommand<'a>),
+    ) {
+        match self {
+            Self::Claude => claude::visit_native_guards(kind, value, visit),
+            Self::Agy => agy::visit_native_guards(kind, value, visit),
+        }
+    }
+
     /// Reports which Phase 2 slots the adapter supplies.
     pub const fn phase2(self) -> Phase2Slots {
         self.adapter().phase2
@@ -111,8 +148,11 @@ type NativePaths = fn(&Path, &ClaudePaths) -> Vec<PathBuf>;
 type RuleFrontmatter = fn(&Frontmatter, Option<&[String]>, Option<&str>, &str, &str) -> Frontmatter;
 
 pub(crate) struct Adapter {
-    pub(crate) plan:
-        fn(&GenerationContext<'_>, &mut GenerationPlan) -> Result<(), HarnessGenerationError>,
+    pub(crate) plan: fn(
+        &GenerationContext<'_>,
+        &mut GenerationPlan,
+        &mut crate::plan::CommandFilter<'_>,
+    ) -> Result<(), HarnessGenerationError>,
     // InsideRoot claims the root, even for an unrecognized file under that root.
     pub(crate) classify: fn(&Path, &ClaudePaths, &Path) -> PathClassification,
     pub(crate) cleanup_boundaries: NativePaths,
@@ -122,7 +162,7 @@ pub(crate) struct Adapter {
     pub(crate) rule_frontmatter: RuleFrontmatter,
     pub(crate) project_layout: crate::import::ProjectLayout,
     pub(crate) rule_is_on_demand: fn(&Frontmatter) -> bool,
-    pub(crate) import_policy_mode: Option<fn(&str) -> zaino_config::PolicyMode>,
+    pub(crate) import_policy_mode: Option<fn(&str) -> Option<zaino_config::PolicyMode>>,
     pub(crate) import_hook_event: fn(&str) -> Option<zaino_config::HookEvent>,
     pub(crate) root_instruction_name: &'static str,
     pub(crate) import_layout: fn(&Path, &ClaudePaths) -> crate::import::ImportLayout,

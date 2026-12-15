@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use zaino_config::{ManifestEntry, StateManifest, estimate_tokens, parse_markdown_document};
 use zaino_harness::{AncestorProjectLayout, Harness, NativeTargetKind, ProjectLayout};
 
-use crate::paths::paths_lexically_equal;
+use crate::paths::{is_strictly_within, paths_lexically_equal};
 
 use super::mcp_probe::{McpProber, McpSchemaCache, probe_target_from_json};
 use super::{ConfigCategory, EffectiveConfigRow, ItemSource, LoadTiming, TokenEstimate};
@@ -30,6 +30,7 @@ pub(crate) struct ProjectDiscovery {
 pub(crate) fn discover_project_items(
     dir: &Path,
     home_dir: &Path,
+    store_root: &Path,
     harness: Harness,
     manifest: Option<&StateManifest>,
     cache: &mut McpSchemaCache,
@@ -48,24 +49,19 @@ pub(crate) fn discover_project_items(
 
     match harness.project_layout() {
         ProjectLayout::Ancestors(layout) => {
+            let canonical_store = store_root
+                .canonicalize()
+                .unwrap_or_else(|_| store_root.to_path_buf());
             let ancestors = collect_ancestors_to_root(&canon_dir);
             let mut visited_imports = BTreeSet::new();
             for ancestor in ancestors {
                 if ancestor == canon_home {
-                    discover_home_leak(&ancestor, layout, manifest, &mut discovery.rows);
+                    discover_home_leak(home_dir, layout, manifest, &mut discovery.rows);
                     discover_root_imports(
                         &ancestor,
                         layout.instructions,
                         &mut visited_imports,
                         &mut discovery.rows,
-                    );
-                    discover_mcp_json(
-                        &ancestor.join(layout.mcp_config),
-                        cache,
-                        prober,
-                        cache_dirty,
-                        &mut discovery,
-                        probe_project_mcp,
                     );
                 } else {
                     discover_ancestor_dir(
@@ -73,13 +69,28 @@ pub(crate) fn discover_project_items(
                         harness,
                         layout,
                         &mut visited_imports,
-                        cache,
-                        prober,
-                        cache_dirty,
                         &mut discovery,
-                        probe_project_mcp,
                     );
                 }
+                let path = ancestor.join(layout.mcp_config);
+                let Ok(canonical_path) = path.canonicalize() else {
+                    continue;
+                };
+                let in_store = is_strictly_within(&canonical_path, &canonical_store)
+                    || is_strictly_within(&path, &canonical_store);
+                let trust = match (in_store, probe_project_mcp) {
+                    (true, _) => ProjectMcpTrust::Store,
+                    (false, true) => ProjectMcpTrust::OptedIn,
+                    (false, false) => ProjectMcpTrust::Untrusted,
+                };
+                discover_mcp_json(
+                    &canonical_path,
+                    cache,
+                    prober,
+                    cache_dirty,
+                    &mut discovery,
+                    trust,
+                );
             }
         }
         ProjectLayout::Repository {
@@ -235,27 +246,18 @@ fn discover_root_imports(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shares probe and import state across ancestors"
-)]
 fn discover_ancestor_dir(
     dir: &Path,
     harness: Harness,
     layout: AncestorProjectLayout,
     visited_imports: &mut BTreeSet<PathBuf>,
-    cache: &mut McpSchemaCache,
-    prober: &dyn McpProber,
-    cache_dirty: &mut bool,
     discovery: &mut ProjectDiscovery,
-    probe_project_mcp: bool,
 ) {
     let AncestorProjectLayout {
         instructions,
         config_dir,
         nested_instruction,
         settings,
-        mcp_config,
         ..
     } = layout;
     discover_root_imports(dir, instructions, visited_imports, &mut discovery.rows);
@@ -300,15 +302,6 @@ fn discover_ancestor_dir(
             push_project_skill(&dir_name, &skill_md, &content, discovery);
         }
     }
-
-    discover_mcp_json(
-        &dir.join(mcp_config),
-        cache,
-        prober,
-        cache_dirty,
-        discovery,
-        probe_project_mcp,
-    );
 
     for settings_name in settings {
         let path = native_dir.join(settings_name);
@@ -452,13 +445,20 @@ fn extract_at_tokens(line: &str) -> Vec<&str> {
     out
 }
 
+#[derive(Clone, Copy)]
+enum ProjectMcpTrust {
+    Store,
+    OptedIn,
+    Untrusted,
+}
+
 fn discover_mcp_json(
     path: &Path,
     cache: &mut McpSchemaCache,
     prober: &dyn McpProber,
     cache_dirty: &mut bool,
     discovery: &mut ProjectDiscovery,
-    probe_project_mcp: bool,
+    trust: ProjectMcpTrust,
 ) {
     let Some(content) = read_optional_string(path) else {
         return;
@@ -471,19 +471,23 @@ fn discover_mcp_json(
     };
     for (server_name, server_val) in servers {
         discovery.project_mcp.insert(server_name.clone());
-        let tokens = match probe_target_from_json(server_val) {
-            Some(target) if probe_project_mcp => {
+        let tokens = match (trust, probe_target_from_json(server_val)) {
+            (ProjectMcpTrust::Store, _) => TokenEstimate::Unknown {
+                hint: "Store MCP server must be configured and approved through the Store"
+                    .to_owned(),
+            },
+            (ProjectMcpTrust::OptedIn, Some(target)) => {
                 let cache_key = format!("project:{}:{server_name}", path.display());
                 match cache.lookup_or_probe(&cache_key, server_name, &target, prober, cache_dirty) {
                     Ok(count) => TokenEstimate::Exact(count),
                     Err(hint) => TokenEstimate::Unknown { hint },
                 }
             }
-            Some(_) => TokenEstimate::Unknown {
+            (ProjectMcpTrust::Untrusted, Some(_)) => TokenEstimate::Unknown {
                 hint: "Project MCP server not probed (untrusted); run with --probe-project-mcp"
                     .to_owned(),
             },
-            None => TokenEstimate::Unknown {
+            (_, None) => TokenEstimate::Unknown {
                 hint: "invalid or incomplete MCP server config".to_owned(),
             },
         };

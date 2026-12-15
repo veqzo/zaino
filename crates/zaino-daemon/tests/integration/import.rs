@@ -4,6 +4,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use zaino_config::{
     HookEvent, HookTool, PolicyMode, StoreRoot, load_store, parse_markdown_document,
@@ -81,7 +82,7 @@ fn write_fixture(path: &Path, content: &str) {
 }
 
 #[test]
-fn cli_import_migrates_claude_and_agy_fixtures_with_conversions_and_secret_confirmation() {
+fn cli_import_migrates_claude_and_agy_fixtures_with_conversions() {
     let tmp = TempDir::new().expect("create temp dir");
     let home = tmp.path();
 
@@ -209,24 +210,12 @@ fn cli_import_migrates_claude_and_agy_fixtures_with_conversions_and_secret_confi
 }"#,
     );
 
-    let mut child = daemon_cmd(home)
-        .arg("import")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn zaino-daemon import");
-
-    {
-        let stdin = child.stdin.as_mut().expect("open stdin");
-        stdin.write_all(b"y\ny\n").expect("write confirmations");
-    }
-
-    let output = child.wait_with_output().expect("wait for import");
+    let output = daemon_cmd(home)
+        .args(["import", "--non-interactive"])
+        .output()
+        .expect("run zaino-daemon import");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "import failed: {stderr}");
-    assert!(stderr.contains("GITHUB_TOKEN"));
-    assert!(stderr.contains("OPENAI_API_KEY"));
 
     let store_root = home.join(".zaino");
     let store =
@@ -289,16 +278,16 @@ fn cli_import_migrates_claude_and_agy_fixtures_with_conversions_and_secret_confi
         Some(&["claude".to_owned()][..])
     );
 
-    // Secrets replaced with ${VAR} and raw values never written
+    // Non-interactive import omits secrets and never writes raw values.
     let github_mcp_raw =
         fs::read_to_string(store_root.join("mcp/github.toml")).expect("read github.toml");
     assert!(!github_mcp_raw.contains("ghp_fake000000000000"));
-    assert!(github_mcp_raw.contains("${GITHUB_TOKEN}"));
+    assert!(!github_mcp_raw.contains("GITHUB_TOKEN"));
 
     let settings_raw =
         fs::read_to_string(store_root.join("settings.toml")).expect("read settings.toml");
     assert!(!settings_raw.contains("sk-fake-000000000000"));
-    assert!(settings_raw.contains("${OPENAI_API_KEY}"));
+    assert!(!settings_raw.contains("OPENAI_API_KEY"));
 
     // Permissions imported
     let policy = store
@@ -331,7 +320,7 @@ fn cli_import_migrates_claude_and_agy_fixtures_with_conversions_and_secret_confi
 }
 
 #[test]
-fn declined_and_non_interactive_secrets_are_never_written_to_store() {
+fn piped_and_non_interactive_stdin_secrets_are_never_written_to_store() {
     let tmp = TempDir::new().expect("create temp dir");
     let home = tmp.path();
 
@@ -350,7 +339,7 @@ fn declined_and_non_interactive_secrets_are_never_written_to_store() {
 }"#,
     );
 
-    // 1. Declined interactively ("n\n")
+    // 1. Piped stdin is not a TTY, so it falls back to non-interactive and ignores "n\n".
     let mut child = daemon_cmd(home)
         .arg("import")
         .stdin(Stdio::piped())
@@ -840,6 +829,132 @@ fn single_file_import_rejects_non_md_unsupported_path() {
     assert!(
         matches!(err, ImportError::UnsupportedSingleFile { .. }),
         "unexpected error variant: {err}"
+    );
+}
+
+#[test]
+fn missing_default_mode_imports_as_claude_default_mode() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path();
+    let settings = home.join(".claude/settings.json");
+    write_fixture(
+        &settings,
+        r#"{"permissions":{"allow":["Bash(git status*)"]}}"#,
+    );
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.to_path_buf()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    let report = import_path(&paths, &settings, &mut prompter).expect("import settings.json");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+    let store = load_store(&StoreRoot::new(home.join(".zaino"))).expect("load store");
+    let policy = store
+        .structured
+        .policies
+        .iter()
+        .find(|p| p.id == "imported")
+        .expect("imported policy");
+    assert_eq!(policy.mode, PolicyMode::Default);
+}
+
+#[test]
+fn unknown_default_mode_warns_and_falls_back_to_default_mode() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path();
+    let settings = home.join(".claude/settings.json");
+    write_fixture(
+        &settings,
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    );
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.to_path_buf()),
+        store_dir: Some(home.join(".zaino")),
+        config_dir: Some(home.join("config")),
+        data_dir: Some(home.join("data")),
+        ..PathOverrides::default()
+    })
+    .expect("resolve paths");
+
+    let mut prompter = ScriptedSecretPrompter::new([]);
+    let report = import_path(&paths, &settings, &mut prompter).expect("import settings.json");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("bypassPermissions")),
+        "warning must name the unknown mode: {:?}",
+        report.warnings
+    );
+
+    let store = load_store(&StoreRoot::new(home.join(".zaino"))).expect("load store");
+    let policy = store
+        .structured
+        .policies
+        .iter()
+        .find(|p| p.id == "imported")
+        .expect("imported policy");
+    assert_eq!(policy.mode, PolicyMode::Default);
+}
+
+#[test]
+fn import_then_generate_round_trips_native_permission_mode() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let home = tmp.path();
+    let settings = home.join(".claude/settings.json");
+    write_fixture(
+        &settings,
+        r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+    );
+
+    let init_out = daemon_cmd(home)
+        .args(["init", "--machine", "workstation"])
+        .output()
+        .expect("run init");
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let import_out = daemon_cmd(home)
+        .args([
+            "import",
+            settings.to_str().expect("utf8 path"),
+            "--non-interactive",
+        ])
+        .output()
+        .expect("run import");
+    assert!(
+        import_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+
+    let generate_out = daemon_cmd(home)
+        .arg("generate")
+        .output()
+        .expect("run generate");
+    assert!(
+        generate_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generate_out.stderr)
+    );
+
+    let generated: Value =
+        serde_json::from_str(&fs::read_to_string(&settings).expect("read generated settings.json"))
+            .expect("parse generated settings.json");
+    assert_eq!(
+        generated["permissions"]["defaultMode"],
+        json!("acceptEdits")
     );
 }
 

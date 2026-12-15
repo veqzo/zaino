@@ -371,6 +371,79 @@ fn apply_json_patch_carries_over_failed_map_keys_and_claude_hooks() {
 }
 
 #[test]
+fn apply_json_patch_carries_over_failed_map_key_sub_entry() {
+    let target = PathBuf::from("/tmp/home/.claude.json");
+    let kept = json!({ "command": "kept-command" });
+    let failed = json!({ "command": "failed-command" });
+    let failed_sub_entry = ManifestSubEntry {
+        locator: Vec::new(),
+        content_hash: canonical_json_hash(&failed).expect("hash failed server"),
+        store_path: "mcp/failed.toml".to_owned(),
+    };
+
+    let prev_entry = zaino_config::ManifestEntry {
+        harness: "claude".to_owned(),
+        sources: vec!["mcp/failed.toml".to_owned()],
+        content_hash: sha256_hex(b"{}"),
+        owned_sections: Some(BTreeMap::from([(
+            "mcpServers".to_owned(),
+            sha256_hex(b"{}"),
+        )])),
+        owned_sub_entries: Some(BTreeMap::from([(
+            "mcpServers".to_owned(),
+            BTreeMap::from([("failed".to_owned(), failed_sub_entry)]),
+        )])),
+    };
+    let existing = serde_json::to_vec(&json!({
+        "mcpServers": { "kept": kept, "failed": failed }
+    }))
+    .expect("serialize existing claude json");
+
+    let mut carryover = PatchCarryover::default();
+    carryover
+        .owned_sub_entries
+        .entry("mcpServers".to_owned())
+        .or_default()
+        .insert(
+            "kept".to_owned(),
+            ManifestSubEntry {
+                locator: Vec::new(),
+                content_hash: canonical_json_hash(&kept).expect("hash kept server"),
+                store_path: "mcp/kept.toml".to_owned(),
+            },
+        );
+    carryover.sections.insert(
+        "mcpServers".to_owned(),
+        SectionCarryover::MapKeys {
+            entries: BTreeMap::from([("failed".to_owned(), "mcp/failed.toml".to_owned())]),
+            requires_user_only: false,
+        },
+    );
+
+    let patch = PlannedJsonPatch {
+        target_path: target,
+        harness: Harness::Claude,
+        sources: vec!["mcp/kept.toml".to_owned()],
+        sections: BTreeMap::from([("mcpServers".to_owned(), json!({ "kept": kept }))]),
+        permissions: FilePermissions::Default,
+        carryover,
+    };
+
+    let merged = apply_json_patch(Some(&existing), &patch, Some(&prev_entry), &BTreeSet::new())
+        .expect("merge with failed mcp server carryover");
+    let parsed: Value = serde_json::from_slice(&merged.bytes).expect("parse merged json");
+    assert_eq!(parsed["mcpServers"]["failed"], failed);
+    assert!(
+        merged
+            .manifest_entry
+            .owned_sub_entries
+            .as_ref()
+            .and_then(|s| s.get("mcpServers"))
+            .is_some_and(|servers| servers.contains_key("kept") && servers.contains_key("failed"))
+    );
+}
+
+#[test]
 fn standalone_json_carryover_preserves_failed_entries_and_drops_deleted_siblings() {
     let target = PathBuf::from("/tmp/home/.gemini/config/mcp_config.json");
     let carryover = StandaloneJsonCarryover {

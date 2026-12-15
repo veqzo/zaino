@@ -1,54 +1,36 @@
-//! Daemon WebSocket token generation, user-only atomic storage, and constant-time verification.
+//! Daemon WebSocket token generation and user-only atomic storage.
 
-use std::fmt;
+use std::fs::File;
 
-use subtle::ConstantTimeEq;
 use zaino_harness::FilePermissions;
+use zaino_protocol::DaemonAuth;
 
 use crate::generate::atomic_write::write_bytes_atomic_nofollow;
-use crate::paths::{DaemonPaths, create_private_dir_all};
+use crate::lock_file::open_lock_file;
+use crate::paths::DaemonPaths;
 
 use super::ServerError;
 
-const TOKEN_NUM_BYTES: usize = 32;
+/// Returns the authenticator and the lock that owns the token path until cleanup completes.
+pub(super) fn publish_token(paths: &DaemonPaths) -> Result<(DaemonAuth, File), ServerError> {
+    let token_path = paths.auth_token_path();
+    let write_error = |source| ServerError::WriteToken {
+        path: token_path.clone(),
+        source,
+    };
+    // Keep the lock file in place. Unlinking it would let two Daemons lock different
+    // files while writing or cleaning up the same token path.
+    let lock = open_lock_file(&paths.data_dir().join("auth-token.lock")).map_err(write_error)?;
+    lock.try_lock().map_err(|error| write_error(error.into()))?;
 
-/// Redacted wrapper around the Daemon WebSocket bearer token.
-#[derive(Clone)]
-pub(crate) struct AuthToken(String);
-
-impl fmt::Debug for AuthToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("AuthToken(<redacted>)")
-    }
-}
-
-impl AuthToken {
-    /// Generates a fresh 256-bit random token and writes it atomically (`0600` on Unix).
-    pub(crate) fn generate_and_persist(paths: &DaemonPaths) -> Result<Self, ServerError> {
-        create_private_dir_all(paths.data_dir()).map_err(|source| ServerError::WriteToken {
-            path: paths.data_dir().to_path_buf(),
-            source,
-        })?;
-
-        let mut bytes = [0_u8; TOKEN_NUM_BYTES];
-        getrandom::fill(&mut bytes).map_err(|err| ServerError::TokenEntropy {
-            detail: err.to_string(),
-        })?;
-        let encoded = hex_encode(&bytes);
-        let token_path = paths.auth_token_path();
-        write_bytes_atomic_nofollow(&token_path, encoded.as_bytes(), FilePermissions::UserOnly)
-            .map_err(|source| ServerError::WriteToken {
-                path: token_path,
-                source,
-            })?;
-
-        Ok(Self(encoded))
-    }
-
-    /// Compares a candidate token against this token in constant time.
-    pub(crate) fn matches(&self, candidate: &str) -> bool {
-        self.0.as_bytes().ct_eq(candidate.as_bytes()).into()
-    }
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|err| ServerError::TokenEntropy {
+        detail: err.to_string(),
+    })?;
+    let token = hex_encode(&bytes);
+    write_bytes_atomic_nofollow(&token_path, token.as_bytes(), FilePermissions::UserOnly)
+        .map_err(write_error)?;
+    Ok((DaemonAuth::new(&token), lock))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

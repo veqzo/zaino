@@ -19,11 +19,15 @@ use zaino_harness::{
     classify_native_path, convert_markdown_for_store, rule_native_frontmatter,
 };
 
-use crate::drift::{DriftError, find_manifest_key, record_adopted_path};
+use crate::drift::{DriftError, record_adopted_path, tracked_manifest_entry};
 use crate::generate::atomic_write::write_bytes_atomic;
 use crate::generate::load_manifest;
 use crate::paths::DaemonPaths;
 
+mod into_source;
+pub(crate) use into_source::{
+    adopt_into_source, adopt_native_root, can_adopt_into_source, check_native_target,
+};
 use markdown::{import_all_markdown, import_single_skill_file, sanitize_markdown_secrets};
 use structured::{
     import_all_structured, import_mcp_file, import_named_hooks_file,
@@ -392,6 +396,19 @@ pub enum ImportError {
     /// Loading the Markdown Store while resolving an import target failed.
     #[error("cannot resolve the import target: the Store failed to load: {0}")]
     StoreLoad(#[from] StoreLoadError),
+    /// The native edit could not be written back to its recorded source.
+    #[error("cannot adopt into existing source: {0}")]
+    IntoSource(String),
+    /// The Store write succeeded, but the Drift baseline could not be updated.
+    #[error(
+        "Store source `{store_path}` contains the adopted edit, but Drift was not cleared: {source}. Retry Adopt into existing source"
+    )]
+    IntoSourceManifest {
+        /// Store-relative path containing the adopted edit.
+        store_path: String,
+        /// Error writing the manifest.
+        source: Box<crate::generate::GenerateError>,
+    },
 }
 
 /// Imports all existing native Harness Agent config into the Store.
@@ -514,6 +531,9 @@ pub fn import_path(
 }
 
 /// Returns the manifest Machine and Store-relative sources when `source` is a tracked target.
+///
+/// `source` matches by its lexical native path, never by file identity, so symlinked sibling
+/// Harness paths keep their own entries.
 pub(crate) fn tracked_manifest_target(
     paths: &DaemonPaths,
     source: &Path,
@@ -521,15 +541,8 @@ pub(crate) fn tracked_manifest_target(
     let Some(manifest) = load_manifest(&paths.state_manifest_path())? else {
         return Ok(None);
     };
-    let canonical = dunce::canonicalize(source).map_err(|source_err| ImportError::ReadFile {
-        path: source.to_path_buf(),
-        source: source_err,
-    })?;
-    Ok(manifest
-        .entries
-        .iter()
-        .find(|(tracked, _)| crate::paths::paths_lexically_equal(tracked, &canonical))
-        .map(|(_, entry)| (manifest.machine.as_str().to_owned(), entry.sources.clone())))
+    let entry = tracked_manifest_entry(paths, &manifest, source)?;
+    Ok(entry.map(|entry| (manifest.machine.as_str().to_owned(), entry.sources.clone())))
 }
 
 pub(crate) fn resolve_adopt_machine(paths: &DaemonPaths) -> Result<Option<String>, ImportError> {
@@ -855,10 +868,7 @@ fn manifest_source(paths: &DaemonPaths, native_path: &Path) -> Result<Option<Str
     let Some(manifest) = load_manifest(&paths.state_manifest_path())? else {
         return Ok(None);
     };
-    let Some(key) = find_manifest_key(&manifest, native_path)? else {
-        return Ok(None);
-    };
-    let Some(entry) = manifest.entries.get(&key) else {
+    let Some(entry) = tracked_manifest_entry(paths, &manifest, native_path)? else {
         return Ok(None);
     };
     Ok((entry.sources.len() == 1).then(|| entry.sources[0].clone()))

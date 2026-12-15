@@ -140,10 +140,11 @@ impl Harness {
         file_name.eq_ignore_ascii_case(self.adapter().root_instruction_name)
     }
 
-    /// Interprets the native permission mode, defaulting to Auto where no mode is supplied.
-    pub fn import_policy_mode(self, mode: Option<&str>) -> zaino_config::PolicyMode {
-        mode.zip(self.adapter().import_policy_mode)
-            .map_or(zaino_config::PolicyMode::Auto, |(raw, parse)| parse(raw))
+    /// Interprets a recognized native permission mode.
+    pub fn import_policy_mode(self, mode: &str) -> Option<zaino_config::PolicyMode> {
+        self.adapter()
+            .import_policy_mode
+            .and_then(|parse| parse(mode))
     }
 
     /// Interprets an event name found in native hook configuration.

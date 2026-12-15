@@ -6,24 +6,27 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use zaino_config::{StoreSnapshot, estimate_tokens, load_store, sha256_hex};
 use zaino_harness::{
     FilePermissions, Harness, NativeTarget, NativeTargetKind, classify_native_path,
 };
 use zaino_protocol::{
-    ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind, ConfigImportFileParams,
-    ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
-    ConfigRegenerateParams, ConfigRegenerateResult, JsonRpcError, StoreEntrySummary,
-    StoreRelativePath,
+    ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams, ConfigCategoryKind,
+    ConfigImportFileParams, ConfigImportFileResult, ConfigListParams, ConfigListResult,
+    ConfigReadParams, ConfigReadResult, ConfigRegenerateParams, ConfigRegenerateResult,
+    JsonRpcError, StoreEntrySummary, StoreRelativePath,
 };
 
 use crate::drift::{
-    DriftedStoreTarget, drifted_store_targets, one_to_one_store_path, record_adopted_path,
+    DriftedStoreTarget, adopt_manifest_slot, drifted_store_targets, one_to_one_store_path,
+    record_adopted_path,
 };
 use crate::generate::{GenerateOptions, load_manifest, run_generate_with_options};
 use crate::identity::resolve_machine_role;
 use crate::import::{
-    ImportReport, ImportSource, MAX_STORE_FILE_BYTES, NonInteractiveSecretPrompter, OverwriteMode,
+    ImportError, ImportReport, ImportSource, MAX_STORE_FILE_BYTES, NonInteractiveSecretPrompter,
+    OverwriteMode, adopt_into_source, adopt_native_root, check_native_target,
     import_path_with_source_and_machine, is_store_link, read_bounded_bytes, refuse_store_symlinks,
     remove_store_file, resolve_adopt_machine, write_store_file,
 };
@@ -69,6 +72,7 @@ fn store_entry(
         drifted: native_path.is_some(),
         native_path,
         one_to_one: target.is_some_and(|target| target.one_to_one),
+        adopt_into_source: target.is_some_and(|target| target.adopt_into_source),
         path,
         category,
         name,
@@ -275,6 +279,50 @@ pub(super) async fn handle_config_adopt(
     }
 }
 
+pub(super) async fn handle_config_adopt_into_source(
+    state: &ServerState,
+    params: Option<Value>,
+    cancellation: CancellationToken,
+) -> Result<Value, JsonRpcError> {
+    let parsed: ConfigAdoptParams = parse_required_params(params)?;
+    let native = PathBuf::from(parsed.source_path);
+    if !native.is_absolute() {
+        return Err(JsonRpcError::invalid_params(
+            "source_path must be an absolute path",
+        ));
+    }
+    validate_store_rel_path(&parsed.store_path)?;
+    let guard = state.mutation_lock.clone().lock_owned().await;
+    let state = state.clone();
+    let result = run_blocking(move || {
+        let _guard = guard;
+        match adopt_into_source(
+            &state.paths,
+            &native,
+            Some(&parsed.store_path),
+            state.env_role.as_deref(),
+            || cancellation.is_cancelled(),
+        ) {
+            Ok((store_path, bytes_written)) => {
+                emit_config_changed(&state.notifications, vec![store_path.clone()], "adopt");
+                Ok(ConfigAdoptResult {
+                    store_path,
+                    bytes_written,
+                    skipped_secret_count: 0,
+                })
+            }
+            Err(error) => {
+                if let ImportError::IntoSourceManifest { store_path, .. } = &error {
+                    emit_config_changed(&state.notifications, vec![store_path.clone()], "adopt");
+                }
+                Err(import_error_to_jsonrpc(error))
+            }
+        }
+    })
+    .await?;
+    to_json(&result)
+}
+
 struct AdoptOutcome {
     bytes_written: usize,
     skipped_secret_count: usize,
@@ -307,10 +355,7 @@ fn adopt_into_store(
     source_path: &str,
     store_path: &str,
 ) -> Result<AdoptOutcome, AdoptionFailure> {
-    let (rel, recorded_hash) = validate_adopt_target(paths, source_path, store_path)?;
-    let source = std::fs::canonicalize(source_path).map_err(|err| {
-        JsonRpcError::domain_error(format!("failed to resolve source path: {err}"))
-    })?;
+    let (rel, recorded_hash, source) = validate_adopt_target(paths, source_path, store_path)?;
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
     let native_paths = paths.native_override_paths();
@@ -400,7 +445,7 @@ fn validate_adopt_target<'a>(
     paths: &DaemonPaths,
     source_path: &str,
     store_path: &'a str,
-) -> Result<(StoreRelativePath<'a>, String), JsonRpcError> {
+) -> Result<(StoreRelativePath<'a>, String, PathBuf), JsonRpcError> {
     let source = PathBuf::from(source_path);
     if !source.is_absolute() {
         return Err(JsonRpcError::invalid_params(
@@ -415,15 +460,22 @@ fn validate_adopt_target<'a>(
             "config.adopt requires a native target generated by Zaino",
         ));
     };
-    let Some((_, entry)) = manifest
-        .entries
-        .iter()
-        .find(|(tracked, _)| paths_lexically_equal(tracked, &source))
-    else {
+    let Some((tracked, entry)) = adopt_manifest_slot(&manifest, &source) else {
         return Err(JsonRpcError::invalid_params(
             "config.adopt requires a native target generated by Zaino",
         ));
     };
+    if entry.is_partial_json() || entry.sources.len() != 1 {
+        return Err(JsonRpcError::invalid_params(
+            "config.adopt is only available for 1:1 Store files",
+        ));
+    }
+    let harness = Harness::ALL
+        .into_iter()
+        .find(|harness| harness.as_str() == entry.harness)
+        .ok_or_else(|| JsonRpcError::domain_error("the manifest names an unknown Harness"))?;
+    let source = check_native_target(&adopt_native_root(paths, harness), tracked)
+        .map_err(import_error_to_jsonrpc)?;
     let expected = one_to_one_store_path(paths, &source, entry)
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     let Some(expected) = expected else {
@@ -436,7 +488,7 @@ fn validate_adopt_target<'a>(
             "store_path does not match the native target",
         ));
     }
-    Ok((rel, entry.content_hash.clone()))
+    Ok((rel, entry.content_hash.clone(), source))
 }
 
 pub(super) async fn handle_config_import_file(
@@ -1368,7 +1420,9 @@ fn reanchor_preview_error(
         | ImportError::Conditional(_)
         | ImportError::Manifest(_)
         | ImportError::Machine(_)
-        | ImportError::Drift(_)) => other,
+        | ImportError::Drift(_)
+        | ImportError::IntoSource(_)
+        | ImportError::IntoSourceManifest { .. }) => other,
     }
 }
 
@@ -1402,6 +1456,20 @@ fn overwrite_paths(entries: &[String]) -> Result<Vec<PathBuf>, JsonRpcError> {
 fn validate_store_rel_path(raw: &str) -> Result<StoreRelativePath<'_>, JsonRpcError> {
     StoreRelativePath::parse(raw)
         .ok_or_else(|| JsonRpcError::invalid_params("invalid Store-relative path"))
+}
+
+pub(super) async fn handle_config_approve(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: ConfigApproveParams = parse_params(params)?;
+    let paths = state.paths.clone();
+    let result = run_blocking(move || {
+        crate::generate::approval::approve(&paths, &parsed.ids, false)
+            .map_err(|error| JsonRpcError::domain_error(error.to_string()))
+    })
+    .await?;
+    to_json(&result)
 }
 
 pub(super) async fn handle_config_regenerate(
@@ -1471,6 +1539,7 @@ pub(super) async fn handle_config_regenerate(
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            pending_approvals: report.pending_approvals,
         })
     })
     .await?;

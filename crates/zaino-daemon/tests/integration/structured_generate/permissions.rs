@@ -22,6 +22,8 @@ fn check_windows_user_only(path: &std::path::Path) -> std::io::Result<bool> {
                 $rules[0].FileSystemRights -ne 'FullControl') { exit 1 }
         ",
         ])
+        // PowerShell 7 module paths break module autoload in Windows PowerShell.
+        .env_remove("PSModulePath")
         .env("ZAINO_TEST_ACL_PATH", path)
         .status()?;
     Ok(status.success())
@@ -105,11 +107,13 @@ fn substituted_files_get_user_only_permissions() {
     .expect("write settings.toml");
 
     let first_value = ["permission", "fixture", "first"].join("-");
-    let out = daemon_cmd(&tmp)
-        .env("UNIX_SECRET", &first_value)
-        .arg("generate")
-        .output()
-        .expect("run generate");
+    let out = crate::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .env("UNIX_SECRET", &first_value)
+            .arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run generate");
     assert!(out.status.success(), "{}", stderr_text(&out));
 
     for path in [
@@ -270,12 +274,14 @@ fn unix_atomic_write_preserves_existing_0600_and_tightens_user_only() {
     )
     .expect("write settings");
 
-    let gen_out = daemon_cmd(&tmp)
-        .env("R2_PASS", "pass-fixture-val")
-        .env("R2_SUB", "sub-fixture-val")
-        .arg("generate")
-        .output()
-        .expect("run generate");
+    let gen_out = crate::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .env("R2_PASS", "pass-fixture-val")
+            .env("R2_SUB", "sub-fixture-val")
+            .arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run generate");
     assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
 
     let claude_json_mode = fs::metadata(&native_user_json)

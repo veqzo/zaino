@@ -62,6 +62,7 @@ fn claude_script_hooks_use_exec_form_without_shell_quoting_across_platforms() {
             &GenerationContext {
                 store: &store,
                 store_root: &store_root,
+                hook_script_dir: None,
                 machine: &ws,
                 role: None,
                 home_dir: home,
@@ -151,6 +152,7 @@ fn agy_windows_script_hooks_forward_exit_code_while_inline_stays_verbatim() {
         &GenerationContext {
             store: &store,
             store_root: &store_root,
+            hook_script_dir: None,
             machine: &ws,
             role: None,
             home_dir: home,
@@ -277,6 +279,7 @@ fn resolves_script_hook_interpreters_by_extension_and_rejects_unknown_without_ru
         let plan = plan_generation(&GenerationContext {
             store: &store,
             store_root: &store_root,
+            hook_script_dir: None,
             machine: &ws,
             role: None,
             home_dir: home,
@@ -375,6 +378,7 @@ fn resolves_script_hook_interpreters_by_extension_and_rejects_unknown_without_ru
                     &GenerationContext {
                         store: &bad_store,
                         store_root: &store_root,
+                        hook_script_dir: None,
                         machine: &ws,
                         role: None,
                         home_dir: home,

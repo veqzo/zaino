@@ -116,6 +116,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
     let win_plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
+        hook_script_dir: None,
         machine: &ws,
         role: None,
         home_dir: home,
@@ -306,6 +307,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
         &GenerationContext {
             store: &store,
             store_root: &store_root,
+            hook_script_dir: None,
             machine: &ws,
             role: None,
             home_dir: home,
@@ -338,6 +340,7 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
         &GenerationContext {
             store: &store,
             store_root: &store_root,
+            hook_script_dir: None,
             machine: &vps,
             role: None,
             home_dir: home,
@@ -389,6 +392,7 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
     let plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
+        hook_script_dir: None,
         machine: &ws,
         role: None,
         home_dir: home,
@@ -450,6 +454,7 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
     let policy_err = plan_generation(&GenerationContext {
         store: &bad_policy_store,
         store_root: &store_root,
+        hook_script_dir: None,
         machine: &ws,
         role: None,
         home_dir: home,
@@ -481,6 +486,7 @@ fn isolates_per_entry_missing_var_failures_and_errors_on_broken_refs() {
     let hook_err = plan_generation(&GenerationContext {
         store: &bad_hook_store,
         store_root: &store_root,
+        hook_script_dir: None,
         machine: &ws,
         role: None,
         home_dir: home,
@@ -544,6 +550,7 @@ fn role_policy_sources_and_errors_name_the_role_file() {
     let plan = plan_generation(&GenerationContext {
         store: &store,
         store_root: &store_root,
+        hook_script_dir: None,
         machine: &machine,
         role: Some(role),
         home_dir: home,
@@ -584,6 +591,7 @@ fn role_policy_sources_and_errors_name_the_role_file() {
     let err = plan_generation(&GenerationContext {
         store: &broken_store,
         store_root: &store_root,
+        hook_script_dir: None,
         machine: &machine,
         role: Some(broken_role),
         home_dir: home,

@@ -21,6 +21,7 @@ fn entry(
         drifted,
         native_path: drifted.then(|| format!("/home/user/.claude/{path}")),
         one_to_one: drifted,
+        adopt_into_source: drifted,
     }
 }
 
@@ -109,6 +110,7 @@ fn adopt_is_disabled_for_non_one_to_one_drift() {
     let mut partial = entry("mcp/github.toml", ConfigCategoryKind::Mcp, None, true);
     partial.native_path = Some("/home/user/.claude.json".to_owned());
     partial.one_to_one = false;
+    partial.adopt_into_source = false;
     model.set_entries_and_pick(list(vec![partial]));
 
     assert_eq!(
@@ -118,6 +120,7 @@ fn adopt_is_disabled_for_non_one_to_one_drift() {
         })
     );
     assert!(model.adopt_params().is_none());
+    assert!(model.adopt_into_source_params().is_none());
     assert_eq!(
         model.adopt_blocked_reason(),
         Some("Adopt is only available for 1:1 Store files.")

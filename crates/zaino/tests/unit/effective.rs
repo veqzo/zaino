@@ -663,6 +663,7 @@ fn roles_from_config_list_drop_a_selection_that_disappeared() {
                 drifted: false,
                 native_path: None,
                 one_to_one: false,
+                adopt_into_source: false,
             },
             StoreEntrySummary {
                 path: "roles/planner.toml".to_owned(),
@@ -672,6 +673,7 @@ fn roles_from_config_list_drop_a_selection_that_disappeared() {
                 drifted: false,
                 native_path: None,
                 one_to_one: false,
+                adopt_into_source: false,
             },
         ],
     });
@@ -687,6 +689,7 @@ fn roles_from_config_list_drop_a_selection_that_disappeared() {
             drifted: false,
             native_path: None,
             one_to_one: false,
+            adopt_into_source: false,
         }],
     });
     assert!(model.role().is_none());

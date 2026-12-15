@@ -482,7 +482,8 @@ fn shared_source_adds_no_harness_names() {
                 | "zaino-harness/src/claude.rs"
                 | "zaino-harness/src/harness.rs"
                 | "zaino-harness/src/lib.rs"
-        ) {
+        ) || relative.starts_with("zaino-harness/src/claude/")
+        {
             continue;
         }
         let src = fs::read_to_string(&file).expect("read Rust source");

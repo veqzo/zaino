@@ -157,7 +157,16 @@ fn import_permissions(
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let mode = harness.import_policy_mode(perm_obj.get("defaultMode").and_then(Value::as_str));
+    let mode = match perm_obj.get("defaultMode").and_then(Value::as_str) {
+        Some(raw) => harness.import_policy_mode(raw).unwrap_or_else(|| {
+            report.warnings.push(format!(
+                "unknown permissions.defaultMode `{raw}` in {}; using `default`",
+                source_path.display()
+            ));
+            PolicyMode::Default
+        }),
+        None => PolicyMode::Default,
+    };
 
     let allow = resolve_string_list(
         source_path,

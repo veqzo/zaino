@@ -365,6 +365,10 @@ fn generate_honors_claude_config_dir_and_writes_nothing_to_home_claude() {
     )
     .expect("write mcp");
 
+    let pending = run(&["generate"]);
+    assert!(pending.status.success());
+    assert!(String::from_utf8_lossy(&pending.stderr).contains("Pending approval"));
+    assert!(run(&["approve", "--all"]).status.success());
     let gen_out = run(&["generate"]);
     assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
 

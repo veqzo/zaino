@@ -136,6 +136,14 @@ impl SecretMap {
         self.get_with_source(key).is_some()
     }
 
+    /// Checks whether text contains a nonempty value from either local secret source.
+    pub fn contains_value_in(&self, text: &str) -> bool {
+        self.env_vars
+            .values()
+            .chain(self.dotenv_vars.values())
+            .any(|value| !value.is_empty() && text.contains(value))
+    }
+
     /// Returns the number of distinct addressable variables across process env and `.env`.
     pub fn len(&self) -> usize {
         let dotenv_only = self

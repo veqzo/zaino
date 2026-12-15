@@ -98,12 +98,14 @@ fn atomic_write_preserves_symlinked_native_files() {
     write_file(&store, "settings.toml", b"[claude]\nmodel = \"opus\"\n")
         .expect("write settings.toml");
 
-    let gen_out = daemon_cmd(&tmp)
-        .arg("generate")
-        .arg("--overwrite")
-        .arg(&link_claude_md)
-        .output()
-        .expect("run generate");
+    let gen_out = crate::with_fixture_approval(
+        daemon_cmd(&tmp)
+            .arg("generate")
+            .arg("--overwrite")
+            .arg(&link_claude_md),
+        daemon_cmd(&tmp),
+    )
+    .expect("run generate");
     assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
 
     assert!(

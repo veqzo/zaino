@@ -1,5 +1,6 @@
 //! Shared JSON-RPC 2.0 protocol types and handshake primitives for Zaino.
 
+mod auth;
 mod bind;
 mod harness_kind;
 mod jsonrpc;
@@ -7,6 +8,7 @@ mod methods;
 
 use serde::{Deserialize, Serialize};
 
+pub use auth::DaemonAuth;
 pub use bind::{BindAddrError, DEFAULT_DAEMON_PORT, ENV_BIND, resolve_bind_addr};
 pub use harness_kind::HarnessKind;
 pub use jsonrpc::{
@@ -17,16 +19,17 @@ pub use jsonrpc::{
     SyncRemoteUnreachableErrorData,
 };
 pub use methods::{
-    ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind,
-    ConfigChangedNotification, ConfigImportFileParams, ConfigImportFileResult, ConfigListParams,
-    ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
-    ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult, DaemonStatusResult,
-    DirectoriesSuggestParams, DirectoriesSuggestResult, DirectoryOrigin, DiscoveredSkillDto,
-    EffectiveComputeParams, EffectiveComputeResult, EffectiveConfigRowDto, InitializeParams,
-    InitializeResult, ItemSourceDto, LoadTimingKind, METHOD_CONFIG_ADOPT,
+    ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams,
+    ConfigApproveResult, ConfigCategoryKind, ConfigChangedNotification, ConfigImportFileParams,
+    ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
+    ConfigRegenerateParams, ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult,
+    DaemonShutdownResult, DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult,
+    DirectoryOrigin, DiscoveredSkillDto, EffectiveComputeParams, EffectiveComputeResult,
+    EffectiveConfigRowDto, InitializeParams, InitializeResult, ItemSourceDto, LoadTimingKind,
+    METHOD_CONFIG_ADOPT, METHOD_CONFIG_ADOPT_INTO_SOURCE, METHOD_CONFIG_APPROVE,
     METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
-    METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
-    METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
+    METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
+    METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
     METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
@@ -35,12 +38,20 @@ pub use methods::{
     PackageUpdateOutcomeDto, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
     PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
     PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SuggestedDirectory, SyncRunResult,
-    SyncStatusChangedNotification, SyncStatusResult, TokenEstimateDto, UpstreamStatusDto,
+    PendingApproval, SettingsGetResult, SettingsUpdateParams, StoreEntrySummary,
+    SuggestedDirectory, SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
+    TokenEstimateDto, UpstreamStatusDto,
 };
 
 /// Current integer wire protocol version negotiated during `initialize`.
 pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Environment variable marking a Daemon that the Client started with a parent-death pipe.
+///
+/// When set, the Daemon watches its standard input on Unix and stops when the write end
+/// closes. The Client keeps that end open for its whole lifetime, so a crashed Client
+/// takes the auto-started Daemon with it.
+pub const ENV_PARENT_WATCH: &str = "ZAINO_PARENT_WATCH";
 
 /// A Store-relative wire path with unambiguous, slash-separated components.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +61,7 @@ impl<'a> StoreRelativePath<'a> {
     /// Validates portable Store path syntax. Callers must also check filesystem links.
     #[must_use]
     pub fn parse(raw: &'a str) -> Option<Self> {
-        if raw.starts_with('-') || raw.split('/').any(disallowed_store_component) {
+        if raw.starts_with('-') || !raw.split('/').all(|part| is_safe_component(part, true)) {
             return None;
         }
         Some(Self(raw))
@@ -63,27 +74,35 @@ impl<'a> StoreRelativePath<'a> {
     }
 }
 
-fn disallowed_store_component(component: &str) -> bool {
+/// Checks a Git tree path component for Git aliases and Windows device names.
+#[must_use]
+pub fn is_safe_tree_component(component: &str) -> bool {
+    is_safe_component(component, false)
+}
+
+// Keep the established Store wire policy for zero-numbered ports. Package files
+// also use Windows names that the filesystem accepts, including COM0 and LPT0.
+fn is_safe_component(component: &str, reserve_zero_ports: bool) -> bool {
     if component.is_empty()
         || component.ends_with(['.', ' '])
-        || component.contains(['\\', ':', '\0'])
+        || component.contains(['/', '\\', ':', '\0'])
         || is_git_alias_component(component)
     {
-        return true;
+        return false;
     }
     let stem = component.split('.').next().unwrap_or_default().trim_end();
     let stem = stem.to_ascii_uppercase();
-    matches!(
+    !(matches!(
         stem.as_str(),
         "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
     ) || ["COM", "LPT"].into_iter().any(|prefix| {
         stem.strip_prefix(prefix).is_some_and(|suffix| {
             matches!(
                 suffix,
-                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            ) || (reserve_zero_ports && suffix == "0")
         })
-    })
+    }))
 }
 
 /// Returns true when `component` spells the Git metadata directory through a

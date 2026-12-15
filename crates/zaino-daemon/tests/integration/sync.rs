@@ -9,6 +9,8 @@ use zaino_daemon::{
     ENV_STORE_DIR, RebaseConflictError,
 };
 
+mod claude_settings;
+
 fn daemon_cmd(tmp: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
     cmd.env_remove(ENV_HOME)
@@ -209,6 +211,169 @@ fn sync_round_trip_between_two_machines_commits_pulls_pushes_and_generates() {
 }
 
 #[test]
+fn sync_requires_local_approval_for_a_pushed_hook_change() -> anyhow::Result<()> {
+    let remote = TempDir::new()?;
+    let bare = remote.path().join("store.git");
+    init_bare_remote(&bare);
+    let alpha = TempDir::new()?;
+    let beta = TempDir::new()?;
+    for (home, name) in [(&alpha, "alpha"), (&beta, "beta")] {
+        let init = daemon_cmd(home)
+            .args(["init", "--machine", name, "--remote"])
+            .arg(&bare)
+            .output()?;
+        assert!(init.status.success(), "{}", stderr_text(&init));
+    }
+
+    let set_hook = |command| {
+        write_store_file(
+            &alpha.path().join(".zaino"),
+            "hooks/check.toml",
+            format!(
+                "harnesses = [\"claude\"]\nevent = \"SessionStart\"\ncommand = \"{command}\"\n"
+            )
+            .as_bytes(),
+        );
+    };
+    let run = |home, args: &[&str]| -> anyhow::Result<Output> {
+        let output = daemon_cmd(home).args(args).output()?;
+        assert!(output.status.success(), "{}", stderr_text(&output));
+        Ok(output)
+    };
+    set_hook("echo original-hook");
+    run(&alpha, &["sync"])?;
+    let first = run(&beta, &["sync"])?;
+    assert!(stderr_text(&first).contains("Pending approval"));
+    let settings = beta.path().join(".claude/settings.json");
+    let first_settings = fs::read_to_string(&settings).unwrap_or_default();
+    assert!(!first_settings.contains("original-hook"));
+    run(&beta, &["approve", "--all"])?;
+    run(&beta, &["sync"])?;
+    let before = fs::read(&settings)?;
+    assert!(String::from_utf8_lossy(&before).contains("original-hook"));
+
+    set_hook("echo changed-hook");
+    write_store_file(
+        &alpha.path().join(".zaino"),
+        "rules/shared.md",
+        b"# Pulled rule\n",
+    );
+    run(&alpha, &["sync"])?;
+    run(&alpha, &["approve", "--all"])?;
+    let blocked = run(&beta, &["sync"])?;
+    let pending = stderr_text(&blocked);
+    assert!(pending.contains("Pending approval"), "{pending}");
+    assert!(
+        pending.contains("Old: {\"command\":\"echo original-hook\"}"),
+        "{pending}"
+    );
+    assert!(
+        pending.contains("New: {\"command\":\"echo changed-hook\"}"),
+        "{pending}"
+    );
+    let carried: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    let before: Value = serde_json::from_slice(&before)?;
+    assert_eq!(carried, before);
+    assert!(beta.path().join(".claude/rules/shared.md").is_file());
+    assert!(!beta.path().join(".zaino/command-approvals.json").exists());
+    let id = pending
+        .lines()
+        .find_map(|line| line.strip_prefix("Pending approval "))
+        .and_then(|line| line.split_whitespace().next())
+        .ok_or_else(|| anyhow::anyhow!("missing approval ID"))?;
+    run(&beta, &["approve", id])?;
+    let generated = run(&beta, &["sync"])?;
+    assert!(!stderr_text(&generated).contains("Pending approval"));
+    assert!(fs::read_to_string(&settings)?.contains("changed-hook"));
+    assert!(!stderr_text(&run(&beta, &["sync"])?).contains("Pending approval"));
+    Ok(())
+}
+
+#[test]
+fn sync_requires_local_approval_for_pushed_claude_settings() -> anyhow::Result<()> {
+    let remote = TempDir::new()?;
+    let bare = remote.path().join("store.git");
+    init_bare_remote(&bare);
+    let alpha = TempDir::new()?;
+    let beta = TempDir::new()?;
+    for (home, name) in [(&alpha, "alpha"), (&beta, "beta")] {
+        let init = daemon_cmd(home)
+            .args(["init", "--machine", name, "--remote"])
+            .arg(&bare)
+            .output()?;
+        assert!(init.status.success(), "{}", stderr_text(&init));
+    }
+
+    let settings = beta.path().join(".claude/settings.json");
+    fs::create_dir_all(
+        settings
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("settings parent"))?,
+    )?;
+    fs::write(&settings, r#"{"foreign":true}"#)?;
+    let run = |home, args: &[&str]| -> anyhow::Result<Output> {
+        let output = daemon_cmd(home).args(args).output()?;
+        assert!(output.status.success(), "{}", stderr_text(&output));
+        Ok(output)
+    };
+    write_store_file(
+        &alpha.path().join(".zaino"),
+        "settings.toml",
+        br#"[claude]
+spinnerTipsEnabled = false
+statusLine = { type = "command", command = "echo fixture-status" }
+apiKeyHelper = "echo fixture-api"
+awsAuthRefresh = "echo fixture-aws"
+otelHeadersHelper = "echo fixture-otel"
+futureSetting = { nested = [{ command = "echo fixture-future" }] }
+
+[claude.env]
+NODE_OPTIONS = "--require=./fixture.js"
+"#,
+    );
+    run(&alpha, &["sync"])?;
+    let pending = stderr_text(&run(&beta, &["sync"])?);
+    assert_eq!(pending.matches("Pending approval ").count(), 6, "{pending}");
+    for command in ["status", "api", "aws", "otel", "future"] {
+        assert!(
+            pending.contains(&format!("echo fixture-{command}")),
+            "{pending}"
+        );
+    }
+    assert!(pending.contains("NODE_OPTIONS"), "{pending}");
+    assert!(!pending.contains("--require"), "{pending}");
+    let blocked: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    assert_eq!(
+        blocked,
+        serde_json::json!({"foreign":true, "spinnerTipsEnabled":false})
+    );
+
+    run(&beta, &["approve", "--all"])?;
+    assert!(!stderr_text(&run(&beta, &["sync"])?).contains("Pending approval"));
+    let approved: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    assert_eq!(approved["statusLine"]["command"], "echo fixture-status");
+    assert_eq!(approved["apiKeyHelper"], "echo fixture-api");
+    assert_eq!(approved["awsAuthRefresh"], "echo fixture-aws");
+    assert_eq!(approved["otelHeadersHelper"], "echo fixture-otel");
+    assert_eq!(
+        approved["futureSetting"]["nested"][0]["command"],
+        "echo fixture-future"
+    );
+    assert_eq!(approved["env"]["NODE_OPTIONS"], "--require=./fixture.js");
+    assert_eq!(approved["foreign"], true);
+
+    let store_settings = alpha.path().join(".zaino/settings.toml");
+    let changed = fs::read_to_string(&store_settings)?.replace("fixture.js", "changed.js");
+    fs::write(store_settings, changed)?;
+    run(&alpha, &["sync"])?;
+    let pending = stderr_text(&run(&beta, &["sync"])?);
+    assert_eq!(pending.matches("Pending approval ").count(), 1, "{pending}");
+    let retained: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    assert_eq!(retained, approved);
+    Ok(())
+}
+
+#[test]
 fn sync_skips_and_reports_drifted_native_files_without_overwriting() {
     let root = TempDir::new().expect("create root temp dir");
     let remote = root.path().join("remote.git");
@@ -349,15 +514,10 @@ fn sync_skips_drifted_partial_json_patches_and_reports_them() {
             .status
             .success()
     );
-    assert!(
-        daemon_cmd(&machine_b)
-            .arg("sync")
-            .output()
-            .expect("sync beta 1")
-            .status
-            .success()
-    );
-
+    let baseline =
+        super::with_fixture_approval(daemon_cmd(&machine_b).arg("sync"), daemon_cmd(&machine_b))
+            .expect("approve MCP fixture on beta");
+    assert!(baseline.status.success(), "{}", stderr_text(&baseline));
     let claude_json_b = machine_b.path().join(".claude.json");
     let mut hand_edited: Value =
         serde_json::from_str(&fs::read_to_string(&claude_json_b).expect("read beta .claude.json"))

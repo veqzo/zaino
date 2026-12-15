@@ -54,6 +54,8 @@ pub struct GenerationContext<'a> {
     pub store: &'a StoreSnapshot,
     /// Store root path used to resolve `hooks/scripts/` paths.
     pub store_root: &'a StoreRoot,
+    /// Machine-local directory for copies of approved hook scripts.
+    pub hook_script_dir: Option<&'a Path>,
     /// Active Machine identity.
     pub machine: &'a MachineName,
     /// Active Machine Role (`None` generates the shared `Default` config).
@@ -271,6 +273,8 @@ pub struct EntryGenerationError {
 pub struct GenerationPlan {
     /// Standalone native files to write.
     pub files: Vec<PlannedFile>,
+    /// Content-addressed script tree needed by an approved hook.
+    pub hook_scripts: Option<crate::hooks::HookScriptSnapshot>,
     /// Partial-key updates to merge into shared native JSON files.
     pub json_patches: Vec<PlannedJsonPatch>,
     /// Non-fatal budget or policy warnings.
@@ -337,6 +341,15 @@ pub enum HarnessGenerationError {
         store_path: String,
         /// Relative script path inside `hooks/scripts/`.
         script: String,
+    },
+    /// Reading a Store hook script failed before approval.
+    #[error("failed to read hook script `{path}`: {source}")]
+    ReadHookScript {
+        /// Store script path.
+        path: PathBuf,
+        /// Filesystem error.
+        #[source]
+        source: std::io::Error,
     },
     /// A hook entry omitted `command.runtime` for a script whose file extension has no default interpreter.
     #[error(
@@ -446,12 +459,50 @@ pub(crate) fn selects_routing(
     }
 }
 
+/// What a [`PlannedCommand`] renders as in its native Harness file.
+///
+/// The kind decides which approval identity and preview the command gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind<'a> {
+    /// An MCP server entry.
+    McpServer,
+    /// A top-level setting that requires approval.
+    GuardedSetting,
+    /// A hook entry.
+    Hook {
+        /// Native hook event name, or empty when the native entry has its own name.
+        event: &'a str,
+        /// Native hook matcher used to match approval records, when one applies.
+        matcher: Option<&'a str>,
+        /// SHA-256 of the referenced Store script bytes when the hook runs a
+        /// script, or `None` when the hook runs an inline command.
+        script_hash: Option<&'a str>,
+    },
+}
+
+/// A rendered command entry before it is added to a native generation plan.
+pub struct PlannedCommand<'a> {
+    /// Harness that will interpret the command.
+    pub harness: Harness,
+    /// Store-relative source path.
+    pub store_path: &'a str,
+    /// Native entry name, or Store name when the native format has no name.
+    pub name: &'a str,
+    /// What this command renders as.
+    pub kind: CommandKind<'a>,
+    /// Command definition with original variable templates.
+    pub value: &'a serde_json::Value,
+}
+
+pub(crate) type CommandFilter<'a> = dyn FnMut(PlannedCommand<'_>) -> bool + 'a;
+
 fn plan_harness_into(
     harness: Harness,
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
-    (harness.adapter().plan)(ctx, plan)
+    (harness.adapter().plan)(ctx, plan, allow)
 }
 
 /// Plans native generation for a single [`Harness`] without touching the filesystem.
@@ -460,7 +511,7 @@ pub fn plan_harness_generation(
     ctx: &GenerationContext<'_>,
 ) -> Result<GenerationPlan, HarnessGenerationError> {
     let mut plan = GenerationPlan::default();
-    plan_harness_into(harness, ctx, &mut plan)?;
+    plan_harness_into(harness, ctx, &mut plan, &mut |_| true)?;
     Ok(plan)
 }
 
@@ -468,9 +519,18 @@ pub fn plan_harness_generation(
 pub fn plan_generation(
     ctx: &GenerationContext<'_>,
 ) -> Result<GenerationPlan, HarnessGenerationError> {
+    plan_generation_with_command_filter(ctx, &mut |_| true)
+}
+
+/// Plans generation with an entry filter. Rejected entries use the same native
+/// carryover rules as entries with missing variables.
+pub fn plan_generation_with_command_filter(
+    ctx: &GenerationContext<'_>,
+    allow: &mut dyn FnMut(PlannedCommand<'_>) -> bool,
+) -> Result<GenerationPlan, HarnessGenerationError> {
     let mut combined = GenerationPlan::default();
     for harness in Harness::ALL {
-        plan_harness_into(harness, ctx, &mut combined)?;
+        plan_harness_into(harness, ctx, &mut combined, allow)?;
     }
     Ok(combined)
 }
@@ -539,4 +599,14 @@ pub(crate) fn serialize_json_pretty(
     })?;
     bytes.push(b'\n');
     Ok(bytes)
+}
+
+pub(crate) fn json_entries(
+    value: &serde_json::Value,
+) -> impl Iterator<Item = (&str, &serde_json::Value)> {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (key.as_str(), value))
 }

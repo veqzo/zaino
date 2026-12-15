@@ -13,6 +13,11 @@ pub trait SessionHarnessAdapter: Send + Sync {
 
     /// Returns the subprocess command, arguments, and environment for a Session in `cwd`.
     fn launch_spec(&self, cwd: &Path) -> AcpLaunchSpec;
+
+    /// Returns the built-in Harness that supplies this adapter's config plan.
+    fn config_harness(&self) -> Option<Harness> {
+        None
+    }
 }
 
 /// Adapter backed by a built-in [`Harness`] variant.
@@ -26,6 +31,10 @@ impl SessionHarnessAdapter for BuiltInHarnessAdapter {
 
     fn launch_spec(&self, _cwd: &Path) -> AcpLaunchSpec {
         self.0.acp_launch_spec()
+    }
+
+    fn config_harness(&self) -> Option<Harness> {
+        Some(self.0)
     }
 }
 

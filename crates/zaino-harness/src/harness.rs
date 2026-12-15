@@ -115,10 +115,87 @@ impl Harness {
     pub fn acp_launch_spec(self) -> AcpLaunchSpec {
         (self.adapter().acp_launch_spec)()
     }
+
+    /// Returns launch overrides for a private Session directory, when supported.
+    pub fn session_config_launch(self, root: &Path) -> Option<SessionConfigLaunch> {
+        self.adapter()
+            .session_config
+            .as_ref()
+            .map(|slot| (slot.launch)(root))
+    }
+
+    /// Returns the required login variable, if any.
+    pub fn session_login_var(self) -> Option<&'static str> {
+        self.adapter()
+            .session_config
+            .as_ref()
+            .and_then(|slot| slot.login_var)
+    }
+
+    /// Plans the native files for a private Session directory.
+    pub fn plan_session_config(
+        self,
+        ctx: &GenerationContext<'_>,
+        root: &Path,
+        allow: &mut dyn FnMut(crate::PlannedCommand<'_>) -> bool,
+    ) -> Result<Option<SessionConfigFiles>, SessionConfigError> {
+        self.adapter()
+            .session_config
+            .as_ref()
+            .map(|slot| (slot.plan)(ctx, root, allow))
+            .transpose()
+    }
+}
+
+/// Native launch overrides for a Session with an isolated config directory.
+pub struct SessionConfigLaunch {
+    /// Launch program, arguments and environment for this Session.
+    pub launch: AcpLaunchSpec,
+    /// Adapter-specific ACP request metadata for new and resumed Sessions.
+    pub metadata: serde_json::Value,
+}
+
+/// One private file in the Session config directory.
+pub struct SessionConfigFile {
+    /// Destination under the Session config directory.
+    pub path: PathBuf,
+    /// Exact bytes to write.
+    pub contents: Vec<u8>,
+}
+
+/// Native files and approved hook dependencies needed by a Session.
+pub struct SessionConfigFiles {
+    /// Files owned by the Session.
+    pub files: Vec<SessionConfigFile>,
+    /// Content-addressed hook scripts shared with Machine generation.
+    pub hook_scripts: Option<crate::HookScriptSnapshot>,
+}
+
+/// Failure to plan native files for a Session.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionConfigError {
+    /// The selected Agent config could not be rendered.
+    #[error(transparent)]
+    Generation(#[from] HarnessGenerationError),
+    /// A selected entry references an unavailable secret.
+    #[error(transparent)]
+    Entry(#[from] crate::EntryGenerationError),
+}
+
+type PlanSession = fn(
+    &GenerationContext<'_>,
+    &Path,
+    &mut crate::plan::CommandFilter<'_>,
+) -> Result<SessionConfigFiles, SessionConfigError>;
+
+pub(crate) struct SessionConfigSlot {
+    pub(crate) login_var: Option<&'static str>,
+    pub(crate) launch: fn(&Path) -> SessionConfigLaunch,
+    pub(crate) plan: PlanSession,
 }
 
 /// Pure ACP subprocess launch specification produced by a Harness adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AcpLaunchSpec {
     /// Executable program name or path.
     pub program: PathBuf,
@@ -128,18 +205,25 @@ pub struct AcpLaunchSpec {
     pub env: BTreeMap<String, String>,
 }
 
+impl fmt::Debug for AcpLaunchSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AcpLaunchSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env_names", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 /// A Phase 2 slot whose implementation is pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("not supported yet")]
 pub struct NotSupportedYet;
 
-/// Phase 2 adapter slots. Each slot reports its support explicitly.
+/// Phase 2 adapter slots that are pending implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Phase2Slots {
-    /// ACP executable and leading arguments.
-    pub launch: NotSupportedYet,
-    /// Native files, environment, and overrides for a Session.
-    pub session_config_plan: NotSupportedYet,
     /// Login prerequisite check.
     pub login_check: NotSupportedYet,
     /// Sessionless usage reader and refresh rule.
@@ -152,8 +236,6 @@ pub struct Phase2Slots {
 
 impl Phase2Slots {
     pub(crate) const NOT_SUPPORTED_YET: Self = Self {
-        launch: NotSupportedYet,
-        session_config_plan: NotSupportedYet,
         login_check: NotSupportedYet,
         usage_reader: NotSupportedYet,
         limit_signal: NotSupportedYet,
@@ -190,4 +272,5 @@ pub(crate) struct Adapter {
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
     pub(crate) phase2: Phase2Slots,
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
+    pub(crate) session_config: Option<SessionConfigSlot>,
 }

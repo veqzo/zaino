@@ -363,6 +363,195 @@ where
 }
 
 #[tokio::test]
+async fn claude_session_reports_missing_login_before_launch() -> anyhow::Result<()> {
+    if rerun_without_claude_login("sessions::claude_session_reports_missing_login_before_launch")? {
+        return Ok(());
+    }
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(&mut ws, 2, METHOD_WORKSPACE_ADD, Some(json!({"path":repo}))).await?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id": added["result"]["workspace"]["id"],
+            "harness": "claude",
+        })),
+    )
+    .await?;
+    assert!(
+        created["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("CLAUDE_CODE_OAUTH_TOKEN"),
+        "{created}"
+    );
+    assert!(
+        !harness
+            .tmp
+            .path()
+            .join("data/sessions/sess-1/config")
+            .exists()
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_session_uses_private_role_config_and_removes_it_on_archive() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::claude_session_uses_private_role_config_and_removes_it_on_archive",
+    )? {
+        return Ok(());
+    }
+    let harness = SessionTestHarness::start().await?;
+    let root = harness.tmp.path();
+    let store = root.join(".zaino");
+    let main_memory = root.join(".claude/CLAUDE.md");
+    std::fs::create_dir(root.join(".claude"))?;
+    std::fs::write(&main_memory, b"Main config memory")?;
+    std::fs::write(
+        store.join("roles/reviewer.toml"),
+        "instructions = 'Review the change.'\npolicy = 'review'\n",
+    )?;
+    std::fs::write(
+        store.join("policies/review.toml"),
+        "mode = 'default'\ndeny = ['${SESSION_TEST_TOOL}']\n",
+    )?;
+    std::fs::write(
+        store.join("rules/selected.md"),
+        "---\nroles: [reviewer]\nmachines: [sessions-test]\n---\nSelected rule.\n",
+    )?;
+    std::fs::write(
+        store.join("rules/other.md"),
+        "---\nroles: [implementer]\n---\nOther rule.\n",
+    )?;
+    let record_path = root.join("launch.json");
+    let local_settings = root.join("config/daemon.toml");
+    let mut settings: toml::Value = toml::from_str(&std::fs::read_to_string(&local_settings)?)?;
+    let programs = toml::from_str(&format!(
+        "[claude-agent-acp]\ncommand = {}\nargs = ['--record-launch', {}]\n",
+        json!(env!("CARGO_BIN_EXE_fake-acp-agent")),
+        json!(record_path),
+    ))?;
+    settings
+        .as_table_mut()
+        .context("settings table")?
+        .insert("programs".to_owned(), programs);
+    std::fs::write(&local_settings, toml::to_string(&settings)?)?;
+    std::fs::write(
+        root.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\nSESSION_TEST_TOOL=Bash\n", // secret-scan:allow
+    )?;
+    let harness = harness.restart().await?;
+    let workspace = harness.tmp.path().join("repo");
+    init_git_repo(&workspace)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path":workspace})),
+    )
+    .await?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id": added["result"]["workspace"]["id"],
+            "harness": "claude",
+            "role": "reviewer",
+        })),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    let record: Value = serde_json::from_slice(&std::fs::read(record_path)?)?;
+    let argv = record["argv"].as_array().context("argv")?;
+    let flag = argv
+        .iter()
+        .position(|arg| arg == "--settings")
+        .context("--settings")?;
+    let settings_file = Path::new(argv[flag + 1].as_str().context("settings path")?);
+    let config_dir = settings_file.parent().context("Session config dir")?;
+    assert!(config_dir.starts_with(harness.tmp.path().join("data")));
+    let env_names = record["env_names"].as_array().context("env names")?;
+    assert!(env_names.contains(&json!("CLAUDE_CONFIG_DIR")));
+    assert!(env_names.contains(&json!("CLAUDE_CODE_OAUTH_TOKEN")));
+    let settings: Value = serde_json::from_slice(&std::fs::read(settings_file)?)?;
+    assert_eq!(settings["permissions"]["deny"], json!(["Bash"]));
+    assert_eq!(
+        settings["claudeMdExcludes"],
+        json!([format!("{}/.claude/**", harness.tmp.path().display()).replace('\\', "/")])
+    );
+    assert!(std::fs::read_to_string(config_dir.join("CLAUDE.md"))?.contains("Review the change."));
+    assert!(config_dir.join("rules/selected.md").is_file());
+    assert!(!config_dir.join("rules/other.md").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            settings_file.metadata()?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let session_id = &created["result"]["session"]["id"];
+    std::fs::remove_file(harness.tmp.path().join(".zaino/roles/reviewer.toml"))?;
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let resumed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": session_id, "text": "Resume the review."})),
+    )
+    .await?;
+    assert!(resumed["error"].is_null(), "{resumed}");
+    assert!(std::fs::read_to_string(config_dir.join("CLAUDE.md"))?.contains("Review the change."));
+
+    let archived = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({
+            "session_id": session_id,
+        })),
+    )
+    .await?;
+    assert_eq!(archived["result"]["session"]["archived"], true);
+    assert!(!config_dir.exists());
+    assert!(
+        config_dir
+            .parent()
+            .context("Session directory")?
+            .join("events.jsonl")
+            .is_file()
+    );
+    assert_eq!(std::fs::read(main_memory)?, b"Main config memory");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+fn rerun_without_claude_login(test: &str) -> anyhow::Result<bool> {
+    if std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_none() {
+        return Ok(false);
+    }
+    let status = Command::new(std::env::current_exe()?)
+        .args(["--exact", test])
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .status()?;
+    anyhow::ensure!(status.success(), "isolated Session test failed");
+    Ok(true)
+}
+
+#[tokio::test]
 async fn session_create_prompt_cancel_and_archive_over_fake_acp_agent() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let record_path = harness.tmp.path().join("session-launch.json");

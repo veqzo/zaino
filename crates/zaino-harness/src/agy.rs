@@ -674,6 +674,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     },
     carry_over_hooks: None,
     acp_launch_spec,
+    session_config: None,
 };
 
 fn import_layout(home: &Path, _: &crate::ClaudePaths) -> crate::import::ImportLayout {

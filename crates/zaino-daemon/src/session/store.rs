@@ -1,0 +1,149 @@
+//! On-disk Session metadata (`meta.json`) and append-only event log (`events.jsonl`).
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionStateKind};
+
+/// Persisted metadata for a single Session stored under `<data_dir>/sessions/<id>/meta.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PersistedSessionMeta {
+    pub(crate) dto: SessionDto,
+    pub(crate) cwd: PathBuf,
+    pub(crate) agent_session_id: Option<String>,
+    pub(crate) supports_load_session: bool,
+}
+
+/// Manages Session directories, `meta.json`, and `events.jsonl` in the Daemon data directory.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionDiskStore {
+    sessions_root: PathBuf,
+}
+
+impl SessionDiskStore {
+    /// Creates a disk store rooted at `<data_dir>/sessions`.
+    pub(crate) fn new(data_dir: &Path) -> Self {
+        Self {
+            sessions_root: data_dir.join("sessions"),
+        }
+    }
+
+    fn session_dir(&self, session_id: &str) -> PathBuf {
+        self.sessions_root.join(session_id)
+    }
+
+    /// Atomically writes `meta.json` for a Session.
+    pub(crate) fn save_meta(&self, meta: &PersistedSessionMeta) -> std::io::Result<()> {
+        let dir = self.session_dir(&meta.dto.id);
+        fs::create_dir_all(&dir)?;
+        let tmp_path = dir.join("meta.json.tmp");
+        let final_path = dir.join("meta.json");
+        let bytes = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
+        fs::write(&tmp_path, bytes)?;
+        fs::rename(tmp_path, final_path)?;
+        Ok(())
+    }
+
+    /// Appends a single sequenced event line to `events.jsonl` and flushes it.
+    pub(crate) fn append_event(
+        &self,
+        session_id: &str,
+        envelope: &SessionEventEnvelope,
+    ) -> std::io::Result<()> {
+        let dir = self.session_dir(session_id);
+        fs::create_dir_all(&dir)?;
+        let log_path = dir.join("events.jsonl");
+        let mut line = serde_json::to_string(envelope).map_err(std::io::Error::other)?;
+        line.push('\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)?;
+        file.write_all(line.as_bytes())?;
+        file.flush()?;
+        Ok(())
+    }
+
+    /// Loads all persisted Sessions from disk, dropping a torn last log line if present.
+    pub(crate) fn load_all(
+        &self,
+    ) -> std::io::Result<Vec<(PersistedSessionMeta, Vec<SessionEventEnvelope>)>> {
+        if !self.sessions_root.exists() {
+            return Ok(Vec::new());
+        }
+
+        let mut loaded = Vec::new();
+        for entry in fs::read_dir(&self.sessions_root)? {
+            let entry = entry?;
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let meta_path = dir.join("meta.json");
+            if !meta_path.is_file() {
+                continue;
+            }
+            let meta_raw = fs::read_to_string(&meta_path)?;
+            let mut meta: PersistedSessionMeta = serde_json::from_str(&meta_raw)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+
+            let events_path = dir.join("events.jsonl");
+            let events = if events_path.is_file() {
+                load_events_jsonl(&events_path)?
+            } else {
+                Vec::new()
+            };
+
+            if let Some(last) = events.last() {
+                meta.dto.latest_seq = last.seq;
+            } else {
+                meta.dto.latest_seq = 0;
+            }
+
+            // On Daemon restart, no ACP subprocess is running yet, so active states normalize to Idle.
+            if matches!(
+                meta.dto.state,
+                SessionStateKind::Running
+                    | SessionStateKind::WaitingForReply
+                    | SessionStateKind::NeedsYou
+            ) {
+                meta.dto.state = SessionStateKind::Idle;
+            }
+
+            loaded.push((meta, events));
+        }
+
+        Ok(loaded)
+    }
+}
+
+fn load_events_jsonl(path: &Path) -> std::io::Result<Vec<SessionEventEnvelope>> {
+    let raw = fs::read_to_string(path)?;
+    let lines: Vec<&str> = raw.lines().filter(|line| !line.trim().is_empty()).collect();
+    let total = lines.len();
+    let mut events = Vec::with_capacity(total);
+
+    for (idx, line) in lines.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        match serde_json::from_str::<SessionEventEnvelope>(line) {
+            Ok(ev) => events.push(ev),
+            Err(err) if is_last => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "dropping torn last line in session event log"
+                );
+            }
+            Err(err) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("corrupt event log line {}: {err}", idx + 1),
+                ));
+            }
+        }
+    }
+
+    Ok(events)
+}

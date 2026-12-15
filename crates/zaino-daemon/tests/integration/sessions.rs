@@ -21,8 +21,8 @@ use zaino_daemon::{
 use zaino_protocol::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, METHOD_INITIALIZE, METHOD_SESSION_ARCHIVE,
     METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST,
-    METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
-    NOTIFY_SESSION_EVENT, PROTOCOL_VERSION,
+    METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE,
+    METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_SESSION_EVENT, PROTOCOL_VERSION,
 };
 
 type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -36,6 +36,16 @@ struct SessionTestHarness {
 impl SessionTestHarness {
     async fn start() -> anyhow::Result<Self> {
         let tmp = TempDir::new()?;
+        Self::start_in(tmp, true).await
+    }
+
+    async fn restart(self) -> anyhow::Result<Self> {
+        let tmp = self.tmp;
+        self.handle.shutdown().await;
+        Self::start_in(tmp, false).await
+    }
+
+    async fn start_in(tmp: TempDir, init: bool) -> anyhow::Result<Self> {
         let overrides = PathOverrides {
             home_dir: Some(tmp.path().to_path_buf()),
             store_dir: Some(tmp.path().join(".zaino")),
@@ -44,15 +54,17 @@ impl SessionTestHarness {
             ..PathOverrides::default()
         };
         let paths = DaemonPaths::resolve(&overrides)?;
-        init_store(paths.store_root())?;
-        save_local_settings(
-            &paths,
-            &LocalSettings {
-                machine: MachineName::new("sessions-test")?,
-                remote: None,
-                role: None,
-            },
-        )?;
+        if init {
+            init_store(paths.store_root())?;
+            save_local_settings(
+                &paths,
+                &LocalSettings {
+                    machine: MachineName::new("sessions-test")?,
+                    remote: None,
+                    role: None,
+                },
+            )?;
+        }
 
         let handle = start_server(ServeConfig {
             paths,
@@ -721,5 +733,203 @@ async fn session_agent_crash_sets_error_state_with_exit_status() -> anyhow::Resu
     );
 
     harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_store_persists_across_daemon_restart_and_normalizes_state() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+
+    let repo_dir = harness.tmp.path().join("persist-repo");
+    init_git_repo(&repo_dir)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let ws_added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = ws_added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_owned();
+
+    // Session 1: completes normally -> idle
+    let s1 = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake", "title": "Normal" })),
+    )
+    .await?;
+    let s1_id = s1["result"]["session"]["id"]
+        .as_str()
+        .expect("s1 id")
+        .to_owned();
+    send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": s1_id, "text": "hi" })),
+    )
+    .await?;
+    wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == s1_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+            && ev["seq"].as_u64().unwrap_or(0) > 1
+    })
+    .await?;
+
+    // Session 2: crashes -> error
+    register_fake_harness(&harness.handle, "crash", None, Vec::new());
+    let s2 = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake", "title": "Crashed" })),
+    )
+    .await?;
+    let s2_id = s2["result"]["session"]["id"]
+        .as_str()
+        .expect("s2 id")
+        .to_owned();
+    send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": s2_id, "text": "boom" })),
+    )
+    .await?;
+    wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == s2_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "error"
+    })
+    .await?;
+
+    // Verify metadata and event logs live in Daemon data_dir, outside .zaino Store.
+    let data_sessions = harness.tmp.path().join("data").join("sessions");
+    assert!(data_sessions.join(&s1_id).join("meta.json").is_file());
+    assert!(data_sessions.join(&s1_id).join("events.jsonl").is_file());
+    assert!(!harness.tmp.path().join(".zaino").join("sessions").exists());
+
+    // Restart Daemon.
+    drop(ws);
+    let harness = harness.restart().await?;
+    let mut ws2 = harness.connect().await?;
+    initialize_v3(&mut ws2, 10).await?;
+
+    let workspaces = send_rpc(&mut ws2, 11, METHOD_WORKSPACE_LIST, None).await?;
+    assert_eq!(
+        workspaces["result"]["workspaces"]
+            .as_array()
+            .expect("workspaces")
+            .len(),
+        1
+    );
+
+    let sessions = send_rpc(&mut ws2, 12, METHOD_SESSION_LIST, Some(json!({}))).await?;
+    let list = sessions["result"]["sessions"].as_array().expect("sessions");
+    assert_eq!(list.len(), 2);
+    let loaded_s1 = list.iter().find(|s| s["id"] == s1_id).expect("s1 loaded");
+    let loaded_s2 = list.iter().find(|s| s["id"] == s2_id).expect("s2 loaded");
+    assert_eq!(loaded_s1["state"], "idle");
+    assert_eq!(loaded_s2["state"], "error");
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_store_drops_torn_last_log_line_on_load() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+
+    let repo_dir = harness.tmp.path().join("torn-repo");
+    init_git_repo(&repo_dir)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let ws_added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = ws_added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_owned();
+
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake" })),
+    )
+    .await?;
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": session_id, "text": "hello" })),
+    )
+    .await?;
+    let (done_ev, _) = wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+            && ev["seq"].as_u64().unwrap_or(0) > 1
+    })
+    .await?;
+    let valid_latest_seq = done_ev["seq"].as_u64().expect("seq");
+
+    drop(ws);
+    let tmp_dir = harness.tmp;
+    harness.handle.shutdown().await;
+
+    // Append a torn (truncated) last line to events.jsonl.
+    let log_path = tmp_dir
+        .path()
+        .join("data")
+        .join("sessions")
+        .join(&session_id)
+        .join("events.jsonl");
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log_path)?;
+        file.write_all(b"{\"session_id\":\"sess-1\",\"seq\":999,\"broken")?;
+    }
+
+    let harness2 = SessionTestHarness::start_in(tmp_dir, false).await?;
+    let mut ws2 = harness2.connect().await?;
+    initialize_v3(&mut ws2, 10).await?;
+
+    let sub = send_rpc(
+        &mut ws2,
+        11,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": session_id })),
+    )
+    .await?;
+    assert!(sub["error"].is_null(), "subscribe failed: {sub}");
+    assert_eq!(sub["result"]["latest_seq"], valid_latest_seq);
+    let events = sub["result"]["events"].as_array().expect("events");
+    assert_eq!(
+        events.last().and_then(|e| e["seq"].as_u64()),
+        Some(valid_latest_seq)
+    );
+
+    harness2.handle.shutdown().await;
     Ok(())
 }

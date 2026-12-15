@@ -1,10 +1,12 @@
 //! Workspace registration and git repository validation for Zaino Daemon.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zaino_protocol::WorkspaceDto;
 
@@ -56,15 +58,25 @@ pub enum WorkspaceError {
     /// Internal state lock was poisoned.
     #[error("workspace registry lock poisoned")]
     LockPoisoned,
+    /// Failed to read or write persisted Workspace registry.
+    #[error("failed to persist workspace registry `{path}`: {source}")]
+    Persist {
+        /// Registry file path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Manages registered Workspaces for the Daemon.
 #[derive(Debug, Default)]
 pub(crate) struct WorkspaceManager {
     inner: Mutex<WorkspaceRegistry>,
+    persist_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct WorkspaceRegistry {
     by_id: BTreeMap<String, WorkspaceDto>,
     by_path: BTreeMap<PathBuf, String>,
@@ -72,9 +84,34 @@ struct WorkspaceRegistry {
 }
 
 impl WorkspaceManager {
-    /// Creates an empty Workspace registry.
+    /// Creates an in-memory Workspace registry.
+    #[expect(dead_code, reason = "used by unit tests without disk persistence")]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Loads the persisted Workspace registry from `<data_dir>/workspaces.json`, or creates an empty one.
+    pub(crate) fn load_or_new(data_dir: &Path) -> Result<Self, WorkspaceError> {
+        let persist_path = data_dir.join("workspaces.json");
+        let registry = if persist_path.is_file() {
+            let raw =
+                fs::read_to_string(&persist_path).map_err(|source| WorkspaceError::Persist {
+                    path: persist_path.clone(),
+                    source,
+                })?;
+            serde_json::from_str::<WorkspaceRegistry>(&raw).map_err(|err| {
+                WorkspaceError::Persist {
+                    path: persist_path.clone(),
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+                }
+            })?
+        } else {
+            WorkspaceRegistry::default()
+        };
+        Ok(Self {
+            inner: Mutex::new(registry),
+            persist_path: Some(persist_path),
+        })
     }
 
     /// Validates that `raw_path` is an existing git repository and registers it.
@@ -147,6 +184,28 @@ impl WorkspaceManager {
 
         guard.by_path.insert(canonical, id.clone());
         guard.by_id.insert(id, dto.clone());
+        if let Some(ref path) = self.persist_path {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|source| WorkspaceError::Persist {
+                    path: path.clone(),
+                    source,
+                })?;
+            }
+            let tmp = path.with_extension("json.tmp");
+            let bytes =
+                serde_json::to_vec_pretty(&*guard).map_err(|err| WorkspaceError::Persist {
+                    path: path.clone(),
+                    source: std::io::Error::other(err),
+                })?;
+            fs::write(&tmp, bytes).map_err(|source| WorkspaceError::Persist {
+                path: path.clone(),
+                source,
+            })?;
+            fs::rename(&tmp, path).map_err(|source| WorkspaceError::Persist {
+                path: path.clone(),
+                source,
+            })?;
+        }
         Ok(dto)
     }
 

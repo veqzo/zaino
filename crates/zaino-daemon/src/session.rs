@@ -2,9 +2,10 @@
 
 pub(crate) mod acp;
 pub(crate) mod adapter;
+pub(crate) mod store;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,6 +23,7 @@ use crate::workspace::{WorkspaceError, WorkspaceManager};
 
 use acp::{AcpClient, AcpError, AcpIncoming};
 use adapter::HarnessRegistry;
+use store::{PersistedSessionMeta, SessionDiskStore};
 
 /// Errors produced by Session lifecycle operations.
 #[derive(Debug, Error)]
@@ -95,15 +97,14 @@ struct PendingPermission {
 
 struct SessionRecord {
     dto: SessionDto,
-    #[expect(dead_code, reason = "used by session/load in #150")]
     cwd: PathBuf,
     agent_session_id: Option<String>,
-    #[expect(dead_code, reason = "used by session/load in #150")]
     supports_load_session: bool,
     events: Vec<SessionEventEnvelope>,
     pending_permissions: HashMap<String, PendingPermission>,
     acp: Option<Arc<AcpClient>>,
     archiving: bool,
+    store: SessionDiskStore,
 }
 
 pub(crate) struct SessionEntry {
@@ -118,23 +119,57 @@ pub(crate) struct SessionManager {
     notifications: broadcast::Sender<JsonRpcNotification>,
     harnesses: Arc<HarnessRegistry>,
     workspaces: Arc<WorkspaceManager>,
+    store: SessionDiskStore,
 }
 
 impl SessionManager {
-    /// Creates a new [`SessionManager`] backed by the shared Harness registry and Workspace registry.
-    pub(crate) fn new(
+    /// Creates a [`SessionManager`] and loads any persisted Sessions from `<data_dir>/sessions`.
+    pub(crate) fn load_or_new(
+        data_dir: &Path,
         notifications: broadcast::Sender<JsonRpcNotification>,
         harnesses: Arc<HarnessRegistry>,
         workspaces: Arc<WorkspaceManager>,
-    ) -> Self {
-        Self {
-            sessions: RwLock::new(BTreeMap::new()),
-            next_session_seq: AtomicU64::new(1),
+    ) -> Result<Self, std::io::Error> {
+        let store = SessionDiskStore::new(data_dir);
+        let loaded = store.load_all()?;
+        let mut sessions = BTreeMap::new();
+        let mut max_seq_num = 0_u64;
+
+        for (meta, events) in loaded {
+            if let Some(num) = meta
+                .dto
+                .id
+                .strip_prefix("sess-")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                max_seq_num = max_seq_num.max(num);
+            }
+            let id = meta.dto.id.clone();
+            let entry = Arc::new(SessionEntry {
+                record: Mutex::new(SessionRecord {
+                    dto: meta.dto,
+                    cwd: meta.cwd,
+                    agent_session_id: meta.agent_session_id,
+                    supports_load_session: meta.supports_load_session,
+                    events,
+                    pending_permissions: HashMap::new(),
+                    acp: None,
+                    archiving: false,
+                    store: store.clone(),
+                }),
+            });
+            sessions.insert(id, entry);
+        }
+
+        Ok(Self {
+            sessions: RwLock::new(sessions),
+            next_session_seq: AtomicU64::new(max_seq_num + 1),
             next_perm_seq: AtomicU64::new(1),
             notifications,
             harnesses,
             workspaces,
-        }
+            store,
+        })
     }
 
     /// Creates a Session in a Workspace, spawns its ACP Harness subprocess, and completes handshake.
@@ -197,6 +232,7 @@ impl SessionManager {
             pending_permissions: HashMap::new(),
             acp: Some(Arc::clone(&acp)),
             archiving: false,
+            store: self.store.clone(),
         };
         record_and_emit(
             &mut record,
@@ -337,6 +373,9 @@ impl SessionManager {
                         Some("turn_completed".to_owned()),
                         None,
                     );
+                }
+                Err(AcpError::Closed { .. }) => {
+                    // Process exit / stdout EOF is reported by `AcpIncoming::Exited` with the ExitStatus.
                 }
                 Err(err) => {
                     if guard.dto.state != SessionStateKind::Error {
@@ -727,6 +766,18 @@ fn record_and_emit(
         event,
     };
     record.events.push(envelope.clone());
+    if let Err(err) = record.store.append_event(&record.dto.id, &envelope) {
+        tracing::warn!(session_id = %record.dto.id, error = %err, "failed to append session event");
+    }
+    let meta = PersistedSessionMeta {
+        dto: record.dto.clone(),
+        cwd: record.cwd.clone(),
+        agent_session_id: record.agent_session_id.clone(),
+        supports_load_session: record.supports_load_session,
+    };
+    if let Err(err) = record.store.save_meta(&meta) {
+        tracing::warn!(session_id = %record.dto.id, error = %err, "failed to save session metadata");
+    }
     if let Ok(payload) = serde_json::to_value(&envelope) {
         drop(notifications.send(JsonRpcNotification::new(NOTIFY_SESSION_EVENT, payload)));
     }

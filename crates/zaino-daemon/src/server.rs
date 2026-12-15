@@ -86,6 +86,9 @@ pub enum ServerError {
     /// Failed to read `ZAINO_ROLE` at startup.
     #[error("failed to read ZAINO_ROLE: {0}")]
     EnvRole(#[from] MachineIdentityError),
+    /// Failed to load persisted Workspace or Session state from the Daemon data directory.
+    #[error("failed to load persisted Daemon state: {0}")]
+    StateLoad(String),
 }
 
 /// Configuration for [`start_server`].
@@ -171,12 +174,19 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
 
     let (notif_tx, _) = broadcast::channel::<JsonRpcNotification>(NOTIFICATION_CHANNEL_CAPACITY);
     let harnesses = Arc::new(HarnessRegistry::with_builtins());
-    let workspaces = Arc::new(WorkspaceManager::new());
-    let sessions = Arc::new(SessionManager::new(
-        notif_tx.clone(),
-        Arc::clone(&harnesses),
-        Arc::clone(&workspaces),
-    ));
+    let workspaces = Arc::new(
+        WorkspaceManager::load_or_new(config.paths.data_dir())
+            .map_err(|err| ServerError::StateLoad(err.to_string()))?,
+    );
+    let sessions = Arc::new(
+        SessionManager::load_or_new(
+            config.paths.data_dir(),
+            notif_tx.clone(),
+            Arc::clone(&harnesses),
+            Arc::clone(&workspaces),
+        )
+        .map_err(|err| ServerError::StateLoad(err.to_string()))?,
+    );
     let state = ServerState {
         paths: config.paths.clone(),
         env_role: config.env_role.clone(),

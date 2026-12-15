@@ -26,6 +26,7 @@ use zaino_protocol::{
 
 use crate::identity::{MachineIdentityError, read_env_role};
 use crate::paths::DaemonPaths;
+use crate::workspace::WorkspaceManager;
 
 use auth::AuthToken;
 use handlers::{ServerState, dispatch_request};
@@ -165,6 +166,7 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
         notifications: notif_tx.clone(),
         shutdown: config.shutdown.clone(),
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+        workspaces: Arc::new(WorkspaceManager::new()),
     };
 
     let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone());

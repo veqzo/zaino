@@ -17,7 +17,8 @@ use zaino_protocol::{
     PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
     PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
     PackagesUpdateParams, PackagesUpdateResult, SettingsGetResult, SettingsUpdateParams,
-    SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
+    SyncRunResult, SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams,
+    WorkspaceAddResult, WorkspaceListResult,
 };
 
 pub use mock::MockDaemonClient;
@@ -201,6 +202,12 @@ pub trait DaemonClient: Send + Sync {
         &self,
         params: PackagesRemoveParams,
     ) -> ClientFuture<'_, PackagesRemoveResult>;
+
+    /// Adds an existing git repository as a Workspace via `workspace.add`.
+    fn workspace_add(&self, params: WorkspaceAddParams) -> ClientFuture<'_, WorkspaceAddResult>;
+
+    /// Lists registered Workspaces via `workspace.list`.
+    fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult>;
 
     /// Subscribes to live server-push notifications (`config.changed`, etc.).
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification>;

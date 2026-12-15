@@ -14,7 +14,7 @@ use zaino_protocol::{
     PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
     PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
     ProtocolVersion, SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SyncRunResult,
-    SyncStatusResult,
+    SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -98,6 +98,7 @@ pub struct MockDaemonClient {
     check_updates_calls: Mutex<usize>,
     restart_accepted: Mutex<bool>,
     sync_status_calls: AtomicUsize,
+    workspaces: Mutex<Vec<WorkspaceDto>>,
     sync_run_calls: AtomicUsize,
     settings_update_calls: AtomicUsize,
     restart_calls: AtomicUsize,
@@ -221,6 +222,7 @@ impl MockDaemonClient {
             sync_run_calls: AtomicUsize::new(0),
             settings_update_calls: AtomicUsize::new(0),
             restart_calls: AtomicUsize::new(0),
+            workspaces: Mutex::new(Vec::new()),
         }
     }
 
@@ -556,6 +558,7 @@ impl DaemonClient for MockDaemonClient {
                     agent_config: true,
                     skill_packages: true,
                     store_sync: true,
+                    sessions: true,
                     supported_harnesses: Vec::new(),
                 },
             })
@@ -920,5 +923,48 @@ impl DaemonClient for MockDaemonClient {
 
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification> {
         self.notifications.subscribe()
+    }
+
+    fn workspace_add(&self, params: WorkspaceAddParams) -> ClientFuture<'_, WorkspaceAddResult> {
+        Box::pin(async move {
+            let mut guard = self
+                .workspaces
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(existing) = guard.iter().find(|w| w.path == params.path).cloned() {
+                return Ok(WorkspaceAddResult {
+                    workspace: existing,
+                });
+            }
+            let id = format!("ws-{}", guard.len() + 1);
+            let name = std::path::Path::new(&params.path)
+                .file_name()
+                .map_or_else(|| params.path.clone(), |n| n.to_string_lossy().into_owned());
+            let ws = WorkspaceDto {
+                id,
+                path: params.path,
+                name,
+                branch: Some("main".to_owned()),
+                created_at_ms: 0,
+            };
+            guard.push(ws.clone());
+            Ok(WorkspaceAddResult { workspace: ws })
+        })
+    }
+
+    fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
+        Box::pin(async move {
+            let guard = self
+                .workspaces
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            Ok(WorkspaceListResult {
+                workspaces: guard.clone(),
+            })
+        })
     }
 }

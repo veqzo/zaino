@@ -11,6 +11,7 @@ mod paths;
 mod server;
 mod status;
 mod sync;
+mod workspace;
 
 use zaino_harness::Harness;
 use zaino_protocol::ProtocolVersion;

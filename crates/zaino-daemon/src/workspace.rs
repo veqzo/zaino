@@ -1,0 +1,207 @@
+//! Workspace registration and git repository validation for Zaino Daemon.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use thiserror::Error;
+use zaino_protocol::WorkspaceDto;
+
+use crate::git::{GitError, run_git_raw};
+
+const WORKSPACE_GIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Errors produced when adding or looking up a Workspace.
+#[derive(Debug, Error)]
+pub enum WorkspaceError {
+    /// Target path does not exist or is not a directory.
+    #[error("workspace path `{path}` is not an existing directory")]
+    NotDirectory {
+        /// Rejected filesystem path.
+        path: String,
+    },
+    /// Failed to canonicalize the target directory.
+    #[error("failed to canonicalize workspace path `{path}`: {source}")]
+    Canonicalize {
+        /// Raw filesystem path.
+        path: String,
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Target directory is not a git repository or worktree.
+    #[error("workspace path `{path}` is not a git repository: {reason}")]
+    NotGitRepository {
+        /// Canonicalized directory path.
+        path: String,
+        /// Reason reported by git.
+        reason: String,
+    },
+    /// Failed to execute `git` while inspecting the workspace directory.
+    #[error("failed to inspect git repository at `{path}`: {source}")]
+    Git {
+        /// Canonicalized directory path.
+        path: String,
+        /// Underlying git error.
+        #[source]
+        source: GitError,
+    },
+    /// Workspace identifier was not found.
+    #[error("workspace `{id}` not found")]
+    NotFound {
+        /// Requested workspace ID.
+        id: String,
+    },
+    /// Internal state lock was poisoned.
+    #[error("workspace registry lock poisoned")]
+    LockPoisoned,
+}
+
+/// Manages registered Workspaces for the Daemon.
+#[derive(Debug, Default)]
+pub(crate) struct WorkspaceManager {
+    inner: Mutex<WorkspaceRegistry>,
+}
+
+#[derive(Debug, Default)]
+struct WorkspaceRegistry {
+    by_id: BTreeMap<String, WorkspaceDto>,
+    by_path: BTreeMap<PathBuf, String>,
+    next_seq: u64,
+}
+
+impl WorkspaceManager {
+    /// Creates an empty Workspace registry.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validates that `raw_path` is an existing git repository and registers it.
+    pub(crate) fn add(&self, raw_path: &str) -> Result<WorkspaceDto, WorkspaceError> {
+        let trimmed = raw_path.trim();
+        let path = Path::new(trimmed);
+        if !path.is_dir() {
+            return Err(WorkspaceError::NotDirectory {
+                path: raw_path.to_owned(),
+            });
+        }
+
+        let canonical =
+            dunce::canonicalize(path).map_err(|source| WorkspaceError::Canonicalize {
+                path: raw_path.to_owned(),
+                source,
+            })?;
+        let canonical_str = canonical.display().to_string();
+
+        let git_check = run_git_raw(
+            Some(&canonical),
+            ["rev-parse", "--is-inside-work-tree"],
+            WORKSPACE_GIT_TIMEOUT,
+        )
+        .map_err(|source| WorkspaceError::Git {
+            path: canonical_str.clone(),
+            source,
+        })?;
+
+        if !git_check.status.success() || git_check.stdout_lossy().trim() != "true" {
+            let reason = git_check.stderr_lossy().trim().to_owned();
+            let reason = if reason.is_empty() {
+                "git rev-parse did not report a work tree".to_owned()
+            } else {
+                reason
+            };
+            return Err(WorkspaceError::NotGitRepository {
+                path: canonical_str,
+                reason,
+            });
+        }
+
+        let branch = read_current_branch(&canonical);
+        let name = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| canonical_str.clone());
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| WorkspaceError::LockPoisoned)?;
+
+        if let Some(existing_id) = guard.by_path.get(&canonical).cloned()
+            && let Some(existing) = guard.by_id.get(&existing_id).cloned()
+        {
+            return Ok(existing);
+        }
+
+        guard.next_seq += 1;
+        let id = format!("ws-{}", guard.next_seq);
+        let dto = WorkspaceDto {
+            id: id.clone(),
+            path: canonical_str,
+            name,
+            branch,
+            created_at_ms: now_epoch_ms(),
+        };
+
+        guard.by_path.insert(canonical, id.clone());
+        guard.by_id.insert(id, dto.clone());
+        Ok(dto)
+    }
+
+    /// Lists all registered Workspaces ordered by creation ID.
+    pub(crate) fn list(&self) -> Result<Vec<WorkspaceDto>, WorkspaceError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| WorkspaceError::LockPoisoned)?;
+        Ok(guard.by_id.values().cloned().collect())
+    }
+
+    /// Looks up a registered Workspace by ID.
+    #[expect(dead_code, reason = "used by Session creation in the next step")]
+    pub(crate) fn get(&self, id: &str) -> Result<WorkspaceDto, WorkspaceError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| WorkspaceError::LockPoisoned)?;
+        guard
+            .by_id
+            .get(id)
+            .cloned()
+            .ok_or_else(|| WorkspaceError::NotFound { id: id.to_owned() })
+    }
+}
+
+fn read_current_branch(repo_dir: &Path) -> Option<String> {
+    if let Ok(output) = run_git_raw(
+        Some(repo_dir),
+        ["rev-parse", "--abbrev-ref", "HEAD"],
+        WORKSPACE_GIT_TIMEOUT,
+    ) && output.status.success()
+    {
+        let branch = output.stdout_lossy().trim().to_owned();
+        if !branch.is_empty() && branch != "HEAD" {
+            return Some(branch);
+        }
+    }
+
+    let output = run_git_raw(
+        Some(repo_dir),
+        ["symbolic-ref", "--short", "HEAD"],
+        WORKSPACE_GIT_TIMEOUT,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = output.stdout_lossy().trim().to_owned();
+    (!branch.is_empty()).then_some(branch)
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}

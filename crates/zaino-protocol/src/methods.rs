@@ -44,6 +44,10 @@ pub const METHOD_SYNC_RUN: &str = "sync.run";
 pub const METHOD_SETTINGS_GET: &str = "settings.get";
 /// Method name for updating Machine-local Daemon settings.
 pub const METHOD_SETTINGS_UPDATE: &str = "settings.update";
+/// Method name for adding an existing git repository as a Workspace.
+pub const METHOD_WORKSPACE_ADD: &str = "workspace.add";
+/// Method name for listing registered Workspaces.
+pub const METHOD_WORKSPACE_LIST: &str = "workspace.list";
 
 /// Notification emitted when Store or native config files change.
 pub const NOTIFY_CONFIG_CHANGED: &str = "config.changed";
@@ -109,6 +113,9 @@ pub struct DaemonCapabilities {
     pub skill_packages: bool,
     /// Daemon supports Store git sync RPCs.
     pub store_sync: bool,
+    /// Daemon supports Workspace and ACP Session RPCs.
+    #[serde(default)]
+    pub sessions: bool,
     /// Harnesses supported by this Daemon build.
     pub supported_harnesses: Vec<HarnessKind>,
 }
@@ -793,6 +800,43 @@ pub struct SyncStatusChangedNotification {
 pub struct PackagesChangedNotification {
     /// Reason for the notification (`"filesystem"`, `"add"`, `"update"`, `"remove"`).
     pub reason: String,
+}
+
+/// Wire representation of a registered Workspace on the Daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDto {
+    /// Stable Daemon-assigned Workspace identifier.
+    pub id: String,
+    /// Canonical filesystem path of the git repository or worktree.
+    pub path: String,
+    /// Display name derived from the directory name.
+    pub name: String,
+    /// Current git branch name, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Unix epoch milliseconds when the Workspace was added.
+    pub created_at_ms: u64,
+}
+
+/// Parameters for `workspace.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceAddParams {
+    /// Filesystem path to an existing git repository.
+    pub path: String,
+}
+
+/// Result returned by `workspace.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceAddResult {
+    /// Added or existing Workspace entry.
+    pub workspace: WorkspaceDto,
+}
+
+/// Result returned by `workspace.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceListResult {
+    /// Registered Workspaces in insertion/sorted order.
+    pub workspaces: Vec<WorkspaceDto>,
 }
 
 #[cfg(test)]

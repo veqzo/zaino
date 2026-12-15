@@ -27,18 +27,20 @@ pub use methods::{
     METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
-    NOTIFY_SYNC_STATUS_CHANGED, PACKAGE_UPDATE_MERGE_CONFLICT_KIND, PackageListItemDto,
-    PackageSkillPatchDto, PackageUpdateCheckDto, PackageUpdateConflictData,
-    PackageUpdateOutcomeDto, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
-    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
-    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SuggestedDirectory, SyncRunResult,
+    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
+    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED,
+    PACKAGE_UPDATE_MERGE_CONFLICT_KIND, PackageListItemDto, PackageSkillPatchDto,
+    PackageUpdateCheckDto, PackageUpdateConflictData, PackageUpdateOutcomeDto, PackagesAddParams,
+    PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
+    PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams,
+    PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, SettingsGetResult,
+    SettingsUpdateParams, StoreEntrySummary, SuggestedDirectory, SyncRunResult,
     SyncStatusChangedNotification, SyncStatusResult, TokenEstimateDto, UpstreamStatusDto,
+    WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
 
 /// Current integer wire protocol version negotiated during `initialize`.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// A Store-relative wire path with unambiguous, slash-separated components.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

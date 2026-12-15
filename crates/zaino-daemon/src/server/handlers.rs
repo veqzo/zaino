@@ -3,6 +3,7 @@
 mod config;
 mod packages;
 mod status;
+mod workspace;
 
 use std::sync::Arc;
 
@@ -18,12 +19,14 @@ use zaino_protocol::{
     METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
-    NOTIFY_SYNC_STATUS_CHANGED, PackagesChangedNotification, SyncStatusChangedNotification,
+    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
+    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED,
+    PackagesChangedNotification, SyncStatusChangedNotification,
 };
 
 use crate::identity::{read_env_machine, resolve_machine_identity};
 use crate::paths::DaemonPaths;
+use crate::workspace::WorkspaceManager;
 
 use config::{
     handle_config_adopt, handle_config_import_file, handle_config_list, handle_config_read,
@@ -38,6 +41,7 @@ use status::{
     handle_effective_compute, handle_initialize, handle_settings_get, handle_settings_update,
     handle_sync_run, handle_sync_status,
 };
+use workspace::{handle_workspace_add, handle_workspace_list};
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
@@ -46,6 +50,7 @@ pub(crate) struct ServerState {
     pub(crate) notifications: broadcast::Sender<JsonRpcNotification>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) mutation_lock: Arc<Mutex<()>>,
+    pub(crate) workspaces: Arc<WorkspaceManager>,
 }
 
 pub(crate) async fn dispatch_request(
@@ -92,6 +97,8 @@ pub(crate) async fn dispatch_request(
         METHOD_SYNC_RUN => handle_sync_run(state, req.params).await,
         METHOD_SETTINGS_GET => handle_settings_get(state, req.params).await,
         METHOD_SETTINGS_UPDATE => handle_settings_update(state, req.params).await,
+        METHOD_WORKSPACE_ADD => handle_workspace_add(state, req.params).await,
+        METHOD_WORKSPACE_LIST => handle_workspace_list(state, req.params).await,
         other => Err(JsonRpcError::method_not_found(other)),
     };
 

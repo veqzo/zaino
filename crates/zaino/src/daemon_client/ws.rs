@@ -30,12 +30,13 @@ use zaino_protocol::{
     METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
-    NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
-    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
-    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    ProtocolVersion, RequestId, SettingsGetResult, SettingsUpdateParams, SyncRunResult,
-    SyncStatusChangedNotification, SyncStatusResult,
+    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
+    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams,
+    PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
+    PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams,
+    PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, RequestId,
+    SettingsGetResult, SettingsUpdateParams, SyncRunResult, SyncStatusChangedNotification,
+    SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult, WorkspaceListResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -356,6 +357,14 @@ impl DaemonClient for WsDaemonClient {
         params: PackagesRemoveParams,
     ) -> ClientFuture<'_, PackagesRemoveResult> {
         Box::pin(async move { self.call(METHOD_PACKAGES_REMOVE, Some(&params)).await })
+    }
+
+    fn workspace_add(&self, params: WorkspaceAddParams) -> ClientFuture<'_, WorkspaceAddResult> {
+        Box::pin(async move { self.call(METHOD_WORKSPACE_ADD, Some(&params)).await })
+    }
+
+    fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
+        Box::pin(async move { self.call::<(), _>(METHOD_WORKSPACE_LIST, None).await })
     }
 
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification> {

@@ -8,13 +8,22 @@ use super::*;
 use crate::assets::FontFamilies;
 use crate::daemon_client::MockDaemonClient;
 
+#[expect(
+    clippy::expect_used,
+    reason = "a missing mock response or UI element fails the test"
+)]
 async fn switch_lineup(
     app: &mut TestAppContext,
     refusal: Option<&str>,
     mixed: bool,
     expected: &'static str,
 ) {
-    let runtime = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
+    let runtime = Arc::new(
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime"),
+    );
     let client = Arc::new(MockDaemonClient::new());
     let fixture = LineupListResult {
         machine: Some("example".into()),
@@ -41,7 +50,7 @@ async fn switch_lineup(
         );
         other
     });
-    let init = client.initialize().await.unwrap();
+    let init = client.initialize().await.expect("mock initialize");
     let (_, view) = app.add_window_view(|_, cx| {
         let fonts = FontFamilies {
             ui: ".SystemUIFont".into(),
@@ -82,11 +91,16 @@ async fn switch_lineup(
         assert!(view.debug_bounds("lineup-active-0-two").is_some());
         assert!(view.debug_bounds("lineup-active-1-one").is_some());
         assert_eq!(
-            other.lineup_list().await.unwrap().active_id.as_deref(),
+            other
+                .lineup_list()
+                .await
+                .expect("second Daemon status")
+                .active_id
+                .as_deref(),
             Some("one")
         );
     }
-    let status = client.lineup_list().await.unwrap();
+    let status = client.lineup_list().await.expect("first Daemon status");
     assert_eq!(
         status.active_id.as_deref(),
         Some(if refusal.is_some() { "one" } else { "two" })

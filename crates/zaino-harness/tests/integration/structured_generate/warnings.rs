@@ -53,7 +53,8 @@ fn warns_when_claude_mcp_passthrough_var_is_only_in_dotenv() {
         .warnings
         .iter()
         .filter_map(|w| match w {
-            GenerationWarning::ClaudeMcpDotenvOnlyVar {
+            GenerationWarning::McpDotenvOnlyVar {
+                harness: Harness::Claude,
                 server_name,
                 var_name,
                 ..

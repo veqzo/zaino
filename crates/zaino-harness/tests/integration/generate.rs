@@ -410,7 +410,8 @@ fn enforces_agy_24kb_limit_while_exempting_claude_only_rules() {
         .expect_err("24 KB + 1 byte rule must fail");
     assert!(matches!(
         err,
-        HarnessGenerationError::AgyRuleTooLarge {
+        HarnessGenerationError::RuleTooLarge {
+            harness: Harness::Agy,
             ref store_path,
             bytes,
             max_bytes,
@@ -447,7 +448,10 @@ fn enforces_agy_24kb_limit_while_exempting_claude_only_rules() {
     };
     assert!(matches!(
         plan_md_harness(Harness::Agy, &big_root, &ws, tmp.path()),
-        Err(HarnessGenerationError::AgyRuleTooLarge { .. })
+        Err(HarnessGenerationError::RuleTooLarge {
+            harness: Harness::Agy,
+            ..
+        })
     ));
 }
 
@@ -476,7 +480,8 @@ fn warns_near_20k_agy_always_on_budget_and_excludes_model_decision_and_stripped_
     assert!(
         matches!(
             &plan.warnings[0],
-            GenerationWarning::AgyAlwaysOnBudget {
+            GenerationWarning::AlwaysOnBudget {
+                harness: Harness::Agy,
                 tokens,
                 warn_threshold,
                 budget,

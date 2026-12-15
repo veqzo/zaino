@@ -404,29 +404,49 @@ fn gpui_check_rejects_direct_work_and_accepts_off_thread_work() {
     );
 }
 
-// These Phase 1 references predate the adapter contract. Keep a per-file ceiling so
-// new source stays generic and removing a reference does not require updating tidy.
-const EXISTING_HARNESS_REFERENCES: &[(&str, usize)] = &[
-    ("zaino/src/model/agent_config/frontmatter.rs", 2),
-    ("zaino/src/model/agent_config.rs", 6),
-    ("zaino/src/model/effective.rs", 31),
-    ("zaino-config/src/conditionals.rs", 6),
-    ("zaino-config/src/manifest.rs", 1),
-    ("zaino-config/src/markdown_store.rs", 5),
-    ("zaino-config/src/secrets.rs", 2),
-    ("zaino-config/src/structured_store/hooks.rs", 4),
-    ("zaino-config/src/structured_store/lineups.rs", 1),
-    ("zaino-config/src/structured_store/settings.rs", 5),
-    ("zaino-daemon/src/cli.rs", 6),
-    ("zaino-daemon/src/generate.rs", 2),
-    ("zaino-daemon/src/import/markdown/audit_cases.rs", 1),
-    ("zaino-daemon/src/import/markdown/skills.rs", 2),
-    ("zaino-daemon/src/import/structured/settings.rs", 2),
-    ("zaino-daemon/src/import.rs", 6),
-    ("zaino-daemon/src/server/handlers/config.rs", 8),
-    ("zaino-daemon/src/status/mcp_probe.rs", 1),
-    ("zaino-harness/src/json_merge.rs", 1),
-    ("zaino-harness/src/plan.rs", 22),
+// These exact lines preserve the Phase 1 Store schema, collision rules, and
+// legacy Markdown directives. Each entry covers one line, including duplicates.
+const STORE_FORMAT_HARNESS_NAMES: &[(&str, &str)] = &[
+    (
+        "zaino-config/src/conditionals.rs",
+        r#""claude-only" => Some("<!-- harness: claude -->"),"#,
+    ),
+    (
+        "zaino-config/src/conditionals.rs",
+        r#""/claude-only" => Some("<!-- /harness -->"),"#,
+    ),
+    (
+        "zaino-config/src/markdown_store.rs",
+        r#"for (harness, needs_implicit_invocation) in [("claude", false), ("agy", true)] {"#,
+    ),
+    (
+        "zaino-config/src/structured_store/settings.rs",
+        r#"const GUARDED_SECTION: &str = "claude";"#,
+    ),
+    (
+        "zaino-config/src/structured_store/settings.rs",
+        r#"#[serde(default, rename = "claude")]"#,
+    ),
+    (
+        "zaino-config/src/structured_store/settings.rs",
+        r#"#[serde(default, rename = "agy")]"#,
+    ),
+    (
+        "zaino-config/src/structured_store/settings.rs",
+        r#"#[serde(default, rename = "claude")]"#,
+    ),
+    (
+        "zaino-config/src/structured_store/settings.rs",
+        r#"#[serde(default, rename = "agy")]"#,
+    ),
+    (
+        "zaino-daemon/src/import/structured/settings.rs",
+        r#"#[serde(default, rename = "claude", skip_serializing_if = "BTreeMap::is_empty")]"#,
+    ),
+    (
+        "zaino-daemon/src/import/structured/settings.rs",
+        r#"#[serde(default, rename = "agy", skip_serializing_if = "BTreeMap::is_empty")]"#,
+    ),
 ];
 
 fn harness_name_lines(src: &str) -> impl Iterator<Item = usize> + '_ {
@@ -448,6 +468,7 @@ fn shared_source_adds_no_harness_names() {
     }
     files.sort();
     let mut violations = Vec::new();
+    let mut exceptions = STORE_FORMAT_HARNESS_NAMES.to_vec();
     for file in files {
         let relative = file
             .strip_prefix(&crates)
@@ -465,17 +486,24 @@ fn shared_source_adds_no_harness_names() {
             continue;
         }
         let src = fs::read_to_string(&file).expect("read Rust source");
-        let matches = harness_name_lines(&src).collect::<Vec<_>>();
-        let allowed = EXISTING_HARNESS_REFERENCES
-            .iter()
-            .find_map(|&(path, count)| (relative == path).then_some(count))
-            .unwrap_or(0);
-        if matches.len() > allowed {
-            violations.push(format!(
-                "{relative}: Harness names on lines {matches:?} (allowed {allowed})"
-            ));
+        for (line, content) in src.lines().enumerate() {
+            if harness_name_lines(content).next().is_none() {
+                continue;
+            }
+            if let Some(index) = exceptions
+                .iter()
+                .position(|&(path, expected)| relative == path && content.trim() == expected)
+            {
+                exceptions.swap_remove(index);
+            } else {
+                violations.push(format!("{relative}:{}: {content}", line + 1));
+            }
         }
     }
+    assert!(
+        exceptions.is_empty(),
+        "remove unused Store format exceptions: {exceptions:?}"
+    );
     assert!(
         violations.is_empty(),
         "use Harness adapter dispatch:\n{}",

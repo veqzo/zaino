@@ -76,7 +76,7 @@ pub struct GenerateReport {
     pub skipped_drifted: Vec<PathBuf>,
     /// Existing native target file paths skipped because they are unmanaged by Zaino.
     pub skipped_unmanaged: Vec<PathBuf>,
-    /// Non-fatal generation warnings (for example `.env` permissions, `agy` budget, or skipped `sse` MCP).
+    /// Non-fatal generation warnings.
     pub warnings: Vec<GenerateWarning>,
     /// Per-entry `${VAR}` errors that prevented generating those specific entries.
     pub entry_errors: Vec<EntryGenerationError>,
@@ -125,7 +125,7 @@ pub enum GenerateError {
         #[source]
         source: DotenvError,
     },
-    /// Pure Harness planning failed (for example invalid conditionals, missing hook script, or `agy` 24 KB overflow).
+    /// Pure Harness planning failed.
     #[error(transparent)]
     Plan(#[from] HarnessGenerationError),
     /// Reading the existing state manifest failed.

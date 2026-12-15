@@ -128,11 +128,11 @@ fn plans_structured_store_for_claude_and_agy_across_platforms() {
 
     assert!(win_plan.warnings.iter().any(|w| matches!(
         w,
-        GenerationWarning::AgyUnsupportedMcpTransport { server_name, .. } if server_name == "03-sse"
+        GenerationWarning::UnsupportedMcpTransport { harness: Harness::Agy, server_name, .. } if server_name == "03-sse"
     )));
     assert!(win_plan.warnings.iter().any(|w| matches!(
         w,
-        GenerationWarning::AgyUnsupportedHookTool { hook_name, .. } if hook_name == "03-subagent"
+        GenerationWarning::UnsupportedHookTool { harness: Harness::Agy, hook_name, .. } if hook_name == "03-subagent"
     )));
     assert!(win_plan.warnings.iter().any(|w| matches!(
         w,

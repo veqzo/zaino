@@ -50,7 +50,7 @@ pub struct PatchCarryover {
     pub errored_section_requires_user_only: bool,
 }
 
-/// Planned partial update to a shared native JSON file (for example `~/.claude.json`).
+/// Planned partial update to a shared native JSON file.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PlannedJsonPatch {
     /// Destination path on the local filesystem.

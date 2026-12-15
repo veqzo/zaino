@@ -101,17 +101,21 @@ impl fmt::Debug for PlannedFile {
 /// Non-fatal generation warnings surfaced on `stderr`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerationWarning {
-    /// `agy` always-on rules (`AGENTS.md` + `trigger: always_on`) approach or exceed 20,000 tokens.
-    AgyAlwaysOnBudget {
+    /// Always-on rules are approaching or exceeding the native budget.
+    AlwaysOnBudget {
+        /// Harness that reported this condition.
+        harness: Harness,
         /// Estimated total always-on tokens (`chars / 4`).
         tokens: usize,
         /// Warning threshold (`16_000`).
         warn_threshold: usize,
-        /// Configured `agy` always-on budget (`20_000`).
+        /// Configured always-on token budget.
         budget: usize,
     },
-    /// Legacy SSE MCP transport is unsupported by `agy` and was skipped cleanly.
-    AgyUnsupportedMcpTransport {
+    /// An unsupported MCP transport was skipped.
+    UnsupportedMcpTransport {
+        /// Harness that reported this condition.
+        harness: Harness,
         /// Store-relative MCP file path.
         store_path: String,
         /// MCP server identifier.
@@ -119,8 +123,10 @@ pub enum GenerationWarning {
         /// Unsupported MCP transport variant.
         transport: McpTransport,
     },
-    /// Abstract hook tool category is unsupported by `agy` when explicitly routed to `agy`.
-    AgyUnsupportedHookTool {
+    /// An explicitly routed hook targets an unsupported tool category.
+    UnsupportedHookTool {
+        /// Harness that reported this condition.
+        harness: Harness,
         /// Store-relative hook file path.
         store_path: String,
         /// Hook identifier.
@@ -133,8 +139,10 @@ pub enum GenerationWarning {
         /// Store-relative hook file path.
         store_path: String,
     },
-    /// Claude `mcpServers` pass-through `${VAR}` resolved only from `.env` and not process env.
-    ClaudeMcpDotenvOnlyVar {
+    /// A pass-through MCP variable resolved only from Zaino’s `.env` file.
+    McpDotenvOnlyVar {
+        /// Harness that reported this condition.
+        harness: Harness,
         /// Store-relative MCP file path.
         store_path: String,
         /// MCP server identifier.
@@ -158,7 +166,8 @@ pub enum GenerationWarning {
 impl fmt::Display for GenerationWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AgyAlwaysOnBudget {
+            Self::AlwaysOnBudget {
+                harness,
                 tokens,
                 warn_threshold,
                 budget,
@@ -166,16 +175,17 @@ impl fmt::Display for GenerationWarning {
                 if *tokens > *budget {
                     write!(
                         f,
-                        "agy always-on rules use ≈{tokens} tokens, exceeding the {budget}-token always-on budget"
+                        "{harness} always-on rules use ≈{tokens} tokens, exceeding the {budget}-token always-on budget"
                     )
                 } else {
                     write!(
                         f,
-                        "agy always-on rules use ≈{tokens} tokens, approaching the {budget}-token always-on budget (warning threshold: {warn_threshold})"
+                        "{harness} always-on rules use ≈{tokens} tokens, approaching the {budget}-token always-on budget (warning threshold: {warn_threshold})"
                     )
                 }
             }
-            Self::AgyUnsupportedMcpTransport {
+            Self::UnsupportedMcpTransport {
+                harness,
                 store_path,
                 server_name,
                 transport,
@@ -187,10 +197,11 @@ impl fmt::Display for GenerationWarning {
                 };
                 write!(
                     f,
-                    "skipping MCP server `{server_name}` ({store_path}) for agy: legacy `{name}` transport is unsupported"
+                    "skipping MCP server `{server_name}` ({store_path}) for {harness}: legacy `{name}` transport is unsupported"
                 )
             }
-            Self::AgyUnsupportedHookTool {
+            Self::UnsupportedHookTool {
+                harness,
                 store_path,
                 hook_name,
                 tool,
@@ -202,7 +213,7 @@ impl fmt::Display for GenerationWarning {
                 };
                 write!(
                     f,
-                    "skipping hook `{hook_name}` ({store_path}) for agy: abstract tool `{tool_name}` is unsupported"
+                    "skipping hook `{hook_name}` ({store_path}) for {harness}: abstract tool `{tool_name}` is unsupported"
                 )
             }
             Self::SkippedLegacySyncHook { store_path } => {
@@ -211,14 +222,16 @@ impl fmt::Display for GenerationWarning {
                     "skipping legacy git-sync hook `{store_path}`; use `zaino-daemon sync` instead"
                 )
             }
-            Self::ClaudeMcpDotenvOnlyVar {
+            Self::McpDotenvOnlyVar {
+                harness,
                 store_path,
                 server_name,
                 var_name,
             } => {
                 write!(
                     f,
-                    "MCP server `{server_name}` ({store_path}) for claude references `${{{var_name}}}` defined only in `.env`; Claude Code does not read Zaino's `.env`"
+                    "MCP server `{server_name}` ({store_path}) for {harness} references `${{{var_name}}}` defined only in `.env`; {} does not read Zaino's `.env`",
+                    harness.display_name()
                 )
             }
             Self::InlineHookVarSubstitution {
@@ -246,7 +259,7 @@ pub struct EntryGenerationError {
     pub harness: Harness,
     /// Store-relative file path defining this entry.
     pub store_path: String,
-    /// Target section or entry identifier (for example `"mcpServers.github"` or `"claude.env.TOKEN"`).
+    /// Target section or entry identifier (for example `"mcpServers.github"`).
     pub entry: String,
     /// Underlying missing-variable error (never contains secret values).
     #[source]
@@ -293,11 +306,13 @@ pub enum HarnessGenerationError {
         #[source]
         source: FrontmatterError,
     },
-    /// Rendered `agy` rule exceeded the 24 KB per-file limit.
+    /// A rendered rule exceeded the native per-file limit.
     #[error(
-        "agy rule `{store_path}` ({bytes} bytes -> `{target_path}`) exceeds the {max_bytes}-byte (24 KB) per-file limit"
+        "{harness} rule `{store_path}` ({bytes} bytes -> `{target_path}`) exceeds the {max_bytes}-byte (24 KB) per-file limit"
     )]
-    AgyRuleTooLarge {
+    RuleTooLarge {
+        /// Harness that reported this condition.
+        harness: Harness,
         /// Store-relative source path(s).
         store_path: String,
         /// Target native path (`AGENTS.md` or `rules/<name>.md`).

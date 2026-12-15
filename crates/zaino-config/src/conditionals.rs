@@ -28,7 +28,7 @@ impl fmt::Display for ConditionKind {
 /// Active evaluation context for conditional Markdown comment blocks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConditionContext<'a> {
-    /// Active Harness identifier (`"claude"` or `"agy"`), if any.
+    /// Active Harness identifier, if any.
     pub harness: Option<&'a str>,
     /// Active Role identifier, or `None` during `Default` generation.
     pub role: Option<&'a str>,
@@ -650,7 +650,7 @@ fn matches_ctx(kind: ConditionKind, values: &[String], ctx: &ConditionContext<'_
 /// outside fenced code blocks.
 ///
 /// This shares the same fence tracking and line tokenizer as [`evaluate_conditionals`], so
-/// mid-line directives, compact `<!--harness:claude-->` forms, and fenced code blocks behave
+/// mid-line directives, compact `<!--harness:example-->` forms, and fenced code blocks behave
 /// consistently. Malformed directives count as present because they are not lossless.
 #[must_use]
 pub fn has_conditional_directives(body: &str) -> bool {
@@ -775,8 +775,7 @@ fn parse_directive(inner: &str, line: usize) -> Result<Option<Segment<'static>>,
     Ok(Some(Segment::Open { kind, values }))
 }
 
-/// Converts legacy `<!-- claude-only -->` and `<!-- orchestrator -->` comment blocks
-/// to `<!-- harness: claude -->` and `<!-- role: orchestrator -->` (plus their closing tags).
+/// Converts legacy Harness and Role comments to current routing directives.
 ///
 /// Content inside fenced code blocks or inline code spans is left untouched.
 pub fn convert_legacy_conditionals(markdown: &str) -> String {

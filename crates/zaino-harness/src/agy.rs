@@ -71,7 +71,7 @@ pub(crate) fn plan(
         Harness::Agy,
         &md_store.rules,
         &cond_ctx,
-        root.join("AGENTS.md"),
+        root.join(ROOT_INSTRUCTION_NAME),
         |rule| selects_rule(ctx, Harness::Agy, rule),
     )? {
         enforce_agy_rule_limit(&root_file.sources.join(", "), &root_file)?;
@@ -111,7 +111,8 @@ pub(crate) fn plan(
     }
 
     if always_on_tokens >= AGY_ALWAYS_ON_WARN_THRESHOLD {
-        plan.warnings.push(GenerationWarning::AgyAlwaysOnBudget {
+        plan.warnings.push(GenerationWarning::AlwaysOnBudget {
+            harness: Harness::Agy,
             tokens: always_on_tokens,
             warn_threshold: AGY_ALWAYS_ON_WARN_THRESHOLD,
             budget: AGY_ALWAYS_ON_TOKEN_BUDGET,
@@ -154,7 +155,8 @@ fn plan_mcp(
         }
         if !supports_mcp(&server.config) {
             plan.warnings
-                .push(GenerationWarning::AgyUnsupportedMcpTransport {
+                .push(GenerationWarning::UnsupportedMcpTransport {
+                    harness: Harness::Agy,
                     store_path: server.store_path.clone(),
                     server_name: server.name.clone(),
                     transport: McpTransport::Sse,
@@ -245,12 +247,12 @@ fn plan_hooks(
                 .routing
                 .explicitly_includes_harness(Harness::Agy.as_str())
             {
-                plan.warnings
-                    .push(GenerationWarning::AgyUnsupportedHookTool {
-                        store_path: hook.store_path.clone(),
-                        hook_name: hook.name.clone(),
-                        tool: HookTool::Subagent,
-                    });
+                plan.warnings.push(GenerationWarning::UnsupportedHookTool {
+                    harness: Harness::Agy,
+                    store_path: hook.store_path.clone(),
+                    hook_name: hook.name.clone(),
+                    tool: HookTool::Subagent,
+                });
             }
             continue;
         };
@@ -460,7 +462,8 @@ fn enforce_agy_rule_limit(
     planned: &PlannedFile,
 ) -> Result<(), HarnessGenerationError> {
     if planned.contents.len() > AGY_RULE_MAX_BYTES {
-        return Err(HarnessGenerationError::AgyRuleTooLarge {
+        return Err(HarnessGenerationError::RuleTooLarge {
+            harness: Harness::Agy,
             store_path: store_path.to_owned(),
             target_path: planned.target_path.clone(),
             bytes: planned.contents.len(),
@@ -519,6 +522,7 @@ fn synthesize_model_decision_description(rule_name: &str, body: &str, globs: &[S
 use crate::NativeTargetKind;
 use crate::harness::{Adapter, Phase2Slots};
 use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
+const ROOT_INSTRUCTION_NAME: &str = "AGENTS.md";
 const ROOT_STORE_NAME: &str = "agents.md";
 
 fn classify_relative(rel: &Path) -> Option<NativeTargetKind> {
@@ -552,7 +556,7 @@ fn classify(home: &Path, _: &crate::ClaudePaths, path: &Path) -> PathClassificat
 
 fn scan_files(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
     vec![
-        root_dir(home).join("AGENTS.md"),
+        root_dir(home).join(ROOT_INSTRUCTION_NAME),
         mcp_config_path(home),
         hooks_path(home),
         config_path(home),
@@ -625,9 +629,10 @@ pub(crate) const ADAPTER: Adapter = Adapter {
             crate::import::standard_hook_event(event)
         }
     },
+    root_instruction_name: ROOT_INSTRUCTION_NAME,
     import_layout,
     supports_mcp,
-    supports_skill: zaino_config::SkillEntry::agy_generate_included,
+    supports_skill: |skill| skill.allows_implicit_invocation(Harness::Agy.as_str()),
     import_frontmatter: |frontmatter, is_root| {
         if is_root {
             frontmatter
@@ -641,7 +646,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
 fn import_layout(home: &Path, _: &crate::ClaudePaths) -> crate::import::ImportLayout {
     let root = root_dir(home);
     crate::import::ImportLayout {
-        root_rule: root.join("AGENTS.md"),
+        root_rule: root.join(ROOT_INSTRUCTION_NAME),
         root_store_name: ROOT_STORE_NAME,
         rules_dir: root.join("rules"),
         skills_dir: root.join("skills"),

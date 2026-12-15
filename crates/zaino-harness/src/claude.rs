@@ -93,7 +93,7 @@ pub(crate) fn plan(
         Harness::Claude,
         &md_store.rules,
         &cond_ctx,
-        root.join("CLAUDE.md"),
+        root.join(ROOT_INSTRUCTION_NAME),
         |rule| selects_rule(ctx, Harness::Claude, rule),
     )? {
         plan.files.push(root_file);
@@ -188,12 +188,12 @@ fn plan_mcp(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
         ) {
             Ok((expanded, _)) => {
                 for var_name in collect_mcp_dotenv_only_vars(server, ctx.secrets) {
-                    plan.warnings
-                        .push(GenerationWarning::ClaudeMcpDotenvOnlyVar {
-                            store_path: server.store_path.clone(),
-                            server_name: server.name.clone(),
-                            var_name,
-                        });
+                    plan.warnings.push(GenerationWarning::McpDotenvOnlyVar {
+                        harness: Harness::Claude,
+                        store_path: server.store_path.clone(),
+                        server_name: server.name.clone(),
+                        var_name,
+                    });
                 }
                 servers.insert(
                     server.name.clone(),
@@ -780,6 +780,7 @@ fn insert_claude_hook(
 use crate::NativeTargetKind;
 use crate::harness::{Adapter, Phase2Slots};
 use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
+const ROOT_INSTRUCTION_NAME: &str = "CLAUDE.md";
 const ROOT_STORE_NAME: &str = "claude.md";
 
 fn classify_relative(rel: &Path) -> Option<NativeTargetKind> {
@@ -824,7 +825,7 @@ fn classify(_: &Path, paths: &ClaudePaths, path: &Path) -> PathClassification {
 fn scan_files(_: &Path, paths: &ClaudePaths) -> Vec<PathBuf> {
     vec![
         paths.mcp_config_path.clone(),
-        paths.root_dir.join("CLAUDE.md"),
+        paths.root_dir.join(ROOT_INSTRUCTION_NAME),
         paths.settings_path(),
     ]
 }
@@ -893,6 +894,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     },
     import_policy_mode: Some(parse_claude_policy_mode),
     import_hook_event: crate::import::standard_hook_event,
+    root_instruction_name: ROOT_INSTRUCTION_NAME,
     import_layout,
     supports_mcp: |_| true,
     supports_skill: |_| true,
@@ -915,7 +917,7 @@ impl NativeTargetKind {
 fn import_layout(_: &Path, paths: &ClaudePaths) -> crate::import::ImportLayout {
     let root = &paths.root_dir;
     crate::import::ImportLayout {
-        root_rule: root.join("CLAUDE.md"),
+        root_rule: root.join(ROOT_INSTRUCTION_NAME),
         root_store_name: ROOT_STORE_NAME,
         rules_dir: root.join("rules"),
         skills_dir: root.join("skills"),

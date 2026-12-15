@@ -11,7 +11,7 @@ use super::{StructuredStoreError, validate_routing};
 pub enum HookEvent {
     /// Fires when a session starts.
     SessionStart,
-    /// Fires when a session ends (`Stop` in `agy`).
+    /// Fires when a session ends.
     SessionEnd,
     /// Fires before a tool call runs.
     PreToolUse,
@@ -23,11 +23,11 @@ pub enum HookEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HookTool {
-    /// Shell execution tools (`Bash|PowerShell` for Claude, `run_command` for `agy`).
+    /// Shell execution tools.
     Shell,
-    /// File editing tools (`Edit|Write` for Claude, write/replace tools for `agy`).
+    /// File editing tools.
     Edit,
-    /// Sub-agent invocation tools (`Agent|Task` for Claude only).
+    /// Sub-agent invocation tools.
     Subagent,
 }
 

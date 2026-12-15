@@ -135,6 +135,11 @@ pub(crate) fn standard_hook_event(raw: &str) -> Option<HookEvent> {
 }
 
 impl Harness {
+    /// Whether a filename identifies an adapter’s root instruction file.
+    pub fn is_root_instruction_name(self, file_name: &str) -> bool {
+        file_name.eq_ignore_ascii_case(self.adapter().root_instruction_name)
+    }
+
     /// Interprets the native permission mode, defaulting to Auto where no mode is supplied.
     pub fn import_policy_mode(self, mode: Option<&str>) -> zaino_config::PolicyMode {
         mode.zip(self.adapter().import_policy_mode)

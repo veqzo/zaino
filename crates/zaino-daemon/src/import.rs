@@ -1,4 +1,4 @@
-//! Native Claude Code and `agy` configuration import into the plain-text Store.
+//! Import native Harness configuration into the plain-text Store.
 
 mod markdown;
 mod structured;
@@ -339,7 +339,7 @@ pub enum ImportError {
         /// Requested path.
         path: PathBuf,
     },
-    /// Unclassified `CLAUDE.md` or `AGENTS.md` cannot overwrite the global root rule.
+    /// An unclassified root instruction file cannot overwrite the global root rule.
     #[error(
         "refusing to import unclassified `{path}` over the global root rule; pass a Harness root file instead"
     )]
@@ -394,7 +394,7 @@ pub enum ImportError {
     StoreLoad(#[from] StoreLoadError),
 }
 
-/// Imports all existing native Claude Code and `agy` Agent config into the Store.
+/// Imports all existing native Harness Agent config into the Store.
 pub fn run_import(
     paths: &DaemonPaths,
     prompter: &mut dyn SecretPrompter,
@@ -402,7 +402,7 @@ pub fn run_import(
     run_import_with_options(paths, false, prompter)
 }
 
-/// Imports all existing native Claude Code and `agy` Agent config into the Store, optionally overwriting conflicts.
+/// Imports all existing native Harness Agent config into the Store, optionally overwriting conflicts.
 pub fn run_import_with_options(
     paths: &DaemonPaths,
     force: bool,
@@ -1200,7 +1200,10 @@ fn import_unclassified_markdown(
             path: source.path.to_path_buf(),
         });
     }
-    if file_name.eq_ignore_ascii_case("CLAUDE.md") || file_name.eq_ignore_ascii_case("AGENTS.md") {
+    if Harness::ALL
+        .into_iter()
+        .any(|harness| harness.is_root_instruction_name(file_name))
+    {
         return Err(ImportError::UnclassifiedRootRule {
             path: source.path.to_path_buf(),
         });
@@ -1210,7 +1213,7 @@ fn import_unclassified_markdown(
         source,
         &store_root.join("rules").join(file_name),
         &MarkdownImportOptions {
-            harness: Harness::Claude,
+            harness: Harness::DEFAULT_MARKDOWN_FORMAT,
             is_root: false,
             force_harness_tag: None,
             native_name: None,

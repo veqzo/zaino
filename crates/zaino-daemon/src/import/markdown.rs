@@ -6,6 +6,7 @@ mod scan;
 mod skills;
 
 #[cfg(test)]
+#[path = "../../tests/unit/import_audit.rs"]
 mod audit_cases;
 
 use std::collections::BTreeMap;

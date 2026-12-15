@@ -24,6 +24,9 @@ impl Harness {
     /// All Phase 1 Harnesses in canonical display order.
     pub const ALL: [Self; 2] = [Self::Claude, Self::Agy];
 
+    /// Native format used to normalize otherwise unclassified Markdown imports.
+    pub const DEFAULT_MARKDOWN_FORMAT: Self = Self::Claude;
+
     /// Returns the lowercase config identifier used in Store routing keys.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -121,6 +124,7 @@ pub(crate) struct Adapter {
     pub(crate) rule_is_on_demand: fn(&Frontmatter) -> bool,
     pub(crate) import_policy_mode: Option<fn(&str) -> zaino_config::PolicyMode>,
     pub(crate) import_hook_event: fn(&str) -> Option<zaino_config::HookEvent>,
+    pub(crate) root_instruction_name: &'static str,
     pub(crate) import_layout: fn(&Path, &ClaudePaths) -> crate::import::ImportLayout,
     pub(crate) supports_mcp: fn(&zaino_config::McpServerConfig) -> bool,
     pub(crate) supports_skill: fn(&zaino_config::SkillEntry) -> bool,

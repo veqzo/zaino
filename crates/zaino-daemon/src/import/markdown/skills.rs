@@ -35,10 +35,13 @@ pub(super) fn import_skills(
                     candidates.push((*other_harness, dir, files));
                 }
             }
-            let (_, dir, files) = &candidates[0];
+            let (harness, dir, files) = &candidates[0];
             let mut shared = true;
-            for (_, other_dir, other_files) in &candidates[1..] {
-                if !skills_equal(dir, files, other_dir, other_files)? {
+            for (other_harness, other_dir, other_files) in &candidates[1..] {
+                if !skills_equal(
+                    (*harness, dir, files),
+                    (*other_harness, other_dir, other_files),
+                )? {
                     shared = false;
                     break;
                 }
@@ -341,66 +344,64 @@ fn write_skill_dir(
 }
 
 fn skills_equal(
-    c_dir: &Path,
-    c_files: &[PathBuf],
-    a_dir: &Path,
-    a_files: &[PathBuf],
+    (first_harness, first_dir, first_files): (Harness, &Path, &[PathBuf]),
+    (second_harness, second_dir, second_files): (Harness, &Path, &[PathBuf]),
 ) -> Result<bool, ImportError> {
-    if c_files != a_files {
+    if first_files != second_files {
         return Ok(false);
     }
-    for rel in c_files {
-        let c_path = c_dir.join(rel);
-        let a_path = a_dir.join(rel);
+    for rel in first_files {
+        let first_path = first_dir.join(rel);
+        let second_path = second_dir.join(rel);
         if rel == Path::new("SKILL.md") {
-            let (Some(c_raw), Some(a_raw)) = (read_utf8(&c_path)?, read_utf8(&a_path)?) else {
+            let (Some(first_raw), Some(second_raw)) =
+                (read_utf8(&first_path)?, read_utf8(&second_path)?)
+            else {
                 return Ok(false);
             };
-            let c_norm = convert_markdown(
-                &c_path,
-                &c_raw,
+            let first_norm = convert_markdown(
+                &first_path,
+                &first_raw,
                 &MarkdownImportOptions {
-                    harness: Harness::Claude,
+                    harness: first_harness,
                     is_root: false,
                     force_harness_tag: None,
                     native_name: None,
                 },
             )?;
-            let a_norm = convert_markdown(
-                &a_path,
-                &a_raw,
+            let second_norm = convert_markdown(
+                &second_path,
+                &second_raw,
                 &MarkdownImportOptions {
-                    harness: Harness::Agy,
+                    harness: second_harness,
                     is_root: false,
                     force_harness_tag: None,
                     native_name: None,
                 },
             )?;
-            if c_norm != a_norm {
+            if first_norm != second_norm {
                 return Ok(false);
             }
         } else {
-            let Some(c_bytes) =
-                read_bounded_bytes(&c_path, MAX_STORE_FILE_BYTES).map_err(|source| {
+            let Some(first_bytes) =
+                read_bounded_bytes(&first_path, MAX_STORE_FILE_BYTES).map_err(|source| {
                     ImportError::ReadFile {
-                        path: c_path,
+                        path: first_path,
                         source,
                     }
                 })?
             else {
                 return Ok(false);
             };
-            let Some(a_bytes) =
-                read_bounded_bytes(&a_path, MAX_STORE_FILE_BYTES).map_err(|source| {
-                    ImportError::ReadFile {
-                        path: a_path,
-                        source,
-                    }
+            let Some(second_bytes) = read_bounded_bytes(&second_path, MAX_STORE_FILE_BYTES)
+                .map_err(|source| ImportError::ReadFile {
+                    path: second_path,
+                    source,
                 })?
             else {
                 return Ok(false);
             };
-            if c_bytes != a_bytes {
+            if first_bytes != second_bytes {
                 return Ok(false);
             }
         }

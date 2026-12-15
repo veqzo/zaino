@@ -12,8 +12,8 @@ use zaino_config::{
     parse_markdown_document, sha256_hex,
 };
 use zaino_harness::{
-    NativeTargetKind, allowed_partial_json_targets, classify_native_path, native_scan_dirs,
-    native_scan_files,
+    NativeTarget, NativeTargetKind, allowed_partial_json_targets, classify_native_path,
+    native_scan_dirs, native_scan_files,
 };
 
 use crate::generate::{
@@ -315,8 +315,11 @@ pub(crate) fn one_to_one_store_path(
     let Some(expected) = one_to_one_destination(&kind) else {
         return Ok(None);
     };
-    let rule_alias = match &kind {
-        NativeTargetKind::AgyTopicRule { file_name } if &expected != source => {
+    let rule_alias = match &kind.kind {
+        NativeTargetKind::TopicRule {
+            file_name,
+            allows_alias: true,
+        } if &expected != source => {
             let source_path = Path::new(source);
             if source_path.parent() != Some(Path::new("rules"))
                 || source_path.extension() != Some(std::ffi::OsStr::new("md"))
@@ -334,9 +337,8 @@ pub(crate) fn one_to_one_store_path(
         return Ok(None);
     }
     if matches!(
-        &kind,
-        NativeTargetKind::ClaudeSkill { rel_path, .. }
-            | NativeTargetKind::AgySkill { rel_path, .. }
+        &kind.kind,
+        NativeTargetKind::Skill { rel_path, .. }
             if rel_path.as_path() != Path::new("SKILL.md")
     ) {
         // Supporting skill files only need the secret scan, so they need no Markdown parsing.
@@ -375,30 +377,26 @@ pub(crate) fn one_to_one_store_path(
     Ok(Some(source.clone()))
 }
 
-fn one_to_one_destination(kind: &NativeTargetKind) -> Option<String> {
-    match kind {
-        NativeTargetKind::ClaudeTopicRule { file_name }
-        | NativeTargetKind::AgyTopicRule { file_name } => Some(format!("rules/{file_name}")),
-        NativeTargetKind::ClaudeSkill {
-            skill_name,
-            rel_path,
-        }
-        | NativeTargetKind::AgySkill {
+fn one_to_one_destination(target: &NativeTarget) -> Option<String> {
+    match &target.kind {
+        NativeTargetKind::TopicRule { file_name, .. } => Some(format!("rules/{file_name}")),
+        NativeTargetKind::Skill {
             skill_name,
             rel_path,
         } => Some(format!(
             "skills/{skill_name}/{}",
             rel_path.to_string_lossy().replace('\\', "/")
         )),
-        NativeTargetKind::ClaudeCommand { file_name } => Some(format!("commands/{file_name}")),
-        NativeTargetKind::ClaudeAgent { file_name } => Some(format!("agents/{file_name}")),
-        NativeTargetKind::ClaudeRootRule
-        | NativeTargetKind::ClaudeMcpConfig
-        | NativeTargetKind::ClaudeSettings
-        | NativeTargetKind::AgyRootRule
-        | NativeTargetKind::AgyMcpConfig
-        | NativeTargetKind::AgyHooks
-        | NativeTargetKind::AgySettings => None,
+        NativeTargetKind::RoutedMarkdown {
+            store_dir,
+            file_name,
+        } => Some(format!("{store_dir}/{file_name}")),
+        NativeTargetKind::RootRule { .. }
+        | NativeTargetKind::SharedMcpConfig
+        | NativeTargetKind::McpConfig
+        | NativeTargetKind::SettingsWithGuards
+        | NativeTargetKind::Hooks
+        | NativeTargetKind::Settings => None,
     }
 }
 
@@ -675,7 +673,7 @@ fn update_partial_json_entry(
     path: &Path,
     entry: &mut ManifestEntry,
     disk_obj: &Map<String, Value>,
-    kind: Option<&NativeTargetKind>,
+    kind: Option<&NativeTarget>,
 ) -> Result<(), DriftError> {
     let mut section_keys: BTreeSet<String> = entry
         .owned_sections
@@ -720,9 +718,9 @@ fn update_partial_json_entry(
     Ok(())
 }
 
-fn managed_partial_sections(kind: Option<&NativeTargetKind>) -> Option<BTreeSet<String>> {
-    match kind {
-        Some(NativeTargetKind::ClaudeMcpConfig) => Some(BTreeSet::from(["mcpServers".to_owned()])),
+fn managed_partial_sections(kind: Option<&NativeTarget>) -> Option<BTreeSet<String>> {
+    match kind.map(|target| &target.kind) {
+        Some(NativeTargetKind::SharedMcpConfig) => Some(BTreeSet::from(["mcpServers".to_owned()])),
         _ => None,
     }
 }
@@ -1064,20 +1062,6 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Dri
     Ok(())
 }
 
-const fn harness_for_kind(kind: &NativeTargetKind) -> &'static str {
-    match kind {
-        NativeTargetKind::ClaudeRootRule
-        | NativeTargetKind::ClaudeTopicRule { .. }
-        | NativeTargetKind::ClaudeSkill { .. }
-        | NativeTargetKind::ClaudeCommand { .. }
-        | NativeTargetKind::ClaudeAgent { .. }
-        | NativeTargetKind::ClaudeMcpConfig
-        | NativeTargetKind::ClaudeSettings => "claude",
-        NativeTargetKind::AgyRootRule
-        | NativeTargetKind::AgyTopicRule { .. }
-        | NativeTargetKind::AgySkill { .. }
-        | NativeTargetKind::AgyMcpConfig
-        | NativeTargetKind::AgyHooks
-        | NativeTargetKind::AgySettings => "agy",
-    }
+const fn harness_for_kind(target: &NativeTarget) -> &'static str {
+    target.harness.as_str()
 }

@@ -404,6 +404,112 @@ fn gpui_check_rejects_direct_work_and_accepts_off_thread_work() {
     );
 }
 
+// These Phase 1 references predate the adapter contract. Keep a per-file ceiling so
+// new source stays generic and removing a reference does not require updating tidy.
+const EXISTING_HARNESS_REFERENCES: &[(&str, usize)] = &[
+    ("zaino/src/assets.rs", 10),
+    ("zaino/src/daemon_client/mock.rs", 1),
+    ("zaino/src/model/agent_config/frontmatter.rs", 2),
+    ("zaino/src/model/agent_config.rs", 6),
+    ("zaino/src/model/effective.rs", 36),
+    ("zaino/src/theme.rs", 4),
+    ("zaino/src/ui/views/effective_config.rs", 10),
+    ("zaino-config/src/conditionals.rs", 6),
+    ("zaino-config/src/manifest.rs", 1),
+    ("zaino-config/src/markdown_store.rs", 5),
+    ("zaino-config/src/secrets.rs", 2),
+    ("zaino-config/src/structured_store/hooks.rs", 4),
+    ("zaino-config/src/structured_store/lineups.rs", 1),
+    ("zaino-config/src/structured_store/settings.rs", 33),
+    ("zaino-config/src/structured_store.rs", 6),
+    ("zaino-daemon/src/cli.rs", 6),
+    ("zaino-daemon/src/drift.rs", 10),
+    ("zaino-daemon/src/generate/execute.rs", 4),
+    ("zaino-daemon/src/generate/prepare.rs", 3),
+    ("zaino-daemon/src/generate.rs", 3),
+    ("zaino-daemon/src/import/markdown/audit_cases.rs", 1),
+    ("zaino-daemon/src/import/markdown/skills.rs", 2),
+    ("zaino-daemon/src/import/structured/hooks.rs", 17),
+    ("zaino-daemon/src/import/structured/settings.rs", 26),
+    ("zaino-daemon/src/import/structured.rs", 13),
+    ("zaino-daemon/src/import.rs", 18),
+    ("zaino-daemon/src/lib.rs", 1),
+    ("zaino-daemon/src/paths.rs", 41),
+    ("zaino-daemon/src/server/handlers/config.rs", 17),
+    ("zaino-daemon/src/server/handlers/status.rs", 6),
+    ("zaino-daemon/src/status/discovery.rs", 59),
+    ("zaino-daemon/src/status/mcp_probe.rs", 1),
+    ("zaino-daemon/src/status.rs", 21),
+    ("zaino-harness/src/import.rs", 5),
+    ("zaino-harness/src/json_merge.rs", 1),
+    ("zaino-harness/src/plan.rs", 38),
+    ("zaino-protocol/src/methods.rs", 7),
+];
+
+fn harness_name_lines(src: &str) -> impl Iterator<Item = usize> + '_ {
+    src.lines().enumerate().filter_map(|(idx, line)| {
+        let lower = line.to_ascii_lowercase();
+        zaino_harness::Harness::ALL
+            .iter()
+            .any(|harness| lower.contains(harness.as_str()))
+            .then_some(idx + 1)
+    })
+}
+
+#[test]
+fn shared_source_adds_no_harness_names() {
+    let crates = workspace_root().join("crates");
+    let mut files = Vec::new();
+    for (name, _) in DEPENDENCY_DIRECTIONS {
+        collect_rs_files(&crates.join(name).join("src"), &mut files).expect("walk crate source");
+    }
+    files.sort();
+    let mut violations = Vec::new();
+    for file in files {
+        let relative = file
+            .strip_prefix(&crates)
+            .expect("file under crates/")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if matches!(
+            relative.as_str(),
+            "zaino-harness/src/agy.rs"
+                | "zaino-harness/src/claude.rs"
+                | "zaino-harness/src/harness.rs"
+                | "zaino-harness/src/lib.rs"
+        ) {
+            continue;
+        }
+        let src = fs::read_to_string(&file).expect("read Rust source");
+        let matches = harness_name_lines(&src).collect::<Vec<_>>();
+        let allowed = EXISTING_HARNESS_REFERENCES
+            .iter()
+            .find_map(|&(path, count)| (relative == path).then_some(count))
+            .unwrap_or(0);
+        if matches.len() > allowed {
+            violations.push(format!(
+                "{relative}: Harness names on lines {matches:?} (allowed {allowed})"
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "use Harness adapter dispatch:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn harness_name_check_catches_variants_identifiers_and_literals() {
+    let source = r#"
+        Harness::Claude
+        let config = ".agy";
+        let native = CLAUDE_CONFIG_DIR;
+        adapter.phase2()
+    "#;
+    assert_eq!(harness_name_lines(source).collect::<Vec<_>>(), [2, 3, 4]);
+}
+
 #[test]
 fn workspace_is_tidy() {
     let crates_dir = workspace_root().join("crates");

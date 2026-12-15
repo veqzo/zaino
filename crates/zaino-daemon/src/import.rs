@@ -15,8 +15,8 @@ use zaino_config::{
     merge_conditional_body, parse_markdown_document, read_bounded, splice_markdown_body,
 };
 use zaino_harness::{
-    FilePermissions, Harness, MarkdownImportOptions, NativeTargetKind, classify_native_path,
-    convert_markdown_for_store, rule_native_frontmatter,
+    FilePermissions, Harness, MarkdownImportOptions, NativeTarget, NativeTargetKind,
+    classify_native_path, convert_markdown_for_store, rule_native_frontmatter,
 };
 
 use crate::drift::{DriftError, find_manifest_key, record_adopted_path};
@@ -26,8 +26,8 @@ use crate::paths::DaemonPaths;
 
 use markdown::{import_all_markdown, import_single_skill_file, sanitize_markdown_secrets};
 use structured::{
-    import_agy_hooks_file, import_agy_mcp_file, import_agy_settings_file, import_all_structured,
-    import_claude_mcp_file, import_claude_settings_file,
+    import_agy_hooks_file, import_agy_settings_file, import_all_structured,
+    import_claude_settings_file, import_mcp_file,
 };
 
 pub(crate) const MAX_STORE_FILE_BYTES: u64 = zaino_protocol::MAX_FRAME_SIZE_BYTES as u64;
@@ -418,23 +418,14 @@ pub fn run_import_with_options(
         OverwriteMode::SkipConflicts
     };
 
-    let claude_paths = paths.claude_paths();
-    import_all_markdown(
-        home_dir,
-        &claude_paths,
-        store_root,
-        overwrite,
-        prompter,
-        &mut report,
-    )?;
-    import_all_structured(
-        home_dir,
-        &claude_paths,
-        store_root,
-        overwrite,
-        prompter,
-        &mut report,
-    )?;
+    let imports = Harness::ALL.map(|harness| {
+        (
+            harness,
+            harness.import_layout(home_dir, &paths.claude_paths()),
+        )
+    });
+    import_all_markdown(&imports, store_root, overwrite, prompter, &mut report)?;
+    import_all_structured(&imports, store_root, overwrite, prompter, &mut report)?;
 
     Ok(report)
 }
@@ -487,7 +478,10 @@ pub fn import_path(
         let canonical_claude = paths.claude_paths();
         if matches!(
             classify_native_path(&canonical_home, &canonical_claude, &abs_path),
-            Some(NativeTargetKind::ClaudeSkill { .. } | NativeTargetKind::AgySkill { .. })
+            Some(NativeTarget {
+                kind: NativeTargetKind::Skill { .. },
+                ..
+            })
         ) {
             return Ok(ImportReport {
                 warnings: vec![format!(
@@ -561,163 +555,92 @@ pub(crate) fn import_path_with_source_and_machine(
         tracked_sources,
     };
 
-    match classify_native_path(&canonical_home, &canonical_claude, source.path).as_ref() {
-        Some(kind @ NativeTargetKind::ClaudeRootRule) => {
-            import_single_markdown(
-                store_root,
-                source,
-                &store_root.join("rules").join("claude.md"),
-                &MarkdownImportOptions {
-                    harness: Harness::Claude,
-                    is_root: true,
-                    tag_claude_only: false,
-                    force_harness_tag: Some(Harness::Claude),
-                    native_name: None,
-                },
-                Some(kind),
-                false,
-                adopt,
-                prompter,
-                &mut report,
-            )?;
-        }
-        Some(kind @ NativeTargetKind::AgyRootRule) => {
-            import_single_markdown(
-                store_root,
-                source,
-                &store_root.join("rules").join("agents.md"),
-                &MarkdownImportOptions {
-                    harness: Harness::Agy,
-                    is_root: true,
-                    tag_claude_only: false,
-                    force_harness_tag: Some(Harness::Agy),
-                    native_name: None,
-                },
-                Some(kind),
-                false,
-                adopt,
-                prompter,
-                &mut report,
-            )?;
-        }
-        Some(kind @ NativeTargetKind::ClaudeTopicRule { file_name }) => {
-            import_topic_rule(
-                paths,
-                store_root,
-                source,
-                Harness::Claude,
-                file_name.as_str(),
-                kind,
-                adopt,
-                prompter,
-                &mut report,
-            )?;
-        }
-        Some(kind @ NativeTargetKind::AgyTopicRule { file_name }) => {
-            import_topic_rule(
-                paths,
-                store_root,
-                source,
-                Harness::Agy,
-                file_name.as_str(),
-                kind,
-                adopt,
-                prompter,
-                &mut report,
-            )?;
-        }
-        Some(
-            kind @ NativeTargetKind::ClaudeSkill {
+    if let Some(target) = classify_native_path(&canonical_home, &canonical_claude, source.path) {
+        let harness = target.harness;
+        match &target.kind {
+            NativeTargetKind::RootRule { store_name } => {
+                import_single_markdown(
+                    store_root,
+                    source,
+                    &store_root.join("rules").join(store_name),
+                    &MarkdownImportOptions {
+                        harness,
+                        is_root: true,
+                        force_harness_tag: Some(harness),
+                        native_name: None,
+                    },
+                    Some(&target),
+                    false,
+                    adopt,
+                    prompter,
+                    &mut report,
+                )?;
+            }
+            NativeTargetKind::TopicRule { file_name, .. } => {
+                import_topic_rule(
+                    paths,
+                    store_root,
+                    source,
+                    harness,
+                    file_name,
+                    &target,
+                    adopt,
+                    prompter,
+                    &mut report,
+                )?;
+            }
+            NativeTargetKind::Skill {
                 skill_name,
                 rel_path,
-            },
-        ) => {
-            import_skill_file(
-                paths,
-                source,
-                Harness::Claude,
-                skill_name.as_str(),
-                rel_path.as_path(),
-                kind,
-                adopt,
-                prompter,
-                &mut report,
-            )?;
+            } => {
+                import_skill_file(
+                    paths,
+                    source,
+                    harness,
+                    skill_name,
+                    rel_path,
+                    &target,
+                    adopt,
+                    prompter,
+                    &mut report,
+                )?;
+            }
+            NativeTargetKind::RoutedMarkdown {
+                store_dir,
+                file_name,
+            } => {
+                import_single_markdown(
+                    store_root,
+                    source,
+                    &store_root.join(store_dir).join(file_name),
+                    &MarkdownImportOptions {
+                        harness,
+                        is_root: false,
+                        force_harness_tag: Some(harness),
+                        native_name: None,
+                    },
+                    Some(&target),
+                    false,
+                    adopt,
+                    prompter,
+                    &mut report,
+                )?;
+            }
+            NativeTargetKind::McpConfig | NativeTargetKind::SharedMcpConfig => {
+                import_mcp_file(source, store_root, harness, prompter, &mut report)?;
+            }
+            NativeTargetKind::SettingsWithGuards => {
+                import_claude_settings_file(source, store_root, prompter, &mut report)?;
+            }
+            NativeTargetKind::Hooks => {
+                import_agy_hooks_file(source, store_root, prompter, &mut report)?;
+            }
+            NativeTargetKind::Settings => {
+                import_agy_settings_file(source, store_root, prompter, &mut report)?;
+            }
         }
-        Some(
-            kind @ NativeTargetKind::AgySkill {
-                skill_name,
-                rel_path,
-            },
-        ) => {
-            import_skill_file(
-                paths,
-                source,
-                Harness::Agy,
-                skill_name.as_str(),
-                rel_path.as_path(),
-                kind,
-                adopt,
-                prompter,
-                &mut report,
-            )?;
-        }
-        Some(kind @ NativeTargetKind::ClaudeCommand { file_name }) => {
-            import_single_markdown(
-                store_root,
-                source,
-                &store_root.join("commands").join(file_name.as_str()),
-                &MarkdownImportOptions {
-                    harness: Harness::Claude,
-                    is_root: false,
-                    tag_claude_only: true,
-                    force_harness_tag: None,
-                    native_name: None,
-                },
-                Some(kind),
-                false,
-                adopt,
-                prompter,
-                &mut report,
-            )?;
-        }
-        Some(kind @ NativeTargetKind::ClaudeAgent { file_name }) => {
-            import_single_markdown(
-                store_root,
-                source,
-                &store_root.join("agents").join(file_name.as_str()),
-                &MarkdownImportOptions {
-                    harness: Harness::Claude,
-                    is_root: false,
-                    tag_claude_only: true,
-                    force_harness_tag: None,
-                    native_name: None,
-                },
-                Some(kind),
-                false,
-                adopt,
-                prompter,
-                &mut report,
-            )?;
-        }
-        Some(NativeTargetKind::ClaudeMcpConfig) => {
-            import_claude_mcp_file(source, store_root, prompter, &mut report)?;
-        }
-        Some(NativeTargetKind::AgyMcpConfig) => {
-            import_agy_mcp_file(source, store_root, prompter, &mut report)?;
-        }
-        Some(NativeTargetKind::ClaudeSettings) => {
-            import_claude_settings_file(source, store_root, prompter, &mut report)?;
-        }
-        Some(NativeTargetKind::AgyHooks) => {
-            import_agy_hooks_file(source, store_root, prompter, &mut report)?;
-        }
-        Some(NativeTargetKind::AgySettings) => {
-            import_agy_settings_file(source, store_root, prompter, &mut report)?;
-        }
-        None => {
-            import_unclassified_markdown(source, store_root, prompter, &mut report)?;
-        }
+    } else {
+        import_unclassified_markdown(source, store_root, prompter, &mut report)?;
     }
 
     let manifest_sources = if report.imported_files.is_empty() {
@@ -747,7 +670,7 @@ fn import_topic_rule(
     source: ImportSource<'_>,
     harness: Harness,
     file_name: &str,
-    kind: &NativeTargetKind,
+    kind: &NativeTarget,
     adopt: AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
@@ -782,7 +705,6 @@ fn import_topic_rule(
         MarkdownImportOptions {
             harness,
             is_root: false,
-            tag_claude_only: false,
             force_harness_tag: None,
             native_name: None,
         }
@@ -862,7 +784,7 @@ fn import_skill_file(
     harness: Harness,
     skill_name: &str,
     rel_path: &Path,
-    kind: &NativeTargetKind,
+    kind: &NativeTarget,
     adopt: AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
@@ -1003,7 +925,7 @@ pub(crate) fn resolve_store_skill_dir(
         .filter(|skill| {
             skill.native_name() == skill_name
                 && skill.doc.routing.matches_harness(harness.as_str())
-                && (harness != Harness::Agy || skill.agy_generate_included())
+                && harness.supports_skill(skill)
         })
         .collect();
     let manifest_dir = manifest_source
@@ -1024,7 +946,7 @@ pub(crate) fn resolve_store_skill_dir(
         && let Some(name) = dir.file_name().and_then(|name| name.to_str())
         && let Some(skill) = skills.iter().find(|skill| skill.name == name)
         && skill.doc.routing.matches_harness(harness.as_str())
-        && (harness != Harness::Agy || skill.agy_generate_included())
+        && harness.supports_skill(skill)
     {
         return Ok(dir);
     }
@@ -1067,7 +989,7 @@ fn import_single_markdown(
     source: ImportSource<'_>,
     dest_path: &Path,
     opts: &MarkdownImportOptions,
-    target: Option<&NativeTargetKind>,
+    target: Option<&NativeTarget>,
     preserve_routing: bool,
     adopt: AdoptContext<'_>,
     prompter: &mut dyn SecretPrompter,
@@ -1112,7 +1034,7 @@ pub(super) fn merge_or_convert_markdown_for_store(
     dest_path: &Path,
     raw: &str,
     opts: &MarkdownImportOptions,
-    target: Option<&NativeTargetKind>,
+    target: Option<&NativeTarget>,
     adopt: AdoptContext<'_>,
 ) -> Result<String, ImportError> {
     let Some(tracked_sources) = adopt.tracked_sources else {
@@ -1199,13 +1121,13 @@ fn expected_store_frontmatter(
     existing: &MarkdownDocument,
     dest_path: &Path,
     opts: &MarkdownImportOptions,
-    target: Option<&NativeTargetKind>,
+    target: Option<&NativeTarget>,
     ctx: &ConditionContext<'_>,
 ) -> Result<Frontmatter, ImportError> {
     if opts.is_root {
         return Ok(Frontmatter::default());
     }
-    if !target.is_some_and(NativeTargetKind::is_rule) {
+    if !target.is_some_and(NativeTarget::is_rule) {
         return Ok(existing.frontmatter.without_routing_keys());
     }
     let markdown_error = |source| ImportError::Markdown {
@@ -1278,7 +1200,6 @@ fn import_unclassified_markdown(
         &MarkdownImportOptions {
             harness: Harness::Claude,
             is_root: false,
-            tag_claude_only: false,
             force_harness_tag: None,
             native_name: None,
         },

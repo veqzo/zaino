@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zaino_config::{
     ConditionalError, FrontmatterError, HookEntry, HookTool, MachineName, McpServerEntry,
@@ -12,46 +11,8 @@ use zaino_config::{
     StoreRoot, StoreSnapshot,
 };
 
-use crate::agy;
-use crate::claude;
+use crate::Harness;
 use crate::json_merge::{PlannedJsonPatch, StandaloneJsonCarryover};
-
-/// Supported coding-agent Harnesses in Phase 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Harness {
-    /// Claude Code CLI.
-    Claude,
-    /// Antigravity (`agy`) CLI.
-    Agy,
-}
-
-impl Harness {
-    /// All Phase 1 Harnesses in canonical display order.
-    pub const ALL: [Self; 2] = [Self::Claude, Self::Agy];
-
-    /// Returns the lowercase config identifier used in Store routing keys.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Agy => "agy",
-        }
-    }
-
-    /// Returns the human-facing Harness name.
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Agy => "agy",
-        }
-    }
-}
-
-impl fmt::Display for Harness {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// Host operating system family controlling command quoting and `agy` hook wrapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,10 +436,7 @@ fn plan_harness_into(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
 ) -> Result<(), HarnessGenerationError> {
-    match harness {
-        Harness::Claude => claude::plan(ctx, plan),
-        Harness::Agy => agy::plan(ctx, plan),
-    }
+    (harness.adapter().plan)(ctx, plan)
 }
 
 /// Plans native generation for a single [`Harness`] without touching the filesystem.
@@ -504,26 +462,20 @@ pub fn plan_generation(
 
 /// Returns native target directories above which stale empty-directory pruning must stop.
 pub fn native_cleanup_boundaries(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
-    let mut boundaries = Vec::new();
-    for harness in Harness::ALL {
-        let mut dirs = match harness {
-            Harness::Claude => claude::cleanup_boundaries(claude),
-            Harness::Agy => agy::cleanup_boundaries(home_dir),
-        };
-        boundaries.append(&mut dirs);
-    }
-    boundaries
+    Harness::ALL
+        .into_iter()
+        .flat_map(|harness| (harness.adapter().cleanup_boundaries)(home_dir, claude))
+        .collect()
 }
 
 /// Returns the shared native JSON files subject to partial-key ownership.
 ///
 /// Stale cleanup must never delete these files as a whole.
 pub fn allowed_partial_json_targets(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
-    vec![
-        claude.mcp_config_path.clone(),
-        claude.settings_path(),
-        agy::config_path(home_dir),
-    ]
+    Harness::ALL
+        .into_iter()
+        .flat_map(|harness| (harness.adapter().partial_json_targets)(home_dir, claude))
+        .collect()
 }
 
 /// Returns shared native JSON files whose Zaino-owned keys use pass-through `${VAR}` syntax
@@ -534,31 +486,18 @@ pub fn passthrough_partial_json_targets(claude: &crate::ClaudePaths) -> Vec<Path
 
 /// Returns the individually managed native Harness config files to inspect for Drift.
 pub fn native_scan_files(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
-    let claude_root = &claude.root_dir;
-    let agy_root = agy::root_dir(home_dir);
-    vec![
-        claude.mcp_config_path.clone(),
-        claude_root.join("CLAUDE.md"),
-        claude.settings_path(),
-        agy_root.join("AGENTS.md"),
-        agy::mcp_config_path(home_dir),
-        agy::hooks_path(home_dir),
-        agy::config_path(home_dir),
-    ]
+    Harness::ALL
+        .into_iter()
+        .flat_map(|harness| (harness.adapter().scan_files)(home_dir, claude))
+        .collect()
 }
 
 /// Returns native Harness directories whose files are individually managed.
 pub fn native_scan_dirs(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
-    let claude_root = &claude.root_dir;
-    let agy_root = agy::root_dir(home_dir);
-    vec![
-        claude_root.join("rules"),
-        claude_root.join("commands"),
-        claude_root.join("agents"),
-        claude_root.join("skills"),
-        agy_root.join("rules"),
-        agy_root.join("skills"),
-    ]
+    Harness::ALL
+        .into_iter()
+        .flat_map(|harness| (harness.adapter().scan_dirs)(home_dir, claude))
+        .collect()
 }
 
 pub(crate) fn serialize_json_pretty(

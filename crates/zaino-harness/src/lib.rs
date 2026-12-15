@@ -2,6 +2,7 @@
 
 mod agy;
 mod claude;
+mod harness;
 mod hooks;
 mod import;
 mod json_merge;
@@ -10,10 +11,11 @@ mod mcp;
 mod plan;
 
 pub use agy::{AGY_ALWAYS_ON_TOKEN_BUDGET, AGY_ALWAYS_ON_WARN_THRESHOLD, AGY_RULE_MAX_BYTES};
-pub use claude::ClaudePaths;
+pub use claude::{ClaudePaths, parse_claude_policy_mode};
+pub use harness::{Harness, NotSupportedYet, Phase2Slots};
 pub use import::{
-    MarkdownImportOptions, NativeTargetKind, classify_native_path, convert_markdown_for_store,
-    is_legacy_sync_command_text, legacy_sync_script_name, parse_claude_policy_mode,
+    ImportLayout, MarkdownImportOptions, NativeTarget, NativeTargetKind, classify_native_path,
+    convert_markdown_for_store, is_legacy_sync_command_text, legacy_sync_script_name,
     reverse_map_hook_tool,
 };
 pub use json_merge::{
@@ -24,7 +26,7 @@ pub use json_merge::{
 pub use markdown::rule_native_frontmatter;
 pub use plan::{
     EntryGenerationError, FilePermissions, GenerationContext, GenerationPlan, GenerationWarning,
-    Harness, HarnessGenerationError, PlannedFile, TargetPlatform, allowed_partial_json_targets,
+    HarnessGenerationError, PlannedFile, TargetPlatform, allowed_partial_json_targets,
     native_cleanup_boundaries, native_scan_dirs, native_scan_files,
     passthrough_partial_json_targets, plan_generation, plan_harness_generation,
 };

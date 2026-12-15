@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use zaino_config::parse_markdown_document;
-use zaino_harness::{FilePermissions, Harness, MarkdownImportOptions};
+use zaino_harness::{FilePermissions, Harness, ImportLayout, MarkdownImportOptions};
 
 use super::{
     ImportError, ImportReport, MAX_STORE_FILE_BYTES, OverwriteMode, SecretPrompter,
@@ -25,368 +25,251 @@ pub(super) use skills::import_single_skill_file;
 use skills::import_skills;
 
 pub(super) fn import_all_markdown(
-    home_dir: &Path,
-    claude: &zaino_harness::ClaudePaths,
+    imports: &[(Harness, ImportLayout)],
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    import_root_rules(home_dir, claude, store_root, overwrite, prompter, report)?;
-    import_topic_rules(home_dir, claude, store_root, overwrite, prompter, report)?;
-    import_skills(home_dir, claude, store_root, overwrite, prompter, report)?;
-    import_claude_commands(claude, store_root, overwrite, prompter, report)?;
-    import_claude_agents(claude, store_root, overwrite, prompter, report)?;
+    import_root_rules(imports, store_root, overwrite, prompter, report)?;
+    import_topic_rules(imports, store_root, overwrite, prompter, report)?;
+    import_skills(imports, store_root, overwrite, prompter, report)?;
+    for (harness, layout) in imports {
+        for (store_dir, native_dir) in &layout.routed_markdown {
+            for (name, path) in collect_md_files(native_dir)? {
+                let Some(raw) = read_import_markdown(&path, prompter, report)? else {
+                    continue;
+                };
+                let converted = convert_markdown(
+                    &path,
+                    &raw,
+                    &MarkdownImportOptions {
+                        harness: *harness,
+                        is_root: false,
+                        force_harness_tag: Some(*harness),
+                        native_name: None,
+                    },
+                )?;
+                write_store_file(
+                    store_root,
+                    &store_root.join(store_dir).join(name),
+                    converted.as_bytes(),
+                    FilePermissions::Default,
+                    overwrite,
+                    report,
+                )?;
+            }
+        }
+    }
     Ok(())
+}
+
+fn read_import_markdown(
+    path: &Path,
+    prompter: &mut dyn SecretPrompter,
+    report: &mut ImportReport,
+) -> Result<Option<String>, ImportError> {
+    if let Some(raw) = read_markdown_utf8(path, report)? {
+        sanitize_markdown_secrets(path, &raw, prompter, report)
+    } else {
+        Ok(None)
+    }
 }
 
 fn import_root_rules(
-    home_dir: &Path,
-    claude: &zaino_harness::ClaudePaths,
+    imports: &[(Harness, ImportLayout)],
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let claude_path = claude.root_dir.join("CLAUDE.md");
-    let agy_path = home_dir.join(".gemini").join("config").join("AGENTS.md");
-
-    let claude_raw = if claude_path.is_file() {
-        read_markdown_utf8(&claude_path, report)?
-            .map(|raw| sanitize_markdown_secrets(&claude_path, &raw, prompter, report))
-            .transpose()?
-            .flatten()
-    } else {
-        None
-    };
-    let agy_raw = if agy_path.is_file() {
-        read_markdown_utf8(&agy_path, report)?
-            .map(|raw| sanitize_markdown_secrets(&agy_path, &raw, prompter, report))
-            .transpose()?
-            .flatten()
-    } else {
-        None
-    };
-
-    match (claude_raw, agy_raw) {
-        (None, None) => {}
-        (Some(raw), None) => {
-            let converted = convert_markdown(
-                &claude_path,
-                &raw,
-                &MarkdownImportOptions {
-                    harness: Harness::Claude,
-                    is_root: true,
-                    tag_claude_only: false,
-                    force_harness_tag: None,
-                    native_name: None,
-                },
-            )?;
-            let target = store_root.join("rules").join("claude.md");
-            write_store_file(
-                store_root,
-                &target,
-                converted.as_bytes(),
-                FilePermissions::Default,
-                overwrite,
-                report,
-            )?;
-        }
-        (None, Some(raw)) => {
-            let converted = convert_markdown(
-                &agy_path,
-                &raw,
-                &MarkdownImportOptions {
-                    harness: Harness::Agy,
-                    is_root: true,
-                    tag_claude_only: false,
-                    force_harness_tag: None,
-                    native_name: None,
-                },
-            )?;
-            let target = store_root.join("rules").join("agents.md");
-            write_store_file(
-                store_root,
-                &target,
-                converted.as_bytes(),
-                FilePermissions::Default,
-                overwrite,
-                report,
-            )?;
-        }
-        (Some(c_raw), Some(a_raw)) => {
-            let c_shared = convert_markdown(
-                &claude_path,
-                &c_raw,
-                &MarkdownImportOptions {
-                    harness: Harness::Claude,
-                    is_root: true,
-                    tag_claude_only: false,
-                    force_harness_tag: None,
-                    native_name: None,
-                },
-            )?;
-            let a_shared = convert_markdown(
-                &agy_path,
-                &a_raw,
-                &MarkdownImportOptions {
-                    harness: Harness::Agy,
-                    is_root: true,
-                    tag_claude_only: false,
-                    force_harness_tag: None,
-                    native_name: None,
-                },
-            )?;
-            if c_shared == a_shared {
-                let target = store_root.join("rules").join("root.md");
-                write_store_file(
-                    store_root,
-                    &target,
-                    c_shared.as_bytes(),
-                    FilePermissions::Default,
-                    overwrite,
-                    report,
-                )?;
-            } else {
-                let c_tagged = convert_markdown(
-                    &claude_path,
-                    &c_raw,
-                    &MarkdownImportOptions {
-                        harness: Harness::Claude,
-                        is_root: true,
-                        tag_claude_only: false,
-                        force_harness_tag: Some(Harness::Claude),
-                        native_name: None,
-                    },
-                )?;
-                let a_tagged = convert_markdown(
-                    &agy_path,
-                    &a_raw,
-                    &MarkdownImportOptions {
-                        harness: Harness::Agy,
-                        is_root: true,
-                        tag_claude_only: false,
-                        force_harness_tag: Some(Harness::Agy),
-                        native_name: None,
-                    },
-                )?;
-                write_store_file(
-                    store_root,
-                    &store_root.join("rules").join("claude.md"),
-                    c_tagged.as_bytes(),
-                    FilePermissions::Default,
-                    overwrite,
-                    report,
-                )?;
-                write_store_file(
-                    store_root,
-                    &store_root.join("rules").join("agents.md"),
-                    a_tagged.as_bytes(),
-                    FilePermissions::Default,
-                    overwrite,
-                    report,
-                )?;
-            }
+    let mut roots = Vec::new();
+    for (harness, layout) in imports {
+        if layout.root_rule.is_file()
+            && let Some(raw) = read_import_markdown(&layout.root_rule, prompter, report)?
+        {
+            roots.push((harness, layout, raw));
         }
     }
+    let rules_dir = store_root.join("rules");
+    let mut converted = Vec::new();
+    for (harness, layout, raw) in &roots {
+        converted.push(convert_markdown(
+            &layout.root_rule,
+            raw,
+            &MarkdownImportOptions {
+                harness: **harness,
+                is_root: true,
+                force_harness_tag: None,
+                native_name: None,
+            },
+        )?);
+    }
+    if let Some(first) = converted.first()
+        && converted.len() > 1
+        && converted.iter().all(|body| body == first)
+    {
+        return write_store_file(
+            store_root,
+            &rules_dir.join("root.md"),
+            first.as_bytes(),
+            FilePermissions::Default,
+            overwrite,
+            report,
+        );
+    }
+    let mut outputs = Vec::new();
+    let separate = roots.len() > 1;
+    for ((harness, layout, raw), shared) in roots.into_iter().zip(converted) {
+        let body = if separate {
+            convert_markdown(
+                &layout.root_rule,
+                &raw,
+                &MarkdownImportOptions {
+                    harness: *harness,
+                    is_root: true,
+                    force_harness_tag: Some(*harness),
+                    native_name: None,
+                },
+            )?
+        } else {
+            shared
+        };
+        outputs.push((rules_dir.join(layout.root_store_name), body));
+    }
+    for (path, body) in outputs {
+        write_store_file(
+            store_root,
+            &path,
+            body.as_bytes(),
+            FilePermissions::Default,
+            overwrite,
+            report,
+        )?;
+    }
     Ok(())
+}
+
+struct ImportedRule {
+    harness: Harness,
+    path: PathBuf,
+    raw: String,
+    converted: String,
 }
 
 fn import_topic_rules(
-    home_dir: &Path,
-    claude: &zaino_harness::ClaudePaths,
+    imports: &[(Harness, ImportLayout)],
     store_root: &Path,
     overwrite: OverwriteMode,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let claude_dir = claude.root_dir.join("rules");
-    let agy_dir = home_dir.join(".gemini").join("config").join("rules");
-
-    let claude_files = collect_md_files(&claude_dir)?;
-    let agy_files = collect_md_files(&agy_dir)?;
-
-    let mut seen_claude: BTreeMap<String, (String, String, PathBuf)> = BTreeMap::new();
-    for (name, path) in claude_files {
-        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
-            continue;
-        };
-        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
-            continue;
-        };
-        let converted = convert_markdown(
-            &path,
-            &raw,
-            &MarkdownImportOptions {
-                harness: Harness::Claude,
-                is_root: false,
-                tag_claude_only: false,
-                force_harness_tag: None,
-                native_name: None,
-            },
-        )?;
-        seen_claude.insert(name, (raw, converted, path));
-    }
-
-    for (name, path) in agy_files {
-        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
-            continue;
-        };
-        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
-            continue;
-        };
-        let agy_converted = convert_markdown(
-            &path,
-            &raw,
-            &MarkdownImportOptions {
-                harness: Harness::Agy,
-                is_root: false,
-                tag_claude_only: false,
-                force_harness_tag: None,
-                native_name: None,
-            },
-        )?;
-
-        if let Some((claude_raw, claude_converted, claude_path)) = seen_claude.remove(&name) {
-            if claude_converted == agy_converted {
-                write_store_file(
-                    store_root,
-                    &store_root.join("rules").join(&name),
-                    claude_converted.as_bytes(),
-                    FilePermissions::Default,
-                    overwrite,
-                    report,
-                )?;
-            } else {
-                let c_tagged = convert_markdown(
-                    &claude_path,
-                    &claude_raw,
-                    &MarkdownImportOptions {
-                        harness: Harness::Claude,
-                        is_root: false,
-                        tag_claude_only: false,
-                        force_harness_tag: Some(Harness::Claude),
-                        native_name: None,
-                    },
-                )?;
-                let native_stem = name.strip_suffix(".md").unwrap_or(&name).to_owned();
-                let a_tagged = convert_markdown(
-                    &path,
-                    &raw,
-                    &variant_markdown_options(&native_stem, Harness::Agy),
-                )?;
-                let agy_name = disambiguate_store_name(&name, "agy");
-                write_store_file(
-                    store_root,
-                    &store_root.join("rules").join(&name),
-                    c_tagged.as_bytes(),
-                    FilePermissions::Default,
-                    overwrite,
-                    report,
-                )?;
-                write_store_file(
-                    store_root,
-                    &store_root.join("rules").join(&agy_name),
-                    a_tagged.as_bytes(),
-                    FilePermissions::Default,
-                    overwrite,
-                    report,
-                )?;
+    let mut groups = imports
+        .iter()
+        .map(|(harness, layout)| Ok((*harness, collect_md_files(&layout.rules_dir)?)))
+        .collect::<Result<Vec<_>, ImportError>>()?;
+    let Some((last, files)) = groups.pop() else {
+        return Ok(());
+    };
+    let mut pending = BTreeMap::<String, Vec<ImportedRule>>::new();
+    for (harness, files) in groups {
+        for (name, path) in files {
+            if let Some(rule) = read_topic_rule(harness, path, prompter, report)? {
+                pending.entry(name).or_default().push(rule);
             }
-        } else {
-            write_store_file(
-                store_root,
-                &store_root.join("rules").join(&name),
-                agy_converted.as_bytes(),
-                FilePermissions::Default,
-                overwrite,
-                report,
-            )?;
         }
     }
-
-    for (name, (_, converted, _)) in seen_claude {
-        write_store_file(
-            store_root,
-            &store_root.join("rules").join(&name),
-            converted.as_bytes(),
-            FilePermissions::Default,
-            overwrite,
-            report,
-        )?;
+    for (name, path) in files {
+        if let Some(rule) = read_topic_rule(last, path, prompter, report)? {
+            let mut rules = pending.remove(&name).unwrap_or_default();
+            rules.push(rule);
+            write_topic_rules(store_root, &name, rules, overwrite, report)?;
+        }
     }
-
-    Ok(())
-}
-
-fn import_claude_commands(
-    claude: &zaino_harness::ClaudePaths,
-    store_root: &Path,
-    overwrite: OverwriteMode,
-    prompter: &mut dyn SecretPrompter,
-    report: &mut ImportReport,
-) -> Result<(), ImportError> {
-    let dir = claude.root_dir.join("commands");
-    for (name, path) in collect_md_files(&dir)? {
-        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
-            continue;
-        };
-        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
-            continue;
-        };
-        let converted = convert_markdown(
-            &path,
-            &raw,
-            &MarkdownImportOptions {
-                harness: Harness::Claude,
-                is_root: false,
-                tag_claude_only: true,
-                force_harness_tag: None,
-                native_name: None,
-            },
-        )?;
-        write_store_file(
-            store_root,
-            &store_root.join("commands").join(&name),
-            converted.as_bytes(),
-            FilePermissions::Default,
-            overwrite,
-            report,
-        )?;
+    for (name, rules) in pending {
+        write_topic_rules(store_root, &name, rules, overwrite, report)?;
     }
     Ok(())
 }
 
-fn import_claude_agents(
-    claude: &zaino_harness::ClaudePaths,
-    store_root: &Path,
-    overwrite: OverwriteMode,
+fn read_topic_rule(
+    harness: Harness,
+    path: PathBuf,
     prompter: &mut dyn SecretPrompter,
     report: &mut ImportReport,
+) -> Result<Option<ImportedRule>, ImportError> {
+    let Some(raw) = read_import_markdown(&path, prompter, report)? else {
+        return Ok(None);
+    };
+    let converted = convert_markdown(
+        &path,
+        &raw,
+        &MarkdownImportOptions {
+            harness,
+            is_root: false,
+            force_harness_tag: None,
+            native_name: None,
+        },
+    )?;
+    Ok(Some(ImportedRule {
+        harness,
+        path,
+        raw,
+        converted,
+    }))
+}
+
+fn write_topic_rules(
+    store_root: &Path,
+    name: &str,
+    rules: Vec<ImportedRule>,
+    overwrite: OverwriteMode,
+    report: &mut ImportReport,
 ) -> Result<(), ImportError> {
-    let dir = claude.root_dir.join("agents");
-    for (name, path) in collect_md_files(&dir)? {
-        let Some(raw_text) = read_markdown_utf8(&path, report)? else {
-            continue;
-        };
-        let Some(raw) = sanitize_markdown_secrets(&path, &raw_text, prompter, report)? else {
-            continue;
-        };
-        let converted = convert_markdown(
-            &path,
-            &raw,
-            &MarkdownImportOptions {
-                harness: Harness::Claude,
-                is_root: false,
-                tag_claude_only: true,
-                force_harness_tag: None,
-                native_name: None,
-            },
-        )?;
+    let rules_dir = store_root.join("rules");
+    let Some(first) = rules.first() else {
+        return Ok(());
+    };
+    if rules.iter().all(|rule| rule.converted == first.converted) {
         write_store_file(
             store_root,
-            &store_root.join("agents").join(&name),
-            converted.as_bytes(),
+            &rules_dir.join(name),
+            first.converted.as_bytes(),
+            FilePermissions::Default,
+            overwrite,
+            report,
+        )?;
+        return Ok(());
+    }
+    let mut outputs = Vec::new();
+    for (index, rule) in rules.into_iter().enumerate() {
+        let stem = name.strip_suffix(".md").unwrap_or(name);
+        let (file_name, opts) = if index == 0 {
+            (
+                name.to_owned(),
+                MarkdownImportOptions {
+                    harness: rule.harness,
+                    is_root: false,
+                    force_harness_tag: Some(rule.harness),
+                    native_name: None,
+                },
+            )
+        } else {
+            (
+                disambiguate_store_name(name, rule.harness.as_str()),
+                variant_markdown_options(stem, rule.harness),
+            )
+        };
+        outputs.push((
+            rules_dir.join(file_name),
+            convert_markdown(&rule.path, &rule.raw, &opts)?,
+        ));
+    }
+    for (path, body) in outputs {
+        write_store_file(
+            store_root,
+            &path,
+            body.as_bytes(),
             FilePermissions::Default,
             overwrite,
             report,
@@ -410,7 +293,6 @@ pub(super) fn variant_markdown_options(
     MarkdownImportOptions {
         harness,
         is_root: false,
-        tag_claude_only: false,
         force_harness_tag: Some(harness),
         native_name: Some(native_name.to_owned()),
     }

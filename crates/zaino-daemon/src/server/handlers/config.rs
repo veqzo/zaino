@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 use zaino_config::{StoreSnapshot, estimate_tokens, load_store, sha256_hex};
-use zaino_harness::{FilePermissions, Harness, NativeTargetKind, classify_native_path};
+use zaino_harness::{
+    FilePermissions, Harness, NativeTarget, NativeTargetKind, classify_native_path,
+};
 use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigCategoryKind, ConfigImportFileParams,
     ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
@@ -526,7 +528,7 @@ fn preview_import(
     paths: &DaemonPaths,
     source: &Path,
     source_bytes: Vec<u8>,
-    classified: Option<&NativeTargetKind>,
+    classified: Option<&NativeTarget>,
     tracked_sources: Option<&[String]>,
     tolerate_oversized: bool,
 ) -> Result<ImportPreview, JsonRpcError> {
@@ -1072,37 +1074,29 @@ fn import_file_into_store(
 fn preview_store_entries(
     paths: &DaemonPaths,
     source: &Path,
-    classified: Option<&NativeTargetKind>,
+    classified: Option<&NativeTarget>,
 ) -> Result<Vec<String>, JsonRpcError> {
     let mut entries = Vec::new();
-    match classified {
-        Some(
-            NativeTargetKind::ClaudeRootRule
-            | NativeTargetKind::ClaudeTopicRule { .. }
-            | NativeTargetKind::AgyRootRule
-            | NativeTargetKind::AgyTopicRule { .. },
-        )
-        | None => entries.push("rules".to_owned()),
-        Some(NativeTargetKind::ClaudeSkill { skill_name, .. }) => {
-            entries.push(format!("skills/{skill_name}"));
-            push_resolved_skill_dir(paths, source, Harness::Claude, skill_name, &mut entries)?;
+    let Some(target) = classified else {
+        return Ok(vec!["rules".to_owned()]);
+    };
+    match &target.kind {
+        NativeTargetKind::RootRule { .. } | NativeTargetKind::TopicRule { .. } => {
+            entries.push("rules".to_owned());
         }
-        Some(NativeTargetKind::AgySkill { skill_name, .. }) => {
+        NativeTargetKind::Skill { skill_name, .. } => {
             entries.push(format!("skills/{skill_name}"));
-            push_resolved_skill_dir(paths, source, Harness::Agy, skill_name, &mut entries)?;
+            push_resolved_skill_dir(paths, source, target.harness, skill_name, &mut entries)?;
         }
-        Some(NativeTargetKind::ClaudeCommand { .. }) => entries.push("commands".to_owned()),
-        Some(NativeTargetKind::ClaudeAgent { .. }) => entries.push("agents".to_owned()),
-        Some(NativeTargetKind::ClaudeMcpConfig | NativeTargetKind::AgyMcpConfig) => {
+        NativeTargetKind::RoutedMarkdown { store_dir, .. } => entries.push((*store_dir).to_owned()),
+        NativeTargetKind::McpConfig | NativeTargetKind::SharedMcpConfig => {
             entries.push("mcp".to_owned());
         }
-        Some(NativeTargetKind::ClaudeSettings) => {
-            for entry in ["policies", "hooks", "settings.toml"] {
-                entries.push(entry.to_owned());
-            }
+        NativeTargetKind::SettingsWithGuards => {
+            entries.extend(["policies", "hooks", "settings.toml"].map(str::to_owned));
         }
-        Some(NativeTargetKind::AgyHooks) => entries.push("hooks".to_owned()),
-        Some(NativeTargetKind::AgySettings) => entries.push("settings.toml".to_owned()),
+        NativeTargetKind::Hooks => entries.push("hooks".to_owned()),
+        NativeTargetKind::Settings => entries.push("settings.toml".to_owned()),
     }
     Ok(entries)
 }

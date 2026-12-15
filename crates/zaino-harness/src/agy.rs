@@ -123,7 +123,7 @@ pub(crate) fn plan(
         &md_store.skills,
         &cond_ctx,
         &root.join("skills"),
-        |skill| selects_skill(ctx, Harness::Agy, skill) && skill.agy_generate_included(),
+        |skill| selects_skill(ctx, Harness::Agy, skill) && Harness::Agy.supports_skill(skill),
     )?);
 
     // Phase 1 `agy` skips Store `commands/`, `agents/`, and global `policies/` without error.
@@ -383,13 +383,7 @@ fn translate_agy_matcher(
     }
     match matcher {
         None => Some("*".to_owned()),
-        Some(HookMatcher::Tool(tool)) => match tool {
-            HookTool::Shell => Some("run_command".to_owned()),
-            HookTool::Edit => {
-                Some("write_to_file|replace_file_content|multi_replace_file_content".to_owned())
-            }
-            HookTool::Subagent => None,
-        },
+        Some(HookMatcher::Tool(tool)) => hook_matcher(*tool).map(str::to_owned),
         Some(HookMatcher::Raw(raw)) => Some(
             expand_raw_matcher(raw, secrets, missing, substituted)
                 .unwrap_or_else(|| "*".to_owned()),
@@ -516,4 +510,110 @@ fn synthesize_model_decision_description(rule_name: &str, body: &str, globs: &[S
         "{clean_heading}. Read this rule before you read or edit files that match {}",
         globs.join(", ")
     )
+}
+
+use crate::NativeTargetKind;
+use crate::harness::{Adapter, Phase2Slots};
+use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
+const ROOT_STORE_NAME: &str = "agents.md";
+
+fn classify_relative(rel: &Path) -> Option<NativeTargetKind> {
+    let mut comps = rel.components();
+    let first = comps.next()?.as_os_str().to_str()?;
+    match first {
+        "AGENTS.md" if comps.next().is_none() => Some(NativeTargetKind::RootRule {
+            store_name: ROOT_STORE_NAME,
+        }),
+        "mcp_config.json" if comps.next().is_none() => Some(NativeTargetKind::McpConfig),
+        "hooks.json" if comps.next().is_none() => Some(NativeTargetKind::Hooks),
+        "config.json" if comps.next().is_none() => Some(NativeTargetKind::Settings),
+        "rules" => single_md_filename(comps).map(|file_name| NativeTargetKind::TopicRule {
+            file_name,
+            allows_alias: true,
+        }),
+        "skills" => skill_rel_parts(comps).map(|(skill_name, rel_path)| NativeTargetKind::Skill {
+            skill_name,
+            rel_path,
+        }),
+        _ => None,
+    }
+}
+
+fn classify(home: &Path, _: &crate::ClaudePaths, path: &Path) -> PathClassification {
+    path.strip_prefix(canonical_or_raw(&root_dir(home)))
+        .map_or(PathClassification::OutsideRoot, |relative| {
+            PathClassification::InsideRoot(classify_relative(relative))
+        })
+}
+
+fn scan_files(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+    vec![
+        root_dir(home).join("AGENTS.md"),
+        mcp_config_path(home),
+        hooks_path(home),
+        config_path(home),
+    ]
+}
+
+fn scan_dirs(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+    let root = root_dir(home);
+    vec![root.join("rules"), root.join("skills")]
+}
+
+fn partial_json_targets(home: &Path, _: &crate::ClaudePaths) -> Vec<PathBuf> {
+    vec![config_path(home)]
+}
+
+fn native_rule_frontmatter(
+    frontmatter: &Frontmatter,
+    paths: Option<&[String]>,
+    description: Option<&str>,
+    name: &str,
+    body: &str,
+) -> Frontmatter {
+    rule_native_frontmatter(frontmatter, paths, description, name, body)
+}
+
+fn hook_matcher(tool: HookTool) -> Option<&'static str> {
+    match tool {
+        HookTool::Shell => Some("run_command"),
+        HookTool::Edit => Some("write_to_file|replace_file_content|multi_replace_file_content"),
+        HookTool::Subagent => None,
+    }
+}
+
+pub(crate) const ADAPTER: Adapter = Adapter {
+    plan,
+    classify,
+    scan_files,
+    scan_dirs,
+    partial_json_targets,
+    rule_frontmatter: native_rule_frontmatter,
+    hook_matcher,
+    phase2: Phase2Slots::NOT_SUPPORTED_YET,
+    cleanup_boundaries: |home, _| cleanup_boundaries(home),
+    import_layout,
+    supports_skill: zaino_config::SkillEntry::agy_generate_included,
+    import_frontmatter: |frontmatter, is_root| {
+        if is_root {
+            frontmatter
+        } else {
+            frontmatter.without_keys(&["trigger"])
+        }
+    },
+    carry_over_hooks: None,
+};
+
+fn import_layout(home: &Path, _: &crate::ClaudePaths) -> crate::import::ImportLayout {
+    let root = root_dir(home);
+    crate::import::ImportLayout {
+        root_rule: root.join("AGENTS.md"),
+        root_store_name: ROOT_STORE_NAME,
+        rules_dir: root.join("rules"),
+        skills_dir: root.join("skills"),
+        routed_markdown: Vec::new(),
+        mcp_config: mcp_config_path(home),
+        settings: (config_path(home), NativeTargetKind::Settings),
+        hooks: Some(hooks_path(home)),
+    }
 }

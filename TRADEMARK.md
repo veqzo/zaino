@@ -1,9 +1,8 @@
 # Trademark Policy
 
-The source code of Zaino is licensed under the Apache License, Version 2.0 (`LICENSE`).
-Under Section 6 of the Apache License, Version 2.0, that copyright and patent license
-does not grant permission to use the trade names, trademarks, service marks, logos, or
-product names of the Licensor.
+The source code of Zaino is licensed under `MIT OR Apache-2.0` (`LICENSE-MIT`,
+`LICENSE-APACHE`). Neither license grants permission to use the trade names,
+trademarks, service marks, logos, or product names of the licensor.
 
 ## Protected Marks
 

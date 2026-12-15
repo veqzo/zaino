@@ -1,6 +1,7 @@
 //! Skill package management RPC handlers.
 
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
     DiscoveredSkillDto, JsonRpcError, PackageListItemDto, PackageSkillPatchDto,
     PackageUpdateCheckDto, PackageUpdateConflictData, PackageUpdateOutcomeDto, PackagesAddParams,
@@ -16,7 +17,7 @@ use crate::package::{
 
 use super::{
     ServerState, emit_packages_changed, parse_params, parse_required_params,
-    reject_unexpected_params, run_blocking, to_json,
+    reject_unexpected_params, run_git_blocking, to_json,
 };
 
 fn convert_upstream_status(status: UpstreamStatus) -> UpstreamStatusDto {
@@ -45,10 +46,11 @@ fn package_update_error_to_rpc(err: &PackageError) -> JsonRpcError {
 pub(super) async fn handle_packages_list(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     reject_unexpected_params(params)?;
     let paths = state.paths.clone();
-    let result = run_blocking(move || {
+    let result = run_git_blocking(cancellation, move || {
         let entries =
             list_packages(&paths).map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         let packages = entries
@@ -82,10 +84,11 @@ pub(super) async fn handle_packages_list(
 pub(super) async fn handle_packages_discover(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     let parsed: PackagesDiscoverParams = parse_required_params(params)?;
     let paths = state.paths.clone();
-    let result = run_blocking(move || {
+    let result = run_git_blocking(cancellation, move || {
         let report = discover_package(&paths, &parsed.repo, parsed.git_ref.as_deref())
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         Ok(PackagesDiscoverResult {
@@ -109,11 +112,12 @@ pub(super) async fn handle_packages_discover(
 pub(super) async fn handle_packages_add(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     let parsed: PackagesAddParams = parse_required_params(params)?;
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
-    let result = run_blocking(move || {
+    let result = run_git_blocking(cancellation, move || {
         let report = add_package(
             &paths,
             &PackageAddOptions {
@@ -139,10 +143,11 @@ pub(super) async fn handle_packages_add(
 pub(super) async fn handle_packages_check_updates(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     reject_unexpected_params(params)?;
     let paths = state.paths.clone();
-    let result = run_blocking(move || {
+    let result = run_git_blocking(cancellation, move || {
         let entries =
             list_packages(&paths).map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         let packages = entries
@@ -162,11 +167,12 @@ pub(super) async fn handle_packages_check_updates(
 pub(super) async fn handle_packages_update(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     let parsed: PackagesUpdateParams = parse_params(params)?;
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
-    let result = run_blocking(move || {
+    let result = run_git_blocking(cancellation, move || {
         let report = update_packages(
             &paths,
             &PackageUpdateOptions {
@@ -200,11 +206,12 @@ pub(super) async fn handle_packages_update(
 pub(super) async fn handle_packages_remove(
     state: &ServerState,
     params: Option<Value>,
+    cancellation: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     let parsed: PackagesRemoveParams = parse_required_params(params)?;
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
-    let result = run_blocking(move || {
+    let result = run_git_blocking(cancellation, move || {
         let report = remove_package(&paths, &parsed.name, parsed.force)
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         Ok(PackagesRemoveResult {

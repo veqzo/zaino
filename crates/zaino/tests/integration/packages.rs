@@ -27,6 +27,7 @@ fn skill_entry(name: &str, tokens: usize) -> StoreEntrySummary {
         drifted: false,
         native_path: None,
         one_to_one: false,
+        adopt_into_source: false,
     }
 }
 

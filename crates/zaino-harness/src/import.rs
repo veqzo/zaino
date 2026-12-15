@@ -266,11 +266,15 @@ pub fn reverse_map_hook_tool(harness: Harness, raw_matcher: &str) -> Option<Hook
 }
 
 /// Maps a native Claude `permissions.defaultMode` string to Zaino's [`PolicyMode`].
-pub fn parse_claude_policy_mode(raw: &str) -> PolicyMode {
+///
+/// Returns `None` for values Zaino does not understand, so callers can warn instead
+/// of silently changing the user's permission mode.
+pub fn parse_claude_policy_mode(raw: &str) -> Option<PolicyMode> {
     match raw {
-        "default" => PolicyMode::Default,
-        "acceptEdits" => PolicyMode::AcceptEdits,
-        "plan" => PolicyMode::Plan,
-        _ => PolicyMode::Auto,
+        "default" => Some(PolicyMode::Default),
+        "acceptEdits" => Some(PolicyMode::AcceptEdits),
+        "auto" => Some(PolicyMode::Auto),
+        "plan" => Some(PolicyMode::Plan),
+        _ => None,
     }
 }

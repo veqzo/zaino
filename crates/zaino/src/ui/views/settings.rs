@@ -19,7 +19,6 @@ use crate::model::{
     SettingsViewModel,
 };
 use crate::theme::{colors, layout};
-use crate::ui::text_input::{select_all, take_selection, text_from_key_down};
 
 mod render;
 
@@ -50,10 +49,10 @@ pub(crate) struct SettingsFocus {
 impl SettingsFocus {
     fn new(cx: &mut Context<SettingsPage>) -> Self {
         Self {
-            machine: cx.focus_handle(),
-            remote: cx.focus_handle(),
-            search_root: cx.focus_handle(),
-            custom_template: cx.focus_handle(),
+            machine: cx.focus_handle().tab_stop(true),
+            remote: cx.focus_handle().tab_stop(true),
+            search_root: cx.focus_handle().tab_stop(true),
+            custom_template: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -457,25 +456,8 @@ impl SettingsPage {
         let Some(field) = self.focus.focused(window) else {
             return;
         };
-        if select_all(&event.keystroke, self.focus.handle(field), window, cx) {
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        let key = event.keystroke.key.as_str();
-        if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
-            && !event.keystroke.modifiers.alt
-            && key == "v"
-        {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.insert_text(field, &text, cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
-        match key {
+        match event.keystroke.key.as_str() {
             "escape" => {
-                take_selection(self.focus.handle(field), cx);
                 window.blur(cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -491,37 +473,12 @@ impl SettingsPage {
                 cx.stop_propagation();
                 cx.notify();
             }
-            "backspace" => {
-                if take_selection(self.focus.handle(field), cx) {
-                    self.model.clear_text(field);
-                } else {
-                    self.model.backspace(field);
-                }
-                self.notify_text_edit(field, cx);
-                cx.stop_propagation();
-            }
-            _ => {
-                if let Some(text) = text_from_key_down(&event.keystroke) {
-                    self.insert_text(field, text, cx);
-                    cx.stop_propagation();
-                }
-            }
+            _ => {}
         }
     }
 
-    fn insert_text(&mut self, field: SettingsField, text: &str, cx: &mut Context<Self>) {
-        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
-        if text.is_empty() {
-            return;
-        }
-        if take_selection(self.focus.handle(field), cx) {
-            self.model.clear_text(field);
-        }
-        self.model.append_text(field, &text);
-        self.notify_text_edit(field, cx);
-    }
-
-    fn notify_text_edit(&mut self, field: SettingsField, cx: &mut Context<Self>) {
+    fn set_text(&mut self, field: SettingsField, text: String, cx: &mut Context<Self>) {
+        self.model.set_text(field, text);
         if field == SettingsField::CustomTemplate {
             self.schedule_client_save(cx);
         }
@@ -566,9 +523,8 @@ mod tests {
         app.update(|cx| {
             page.update(cx, |page, cx| {
                 page.model.set_editor_preset(EditorPreset::Custom);
-                page.model.clear_text(SettingsField::CustomTemplate);
                 page.model
-                    .append_text(SettingsField::CustomTemplate, "first");
+                    .set_text(SettingsField::CustomTemplate, "first".to_owned());
                 page.persist_client_settings(cx);
             });
         });
@@ -578,7 +534,7 @@ mod tests {
         app.update(|cx| {
             page.update(cx, |page, cx| {
                 page.model
-                    .append_text(SettingsField::CustomTemplate, "-queued");
+                    .set_text(SettingsField::CustomTemplate, "first-queued".to_owned());
                 page.persist_client_settings(cx);
             });
         });
@@ -599,5 +555,97 @@ mod tests {
                 "the queued Client settings write never ran"
             );
         }
+    }
+
+    use gpui::{ClipboardItem, Entity, VisualTestContext};
+
+    fn focused_machine_field<'a>(
+        cx: &'a mut TestAppContext,
+        value: &str,
+    ) -> (Entity<SettingsPage>, &'a mut VisualTestContext) {
+        let rt = Arc::new(Runtime::new().expect("runtime"));
+        cx.add_window_view(|window, cx| {
+            let focus = SettingsFocus::new(cx);
+            window.focus(focus.handle(SettingsField::Machine), cx);
+            let mut model = SettingsViewModel::new(ClientSettings::default());
+            model.set_machine(value);
+            SettingsPage {
+                rt,
+                model,
+                focus,
+                client: None,
+                settings_path: None,
+                client_settings_writable: false,
+                busy: false,
+                save_queue: ClientSaveQueue::default(),
+            }
+        })
+    }
+
+    #[gpui::test]
+    fn typing_follows_caret_movement(cx: &mut TestAppContext) {
+        let (page, cx) = focused_machine_field(cx, "abcd");
+
+        cx.simulate_keystrokes("left");
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("home right");
+        cx.simulate_input("y");
+        cx.simulate_keystrokes("end");
+        cx.simulate_input("z");
+        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "aybcxdz"));
+    }
+
+    #[gpui::test]
+    fn editing_preserves_line_breaks_in_a_loaded_value(cx: &mut TestAppContext) {
+        let (page, cx) = focused_machine_field(cx, "a\r\nb");
+        cx.simulate_keystrokes("left");
+        cx.simulate_input("x");
+        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "a\r\nxb"));
+    }
+
+    #[gpui::test]
+    fn delete_removes_the_character_after_the_caret(cx: &mut TestAppContext) {
+        let (page, cx) = focused_machine_field(cx, "ae\u{301}b");
+        cx.simulate_keystrokes("home right delete");
+        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "ab"));
+    }
+
+    #[gpui::test]
+    fn shift_arrows_extend_and_shrink_the_selection(cx: &mut TestAppContext) {
+        let (page, cx) = focused_machine_field(cx, "abcd");
+        cx.simulate_keystrokes("left shift-left shift-left shift-right");
+        cx.simulate_input("x");
+        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "abxd"));
+    }
+
+    #[gpui::test]
+    fn select_all_paste_and_backspace_edit_the_field(cx: &mut TestAppContext) {
+        let (page, cx) = focused_machine_field(cx, "abcd");
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("a\nb".to_owned())));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a cmd-v backspace"
+        } else {
+            "ctrl-a ctrl-v backspace"
+        });
+        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "a"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn dragging_past_the_field_edge_keeps_the_selection(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point};
+
+        let (page, cx) = focused_machine_field(cx, "abcd");
+        let bounds = cx
+            .debug_bounds("settings-machine")
+            .expect("machine field bounds");
+        let start = point(bounds.right() - px(3.0), bounds.center().y);
+        let end = point(bounds.left() - px(5.0), bounds.center().y);
+        let modifiers = Modifiers::default();
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+        cx.simulate_input("x");
+        page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "x"));
     }
 }

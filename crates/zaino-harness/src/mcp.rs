@@ -32,6 +32,23 @@ pub(crate) enum McpJsonFormat {
     WithoutRemoteTransportType,
 }
 
+/// Store MCP definition for approval, before any Machine-local expansion.
+pub fn mcp_approval_template(config: &McpServerConfig) -> Value {
+    use serde_json::json;
+
+    match config {
+        McpServerConfig::Stdio { command, args, env } => {
+            json!({"command": command, "args": args, "env": env})
+        }
+        McpServerConfig::Http { url, headers } => {
+            json!({"type": "http", "url": url, "headers": headers})
+        }
+        McpServerConfig::Sse { url, headers } => {
+            json!({"type": "sse", "url": url, "headers": headers})
+        }
+    }
+}
+
 pub(crate) fn mcp_to_json(expanded: ExpandedMcp, format: McpJsonFormat) -> Value {
     let mut obj = Map::new();
     match expanded {

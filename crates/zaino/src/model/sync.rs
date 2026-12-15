@@ -367,6 +367,7 @@ mod tests {
             rebased: false,
             pushed: false,
             generated_files: 0,
+            pending_approvals: Vec::new(),
             message: "2 drifted files skipped".to_owned(),
         }
     }

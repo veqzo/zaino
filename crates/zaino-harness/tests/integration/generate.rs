@@ -119,6 +119,7 @@ fn plan_md_all(
     let ctx = GenerationContext {
         store: &snapshot,
         store_root: &store_root,
+        hook_script_dir: None,
         machine,
         role: None,
         home_dir: home,
@@ -145,6 +146,7 @@ fn plan_md_harness(
     let ctx = GenerationContext {
         store: &snapshot,
         store_root: &store_root,
+        hook_script_dir: None,
         machine,
         role: None,
         home_dir: home,

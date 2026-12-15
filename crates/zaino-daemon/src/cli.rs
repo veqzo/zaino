@@ -1,7 +1,7 @@
 //! CLI argument parsing and command dispatch for `zaino-daemon`.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{BufRead as _, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -12,14 +12,18 @@ use zaino_config::{
 };
 use zaino_harness::Harness;
 
-use crate::generate::{GenerateError, GenerateOptions, GenerateReport, run_generate_with_options};
+use crate::generate::approval::approve;
+use crate::generate::{
+    GenerateError, GenerateOptions, GenerateReport, run_generate_with_options,
+    run_generate_with_prompt,
+};
 use crate::identity::{
     MachineIdentityError, load_local_settings, normalize_machine_role, read_env_machine,
     read_env_role, resolve_machine_identity, resolve_machine_role, save_local_settings,
 };
 use crate::import::{
-    ImportError, NonInteractiveSecretPrompter, TerminalSecretPrompter, import_path,
-    run_import_with_options,
+    ImportError, NonInteractiveSecretPrompter, TerminalSecretPrompter, adopt_into_source,
+    import_path, run_import_with_options,
 };
 use crate::package::{
     PackageAddOptions, PackageError, PackageUpdateOptions, UpstreamStatus, add_package,
@@ -61,6 +65,15 @@ enum Command {
         #[arg(long = "overwrite", value_name = "PATH")]
         overwrite: Vec<PathBuf>,
     },
+    /// List or approve pending native commands on this Machine.
+    Approve {
+        /// Approve all commands in the last recorded pending list.
+        #[arg(long, conflicts_with = "ids")]
+        all: bool,
+        /// Approve the given pending command IDs.
+        #[arg(value_name = "ID")]
+        ids: Vec<String>,
+    },
     /// Import existing native Claude Code and `agy` Agent config into the Store.
     Import {
         /// Optional path to a single native file to import into the Store.
@@ -71,6 +84,9 @@ enum Command {
         /// Overwrite existing Store files that differ from imported native configs.
         #[arg(long)]
         force: bool,
+        /// Write a drifted native file back to its sole recorded Store source.
+        #[arg(long, requires = "path", conflicts_with = "force")]
+        into_source: bool,
     },
     /// Manage vendored Skill packages in the Store.
     Package {
@@ -125,7 +141,7 @@ impl From<HarnessArg> for Harness {
 enum PackageCommand {
     /// Install a Skill package from a git repository into the Store.
     Add {
-        /// Git repository URL or local path.
+        /// Git repository URL or local path. UNC paths are refused.
         repo: String,
         /// Optional branch, tag, or commit ref to pin.
         #[arg(long = "ref")]
@@ -233,10 +249,40 @@ where
             role,
         } => run_init(&machine, remote.as_deref(), role.as_deref(), out),
         Command::Generate { overwrite } => run_generate_command(overwrite, out, err),
+        Command::Approve { all, ids } => {
+            let result = approve(&DaemonPaths::resolve_from_env()?, &ids, all)?;
+            if all || !ids.is_empty() {
+                writeln!(out, "Approved {} command(s).", result.approved)?;
+            }
+            if result.pending_approvals.is_empty() {
+                writeln!(out, "No pending command approvals.")?;
+            }
+            for entry in &result.pending_approvals {
+                write_pending_approval(out, entry)?;
+            }
+            Ok(())
+        }
+        Command::Import {
+            path: Some(path),
+            into_source: true,
+            ..
+        } => {
+            let paths = DaemonPaths::resolve_from_env()?;
+            let role = read_env_role()?;
+            let (store_path, bytes) =
+                adopt_into_source(&paths, &path, None, role.as_deref(), || false)?;
+            writeln!(
+                out,
+                "Adopted into {} ({bytes} bytes)",
+                escape_output_path(&store_path)
+            )?;
+            Ok(())
+        }
         Command::Import {
             path,
             non_interactive,
             force,
+            ..
         } => run_import_command(path.as_deref(), non_interactive, force, out, err),
         Command::Package { command } => run_package_command(command, out),
         Command::Status {
@@ -318,8 +364,45 @@ fn run_generate_command(
         overwrite,
         role: resolve_machine_role(&paths, env_role.as_deref())?,
     };
-    let report = run_generate_with_options(&paths, &resolved.name, &options)?;
+    let stdin = std::io::stdin();
+    let report = if stdin.is_terminal() {
+        let mut input = stdin.lock();
+        let mut eof = false;
+        run_generate_with_prompt(&paths, &resolved.name, &options, &mut |entry| {
+            if eof {
+                return Ok(false);
+            }
+            write_pending_approval(err, entry)?;
+            write!(err, "Approve this command on this Machine? [y/N] ")?;
+            err.flush()?;
+            let mut answer = String::new();
+            eof = input.read_line(&mut answer)? == 0;
+            Ok(matches!(
+                answer.trim().to_ascii_lowercase().as_str(),
+                "y" | "yes"
+            ))
+        })?
+    } else {
+        run_generate_with_options(&paths, &resolved.name, &options)?
+    };
     write_generate_report(&report, out, err)
+}
+
+fn write_pending_approval(
+    out: &mut dyn Write,
+    entry: &zaino_protocol::PendingApproval,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Pending approval {} for {} {:?}",
+        entry.id, entry.harness, entry.store_path,
+    )?;
+    writeln!(
+        out,
+        "  Old: {}",
+        entry.old.as_deref().unwrap_or("(none identified)")
+    )?;
+    writeln!(out, "  New: {}", entry.new)
 }
 
 fn run_sync_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {
@@ -365,6 +448,9 @@ fn write_generate_report(
     }
     for entry_err in &report.entry_errors {
         writeln!(err, "error: {entry_err}")?;
+    }
+    for entry in &report.pending_approvals {
+        write_pending_approval(err, entry)?;
     }
 
     for path in &report.skipped_drifted {
@@ -415,7 +501,10 @@ fn run_import_command(
     err: &mut dyn Write,
 ) -> Result<(), DaemonError> {
     let paths = DaemonPaths::resolve_from_env()?;
-    let (report, eof_skipped) = if non_interactive {
+    // Only a TTY can answer secret prompts. A piped or redirected stdin must never turn a
+    // scripted `y` into a credential replacement, so it uses the same safe default as
+    // `--non-interactive`.
+    let (report, eof_skipped) = if non_interactive || !std::io::stdin().is_terminal() {
         let mut prompter = NonInteractiveSecretPrompter;
         let report = match path {
             Some(target) => import_path(&paths, target, &mut prompter)?,

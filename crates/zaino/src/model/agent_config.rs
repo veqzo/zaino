@@ -34,6 +34,8 @@ pub struct FileRow {
     pub native_path: Option<String>,
     /// Whether the native target maps 1:1 to this Store file and can be adopted.
     pub one_to_one: bool,
+    /// Whether this Drift can be adopted into the recorded Store source.
+    pub adopt_into_source: bool,
 }
 
 impl FileRow {
@@ -317,9 +319,24 @@ impl FilesModel {
     /// Returns `config.adopt` parameters that pull the selected native file into the Store.
     #[must_use]
     pub fn adopt_params(&self) -> Option<ConfigAdoptParams> {
+        self.adopt_params_for(false)
+    }
+
+    /// Returns parameters for writing back into the selected file's recorded Store source.
+    #[must_use]
+    pub fn adopt_into_source_params(&self) -> Option<ConfigAdoptParams> {
+        self.adopt_params_for(true)
+    }
+
+    fn adopt_params_for(&self, into_source: bool) -> Option<ConfigAdoptParams> {
         let row = self.selected_row()?;
         let source_path = row.native_path.clone()?;
-        if !row.drifted || !row.one_to_one {
+        let available = if into_source {
+            row.adopt_into_source
+        } else {
+            row.one_to_one
+        };
+        if !row.drifted || !available {
             return None;
         }
         Some(ConfigAdoptParams {
@@ -361,6 +378,7 @@ impl From<StoreEntrySummary> for FileRow {
             drifted: entry.drifted,
             native_path: entry.native_path,
             one_to_one: entry.one_to_one,
+            adopt_into_source: entry.adopt_into_source,
         }
     }
 }
@@ -390,6 +408,7 @@ mod tests {
             drifted,
             native_path: drifted.then(|| format!("/home/user/.claude/{path}")),
             one_to_one: drifted,
+            adopt_into_source: drifted,
         }
     }
 
@@ -478,6 +497,7 @@ mod tests {
         let mut partial = entry("mcp/github.toml", ConfigCategoryKind::Mcp, None, true);
         partial.native_path = Some("/home/user/.claude.json".to_owned());
         partial.one_to_one = false;
+        partial.adopt_into_source = false;
         model.set_entries_and_pick(list(vec![partial]));
 
         assert_eq!(
@@ -487,6 +507,7 @@ mod tests {
             })
         );
         assert!(model.adopt_params().is_none());
+        assert!(model.adopt_into_source_params().is_none());
         assert_eq!(
             model.adopt_blocked_reason(),
             Some("Adopt is only available for 1:1 Store files.")

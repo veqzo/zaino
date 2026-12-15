@@ -186,9 +186,7 @@ sound = true
     )
     .expect("write settings.toml");
 
-    let ws_out = daemon_cmd(&tmp)
-        .arg("generate")
-        .output()
+    let ws_out = crate::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
         .expect("run generate workstation");
     assert!(ws_out.status.success(), "{}", stderr_text(&ws_out));
     let ws_err = stderr_text(&ws_out);
@@ -232,7 +230,17 @@ sound = true
         claude_settings["hooks"]["PreToolUse"][0]["matcher"],
         json!("Bash|PowerShell")
     );
-    let expected_claude_script = store.join("hooks").join("scripts").join("bash-guard.js");
+    let expected_claude_script = std::path::PathBuf::from(
+        claude_settings["hooks"]["PreToolUse"][0]["hooks"][0]["args"][0]
+            .as_str()
+            .expect("script path"),
+    );
+    assert!(expected_claude_script.starts_with(tmp.path().join("data/approved-hook-scripts")));
+    assert!(expected_claude_script.ends_with("bash-guard.js"));
+    assert_eq!(
+        fs::read(&expected_claude_script).expect("approved script"),
+        b"console.log('{}');\n"
+    );
     assert_eq!(
         claude_settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
         json!("node")
@@ -308,12 +316,11 @@ sound = true
             .expect("shell command string");
         let decoded_shell =
             decode_ps_encoded_command(wrapped_shell).expect("decode PowerShell -EncodedCommand");
-        let expected_script = store.join("hooks").join("scripts").join("bash-guard.js");
         assert_eq!(
             decoded_shell,
             format!(
                 "& 'node' '{}' '--agent=agy'; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit $LASTEXITCODE",
-                expected_script.to_string_lossy()
+                expected_claude_script.to_string_lossy()
             )
         );
         let wrapped_start = agy_hooks["04-start"]["SessionStart"][0]["command"]
@@ -342,11 +349,11 @@ sound = true
     assert!(agy_config.get("permissions").is_none());
 
     // Machine override via ZAINO_MACHINE=vps switches policy and deep-merges settings.
-    let vps_out = daemon_cmd(&tmp)
-        .env(ENV_MACHINE, "vps")
-        .arg("generate")
-        .output()
-        .expect("run generate vps");
+    let vps_out = crate::with_fixture_approval(
+        daemon_cmd(&tmp).env(ENV_MACHINE, "vps").arg("generate"),
+        daemon_cmd(&tmp),
+    )
+    .expect("run generate vps");
     assert!(vps_out.status.success(), "{}", stderr_text(&vps_out));
 
     let vps_claude_json: Value = serde_json::from_str(
@@ -428,9 +435,7 @@ fn partial_json_ownership_preserves_unrelated_keys_and_never_deletes_shared_file
     )
     .expect("write settings without [agy]");
 
-    let first = daemon_cmd(&tmp)
-        .arg("generate")
-        .output()
+    let first = crate::with_fixture_approval(daemon_cmd(&tmp).arg("generate"), daemon_cmd(&tmp))
         .expect("run first generate");
     assert!(first.status.success(), "{}", stderr_text(&first));
 

@@ -226,7 +226,7 @@ fn sanitize_skill_support_file(
     sanitize_skill_support_bytes(path, &bytes, prompter, report)
 }
 
-fn sanitize_skill_support_bytes(
+pub(in crate::import) fn sanitize_skill_support_bytes(
     path: &Path,
     bytes: &[u8],
     prompter: &mut dyn SecretPrompter,
@@ -474,7 +474,7 @@ fn is_denylisted_skill_component(name: &str) -> bool {
         })
 }
 
-fn is_denylisted_skill_rel_path(rel_path: &Path) -> bool {
+pub(in crate::import) fn is_denylisted_skill_rel_path(rel_path: &Path) -> bool {
     rel_path.components().any(|comp| {
         matches!(
             comp,

@@ -1,5 +1,6 @@
 //! `DaemonClient` trait boundary, notification types, and WebSocket transport.
 
+#[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 pub mod ws;
 
@@ -11,8 +12,8 @@ use tokio::sync::broadcast;
 use zaino_protocol::{
     ConfigAdoptParams, ConfigAdoptResult, ConfigChangedNotification, ConfigImportFileParams,
     ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
-    ConfigRegenerateParams, ConfigRegenerateResult, DaemonRestartResult, DaemonStatusResult,
-    DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
+    ConfigRegenerateParams, ConfigRegenerateResult, DaemonRestartResult, DaemonShutdownResult,
+    DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
     EffectiveComputeResult, InitializeResult, PackagesAddParams, PackagesAddResult,
     PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
     PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
@@ -20,6 +21,7 @@ use zaino_protocol::{
     SyncRunResult, SyncStatusChangedNotification, SyncStatusResult,
 };
 
+#[cfg(any(test, feature = "test-support"))]
 pub use mock::MockDaemonClient;
 pub use ws::{WsDaemonClient, read_auth_token};
 
@@ -86,6 +88,20 @@ pub enum DaemonClientError {
         #[source]
         source: std::io::Error,
     },
+    /// Could not create a fresh challenge for the Daemon.
+    #[error("could not generate Daemon authentication nonce: {0}")]
+    AuthNonce(getrandom::Error),
+    /// The Daemon could not prove possession of the shared token.
+    #[error("Daemon authentication failed: missing or invalid proof")]
+    InvalidDaemonProof,
+    /// The Daemon returned an unsupported protocol version.
+    #[error("incompatible Daemon protocol version: received {received}, expected {expected}")]
+    IncompatibleProtocolVersion {
+        /// Protocol version in the Daemon response.
+        received: u32,
+        /// Protocol version required by the Client.
+        expected: u32,
+    },
     /// WebSocket connection or RPC call timed out.
     #[error("Daemon RPC `{operation}` timed out")]
     Timeout {
@@ -130,6 +146,9 @@ pub trait DaemonClient: Send + Sync {
     /// Requests a graceful `daemon.restart`.
     fn daemon_restart(&self) -> ClientFuture<'_, DaemonRestartResult>;
 
+    /// Requests graceful Daemon shutdown.
+    fn daemon_shutdown(&self) -> ClientFuture<'_, DaemonShutdownResult>;
+
     /// Lists Store entries via `config.list`.
     fn config_list(&self, params: ConfigListParams) -> ClientFuture<'_, ConfigListResult>;
 
@@ -138,6 +157,12 @@ pub trait DaemonClient: Send + Sync {
 
     /// Adopts a native or Project file into the Store via `config.adopt`.
     fn config_adopt(&self, params: ConfigAdoptParams) -> ClientFuture<'_, ConfigAdoptResult>;
+
+    /// Writes a native edit back to the Store source recorded by generation.
+    fn config_adopt_into_source(
+        &self,
+        params: ConfigAdoptParams,
+    ) -> ClientFuture<'_, ConfigAdoptResult>;
 
     /// Regenerates native Harness Agent config via `config.regenerate`.
     fn config_regenerate(

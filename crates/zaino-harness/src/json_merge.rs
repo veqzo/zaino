@@ -38,6 +38,8 @@ pub struct PatchCarryover {
     pub errored_section_sources: BTreeMap<String, Vec<String>>,
     /// Whether preserving any key in `errored_sections` requires `FilePermissions::UserOnly`.
     pub errored_section_requires_user_only: bool,
+    /// Keep a native Claude hook section when rejected commands cannot be mapped safely.
+    pub protect_unmapped_hooks: bool,
 }
 
 /// Planned partial update to a shared native JSON file (for example `~/.claude.json`).
@@ -249,6 +251,16 @@ impl PatchMergeState {
                             .entry(entry_key.clone())
                             .or_insert_with(|| existing_val.clone());
                         self.effective_sources.insert(source_path.clone());
+                        if let Some(prev_sub) = previous_entry
+                            .and_then(|entry| entry.owned_sub_entries.as_ref())
+                            .and_then(|map| map.get(section_key))
+                            .and_then(|subs| subs.get(entry_key))
+                        {
+                            self.effective_sub_entries
+                                .entry(section_key.clone())
+                                .or_default()
+                                .insert(entry_key.clone(), prev_sub.clone());
+                        }
                         if *requires_user_only {
                             self.effective_permissions = FilePermissions::UserOnly;
                         }
@@ -347,17 +359,51 @@ pub fn apply_json_patch(
         None => Map::new(),
     };
     let mut state = PatchMergeState::new(existing_root.clone(), patch);
-
+    let prev_sections = previous_entry.and_then(|entry| entry.owned_sections.as_ref());
+    let mut skipped_sections = None;
+    let mut carryover = None;
+    if patch.carryover.protect_unmapped_hooks
+        && let Some(hooks) = existing_root.get("hooks")
+    {
+        let current_hash = hash_value(&patch.target_path, hooks)?;
+        let mapped = previous_entry
+            .and_then(|entry| entry.owned_sub_entries.as_ref())
+            .is_some_and(|sections| sections.contains_key("hooks"));
+        if !mapped
+            || prev_sections.and_then(|sections| sections.get("hooks")) != Some(&current_hash)
+        {
+            // A forced rewrite cannot identify which current native hooks to replace.
+            // Keep the entire section and let the other settings merge normally.
+            state.resolved_sections.remove("hooks");
+            state.effective_sub_entries.remove("hooks");
+            state.effective_permissions = FilePermissions::UserOnly;
+            skipped_sections = Some(
+                errored_sections
+                    .iter()
+                    .cloned()
+                    .chain(["hooks".to_owned()])
+                    .collect(),
+            );
+            let mut retained = patch.carryover.clone();
+            retained.sections.remove("hooks");
+            carryover = Some(retained);
+        }
+    }
     state.resolve_carryovers(
         &patch.target_path,
         patch.harness,
         &existing_root,
         previous_entry,
-        &patch.carryover,
+        carryover.as_ref().unwrap_or(&patch.carryover),
     )?;
 
-    if let Some(prev_sections) = previous_entry.and_then(|entry| entry.owned_sections.as_ref()) {
-        state.reconcile_stale_sections(patch, previous_entry, prev_sections, errored_sections)?;
+    if let Some(prev_sections) = prev_sections {
+        state.reconcile_stale_sections(
+            patch,
+            previous_entry,
+            prev_sections,
+            skipped_sections.as_ref().unwrap_or(errored_sections),
+        )?;
     }
 
     for (key, val) in &state.resolved_sections {

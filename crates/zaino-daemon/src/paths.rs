@@ -492,6 +492,21 @@ pub(crate) fn is_strictly_within(path: &Path, dir: &Path) -> bool {
     !norm_dir.is_empty() && norm_path.len() > norm_dir.len() && norm_path.starts_with(&norm_dir)
 }
 
+/// Strips `root` from `path`, trying the lexical root first and then its canonical form.
+///
+/// Some OS layers hand out canonical paths while configured roots stay lexical. On macOS a
+/// temp dir under `/var` is reported as `/private/var`. Matching is per path component, so
+/// a sibling such as `store-backup` never matches `store`.
+pub(crate) fn strip_root_prefix<'a>(
+    path: &'a Path,
+    lexical_root: &Path,
+    canonical_root: Option<&Path>,
+) -> Option<&'a Path> {
+    path.strip_prefix(lexical_root)
+        .ok()
+        .or_else(|| canonical_root.and_then(|root| path.strip_prefix(root).ok()))
+}
+
 /// Returns `true` when `a` and `b` resolve to the same lexical path.
 pub(crate) fn paths_lexically_equal(a: &Path, b: &Path) -> bool {
     normalize_lexical(a) == normalize_lexical(b)
@@ -513,5 +528,54 @@ pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         std::fs::create_dir_all(dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::strip_root_prefix;
+
+    #[test]
+    fn strips_the_lexical_root_first() {
+        let path = Path::new("/var/t/store/rules/a.md");
+        let rel = strip_root_prefix(
+            path,
+            Path::new("/var/t/store"),
+            Some(Path::new("/private/var/t/store")),
+        );
+        assert_eq!(rel, Some(Path::new("rules/a.md")));
+    }
+
+    #[test]
+    fn falls_back_to_the_canonical_root() {
+        let path = Path::new("/private/var/t/store/rules/a.md");
+        let rel = strip_root_prefix(
+            path,
+            Path::new("/var/t/store"),
+            Some(Path::new("/private/var/t/store")),
+        );
+        assert_eq!(rel, Some(Path::new("rules/a.md")));
+    }
+
+    #[test]
+    fn rejects_a_sibling_with_a_shared_name_prefix() {
+        let path = Path::new("/private/var/t/store-backup/a.md");
+        let rel = strip_root_prefix(
+            path,
+            Path::new("/var/t/store"),
+            Some(Path::new("/private/var/t/store")),
+        );
+        assert_eq!(rel, None);
+    }
+
+    #[test]
+    fn returns_none_without_a_canonical_root_when_lexical_misses() {
+        let path = Path::new("/private/var/t/store/a.md");
+        assert_eq!(
+            strip_root_prefix(path, Path::new("/var/t/store"), None),
+            None
+        );
     }
 }

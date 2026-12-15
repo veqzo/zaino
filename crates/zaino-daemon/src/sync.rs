@@ -1,6 +1,8 @@
 //! Peer-to-peer Store synchronization across Machines via system `git`, plus `sync.status` / `sync.run` RPC support.
 
 use std::fmt;
+use std::fs::{File, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -10,10 +12,10 @@ use zaino_protocol::{SyncRunResult, SyncStatusResult};
 use crate::generate::{GenerateError, GenerateOptions, GenerateReport, run_generate_with_options};
 use crate::git::{
     DEFAULT_GIT_TIMEOUT, GitError, is_local_repo, redact_git_arg, redact_git_text, run_git,
-    run_git_raw, run_git_raw_with_protocol, run_git_with_protocol,
+    run_git_raw, run_git_raw_with_protocol, run_git_with_protocol, with_git_cancellation,
 };
 use crate::identity::{MachineIdentityError, load_local_settings, resolve_machine_role};
-use crate::paths::DaemonPaths;
+use crate::paths::{DaemonPaths, create_private_dir_all};
 use crate::programs::ProgramTable;
 
 /// Summary returned by [`run_sync`].
@@ -40,6 +42,18 @@ pub struct SyncReport {
 /// Errors produced while inspecting or synchronizing `~/.zaino` across Machines.
 #[derive(Debug, Error)]
 pub enum SyncError {
+    /// Another CLI or Daemon process is synchronizing on this Machine.
+    #[error("another sync is already running on this Machine")]
+    AlreadyRunning,
+    /// The Machine-local sync lock could not be opened or acquired.
+    #[error("cannot lock Machine-local sync file `{path}`: {source}")]
+    Lock {
+        /// Machine-local lock file path.
+        path: PathBuf,
+        /// Underlying OS error.
+        #[source]
+        source: io::Error,
+    },
     /// Resolving or loading Machine-local settings failed.
     #[error(transparent)]
     Identity(#[from] MachineIdentityError),
@@ -227,6 +241,7 @@ pub fn run_sync(
     machine: &MachineName,
     env_role: Option<&str>,
 ) -> Result<SyncReport, SyncError> {
+    let _lock = lock_sync(paths)?;
     let store_root = paths.store_root().as_path();
     if !store_root.is_dir() {
         return Err(SyncError::MissingStore {
@@ -254,6 +269,7 @@ pub fn run_sync_rpc(
     machine: &MachineName,
     env_role: Option<&str>,
 ) -> Result<SyncRunResult, SyncError> {
+    let _lock = lock_sync(paths)?;
     let store_root = paths.store_root().as_path();
     if !store_root.is_dir() {
         return Err(SyncError::MissingStore {
@@ -283,6 +299,7 @@ pub fn run_sync_rpc(
     let rebased = outcome.head_moved;
     let pushed = outcome.report.pushed;
     let generated_files = outcome.report.generate.written_files.len();
+    let pending_approvals = outcome.report.generate.pending_approvals;
     let message = format!(
         "sync complete (committed={committed}, rebased={rebased}, pushed={pushed}, generated={generated_files})"
     );
@@ -292,8 +309,32 @@ pub fn run_sync_rpc(
         rebased,
         pushed,
         generated_files,
+        pending_approvals,
         message,
     })
+}
+
+fn lock_sync(paths: &DaemonPaths) -> Result<File, SyncError> {
+    let path = paths.data_dir().join("sync.lock");
+    let file = create_private_dir_all(paths.data_dir())
+        .and_then(|()| {
+            File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+        })
+        .map_err(|source| SyncError::Lock {
+            path: path.clone(),
+            source,
+        })?;
+    // Keep the file in place. Removing it could let two processes lock different files.
+    // The OS releases the lock when the handle closes, including on process exit.
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(SyncError::AlreadyRunning),
+        Err(TryLockError::Error(source)) => Err(SyncError::Lock { path, source }),
+    }
 }
 
 fn run_sync_inner(
@@ -782,7 +823,10 @@ fn rollback_or(
     created_commit: bool,
     cause: SyncError,
 ) -> SyncError {
-    match cleanup_failed_sync(programs, store_root, pre_sync_head, created_commit) {
+    // A cancelled pull can leave a rebase in progress. Finish rollback before releasing the lock.
+    match with_git_cancellation(None, || {
+        cleanup_failed_sync(programs, store_root, pre_sync_head, created_commit)
+    }) {
         Ok(()) => cause,
         Err(source) => SyncError::RollbackFailed {
             store_root: store_root.to_path_buf(),

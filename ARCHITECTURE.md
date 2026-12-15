@@ -10,7 +10,7 @@ Zaino is an agentic development environment (ADE) built around a headless **Daem
 | `zaino-config` | None | Synchronous Store domain and data formats |
 | `zaino-harness` | `zaino-config` | Synchronous native Harness adapters |
 | `zaino-daemon` | `zaino-protocol`, `zaino-config`, `zaino-harness` | Store and native I/O, CLI, and WebSocket server |
-| `zaino` | `zaino-protocol` | Native GPUI Client for Windows and macOS |
+| `zaino` | `zaino-protocol` | Native GPUI Client for Windows and macOS. Uses official `gpui` and `gpui_platform`, pinned to `=0.3.0` |
 
 The Client accesses the Store through the Daemon's wire API. The synchronous core computes plans without an async runtime or process globals. The Daemon owns filesystem writes and subprocesses. Async concurrency stays at the Daemon and Client edges. [Tidy](crates/zaino-daemon/tests/integration/tidy.rs) checks the manifest dependencies.
 
@@ -25,9 +25,11 @@ The two traits serve crate-level boundaries. Local traits can isolate a concrete
 ## Architectural Invariants
 
 1. **Store vs Machine-local boundary:** Portable Agent config lives only in the plain-text Store (`~/.zaino`). Machine identity, git remote settings, `.env` secrets, state manifests, MCP schema caches, and upstream Skill package caches always live outside `~/.zaino` in OS config/data directories.
+
+   A Skill package cache accepts up to 256 MiB of Git object files, including pack indexes. Git receives a self-contained pack through its smart transport. The receiver reserves space for the index from the pack header and passes the remaining input limit to `git index-pack`. A temporary Git keep marker can use up to 1 KiB during a transfer. Fetch stages metadata and hard-links existing immutable objects on the cache volume. The daemon checks the staged object size before publishing it. Refusal, cancellation and transfer failure discard the staged repository. A failed fetch keeps the previous cache and refs. If a cache swap is interrupted, the next sync restores the previous Git directory from its backup before fetching. The cache uses full-history requests with the `noop` negotiator to avoid appending bases to thin packs. Dumb HTTP transfers are refused because they bypass `index-pack`.
 2. **Explicit Machine identity:** `ZAINO_MACHINE` overrides persisted local settings. Commands requiring Machine identity (`generate`, `sync`) fail clearly when no Machine name is configured.
 3. **Secret and transport safety:** Never commit `.env` files or log secret values. Substituted native files and Daemon auth tokens use user-only permissions (`0600` on Unix). `zaino-daemon serve` binds to `127.0.0.1` by default and validates `Host`, `Origin`, and auth tokens on every upgrade.
-4. **Subprocess and UI-thread discipline:** External commands (`git`, probes, hooks) use explicit argument lists with timeouts and cleanup on drop. GPUI UI threads never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing.
+4. **Subprocess and UI-thread discipline:** External commands (`git`, probes, hooks) use explicit argument lists with timeouts and cleanup on drop. An auto-started Daemon dies with the Client: a kill-on-close Windows Job Object, or on Unix a standard-input pipe that the Daemon watches for EOF. GPUI UI threads never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing.
 5. **Headless Linux builds:** While the Linux GPUI Client is deferred, GPUI dependencies require desktop XCB/XKB system libraries on Linux; headless VPS builds target the Daemon crates via `cargo lint-daemon`.
 
 ## Domain References

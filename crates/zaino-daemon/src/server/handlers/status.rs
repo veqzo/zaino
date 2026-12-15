@@ -57,6 +57,7 @@ pub(super) async fn handle_initialize(
             agent_config: true,
             skill_packages: true,
             store_sync: true,
+            sessions: true,
             supported_harnesses: vec![HarnessKind::Claude, HarnessKind::Agy],
         },
     })

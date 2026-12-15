@@ -13,8 +13,13 @@ use zaino_protocol::{
     EffectiveComputeResult, HarnessKind, InitializeResult, PackagesAddParams, PackagesAddResult,
     PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
     PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    ProtocolVersion, SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SyncRunResult,
-    SyncStatusResult,
+    ProtocolVersion, SessionArchiveParams, SessionArchiveResult, SessionCancelParams,
+    SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionDto, SessionGetParams,
+    SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
+    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionStateKind,
+    SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
+    StoreEntrySummary, SyncRunResult, SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceDto, WorkspaceListResult,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -98,6 +103,8 @@ pub struct MockDaemonClient {
     check_updates_calls: Mutex<usize>,
     restart_accepted: Mutex<bool>,
     sync_status_calls: AtomicUsize,
+    workspaces: Mutex<Vec<WorkspaceDto>>,
+    sessions: Mutex<Vec<SessionDto>>,
     sync_run_calls: AtomicUsize,
     settings_update_calls: AtomicUsize,
     restart_calls: AtomicUsize,
@@ -221,6 +228,8 @@ impl MockDaemonClient {
             sync_run_calls: AtomicUsize::new(0),
             settings_update_calls: AtomicUsize::new(0),
             restart_calls: AtomicUsize::new(0),
+            workspaces: Mutex::new(Vec::new()),
+            sessions: Mutex::new(Vec::new()),
         }
     }
 
@@ -556,6 +565,7 @@ impl DaemonClient for MockDaemonClient {
                     agent_config: true,
                     skill_packages: true,
                     store_sync: true,
+                    sessions: true,
                     supported_harnesses: Vec::new(),
                 },
             })
@@ -920,5 +930,249 @@ impl DaemonClient for MockDaemonClient {
 
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification> {
         self.notifications.subscribe()
+    }
+
+    fn workspace_add(&self, params: WorkspaceAddParams) -> ClientFuture<'_, WorkspaceAddResult> {
+        Box::pin(async move {
+            let mut guard = self
+                .workspaces
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            if let Some(existing) = guard.iter().find(|w| w.path == params.path).cloned() {
+                return Ok(WorkspaceAddResult {
+                    workspace: existing,
+                });
+            }
+            let id = format!("ws-{}", guard.len() + 1);
+            let name = std::path::Path::new(&params.path)
+                .file_name()
+                .map_or_else(|| params.path.clone(), |n| n.to_string_lossy().into_owned());
+            let ws = WorkspaceDto {
+                id,
+                path: params.path,
+                name,
+                branch: Some("main".to_owned()),
+                created_at_ms: 0,
+            };
+            guard.push(ws.clone());
+            Ok(WorkspaceAddResult { workspace: ws })
+        })
+    }
+
+    fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
+        Box::pin(async move {
+            let guard = self
+                .workspaces
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            Ok(WorkspaceListResult {
+                workspaces: guard.clone(),
+            })
+        })
+    }
+
+    fn session_create(&self, params: SessionCreateParams) -> ClientFuture<'_, SessionCreateResult> {
+        Box::pin(async move {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            let id = format!("sess-{}", guard.len() + 1);
+            let session = SessionDto {
+                id,
+                workspace_id: params.workspace_id,
+                harness: params.harness,
+                role: params.role,
+                title: params.title,
+                state: SessionStateKind::Idle,
+                error: None,
+                read_only: false,
+                read_only_reason: None,
+                archived: false,
+                latest_seq: 0,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            };
+            guard.push(session.clone());
+            Ok(SessionCreateResult { session })
+        })
+    }
+
+    fn session_list(&self, params: SessionListParams) -> ClientFuture<'_, SessionListResult> {
+        Box::pin(async move {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            let sessions = guard
+                .iter()
+                .filter(|s| params.include_archived || !s.archived)
+                .filter(|s| {
+                    params
+                        .workspace_id
+                        .as_ref()
+                        .is_none_or(|ws| ws == &s.workspace_id)
+                })
+                .cloned()
+                .collect();
+            Ok(SessionListResult { sessions })
+        })
+    }
+
+    fn session_get(&self, params: SessionGetParams) -> ClientFuture<'_, SessionGetResult> {
+        Box::pin(async move {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            let session = guard
+                .iter()
+                .find(|s| s.id == params.session_id)
+                .cloned()
+                .ok_or_else(|| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: format!("session `{}` not found", params.session_id),
+                    data: None,
+                })?;
+            Ok(SessionGetResult { session })
+        })
+    }
+
+    fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult> {
+        Box::pin(async move {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            let session = guard
+                .iter_mut()
+                .find(|s| s.id == params.session_id)
+                .ok_or_else(|| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: format!("session `{}` not found", params.session_id),
+                    data: None,
+                })?;
+            session.state = SessionStateKind::WaitingForReply;
+            Ok(SessionPromptResult {
+                session: session.clone(),
+            })
+        })
+    }
+
+    fn session_cancel(&self, params: SessionCancelParams) -> ClientFuture<'_, SessionCancelResult> {
+        Box::pin(async move {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            let session = guard
+                .iter_mut()
+                .find(|s| s.id == params.session_id)
+                .ok_or_else(|| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: format!("session `{}` not found", params.session_id),
+                    data: None,
+                })?;
+            session.state = SessionStateKind::Idle;
+            Ok(SessionCancelResult {
+                session: session.clone(),
+            })
+        })
+    }
+
+    fn session_permission(
+        &self,
+        params: SessionPermissionParams,
+    ) -> ClientFuture<'_, SessionPermissionResult> {
+        Box::pin(async move {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            let session = guard
+                .iter_mut()
+                .find(|s| s.id == params.session_id)
+                .ok_or_else(|| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: format!("session `{}` not found", params.session_id),
+                    data: None,
+                })?;
+            session.state = SessionStateKind::Running;
+            Ok(SessionPermissionResult {
+                session: session.clone(),
+            })
+        })
+    }
+
+    fn session_archive(
+        &self,
+        params: SessionArchiveParams,
+    ) -> ClientFuture<'_, SessionArchiveResult> {
+        Box::pin(async move {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            let session = guard
+                .iter_mut()
+                .find(|s| s.id == params.session_id)
+                .ok_or_else(|| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: format!("session `{}` not found", params.session_id),
+                    data: None,
+                })?;
+            session.archived = true;
+            session.state = SessionStateKind::Idle;
+            Ok(SessionArchiveResult {
+                session: session.clone(),
+            })
+        })
+    }
+
+    fn session_subscribe(
+        &self,
+        params: SessionSubscribeParams,
+    ) -> ClientFuture<'_, SessionSubscribeResult> {
+        Box::pin(async move {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?;
+            let session = guard
+                .iter()
+                .find(|s| s.id == params.session_id)
+                .cloned()
+                .ok_or_else(|| DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: format!("session `{}` not found", params.session_id),
+                    data: None,
+                })?;
+            let latest_seq = session.latest_seq;
+            Ok(SessionSubscribeResult {
+                session,
+                events: Vec::new(),
+                latest_seq,
+            })
+        })
     }
 }

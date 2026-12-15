@@ -7,6 +7,7 @@ use zaino_protocol::{
 
 #[test]
 fn protocol_version_round_trips_as_integer() {
+    assert_eq!(PROTOCOL_VERSION, 3);
     let version = ProtocolVersion::CURRENT;
     assert_eq!(version.as_u32(), PROTOCOL_VERSION);
 

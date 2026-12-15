@@ -9,8 +9,10 @@ mod import;
 mod package;
 mod paths;
 mod server;
+mod session;
 mod status;
 mod sync;
+mod workspace;
 
 use zaino_harness::Harness;
 use zaino_protocol::ProtocolVersion;
@@ -49,6 +51,9 @@ pub use status::{
     evaluate_effective_config, format_effective_config,
 };
 pub use sync::{RebaseConflictError, SyncError, SyncReport, run_sync, run_sync_rpc, sync_status};
+
+#[cfg(feature = "test-support")]
+pub use session::adapter::{FakeHarnessAdapter, SessionHarnessAdapter};
 
 /// Test-only hook for the Windows staging-file ACL test.
 ///

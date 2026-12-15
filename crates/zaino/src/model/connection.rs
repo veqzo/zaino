@@ -107,6 +107,7 @@ mod tests {
                 agent_config: true,
                 skill_packages: true,
                 store_sync: true,
+                sessions: false,
                 supported_harnesses: Vec::new(),
             },
         });

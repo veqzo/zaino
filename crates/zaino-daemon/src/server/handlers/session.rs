@@ -1,0 +1,115 @@
+//! Session RPC handlers (`session.*`).
+
+use serde_json::Value;
+use zaino_protocol::{
+    JsonRpcError, SessionArchiveParams, SessionArchiveResult, SessionCancelParams,
+    SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionGetParams,
+    SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
+    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionSubscribeParams,
+};
+
+use super::{ServerState, parse_params, parse_required_params, to_json};
+
+pub(super) async fn handle_session_create(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionCreateParams = parse_required_params(params)?;
+    let session = state
+        .sessions
+        .create(parsed)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&SessionCreateResult { session })
+}
+
+pub(super) async fn handle_session_list(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionListParams = parse_params(params)?;
+    let sessions = state
+        .sessions
+        .list(parsed)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&SessionListResult { sessions })
+}
+
+pub(super) async fn handle_session_get(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionGetParams = parse_required_params(params)?;
+    let session = state
+        .sessions
+        .get(&parsed.session_id)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&SessionGetResult { session })
+}
+
+pub(super) async fn handle_session_prompt(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionPromptParams = parse_required_params(params)?;
+    let session = state
+        .sessions
+        .prompt(&parsed.session_id, parsed.text)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&SessionPromptResult { session })
+}
+
+pub(super) async fn handle_session_cancel(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionCancelParams = parse_required_params(params)?;
+    let session = state
+        .sessions
+        .cancel(&parsed.session_id)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&SessionCancelResult { session })
+}
+
+pub(super) async fn handle_session_permission(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionPermissionParams = parse_required_params(params)?;
+    let session = state
+        .sessions
+        .respond_permission(parsed)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&SessionPermissionResult { session })
+}
+
+pub(super) async fn handle_session_archive(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionArchiveParams = parse_required_params(params)?;
+    let session = state
+        .sessions
+        .archive(&parsed.session_id)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&SessionArchiveResult { session })
+}
+
+pub(super) async fn handle_session_subscribe(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionSubscribeParams = parse_required_params(params)?;
+    let result = state
+        .sessions
+        .subscribe(&parsed.session_id, parsed.after_seq)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&result)
+}

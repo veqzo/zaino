@@ -517,3 +517,11 @@ fn synthesize_model_decision_description(rule_name: &str, body: &str, globs: &[S
         globs.join(", ")
     )
 }
+
+pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
+    crate::AcpLaunchSpec {
+        program: PathBuf::from("agy"),
+        args: vec!["acp".to_owned()],
+        env: BTreeMap::new(),
+    }
+}

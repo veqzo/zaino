@@ -4,7 +4,7 @@ mod config;
 mod packages;
 mod session;
 mod status;
-mod workspace;
+pub(super) mod workspace;
 
 use std::sync::Arc;
 
@@ -64,6 +64,7 @@ pub(crate) struct ServerState {
     pub(crate) notifications: broadcast::Sender<JsonRpcNotification>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) mutation_lock: Arc<Mutex<()>>,
+    pub(crate) workspace_jobs: Arc<workspace::WorkspaceJobs>,
     pub(crate) workspaces: Arc<WorkspaceManager>,
     pub(crate) sessions: Arc<SessionManager>,
 }
@@ -124,6 +125,18 @@ pub(crate) async fn dispatch_request(
         METHOD_SETTINGS_GET => handle_settings_get(state, req.params).await,
         METHOD_SETTINGS_UPDATE => handle_settings_update(state, req.params).await,
         METHOD_WORKSPACE_ADD => handle_workspace_add(state, req.params).await,
+        zaino_protocol::METHOD_WORKSPACE_CREATE_WORKTREE => {
+            workspace::create_worktree(state, req.params).await
+        }
+        zaino_protocol::METHOD_WORKSPACE_ARCHIVE => {
+            workspace::archive(state, req.params, cancellation).await
+        }
+        zaino_protocol::METHOD_WORKSPACE_RUN_SCRIPT => {
+            workspace::check_script(state, req.params, cancellation).await
+        }
+        zaino_protocol::METHOD_WORKSPACE_CANCEL_OPERATION => {
+            workspace::cancel_operation(state, req.params).await
+        }
         METHOD_WORKSPACE_LIST => handle_workspace_list(state, req.params).await,
         METHOD_SESSION_CREATE => handle_session_create(state, req.params).await,
         METHOD_SESSION_LIST => handle_session_list(state, req.params).await,

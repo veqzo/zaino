@@ -1,0 +1,179 @@
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use tokio_util::sync::CancellationToken;
+use zaino_config::{WorkspaceScripts, read_bounded};
+use zaino_protocol::{ScriptOutputEvent, WorkspaceScript};
+
+use crate::git::ChildGuard;
+
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+
+pub(crate) fn run_script(
+    cwd: &Path,
+    script: WorkspaceScript,
+    cancellation: &CancellationToken,
+    emit: impl Fn(ScriptOutputEvent),
+) -> Result<Option<i32>> {
+    let scripts = load_scripts(cwd)?;
+    let command = match script {
+        WorkspaceScript::Setup => {
+            let Some(setup) = scripts.setup else {
+                return Ok(None);
+            };
+            setup
+        }
+        WorkspaceScript::Check => scripts.check.context("no check script in zaino.toml")?,
+    };
+    ensure!(!command.trim().is_empty(), "Workspace script is empty");
+    ensure!(!cancellation.is_cancelled(), "Workspace script cancelled");
+    let mut command = shell_command(&command);
+    command
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = ChildGuard::spawn(&mut command).context("start Workspace script")?;
+    let (sender, receiver) = mpsc::sync_channel(32);
+    let stdout = child
+        .child_mut()
+        .stdout
+        .take()
+        .context("missing script stdout")?;
+    let stderr = child
+        .child_mut()
+        .stderr
+        .take()
+        .context("missing script stderr")?;
+    stream(stdout, sender.clone(), |text| ScriptOutputEvent::Stdout {
+        text,
+    })?;
+    stream(stderr, sender, |text| ScriptOutputEvent::Stderr { text })?;
+
+    let deadline = Instant::now() + SCRIPT_TIMEOUT;
+    loop {
+        ensure!(!cancellation.is_cancelled(), "Workspace script cancelled");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "Workspace script timed out after 600 seconds"
+        );
+        let delay = remaining.min(Duration::from_millis(10));
+        match receiver.recv_timeout(delay) {
+            Ok(event) => emit(event.context("read Workspace script output")?),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(status) = child.child_mut().try_wait()? {
+                    if let Some(code) = status.code() {
+                        return Ok(Some(code));
+                    }
+                    bail!("Workspace script terminated without an exit code");
+                }
+                std::thread::sleep(delay);
+            }
+        }
+    }
+}
+
+fn load_scripts(cwd: &Path) -> Result<WorkspaceScripts> {
+    let path = cwd.join("zaino.toml");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => ensure!(metadata.is_file(), "zaino.toml must be a regular file"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(WorkspaceScripts::default());
+        }
+        Err(error) => return Err(error).context("inspect zaino.toml"),
+    }
+    let bytes = read_bounded(
+        File::open(path).context("open zaino.toml")?,
+        MAX_CONFIG_BYTES,
+    )?
+    .context("zaino.toml exceeds the size limit")?;
+    let text = std::str::from_utf8(&bytes).context("zaino.toml is not UTF-8")?;
+    WorkspaceScripts::parse(text).map_err(|error| {
+        // TOML diagnostics can quote arbitrary repository values.
+        anyhow::anyhow!(
+            "invalid Workspace scripts in zaino.toml at byte {}",
+            error.span().map_or(0, |span| span.start)
+        )
+    })
+}
+
+fn stream(
+    mut pipe: impl Read + Send + 'static,
+    sender: SyncSender<io::Result<ScriptOutputEvent>>,
+    event: impl Fn(String) -> ScriptOutputEvent + Send + 'static,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut bytes = [0; 4096];
+            let mut carry = 0;
+            loop {
+                match pipe.read(&mut bytes[carry..]) {
+                    Ok(0) => {
+                        if carry != 0 {
+                            drop(sender.send(Ok(event(
+                                String::from_utf8_lossy(&bytes[..carry]).into_owned(),
+                            ))));
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        let end = carry + n;
+                        // Keep a partial UTF-8 character until the next pipe read.
+                        carry = bytes[..end]
+                            .utf8_chunks()
+                            .last()
+                            .as_ref()
+                            .map(std::str::Utf8Chunk::invalid)
+                            .filter(|tail| {
+                                std::str::from_utf8(tail)
+                                    .is_err_and(|err| err.error_len().is_none())
+                            })
+                            .map_or(0, <[u8]>::len);
+                        let complete = end - carry;
+                        if complete != 0
+                            && sender
+                                .send(Ok(event(
+                                    String::from_utf8_lossy(&bytes[..complete]).into_owned(),
+                                )))
+                                .is_err()
+                        {
+                            break;
+                        }
+                        bytes.copy_within(complete..end, 0);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        drop(sender.send(Err(error)));
+                        break;
+                    }
+                }
+            }
+        })
+        .map(drop)
+}
+
+#[cfg(not(windows))]
+fn shell_command(script: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script]);
+    command
+}
+
+#[cfg(windows)]
+fn shell_command(script: &str) -> Command {
+    use std::os::windows::process::CommandExt as _;
+
+    let mut command = Command::new("cmd.exe");
+    command
+        .args(["/D", "/S", "/C"])
+        .raw_arg(format!("\"{script}\""));
+    command
+}

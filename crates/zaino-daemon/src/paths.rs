@@ -16,6 +16,8 @@ pub const ENV_STORE_DIR: &str = "ZAINO_STORE_DIR";
 pub const ENV_CONFIG_DIR: &str = "ZAINO_CONFIG_DIR";
 /// Environment variable overriding the Daemon OS data directory.
 pub const ENV_DATA_DIR: &str = "ZAINO_DATA_DIR";
+/// Environment variable overriding the managed Workspace root.
+pub const ENV_WORKSPACE_ROOT: &str = "ZAINO_WORKSPACE_ROOT";
 /// Environment variable overriding the persisted Machine name.
 pub const ENV_MACHINE: &str = "ZAINO_MACHINE";
 /// Environment variable overriding the persisted Machine Role (empty means unset).
@@ -34,6 +36,8 @@ pub struct PathOverrides {
     pub config_dir: Option<PathBuf>,
     /// Override for the Daemon OS data directory (`ZAINO_DATA_DIR`).
     pub data_dir: Option<PathBuf>,
+    /// Override for the managed Workspace root.
+    pub workspace_root: Option<PathBuf>,
     /// Override for the native config directory.
     pub native_config_dir: Option<PathBuf>,
 }
@@ -55,6 +59,7 @@ impl PathOverrides {
             store_dir: read_optional_path_env(ENV_STORE_DIR)?,
             config_dir: read_optional_path_env(ENV_CONFIG_DIR)?,
             data_dir: read_optional_path_env(ENV_DATA_DIR)?,
+            workspace_root: read_optional_path_env(ENV_WORKSPACE_ROOT)?,
             native_config_dir,
         })
     }
@@ -140,6 +145,7 @@ pub struct DaemonPaths {
     store_root: StoreRoot,
     config_dir: PathBuf,
     data_dir: PathBuf,
+    workspace_root: PathBuf,
     native_config_dir_override: Option<PathBuf>,
     native_config_root: PathBuf,
     native_user_json: PathBuf,
@@ -205,7 +211,10 @@ impl DaemonPaths {
 
         ensure_outside_store("config", &config_dir, store_root.as_path())?;
         ensure_outside_store("data", &data_dir, store_root.as_path())?;
-
+        let workspace_root = overrides
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| data_dir.join("workspaces"));
         let settings_path = config_dir.join("daemon.toml");
         let programs = match ProgramTable::from_settings_file(&settings_path) {
             Ok(programs) => programs,
@@ -225,6 +234,7 @@ impl DaemonPaths {
             store_root,
             config_dir,
             data_dir,
+            workspace_root,
             native_config_dir_override,
             native_config_root: native_paths.root_dir,
             native_user_json: native_paths.mcp_config_path,
@@ -308,6 +318,12 @@ impl DaemonPaths {
     /// Returns the directory for the Machine-local pristine Skill package cache.
     pub fn skill_package_cache_dir(&self) -> PathBuf {
         self.data_dir.join("cache").join("packages")
+    }
+
+    /// Returns the root for Daemon-managed worktrees.
+    pub(crate) fn workspace_root(&self) -> Result<&Path, DaemonPathError> {
+        ensure_outside_store("workspace", &self.workspace_root, self.store_root.as_path())?;
+        Ok(&self.workspace_root)
     }
 
     /// Returns the external-program table loaded from Daemon settings.

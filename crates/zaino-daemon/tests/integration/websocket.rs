@@ -3382,7 +3382,7 @@ async fn start_cli_daemon(
         .env(zaino_daemon::ENV_DATA_DIR, &data)
         .env(zaino_daemon::ENV_MACHINE, "audit")
         .env_remove(zaino_daemon::ENV_ROLE)
-        .env_remove(zaino_daemon::ENV_CLAUDE_CONFIG_DIR)
+        .env_remove(zaino_daemon::ENV_NATIVE_CONFIG_DIR)
         .env("RUST_LOG", "zaino_daemon=debug")
         .env("NO_COLOR", "1")
         .stderr(logs.reopen()?)

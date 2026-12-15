@@ -115,14 +115,14 @@ fn plan_md_all(
     };
     let store_root = StoreRoot::new(home.join(".zaino"));
     let secrets = SecretMap::new();
-    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
+    let native_paths = zaino_harness::ClaudePaths::from_home(home);
     let ctx = GenerationContext {
         store: &snapshot,
         store_root: &store_root,
         machine,
         role: None,
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::current(),
     };
@@ -141,14 +141,14 @@ fn plan_md_harness(
     };
     let store_root = StoreRoot::new(home.join(".zaino"));
     let secrets = SecretMap::new();
-    let claude_paths = zaino_harness::ClaudePaths::from_home(home);
+    let native_paths = zaino_harness::ClaudePaths::from_home(home);
     let ctx = GenerationContext {
         store: &snapshot,
         store_root: &store_root,
         machine,
         role: None,
         home_dir: home,
-        claude_paths: &claude_paths,
+        native_paths: &native_paths,
         secrets: &secrets,
         platform: TargetPlatform::current(),
     };

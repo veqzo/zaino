@@ -313,8 +313,8 @@ fn adopt_into_store(
     })?;
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.native_override_paths();
-    let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
+    let native_paths = paths.native_override_paths();
+    let classified = classify_native_path(&canonical_home, &native_paths, &source);
     let source_bytes = read_import_source(&source)?;
     if sha256_hex(&source_bytes) == recorded_hash {
         return Err(JsonRpcError::invalid_params(
@@ -540,7 +540,7 @@ fn preview_import(
         store_dir: Some(dir.path().join("store")),
         config_dir: Some(dir.path().join("config")),
         data_dir: Some(dir.path().join("data")),
-        claude_config_dir: paths.claude_config_dir_override().map(Path::to_path_buf),
+        native_config_dir: paths.native_config_dir_override().map(Path::to_path_buf),
     })
     .map_err(|err| {
         JsonRpcError::domain_error(format!("failed to prepare import preview: {err}"))
@@ -861,8 +861,8 @@ fn import_file_into_store(
     }
     let canonical_home =
         std::fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.native_override_paths();
-    let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
+    let native_paths = paths.native_override_paths();
+    let classified = classify_native_path(&canonical_home, &native_paths, &source);
 
     // Import into a throwaway copy of the relevant Store state first. This rejects unsupported
     // sources, reveals the daemon-chosen destinations, and detects differing existing files
@@ -1521,9 +1521,9 @@ mod tests {
             r#"{"mcpServers":{"from-preview":{"command":"preview-bin"}}}"#,
         )?;
         let canonical_home = std::fs::canonicalize(paths.home_dir())?;
-        let canonical_claude = paths.native_override_paths();
+        let native_paths = paths.native_override_paths();
         let source = std::fs::canonicalize(&source)?;
-        let classified = classify_native_path(&canonical_home, &canonical_claude, &source);
+        let classified = classify_native_path(&canonical_home, &native_paths, &source);
         assert!(matches!(
             classified,
             Some(NativeTargetKind::ClaudeMcpConfig)
@@ -1844,7 +1844,7 @@ mod tests {
             store_dir: Some(tmp.path().join("store")),
             config_dir: Some(tmp.path().join("config")),
             data_dir: Some(tmp.path().join("data")),
-            claude_config_dir: Some(cc.clone()),
+            native_config_dir: Some(cc.clone()),
         })?;
         zaino_config::init_store(paths.store_root())?;
 

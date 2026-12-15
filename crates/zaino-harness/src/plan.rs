@@ -14,10 +14,10 @@ use zaino_config::{
 use crate::Harness;
 use crate::json_merge::{PlannedJsonPatch, StandaloneJsonCarryover};
 
-/// Host operating system family controlling command quoting and `agy` hook wrapping.
+/// Host operating system family controlling native command formatting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetPlatform {
-    /// Windows (`agy` wraps hooks in PowerShell `-EncodedCommand`).
+    /// Windows.
     Windows,
     /// Unix / macOS / Linux (`sh`-compatible hook execution).
     Unix,
@@ -58,13 +58,13 @@ pub struct GenerationContext<'a> {
     pub machine: &'a MachineName,
     /// Active Machine Role (`None` generates the shared `Default` config).
     pub role: Option<&'a RoleEntry>,
-    /// User home directory containing `.gemini/config` (and default `.claude` / `.claude.json`).
+    /// User home directory used to resolve default native paths.
     pub home_dir: &'a Path,
-    /// Resolved Claude Code native paths (`$CLAUDE_CONFIG_DIR` or `<home>/.claude`).
-    pub claude_paths: &'a crate::ClaudePaths,
+    /// Resolved native config paths after applying the environment override.
+    pub native_paths: &'a crate::NativeOverridePaths,
     /// Resolved environment and `.env` variables for `${VAR}` validation/substitution.
     pub secrets: &'a SecretMap,
-    /// Target OS family for command formatting and `agy` Windows PowerShell wrapping.
+    /// Target OS family for native command formatting.
     pub platform: TargetPlatform,
 }
 
@@ -461,42 +461,54 @@ pub fn plan_generation(
 }
 
 /// Returns native target directories above which stale empty-directory pruning must stop.
-pub fn native_cleanup_boundaries(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
+pub fn native_cleanup_boundaries(
+    home_dir: &Path,
+    native_paths: &crate::NativeOverridePaths,
+) -> Vec<PathBuf> {
     Harness::ALL
         .into_iter()
-        .flat_map(|harness| (harness.adapter().cleanup_boundaries)(home_dir, claude))
+        .flat_map(|harness| (harness.adapter().cleanup_boundaries)(home_dir, native_paths))
         .collect()
 }
 
 /// Returns the shared native JSON files subject to partial-key ownership.
 ///
 /// Stale cleanup must never delete these files as a whole.
-pub fn allowed_partial_json_targets(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
+pub fn allowed_partial_json_targets(
+    home_dir: &Path,
+    native_paths: &crate::NativeOverridePaths,
+) -> Vec<PathBuf> {
     Harness::ALL
         .into_iter()
-        .flat_map(|harness| (harness.adapter().partial_json_targets)(home_dir, claude))
+        .flat_map(|harness| (harness.adapter().partial_json_targets)(home_dir, native_paths))
         .collect()
 }
 
 /// Returns shared native JSON files whose Zaino-owned keys use pass-through `${VAR}` syntax
 /// rather than substituted secret values.
-pub fn passthrough_partial_json_targets(claude: &crate::ClaudePaths) -> Vec<PathBuf> {
-    vec![claude.mcp_config_path.clone()]
+pub fn passthrough_partial_json_targets(native_paths: &crate::NativeOverridePaths) -> Vec<PathBuf> {
+    vec![native_paths.mcp_config_path.clone()]
 }
 
 /// Returns the individually managed native Harness config files to inspect for Drift.
-pub fn native_scan_files(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
+pub fn native_scan_files(
+    home_dir: &Path,
+    native_paths: &crate::NativeOverridePaths,
+) -> Vec<PathBuf> {
     Harness::ALL
         .into_iter()
-        .flat_map(|harness| (harness.adapter().scan_files)(home_dir, claude))
+        .flat_map(|harness| (harness.adapter().scan_files)(home_dir, native_paths))
         .collect()
 }
 
 /// Returns native Harness directories whose files are individually managed.
-pub fn native_scan_dirs(home_dir: &Path, claude: &crate::ClaudePaths) -> Vec<PathBuf> {
+pub fn native_scan_dirs(
+    home_dir: &Path,
+    native_paths: &crate::NativeOverridePaths,
+) -> Vec<PathBuf> {
     Harness::ALL
         .into_iter()
-        .flat_map(|harness| (harness.adapter().scan_dirs)(home_dir, claude))
+        .flat_map(|harness| (harness.adapter().scan_dirs)(home_dir, native_paths))
         .collect()
 }
 

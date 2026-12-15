@@ -90,7 +90,11 @@ pub struct ImportLayout {
 
 impl Harness {
     /// Resolves the native inputs for bulk import.
-    pub fn import_layout(self, home: &Path, override_paths: &crate::ClaudePaths) -> ImportLayout {
+    pub fn import_layout(
+        self,
+        home: &Path,
+        override_paths: &crate::NativeOverridePaths,
+    ) -> ImportLayout {
         (self.adapter().import_layout)(home, override_paths)
     }
 }
@@ -103,13 +107,13 @@ pub(crate) enum PathClassification {
 /// Classifies a path using the native layout of each Harness.
 pub fn classify_native_path(
     home_dir: &Path,
-    claude: &crate::ClaudePaths,
+    native_paths: &crate::NativeOverridePaths,
     path: &Path,
 ) -> Option<NativeTarget> {
     let canonical_path = canonical_or_raw(path);
     for harness in Harness::ALL {
         if let PathClassification::InsideRoot(target) =
-            (harness.adapter().classify)(home_dir, claude, &canonical_path)
+            (harness.adapter().classify)(home_dir, native_paths, &canonical_path)
         {
             return target.map(|kind| NativeTarget { harness, kind });
         }
@@ -160,9 +164,9 @@ pub(crate) fn skill_rel_parts(mut comps: std::path::Components<'_>) -> Option<(S
 /// Options controlling how a native Markdown document is normalized into Store format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkdownImportOptions {
-    /// Source Harness (`Claude` or `Agy`).
+    /// Source Harness.
     pub harness: Harness,
-    /// Whether this document is a root rule (`CLAUDE.md` / `AGENTS.md`).
+    /// Whether this document is a root rule.
     pub is_root: bool,
     /// Optional explicit `harnesses` tag to set on the imported frontmatter.
     pub force_harness_tag: Option<Harness>,

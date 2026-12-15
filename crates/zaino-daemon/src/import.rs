@@ -475,9 +475,9 @@ pub fn import_path(
         init_store(paths.store_root())?;
         let canonical_home =
             fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-        let canonical_claude = paths.native_override_paths();
+        let native_paths = paths.native_override_paths();
         if matches!(
-            classify_native_path(&canonical_home, &canonical_claude, &abs_path),
+            classify_native_path(&canonical_home, &native_paths, &abs_path),
             Some(NativeTarget {
                 kind: NativeTargetKind::Skill { .. },
                 ..
@@ -548,14 +548,14 @@ pub(crate) fn import_path_with_source_and_machine(
     let store_root = paths.store_root().as_path();
     let canonical_home =
         fs::canonicalize(paths.home_dir()).unwrap_or_else(|_| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.native_override_paths();
+    let native_paths = paths.native_override_paths();
     let mut report = ImportReport::default();
     let adopt = AdoptContext {
         machine,
         tracked_sources,
     };
 
-    if let Some(target) = classify_native_path(&canonical_home, &canonical_claude, source.path) {
+    if let Some(target) = classify_native_path(&canonical_home, &native_paths, source.path) {
         let harness = target.harness;
         match &target.kind {
             NativeTargetKind::RootRule { store_name } => {

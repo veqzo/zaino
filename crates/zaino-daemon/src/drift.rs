@@ -218,8 +218,8 @@ fn detect_drift_with_manifest(
         }
         let canonical_home = canonicalize_if_exists(paths.home_dir())?
             .unwrap_or_else(|| paths.home_dir().to_path_buf());
-        let canonical_claude = paths.native_override_paths();
-        let harness = classify_native_path(&canonical_home, &canonical_claude, &native_path)
+        let native_paths = paths.native_override_paths();
+        let harness = classify_native_path(&canonical_home, &native_paths, &native_path)
             .map(|kind| harness_for_kind(&kind).to_owned());
         report.unmanaged.push(NativeFileStatus {
             path: native_path,
@@ -308,8 +308,8 @@ pub(crate) fn one_to_one_store_path(
     };
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.native_override_paths();
-    let Some(kind) = classify_native_path(&canonical_home, &canonical_claude, native_path) else {
+    let native_paths = paths.native_override_paths();
+    let Some(kind) = classify_native_path(&canonical_home, &native_paths, native_path) else {
         return Ok(None);
     };
     let Some(expected) = one_to_one_destination(&kind) else {
@@ -587,8 +587,8 @@ pub(crate) fn record_adopted_path(
     let matched_key = find_manifest_key(&manifest, abs_path)?;
     let canonical_home =
         canonicalize_if_exists(paths.home_dir())?.unwrap_or_else(|| paths.home_dir().to_path_buf());
-    let canonical_claude = paths.native_override_paths();
-    let kind = classify_native_path(&canonical_home, &canonical_claude, abs_path);
+    let native_paths = paths.native_override_paths();
+    let kind = classify_native_path(&canonical_home, &native_paths, abs_path);
     let partial_targets =
         allowed_partial_json_targets(paths.home_dir(), &paths.native_override_paths());
     let default_key = dunce::simplified(abs_path);
@@ -1019,14 +1019,14 @@ impl From<GenerateError> for DriftError {
 }
 
 fn collect_existing_native_files(paths: &DaemonPaths) -> Result<Vec<PathBuf>, DriftError> {
-    let claude = paths.native_override_paths();
+    let native_paths = paths.native_override_paths();
     let mut out = Vec::new();
-    for candidate in native_scan_files(paths.home_dir(), &claude) {
+    for candidate in native_scan_files(paths.home_dir(), &native_paths) {
         if path_exists_on_disk(&candidate)? {
             out.push(candidate);
         }
     }
-    for dir in native_scan_dirs(paths.home_dir(), &claude) {
+    for dir in native_scan_dirs(paths.home_dir(), &native_paths) {
         collect_files_recursive(&dir, &mut out)?;
     }
     out.sort();

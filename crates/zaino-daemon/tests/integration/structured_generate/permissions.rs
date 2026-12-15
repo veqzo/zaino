@@ -238,12 +238,12 @@ fn unix_atomic_write_preserves_existing_0600_and_tightens_user_only() {
         .expect("run init");
     assert!(init_out.status.success(), "{}", stderr_text(&init_out));
 
-    let claude_json_path = tmp.path().join(".claude.json");
+    let native_user_json = tmp.path().join(".claude.json");
     let claude_rule_path = tmp.path().join(".claude").join("rules").join("plain.md");
     let claude_settings_path = tmp.path().join(".claude").join("settings.json");
 
-    fs::write(&claude_json_path, "{\"user\":1}\n").expect("seed .claude.json");
-    fs::set_permissions(&claude_json_path, fs::Permissions::from_mode(0o600))
+    fs::write(&native_user_json, "{\"user\":1}\n").expect("seed .claude.json");
+    fs::set_permissions(&native_user_json, fs::Permissions::from_mode(0o600))
         .expect("chmod .claude.json 0600");
 
     fs::create_dir_all(claude_rule_path.parent().expect("rules parent")).expect("mkdir rules");
@@ -278,7 +278,7 @@ fn unix_atomic_write_preserves_existing_0600_and_tightens_user_only() {
         .expect("run generate");
     assert!(gen_out.status.success(), "{}", stderr_text(&gen_out));
 
-    let claude_json_mode = fs::metadata(&claude_json_path)
+    let claude_json_mode = fs::metadata(&native_user_json)
         .expect("stat .claude.json")
         .permissions()
         .mode()

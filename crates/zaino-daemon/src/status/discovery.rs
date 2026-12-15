@@ -514,7 +514,7 @@ fn push_skill_rows(
 
 pub(crate) fn discover_unmanaged_items(
     home_dir: &Path,
-    claude: &zaino_harness::ClaudePaths,
+    claude: &zaino_harness::NativeOverridePaths,
     harness: Harness,
     manifest: Option<&StateManifest>,
     cache: &mut McpSchemaCache,

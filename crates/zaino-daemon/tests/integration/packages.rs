@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 use zaino_config::PackageManifest;
 use zaino_daemon::{
-    ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_ROLE,
+    ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_NATIVE_CONFIG_DIR, ENV_ROLE,
     ENV_STORE_DIR, PackageError, probe_package_bounded_read,
 };
 
@@ -18,7 +18,7 @@ fn daemon_cmd(home: &TempDir) -> Command {
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
         .env_remove(ENV_ROLE)
-        .env_remove(ENV_CLAUDE_CONFIG_DIR)
+        .env_remove(ENV_NATIVE_CONFIG_DIR)
         .env(ENV_HOME, home.path())
         .env(ENV_CONFIG_DIR, home.path().join("config"))
         .env(ENV_DATA_DIR, home.path().join("data"));

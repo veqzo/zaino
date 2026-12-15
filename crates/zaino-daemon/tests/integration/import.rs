@@ -9,9 +9,9 @@ use zaino_config::{
     HookEvent, HookTool, PolicyMode, StoreRoot, load_store, parse_markdown_document,
 };
 use zaino_daemon::{
-    ConfigCategory, DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME,
-    ENV_MACHINE, ENV_ROLE, ENV_STORE_DIR, EffectiveConfigRequest, GenerateOptions, ImportError,
-    ItemSource, LoadTiming, McpProbeTarget, McpProber, PathOverrides, SecretCandidate,
+    ConfigCategory, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
+    ENV_NATIVE_CONFIG_DIR, ENV_ROLE, ENV_STORE_DIR, EffectiveConfigRequest, GenerateOptions,
+    ImportError, ItemSource, LoadTiming, McpProbeTarget, McpProber, PathOverrides, SecretCandidate,
     SecretDecision, SecretPrompter, TerminalSecretPrompter, evaluate_effective_config, import_path,
     run_generate_with_options, run_import, run_import_with_options,
 };
@@ -58,7 +58,7 @@ pub(super) fn daemon_cmd(home: &Path) -> Command {
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
         .env_remove(ENV_ROLE)
-        .env_remove(ENV_CLAUDE_CONFIG_DIR)
+        .env_remove(ENV_NATIVE_CONFIG_DIR)
         .env(ENV_HOME, home)
         .env(ENV_CONFIG_DIR, home.join("config"))
         .env(ENV_DATA_DIR, home.join("data"));
@@ -488,12 +488,12 @@ fn single_file_import_rejects_path_traversal_and_sets_root_harness_tags() {
     );
 
     // Single-file import of CLAUDE.md and AGENTS.md must set harness tags.
-    let claude_root = home.join(".claude/CLAUDE.md");
+    let native_config_root = home.join(".claude/CLAUDE.md");
     let agy_root = home.join(".gemini/config/AGENTS.md");
-    write_fixture(&claude_root, "# Claude Root\n");
+    write_fixture(&native_config_root, "# Claude Root\n");
     write_fixture(&agy_root, "# Agy Root\n");
 
-    import_path(&paths, &claude_root, &mut prompter).expect("import CLAUDE.md");
+    import_path(&paths, &native_config_root, &mut prompter).expect("import CLAUDE.md");
     import_path(&paths, &agy_root, &mut prompter).expect("import AGENTS.md");
 
     let claude_doc = parse_markdown_document(
@@ -878,7 +878,7 @@ fn import_honors_claude_config_dir_without_zaino_home() {
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env("HOME", &home)
-            .env(ENV_CLAUDE_CONFIG_DIR, &cc)
+            .env(ENV_NATIVE_CONFIG_DIR, &cc)
             .args(args)
             .output()
             .expect("run zaino-daemon")
@@ -943,7 +943,7 @@ fn agy_variant_import_sets_native_name_and_generate_overwrites_without_unmanaged
 
     let paths = DaemonPaths::resolve(&PathOverrides {
         home_dir: Some(home.clone()),
-        claude_config_dir: Some(cc.clone()),
+        native_config_dir: Some(cc.clone()),
         store_dir: Some(store.clone()),
         config_dir: Some(config_dir),
         data_dir: Some(data_dir),
@@ -1222,7 +1222,7 @@ fn single_file_import_prefers_the_manifest_store_source_for_a_variant() {
 
     let paths = DaemonPaths::resolve(&PathOverrides {
         home_dir: Some(home.clone()),
-        claude_config_dir: Some(cc.clone()),
+        native_config_dir: Some(cc.clone()),
         store_dir: Some(store.clone()),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
@@ -1305,7 +1305,7 @@ fn reimporting_a_generated_skill_support_file_updates_the_existing_store_file() 
 
     let paths = DaemonPaths::resolve(&PathOverrides {
         home_dir: Some(home.clone()),
-        claude_config_dir: Some(cc.clone()),
+        native_config_dir: Some(cc.clone()),
         store_dir: Some(store.clone()),
         config_dir: Some(config_dir),
         data_dir: Some(data_dir),
@@ -1353,7 +1353,7 @@ fn stale_manifest_does_not_override_the_store_variant_on_single_file_import() {
 
     let paths = DaemonPaths::resolve(&PathOverrides {
         home_dir: Some(home.clone()),
-        claude_config_dir: Some(cc.clone()),
+        native_config_dir: Some(cc.clone()),
         store_dir: Some(store.clone()),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),

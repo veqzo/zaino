@@ -214,9 +214,9 @@ fn ensure_parent_dir(path: &Path) -> Result<(), GenerateError> {
 fn stale_json_clean_permissions(
     path: &Path,
     remaining_entry: Option<&ManifestEntry>,
-    claude_paths: &zaino_harness::ClaudePaths,
+    native_paths: &zaino_harness::NativeOverridePaths,
 ) -> FilePermissions {
-    let is_passthrough_mcp = passthrough_partial_json_targets(claude_paths)
+    let is_passthrough_mcp = passthrough_partial_json_targets(native_paths)
         .iter()
         .any(|allowed| paths_lexically_equal(path, allowed));
     if remaining_entry.is_some() && !is_passthrough_mcp {

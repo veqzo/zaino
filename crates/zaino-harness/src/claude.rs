@@ -26,6 +26,9 @@ use crate::{
     Harness, HarnessGenerationError, PatchCarryover, PlannedJsonPatch, SectionCarryover,
 };
 
+/// Environment variable overriding the native config directory.
+pub const ENV_NATIVE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
+
 /// Resolved native filesystem paths for Claude Code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudePaths {
@@ -52,6 +55,11 @@ impl ClaudePaths {
         }
     }
 
+    /// Builds both native paths under an explicit config directory.
+    pub fn from_override(dir: &Path) -> Self {
+        Self::new(dir, dir.join(".claude.json"))
+    }
+
     /// Returns `<root_dir>/settings.json`.
     pub fn settings_path(&self) -> PathBuf {
         self.root_dir.join("settings.json")
@@ -73,7 +81,7 @@ pub(crate) fn plan(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
 ) -> Result<(), HarnessGenerationError> {
-    let root = &ctx.claude_paths.root_dir;
+    let root = &ctx.native_paths.root_dir;
     let md_store = &ctx.store.markdown;
     let cond_ctx = ConditionContext {
         harness: Some(Harness::Claude.as_str()),
@@ -200,7 +208,7 @@ fn plan_mcp(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
         }
     }
 
-    let target = ctx.claude_paths.mcp_config_path.clone();
+    let target = ctx.native_paths.mcp_config_path.clone();
     if !servers.is_empty() || !failed_servers.is_empty() {
         let mut sections = BTreeMap::new();
         if !servers.is_empty() {
@@ -240,7 +248,7 @@ fn plan_settings_json(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
 ) -> Result<(), HarnessGenerationError> {
-    let target = ctx.claude_paths.settings_path();
+    let target = ctx.native_paths.settings_path();
     let resolved_settings = ctx
         .store
         .structured

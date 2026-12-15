@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 use zaino_config::{MachineName, StateManifest, estimate_tokens, init_store};
 use zaino_daemon::{
-    ConfigCategory, DaemonPaths, ENV_CLAUDE_CONFIG_DIR, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME,
-    ENV_MACHINE, ENV_ROLE, ENV_STORE_DIR, EffectiveConfigRequest, GenerateOptions, ItemSource,
-    LoadTiming, McpProbeTarget, McpProber, PathOverrides, StatusError, TokenEstimate,
+    ConfigCategory, DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE,
+    ENV_NATIVE_CONFIG_DIR, ENV_ROLE, ENV_STORE_DIR, EffectiveConfigRequest, GenerateOptions,
+    ItemSource, LoadTiming, McpProbeTarget, McpProber, PathOverrides, StatusError, TokenEstimate,
     evaluate_effective_config, format_effective_config, run_generate_with_options,
 };
 use zaino_harness::Harness;
@@ -161,7 +161,7 @@ fn daemon_cmd(tmp: &TempDir) -> Command {
         .env_remove(ENV_DATA_DIR)
         .env_remove(ENV_MACHINE)
         .env_remove(ENV_ROLE)
-        .env_remove(ENV_CLAUDE_CONFIG_DIR)
+        .env_remove(ENV_NATIVE_CONFIG_DIR)
         .env(ENV_HOME, tmp.path())
         .env(ENV_CONFIG_DIR, tmp.path().join("config"))
         .env(ENV_DATA_DIR, tmp.path().join("data"));
@@ -1177,7 +1177,7 @@ fn status_and_drift_honor_claude_config_dir_without_zaino_home() {
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env("HOME", &home)
-            .env(ENV_CLAUDE_CONFIG_DIR, &cc)
+            .env(ENV_NATIVE_CONFIG_DIR, &cc)
             .args(args)
             .output()
             .expect("run zaino-daemon")
@@ -1273,7 +1273,7 @@ fn claude_home_leak_still_reported_when_separate_claude_config_dir_manages_same_
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env("HOME", &home)
-            .env(ENV_CLAUDE_CONFIG_DIR, &cc)
+            .env(ENV_NATIVE_CONFIG_DIR, &cc)
             .args(args)
             .output()
             .expect("run zaino-daemon")

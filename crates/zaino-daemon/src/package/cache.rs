@@ -13,6 +13,7 @@ use crate::git::{
     DEFAULT_GIT_TIMEOUT, GitError, GitOutput, format_git_args, is_local_repo, run_git,
     run_git_raw_with_protocol, run_git_with_protocol,
 };
+use crate::programs::ProgramTable;
 
 /// Largest single file accepted from an upstream package.
 pub(crate) const MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
@@ -99,15 +100,24 @@ pub(super) fn reject_option_like(field: &'static str, value: &str) -> Result<(),
 }
 
 /// Ensures the upstream cache repository exists and is fetched from `repo`.
-pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), PackageError> {
+pub(super) fn sync_cache_repo(
+    programs: &ProgramTable,
+    cache_dir: &Path,
+    repo: &str,
+) -> Result<(), PackageError> {
     reject_option_like("repo", repo)?;
     if has_embedded_repo_credentials(repo) {
         return Err(PackageError::EmbeddedRepoCredentials);
     }
     let allow_file = is_local_repo(repo);
     if cache_dir.join(".git").is_dir() {
-        run_git(Some(cache_dir), ["remote", "set-url", "origin", "--", repo])?;
+        run_git(
+            programs,
+            Some(cache_dir),
+            ["remote", "set-url", "origin", "--", repo],
+        )?;
         run_git_with_protocol(
+            programs,
             Some(cache_dir),
             [
                 "-c",
@@ -136,6 +146,7 @@ pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), Packag
     }
 
     if let Err(err) = run_git_with_protocol(
+        programs,
         None,
         [
             "-c",
@@ -161,12 +172,19 @@ pub(super) fn sync_cache_repo(cache_dir: &Path, repo: &str) -> Result<(), Packag
 /// `not_found` receives the exit code and trimmed stderr of a failed run. Spawn, wait and
 /// timeout errors, and every other failure, propagate as typed errors.
 fn lookup(
+    programs: &ProgramTable,
     cache_dir: &Path,
     args: &[&str],
     allow_file: bool,
     not_found: impl Fn(Option<i32>, &str) -> bool,
 ) -> Result<Option<GitOutput>, PackageError> {
-    let output = run_git_raw_with_protocol(Some(cache_dir), args, DEFAULT_GIT_TIMEOUT, allow_file)?;
+    let output = run_git_raw_with_protocol(
+        programs,
+        Some(cache_dir),
+        args,
+        DEFAULT_GIT_TIMEOUT,
+        allow_file,
+    )?;
     if output.status.success() {
         return Ok(Some(output));
     }
@@ -191,9 +209,14 @@ fn quiet_miss(code: Option<i32>, stderr: &str) -> bool {
 }
 
 /// Resolves a revision expression to a commit SHA; `None` when it does not exist.
-fn rev_parse_commit(cache_dir: &Path, rev: &str) -> Result<Option<String>, PackageError> {
+fn rev_parse_commit(
+    programs: &ProgramTable,
+    cache_dir: &Path,
+    rev: &str,
+) -> Result<Option<String>, PackageError> {
     let spec = format!("{rev}^{{commit}}");
     let found = lookup(
+        programs,
         cache_dir,
         &[
             "rev-parse",
@@ -210,6 +233,7 @@ fn rev_parse_commit(cache_dir: &Path, rev: &str) -> Result<Option<String>, Packa
 
 /// Resolves `git_ref` (or the repository's default branch) to `(resolved_ref, commit_sha)`.
 pub(super) fn resolve_target_commit(
+    programs: &ProgramTable,
     cache_dir: &Path,
     git_ref: Option<&str>,
     allow_file: bool,
@@ -225,6 +249,7 @@ pub(super) fn resolve_target_commit(
 
         // Try fetching the explicit ref in case it is not in the default refspec.
         let fetched = lookup(
+            programs,
             cache_dir,
             &[
                 "-c",
@@ -243,7 +268,7 @@ pub(super) fn resolve_target_commit(
             },
         )?;
         if fetched.is_some()
-            && let Some(sha) = rev_parse_commit(cache_dir, "FETCH_HEAD")?
+            && let Some(sha) = rev_parse_commit(programs, cache_dir, "FETCH_HEAD")?
         {
             return Ok((Some(trimmed.to_owned()), sha));
         }
@@ -253,7 +278,7 @@ pub(super) fn resolve_target_commit(
             format!("refs/tags/{trimmed}"),
             trimmed.to_owned(),
         ] {
-            if let Some(sha) = rev_parse_commit(cache_dir, &candidate)? {
+            if let Some(sha) = rev_parse_commit(programs, cache_dir, &candidate)? {
                 return Ok((Some(trimmed.to_owned()), sha));
             }
         }
@@ -263,6 +288,7 @@ pub(super) fn resolve_target_commit(
     }
 
     let symbolic = lookup(
+        programs,
         cache_dir,
         &[
             "symbolic-ref",
@@ -275,7 +301,7 @@ pub(super) fn resolve_target_commit(
     )?;
     if let Some(out) = symbolic {
         let branch_ref = out.stdout_lossy().trim().to_owned();
-        if let Some(sha) = rev_parse_commit(cache_dir, &branch_ref)? {
+        if let Some(sha) = rev_parse_commit(programs, cache_dir, &branch_ref)? {
             let short_branch = branch_ref
                 .strip_prefix("origin/")
                 .unwrap_or(&branch_ref)
@@ -289,7 +315,7 @@ pub(super) fn resolve_target_commit(
         "refs/remotes/origin/master",
         "HEAD",
     ] {
-        if let Some(sha) = rev_parse_commit(cache_dir, fallback)? {
+        if let Some(sha) = rev_parse_commit(programs, cache_dir, fallback)? {
             let branch = fallback
                 .strip_prefix("refs/remotes/origin/")
                 .map(str::to_owned);
@@ -301,10 +327,18 @@ pub(super) fn resolve_target_commit(
 }
 
 /// Checks out `commit` detached in the upstream cache repository.
-pub(super) fn checkout_cache_commit(cache_dir: &Path, commit: &str) -> Result<(), PackageError> {
+pub(super) fn checkout_cache_commit(
+    programs: &ProgramTable,
+    cache_dir: &Path,
+    commit: &str,
+) -> Result<(), PackageError> {
     reject_option_like("commit", commit)?;
-    run_git(Some(cache_dir), ["checkout", "--detach", "--force", commit])?;
-    run_git(Some(cache_dir), ["clean", "-fd"])?;
+    run_git(
+        programs,
+        Some(cache_dir),
+        ["checkout", "--detach", "--force", commit],
+    )?;
+    run_git(programs, Some(cache_dir), ["clean", "-fd"])?;
     Ok(())
 }
 
@@ -331,11 +365,13 @@ fn validate_tree_path(path: &str) -> Result<(), PackageError> {
 
 /// Reads all files inside `upstream_path` at `commit` from the cache git object database.
 pub(super) fn read_tree_files(
+    programs: &ProgramTable,
     cache_dir: &Path,
     commit: &str,
     upstream_path: &str,
 ) -> Result<ReadFiles, PackageError> {
     read_tree(
+        programs,
         cache_dir,
         commit,
         Some(upstream_path),
@@ -346,10 +382,12 @@ pub(super) fn read_tree_files(
 
 /// Reads only top-level license candidates at `commit` without walking subdirectories.
 pub(super) fn read_root_license_files(
+    programs: &ProgramTable,
     cache_dir: &Path,
     commit: &str,
 ) -> Result<ReadFiles, PackageError> {
     read_tree(
+        programs,
         cache_dir,
         commit,
         None,
@@ -359,6 +397,7 @@ pub(super) fn read_root_license_files(
 }
 
 fn read_tree(
+    programs: &ProgramTable,
     cache_dir: &Path,
     commit: &str,
     upstream_path: Option<&str>,
@@ -375,7 +414,7 @@ fn read_tree(
         args.push(path);
     }
 
-    let output = run_git(Some(cache_dir), args)?;
+    let output = run_git(programs, Some(cache_dir), args)?;
     let prefix = upstream_path
         .filter(|path| *path != ".")
         .map_or_default(|path| format!("{}/", path.trim_matches('/')));
@@ -436,7 +475,7 @@ fn read_tree(
         check_total_size(total_bytes, size, limits)?;
         check_file_count(read.files.len(), limits)?;
 
-        let blob = run_git(Some(cache_dir), ["cat-file", "blob", blob_sha])?;
+        let blob = run_git(programs, Some(cache_dir), ["cat-file", "blob", blob_sha])?;
         // The size in ls-tree belongs to the same immutable Git object.
         let actual = blob.stdout.len() as u64;
         check_blob_size(rel_str, actual, limits)?;
@@ -919,10 +958,11 @@ mod tests {
     #[test]
     fn resolve_target_commit_propagates_git_spawn_errors_instead_of_reporting_a_missing_ref() {
         let missing = Path::new("/nonexistent/zaino-cache-dir");
+        let programs = ProgramTable::default();
         for git_ref in [Some("main"), None] {
             assert!(
                 matches!(
-                    resolve_target_commit(missing, git_ref, false),
+                    resolve_target_commit(&programs, missing, git_ref, false),
                     Err(PackageError::Git(GitError::Spawn { .. }))
                 ),
                 "ref {git_ref:?} must surface the spawn error"
@@ -1057,6 +1097,7 @@ mod tests {
     fn read_tree_files_applies_limits_to_the_skill_subtree() {
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path();
+        let programs = ProgramTable::default();
         let commit = commit_fixture(
             dir,
             &[
@@ -1068,6 +1109,7 @@ mod tests {
 
         assert!(matches!(
             read_tree(
+                &programs,
                 dir,
                 &commit,
                 Some("skills/alpha"),
@@ -1078,6 +1120,7 @@ mod tests {
         ));
         assert!(matches!(
             read_tree(
+                &programs,
                 dir,
                 &commit,
                 Some("skills/alpha"),
@@ -1088,6 +1131,7 @@ mod tests {
         ));
         assert!(matches!(
             read_tree(
+                &programs,
                 dir,
                 &commit,
                 Some("skills/alpha"),
@@ -1097,6 +1141,7 @@ mod tests {
             Err(PackageError::TooManyFiles { count: 3, limit: 2 })
         ));
         let read = read_tree(
+            &programs,
             dir,
             &commit,
             Some("skills/alpha"),
@@ -1111,6 +1156,7 @@ mod tests {
     fn read_root_license_files_ignores_nested_and_unrelated_top_level_files() {
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path();
+        let programs = ProgramTable::default();
         let commit = commit_fixture(
             dir,
             &[
@@ -1122,6 +1168,7 @@ mod tests {
         );
 
         let read = read_tree(
+            &programs,
             dir,
             &commit,
             None,

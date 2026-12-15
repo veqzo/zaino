@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+use crate::programs::{ExternalProgram, ProgramTable};
+
 #[cfg(windows)]
 mod windows_job;
 
@@ -353,6 +355,7 @@ fn spawn_and_capture(
 
 /// Runs `git` with explicit arguments and timeout, returning raw status and output.
 pub(crate) fn run_git_raw<I, S>(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: I,
     timeout: Duration,
@@ -361,7 +364,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_full(cwd, args, timeout, false, None)
+    run_git_raw_full(programs, cwd, args, timeout, false, None)
 }
 
 /// Runs `git` with explicit arguments, timeout, and a `GIT_CEILING_DIRECTORIES` boundary.
@@ -369,6 +372,7 @@ where
 /// The ceiling stops git from reading configuration or attributes from a repository above
 /// `ceiling` when the caller works inside an unrelated temporary directory.
 pub(crate) fn run_git_raw_with_ceiling<I, S>(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: I,
     timeout: Duration,
@@ -378,11 +382,12 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_full(cwd, args, timeout, false, ceiling)
+    run_git_raw_full(programs, cwd, args, timeout, false, ceiling)
 }
 
 /// Runs `git` with explicit arguments, timeout, and optional `file://` protocol allowance.
 pub(crate) fn run_git_raw_with_protocol<I, S>(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: I,
     timeout: Duration,
@@ -392,10 +397,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_raw_full(cwd, args, timeout, allow_file, None)
+    run_git_raw_full(programs, cwd, args, timeout, allow_file, None)
 }
 
 fn run_git_raw_full<I, S>(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: I,
     timeout: Duration,
@@ -417,7 +423,9 @@ where
         "https:ssh"
     };
 
-    let mut cmd = Command::new("git");
+    let spec = programs.get(ExternalProgram::Git);
+    let mut cmd = Command::new(spec.command());
+    cmd.args(spec.leading_args());
     for var in GIT_ENV_OVERRIDES_TO_REMOVE {
         cmd.env_remove(var);
     }
@@ -448,16 +456,21 @@ where
 }
 
 /// Runs `git` with [`DEFAULT_GIT_TIMEOUT`] and requires a zero exit status.
-pub(crate) fn run_git<I, S>(cwd: Option<&Path>, args: I) -> Result<GitOutput, GitError>
+pub(crate) fn run_git<I, S>(
+    programs: &ProgramTable,
+    cwd: Option<&Path>,
+    args: I,
+) -> Result<GitOutput, GitError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_with_protocol(cwd, args, false)
+    run_git_with_protocol(programs, cwd, args, false)
 }
 
 /// Runs a network-capable `git` command, allowing `file://` only for local repositories.
 pub(crate) fn run_git_with_protocol<I, S>(
+    programs: &ProgramTable,
     cwd: Option<&Path>,
     args: I,
     allow_file: bool,
@@ -472,7 +485,8 @@ where
         .collect();
     let args_display = format_git_args(&arg_list);
 
-    let output = run_git_raw_with_protocol(cwd, &arg_list, DEFAULT_GIT_TIMEOUT, allow_file)?;
+    let output =
+        run_git_raw_with_protocol(programs, cwd, &arg_list, DEFAULT_GIT_TIMEOUT, allow_file)?;
     if !output.status.success() {
         let code = output
             .status

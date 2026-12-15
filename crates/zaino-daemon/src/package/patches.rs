@@ -10,6 +10,7 @@ use super::cache::{
     read_dir_files, read_root_license_files, read_tree_files, store_skills_root, write_tree_files,
 };
 use crate::git::{DEFAULT_GIT_TIMEOUT, GitError, run_git_raw};
+use crate::programs::ProgramTable;
 
 /// Summary of computed local patches for one skill in a package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub struct PackageSkillPatch {
 /// Recomputes `packages/<name>/patches/*.patch` by diffing the pristine cached upstream commit
 /// against `~/.zaino/skills/<skill>/`.
 pub(super) fn sync_package_patches(
+    programs: &ProgramTable,
     store_root: &StoreRoot,
     cache_dir: &Path,
     manifest: &PackageManifest,
@@ -43,14 +45,14 @@ pub(super) fn sync_package_patches(
 
     for skill in &manifest.skills {
         let mut pristine =
-            read_tree_files(cache_dir, &manifest.commit, &skill.upstream_path)?.files;
+            read_tree_files(programs, cache_dir, &manifest.commit, &skill.upstream_path)?.files;
 
         // Include the auto-copied root license in the pristine baseline so copying a root
         // license during `package add`/`update` is not reported as a local edit.
         if skill.license_from_root
             && let Some(license_file) = &skill.license_file
         {
-            let root_files = read_root_license_files(cache_dir, &manifest.commit)?.files;
+            let root_files = read_root_license_files(programs, cache_dir, &manifest.commit)?.files;
             if let Some(bytes) = root_files.get(&PathBuf::from(license_file)) {
                 pristine
                     .entry(PathBuf::from(license_file))
@@ -61,7 +63,7 @@ pub(super) fn sync_package_patches(
         let vendored_dir = store_root.as_path().join("skills").join(&skill.name);
         let vendored = read_dir_files(&vendored_dir, std::slice::from_ref(&skills_root))?.files;
 
-        let diff_bytes = compute_dir_diff(&skill.name, &pristine, &vendored)?;
+        let diff_bytes = compute_dir_diff(programs, &skill.name, &pristine, &vendored)?;
         let patch_file = patches_dir.join(format!("{}.patch", skill.name));
 
         if diff_bytes.is_empty() {
@@ -144,6 +146,7 @@ pub(super) fn read_existing_patch_summaries(
 }
 
 fn compute_dir_diff(
+    programs: &ProgramTable,
     skill_name: &str,
     pristine: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
     vendored: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
@@ -164,6 +167,7 @@ fn compute_dir_diff(
     let a_rel = format!("a/{skill_name}");
     let b_rel = format!("b/{skill_name}");
     let output = run_git_raw(
+        programs,
         Some(tmp.path()),
         ["diff", "--no-index", "--", &a_rel, &b_rel],
         DEFAULT_GIT_TIMEOUT,

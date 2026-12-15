@@ -6,6 +6,8 @@ use directories::{BaseDirs, ProjectDirs};
 use thiserror::Error;
 use zaino_config::StoreRoot;
 
+use crate::programs::{ProgramFileError, ProgramTable};
+
 /// Environment variable overriding the user home directory for tests.
 pub const ENV_HOME: &str = "ZAINO_HOME";
 /// Environment variable overriding the plain-text Store directory.
@@ -114,6 +116,23 @@ pub enum DaemonPathError {
         #[source]
         source: std::io::Error,
     },
+    /// Reading Daemon settings while loading the external-program table failed.
+    #[error("failed to read Daemon settings `{path}`: {source}")]
+    ReadProgramSettings {
+        /// Path to `daemon.toml`.
+        path: PathBuf,
+        /// Underlying filesystem I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The `[programs]` table in Daemon settings is invalid.
+    #[error("invalid external-program settings in `{path}`: {reason}")]
+    InvalidProgramSettings {
+        /// Path to `daemon.toml`.
+        path: PathBuf,
+        /// Validation or parse failure detail.
+        reason: String,
+    },
 }
 
 /// Resolved paths for the Store and Machine-local Daemon state.
@@ -126,6 +145,7 @@ pub struct DaemonPaths {
     claude_config_dir_override: Option<PathBuf>,
     claude_root: PathBuf,
     claude_json_path: PathBuf,
+    programs: ProgramTable,
 }
 
 impl DaemonPaths {
@@ -188,6 +208,20 @@ impl DaemonPaths {
         ensure_outside_store("config", &config_dir, store_root.as_path())?;
         ensure_outside_store("data", &data_dir, store_root.as_path())?;
 
+        let settings_path = config_dir.join("daemon.toml");
+        let programs = match ProgramTable::from_settings_file(&settings_path) {
+            Ok(programs) => programs,
+            Err(ProgramFileError::Read { path, source }) => {
+                return Err(DaemonPathError::ReadProgramSettings { path, source });
+            }
+            Err(err) => {
+                return Err(DaemonPathError::InvalidProgramSettings {
+                    path: settings_path,
+                    reason: err.to_string(),
+                });
+            }
+        };
+
         Ok(Self {
             home_dir,
             store_root,
@@ -196,6 +230,7 @@ impl DaemonPaths {
             claude_config_dir_override,
             claude_root,
             claude_json_path,
+            programs,
         })
     }
 
@@ -272,6 +307,11 @@ impl DaemonPaths {
     /// Returns the directory for the Machine-local pristine Skill package cache.
     pub fn skill_package_cache_dir(&self) -> PathBuf {
         self.data_dir.join("cache").join("packages")
+    }
+
+    /// Returns the external-program table loaded from Daemon settings.
+    pub(crate) fn programs(&self) -> &ProgramTable {
+        &self.programs
     }
 }
 

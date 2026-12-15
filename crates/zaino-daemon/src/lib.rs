@@ -8,6 +8,7 @@ mod identity;
 mod import;
 mod package;
 mod paths;
+mod programs;
 mod server;
 mod status;
 mod sync;

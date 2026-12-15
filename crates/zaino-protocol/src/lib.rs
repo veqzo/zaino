@@ -1,12 +1,14 @@
 //! Shared JSON-RPC 2.0 protocol types and handshake primitives for Zaino.
 
 mod bind;
+mod harness_kind;
 mod jsonrpc;
 mod methods;
 
 use serde::{Deserialize, Serialize};
 
 pub use bind::{BindAddrError, DEFAULT_DAEMON_PORT, ENV_BIND, resolve_bind_addr};
+pub use harness_kind::HarnessKind;
 pub use jsonrpc::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
     ImportFileErrorData, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
@@ -20,8 +22,8 @@ pub use methods::{
     ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
     ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult, DaemonStatusResult,
     DirectoriesSuggestParams, DirectoriesSuggestResult, DirectoryOrigin, DiscoveredSkillDto,
-    EffectiveComputeParams, EffectiveComputeResult, EffectiveConfigRowDto, HarnessKind,
-    InitializeParams, InitializeResult, ItemSourceDto, LoadTimingKind, METHOD_CONFIG_ADOPT,
+    EffectiveComputeParams, EffectiveComputeResult, EffectiveConfigRowDto, InitializeParams,
+    InitializeResult, ItemSourceDto, LoadTimingKind, METHOD_CONFIG_ADOPT,
     METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
     METHOD_DAEMON_RESTART, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
     METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,

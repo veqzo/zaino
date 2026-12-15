@@ -52,7 +52,7 @@ pub enum SourceKind {
     Project,
     /// Native file that Zaino does not manage.
     Unmanaged,
-    /// `~/.claude/` discovered as a parent directory.
+    /// Home Harness configuration discovered as a parent directory.
     Leak {
         /// Why the item loads.
         reason: String,
@@ -182,12 +182,12 @@ impl Default for EffectiveModel {
 }
 
 impl EffectiveModel {
-    /// Creates an empty model with the `Claude Code` Harness and `Default` Role.
+    /// Creates an empty model with the default Harness and `Default` Role.
     #[must_use]
     pub fn new() -> Self {
         Self {
             dir: String::new(),
-            harness: HarnessKind::Claude,
+            harness: HarnessKind::DEFAULT,
             roles: Vec::new(),
             role: None,
             explicit_default: false,
@@ -705,15 +705,6 @@ impl EffectiveModel {
             confirmed_paths: pending.store_paths,
             confirmed_preview: Some(pending.preview),
         })
-    }
-}
-
-/// Returns the display label for a Harness.
-#[must_use]
-pub const fn harness_label(harness: HarnessKind) -> &'static str {
-    match harness {
-        HarnessKind::Claude => "Claude Code",
-        HarnessKind::Agy => "agy",
     }
 }
 

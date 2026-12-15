@@ -147,7 +147,7 @@ impl MockDaemonClient {
             }),
             effective_result: Mutex::new(EffectiveComputeResult {
                 dir: "/tmp/project".to_owned(),
-                harness: HarnessKind::Claude,
+                harness: HarnessKind::DEFAULT,
                 machine: "mock-machine".to_owned(),
                 role_id: None,
                 role_name: None,

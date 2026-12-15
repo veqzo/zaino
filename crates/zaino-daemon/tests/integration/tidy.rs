@@ -407,13 +407,9 @@ fn gpui_check_rejects_direct_work_and_accepts_off_thread_work() {
 // These Phase 1 references predate the adapter contract. Keep a per-file ceiling so
 // new source stays generic and removing a reference does not require updating tidy.
 const EXISTING_HARNESS_REFERENCES: &[(&str, usize)] = &[
-    ("zaino/src/assets.rs", 10),
-    ("zaino/src/daemon_client/mock.rs", 1),
     ("zaino/src/model/agent_config/frontmatter.rs", 2),
     ("zaino/src/model/agent_config.rs", 6),
     ("zaino/src/model/effective.rs", 36),
-    ("zaino/src/theme.rs", 4),
-    ("zaino/src/ui/views/effective_config.rs", 10),
     ("zaino-config/src/conditionals.rs", 6),
     ("zaino-config/src/manifest.rs", 1),
     ("zaino-config/src/markdown_store.rs", 5),
@@ -443,7 +439,6 @@ const EXISTING_HARNESS_REFERENCES: &[(&str, usize)] = &[
     ("zaino-harness/src/import.rs", 5),
     ("zaino-harness/src/json_merge.rs", 1),
     ("zaino-harness/src/plan.rs", 38),
-    ("zaino-protocol/src/methods.rs", 7),
 ];
 
 fn harness_name_lines(src: &str) -> impl Iterator<Item = usize> + '_ {
@@ -473,7 +468,8 @@ fn shared_source_adds_no_harness_names() {
             .replace('\\', "/");
         if matches!(
             relative.as_str(),
-            "zaino-harness/src/agy.rs"
+            "zaino-protocol/src/harness_kind.rs"
+                | "zaino-harness/src/agy.rs"
                 | "zaino-harness/src/claude.rs"
                 | "zaino-harness/src/harness.rs"
                 | "zaino-harness/src/lib.rs"

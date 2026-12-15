@@ -14,15 +14,15 @@ use zaino_protocol::{
     HarnessKind, ImportFileErrorData,
 };
 
-use crate::assets::{FontFamilies, IconName};
+use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
 use crate::editor;
 use crate::model::RoleChoice;
 use crate::model::agent_config::LoadStatus;
 use crate::model::effective::{
     BAR_SEGMENTS, BarCategory, EffectiveModel, EffectiveState, ImportConfirmationKind, RowAction,
-    SourceKind, bar_category, category_color, harness_label, row_action, source_kind,
-    suggestion_origin_label, token_hint, token_label,
+    SourceKind, bar_category, category_color, row_action, source_kind, suggestion_origin_label,
+    token_hint, token_label,
 };
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, layout};
@@ -648,53 +648,46 @@ impl EffectiveConfigView {
 
     fn render_harness_control(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
         let selected = self.model.harness();
-        let selected_index = usize::from(selected == HarnessKind::Agy);
+        let selected_index = HarnessKind::ALL
+            .iter()
+            .position(|&harness| harness == selected)
+            .unwrap_or_default();
         self.harness_highlight
             .retarget_at(&HARNESS_WIDTHS, selected_index, now);
         let highlight = self.harness_highlight.span_at(now);
 
         let mut cells = Vec::with_capacity(HARNESS_WIDTHS.len());
-        for (index, harness) in [HarnessKind::Claude, HarnessKind::Agy]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, harness) in HarnessKind::ALL.into_iter().enumerate() {
             let active = selected == harness;
-            let mut cell = div()
-                .id(if harness == HarnessKind::Claude {
-                    "effective-harness-claude"
-                } else {
-                    "effective-harness-agy"
-                })
-                .w(px(HARNESS_WIDTHS[index]))
-                .h(px(SEGMENT_HEIGHT))
-                .flex_shrink_0()
-                .rounded(px(SEGMENT_RADIUS))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .whitespace_nowrap()
-                .text_size(px(11.0))
-                .text_color(if active {
-                    colors::TEXT.to_hsla()
-                } else {
-                    colors::TEXT_3.to_hsla()
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.select_harness(harness, cx);
-                }))
-                .child(
-                    svg()
-                        .path(harness_icon(harness).asset_path())
-                        .size(px(14.0))
-                        .text_color(if harness == HarnessKind::Claude {
-                            colors::HARNESS_CLAUDE.to_hsla()
-                        } else {
-                            colors::HARNESS_AGY.to_hsla()
-                        }),
-                )
-                .child(harness_label(harness));
+            let mut cell =
+                div()
+                    .id(SharedString::from(format!(
+                        "effective-harness-{}",
+                        harness.as_str()
+                    )))
+                    .w(px(HARNESS_WIDTHS[index]))
+                    .h(px(SEGMENT_HEIGHT))
+                    .flex_shrink_0()
+                    .rounded(px(SEGMENT_RADIUS))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .whitespace_nowrap()
+                    .text_size(px(11.0))
+                    .text_color(if active {
+                        colors::TEXT.to_hsla()
+                    } else {
+                        colors::TEXT_3.to_hsla()
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.select_harness(harness, cx);
+                    }))
+                    .child(svg().path(harness.icon_path()).size(px(14.0)).text_color(
+                        crate::theme::ColorToken::opaque(harness.identity_rgb()).to_hsla(),
+                    ))
+                    .child(harness.display_name());
             if !active {
                 cell = cell.hover(|style| style.bg(colors::BG_HOVER.to_hsla()));
             }
@@ -1354,13 +1347,6 @@ impl Render for EffectiveConfigView {
                 .child(control_row),
         )
         .child(body)
-    }
-}
-
-fn harness_icon(harness: HarnessKind) -> IconName {
-    match harness {
-        HarnessKind::Claude => IconName::Claude,
-        HarnessKind::Agy => IconName::Agy,
     }
 }
 

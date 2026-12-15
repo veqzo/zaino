@@ -1,5 +1,6 @@
 //! Phase 1 RPC method names, parameter schemas, result schemas, and live notifications.
 
+use crate::HarnessKind;
 use serde::{Deserialize, Serialize};
 
 use crate::ProtocolVersion;
@@ -52,21 +53,11 @@ pub const NOTIFY_SYNC_STATUS_CHANGED: &str = "sync.status_changed";
 /// Notification emitted when installed Skill packages change.
 pub const NOTIFY_PACKAGES_CHANGED: &str = "packages.changed";
 
-/// Wire identifier for a supported Phase 1 Harness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessKind {
-    /// Anthropic Claude Code.
-    Claude,
-    /// Antigravity (`agy`).
-    Agy,
-}
-
 /// Wire identifier for an Agent config category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigCategoryKind {
-    /// Rules (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `rules/*.md`, Role instructions).
+    /// Rules (project instructions, `rules/*.md`, and Role instructions).
     Rules,
     /// Skills (`skills/*/SKILL.md`).
     Skills,
@@ -307,7 +298,7 @@ pub struct ConfigRegenerateResult {
 pub struct EffectiveComputeParams {
     /// Target directory to inspect.
     pub dir: String,
-    /// Target Harness (`"claude"` or `"agy"`).
+    /// Target Harness.
     pub harness: HarnessKind,
     /// Optional Role identifier for Role preview.
     #[serde(default)]
@@ -344,7 +335,7 @@ pub enum ItemSourceDto {
     Project,
     /// Native Harness file/entry not managed by Zaino.
     Unmanaged,
-    /// `~/.claude/` discovered as a parent directory under `$HOME` for Claude Code.
+    /// Home Harness configuration discovered as a parent directory.
     Leak {
         /// Why this item loads.
         reason: String,

@@ -4,19 +4,20 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Result as GpuiResult, SharedString, TextSystem};
 
+use zaino_protocol::HarnessKind;
+
 include!(concat!(env!("OUT_DIR"), "/bundled_fonts.rs"));
+include!(concat!(env!("OUT_DIR"), "/bundled_icons.rs"));
 
 /// Logical icon names matching `crates/zaino/assets/icons/*.svg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconName {
-    /// Claude Code harness icon (`icons/claude.svg`).
-    Claude,
+    /// Icon for a supported Harness.
+    Harness(HarnessKind),
     /// Codex harness icon (`icons/codex.svg`).
     Codex,
     /// Gemini CLI harness icon (`icons/gemini.svg`).
     Gemini,
-    /// agy harness icon (`icons/agy.svg`).
-    Agy,
     /// Planner role icon (`icons/planner.svg`).
     Planner,
     /// Implementer role icon (`icons/implementer.svg`).
@@ -35,10 +36,9 @@ impl IconName {
     /// Returns the asset path used with `gpui::svg().path(...)`.
     pub const fn asset_path(self) -> &'static str {
         match self {
-            Self::Claude => "icons/claude.svg",
+            Self::Harness(harness) => harness.icon_path(),
             Self::Codex => "icons/codex.svg",
             Self::Gemini => "icons/gemini.svg",
-            Self::Agy => "icons/agy.svg",
             Self::Planner => "icons/planner.svg",
             Self::Implementer => "icons/implementer.svg",
             Self::Explorer => "icons/explorer.svg",
@@ -48,28 +48,12 @@ impl IconName {
         }
     }
 
-    /// Returns the embedded SVG bytes for this icon.
-    pub const fn svg_bytes(self) -> &'static [u8] {
-        match self {
-            Self::Claude => include_bytes!("../assets/icons/claude.svg"),
-            Self::Codex => include_bytes!("../assets/icons/codex.svg"),
-            Self::Gemini => include_bytes!("../assets/icons/gemini.svg"),
-            Self::Agy => include_bytes!("../assets/icons/agy.svg"),
-            Self::Planner => include_bytes!("../assets/icons/planner.svg"),
-            Self::Implementer => include_bytes!("../assets/icons/implementer.svg"),
-            Self::Explorer => include_bytes!("../assets/icons/explorer.svg"),
-            Self::Reviewer => include_bytes!("../assets/icons/reviewer.svg"),
-            Self::Branch => include_bytes!("../assets/icons/branch.svg"),
-            Self::Trash => include_bytes!("../assets/icons/trash.svg"),
-        }
-    }
-
     /// All 10 icons defined in `DESIGN.md` §4.
     pub const ALL: [Self; 10] = [
-        Self::Claude,
+        Self::Harness(HarnessKind::DEFAULT),
         Self::Codex,
         Self::Gemini,
-        Self::Agy,
+        Self::Harness(HarnessKind::ALL[1]),
         Self::Planner,
         Self::Implementer,
         Self::Explorer,
@@ -88,7 +72,12 @@ impl AssetSource for ZainoAssets {
         let bytes = IconName::ALL
             .iter()
             .find(|icon| icon.asset_path() == path)
-            .map(|icon| Cow::Borrowed(icon.svg_bytes()));
+            .and_then(|icon| {
+                BUNDLED_ICONS
+                    .iter()
+                    .find(|(path, _)| *path == icon.asset_path())
+            })
+            .map(|&(_, bytes)| Cow::Borrowed(bytes));
         Ok(bytes)
     }
 

@@ -287,14 +287,16 @@ impl SessionManager {
         Ok(guard.dto.clone())
     }
 
-    /// Submits a prompt to the Session, transitioning it to `WaitingForReply`.
+    /// Submits a prompt to the Session, resuming via ACP `session/load` if needed.
     pub(crate) async fn prompt(
         self: &Arc<Self>,
         session_id: &str,
         text: String,
     ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
-        let (acp, agent_session_id, dto_snapshot) = {
+        let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry).await?;
+
+        let dto_snapshot = {
             let mut guard = entry.record.lock().await;
             if guard.dto.archived {
                 return Err(SessionError::Archived {
@@ -323,19 +325,6 @@ impl SessionManager {
                 });
             }
 
-            let Some(acp) = guard.acp.clone() else {
-                return Err(SessionError::ReadOnly {
-                    id: session_id.to_owned(),
-                    reason: "no live agent process".to_owned(),
-                });
-            };
-            let Some(agent_session_id) = guard.agent_session_id.clone() else {
-                return Err(SessionError::ReadOnly {
-                    id: session_id.to_owned(),
-                    reason: "missing agent session ID".to_owned(),
-                });
-            };
-
             record_and_emit(
                 &mut guard,
                 &self.notifications,
@@ -348,7 +337,7 @@ impl SessionManager {
                 Some("prompt_submitted".to_owned()),
                 None,
             );
-            (acp, agent_session_id, guard.dto.clone())
+            guard.dto.clone()
         };
 
         let notifications = self.notifications.clone();
@@ -392,6 +381,129 @@ impl SessionManager {
         });
 
         Ok(dto_snapshot)
+    }
+
+    async fn ensure_live_agent(
+        self: &Arc<Self>,
+        session_id: &str,
+        entry: &Arc<SessionEntry>,
+    ) -> Result<(Arc<AcpClient>, String), SessionError> {
+        let (harness_id, cwd, agent_session_id) = {
+            let guard = entry.record.lock().await;
+            if guard.dto.archived {
+                return Err(SessionError::Archived {
+                    id: session_id.to_owned(),
+                });
+            }
+            if guard.dto.read_only {
+                return Err(SessionError::ReadOnly {
+                    id: session_id.to_owned(),
+                    reason: guard
+                        .dto
+                        .read_only_reason
+                        .clone()
+                        .unwrap_or_else(|| "session is read-only".to_owned()),
+                });
+            }
+            if matches!(
+                guard.dto.state,
+                SessionStateKind::Running
+                    | SessionStateKind::WaitingForReply
+                    | SessionStateKind::NeedsYou
+            ) {
+                return Err(SessionError::Busy {
+                    id: session_id.to_owned(),
+                    state: guard.dto.state,
+                });
+            }
+
+            let Some(agent_session_id) = guard.agent_session_id.clone() else {
+                return Err(SessionError::ReadOnly {
+                    id: session_id.to_owned(),
+                    reason: "missing agent session ID".to_owned(),
+                });
+            };
+
+            if let Some(acp) = guard.acp.clone() {
+                return Ok((acp, agent_session_id));
+            }
+
+            (
+                guard.dto.harness.clone(),
+                guard.cwd.clone(),
+                agent_session_id,
+            )
+        };
+
+        let adapter =
+            self.harnesses
+                .resolve(&harness_id)
+                .ok_or_else(|| SessionError::UnknownHarness {
+                    harness: harness_id.clone(),
+                })?;
+        let launch_spec = adapter.launch_spec(&cwd);
+        let (acp, in_rx) = AcpClient::spawn(&launch_spec, &cwd)?;
+        let acp = Arc::new(acp);
+
+        let supports_load_session = match acp.initialize().await {
+            Ok(supports) => supports,
+            Err(err) => {
+                acp.kill_and_reap().await;
+                return Err(err.into());
+            }
+        };
+
+        if !supports_load_session {
+            acp.kill_and_reap().await;
+            let reason = "agent does not support session/load".to_owned();
+            let mut guard = entry.record.lock().await;
+            guard.dto.read_only = true;
+            guard.dto.read_only_reason = Some(reason.clone());
+            guard.supports_load_session = false;
+            let meta = PersistedSessionMeta {
+                dto: guard.dto.clone(),
+                cwd: guard.cwd.clone(),
+                agent_session_id: guard.agent_session_id.clone(),
+                supports_load_session: false,
+            };
+            if let Err(err) = guard.store.save_meta(&meta) {
+                tracing::warn!(session_id = %guard.dto.id, error = %err, "failed to save read-only session metadata");
+            }
+            return Err(SessionError::ReadOnly {
+                id: session_id.to_owned(),
+                reason,
+            });
+        }
+
+        if let Err(err) = acp.load_session(&agent_session_id, &cwd).await {
+            acp.kill_and_reap().await;
+            return Err(err.into());
+        }
+
+        {
+            let mut guard = entry.record.lock().await;
+            guard.acp = Some(Arc::clone(&acp));
+            guard.supports_load_session = true;
+            guard.archiving = false;
+            guard.dto.error = None;
+            let meta = PersistedSessionMeta {
+                dto: guard.dto.clone(),
+                cwd: guard.cwd.clone(),
+                agent_session_id: guard.agent_session_id.clone(),
+                supports_load_session: true,
+            };
+            if let Err(err) = guard.store.save_meta(&meta) {
+                tracing::warn!(session_id = %guard.dto.id, error = %err, "failed to save resumed session metadata");
+            }
+        }
+
+        self.spawn_incoming_pump(
+            session_id.to_owned(),
+            Arc::clone(entry),
+            Arc::clone(&acp),
+            in_rx,
+        );
+        Ok((acp, agent_session_id))
     }
 
     /// Sends `session/cancel` to an active turn.

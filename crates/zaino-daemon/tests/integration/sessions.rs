@@ -933,3 +933,266 @@ async fn session_store_drops_torn_last_log_line_on_load() -> anyhow::Result<()> 
     harness2.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn session_reattach_two_clients_has_no_gap_and_no_duplicate() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "multi_chunk", None, Vec::new());
+
+    let repo_dir = harness.tmp.path().join("reattach-repo");
+    init_git_repo(&repo_dir)?;
+
+    let mut ws1 = harness.connect().await?;
+    initialize_v3(&mut ws1, 1).await?;
+    let ws_added = send_rpc(
+        &mut ws1,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = ws_added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_owned();
+
+    let created = send_rpc(
+        &mut ws1,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake" })),
+    )
+    .await?;
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    // Drain initial event (seq 1).
+    let (ev1, _) = wait_for_event(&mut ws1, |ev| ev["session_id"] == session_id).await?;
+    let mut client1_events = vec![ev1];
+
+    // Start multi_chunk prompt.
+    send_rpc(
+        &mut ws1,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": session_id, "text": "stream" })),
+    )
+    .await?;
+
+    // Client 1 reads until seq 5 (partway through chunks).
+    while client1_events
+        .last()
+        .and_then(|e| e["seq"].as_u64())
+        .unwrap_or(0)
+        < 5
+    {
+        let ev = next_session_event(&mut ws1).await?;
+        if ev["session_id"] == session_id {
+            client1_events.push(ev);
+        }
+    }
+    let client2_start_after = client1_events
+        .last()
+        .and_then(|e| e["seq"].as_u64())
+        .expect("last seq");
+
+    // Client 2 connects and subscribes after `client2_start_after` while turn is still streaming.
+    let mut ws2 = harness.connect().await?;
+    initialize_v3(&mut ws2, 10).await?;
+
+    // Send subscribe and buffer any live notifications that arrive before the RPC response.
+    let sub_req = json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": METHOD_SESSION_SUBSCRIBE,
+        "params": {
+            "session_id": session_id,
+            "after_seq": client2_start_after
+        }
+    });
+    ws2.send(Message::Text(sub_req.to_string().into())).await?;
+
+    let mut client2_live_buffer = Vec::new();
+    let sub_resp = loop {
+        let msg = tokio::time::timeout(Duration::from_secs(10), ws2.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("ws2 closed"))??;
+        if let Message::Text(text) = msg {
+            let val: Value = serde_json::from_str(&text)?;
+            if val.get("id").and_then(Value::as_i64) == Some(11) {
+                break val;
+            }
+            if val.get("method").and_then(Value::as_str) == Some(NOTIFY_SESSION_EVENT) {
+                client2_live_buffer.push(val["params"].clone());
+            }
+        }
+    };
+
+    let snapshot_latest_seq = sub_resp["result"]["latest_seq"]
+        .as_u64()
+        .expect("latest_seq");
+    let mut client2_seqs: Vec<u64> = (1..=client2_start_after).collect();
+    for ev in sub_resp["result"]["events"].as_array().expect("replayed") {
+        client2_seqs.push(ev["seq"].as_u64().expect("seq"));
+    }
+    for ev in client2_live_buffer {
+        let seq = ev["seq"].as_u64().expect("seq");
+        if seq > snapshot_latest_seq {
+            client2_seqs.push(seq);
+        }
+    }
+
+    // Both clients read until turn completes (Idle).
+    let (_, rest1) = wait_for_event(&mut ws1, |ev| {
+        ev["session_id"] == session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    client1_events.extend(rest1);
+
+    if client2_seqs.last().copied().unwrap_or(0)
+        < client1_events
+            .last()
+            .and_then(|e| e["seq"].as_u64())
+            .unwrap_or(0)
+    {
+        let (_, rest2) = wait_for_event(&mut ws2, |ev| {
+            ev["session_id"] == session_id
+                && ev["event"]["kind"] == "state_changed"
+                && ev["event"]["state"] == "idle"
+        })
+        .await?;
+        for ev in rest2 {
+            let seq = ev["seq"].as_u64().expect("seq");
+            if seq > snapshot_latest_seq {
+                client2_seqs.push(seq);
+            }
+        }
+    }
+
+    let client1_seqs: Vec<u64> = client1_events
+        .iter()
+        .map(|e| e["seq"].as_u64().expect("seq"))
+        .collect();
+    let expected: Vec<u64> = (1..=client1_seqs.len() as u64).collect();
+    assert_eq!(client1_seqs, expected, "client 1 had gap or duplicate");
+    assert_eq!(client2_seqs, expected, "client 2 had gap or duplicate");
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+
+    let repo_dir = harness.tmp.path().join("resume-repo");
+    init_git_repo(&repo_dir)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let ws_added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({ "path": repo_dir })),
+    )
+    .await?;
+    let workspace_id = ws_added["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_owned();
+
+    // Session 1: supports session/load
+    let s1 = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake" })),
+    )
+    .await?;
+    let s1_id = s1["result"]["session"]["id"]
+        .as_str()
+        .expect("s1 id")
+        .to_owned();
+
+    // Session 2: does not support session/load
+    register_fake_harness(&harness.handle, "no_load_session", None, Vec::new());
+    let s2 = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_CREATE,
+        Some(json!({ "workspace_id": workspace_id, "harness": "fake" })),
+    )
+    .await?;
+    let s2_id = s2["result"]["session"]["id"]
+        .as_str()
+        .expect("s2 id")
+        .to_owned();
+
+    drop(ws);
+    let harness = harness.restart().await?;
+    let mut ws2 = harness.connect().await?;
+    initialize_v3(&mut ws2, 10).await?;
+
+    // Path 1: agent advertises loadSession: true -> session/load succeeds and prompt runs.
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+    let resumed = send_rpc(
+        &mut ws2,
+        11,
+        METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": s1_id, "text": "resumed" })),
+    )
+    .await?;
+    assert!(
+        resumed["error"].is_null(),
+        "resume prompt failed: {resumed}"
+    );
+    let (_, after_resume) = wait_for_event(&mut ws2, |ev| {
+        ev["session_id"] == s1_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    assert!(after_resume.iter().any(|ev| {
+        ev["event"]["kind"] == "agent_message_chunk" && ev["event"]["text"] == "echo:resumed"
+    }));
+
+    // Path 2: agent advertises loadSession: false -> read-only with reason.
+    register_fake_harness(&harness.handle, "no_load_session", None, Vec::new());
+    let refused = send_rpc(
+        &mut ws2,
+        12,
+        METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": s2_id, "text": "cannot resume" })),
+    )
+    .await?;
+    assert_eq!(refused["error"]["code"], DOMAIN_ERROR);
+    let err_msg = refused["error"]["message"].as_str().expect("error msg");
+    assert!(
+        err_msg.contains("session/load"),
+        "expected session/load reason, got: {err_msg}"
+    );
+
+    let got_s2 = send_rpc(
+        &mut ws2,
+        13,
+        METHOD_SESSION_GET,
+        Some(json!({ "session_id": s2_id })),
+    )
+    .await?;
+    assert_eq!(got_s2["result"]["session"]["read_only"], true);
+    assert!(
+        got_s2["result"]["session"]["read_only_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("session/load")
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}

@@ -335,7 +335,6 @@ impl AcpClient {
     }
 
     /// Resumes an existing ACP session via `session/load`.
-    #[expect(dead_code, reason = "used by session/load in #150")]
     pub(crate) async fn load_session(
         &self,
         agent_session_id: &str,

@@ -18,6 +18,13 @@ fn reader() -> &'static HttpUsageReader {
         .unwrap()
 }
 
+fn account_reader() -> &'static AccountReader {
+    Harness::ALL
+        .into_iter()
+        .find_map(Harness::account_reader)
+        .unwrap()
+}
+
 fn manager(home: &Path) -> anyhow::Result<UsageManager> {
     let paths = DaemonPaths::resolve(&PathOverrides {
         home_dir: Some(home.to_owned()),
@@ -135,6 +142,76 @@ async fn does_not_follow_usage_redirect() -> anyhow::Result<()> {
         let (_, bearer) = authorization(&socket).await?;
         assert!(!bearer, "forwarded the Bearer header after a redirect");
         anyhow::bail!("followed the redirect");
+    };
+    tokio::select! {
+        biased;
+        result = serve => result,
+        result = read => {
+            assert!(redirected.get(), "the fake did not send the 302");
+            assert!(result.is_none());
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn refuses_account_plaintext_non_loopback() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut manager = manager(home.path())?;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let address = socket.local_addr()?;
+    manager.http = Some(
+        reqwest::Client::builder()
+            .no_proxy()
+            .resolve("usage.invalid", address)
+            .timeout(Duration::from_secs(3))
+            .build()?,
+    );
+    let base = format!("http://usage.invalid:{}", address.port());
+    let (auth, _) = manager
+        .load_bearer_token(account_reader().token_var)
+        .await
+        .unwrap();
+    tokio::select! {
+        biased;
+        request = authorization(&socket) => {
+            let (_, bearer) = request?;
+            assert!(!bearer, "sent a Bearer header to a rejected account base URL");
+            anyhow::bail!("connected to a rejected account base URL");
+        }
+        result = manager.read_account_with_auth(account_reader(), &base, auth) => {
+            assert!(result.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn does_not_follow_account_redirect() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let manager = manager(home.path())?;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", socket.local_addr()?);
+    let (auth, _) = manager
+        .load_bearer_token(account_reader().token_var)
+        .await
+        .unwrap();
+    let read = manager.read_account_with_auth(account_reader(), &base, auth);
+    let redirected = Cell::new(false);
+    let serve = async {
+        let (mut stream, bearer) = authorization(&socket).await?;
+        assert!(
+            bearer,
+            "expected the synthetic Bearer header on the first account request"
+        );
+        stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+        redirected.set(true);
+        let (_, bearer) = authorization(&socket).await?;
+        assert!(
+            !bearer,
+            "forwarded the Bearer header after an account redirect"
+        );
+        anyhow::bail!("followed the account redirect");
     };
     tokio::select! {
         biased;

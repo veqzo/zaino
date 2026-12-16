@@ -321,7 +321,7 @@ impl SessionManager {
             cwd,
             agent_session_id: Some(agent_session_id),
             supports_load_session,
-            applied_policies: std::mem::take(&mut launch.applied_policies),
+            applied_policies: launch.applied_policies.take().unwrap_or_default(),
             events: Vec::new(),
             pending_permissions: HashMap::new(),
             acp: Some(Arc::clone(&acp)),
@@ -609,6 +609,9 @@ impl SessionManager {
             guard.supports_load_session = true;
             guard.archiving = false;
             guard.dto.error = None;
+            if let Some(applied_policies) = launch.applied_policies.take() {
+                guard.applied_policies = applied_policies;
+            }
             if apply_advertisement(&mut guard, &advertised) {
                 emit_selections(&mut guard, &self.notifications);
             }

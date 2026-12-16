@@ -42,32 +42,43 @@ async fn accept_usage_request(
     status: &str,
     body: &str,
 ) -> anyhow::Result<()> {
-    let (stream, _) = tokio::time::timeout(Duration::from_secs(8), server.accept()).await??;
-    let mut stream = BufReader::new(stream);
-    let mut line = String::new();
-    stream.read_line(&mut line).await?;
-    assert!(line.starts_with("GET /api/oauth/usage HTTP/1.1"));
-    let mut authorized = false;
     loop {
-        line.clear();
-        stream.read_line(&mut line).await?;
-        if line.trim().is_empty() {
-            break;
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(8), server.accept()).await??;
+        let mut stream = BufReader::new(stream);
+        let mut request_line = String::new();
+        stream.read_line(&mut request_line).await?;
+        let mut authorized = false;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            stream.read_line(&mut line).await?;
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("authorization")
+                && value.trim().strip_prefix("Bearer ") == Some(TOKEN)
+            {
+                authorized = true;
+            }
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("authorization")
-            && value.trim().strip_prefix("Bearer ") == Some(TOKEN)
-        {
-            authorized = true;
+        assert!(authorized, "expected the synthetic bearer credential");
+        if request_line.starts_with("GET /api/oauth/profile HTTP/1.1") {
+            let reply = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(reply.as_bytes()).await?;
+            continue;
         }
+        assert!(
+            request_line.starts_with("GET /api/oauth/usage HTTP/1.1"),
+            "unexpected request: {request_line}"
+        );
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(reply.as_bytes()).await?;
+        return Ok(());
     }
-    assert!(authorized, "expected the synthetic bearer credential");
-    let reply = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(reply.as_bytes()).await?;
-    Ok(())
 }
 
 #[tokio::test]
@@ -373,34 +384,91 @@ async fn lineup_list_exposes_usage_threshold_and_fallback() -> anyhow::Result<()
     Ok(())
 }
 
+async fn serve_usage_and_profile(
+    server: &TcpListener,
+    expected_token: &str,
+    usage_reply: (&str, &str),
+    profile_reply: Option<(&str, &str)>,
+) -> anyhow::Result<Option<tokio::net::TcpStream>> {
+    let mut saw_usage = false;
+    let mut saw_profile = false;
+    let mut held_profile = None;
+    while !(saw_usage && saw_profile) {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(8), server.accept()).await??;
+        let mut stream = BufReader::new(stream);
+        let mut request_line = String::new();
+        stream.read_line(&mut request_line).await?;
+        let mut authorized = false;
+        let mut beta_ok = false;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            stream.read_line(&mut line).await?;
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("authorization")
+                    && value.trim().strip_prefix("Bearer ") == Some(expected_token)
+                {
+                    authorized = true;
+                }
+                if name.eq_ignore_ascii_case("anthropic-beta") && value.trim() == "oauth-2025-04-20"
+                {
+                    beta_ok = true;
+                }
+            }
+        }
+        assert!(authorized, "expected Bearer {expected_token}");
+        assert!(beta_ok, "expected anthropic-beta: oauth-2025-04-20");
+
+        if request_line.starts_with("GET /api/oauth/usage HTTP/1.1") {
+            let (status, body) = usage_reply;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await?;
+            saw_usage = true;
+        } else if request_line.starts_with("GET /api/oauth/profile HTTP/1.1") {
+            if let Some((status, body)) = profile_reply {
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await?;
+            } else {
+                held_profile = Some(stream.into_inner());
+            }
+            saw_profile = true;
+        } else {
+            anyhow::bail!("unexpected request: {request_line}");
+        }
+    }
+    Ok(held_profile)
+}
+
 #[tokio::test]
-async fn claude_reads_account_without_oauth_token_and_clears_when_logged_out() -> anyhow::Result<()>
+async fn claude_reads_account_with_oauth_token_and_clears_when_token_missing() -> anyhow::Result<()>
 {
     let http = TcpListener::bind("127.0.0.1:0").await?;
-    let tmp = usage_home("")?;
-    let program = toml::Value::String(env!("CARGO_BIN_EXE_fake-acp-agent").to_owned());
-    let account_path = tmp.path().join("claude-account.json");
-    std::fs::write(
-        &account_path,
-        r#"{"loggedIn":true,"authMethod":"claude.ai","email":"synthetic@example.com"}"#,
-    )?;
-    let account_arg = toml::Value::String(account_path.to_string_lossy().into());
-    std::fs::write(
-        tmp.path().join("config/daemon.toml"),
-        format!(
-            "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n[programs.claude]\ncommand = {program}\nargs = [\"--forbid-env\", \"CLAUDE_CODE_OAUTH_TOKEN\", \"--account-response\", {account_arg}]\n",
-            http.local_addr()?,
-        ),
-    )?;
+    let tmp = usage_home(&format!(
+        "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
+        http.local_addr()?,
+    ))?;
     write_synthetic_token(tmp.path())?;
     let daemon = SessionTestHarness::start_in(tmp, true).await?;
     let mut ws = daemon.connect().await?;
     initialize_v3(&mut ws, 1).await?;
 
-    accept_usage_request(
+    serve_usage_and_profile(
         &http,
-        "200 OK",
-        r#"{"five_hour":{"utilization":12.0},"seven_day":{"utilization":5.0}}"#,
+        TOKEN,
+        (
+            "200 OK",
+            r#"{"five_hour":{"utilization":12.0},"seven_day":{"utilization":5.0}}"#,
+        ),
+        ("200 OK", r#"{"account":{"email":"synthetic@example.com"}}"#).into(),
     )
     .await?;
     let usage = wait_for_usage(&mut ws, "claude", |entry| {
@@ -410,15 +478,118 @@ async fn claude_reads_account_without_oauth_token_and_clears_when_logged_out() -
     assert_eq!(usage["account"], "synthetic@example.com");
     assert!(get_usage(&mut ws, "agy").await?["account"].is_null());
 
-    std::fs::write(&account_path, r#"{"loggedIn":false}"#)?;
-    accept_usage_request(
+    // Remove token: usage windows are unavailable and account must be cleared.
+    std::fs::write(daemon.tmp.path().join("config/.env"), "")?;
+    let usage = wait_for_usage(&mut ws, "claude", |entry| {
+        entry["status"] == "unknown" && entry["account"].is_null()
+    })
+    .await?;
+    assert_eq!(usage["windows"], json!([]));
+    assert!(usage["account"].is_null());
+
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hanging_account_read_does_not_delay_usage_windows() -> anyhow::Result<()> {
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let tmp = usage_home(&format!(
+        "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
+        http.local_addr()?,
+    ))?;
+    write_synthetic_token(tmp.path())?;
+    let daemon = SessionTestHarness::start_in(tmp, true).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let _held = serve_usage_and_profile(
         &http,
-        "200 OK",
-        r#"{"five_hour":{"utilization":15.0},"seven_day":{"utilization":6.0}}"#,
+        TOKEN,
+        (
+            "200 OK",
+            r#"{"five_hour":{"utilization":22.0},"seven_day":{"utilization":8.0}}"#,
+        ),
+        None,
+    )
+    .await?;
+    let usage = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_for_usage(&mut ws, "claude", |entry| {
+            entry["status"] == "available" && entry["windows"][0]["used_percent"] == 22.0
+        }),
+    )
+    .await
+    .context("hanging account read delayed publishing usage windows")??;
+    assert_eq!(usage["windows"][0]["used_percent"], 22.0);
+    assert!(usage["account"].is_null());
+
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_account_read_keeps_previous_account_for_same_token() -> anyhow::Result<()> {
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let tmp = usage_home(&format!(
+        "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n",
+        http.local_addr()?,
+    ))?;
+    write_synthetic_token(tmp.path())?;
+    let daemon = SessionTestHarness::start_in(tmp, true).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    serve_usage_and_profile(
+        &http,
+        TOKEN,
+        (
+            "200 OK",
+            r#"{"five_hour":{"utilization":12.0},"seven_day":{"utilization":5.0}}"#,
+        ),
+        Some(("200 OK", r#"{"account":{"email":"synthetic@example.com"}}"#)),
+    )
+    .await?;
+    wait_for_usage(&mut ws, "claude", |entry| {
+        entry["status"] == "available" && entry["account"] == "synthetic@example.com"
+    })
+    .await?;
+
+    // Same token, failed account read: keep previously read account.
+    serve_usage_and_profile(
+        &http,
+        TOKEN,
+        (
+            "200 OK",
+            r#"{"five_hour":{"utilization":42.0},"seven_day":{"utilization":9.0}}"#,
+        ),
+        Some(("503 Unavailable", "")),
     )
     .await?;
     let usage = wait_for_usage(&mut ws, "claude", |entry| {
-        entry["windows"][0]["used_percent"] == 15.0 && entry["account"].is_null()
+        entry["windows"][0]["used_percent"] == 42.0
+    })
+    .await?;
+    assert_eq!(usage["account"], "synthetic@example.com");
+
+    // Different token, failed account read: must not keep previous token's account.
+    let token_2 = "synthetic-usage-test-value-2"; // secret-scan:allow
+    std::fs::write(
+        daemon.tmp.path().join("config/.env"),
+        format!("CLAUDE_CODE_OAUTH_TOKEN={token_2}\n"), // secret-scan:allow
+    )?;
+    serve_usage_and_profile(
+        &http,
+        token_2,
+        (
+            "200 OK",
+            r#"{"five_hour":{"utilization":55.0},"seven_day":{"utilization":11.0}}"#,
+        ),
+        Some(("503 Unavailable", "")),
+    )
+    .await?;
+    let usage = wait_for_usage(&mut ws, "claude", |entry| {
+        entry["windows"][0]["used_percent"] == 55.0
     })
     .await?;
     assert!(usage["account"].is_null());

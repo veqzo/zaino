@@ -7,13 +7,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{AUTHORIZATION, HeaderValue};
+use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use zaino_harness::{
-    CommandUsageReader, Harness, HttpUsageReader, LimitSignal, UsageReader, UsageWindow,
+    AccountReader, CommandUsageReader, Harness, HttpUsageReader, LimitSignal, UsageReader,
+    UsageWindow,
 };
 use zaino_protocol::{
     HarnessKind, JsonRpcError, JsonRpcNotification, NOTIFY_USAGE_CHANGED, UsageGetResult,
@@ -38,6 +40,7 @@ pub(crate) struct UsageManager {
 struct Observation {
     snapshot: UsageSnapshot,
     revision: u64,
+    account_token_digest: Option<[u8; 32]>,
 }
 
 impl UsageManager {
@@ -108,19 +111,62 @@ impl UsageManager {
                 let base_url = settings
                     .and_then(|entry| entry.base_url.as_deref())
                     .unwrap_or(reader.base_url);
+                let mut account_tasks = JoinSet::new();
                 loop {
                     let revision = usage.revision(harness).await;
-                    let (windows, account) = tokio::select! {
+                    let token = tokio::select! {
                         () = shutdown.cancelled() => break,
-                        result = async {
-                            tokio::join!(
-                                usage.read_http(reader, base_url),
-                                usage.read_account(harness, &shutdown),
-                            )
-                        } => result,
+                        token = usage.load_bearer_token(reader.token_var) => token,
+                    };
+                    let Some((auth, token_digest)) = token else {
+                        account_tasks.abort_all();
+                        usage
+                            .publish_windows(harness, Vec::new(), None, revision)
+                            .await;
+                        tokio::select! {
+                            () = shutdown.cancelled() => break,
+                            () = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+                        }
+                        continue;
+                    };
+
+                    if let Some(account_reader) = harness.account_reader() {
+                        account_tasks.abort_all();
+                        let account_base = settings
+                            .and_then(|entry| entry.base_url.as_deref())
+                            .unwrap_or(account_reader.base_url)
+                            .to_owned();
+                        let account_usage = Arc::clone(&usage);
+                        let account_shutdown = shutdown.clone();
+                        let account_auth = auth.clone();
+                        account_tasks.spawn(async move {
+                            let account = tokio::select! {
+                                () = account_shutdown.cancelled() => return,
+                                account = account_usage.read_account_with_auth(
+                                    account_reader,
+                                    &account_base,
+                                    account_auth,
+                                ) => account,
+                            };
+                            if let Some(account) = account {
+                                account_usage
+                                    .publish_account(harness, account, token_digest, revision)
+                                    .await;
+                            }
+                        });
+                    }
+
+                    let windows = tokio::select! {
+                        () = shutdown.cancelled() => break,
+                        windows = usage.read_http_with_auth(reader, base_url, auth) => windows,
                     };
                     usage
-                        .publish(harness, windows.unwrap_or_default(), account, revision)
+                        .publish_windows(
+                            harness,
+                            windows.unwrap_or_default(),
+                            Some(token_digest),
+                            revision,
+                        )
                         .await;
                     tokio::select! {
                         () = shutdown.cancelled() => break,
@@ -162,14 +208,11 @@ impl UsageManager {
             lock = self.manual_read.lock() => lock,
         };
         let revision = self.revision(harness).await;
-        let (windows, account) = tokio::join!(
-            self.read_command(reader, cancellation),
-            self.read_account(harness, cancellation),
-        );
+        let windows = self.read_command(reader, cancellation).await;
         if cancellation.is_cancelled() {
             return Err(cancelled());
         }
-        self.publish(harness, windows.unwrap_or_default(), account, revision)
+        self.publish_windows(harness, windows.unwrap_or_default(), None, revision)
             .await;
         Ok(self.get().await)
     }
@@ -183,18 +226,6 @@ impl UsageManager {
             .run_command_json(reader.program, reader.args, cancellation)
             .await?;
         Some((reader.parse)(&body))
-    }
-
-    async fn read_account(
-        &self,
-        harness: Harness,
-        cancellation: &CancellationToken,
-    ) -> Option<String> {
-        let reader = harness.account_reader()?;
-        let body = self
-            .run_command_json(reader.program, reader.args, cancellation)
-            .await?;
-        (reader.parse)(&body)
     }
 
     async fn run_command_json(
@@ -269,11 +300,11 @@ impl UsageManager {
         self.notify(harness);
     }
 
-    async fn publish(
+    async fn publish_windows(
         &self,
         harness: Harness,
         windows: Vec<UsageWindow>,
-        account: Option<String>,
+        token_digest: Option<[u8; 32]>,
         revision: u64,
     ) {
         let mut snapshots = self.snapshots.write().await;
@@ -290,10 +321,32 @@ impl UsageManager {
             UsageStatus::Available
         };
         record.snapshot.status = status;
-        record.snapshot.account = account;
+        if token_digest.is_none() || record.account_token_digest != token_digest {
+            record.snapshot.account = None;
+            record.account_token_digest = None;
+        }
         record.snapshot.observed_at_epoch_ms = observed_at_epoch_ms();
         record.snapshot.resets_at_epoch_seconds = None;
         record.snapshot.windows = windows.into_iter().map(wire_window).collect();
+        self.notify(harness);
+    }
+
+    async fn publish_account(
+        &self,
+        harness: Harness,
+        account: String,
+        token_digest: [u8; 32],
+        revision: u64,
+    ) {
+        let mut snapshots = self.snapshots.write().await;
+        let Some(record) = snapshots.get_mut(&harness) else {
+            return;
+        };
+        if revision != record.revision {
+            return;
+        }
+        record.snapshot.account = Some(account);
+        record.account_token_digest = Some(token_digest);
         self.notify(harness);
     }
 
@@ -304,12 +357,25 @@ impl UsageManager {
         )));
     }
 
-    async fn read_http(
-        &self,
-        reader: &HttpUsageReader,
-        base_url: &str,
-    ) -> Option<Vec<UsageWindow>> {
-        let client = self.http.as_ref()?;
+    async fn load_bearer_token(&self, token_var: &str) -> Option<(HeaderValue, [u8; 32])> {
+        let paths = self.paths.clone();
+        let token_var = token_var.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let (secrets, _) = load_secrets(&paths).ok()?;
+            let token = secrets.get(&token_var)?.trim();
+            if token.is_empty() {
+                return None;
+            }
+            let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+            let mut auth = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+            auth.set_sensitive(true);
+            Some((auth, digest))
+        })
+        .await
+        .ok()?
+    }
+
+    fn validated_url(base_url: &str, path: &str) -> Option<reqwest::Url> {
         let base = reqwest::Url::parse(base_url).ok()?;
         // Only a literal loopback address may use plaintext, for local fake servers.
         let loopback = base
@@ -329,26 +395,21 @@ impl UsageManager {
         url.path_segments_mut()
             .ok()?
             .pop_if_empty()
-            .extend(reader.path.split('/'));
-        let paths = self.paths.clone();
-        let token_var = reader.token_var;
-        let auth = tokio::task::spawn_blocking(move || {
-            let (secrets, _) = load_secrets(&paths).ok()?;
-            let token = secrets.get(token_var)?.trim();
-            if token.is_empty() {
-                return None;
-            }
-            let mut auth = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
-            auth.set_sensitive(true);
-            Some(auth)
-        })
-        .await
-        .ok()??;
+            .extend(path.split('/'));
+        Some(url)
+    }
 
+    async fn fetch_json(
+        &self,
+        url: reqwest::Url,
+        auth: HeaderValue,
+        headers: &[(&str, &str)],
+    ) -> Option<serde_json::Value> {
+        let client = self.http.as_ref()?;
         // An upstream error body or an HTTP error may contain request data.
-        // Publish only normalized windows, and keep transport details in this function.
+        // Publish only normalized data, and keep transport details in this function.
         let mut request = client.get(url).header(AUTHORIZATION, auth);
-        for (name, value) in reader.headers {
+        for (name, value) in headers {
             request = request.header(*name, *value);
         }
         let mut response = request.send().await.ok()?;
@@ -362,8 +423,39 @@ impl UsageManager {
             }
             body.extend_from_slice(&chunk);
         }
-        let body = serde_json::from_slice(&body).ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    #[cfg(test)]
+    async fn read_http(
+        &self,
+        reader: &HttpUsageReader,
+        base_url: &str,
+    ) -> Option<Vec<UsageWindow>> {
+        let (auth, _) = self.load_bearer_token(reader.token_var).await?;
+        self.read_http_with_auth(reader, base_url, auth).await
+    }
+
+    async fn read_http_with_auth(
+        &self,
+        reader: &HttpUsageReader,
+        base_url: &str,
+        auth: HeaderValue,
+    ) -> Option<Vec<UsageWindow>> {
+        let url = Self::validated_url(base_url, reader.path)?;
+        let body = self.fetch_json(url, auth, reader.headers).await?;
         Some((reader.parse)(&body))
+    }
+
+    async fn read_account_with_auth(
+        &self,
+        reader: &AccountReader,
+        base_url: &str,
+        auth: HeaderValue,
+    ) -> Option<String> {
+        let url = Self::validated_url(base_url, reader.path)?;
+        let body = self.fetch_json(url, auth, reader.headers).await?;
+        (reader.parse)(&body)
     }
 }
 

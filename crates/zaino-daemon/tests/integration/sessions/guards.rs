@@ -291,3 +291,112 @@ async fn permission_request_carries_applied_policy_file_names() -> anyhow::Resul
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn resumed_session_updates_policy_files_only_when_config_rebuilt() -> anyhow::Result<()> {
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, params) = agy_fixture(program).await?;
+    drop(ws);
+    let home = harness.tmp.path().to_path_buf();
+    agy_test_login(&home)?;
+    let existing = std::fs::read_to_string(home.join("config/daemon.toml"))?;
+    std::fs::write(
+        home.join("config/daemon.toml"),
+        existing.replace(
+            "[\"--record-launch\", \"launch-record.json\"]",
+            "[\"--scenario\", \"permission_allow_deny\"]",
+        ),
+    )?;
+    std::fs::write(
+        home.join(".zaino/policies/review.toml"),
+        "mode = 'accept_edits'\n",
+    )?;
+    std::fs::write(
+        home.join(".zaino/policies/strict.toml"),
+        "mode = 'default'\n",
+    )?;
+    std::fs::write(
+        home.join(".zaino/settings.toml"),
+        "default_policy = 'review'\n",
+    )?;
+
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+
+    let created = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created["error"].is_null(), "{created}");
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .context("session id")?
+        .to_owned();
+    let config_dir = private_dir(&home, &created)?;
+
+    // Change policy while session is stopped, but keep its config dir intact.
+    let harness = harness.restart().await?;
+    std::fs::write(
+        harness.tmp.path().join(".zaino/settings.toml"),
+        "default_policy = 'strict'\n",
+    )?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 3).await?;
+    let prompt_kept = send_rpc(
+        &mut ws,
+        4,
+        zaino_protocol::METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": session_id, "text": "check-kept" })),
+    )
+    .await?;
+    assert!(prompt_kept["error"].is_null(), "{prompt_kept}");
+    let (perm_kept, _) = super::wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    assert_eq!(perm_kept["event"]["policy_files"], json!(["review.toml"]));
+    let req_kept = perm_kept["event"]["request_id"]
+        .as_str()
+        .context("request_id")?
+        .to_owned();
+    let _ = send_rpc(
+        &mut ws,
+        5,
+        zaino_protocol::METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": session_id,
+            "request_id": req_kept,
+            "decision": "allow"
+        })),
+    )
+    .await?;
+    let _ = super::wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+
+    // Now delete the config dir so resume rebuilds it from the current Store.
+    let harness = harness.restart().await?;
+    std::fs::remove_dir_all(&config_dir)?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 6).await?;
+    let prompt_rebuilt = send_rpc(
+        &mut ws,
+        7,
+        zaino_protocol::METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": session_id, "text": "check-rebuilt" })),
+    )
+    .await?;
+    assert!(prompt_rebuilt["error"].is_null(), "{prompt_rebuilt}");
+    let (perm_rebuilt, _) = super::wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    assert_eq!(
+        perm_rebuilt["event"]["policy_files"],
+        json!(["strict.toml"])
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}

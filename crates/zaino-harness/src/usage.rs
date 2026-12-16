@@ -48,13 +48,17 @@ pub struct CommandUsageReader {
     pub parse: fn(&serde_json::Value) -> Vec<UsageWindow>,
 }
 
-/// Sessionless command that reports the active Harness account.
+/// Sessionless HTTP account read using the Harness's bearer credential.
 pub struct AccountReader {
-    /// External program name.
-    pub program: &'static str,
-    /// Fixed arguments placed after any Daemon override arguments.
-    pub args: &'static [&'static str],
-    /// Translates command JSON to an account label, when signed in.
+    /// Default service origin.
+    pub base_url: &'static str,
+    /// Path relative to the service base URL.
+    pub path: &'static str,
+    /// Daemon secret variable to use as the bearer credential.
+    pub token_var: &'static str,
+    /// Additional HTTP headers required by the endpoint.
+    pub headers: &'static [(&'static str, &'static str)],
+    /// Translates service JSON to an account label, when present.
     pub parse: fn(&serde_json::Value) -> Option<String>,
 }
 

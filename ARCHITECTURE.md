@@ -46,7 +46,15 @@ Daemon environment or its local secret configuration. `[usage.claude]` in the
 Daemon's `daemon.toml` can set `base_url` and `poll_interval_seconds`. The
 Daemon adds `/api/oauth/usage` to the base URL. Custom URLs require HTTPS or a
 literal loopback HTTP address. The reader does not follow redirects or use a
-proxy. agy uses its existing native login when a Client requests
+proxy.
+
+Each Claude Code poll also reads the account email from
+`/api/oauth/profile`, with the same token, base URL and URL guard as the usage
+read. The read runs on its own task, so it does not delay the usage windows.
+A failed account read keeps the last account for that token. A changed or
+missing token clears it. agy has no account read.
+
+agy uses its existing native login when a Client requests
 `usage.refresh`. The Daemon sends that request through the external-program
 table and does not schedule agy reads.
 

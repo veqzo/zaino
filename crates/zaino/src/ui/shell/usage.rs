@@ -9,7 +9,7 @@ use gpui::{
     Styled as _, Window, div, px, rgb, svg,
 };
 use zaino_protocol::{
-    HarnessKind, UsageGetResult, UsageRefreshParams, UsageStatus, UsageWindowDto,
+    HarnessKind, UsageGetResult, UsageRefreshParams, UsageSnapshot, UsageStatus, UsageWindowDto,
 };
 
 use crate::theme::colors;
@@ -130,17 +130,16 @@ impl UsageView {
         };
     }
 
+    fn snapshot(&self, harness: HarnessKind) -> Option<&UsageSnapshot> {
+        self.observed.harnesses.get(harness.as_str())
+    }
+
     fn windows(&self, harness: HarnessKind) -> &[UsageWindowDto] {
-        self.observed
-            .harnesses
-            .get(harness.as_str())
-            .map_or(&[], |entry| &entry.windows)
+        self.snapshot(harness).map_or(&[], |entry| &entry.windows)
     }
 
     fn is_limited(&self, harness: HarnessKind) -> bool {
-        self.observed
-            .harnesses
-            .get(harness.as_str())
+        self.snapshot(harness)
             .is_some_and(|entry| entry.status == UsageStatus::Limited)
     }
 
@@ -164,7 +163,7 @@ impl UsageView {
             {
                 continue;
             }
-            let Some(entry) = self.observed.harnesses.get(id) else {
+            let Some(entry) = self.snapshot(harness) else {
                 continue;
             };
             let thresholds = lineup.thresholds.get(id);
@@ -199,7 +198,7 @@ impl UsageView {
         }
 
         let last = self.last_switch.as_ref().filter(|last| last.to == active)?;
-        let entry = self.observed.harnesses.get(last.from.harness.as_str())?;
+        let entry = self.snapshot(last.from.harness)?;
         let observed = entry.observed_at_epoch_ms?;
         let reset = last.from.reset?;
         if observed / 1000 < reset || entry.status != UsageStatus::Available {
@@ -508,9 +507,7 @@ impl ZainoShell {
             .filter(|harness| {
                 usage.task.is_none()
                     && usage
-                        .observed
-                        .harnesses
-                        .get(harness.as_str())
+                        .snapshot(*harness)
                         .is_some_and(|entry| entry.manual_refresh)
             })
             .map(|harness| {
@@ -779,7 +776,11 @@ mod tests {
         app.update(|cx| {
             assert!(shell.read(cx).usage.task.is_none());
             assert_eq!(
-                shell.read(cx).usage.observed.harnesses[harness.as_str()].observed_at_epoch_ms,
+                shell
+                    .read(cx)
+                    .usage
+                    .snapshot(harness)
+                    .and_then(|entry| entry.observed_at_epoch_ms),
                 observed_at
             );
         });
@@ -792,9 +793,7 @@ mod tests {
             assert!(usage.task.is_none());
             assert_eq!(
                 usage
-                    .observed
-                    .harnesses
-                    .get(harness.as_str())
+                    .snapshot(harness)
                     .and_then(|entry| entry.observed_at_epoch_ms),
                 observed_at,
                 "lost the previous observation after a failed Usage request"

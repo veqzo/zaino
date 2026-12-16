@@ -39,6 +39,45 @@ pub(super) async fn handle_workspace_add(
     to_json(&WorkspaceAddResult { workspace })
 }
 
+pub(super) async fn diff(
+    state: &ServerState,
+    params: Option<Value>,
+    single: bool,
+    cancellation: CancellationToken,
+) -> Result<Value, JsonRpcError> {
+    let (workspace_id, path) = if single {
+        let parsed: zaino_protocol::FileDiffParams = parse_required_params(params)?;
+        (parsed.workspace_id, Some(parsed.path))
+    } else {
+        let parsed: zaino_protocol::WorkspaceDiffParams = parse_required_params(params)?;
+        (parsed.workspace_id, None)
+    };
+    let _lifecycle = state.workspaces.lifecycle.read().await;
+    let workspace = state
+        .workspaces
+        .get(&workspace_id)
+        .map_err(|e| JsonRpcError::domain_error(e.to_string()))?;
+    let programs = state.paths.programs().clone();
+    run_git_blocking(cancellation, move || {
+        let changes = crate::workspace::diff::Changes::new(&programs, Path::new(&workspace.path))
+            .and_then(|changes| {
+                Ok(if let Some(path) = path {
+                    serde_json::to_value(changes.patch(&path)?)?
+                } else {
+                    serde_json::to_value(changes.files()?)?
+                })
+            })
+            .map_err(|_| JsonRpcError::domain_error("Cannot load Workspace changes"))?;
+        if serde_json::to_vec(&changes).map_or(true, |bytes| {
+            bytes.len() > zaino_protocol::MAX_FRAME_SIZE_BYTES - 1024
+        }) {
+            return Err(JsonRpcError::domain_error("Diff exceeds message limit"));
+        }
+        Ok(changes)
+    })
+    .await
+}
+
 pub(super) async fn handle_workspace_list(
     state: &ServerState,
     params: Option<Value>,

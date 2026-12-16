@@ -115,6 +115,7 @@ impl ZainoShell {
                         .justify_between()
                         .items_center()
                         .child(self.render_session_selections(session, cx))
+                        .children(self.diff_pill(cx))
                         .child(
                             send.keyboard_control()
                                 .cursor_pointer()

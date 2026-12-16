@@ -1,5 +1,6 @@
 //! Workspace registration and git repository validation for Zaino Daemon.
 
+pub(crate) mod diff;
 pub(crate) mod script;
 mod worktree;
 

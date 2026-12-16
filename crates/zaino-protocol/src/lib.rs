@@ -2,6 +2,7 @@
 
 mod auth;
 mod bind;
+mod diff;
 mod harness_kind;
 mod jsonrpc;
 mod lineup;
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 pub use auth::DaemonAuth;
 pub use bind::{BindAddrError, DEFAULT_DAEMON_PORT, ENV_BIND, resolve_bind_addr};
+pub use diff::*;
 pub use harness_kind::HarnessKind;
 pub use jsonrpc::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,

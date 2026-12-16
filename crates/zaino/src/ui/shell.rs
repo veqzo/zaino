@@ -650,6 +650,17 @@ impl ZainoShell {
         }
 
         let modifiers = event.keystroke.modifiers;
+        if (if cfg!(target_os = "macos") {
+            modifiers.platform
+        } else {
+            modifiers.control
+        }) && !modifiers.shift
+            && !modifiers.alt
+            && self.diff_key(&event.keystroke.key, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "n"
             && if cfg!(target_os = "macos") {
                 modifiers.platform

@@ -20,6 +20,7 @@ use crate::theme::{colors, layout};
 use crate::ui::KeyboardControl as _;
 use crate::ui::sync_row::sync_tooltip;
 
+mod diff;
 mod session;
 
 const TAB_WIDTH: f32 = 160.0;
@@ -29,6 +30,7 @@ const WORKSPACE_REFRESH: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub(super) struct WorkspaceShell {
     model: Workspaces,
+    drawer: diff::Drawer,
     collapsed: BTreeSet<String>,
     tab_scroll: ScrollHandle,
     scroll_target: Option<(String, usize)>,
@@ -536,7 +538,11 @@ impl ZainoShell {
                     })),
             );
         }
-        div().child(strip)
+        div()
+            .flex()
+            .items_center()
+            .child(strip.flex_1().min_w_0())
+            .children(self.panel_button(cx))
     }
 
     fn switch_selection(
@@ -655,7 +661,24 @@ impl ZainoShell {
     }
 
     pub(super) fn render_workspace_content(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.workspace_body(window, cx)),
+            )
+            .children(self.drawer(cx))
+    }
+
+    fn workspace_body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let model = &self.workspace_shell.model;
+        if matches!(model.active(), Some(Tab::Diff { .. })) {
+            return self.render_diff(cx);
+        }
         if let Some(Tab::Session(id)) = model.active()
             && let Some(session) = model.session(id)
         {

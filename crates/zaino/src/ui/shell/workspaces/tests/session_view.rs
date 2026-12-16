@@ -4,6 +4,133 @@ use zaino_protocol::{
     PermissionOptionDto, SessionEventEnvelope, SessionEventKind, SessionGetParams,
 };
 
+#[gpui::test]
+async fn diff_drawer_opens_one_virtualized_tab_and_returns_to_session(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: "src/lib.rs".into(),
+            old_path: None,
+            status: zaino_protocol::DiffStatus::Modified,
+            added: Some(10000),
+            removed: Some(1),
+        },
+        patch: format!("@@ -1 +1,10000 @@\n-before\n{}", "+after\n".repeat(10000)),
+        sizes: None,
+    });
+    fixture.open_session();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    assert!(fixture.view.debug_bounds("diff-editor").is_some());
+    assert!(fixture.view.debug_bounds("diff-line-9999").is_none());
+    assert!(fixture.view.debug_bounds("session-send").is_none());
+    fixture.click("diff-file-0");
+    assert!(fixture.view.debug_bounds("tab-label-2").is_none());
+    fixture.click("panel-toggle");
+    assert!(fixture.view.debug_bounds("diff-file-0").is_none());
+    fixture.click("panel-toggle");
+    fixture.wait("diff-file-0");
+    fixture.click("close-tab-1");
+    fixture.wait("session-send");
+    assert!(fixture.view.debug_bounds("tab-label-1").is_none());
+}
+
+#[gpui::test]
+async fn diff_drawer_deleted_file_disables_editor(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: "gone.rs".into(),
+            old_path: None,
+            status: zaino_protocol::DiffStatus::Deleted,
+            added: Some(0),
+            removed: Some(1),
+        },
+        patch: "@@ -1 +0,0 @@\n-removed\n".into(),
+        sizes: None,
+    });
+    fixture.open_session();
+    fixture.click("panel-toggle");
+    fixture.click("diff-panel");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    assert!(fixture.view.debug_bounds("diff-editor-disabled").is_some());
+    assert!(fixture.view.debug_bounds("diff-editor").is_none());
+}
+
+#[gpui::test]
+async fn open_diff_refreshes_equal_counts_in_place_and_clears_stale_selection(
+    app: &mut TestAppContext,
+) {
+    let executor = app.executor();
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let changed = |path: &str, text: &str| zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: path.into(),
+            old_path: None,
+            status: zaino_protocol::DiffStatus::Added,
+            added: Some(200),
+            removed: Some(0),
+        },
+        patch: format!("@@ -0,0 +1,200 @@\n{}", format!("+{text}\n").repeat(200)),
+        sizes: None,
+    };
+    fixture.client.set_diff(changed("new.txt", "before"));
+    fixture.open_session();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    let row = fixture.wait("diff-line-5");
+    fixture.view.simulate_event(gpui::ScrollEvent {
+        position: row.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
+        ..Default::default()
+    });
+    let y = fixture.wait("diff-line-35").origin.y;
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let clipboard =
+        |view: &VisualTestContext| view.read_from_clipboard().and_then(|item| item.text());
+    fixture.click("diff-line-35");
+    fixture.view.simulate_keystrokes(copy);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("before"));
+
+    fixture.client.set_diff(changed("new.txt", "after"));
+    executor.advance_clock(Duration::from_secs(3));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        assert_eq!(
+            fixture
+                .view
+                .debug_bounds("diff-line-35")
+                .map(|b| b.origin.y),
+            Some(y)
+        );
+        fixture
+            .view
+            .write_to_clipboard(gpui::ClipboardItem::new_string("no selection".into()));
+        fixture.view.simulate_keystrokes(copy);
+        if clipboard(fixture.view).as_deref() == Some("no selection") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "stale selection after refresh");
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+    fixture.click("diff-line-35");
+    fixture.view.simulate_keystrokes(copy);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("after"));
+    fixture.client.set_diff(changed("other.txt", "another"));
+    executor.advance_clock(Duration::from_secs(3));
+    fixture.wait("diff-unchanged");
+    assert!(fixture.view.debug_bounds("diff-line-35").is_none());
+}
+
 struct Fixture<'a> {
     runtime: Arc<tokio::runtime::Runtime>,
     client: Arc<MockDaemonClient>,

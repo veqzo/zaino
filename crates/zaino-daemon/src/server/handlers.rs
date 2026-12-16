@@ -129,6 +129,15 @@ pub(crate) async fn dispatch_request(
         METHOD_SETTINGS_GET => handle_settings_get(state, req.params).await,
         METHOD_SETTINGS_UPDATE => handle_settings_update(state, req.params).await,
         METHOD_WORKSPACE_ADD => handle_workspace_add(state, req.params).await,
+        zaino_protocol::METHOD_WORKSPACE_DIFF | zaino_protocol::METHOD_WORKSPACE_FILE_DIFF => {
+            workspace::diff(
+                state,
+                req.params,
+                req.method == zaino_protocol::METHOD_WORKSPACE_FILE_DIFF,
+                cancellation,
+            )
+            .await
+        }
         zaino_protocol::METHOD_WORKSPACE_CREATE_WORKTREE => {
             workspace::create_worktree(state, req.params).await
         }

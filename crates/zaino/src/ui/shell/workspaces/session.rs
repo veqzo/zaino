@@ -231,6 +231,7 @@ impl ZainoShell {
     }
 
     pub(in crate::ui::shell) fn watch_selected_session(&mut self, cx: &mut Context<Self>) {
+        self.watch_diff(cx);
         if let Some(Tab::Session(id)) = self.workspace_shell.model.active() {
             let id = id.clone();
             self.workspace_shell

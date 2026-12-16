@@ -257,6 +257,17 @@ pub trait DaemonClient: Send + Sync {
     /// Requests a manual Usage refresh.
     fn usage_refresh(&self, params: UsageRefreshParams) -> ClientFuture<'_, UsageGetResult>;
 
+    /// Lists changes against the merge base.
+    fn workspace_diff(
+        &self,
+        params: zaino_protocol::WorkspaceDiffParams,
+    ) -> ClientFuture<'_, Vec<zaino_protocol::DiffFile>>;
+    /// Loads a unified patch.
+    fn file_diff(
+        &self,
+        params: zaino_protocol::FileDiffParams,
+    ) -> ClientFuture<'_, zaino_protocol::FileDiff>;
+
     /// Lists registered Workspaces via `workspace.list`.
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult>;
 

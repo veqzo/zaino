@@ -435,6 +435,24 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call(METHOD_LINEUP_ACTIVATE, Some(&params)).await })
     }
 
+    fn workspace_diff(
+        &self,
+        params: zaino_protocol::WorkspaceDiffParams,
+    ) -> ClientFuture<'_, Vec<zaino_protocol::DiffFile>> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_WORKSPACE_DIFF, Some(&params))
+                .await
+        })
+    }
+    fn file_diff(
+        &self,
+        params: zaino_protocol::FileDiffParams,
+    ) -> ClientFuture<'_, zaino_protocol::FileDiff> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_WORKSPACE_FILE_DIFF, Some(&params))
+                .await
+        })
+    }
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
         Box::pin(async move { self.call::<(), _>(METHOD_WORKSPACE_LIST, None).await })
     }

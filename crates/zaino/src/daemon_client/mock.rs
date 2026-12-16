@@ -108,6 +108,7 @@ pub struct MockDaemonClient {
     restart_accepted: Mutex<bool>,
     sync_status_calls: AtomicUsize,
     workspaces: Mutex<Vec<WorkspaceDto>>,
+    diff: Mutex<Option<zaino_protocol::FileDiff>>,
     sessions: Mutex<Vec<SessionDto>>,
     session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
     lineups: Mutex<LineupListResult>,
@@ -243,6 +244,7 @@ impl MockDaemonClient {
             settings_update_calls: AtomicUsize::new(0),
             restart_calls: AtomicUsize::new(0),
             workspaces: Mutex::new(Vec::new()),
+            diff: Mutex::new(None),
             sessions: Mutex::new(Vec::new()),
             session_events: Mutex::new(Vec::new()),
             lineups: Mutex::new(LineupListResult::default()),
@@ -258,6 +260,12 @@ impl MockDaemonClient {
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_offline(&self, reason: Option<String>) {
         *self.fail_initialize.lock().expect("mock lock") = reason;
+    }
+
+    /// Supplies a single changed file and its patch.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_diff(&self, diff: zaino_protocol::FileDiff) {
+        *self.diff.lock().expect("mock lock") = Some(diff);
     }
 
     /// Replaces the entries returned by `config.list`.
@@ -1176,6 +1184,44 @@ impl DaemonClient for MockDaemonClient {
         })
     }
 
+    fn workspace_diff(
+        &self,
+        _params: zaino_protocol::WorkspaceDiffParams,
+    ) -> ClientFuture<'_, Vec<zaino_protocol::DiffFile>> {
+        Box::pin(async move {
+            Ok(self
+                .diff
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".into(),
+                })?
+                .iter()
+                .map(|d| d.file.clone())
+                .collect())
+        })
+    }
+    fn file_diff(
+        &self,
+        params: zaino_protocol::FileDiffParams,
+    ) -> ClientFuture<'_, zaino_protocol::FileDiff> {
+        Box::pin(async move {
+            self.diff
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".into(),
+                })?
+                .as_ref()
+                .filter(|d| d.file.path == params.path)
+                .map(|d| zaino_protocol::FileDiff {
+                    file: d.file.clone(),
+                    patch: d.patch.clone(),
+                    sizes: d.sizes,
+                })
+                .ok_or_else(|| DaemonClientError::Transport {
+                    detail: "missing patch".into(),
+                })
+        })
+    }
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
         Box::pin(async move {
             let guard = self

@@ -123,6 +123,206 @@ check = "echo check-started; sleep 60; touch too-late"
     Ok(())
 }
 
+fn commit(repo: &Path) -> anyhow::Result<()> {
+    git(repo, &["add", "-A"])?;
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    )
+}
+
+#[tokio::test]
+async fn workspace_diff_uses_merge_base_and_includes_working_changes() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    for name in ["modified", "deleted", "before"] {
+        std::fs::write(repo.join(name), format!("{name}\n"))?;
+    }
+    commit(&repo)?;
+    git(&repo, &["branch", "feature"])?;
+    std::fs::write(repo.join("upstream"), "unrelated")?;
+    commit(&repo)?;
+    git(&repo, &["checkout", "feature"])?;
+    git(&repo, &["mv", "before", "after"])?;
+    std::fs::write(repo.join("added"), "hello\n")?;
+    commit(&repo)?;
+    std::fs::remove_file(repo.join("deleted"))?;
+    std::fs::write(repo.join("modified"), "edited\n")?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(&mut ws, 2, METHOD_WORKSPACE_ADD, Some(json!({"path":repo}))).await?;
+    let id = &added["result"]["workspace"]["id"];
+    let result = send_rpc(
+        &mut ws,
+        3,
+        "workspace.diff",
+        Some(json!({"workspace_id":id})),
+    )
+    .await?;
+    for (path, expected) in [
+        ("added", "+hello"),
+        ("deleted", "-deleted"),
+        ("modified", "-modified\n+edited"),
+        ("after", "rename from before\nrename to after"),
+    ] {
+        let response = send_rpc(
+            &mut ws,
+            4,
+            "workspace.file_diff",
+            Some(json!({"workspace_id":id,"path":path})),
+        )
+        .await?;
+        assert!(
+            response["result"]["patch"]
+                .as_str()
+                .is_some_and(|patch| patch.contains(expected)),
+            "{response}"
+        );
+    }
+    for path in ["../other", ":(glob)*", "before"] {
+        let response = send_rpc(
+            &mut ws,
+            5,
+            "workspace.file_diff",
+            Some(json!({"workspace_id":id,"path":path})),
+        )
+        .await?;
+        assert_eq!(response["error"]["code"], zaino_protocol::DOMAIN_ERROR);
+    }
+    let files = result["result"]
+        .as_array()
+        .with_context(|| result.to_string())?;
+    assert_eq!(files.len(), 4);
+    for (path, status, added, removed) in [
+        ("added", "added", 1, 0),
+        ("after", "renamed", 0, 0),
+        ("deleted", "deleted", 0, 1),
+        ("modified", "modified", 1, 1),
+    ] {
+        let file = files
+            .iter()
+            .find(|f| f["path"] == path)
+            .context("missing file")?;
+        assert_eq!(file["status"], status);
+        assert_eq!(file["added"], added);
+        assert_eq!(file["removed"], removed);
+        if path == "after" {
+            assert_eq!(file["old_path"], "before");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_diff_binary_reports_sizes() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    std::fs::write(repo.join("bytes"), [0, 1, 2])?;
+    commit(&repo)?;
+    std::fs::write(repo.join("bytes"), [0, 3])?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(&mut ws, 2, METHOD_WORKSPACE_ADD, Some(json!({"path":repo}))).await?;
+    let id = &added["result"]["workspace"]["id"];
+    let result = send_rpc(
+        &mut ws,
+        3,
+        "workspace.file_diff",
+        Some(json!({"workspace_id":id,"path":"bytes"})),
+    )
+    .await?;
+    assert_eq!(result["result"]["sizes"], json!([3, 2]), "{result}");
+    assert!(result["result"]["file"]["added"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_diff_untracked_respects_ignores_and_preserves_index() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    std::fs::write(repo.join(".gitignore"), "ignored\n")?;
+    commit(&repo)?;
+    let index = std::fs::read(repo.join(".git/index"))?;
+    std::fs::create_dir(repo.join("nested"))?;
+    std::fs::write(repo.join("new.txt"), "one\ntwo")?;
+    std::fs::write(repo.join("nested/file name"), "nested\n")?;
+    std::fs::write(repo.join("bytes"), [0, 1, 2])?;
+    std::fs::write(repo.join("ignored"), "hidden")?;
+    #[cfg(unix)]
+    {
+        std::fs::write(harness.tmp.path().join("outside"), "private content")?;
+        std::os::unix::fs::symlink("../outside", repo.join("link"))?;
+    }
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(&mut ws, 2, METHOD_WORKSPACE_ADD, Some(json!({"path":repo}))).await?;
+    let id = &added["result"]["workspace"]["id"];
+    let result = send_rpc(
+        &mut ws,
+        3,
+        "workspace.diff",
+        Some(json!({"workspace_id":id})),
+    )
+    .await?;
+    let files = result["result"]
+        .as_array()
+        .with_context(|| result.to_string())?;
+    assert_eq!(files.len(), 3 + usize::from(cfg!(unix)), "{result}");
+    for file in files {
+        assert_eq!(file["status"], "added");
+        let path = file["path"].as_str().context("missing path")?;
+        let response = send_rpc(
+            &mut ws,
+            4,
+            "workspace.file_diff",
+            Some(json!({"workspace_id":id,"path":path})),
+        )
+        .await?;
+        let diff = &response["result"];
+        assert_eq!(&diff["file"], file, "{response}");
+        if path == "bytes" {
+            assert!(file["added"].is_null());
+            assert_eq!(diff["sizes"], json!([0, 3]));
+        } else {
+            let expected = match path {
+                "new.txt" => "+one\n+two",
+                "nested/file name" => "+nested",
+                "link" => "+../outside",
+                _ => anyhow::bail!("unexpected path {path}"),
+            };
+            assert_eq!(file["added"], expected.lines().count());
+            assert_eq!(file["removed"], 0);
+            let text = diff["patch"].as_str().context("missing patch")?;
+            assert!(
+                text.contains(expected) && !text.contains("private content"),
+                "{text}"
+            );
+        }
+    }
+    let ignored = send_rpc(
+        &mut ws,
+        5,
+        "workspace.file_diff",
+        Some(json!({"workspace_id":id,"path":"ignored"})),
+    )
+    .await?;
+    assert_eq!(ignored["error"]["code"], zaino_protocol::DOMAIN_ERROR);
+    assert_eq!(std::fs::read(repo.join(".git/index"))?, index);
+    assert_eq!(std::fs::read(repo.join("new.txt"))?, b"one\ntwo");
+    Ok(())
+}
+
 fn git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
     let output = Command::new("git").current_dir(dir).args(args).output()?;
     anyhow::ensure!(

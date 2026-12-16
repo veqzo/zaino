@@ -22,7 +22,7 @@ pub(super) struct PreparedLaunch {
     pub(super) spec: AcpLaunchSpec,
     pub(super) metadata: Value,
     pub(super) role: Option<String>,
-    pub(super) applied_policies: Vec<String>,
+    pub(super) applied_policies: Option<Vec<String>>,
     pub(super) secrets: Option<SecretMap>,
     new_dir: Option<NewConfigDir>,
 }
@@ -60,7 +60,7 @@ pub(super) fn prepare(
         spec: adapter.launch_spec(cwd),
         metadata: Value::Null,
         role,
-        applied_policies: Vec::new(),
+        applied_policies: None,
         secrets: None,
         new_dir: None,
     };
@@ -131,7 +131,7 @@ pub(super) fn prepare(
             let files = harness
                 .plan_session_config(&ctx, root, &mut |command| approvals.contains(&command))?
                 .context("missing Session config plan")?;
-            launch.applied_policies = files.applied_policies;
+            launch.applied_policies = Some(files.applied_policies);
             create_config_dir(root)?;
             launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
             for link in files.credential_links {

@@ -168,6 +168,10 @@ impl ToolStatus {
     fn is_terminal(&self) -> bool {
         matches!(self, Self::Completed | Self::Failed)
     }
+
+    fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed)
+    }
 }
 
 impl fmt::Display for ToolStatus {
@@ -454,6 +458,7 @@ impl Tool {
             .map(str::trim)
             .find(|line| !line.is_empty());
         let text: SharedString = match line {
+            Some(line) if self.status.is_failed() => format!("failed: {line}").into(),
             Some(line) => SharedString::from(line),
             None => self.status.to_string().into(),
         };

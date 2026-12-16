@@ -165,6 +165,30 @@ async fn allowed_permission_title_shows_tool_progress_and_result(app: &mut TestA
 }
 
 #[gpui::test]
+async fn failed_allowed_permission_title_says_it_failed(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-answered-1");
+    fixture.wait("session-permission-title-1-Allowed");
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "failed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "test failed: exit 1"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Allowed · failed: test failed: exit 1");
+}
+
+#[gpui::test]
 async fn history_joins_the_live_timeline_and_renders_acp_updates(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     for (seq, event) in [

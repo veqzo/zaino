@@ -337,3 +337,6 @@ fn wire_window(window: UsageWindow) -> UsageWindowDto {
         resets_at_epoch_seconds: window.resets_at_epoch_seconds,
     }
 }
+
+#[cfg(test)]
+mod tests;

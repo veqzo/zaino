@@ -815,11 +815,25 @@ impl SessionManager {
         let entry = self.lookup(session_id).await?;
         let guard = entry.record.lock().await;
         let min_seq = after_seq.unwrap_or(0);
+        let harness = self
+            .harnesses
+            .resolve(&guard.dto.harness)
+            .and_then(|adapter| adapter.config_harness());
         let events = guard
             .events
             .iter()
             .filter(|ev| ev.seq > min_seq)
             .cloned()
+            .map(|mut envelope| {
+                // Old persisted updates may predate adapter normalization. Normalize
+                // replay copies without rewriting the stored event log.
+                if let Some(harness) = harness
+                    && let SessionEventKind::AgentUpdate { update } = &mut envelope.event
+                {
+                    harness.normalize_acp_update(update);
+                }
+                envelope
+            })
             .collect();
         Ok(SessionSubscribeResult {
             session: guard.dto.clone(),

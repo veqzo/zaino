@@ -17,6 +17,15 @@ fn harness_identifiers_and_serde_round_trip() {
 }
 
 #[test]
+fn harness_lookup_parses_known_and_rejects_unknown_ids() {
+    for harness in Harness::ALL {
+        assert_eq!(Harness::from_id(harness.as_str()), Some(harness));
+    }
+    assert_eq!(Harness::from_id("unknown"), None);
+    assert_eq!(Harness::from_id("Claude"), None);
+}
+
+#[test]
 fn harness_acp_launch_specs_are_defined_per_adapter() {
     let claude = Harness::Claude.acp_launch_spec();
     assert_eq!(claude.program.to_string_lossy(), "claude-agent-acp");

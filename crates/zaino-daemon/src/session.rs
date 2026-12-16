@@ -470,7 +470,8 @@ impl SessionManager {
                         if let AcpError::Rpc {
                             limit: Some(limit), ..
                         } = err
-                            && let Some(harness) = crate::usage::harness_from_id(&guard.dto.harness)
+                            && let Some(harness) =
+                                zaino_harness::Harness::from_id(&guard.dto.harness)
                         {
                             usage.observe_limit(harness, *limit).await;
                         }

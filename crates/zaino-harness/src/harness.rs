@@ -36,6 +36,11 @@ impl Harness {
         }
     }
 
+    /// Parses the lowercase identifier used in Session DTOs and Store routing keys.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|harness| harness.as_str() == id)
+    }
+
     /// Returns the human-facing Harness name.
     pub const fn display_name(self) -> &'static str {
         match self {

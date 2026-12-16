@@ -138,7 +138,7 @@ impl UsageManager {
         harness: HarnessKind,
         cancellation: &CancellationToken,
     ) -> Result<UsageGetResult, JsonRpcError> {
-        let Some(harness) = harness_from_id(harness.as_str()) else {
+        let Some(harness) = Harness::from_id(harness.as_str()) else {
             return Err(JsonRpcError::domain_error(
                 "manual Usage refresh is unavailable",
             ));
@@ -327,12 +327,6 @@ impl UsageManager {
         let body = serde_json::from_slice(&body).ok()?;
         Some((reader.parse)(&body))
     }
-}
-
-pub(crate) fn harness_from_id(id: &str) -> Option<Harness> {
-    Harness::ALL
-        .into_iter()
-        .find(|harness| harness.as_str() == id)
 }
 
 fn observed_at_epoch_ms() -> Option<u64> {

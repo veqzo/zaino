@@ -1,0 +1,7 @@
+{
+  "scripts": {
+    "check": {
+      "command": "node scripts/check.mjs"
+    }
+  }
+}

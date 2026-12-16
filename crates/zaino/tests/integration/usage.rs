@@ -255,10 +255,11 @@ async fn lineups_usage_table_shows_account_under_harness_name(app: &mut TestAppC
         UsageSnapshot {
             status: UsageStatus::Available,
             manual_refresh: true,
+            account: Some("agy-synthetic@example.com".into()),
             ..UsageSnapshot::default()
         },
     );
-    client.set_usage(usage);
+    client.set_usage(usage.clone());
     let view = start(app, &rt, &client).await;
     wait_for(view, &rt, "the 5-hour Usage did not render", |view| {
         view.debug_bounds("usage-sidebar-claude-90%").is_some()
@@ -271,7 +272,18 @@ async fn lineups_usage_table_shows_account_under_harness_name(app: &mut TestAppC
         |view| {
             view.debug_bounds("usage-table-claude-account-synthetic@example.com")
                 .is_some()
+                && view.debug_bounds("usage-table-agy-account").is_some()
         },
     );
-    assert!(view.debug_bounds("usage-table-agy-account").is_none());
+    if let Some(agy) = usage.harnesses.get_mut("agy") {
+        agy.account = None;
+    }
+    client.set_usage(usage);
+    client.emit_notification(zaino::daemon_client::DaemonNotification::UsageChanged);
+    wait_for(
+        view,
+        &rt,
+        "the agy account did not clear when absent",
+        |view| view.debug_bounds("usage-table-agy-account").is_none(),
+    );
 }

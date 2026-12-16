@@ -552,14 +552,20 @@ impl ZainoShell {
                 .child(name)
                 .when_some(account, |label, account| {
                     let selector = format!("usage-table-{}-account-{account}", harness.as_str());
+                    let presence_selector = format!("usage-table-{}-account", harness.as_str());
                     label.child(
                         div()
-                            .truncate()
-                            .font_family(self.fonts.mono.clone())
-                            .text_size(px(10.5))
-                            .text_color(colors::TEXT_2.to_hsla())
-                            .debug_selector(move || selector.clone())
-                            .child(account),
+                            .min_w(px(0.0))
+                            .debug_selector(move || presence_selector.clone())
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(self.fonts.mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(colors::TEXT_2.to_hsla())
+                                    .debug_selector(move || selector.clone())
+                                    .child(account),
+                            ),
                     )
                 })
                 .when(usage.is_limited(harness), |label| {

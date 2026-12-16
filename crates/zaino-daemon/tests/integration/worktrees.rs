@@ -323,6 +323,157 @@ async fn workspace_diff_untracked_respects_ignores_and_preserves_index() -> anyh
     Ok(())
 }
 
+async fn diff_fixture(
+    harness: &SessionTestHarness,
+    repo: &Path,
+) -> anyhow::Result<(WsClient, Value)> {
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(&mut ws, 2, METHOD_WORKSPACE_ADD, Some(json!({"path":repo}))).await?;
+    let id = added["result"]["workspace"]["id"].clone();
+    Ok((ws, id))
+}
+
+async fn summaries(ws: &mut WsClient, id: &Value) -> anyhow::Result<Vec<Value>> {
+    let response = send_rpc(ws, 3, "workspace.diff", Some(json!({"workspace_id":id}))).await?;
+    response["result"]
+        .as_array()
+        .cloned()
+        .with_context(|| response.to_string())
+}
+
+#[tokio::test]
+async fn workspace_diff_unborn_includes_index_and_untracked() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    std::fs::write(repo.join("staged"), "one")?;
+    git(&repo, &["add", "staged"])?;
+    std::fs::write(repo.join("new"), "two")?;
+    let (mut ws, id) = diff_fixture(&harness, &repo).await?;
+    let files = summaries(&mut ws, &id).await?;
+    assert_eq!(files.len(), 2);
+    assert!(
+        files
+            .iter()
+            .all(|f| f["status"] == "added" && f["added"] == 1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_diff_dash_is_a_file() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    std::fs::write(repo.join("base"), "base")?;
+    commit(&repo)?;
+    std::fs::write(repo.join("-"), "dash\n")?;
+    let (mut ws, id) = diff_fixture(&harness, &repo).await?;
+    let response = send_rpc(
+        &mut ws,
+        4,
+        "workspace.file_diff",
+        Some(json!({"workspace_id":id,"path":"-"})),
+    )
+    .await?;
+    assert!(
+        response["result"]["patch"]
+            .as_str()
+            .is_some_and(|p| p.contains("+dash")),
+        "{response}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_diff_odd_paths_stay_visible() -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    let tracked = repo.join(std::ffi::OsStr::from_bytes(b"old\xff"));
+    std::fs::write(&tracked, "base")?;
+    commit(&repo)?;
+    std::fs::write(&tracked, "updated")?;
+    std::fs::write(repo.join(std::ffi::OsStr::from_bytes(b"new\xff")), "odd")?;
+    std::fs::write(repo.join("normal"), "ok")?;
+    let (mut ws, id) = diff_fixture(&harness, &repo).await?;
+    let files = summaries(&mut ws, &id).await?;
+    assert_eq!(files.len(), 3);
+    assert_eq!(
+        files
+            .iter()
+            .filter(|f| f["unavailable"].is_string())
+            .count(),
+        2
+    );
+    assert!(
+        files
+            .iter()
+            .any(|f| f["path"] == "normal" && f["added"] == 1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_diff_defers_counts_after_two_mib() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    let contents = vec![b'x'; 512 * 1024];
+    for i in 0..5 {
+        std::fs::write(repo.join(format!("text{i}")), &contents)?;
+    }
+    let (mut ws, id) = diff_fixture(&harness, &repo).await?;
+    let first = summaries(&mut ws, &id).await?;
+    assert_eq!(first.len(), 5);
+    assert_eq!(first.iter().filter(|f| f["added"] == 1).count(), 4);
+    assert_eq!(first[4]["unavailable"], "Refresh limit");
+    assert_eq!(summaries(&mut ws, &id).await?[4]["added"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_diff_bounds_work_and_reuses_counts() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    std::fs::write(repo.join("base"), "base")?;
+    commit(&repo)?;
+    std::fs::File::create(repo.join("big"))?.set_len(if cfg!(unix) {
+        4_u64 << 30
+    } else {
+        1_048_577
+    })?;
+    for i in 0..5000 {
+        std::fs::write(repo.join(format!("file{i:04}")), "ok")?;
+    }
+    let (mut ws, id) = diff_fixture(&harness, &repo).await?;
+    let first = summaries(&mut ws, &id).await?;
+    assert_eq!(first.len(), 5001);
+    assert!(first[0]["unavailable"].is_string());
+    assert_eq!(first.iter().filter(|f| f["added"] == 1).count(), 16);
+    let second = summaries(&mut ws, &id).await?;
+    assert_eq!(second.iter().filter(|f| f["added"] == 1).count(), 32);
+    assert_eq!(first[1], second[1]);
+    let response = send_rpc(
+        &mut ws,
+        4,
+        "workspace.file_diff",
+        Some(json!({"workspace_id":id,"path":"big"})),
+    )
+    .await?;
+    assert_eq!(response["error"]["code"], zaino_protocol::DOMAIN_ERROR);
+    std::fs::write(repo.join("file0000"), "edited")?;
+    assert_ne!(
+        second[1]["revision"],
+        summaries(&mut ws, &id).await?[1]["revision"]
+    );
+    Ok(())
+}
+
 fn git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
     let output = Command::new("git").current_dir(dir).args(args).output()?;
     anyhow::ensure!(

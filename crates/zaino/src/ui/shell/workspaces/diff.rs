@@ -115,6 +115,7 @@ enum Preview {
     Loading,
     Unchanged,
     Failed(String),
+    Unavailable(String),
     Ready(Arc<FileDiff>, Arc<Patch>),
 }
 
@@ -132,6 +133,11 @@ pub(super) struct Drawer {
 
 impl ZainoShell {
     pub(super) fn watch_diff(&mut self, cx: &mut Context<Self>) {
+        // The composer needs counts with the drawer closed. Other routes
+        // show neither the composer nor the active Workspace diff tab.
+        if self.state.route != crate::model::NavRoute::Workspace {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -181,44 +187,76 @@ impl ZainoShell {
             drawer.positions.entry(k.clone()).or_default();
         }
         let target = workspace_id.clone();
-        let job = self.tokio_rt.spawn(async move {
-            let files = client
+        let runtime = self.tokio_rt.clone();
+        let summaries = client.clone();
+        let list = runtime.spawn(async move {
+            summaries
                 .workspace_diff(WorkspaceDiffParams {
-                    workspace_id: target.clone(),
+                    workspace_id: target,
                 })
                 .await
-                .map_err(|e| e.to_string())?;
-            let preview = if let Some(path) = path.filter(|p| files.iter().any(|f| f.path == *p)) {
-                match client
-                    .file_diff(FileDiffParams {
-                        workspace_id: target,
-                        path,
-                    })
-                    .await
-                {
-                    Ok(file) => tokio::task::spawn_blocking(move || {
-                        // Counts alone cannot identify edits. Compare the source off the UI thread.
-                        let rows = match previous {
-                            Some((old, parsed))
-                                if old.patch == file.patch
-                                    && old.file.status == file.file.status =>
-                            {
-                                parsed
-                            }
-                            _ => Arc::new(Patch::parse(&file.patch, file.file.status)),
-                        };
-                        Preview::Ready(Arc::new(file), rows)
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?,
-                    Err(e) => Preview::Failed(e.to_string()),
-                }
-            } else {
-                Preview::Unchanged
-            };
-            Ok::<_, String>((files, preview))
+                .map_err(|e| e.to_string())
         });
         drawer.refresh_task = Some(cx.spawn(async move |this, cx| {
+            let result = list.await.unwrap_or_else(|e| Err(e.to_string()));
+            // The user can leave the tab while Git enumerates files.
+            let visible = this.update(cx, |shell, cx| {
+                let drawer = &mut shell.workspace_shell.drawer;
+                if shell.state.route != crate::model::NavRoute::Workspace
+                    || drawer.key != key
+                    || drawer.workspace.as_ref() != Some(&workspace_id)
+                {
+                    drawer.refresh_task = None;
+                    shell.watch_diff(cx);
+                    return false;
+                }
+                true
+            });
+            if !matches!(visible, Ok(true)) {
+                return;
+            }
+            let target = workspace_id.clone();
+            let job = runtime.spawn(async move {
+                let files = result?;
+                let active = files.iter().find(|f| Some(&f.path) == path.as_ref());
+                let preview = if let Some(reason) = active.and_then(|f| f.unavailable.as_ref()) {
+                    Preview::Unavailable(reason.clone())
+                } else if let Some((old, parsed)) = &previous
+                    && let Some(revision) = active.and_then(|f| f.revision)
+                    && old.file.revision == Some(revision)
+                {
+                    Preview::Ready(old.clone(), parsed.clone())
+                } else if let Some(file) = active {
+                    let path = file.path.clone();
+                    match client
+                        .file_diff(FileDiffParams {
+                            workspace_id: target,
+                            path,
+                        })
+                        .await
+                    {
+                        Ok(file) => tokio::task::spawn_blocking(move || {
+                            // Counts alone cannot identify edits. Compare the source off the UI thread.
+                            let rows = match previous {
+                                Some((old, parsed))
+                                    if old.patch == file.patch
+                                        && old.file.status == file.file.status =>
+                                {
+                                    parsed
+                                }
+                                _ => Arc::new(Patch::parse(&file.patch, file.file.status)),
+                            };
+                            Preview::Ready(Arc::new(file), rows)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?,
+                        Err(e) => Preview::Failed(format!("Patch unavailable. {e}")),
+                    }
+                } else {
+                    Preview::Unchanged
+                };
+                Ok::<_, String>((files, preview))
+            });
             let result = job.await.unwrap_or_else(|e| Err(e.to_string()));
             drop(this.update(cx, |shell, cx| {
                 let drawer = &mut shell.workspace_shell.drawer;
@@ -277,8 +315,13 @@ impl ZainoShell {
                 r + f.removed.unwrap_or_default(),
             )
         });
+        let suffix = if files.iter().any(|f| f.unavailable.is_some()) {
+            " (partial)"
+        } else {
+            ""
+        };
         Some(
-            button("diff-pill", &format!("+{added} −{removed}")).on_click(cx.listener(
+            button("diff-pill", &format!("+{added} −{removed}{suffix}")).on_click(cx.listener(
                 |shell, _, _, cx| {
                     shell.workspace_shell.drawer.panel = Some(Panel::Diff);
                     cx.notify();
@@ -417,7 +460,7 @@ fn button(id: &'static str, label: &str) -> gpui::Stateful<Div> {
 }
 
 fn badge(file: &DiffFile) -> (&'static str, &'static str, gpui::Hsla) {
-    let (letter, name, color) = if file.added.is_none() {
+    let (letter, name, color) = if file.added.is_none() && file.unavailable.is_none() {
         ("B", "Binary", colors::TEXT_2)
     } else {
         match file.status {
@@ -432,6 +475,7 @@ fn badge(file: &DiffFile) -> (&'static str, &'static str, gpui::Hsla) {
 fn counts(file: &DiffFile) -> String {
     match (file.added, file.removed) {
         (Some(a), Some(r)) => format!("+{a} −{r}"),
+        _ if file.unavailable.is_some() => "Unavailable".into(),
         _ => "bin".into(),
     }
 }
@@ -490,6 +534,14 @@ impl ZainoShell {
                         .child("This file has no changes."),
                 );
             }
+            Preview::Unavailable(reason) => {
+                return body.items_center().justify_center().child(
+                    div()
+                        .id("diff-unavailable")
+                        .debug_selector(|| "diff-unavailable".into())
+                        .child(format!("Counts and patch unavailable. {reason}")),
+                );
+            }
             Preview::Failed(e) => {
                 return body
                     .items_center()
@@ -503,6 +555,8 @@ impl ZainoShell {
             return body;
         };
         let (_, name, color) = badge(&file.file);
+        let relative = &file.file.path;
+        let (directory, basename) = relative.split_at(relative.rfind('/').map_or(0, |i| i + 1));
         let mut header = div()
             .flex()
             .h(px(44.))
@@ -520,7 +574,29 @@ impl ZainoShell {
                     .bg(colors::BG_SELECTED.to_hsla())
                     .child(name),
             )
-            .child(div().min_w_0().truncate().child(file.file.path.clone()))
+            .child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .text_size(px(12.5))
+                    .child(
+                        div()
+                            .id("diff-directory")
+                            .debug_selector(|| "diff-directory".into())
+                            .min_w_0()
+                            .truncate()
+                            .text_color(colors::TEXT_3.to_hsla())
+                            .child(directory.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .id("diff-basename")
+                            .debug_selector(|| "diff-basename".into())
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .child(basename.to_owned()),
+                    ),
+            )
             .child(counts(&file.file))
             .child(div().flex_1());
         if patch.hunks.len() > 1 {
@@ -577,7 +653,7 @@ impl ZainoShell {
                             (None, None) => return separator(&line.code).into_any_element(),
                             (Some(_), None) => ("−", 0x23_19_1a, 0xff_d5_d7),
                             (None, Some(_)) => ("+", 0x16_21_1d, 0xd3_f5_e5),
-                            _ => ("", 0x10_10_11, 0xc9_c9_d0),
+                            _ => ("", colors::BG_SURFACE.hex, 0xc9_c9_d0),
                         };
                         let selected =
                             selection.is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&index));

@@ -82,6 +82,7 @@ pub(crate) struct WorkspaceManager {
     inner: Mutex<WorkspaceRegistry>,
     persist_path: Option<PathBuf>,
     pub(crate) lifecycle: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) diff_cache: diff::Cache,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

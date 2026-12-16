@@ -1,0 +1,12 @@
+/.github/ @veqzo
+/docs/agents/quality.md @veqzo
+/.cargo/ @veqzo
+/paseo.json @veqzo
+/scripts/check.mjs @veqzo
+/rust-toolchain.toml @veqzo
+/rustfmt.toml @veqzo
+/clippy.toml @veqzo
+/deny.toml @veqzo
+Cargo.toml @veqzo
+/Cargo.lock @veqzo
+/crates/*/tests/ @veqzo

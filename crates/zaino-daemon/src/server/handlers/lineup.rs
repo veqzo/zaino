@@ -30,6 +30,8 @@ fn response(
                 id: lineup.id,
                 name: lineup.name,
                 description: lineup.description,
+                fallback: lineup.fallback,
+                thresholds: lineup.thresholds,
                 roles: lineup
                     .roles
                     .into_iter()

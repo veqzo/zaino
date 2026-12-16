@@ -51,7 +51,8 @@ use zaino_protocol::{
 
 use zaino_protocol::{
     LineupActivateParams, LineupListResult, METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST,
-    NOTIFY_LINEUP_CHANGED,
+    METHOD_USAGE_GET, METHOD_USAGE_REFRESH, NOTIFY_LINEUP_CHANGED, NOTIFY_USAGE_CHANGED,
+    UsageGetResult, UsageRefreshParams,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -422,6 +423,14 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call::<(), _>(METHOD_LINEUP_LIST, None).await })
     }
 
+    fn usage_get(&self) -> ClientFuture<'_, UsageGetResult> {
+        Box::pin(async move { self.call::<(), _>(METHOD_USAGE_GET, None).await })
+    }
+
+    fn usage_refresh(&self, params: UsageRefreshParams) -> ClientFuture<'_, UsageGetResult> {
+        Box::pin(async move { self.call(METHOD_USAGE_REFRESH, Some(&params)).await })
+    }
+
     fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult> {
         Box::pin(async move { self.call(METHOD_LINEUP_ACTIVATE, Some(&params)).await })
     }
@@ -662,6 +671,7 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
             }
         }
         NOTIFY_LINEUP_CHANGED => Some(DaemonNotification::LineupChanged),
+        NOTIFY_USAGE_CHANGED => Some(DaemonNotification::UsageChanged),
         NOTIFY_SESSION_EVENT => match serde_json::from_value::<SessionEventEnvelope>(params) {
             Ok(event) => Some(DaemonNotification::SessionEvent(event)),
             Err(err) => {

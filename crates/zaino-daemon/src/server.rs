@@ -205,6 +205,10 @@ pub(crate) async fn start_server_with_read_timeout(
         WorkspaceManager::load_or_new(config.paths.data_dir())
             .map_err(|err| ServerError::StateLoad(err.to_string()))?,
     );
+    let usage = Arc::new(crate::usage::UsageManager::new(
+        config.paths.clone(),
+        notif_tx.clone(),
+    ));
     let sessions = Arc::new(
         SessionManager::load_or_new(
             config.paths.clone(),
@@ -212,10 +216,12 @@ pub(crate) async fn start_server_with_read_timeout(
             notif_tx.clone(),
             Arc::clone(&harnesses),
             Arc::clone(&workspaces),
+            Arc::clone(&usage),
         )
         .map_err(|err| ServerError::StateLoad(err.to_string()))?,
     );
     let workspace_jobs = Arc::new(handlers::workspace::WorkspaceJobs::default());
+    let mut usage_tasks = usage.start_pollers(&config.shutdown);
     let state = ServerState {
         workspace_jobs: Arc::clone(&workspace_jobs),
         auth,
@@ -226,6 +232,7 @@ pub(crate) async fn start_server_with_read_timeout(
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         workspaces,
         sessions: Arc::clone(&sessions),
+        usage,
     };
 
     let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone()).await;
@@ -284,6 +291,7 @@ pub(crate) async fn start_server_with_read_timeout(
         while conn_tasks.join_next().await.is_some() {}
         workspace_jobs.shutdown().await;
         sessions.shutdown_all().await;
+        while usage_tasks.join_next().await.is_some() {}
         if let Err(err) = watcher_task.await {
             tracing::debug!(?err, "watcher task ended with join error");
         }

@@ -23,7 +23,7 @@ use zaino_protocol::{
     WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
 
-use zaino_protocol::{LineupActivateParams, LineupListResult};
+use zaino_protocol::{LineupActivateParams, LineupListResult, UsageGetResult, UsageRefreshParams};
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
 
@@ -111,6 +111,8 @@ pub struct MockDaemonClient {
     sessions: Mutex<Vec<SessionDto>>,
     lineups: Mutex<LineupListResult>,
     lineup_refusal: Mutex<Option<String>>,
+    usage: Mutex<UsageGetResult>,
+    usage_after_refresh: Mutex<UsageGetResult>,
     sync_run_calls: AtomicUsize,
     settings_update_calls: AtomicUsize,
     restart_calls: AtomicUsize,
@@ -242,6 +244,8 @@ impl MockDaemonClient {
             sessions: Mutex::new(Vec::new()),
             lineups: Mutex::new(LineupListResult::default()),
             lineup_refusal: Mutex::new(None),
+            usage: Mutex::new(UsageGetResult::default()),
+            usage_after_refresh: Mutex::new(UsageGetResult::default()),
             shutdown_calls: AtomicUsize::new(0),
         }
     }
@@ -452,6 +456,19 @@ impl MockDaemonClient {
         *self.lineup_refusal.lock().expect("mock lock") = refusal;
     }
 
+    /// Publishes a new snapshot for the Usage RPC and sends the update notification.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_usage(&self, usage: UsageGetResult) {
+        *self.usage.lock().expect("mock lock") = usage;
+        self.emit_notification(DaemonNotification::UsageChanged);
+    }
+
+    /// Sets the result returned by the mock Usage refresh.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_usage_after_refresh(&self, usage: UsageGetResult) {
+        *self.usage_after_refresh.lock().expect("mock lock") = usage;
+    }
+
     /// Emits a notification to all subscribers.
     pub fn emit_notification(&self, notification: DaemonNotification) {
         drop(self.notifications.send(notification));
@@ -608,6 +625,7 @@ impl DaemonClient for MockDaemonClient {
                     store_sync: true,
                     sessions: true,
                     lineups: true,
+                    usage: false,
                     supported_harnesses: Vec::new(),
                 },
             })
@@ -1032,6 +1050,24 @@ impl DaemonClient for MockDaemonClient {
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     fn lineup_list(&self) -> ClientFuture<'_, LineupListResult> {
         Box::pin(async move { Ok(self.lineups.lock().expect("mock lock").clone()) })
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn usage_get(&self) -> ClientFuture<'_, UsageGetResult> {
+        Box::pin(async move { Ok(self.usage.lock().expect("mock lock").clone()) })
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn usage_refresh(&self, params: UsageRefreshParams) -> ClientFuture<'_, UsageGetResult> {
+        Box::pin(async move {
+            let mut observed = self.usage.lock().expect("mock lock");
+            let after = self.usage_after_refresh.lock().expect("mock lock");
+            let id = params.harness.as_str();
+            if let Some(snapshot) = after.harnesses.get(id) {
+                observed.harnesses.insert(id.into(), snapshot.clone());
+            }
+            Ok(observed.clone())
+        })
     }
 
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]

@@ -136,6 +136,9 @@ pub struct DaemonCapabilities {
     /// Daemon can list and activate Lineups.
     #[serde(default)]
     pub lineups: bool,
+    /// Daemon can report account Usage limits.
+    #[serde(default)]
+    pub usage: bool,
     /// Harnesses supported by this Daemon build.
     pub supported_harnesses: Vec<HarnessKind>,
 }

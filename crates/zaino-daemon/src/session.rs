@@ -133,6 +133,7 @@ pub(crate) struct SessionManager {
     notifications: broadcast::Sender<JsonRpcNotification>,
     harnesses: Arc<HarnessRegistry>,
     workspaces: Arc<WorkspaceManager>,
+    usage: Arc<crate::usage::UsageManager>,
     store: SessionDiskStore,
     paths: DaemonPaths,
     env_role: Option<String>,
@@ -146,6 +147,7 @@ impl SessionManager {
         notifications: broadcast::Sender<JsonRpcNotification>,
         harnesses: Arc<HarnessRegistry>,
         workspaces: Arc<WorkspaceManager>,
+        usage: Arc<crate::usage::UsageManager>,
     ) -> Result<Self, std::io::Error> {
         let store = SessionDiskStore::new(paths.data_dir());
         let loaded = store.load_all()?;
@@ -187,6 +189,7 @@ impl SessionManager {
             notifications,
             harnesses,
             workspaces,
+            usage,
             store,
             paths,
             env_role,
@@ -265,7 +268,12 @@ impl SessionManager {
         let mut launch = self
             .prepare_launch(Arc::clone(&adapter), &cwd, &session_id, params.role, false)
             .await?;
-        let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take())?;
+        let (acp, in_rx) = AcpClient::spawn(
+            &launch.spec,
+            &cwd,
+            launch.secrets.take(),
+            adapter.config_harness(),
+        )?;
         let acp = Arc::new(acp);
 
         let supports_load_session = match acp.initialize().await {
@@ -431,6 +439,7 @@ impl SessionManager {
 
         let notifications = self.notifications.clone();
         let entry_bg = Arc::clone(&entry);
+        let usage = self.usage.clone();
         tokio::spawn(async move {
             let result = acp.prompt(&agent_session_id, &text).await;
             let mut guard = entry_bg.record.lock().await;
@@ -457,12 +466,19 @@ impl SessionManager {
                 }
                 Err(err) => {
                     if guard.dto.state != SessionStateKind::Error {
+                        let message = err.to_string();
+                        if let AcpError::Rpc {
+                            limit: Some(limit), ..
+                        } = err
+                        {
+                            usage.observe_limit(&guard.dto.harness, *limit).await;
+                        }
                         set_state(
                             &mut guard,
                             &notifications,
                             SessionStateKind::Error,
                             Some("prompt_failed".to_owned()),
-                            Some(err.to_string()),
+                            Some(message),
                         );
                     }
                 }
@@ -532,10 +548,11 @@ impl SessionManager {
                 .ok_or_else(|| SessionError::UnknownHarness {
                     harness: harness_id.clone(),
                 })?;
+        let harness = adapter.config_harness();
         let mut launch = self
             .prepare_launch(adapter, &cwd, session_id, role, true)
             .await?;
-        let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take())?;
+        let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take(), harness)?;
         let acp = Arc::new(acp);
 
         let supports_load_session = match acp.initialize().await {

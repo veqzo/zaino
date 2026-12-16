@@ -34,6 +34,8 @@ async fn switch_lineup(
                 id: id.into(),
                 name: id.into(),
                 description: String::new(),
+                fallback: None,
+                thresholds: BTreeMap::new(),
                 roles: BTreeMap::new(),
             })
             .collect(),

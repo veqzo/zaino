@@ -32,6 +32,24 @@ The two traits serve crate-level boundaries. Local traits can isolate a concrete
 4. **Subprocess and UI-thread discipline:** External commands (`git`, probes, hooks) use explicit argument lists with timeouts and cleanup on drop. An auto-started Daemon dies with the Client: a kill-on-close Windows Job Object, or on Unix a standard-input pipe that the Daemon watches for EOF. GPUI UI threads never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing.
 5. **Headless Linux builds:** While the Linux GPUI Client is deferred, GPUI dependencies require desktop XCB/XKB system libraries on Linux; headless VPS builds target the Daemon crates via `cargo lint-daemon`.
 
+## Usage limits
+
+The Daemon keeps each Harness's latest Usage observation in memory.
+`usage.get` returns the observations and `usage.changed` tells Clients to read
+them again. A failed read clears the affected windows and reports unknown.
+An ACP turn error can add a limit hit before the next read. A read that was
+already in flight keeps the newer turn error. A cancelled manual refresh
+reaps the usage process and keeps the previous observation.
+
+Claude Code polls every five minutes with `CLAUDE_CODE_OAUTH_TOKEN` from the
+Daemon environment or its local secret configuration. `[usage.claude]` in the
+Daemon's `daemon.toml` can set `base_url` and `poll_interval_seconds`. The
+Daemon adds `/api/oauth/usage` to the base URL. Custom URLs require HTTPS or a
+literal loopback HTTP address. The reader does not follow redirects or use a
+proxy. agy uses its existing native login when a Client requests
+`usage.refresh`. The Daemon sends that request through the external-program
+table and does not schedule agy reads.
+
 ## Managed Workspaces
 
 The Daemon registers Workspaces in its data directory in `workspaces.json`.

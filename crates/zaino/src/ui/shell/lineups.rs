@@ -44,6 +44,14 @@ pub(super) struct Lineups {
 }
 
 impl Lineups {
+    pub(super) fn first_status(&self) -> Option<&LineupListResult> {
+        self.daemons.first()?.status.as_ref()
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.task.is_some()
+    }
+
     pub(super) fn set_daemons(&mut self, daemons: Vec<(String, Arc<dyn DaemonClient>)>) {
         *self = Self {
             daemons: daemons
@@ -126,6 +134,9 @@ impl ZainoShell {
                     for daemon in &mut lineups.daemons {
                         daemon.load_error = Some("Lineup request stopped".into());
                     }
+                }
+                if let Some(status) = lineups.first_status() {
+                    shell.usage.lineup_selected(status.active_id.as_deref());
                 }
                 if std::mem::take(&mut lineups.refresh_pending) {
                     shell.update_lineups(None, cx);
@@ -350,7 +361,7 @@ impl ZainoShell {
                 .px(px(24.0))
                 .py(px(20.0))
                 .text_size(px(13.0))
-                .child(body),
+                .child(body.children(self.render_usage_table(cx))),
         )
     }
 

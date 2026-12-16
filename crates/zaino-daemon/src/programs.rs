@@ -62,6 +62,7 @@ impl ProgramSpec {
 pub(crate) struct ProgramTable {
     git: ProgramSpec,
     session: BTreeMap<String, ProgramSpec>,
+    usage: BTreeMap<String, UsagePollSettings>,
 }
 
 impl Default for ProgramTable {
@@ -69,11 +70,16 @@ impl Default for ProgramTable {
         Self {
             git: ProgramSpec::new("git", Vec::<OsString>::new()),
             session: BTreeMap::new(),
+            usage: BTreeMap::new(),
         }
     }
 }
 
 impl ProgramTable {
+    pub(crate) fn usage(&self, id: &str) -> Option<&UsagePollSettings> {
+        self.usage.get(id)
+    }
+
     pub(crate) fn session_override(&self, program: &Path) -> Option<&ProgramSpec> {
         self.session.get(program.to_str()?)
     }
@@ -107,7 +113,10 @@ impl ProgramTable {
             }
         };
         let settings: ProgramSettingsFile = toml::from_str(&raw)?;
-        let mut table = Self::default();
+        let mut table = Self {
+            usage: settings.usage,
+            ..Self::default()
+        };
         for (key, entry) in settings.programs {
             let program = ExternalProgram::from_settings_key(&key);
             if program.is_none()
@@ -184,6 +193,15 @@ pub(crate) enum ProgramFileError {
 struct ProgramSettingsFile {
     #[serde(default)]
     programs: BTreeMap<String, ProgramSettingsEntry>,
+    #[serde(default)]
+    usage: BTreeMap<String, UsagePollSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UsagePollSettings {
+    pub(crate) base_url: Option<String>,
+    pub(crate) poll_interval_seconds: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Debug, Deserialize)]

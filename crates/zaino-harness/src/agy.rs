@@ -1,5 +1,7 @@
 //! Pure native Agent config planning for `agy` (`~/.gemini/config`).
 
+mod usage;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -751,6 +753,8 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher,
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
+    usage_reader: crate::UsageReader::Command(usage::READER),
+    limit_signal: usage::limit_signal,
     cleanup_boundaries: |home, _| cleanup_boundaries(home),
     project_layout: crate::ProjectLayout::Repository {
         instructions: &["AGENTS.md", "GEMINI.md"],

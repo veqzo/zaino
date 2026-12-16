@@ -170,6 +170,9 @@ pub enum StructuredStoreError {
         /// TOML field path.
         field: &'static str,
     },
+    /// A Usage warning threshold exceeded the maximum percentage.
+    #[error("Usage thresholds must be integers from 0 through 100")]
+    InvalidUsageThreshold,
 }
 
 /// Loads both Markdown and structured TOML entries from `root`.

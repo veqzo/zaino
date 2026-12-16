@@ -29,6 +29,12 @@ pub struct LineupDto {
     pub name: String,
     /// Description from the Store.
     pub description: String,
+    /// Optional fallback Lineup ID used in Usage limit suggestions.
+    #[serde(default)]
+    pub fallback: Option<String>,
+    /// Usage warning thresholds by Harness and window ID.
+    #[serde(default)]
+    pub thresholds: BTreeMap<String, BTreeMap<String, u8>>,
     /// Assignments keyed by Role identifier.
     pub roles: BTreeMap<String, LineupAssignmentDto>,
 }

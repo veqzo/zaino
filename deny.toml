@@ -1,0 +1,10 @@
+[licenses]
+allow = [
+    "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0", "ISC", "MIT",
+    "Unicode-3.0", "Zlib",
+]
+exceptions = [
+    { name = "cbindgen", allow = ["MPL-2.0"] },
+    { name = "dwrote", allow = ["MPL-2.0"] },
+    { name = "option-ext", allow = ["MPL-2.0"] },
+]

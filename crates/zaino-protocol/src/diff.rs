@@ -48,6 +48,12 @@ pub struct DiffFile {
     pub added: Option<u64>,
     /// Deleted lines.
     pub removed: Option<u64>,
+    /// Opaque identifier for reusing a patch across refreshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// Reason counts and the patch are unavailable for this entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 /// Read-only patch and current summary.

@@ -58,16 +58,21 @@ pub(super) async fn diff(
         .get(&workspace_id)
         .map_err(|e| JsonRpcError::domain_error(e.to_string()))?;
     let programs = state.paths.programs().clone();
+    let workspaces = state.workspaces.clone();
     run_git_blocking(cancellation, move || {
-        let changes = crate::workspace::diff::Changes::new(&programs, Path::new(&workspace.path))
-            .and_then(|changes| {
-                Ok(if let Some(path) = path {
-                    serde_json::to_value(changes.patch(&path)?)?
-                } else {
-                    serde_json::to_value(changes.files()?)?
-                })
+        let changes = crate::workspace::diff::Changes::new(
+            &programs,
+            Path::new(&workspace.path),
+            &workspaces.diff_cache,
+        )
+        .and_then(|changes| {
+            Ok(if let Some(path) = path {
+                serde_json::to_value(changes.patch(&path)?)?
+            } else {
+                serde_json::to_value(changes.files()?)?
             })
-            .map_err(|_| JsonRpcError::domain_error("Cannot load Workspace changes"))?;
+        })
+        .map_err(|_| JsonRpcError::domain_error("Cannot load Workspace changes"))?;
         if serde_json::to_vec(&changes).map_or(true, |bytes| {
             bytes.len() > zaino_protocol::MAX_FRAME_SIZE_BYTES - 1024
         }) {

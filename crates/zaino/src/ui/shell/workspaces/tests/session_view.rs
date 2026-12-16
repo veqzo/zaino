@@ -9,8 +9,10 @@ async fn diff_drawer_opens_one_virtualized_tab_and_returns_to_session(app: &mut 
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.client.set_diff(zaino_protocol::FileDiff {
         file: zaino_protocol::DiffFile {
-            path: "src/lib.rs".into(),
+            path: format!("{}lib.rs", "directory/".repeat(80)),
             old_path: None,
+            revision: None,
+            unavailable: None,
             status: zaino_protocol::DiffStatus::Modified,
             added: Some(10000),
             removed: Some(1),
@@ -23,6 +25,10 @@ async fn diff_drawer_opens_one_virtualized_tab_and_returns_to_session(app: &mut 
     fixture.click("diff-file-0");
     fixture.wait("diff-line-0");
     assert!(fixture.view.debug_bounds("diff-editor").is_some());
+    let name = fixture.view.debug_bounds("diff-basename").unwrap();
+    let directory = fixture.view.debug_bounds("diff-directory").unwrap();
+    assert!(name.size.width > px(30.) && directory.right() <= name.left());
+    assert!(name.right() <= fixture.wait("diff-editor").left());
     assert!(fixture.view.debug_bounds("diff-line-9999").is_none());
     assert!(fixture.view.debug_bounds("session-send").is_none());
     fixture.click("diff-file-0");
@@ -37,12 +43,85 @@ async fn diff_drawer_opens_one_virtualized_tab_and_returns_to_session(app: &mut 
 }
 
 #[gpui::test]
+async fn diff_drawer_skips_unavailable_patch(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(
+        serde_json::from_value(serde_json::json!({
+            "file":{"path":"big","status":"added","unavailable":"File too large"},
+            "patch":""
+        }))
+        .unwrap(),
+    );
+    fixture.open_session();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-unavailable");
+    assert_eq!(
+        fixture
+            .client
+            .patch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[gpui::test]
+async fn diff_drawer_reuses_patch_revision(app: &mut TestAppContext) {
+    let executor = app.executor();
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(
+        serde_json::from_value(serde_json::json!({
+            "file":{"path":"small","status":"added","revision":42,"added":1,"removed":0},
+            "patch":"@@ -0,0 +1 @@\n+hello\n"
+        }))
+        .unwrap(),
+    );
+    fixture.open_session();
+    fixture.click("diff-pill");
+    assert_eq!(
+        fixture
+            .client
+            .patch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    for round in 0..10 {
+        if round == 5 {
+            fixture.click("nav-lineups");
+            fixture.client.set_diff(
+                serde_json::from_value(serde_json::json!({
+                    "file":{"path":"small","status":"added","revision":43,"added":1,"removed":0},
+                    "patch":"@@ -0,0 +1 @@\n+edited\n"
+                }))
+                .unwrap(),
+            );
+        }
+        executor.advance_clock(Duration::from_secs(3));
+        fixture.view.run_until_parked();
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+    }
+    assert_eq!(
+        fixture
+            .client
+            .patch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[gpui::test]
 async fn diff_drawer_deleted_file_disables_editor(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.client.set_diff(zaino_protocol::FileDiff {
         file: zaino_protocol::DiffFile {
             path: "gone.rs".into(),
             old_path: None,
+            revision: None,
+            unavailable: None,
             status: zaino_protocol::DiffStatus::Deleted,
             added: Some(0),
             removed: Some(1),
@@ -69,6 +148,8 @@ async fn open_diff_refreshes_equal_counts_in_place_and_clears_stale_selection(
         file: zaino_protocol::DiffFile {
             path: path.into(),
             old_path: None,
+            revision: None,
+            unavailable: None,
             status: zaino_protocol::DiffStatus::Added,
             added: Some(200),
             removed: Some(0),

@@ -12,6 +12,7 @@ services:
     cpus: 2
     mem_limit: 4g
     ports:
+      # Keep the host port at 7432. The Daemon checks the WebSocket Host header.
       - "127.0.0.1:7432:7432"
     environment:
       ZAINO_BIND: "0.0.0.0:7432"

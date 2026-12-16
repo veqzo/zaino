@@ -83,11 +83,15 @@ impl<'a> Fixture<'a> {
     }
 
     fn permission(&self, seq: u64) {
+        self.permission_for_tool(seq, None);
+    }
+
+    fn permission_for_tool(&self, seq: u64, tool_call_id: Option<&str>) {
         self.emit(
             seq,
             SessionEventKind::PermissionRequested {
                 request_id: format!("request-{seq}"),
-                tool_call_id: None,
+                tool_call_id: tool_call_id.map(str::to_owned),
                 title: "Run cargo test".into(),
                 options: [
                     ("once", "Allow once", "allow_once"),
@@ -122,6 +126,42 @@ async fn live_permission_can_be_answered_from_the_timeline(app: &mut TestAppCont
         .unwrap()
         .session;
     assert_eq!(current.state, SessionStateKind::Running);
+}
+
+#[gpui::test]
+async fn allowed_permission_title_shows_tool_progress_and_result(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-answered-1");
+    fixture.wait("session-permission-title-1-Allowed");
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "in_progress",
+                "title": "Running tests…",
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Running tests…");
+    fixture.emit(
+        3,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "completed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "1 passed"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Allowed · 1 passed");
 }
 
 #[gpui::test]

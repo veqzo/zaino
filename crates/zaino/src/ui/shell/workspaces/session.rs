@@ -9,8 +9,8 @@ use gpui::{
     div, list, px,
 };
 use zaino_protocol::{
-    PermissionDecision, SessionArchiveParams, SessionDto, SessionEventEnvelope, SessionEventKind,
-    SessionPermissionParams, SessionSubscribeParams,
+    PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionDto,
+    SessionEventEnvelope, SessionEventKind, SessionPermissionParams, SessionSubscribeParams,
 };
 
 mod composer;
@@ -23,6 +23,46 @@ use crate::theme::{colors, layout};
 use crate::ui::KeyboardControl as _;
 
 const REPLAY_BATCH: usize = 128;
+
+#[derive(Clone, Copy)]
+pub(super) struct PermissionButton {
+    pub(super) action: &'static str,
+    pub(super) label: &'static str,
+    pub(super) decision: PermissionDecision,
+    option_kind: &'static str,
+}
+
+pub(super) const PERMISSION_BUTTONS: [PermissionButton; 2] = [
+    PermissionButton {
+        action: "allow",
+        label: "Allow once",
+        decision: PermissionDecision::Allow,
+        option_kind: "allow_once",
+    },
+    PermissionButton {
+        action: "deny",
+        label: "Deny",
+        decision: PermissionDecision::Deny,
+        option_kind: "reject_once",
+    },
+];
+
+pub(super) fn permission_params(
+    session_id: &str,
+    request_id: &str,
+    options: &[PermissionOptionDto],
+    button: PermissionButton,
+) -> Option<SessionPermissionParams> {
+    let option = options
+        .iter()
+        .find(|option| option.kind == button.option_kind)?;
+    Some(SessionPermissionParams {
+        session_id: session_id.to_owned(),
+        request_id: request_id.to_owned(),
+        decision: button.decision,
+        option_id: Some(option.option_id.clone()),
+    })
+}
 
 pub(super) fn motion_enabled(window: &gpui::Window, cx: &gpui::App) -> bool {
     !cx.reduce_motion() && window.is_window_active() && window.is_visible()
@@ -626,10 +666,24 @@ impl ZainoShell {
         card = match row.status {
             PermissionStatus::Pending => card.child("Permission requested"),
             PermissionStatus::Answered(decision) => {
-                card.child(marked("permission-answered", seq).child(match decision {
-                    PermissionDecision::Allow => "Allowed",
-                    PermissionDecision::Deny => "Denied · skipped",
-                }))
+                let title = match decision {
+                    PermissionDecision::Deny => "Denied · skipped".to_owned(),
+                    PermissionDecision::Allow => match (&row.result, &row.progress) {
+                        (Some(result), _) => format!("Allowed · {result}"),
+                        (None, Some(progress)) => progress.to_string(),
+                        (None, None) => "Allowed".to_owned(),
+                    },
+                };
+                let selector_title = title.clone();
+                card.child(
+                    marked("permission-answered", seq).child(
+                        div()
+                            .debug_selector(move || {
+                                format!("session-permission-title-{seq}-{selector_title}")
+                            })
+                            .child(title),
+                    ),
+                )
             }
             PermissionStatus::Expired => {
                 card.child(marked("permission-expired", seq).child("Permission expired"))
@@ -646,50 +700,32 @@ impl ZainoShell {
         if pending && matches!(row.status, PermissionStatus::Pending) {
             card = card.child("Sending decision…");
         } else if matches!(row.status, PermissionStatus::Pending) {
-            card = card.child(
-                div().flex().gap(px(8.0)).children(
-                    [
-                        (
-                            "allow_once",
-                            "Allow once",
-                            "allow",
-                            PermissionDecision::Allow,
-                        ),
-                        ("reject_once", "Deny", "deny", PermissionDecision::Deny),
-                    ]
-                    .into_iter()
-                    .filter_map(|(kind, label, action, decision)| {
-                        let option = row.options.iter().find(|option| option.kind == kind)?;
-                        let params = SessionPermissionParams {
-                            session_id: id.to_owned(),
-                            request_id: row.request_id.clone(),
-                            decision,
-                            option_id: Some(option.option_id.clone()),
-                        };
-                        let shell = shell.clone();
-                        Some(
-                            div()
-                                .id((action, seq))
-                                .debug_selector(move || format!("session-{action}-{seq}"))
-                                .keyboard_control()
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(layout::BUTTON_RADIUS))
-                                .when(decision == PermissionDecision::Allow, |el| {
-                                    el.bg(colors::PRIMARY_BG.to_hsla())
-                                        .text_color(colors::PRIMARY_FG.to_hsla())
-                                })
-                                .child(label)
-                                .on_click(move |_, _, cx| {
-                                    drop(shell.update(cx, |shell, cx| {
-                                        shell.answer_permission(params.clone(), cx);
-                                    }));
-                                }),
-                        )
-                    }),
-                ),
-            );
+            card = card.child(div().flex().gap(px(8.0)).children(
+                PERMISSION_BUTTONS.into_iter().filter_map(|button| {
+                    let params = permission_params(id, &row.request_id, &row.options, button)?;
+                    let shell = shell.clone();
+                    Some(
+                        div()
+                            .id((button.action, seq))
+                            .debug_selector(move || format!("session-{}-{seq}", button.action))
+                            .keyboard_control()
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(layout::BUTTON_RADIUS))
+                            .when(button.decision == PermissionDecision::Allow, |el| {
+                                el.bg(colors::PRIMARY_BG.to_hsla())
+                                    .text_color(colors::PRIMARY_FG.to_hsla())
+                            })
+                            .child(button.label)
+                            .on_click(move |_, _, cx| {
+                                drop(shell.update(cx, |shell, cx| {
+                                    shell.answer_permission(params.clone(), cx);
+                                }));
+                            }),
+                    )
+                }),
+            ));
         }
         card
     }

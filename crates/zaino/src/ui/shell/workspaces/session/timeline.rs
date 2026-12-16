@@ -68,6 +68,7 @@ pub(super) struct Timeline {
     pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
     permissions: BTreeMap<String, usize>,
+    permission_tools: HashMap<String, usize>,
     tools: HashMap<String, usize>,
     plan: Option<usize>,
     deck: Option<usize>,
@@ -86,6 +87,7 @@ impl Default for Timeline {
             list,
             rows: Vec::new(),
             permissions: BTreeMap::new(),
+            permission_tools: HashMap::new(),
             tools: HashMap::new(),
             plan: None,
             deck: None,
@@ -113,6 +115,8 @@ pub(super) struct Permission {
     pub(super) title: SharedString,
     pub(super) options: Vec<PermissionOptionDto>,
     pub(super) status: PermissionStatus,
+    pub(super) progress: Option<SharedString>,
+    pub(super) result: Option<SharedString>,
 }
 
 #[derive(Clone, Copy)]
@@ -209,18 +213,27 @@ impl Timeline {
             }
             SessionEventKind::PermissionRequested {
                 request_id,
+                tool_call_id,
                 title,
                 options,
-                ..
             } => {
                 self.thinking = false;
-                self.permissions.insert(request_id.clone(), self.rows.len());
+                let index = self.rows.len();
+                self.permissions.insert(request_id.clone(), index);
+                if let Some(tool_call_id) = &tool_call_id {
+                    self.permission_tools.insert(tool_call_id.clone(), index);
+                }
                 self.push(Content::Permission(Permission {
                     request_id,
                     title: title.into(),
                     options,
                     status: PermissionStatus::Pending,
+                    progress: None,
+                    result: None,
                 }));
+                if let Some(tool_call_id) = &tool_call_id {
+                    self.sync_permission_from_tool(tool_call_id);
+                }
             }
             SessionEventKind::PermissionResolved {
                 request_id,
@@ -294,7 +307,8 @@ impl Timeline {
     }
 
     fn apply_tool(&mut self, update: ToolUpdate, timestamp: u64) {
-        if let Some(&index) = self.tools.get(&update.id) {
+        let id = update.id.clone();
+        if let Some(&index) = self.tools.get(&id) {
             let tool = match &mut self.rows[index].content {
                 Content::Tool(tool) => Some(tool),
                 Content::Deck(tools, _) => tools.iter_mut().find(|tool| tool.id == update.id),
@@ -304,23 +318,64 @@ impl Timeline {
                 tool.apply(update, timestamp);
                 self.list.remeasure_items(index..index + 1);
             }
-            return;
-        }
-        let id = update.id.clone();
-        let sub_agent = update.sub_agent;
-        let mut tool = Tool {
-            id: id.clone(),
-            title: "Tool call".into(),
-            started: timestamp,
-            ..Tool::default()
-        };
-        tool.apply(update, timestamp);
-        let index = if sub_agent {
-            self.add_sub_agent(tool)
         } else {
-            self.push(Content::Tool(tool))
+            let sub_agent = update.sub_agent;
+            let mut tool = Tool {
+                id: id.clone(),
+                title: "Tool call".into(),
+                started: timestamp,
+                ..Tool::default()
+            };
+            tool.apply(update, timestamp);
+            let index = if sub_agent {
+                self.add_sub_agent(tool)
+            } else {
+                self.push(Content::Tool(tool))
+            };
+            self.tools.insert(id.clone(), index);
+        }
+        self.sync_permission_from_tool(&id);
+    }
+
+    fn sync_permission_from_tool(&mut self, tool_id: &str) {
+        let Some(&permission_index) = self.permission_tools.get(tool_id) else {
+            return;
         };
-        self.tools.insert(id, index);
+        let Some(&tool_index) = self.tools.get(tool_id) else {
+            return;
+        };
+        let (progress, result) = match &self.rows[tool_index].content {
+            Content::Tool(tool) => (tool.progress(), tool.result()),
+            Content::Deck(tools, _) => tools
+                .iter()
+                .find(|tool| tool.id == tool_id)
+                .map_or((None, None), |tool| (tool.progress(), tool.result())),
+            _ => return,
+        };
+        let Some(Content::Permission(permission)) = self
+            .rows
+            .get_mut(permission_index)
+            .map(|row| &mut row.content)
+        else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(progress) = progress
+            && permission.progress.as_ref() != Some(&progress)
+        {
+            permission.progress = Some(progress);
+            changed = true;
+        }
+        if let Some(result) = result
+            && permission.result.as_ref() != Some(&result)
+        {
+            permission.result = Some(result);
+            changed = true;
+        }
+        if changed {
+            self.list
+                .remeasure_items(permission_index..permission_index + 1);
+        }
     }
 
     fn add_sub_agent(&mut self, tool: Tool) -> usize {
@@ -338,6 +393,24 @@ impl Timeline {
 }
 
 impl Tool {
+    fn progress(&self) -> Option<SharedString> {
+        (self.status == "in progress" && self.title != "Tool call").then(|| self.title.clone())
+    }
+
+    fn result(&self) -> Option<SharedString> {
+        if self.status != "completed" && self.status != "failed" {
+            return None;
+        }
+        let line = self
+            .output
+            .iter()
+            .rev()
+            .flat_map(|text| text.lines().rev())
+            .map(str::trim)
+            .find(|line| !line.is_empty());
+        Some(line.map_or_else(|| self.status.clone(), SharedString::from))
+    }
+
     fn apply(&mut self, update: ToolUpdate, timestamp: u64) {
         if let Some(title) = update.title {
             self.title = title;

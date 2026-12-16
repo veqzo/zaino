@@ -19,6 +19,6 @@ cargo("lint");
 // Keep the warm local run short. CI also runs the process and Git suites.
 const selection = process.argv.includes("--ci")
   ? ["--no-fail-fast"]
-  : ["--max-fail=5", "-E", "kind(lib) | test(/^tidy::/)"];
+  : ["--max-fail=5", "-E", "kind(lib) | package(=zaino-protocol) | test(/^tidy::/)"];
 cargo("nextest", "run", "--workspace", "--locked", ...selection);
 cargo("test", "--workspace", "--doc", "--locked");

@@ -620,7 +620,7 @@ impl ZainoShell {
                         .children(expanded.then(|| {
                             div()
                                 .text_color(colors::TEXT_MUTED.to_hsla())
-                                .child(tool.status.clone())
+                                .child(tool.status.to_string())
                         }));
                     deck = deck.child(if *expanded && index == 0 {
                         marked("sub-agent", seq).child(card).into_any_element()

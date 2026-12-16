@@ -111,6 +111,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .windows(2)
         .find_map(|pair| (pair[0] == "--turn-error").then_some(&pair[1]));
 
+    let turn_updates = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--turn-updates").then_some(&pair[1]));
     let scenario = std::env::args()
         .skip_while(|arg| arg != "--scenario")
         .nth(1)
@@ -273,6 +276,20 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         &json!({"jsonrpc":"2.0", "id":req_id, "error":error}),
                     )?;
                     continue;
+                }
+
+                if let Some(path) = turn_updates {
+                    let updates: Vec<Value> = serde_json::from_slice(&std::fs::read(path)?)?;
+                    for update in updates {
+                        send_json(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {"sessionId": session_id, "update": update}
+                            }),
+                        )?;
+                    }
                 }
 
                 let stop_reason = match scenario.as_str() {

@@ -361,6 +361,7 @@ impl ZainoShell {
                         tracing::warn!(skipped, "daemon notification receiver lagged");
                         let updated = this.update(cx, |shell, cx| {
                             shell.reset_session_streams();
+                            shell.watch_selected_session(cx);
                             shell.load_usage(None, cx);
                         });
                         if updated.is_err() {

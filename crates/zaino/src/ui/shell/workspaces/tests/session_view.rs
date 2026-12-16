@@ -484,3 +484,34 @@ async fn permission_is_no_longer_actionable_when_the_harness_exits(app: &mut Tes
     fixture.wait("session-permission-expired-1");
     assert!(fixture.view.debug_bounds("session-allow-1").is_none());
 }
+
+#[gpui::test]
+async fn notification_lag_replays_the_open_timeline(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: SessionEventKind::PromptSubmitted {
+            text: "First prompt".into(),
+        },
+    });
+    fixture.open_session();
+    fixture.wait("session-user-1");
+
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 2,
+        timestamp_ms: 0,
+        event: SessionEventKind::AgentMessageChunk {
+            text: "Missed reply".into(),
+        },
+    });
+    // Overflow the mock's 32-entry broadcast without yielding to GPUI.
+    for _ in 0..64 {
+        fixture
+            .client
+            .emit_notification(crate::daemon_client::DaemonNotification::UsageChanged);
+    }
+    fixture.wait("session-agent-2");
+}

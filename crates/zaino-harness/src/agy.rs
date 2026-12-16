@@ -808,6 +808,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
     usage_reader: crate::UsageReader::Command(usage::READER),
     limit_signal: usage::limit_signal,
+    normalize_acp_update: |_| {},
     cleanup_boundaries: |home, _| cleanup_boundaries(home),
     project_layout: crate::ProjectLayout::Repository {
         instructions: &["AGENTS.md", "GEMINI.md"],

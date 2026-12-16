@@ -1,5 +1,6 @@
 mod guards;
 mod lineups;
+mod subagents;
 mod usage;
 
 use std::collections::BTreeMap;

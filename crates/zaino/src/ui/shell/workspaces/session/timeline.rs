@@ -69,7 +69,7 @@ pub(super) struct Timeline {
     pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
     permissions: BTreeMap<String, usize>,
-    permission_tools: HashMap<String, usize>,
+    permission_tools: HashMap<String, Vec<usize>>,
     tools: HashMap<String, usize>,
     plan: Option<usize>,
     deck: Option<usize>,
@@ -269,7 +269,10 @@ impl Timeline {
                 let index = self.rows.len();
                 self.permissions.insert(request_id.clone(), index);
                 if let Some(tool_call_id) = &tool_call_id {
-                    self.permission_tools.insert(tool_call_id.clone(), index);
+                    self.permission_tools
+                        .entry(tool_call_id.clone())
+                        .or_default()
+                        .push(index);
                 }
                 self.push(Content::Permission(Permission {
                     request_id,
@@ -386,7 +389,7 @@ impl Timeline {
     }
 
     fn sync_permission_from_tool(&mut self, tool_id: &str) {
-        let Some(&permission_index) = self.permission_tools.get(tool_id) else {
+        let Some(permission_indices) = self.permission_tools.get(tool_id) else {
             return;
         };
         let Some(&tool_index) = self.tools.get(tool_id) else {
@@ -400,29 +403,34 @@ impl Timeline {
                 .map_or((None, None), |tool| (tool.progress(), tool.result())),
             _ => return,
         };
-        let Some(Content::Permission(permission)) = self
-            .rows
-            .get_mut(permission_index)
-            .map(|row| &mut row.content)
-        else {
-            return;
-        };
-        let mut changed = false;
-        if let Some(progress) = progress
-            && permission.progress.as_ref() != Some(&progress)
-        {
-            permission.progress = Some(progress);
-            changed = true;
+        let mut changed = Vec::new();
+        for &permission_index in permission_indices {
+            let Some(Content::Permission(permission)) = self
+                .rows
+                .get_mut(permission_index)
+                .map(|row| &mut row.content)
+            else {
+                continue;
+            };
+            let mut row_changed = false;
+            if let Some(progress) = progress.as_ref()
+                && permission.progress.as_ref() != Some(progress)
+            {
+                permission.progress = Some(progress.clone());
+                row_changed = true;
+            }
+            if let Some(result) = result.as_ref()
+                && permission.result.as_ref() != Some(result)
+            {
+                permission.result = Some(result.clone());
+                row_changed = true;
+            }
+            if row_changed {
+                changed.push(permission_index);
+            }
         }
-        if let Some(result) = result
-            && permission.result.as_ref() != Some(&result)
-        {
-            permission.result = Some(result);
-            changed = true;
-        }
-        if changed {
-            self.list
-                .remeasure_items(permission_index..permission_index + 1);
+        for index in changed {
+            self.list.remeasure_items(index..index + 1);
         }
     }
 

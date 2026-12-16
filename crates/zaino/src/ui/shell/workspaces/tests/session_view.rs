@@ -165,6 +165,48 @@ async fn allowed_permission_title_shows_tool_progress_and_result(app: &mut TestA
 }
 
 #[gpui::test]
+async fn every_permission_for_one_tool_call_receives_tool_updates(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.permission_for_tool(2, Some("tool-1"));
+    fixture.click("session-allow-1");
+    fixture.click("session-allow-2");
+    fixture.wait("session-permission-answered-1");
+    fixture.wait("session-permission-answered-2");
+    fixture.wait("session-permission-title-1-Allowed");
+    fixture.wait("session-permission-title-2-Allowed");
+    fixture.emit(
+        3,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "in_progress",
+                "title": "Running tests…",
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Running tests…");
+    fixture.wait("session-permission-title-2-Running tests…");
+    fixture.emit(
+        4,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "completed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "1 passed"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Allowed · 1 passed");
+    fixture.wait("session-permission-title-2-Allowed · 1 passed");
+}
+
+#[gpui::test]
 async fn failed_allowed_permission_title_says_it_failed(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();

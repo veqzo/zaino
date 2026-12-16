@@ -4,9 +4,11 @@ use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, Window, div, px,
 };
-use zaino_protocol::{PermissionDecision, SessionPermissionParams};
+use zaino_protocol::PermissionDecision;
 
-use super::{Tab, ZainoShell, motion_enabled, timeline::Content};
+use super::{
+    PERMISSION_BUTTONS, Tab, ZainoShell, motion_enabled, permission_params, timeline::Content,
+};
 use crate::model::NavRoute;
 use crate::motion::Tween;
 use crate::theme::{colors, layout};
@@ -131,67 +133,51 @@ impl ZainoShell {
                         .truncate()
                         .child(permission.title.clone()),
                 )
-                .child(
-                    div().flex().gap(px(8.0)).children(
-                        [
-                            (
-                                "allow_once",
-                                "Allow once",
-                                "session-island-allow",
-                                PermissionDecision::Allow,
-                            ),
-                            (
-                                "reject_once",
-                                "Deny",
-                                "session-island-deny",
-                                PermissionDecision::Deny,
-                            ),
-                        ]
-                        .into_iter()
-                        .filter_map(|(kind, label, selector, decision)| {
-                            let option = permission
-                                .options
-                                .iter()
-                                .find(|option| option.kind == kind)?;
-                            let params = SessionPermissionParams {
-                                session_id: id.clone(),
-                                request_id: permission.request_id.clone(),
-                                option_id: Some(option.option_id.clone()),
-                                decision,
-                            };
-                            Some(
-                                div()
-                                    .id(selector)
-                                    .debug_selector(move || selector.into())
-                                    .keyboard_control()
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(layout::BUTTON_RADIUS))
-                                    .bg(if decision == PermissionDecision::Allow {
-                                        colors::PRIMARY_BG
+                .child(div().flex().gap(px(8.0)).children(
+                    PERMISSION_BUTTONS.into_iter().filter_map(|button| {
+                        let params = permission_params(
+                            id,
+                            &permission.request_id,
+                            &permission.options,
+                            button,
+                        )?;
+                        let selector = if button.decision == PermissionDecision::Allow {
+                            "session-island-allow"
+                        } else {
+                            "session-island-deny"
+                        };
+                        Some(
+                            div()
+                                .id(selector)
+                                .debug_selector(move || selector.into())
+                                .keyboard_control()
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(layout::BUTTON_RADIUS))
+                                .bg(if button.decision == PermissionDecision::Allow {
+                                    colors::PRIMARY_BG
+                                } else {
+                                    colors::BG_HOVER
+                                }
+                                .to_hsla())
+                                .text_color(
+                                    if button.decision == PermissionDecision::Allow {
+                                        colors::PRIMARY_FG
                                     } else {
-                                        colors::BG_HOVER
+                                        colors::TEXT
                                     }
-                                    .to_hsla())
-                                    .text_color(
-                                        if decision == PermissionDecision::Allow {
-                                            colors::PRIMARY_FG
-                                        } else {
-                                            colors::TEXT
-                                        }
-                                        .to_hsla(),
-                                    )
-                                    .child(label)
-                                    .on_click(cx.listener(move |shell, _, _, cx| {
-                                        if !busy {
-                                            shell.answer_permission(params.clone(), cx);
-                                        }
-                                    })),
-                            )
-                        }),
-                    ),
-                )
+                                    .to_hsla(),
+                                )
+                                .child(button.label)
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    if !busy {
+                                        shell.answer_permission(params.clone(), cx);
+                                    }
+                                })),
+                        )
+                    }),
+                ))
         });
         Some(
             div()

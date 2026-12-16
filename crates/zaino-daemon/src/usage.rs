@@ -1,6 +1,6 @@
 //! Executes Usage limit reads without involving ACP Sessions.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -16,8 +16,8 @@ use zaino_harness::{
     CommandUsageReader, Harness, HttpUsageReader, LimitSignal, UsageReader, UsageWindow,
 };
 use zaino_protocol::{
-    JsonRpcError, JsonRpcNotification, NOTIFY_USAGE_CHANGED, UsageGetResult, UsageSnapshot,
-    UsageStatus, UsageWindowDto,
+    HarnessKind, JsonRpcError, JsonRpcNotification, NOTIFY_USAGE_CHANGED, UsageGetResult,
+    UsageSnapshot, UsageStatus, UsageWindowDto,
 };
 
 use crate::generate::load_secrets;
@@ -29,7 +29,7 @@ const MAX_REPLY_BYTES: usize = 1024 * 1024;
 pub(crate) struct UsageManager {
     paths: DaemonPaths,
     http: Option<reqwest::Client>,
-    snapshots: RwLock<BTreeMap<&'static str, Observation>>,
+    snapshots: RwLock<HashMap<Harness, Observation>>,
     manual_read: Mutex<()>,
     notifications: broadcast::Sender<JsonRpcNotification>,
 }
@@ -72,7 +72,7 @@ impl UsageManager {
                             }
                             UsageReader::Command(_) => record.snapshot.manual_refresh = true,
                         }
-                        (harness.as_str(), record)
+                        (harness, record)
                     })
                     .collect(),
             ),
@@ -86,7 +86,7 @@ impl UsageManager {
                 .read()
                 .await
                 .iter()
-                .map(|(&id, record)| (id.to_owned(), record.snapshot.clone()))
+                .map(|(&harness, record)| (harness.as_str().to_owned(), record.snapshot.clone()))
                 .collect(),
         }
     }
@@ -100,8 +100,7 @@ impl UsageManager {
             let usage = Arc::clone(self);
             let shutdown = shutdown.clone();
             tasks.spawn(async move {
-                let id = harness.as_str();
-                let settings = usage.paths.programs().usage(id);
+                let settings = usage.paths.programs().usage(harness.as_str());
                 let seconds = settings
                     .and_then(|entry| entry.poll_interval_seconds)
                     .map_or(reader.interval_seconds, std::num::NonZeroU64::get)
@@ -110,12 +109,12 @@ impl UsageManager {
                     .and_then(|entry| entry.base_url.as_deref())
                     .unwrap_or(reader.base_url);
                 loop {
-                    let revision = usage.snapshots.read().await[id].revision;
+                    let revision = usage.revision(harness).await;
                     let windows = tokio::select! {
                         () = shutdown.cancelled() => break,
                         windows = usage.read_http(reader, base_url) => windows.unwrap_or_default(),
                     };
-                    usage.publish(id, windows, revision).await;
+                    usage.publish(harness, windows, revision).await;
                     tokio::select! {
                         () = shutdown.cancelled() => break,
                         () = tokio::time::sleep(Duration::from_secs(seconds)) => {}
@@ -126,16 +125,25 @@ impl UsageManager {
         tasks
     }
 
+    async fn revision(&self, harness: Harness) -> u64 {
+        self.snapshots
+            .read()
+            .await
+            .get(&harness)
+            .map_or(0, |record| record.revision)
+    }
+
     pub(crate) async fn refresh(
         &self,
-        id: &str,
+        harness: HarnessKind,
         cancellation: &CancellationToken,
     ) -> Result<UsageGetResult, JsonRpcError> {
-        let Some(UsageReader::Command(reader)) = Harness::ALL
-            .into_iter()
-            .find(|harness| harness.as_str() == id)
-            .map(Harness::usage_reader)
-        else {
+        let Some(harness) = harness_from_id(harness.as_str()) else {
+            return Err(JsonRpcError::domain_error(
+                "manual Usage refresh is unavailable",
+            ));
+        };
+        let UsageReader::Command(reader) = harness.usage_reader() else {
             return Err(JsonRpcError::domain_error(
                 "manual Usage refresh is unavailable",
             ));
@@ -146,7 +154,7 @@ impl UsageManager {
             () = cancellation.cancelled() => return Err(cancelled()),
             lock = self.manual_read.lock() => lock,
         };
-        let revision = self.snapshots.read().await[id].revision;
+        let revision = self.revision(harness).await;
         let windows = self
             .read_command(reader, cancellation)
             .await
@@ -154,7 +162,7 @@ impl UsageManager {
         if cancellation.is_cancelled() {
             return Err(cancelled());
         }
-        self.publish(id, windows, revision).await;
+        self.publish(harness, windows, revision).await;
         Ok(self.get().await)
     }
 
@@ -213,9 +221,9 @@ impl UsageManager {
         result
     }
 
-    pub(crate) async fn observe_limit(&self, id: &str, limit: LimitSignal) {
+    pub(crate) async fn observe_limit(&self, harness: Harness, limit: LimitSignal) {
         let mut snapshots = self.snapshots.write().await;
-        let Some(record) = snapshots.get_mut(id) else {
+        let Some(record) = snapshots.get_mut(&harness) else {
             return;
         };
         if let Some(window) = limit.window {
@@ -227,12 +235,12 @@ impl UsageManager {
         record.snapshot.status = UsageStatus::Limited;
         record.snapshot.observed_at_epoch_ms = observed_at_epoch_ms();
         record.snapshot.resets_at_epoch_seconds = limit.resets_at_epoch_seconds;
-        self.notify(id);
+        self.notify(harness);
     }
 
-    async fn publish(&self, id: &str, windows: Vec<UsageWindow>, revision: u64) {
+    async fn publish(&self, harness: Harness, windows: Vec<UsageWindow>, revision: u64) {
         let mut snapshots = self.snapshots.write().await;
-        let Some(record) = snapshots.get_mut(id) else {
+        let Some(record) = snapshots.get_mut(&harness) else {
             return;
         };
         // A read already in flight cannot overwrite a more recent Session limit hit.
@@ -248,13 +256,13 @@ impl UsageManager {
         record.snapshot.observed_at_epoch_ms = observed_at_epoch_ms();
         record.snapshot.resets_at_epoch_seconds = None;
         record.snapshot.windows = windows.into_iter().map(wire_window).collect();
-        self.notify(id);
+        self.notify(harness);
     }
 
-    fn notify(&self, id: &str) {
+    fn notify(&self, harness: Harness) {
         drop(self.notifications.send(JsonRpcNotification::new(
             NOTIFY_USAGE_CHANGED,
-            serde_json::json!({"harness": id}),
+            serde_json::json!({"harness": harness.as_str()}),
         )));
     }
 
@@ -319,6 +327,12 @@ impl UsageManager {
         let body = serde_json::from_slice(&body).ok()?;
         Some((reader.parse)(&body))
     }
+}
+
+pub(crate) fn harness_from_id(id: &str) -> Option<Harness> {
+    Harness::ALL
+        .into_iter()
+        .find(|harness| harness.as_str() == id)
 }
 
 fn observed_at_epoch_ms() -> Option<u64> {

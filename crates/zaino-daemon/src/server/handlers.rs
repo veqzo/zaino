@@ -182,12 +182,7 @@ async fn handle_usage_refresh(
     cancellation: &CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     let params: zaino_protocol::UsageRefreshParams = parse_required_params(params)?;
-    to_json(
-        &state
-            .usage
-            .refresh(params.harness.as_str(), cancellation)
-            .await?,
-    )
+    to_json(&state.usage.refresh(params.harness, cancellation).await?)
 }
 
 fn parse_required_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, JsonRpcError> {

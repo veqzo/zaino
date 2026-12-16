@@ -110,11 +110,18 @@ impl UsageManager {
                     .unwrap_or(reader.base_url);
                 loop {
                     let revision = usage.revision(harness).await;
-                    let windows = tokio::select! {
+                    let (windows, account) = tokio::select! {
                         () = shutdown.cancelled() => break,
-                        windows = usage.read_http(reader, base_url) => windows.unwrap_or_default(),
+                        result = async {
+                            tokio::join!(
+                                usage.read_http(reader, base_url),
+                                usage.read_account(harness, &shutdown),
+                            )
+                        } => result,
                     };
-                    usage.publish(harness, windows, revision).await;
+                    usage
+                        .publish(harness, windows.unwrap_or_default(), account, revision)
+                        .await;
                     tokio::select! {
                         () = shutdown.cancelled() => break,
                         () = tokio::time::sleep(Duration::from_secs(seconds)) => {}
@@ -155,14 +162,15 @@ impl UsageManager {
             lock = self.manual_read.lock() => lock,
         };
         let revision = self.revision(harness).await;
-        let windows = self
-            .read_command(reader, cancellation)
-            .await
-            .unwrap_or_default();
+        let (windows, account) = tokio::join!(
+            self.read_command(reader, cancellation),
+            self.read_account(harness, cancellation),
+        );
         if cancellation.is_cancelled() {
             return Err(cancelled());
         }
-        self.publish(harness, windows, revision).await;
+        self.publish(harness, windows.unwrap_or_default(), account, revision)
+            .await;
         Ok(self.get().await)
     }
 
@@ -171,12 +179,36 @@ impl UsageManager {
         reader: &CommandUsageReader,
         cancellation: &CancellationToken,
     ) -> Option<Vec<UsageWindow>> {
+        let body = self
+            .run_command_json(reader.program, reader.args, cancellation)
+            .await?;
+        Some((reader.parse)(&body))
+    }
+
+    async fn read_account(
+        &self,
+        harness: Harness,
+        cancellation: &CancellationToken,
+    ) -> Option<String> {
+        let reader = harness.account_reader()?;
+        let body = self
+            .run_command_json(reader.program, reader.args, cancellation)
+            .await?;
+        (reader.parse)(&body)
+    }
+
+    async fn run_command_json(
+        &self,
+        program: &str,
+        args: &[&str],
+        cancellation: &CancellationToken,
+    ) -> Option<serde_json::Value> {
         let mut command = self
             .paths
             .programs()
-            .session_override(Path::new(reader.program))
+            .session_override(Path::new(program))
             .map_or_else(
-                || Command::new(reader.program),
+                || Command::new(program),
                 |program| {
                     let mut command = Command::new(program.command());
                     command.args(program.leading_args());
@@ -190,7 +222,7 @@ impl UsageManager {
         }
         let home = self.paths.home_dir();
         let mut child = command
-            .args(reader.args)
+            .args(args)
             .current_dir(home)
             .env("HOME", home)
             .env("USERPROFILE", home)
@@ -211,8 +243,7 @@ impl UsageManager {
                 if bytes.len() > MAX_REPLY_BYTES || !child.wait().await.ok()?.success() {
                     return None;
                 }
-                let body = serde_json::from_slice(&bytes).ok()?;
-                Some((reader.parse)(&body))
+                serde_json::from_slice(&bytes).ok()
             }) => result.ok().flatten(),
         };
         if result.is_none() {
@@ -238,7 +269,13 @@ impl UsageManager {
         self.notify(harness);
     }
 
-    async fn publish(&self, harness: Harness, windows: Vec<UsageWindow>, revision: u64) {
+    async fn publish(
+        &self,
+        harness: Harness,
+        windows: Vec<UsageWindow>,
+        account: Option<String>,
+        revision: u64,
+    ) {
         let mut snapshots = self.snapshots.write().await;
         let Some(record) = snapshots.get_mut(&harness) else {
             return;
@@ -253,6 +290,7 @@ impl UsageManager {
             UsageStatus::Available
         };
         record.snapshot.status = status;
+        record.snapshot.account = account;
         record.snapshot.observed_at_epoch_ms = observed_at_epoch_ms();
         record.snapshot.resets_at_epoch_seconds = None;
         record.snapshot.windows = windows.into_iter().map(wire_window).collect();

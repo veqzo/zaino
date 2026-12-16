@@ -121,6 +121,11 @@ impl Harness {
         &self.adapter().usage_reader
     }
 
+    /// Supplies the sessionless command that reports the active account, if supported.
+    pub const fn account_reader(self) -> Option<&'static crate::AccountReader> {
+        self.adapter().account_reader.as_ref()
+    }
+
     /// Normalizes a Harness ACP turn error if it reports an account Usage limit.
     pub fn limit_signal(self, code: i64, data: &serde_json::Value) -> Option<crate::LimitSignal> {
         (self.adapter().limit_signal)(code, data)
@@ -317,6 +322,7 @@ pub(crate) struct Adapter {
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
     pub(crate) phase2: Phase2Slots,
     pub(crate) usage_reader: crate::UsageReader,
+    pub(crate) account_reader: Option<crate::AccountReader>,
     pub(crate) limit_signal: crate::usage::ParseLimitSignal,
     pub(crate) normalize_acp_update: fn(&mut serde_json::Value),
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,

@@ -241,3 +241,37 @@ async fn usage_notice_switches_only_on_confirmation_and_offers_switch_back(
         Some("day")
     );
 }
+
+#[gpui::test]
+async fn lineups_usage_table_shows_account_under_harness_name(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let mut usage = fixture(HarnessKind::Claude, 90.0, 40.0, RESET - 100);
+    if let Some(claude) = usage.harnesses.get_mut("claude") {
+        claude.account = Some("synthetic@example.com".into());
+    }
+    usage.harnesses.insert(
+        "agy".into(),
+        UsageSnapshot {
+            status: UsageStatus::Available,
+            manual_refresh: true,
+            ..UsageSnapshot::default()
+        },
+    );
+    client.set_usage(usage);
+    let view = start(app, &rt, &client).await;
+    wait_for(view, &rt, "the 5-hour Usage did not render", |view| {
+        view.debug_bounds("usage-sidebar-claude-90%").is_some()
+    });
+    click(view, "usage-sidebar-claude-90%");
+    wait_for(
+        view,
+        &rt,
+        "the account did not render under Claude",
+        |view| {
+            view.debug_bounds("usage-table-claude-account-synthetic@example.com")
+                .is_some()
+        },
+    );
+    assert!(view.debug_bounds("usage-table-agy-account").is_none());
+}

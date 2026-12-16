@@ -48,6 +48,16 @@ pub struct CommandUsageReader {
     pub parse: fn(&serde_json::Value) -> Vec<UsageWindow>,
 }
 
+/// Sessionless command that reports the active Harness account.
+pub struct AccountReader {
+    /// External program name.
+    pub program: &'static str,
+    /// Fixed arguments placed after any Daemon override arguments.
+    pub args: &'static [&'static str],
+    /// Translates command JSON to an account label, when signed in.
+    pub parse: fn(&serde_json::Value) -> Option<String>,
+}
+
 /// The transport and refresh rule supplied by a Harness adapter.
 pub enum UsageReader {
     /// Read on a timer.

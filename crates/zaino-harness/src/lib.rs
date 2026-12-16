@@ -11,7 +11,9 @@ mod mcp;
 mod plan;
 mod usage;
 
-pub use usage::{CommandUsageReader, HttpUsageReader, LimitSignal, UsageReader, UsageWindow};
+pub use usage::{
+    AccountReader, CommandUsageReader, HttpUsageReader, LimitSignal, UsageReader, UsageWindow,
+};
 
 pub use agy::{AGY_ALWAYS_ON_TOKEN_BUDGET, AGY_ALWAYS_ON_WARN_THRESHOLD, AGY_RULE_MAX_BYTES};
 pub use claude::{ClaudePaths as NativeOverridePaths, ENV_NATIVE_CONFIG_DIR};

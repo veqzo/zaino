@@ -58,6 +58,9 @@ pub struct UsageSnapshot {
     pub default_thresholds: BTreeMap<String, u8>,
     /// Availability of Usage limit data.
     pub status: UsageStatus,
+    /// Account label reported by the Harness, when available.
+    #[serde(default)]
+    pub account: Option<String>,
     /// Time of the last read as Unix milliseconds, absent before the first read.
     pub observed_at_epoch_ms: Option<u64>,
     /// Reset time reported by a Session limit hit, when known.
@@ -71,4 +74,24 @@ pub struct UsageSnapshot {
 pub struct UsageGetResult {
     /// Account observations by Harness.
     pub harnesses: BTreeMap<String, UsageSnapshot>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_snapshot_account_is_additive() {
+        let legacy: UsageSnapshot = serde_json::from_str(
+            r#"{"status":"unknown","observed_at_epoch_ms":null,"resets_at_epoch_seconds":null,"windows":[]}"#,
+        )
+        .expect("deserialize without account");
+        assert_eq!(legacy.account, None);
+
+        let with_account: UsageSnapshot = serde_json::from_str(
+            r#"{"status":"available","account":"user@example.com","observed_at_epoch_ms":null,"resets_at_epoch_seconds":null,"windows":[]}"#,
+        )
+        .expect("deserialize with account");
+        assert_eq!(with_account.account.as_deref(), Some("user@example.com"));
+    }
 }

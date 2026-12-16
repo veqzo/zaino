@@ -162,6 +162,12 @@ pub struct InitializeParams {
 /// Result returned by `initialize`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitializeResult {
+    /// True when paths belong to a container filesystem.
+    #[serde(default)]
+    pub container: bool,
+    /// Container directory prefixes mapped to their host directories.
+    #[serde(default)]
+    pub host_paths: std::collections::BTreeMap<String, String>,
     /// Negotiated integer protocol version.
     pub protocol_version: ProtocolVersion,
     /// Daemon proof of possession, checked before the Client trusts the result.

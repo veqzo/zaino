@@ -419,7 +419,14 @@ fn build_daemon_binary(workspace_root: &Path) -> anyhow::Result<()> {
     let stderr_file = tempfile::NamedTempFile::new()?;
     let mut child = Command::new(cargo_bin)
         .current_dir(workspace_root)
-        .args(["build", "-p", "zaino-daemon", "--bin", "zaino-daemon"])
+        .args([
+            "build",
+            "--locked",
+            "-p",
+            "zaino-daemon",
+            "--bin",
+            "zaino-daemon",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file.reopen()?))

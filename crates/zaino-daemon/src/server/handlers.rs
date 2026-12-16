@@ -60,6 +60,7 @@ use workspace::{handle_workspace_add, handle_workspace_list};
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
+    pub(crate) container_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
     pub(crate) usage: Arc<crate::usage::UsageManager>,
     pub(crate) auth: DaemonAuth,
     pub(crate) paths: DaemonPaths,

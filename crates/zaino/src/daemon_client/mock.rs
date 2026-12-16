@@ -697,6 +697,8 @@ impl DaemonClient for MockDaemonClient {
                 });
             }
             Ok(InitializeResult {
+                container: false,
+                host_paths: std::collections::BTreeMap::new(),
                 protocol_version: ProtocolVersion::CURRENT,
                 daemon_proof: None,
                 daemon_version: "0.1.0-mock".to_owned(),

@@ -5,6 +5,7 @@ mod handlers;
 mod handshake;
 mod watcher;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,6 +46,9 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 /// Errors produced when starting or running the Daemon WebSocket server.
 #[derive(Debug, Error)]
 pub enum ServerError {
+    /// The container path map cannot identify a host directory.
+    #[error("invalid ZAINO_HOST_PATHS: expected comma-separated /container=/host pairs")]
+    InvalidHostPaths,
     /// Failed to parse `ZAINO_BIND` or `--bind` address.
     #[error("invalid bind address `{raw}`: expected `<ip>` or `<ip>:<port>`")]
     InvalidBindAddress {
@@ -180,10 +184,37 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
     start_server_with_read_timeout(config, READ_TIMEOUT).await
 }
 
+fn container_paths() -> Result<Option<BTreeMap<String, String>>, ServerError> {
+    if std::env::var("ZAINO_CONTAINER").as_deref() != Ok("1") {
+        return Ok(None);
+    }
+    let raw = std::env::var_os("ZAINO_HOST_PATHS").unwrap_or_default();
+    let raw = raw.to_str().ok_or(ServerError::InvalidHostPaths)?;
+    let mut paths = BTreeMap::new();
+    if !raw.is_empty() {
+        for pair in raw.split(',') {
+            let (container, host) = pair.split_once('=').ok_or(ServerError::InvalidHostPaths)?;
+            // Docker Desktop can map a Linux directory to a Windows drive.
+            let windows_drive = matches!(host.as_bytes(),
+                [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+            if !container.starts_with('/')
+                || !(host.starts_with('/') || windows_drive)
+                || paths
+                    .insert(container.to_owned(), host.to_owned())
+                    .is_some()
+            {
+                return Err(ServerError::InvalidHostPaths);
+            }
+        }
+    }
+    Ok(Some(paths))
+}
+
 pub(crate) async fn start_server_with_read_timeout(
     config: ServeConfig,
     read_timeout: Duration,
 ) -> Result<ServeHandle, ServerError> {
+    let container_paths = container_paths()?.map(Arc::new);
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|source| ServerError::Bind {
@@ -223,6 +254,7 @@ pub(crate) async fn start_server_with_read_timeout(
     let workspace_jobs = Arc::new(handlers::workspace::WorkspaceJobs::default());
     let mut usage_tasks = usage.start_pollers(&config.shutdown);
     let state = ServerState {
+        container_paths,
         workspace_jobs: Arc::clone(&workspace_jobs),
         auth,
         paths: config.paths.clone(),
@@ -402,12 +434,18 @@ async fn handle_connection(
     ws_config.max_frame_size = Some(MAX_FRAME_SIZE_BYTES);
 
     let expected_port = local_addr.port();
-    let bind_ip = local_addr.ip();
+    // Docker forwards the published loopback port without rewriting HTTP Host.
+    let expected_host =
+        if state.container_paths.is_some() && local_addr.ip() == std::net::Ipv4Addr::UNSPECIFIED {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            local_addr.ip()
+        };
 
     let handshake_fut = accept_hdr_async_with_config(
         stream,
         |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
-            validate_upgrade_request(req, expected_port, bind_ip, &state.auth)?;
+            validate_upgrade_request(req, expected_port, expected_host, &state.auth)?;
             Ok(res)
         },
         Some(ws_config),

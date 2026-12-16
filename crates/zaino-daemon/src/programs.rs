@@ -120,12 +120,9 @@ impl ProgramTable {
         for (key, entry) in settings.programs {
             let program = ExternalProgram::from_settings_key(&key);
             if program.is_none()
-                && !zaino_harness::Harness::ALL.into_iter().any(|harness| {
-                    harness.acp_launch_spec().program == Path::new(&key)
-                        || harness
-                            .account_reader()
-                            .is_some_and(|reader| Path::new(reader.program) == Path::new(&key))
-                })
+                && !zaino_harness::Harness::ALL
+                    .into_iter()
+                    .any(|harness| harness.acp_launch_spec().program == Path::new(&key))
             {
                 return Err(ProgramFileError::UnknownProgram { program: key });
             }

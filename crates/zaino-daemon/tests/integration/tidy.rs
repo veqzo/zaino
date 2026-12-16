@@ -102,16 +102,53 @@ fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
                         "{name}: {kind} may not include workspace member {package}"
                     );
                     assert!(
-                        !(matches!(name, "zaino-config" | "zaino-harness")
-                            && kind == "dependencies"
-                            && package == "tokio"),
-                        "{name}: normal dependencies may not include tokio"
+                        external_dependency_allowed(name, kind, package),
+                        "{name}: {kind} may not include {package}"
                     );
                 }
             }
         }
     }
     Ok(())
+}
+
+fn external_dependency_allowed(name: &str, kind: &str, package: &str) -> bool {
+    match package {
+        "gpui" | "gpui_platform" => name == "zaino",
+        "tokio" | "tokio-util" | "tokio-tungstenite" if kind == "dependencies" => {
+            matches!(name, "zaino" | "zaino-daemon")
+        }
+        _ => true,
+    }
+}
+
+#[test]
+fn desktop_and_runtime_dependencies_stay_at_the_edges() {
+    for package in ["gpui", "gpui_platform"] {
+        assert!(external_dependency_allowed(
+            "zaino",
+            "dependencies",
+            package
+        ));
+        for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            assert!(!external_dependency_allowed("zaino-daemon", kind, package));
+        }
+    }
+    for package in ["tokio", "tokio-util", "tokio-tungstenite"] {
+        assert!(external_dependency_allowed(
+            "zaino-daemon",
+            "dependencies",
+            package
+        ));
+        for name in ["zaino-protocol", "zaino-config", "zaino-harness"] {
+            assert!(!external_dependency_allowed(name, "dependencies", package));
+            assert!(external_dependency_allowed(
+                name,
+                "dev-dependencies",
+                package
+            ));
+        }
+    }
 }
 
 fn check_source(path: &Path, src: &str, violations: &mut Vec<String>) {

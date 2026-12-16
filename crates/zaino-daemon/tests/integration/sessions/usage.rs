@@ -117,7 +117,7 @@ async fn timer_reads_both_windows_and_clears_failed_reads() -> anyhow::Result<()
     Ok(())
 }
 
-fn write_synthetic_token(home: &Path) -> anyhow::Result<()> {
+pub(super) fn write_synthetic_token(home: &Path) -> anyhow::Result<()> {
     let env = home.join("config/.env");
     std::fs::write(&env, format!("CLAUDE_CODE_OAUTH_TOKEN={TOKEN}\n"))?; // secret-scan:allow
     #[cfg(unix)]

@@ -302,12 +302,17 @@ impl AcpClient {
                 };
 
                 if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    let mut params = msg.get("params").cloned().unwrap_or(Value::Null);
                     if let Some(req_id) = msg.get("id").cloned() {
                         if method == "session/request_permission" {
                             drop(in_tx.send(AcpIncoming::PermissionRequest { id: req_id, params }));
                         }
                     } else if method == "session/update" {
+                        if let Some(harness) = harness
+                            && let Some(update) = params.get_mut("update")
+                        {
+                            harness.normalize_acp_update(update);
+                        }
                         drop(in_tx.send(AcpIncoming::Update(params)));
                     }
                     continue;

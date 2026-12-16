@@ -121,6 +121,11 @@ impl Harness {
         (self.adapter().limit_signal)(code, data)
     }
 
+    /// Adds standard Client markers for Harness-specific ACP update metadata.
+    pub fn normalize_acp_update(self, update: &mut serde_json::Value) {
+        (self.adapter().normalize_acp_update)(update);
+    }
+
     /// Returns the ACP subprocess launch specification for this Harness.
     pub fn acp_launch_spec(self) -> AcpLaunchSpec {
         (self.adapter().acp_launch_spec)()
@@ -306,6 +311,7 @@ pub(crate) struct Adapter {
     pub(crate) phase2: Phase2Slots,
     pub(crate) usage_reader: crate::UsageReader,
     pub(crate) limit_signal: crate::usage::ParseLimitSignal,
+    pub(crate) normalize_acp_update: fn(&mut serde_json::Value),
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
     pub(crate) session_login_requires_program: bool,
     pub(crate) session_login_file: fn(&Path) -> Option<PathBuf>,

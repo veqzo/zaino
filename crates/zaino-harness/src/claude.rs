@@ -12,6 +12,7 @@ mod usage;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
 use zaino_config::{HookTool, PolicyMode};
 
 use crate::Harness;
@@ -123,6 +124,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
     usage_reader: crate::UsageReader::Http(usage::READER),
     limit_signal: usage::limit_signal,
+    normalize_acp_update,
     cleanup_boundaries: |_, paths| cleanup_boundaries(paths),
     project_layout: crate::ProjectLayout::Ancestors(crate::AncestorProjectLayout {
         instructions: &["CLAUDE.md", "CLAUDE.local.md"],
@@ -188,5 +190,19 @@ pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
         program: PathBuf::from("claude-agent-acp"),
         args: Vec::new(),
         env: BTreeMap::new(),
+    }
+}
+
+// ACP v1 emits the native tool name in _meta.claudeCode.toolName.
+// https://github.com/agentclientprotocol/claude-agent-acp/blob/37be4f3713172c663ab048485f34e683e117bdc7/src/tool-calls/renderer.ts#L810-L831
+fn normalize_acp_update(update: &mut Value) {
+    if matches!(
+        update["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    ) && matches!(
+        update["_meta"]["claudeCode"]["toolName"].as_str(),
+        Some("Agent" | "Task")
+    ) {
+        update["_meta"]["subagent"] = Value::Bool(true);
     }
 }

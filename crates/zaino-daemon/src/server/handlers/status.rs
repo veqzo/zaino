@@ -52,6 +52,12 @@ pub(super) async fn handle_initialize(
     *initialized = true;
 
     to_json(&InitializeResult {
+        container: state.container_paths.is_some(),
+        host_paths: state
+            .container_paths
+            .as_deref()
+            .cloned()
+            .unwrap_or_default(),
         protocol_version: ProtocolVersion::CURRENT,
         daemon_proof: Some(state.auth.daemon_proof(&nonce)),
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),

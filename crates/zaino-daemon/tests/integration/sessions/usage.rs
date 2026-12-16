@@ -372,3 +372,57 @@ async fn lineup_list_exposes_usage_threshold_and_fallback() -> anyhow::Result<()
     daemon.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn claude_reads_account_without_oauth_token_and_clears_when_logged_out() -> anyhow::Result<()>
+{
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let tmp = usage_home("")?;
+    let program = toml::Value::String(env!("CARGO_BIN_EXE_fake-acp-agent").to_owned());
+    let account_path = tmp.path().join("claude-account.json");
+    std::fs::write(
+        &account_path,
+        r#"{"loggedIn":true,"authMethod":"claude.ai","email":"synthetic@example.com"}"#,
+    )?;
+    let account_arg = toml::Value::String(account_path.to_string_lossy().into());
+    std::fs::write(
+        tmp.path().join("config/daemon.toml"),
+        format!(
+            "[usage.claude]\nbase_url = \"http://{}\"\npoll_interval_seconds = 1\n[programs.claude]\ncommand = {program}\nargs = [\"--forbid-env\", \"CLAUDE_CODE_OAUTH_TOKEN\", \"--account-response\", {account_arg}]\n",
+            http.local_addr()?,
+        ),
+    )?;
+    write_synthetic_token(tmp.path())?;
+    let daemon = SessionTestHarness::start_in(tmp, true).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    accept_usage_request(
+        &http,
+        "200 OK",
+        r#"{"five_hour":{"utilization":12.0},"seven_day":{"utilization":5.0}}"#,
+    )
+    .await?;
+    let usage = wait_for_usage(&mut ws, "claude", |entry| {
+        entry["status"] == "available" && entry["account"] == "synthetic@example.com"
+    })
+    .await?;
+    assert_eq!(usage["account"], "synthetic@example.com");
+    assert!(get_usage(&mut ws, "agy").await?["account"].is_null());
+
+    std::fs::write(&account_path, r#"{"loggedIn":false}"#)?;
+    accept_usage_request(
+        &http,
+        "200 OK",
+        r#"{"five_hour":{"utilization":15.0},"seven_day":{"utilization":6.0}}"#,
+    )
+    .await?;
+    let usage = wait_for_usage(&mut ws, "claude", |entry| {
+        entry["windows"][0]["used_percent"] == 15.0 && entry["account"].is_null()
+    })
+    .await?;
+    assert!(usage["account"].is_null());
+
+    daemon.handle.shutdown().await;
+    Ok(())
+}

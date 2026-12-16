@@ -807,6 +807,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     hook_matcher,
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
     usage_reader: crate::UsageReader::Command(usage::READER),
+    account_reader: None,
     limit_signal: usage::limit_signal,
     normalize_acp_update: |_| {},
     cleanup_boundaries: |home, _| cleanup_boundaries(home),

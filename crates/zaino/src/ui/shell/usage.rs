@@ -138,6 +138,13 @@ impl UsageView {
         self.snapshot(harness).map_or(&[], |entry| &entry.windows)
     }
 
+    fn account(&self, harness: HarnessKind) -> Option<&str> {
+        self.snapshot(harness)
+            .and_then(|entry| entry.account.as_deref())
+            .map(str::trim)
+            .filter(|account| !account.is_empty())
+    }
+
     fn is_limited(&self, harness: HarnessKind) -> bool {
         self.snapshot(harness)
             .is_some_and(|entry| entry.status == UsageStatus::Limited)
@@ -535,6 +542,7 @@ impl ZainoShell {
             .child(div().flex_1().min_w(px(0.0)).child("Weekly window"));
         let rows = HarnessKind::ALL.into_iter().map(|harness| {
             let name = harness_label(harness);
+            let account = usage.account(harness).map(str::to_owned);
             let label = div()
                 .w(px(170.0))
                 .flex_shrink_0()
@@ -542,6 +550,18 @@ impl ZainoShell {
                 .flex_col()
                 .gap(px(4.0))
                 .child(name)
+                .when_some(account, |label, account| {
+                    let selector = format!("usage-table-{}-account-{account}", harness.as_str());
+                    label.child(
+                        div()
+                            .truncate()
+                            .font_family(self.fonts.mono.clone())
+                            .text_size(px(10.5))
+                            .text_color(colors::TEXT_2.to_hsla())
+                            .debug_selector(move || selector.clone())
+                            .child(account),
+                    )
+                })
                 .when(usage.is_limited(harness), |label| {
                     label.child(
                         div()

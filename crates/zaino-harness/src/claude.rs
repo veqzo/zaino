@@ -123,6 +123,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     hook_matcher: |tool| Some(hook_matcher(tool)),
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
     usage_reader: crate::UsageReader::Http(usage::READER),
+    account_reader: Some(usage::ACCOUNT_READER),
     limit_signal: usage::limit_signal,
     normalize_acp_update,
     cleanup_boundaries: |_, paths| cleanup_boundaries(paths),

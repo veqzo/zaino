@@ -12,7 +12,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
-use zaino_harness::AcpLaunchSpec;
+use zaino_harness::{AcpLaunchSpec, Harness, LimitSignal};
 use zaino_protocol::{SessionDto, SessionSelection, SessionSelectionOption};
 
 const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -20,8 +20,14 @@ const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 type PendingResponses = Arc<StdMutex<HashMap<i64, PendingResponse>>>;
 
 struct PendingResponse {
-    reply: oneshot::Sender<Result<Value, (i64, String)>>,
+    reply: oneshot::Sender<Result<Value, RejectedRequest>>,
     selection: Option<SelectionChange>,
+}
+
+struct RejectedRequest {
+    code: i64,
+    message: String,
+    limit: Option<Box<LimitSignal>>,
 }
 
 #[derive(Debug)]
@@ -198,6 +204,8 @@ pub(crate) enum AcpError {
         code: i64,
         /// JSON-RPC error message.
         message: String,
+        /// Normalized account Usage limit information from the Harness, if present.
+        limit: Option<Box<LimitSignal>>,
     },
     /// ACP agent returned an unexpected payload.
     #[error("invalid ACP `{method}` response: {detail}")]
@@ -228,6 +236,7 @@ impl AcpClient {
         spec: &AcpLaunchSpec,
         cwd: &Path,
         secrets: Option<zaino_config::SecretMap>,
+        harness: Option<Harness>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpIncoming>), AcpError> {
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
@@ -326,19 +335,25 @@ impl AcpClient {
                         } else {
                             message
                         };
-                        drop(reply.send(Err((code, message.to_owned()))));
+                        let limit = harness
+                            .and_then(|harness| harness.limit_signal(code, &err_obj["data"]))
+                            .map(Box::new);
+                        drop(reply.send(Err(RejectedRequest {
+                            code,
+                            message: message.to_owned(),
+                            limit,
+                        })));
                     } else {
                         let result = msg.get("result").cloned().unwrap_or(Value::Null);
                         if let Some(mut selection) = selection {
                             if let SelectionUpdate::ConfigOptions(options) = &mut selection.update {
                                 *options = result["configOptions"].clone();
                                 if !options.is_array() {
-                                    drop(
-                                        reply.send(Err((
-                                            -32603,
-                                            "missing ACP configOptions".into(),
-                                        ))),
-                                    );
+                                    drop(reply.send(Err(RejectedRequest {
+                                        code: -32603,
+                                        message: "missing ACP configOptions".into(),
+                                        limit: None,
+                                    })));
                                     continue;
                                 }
                             }
@@ -430,10 +445,15 @@ impl AcpClient {
 
         match response {
             Ok(Ok(val)) => Ok(val),
-            Ok(Err((code, message))) => Err(AcpError::Rpc {
+            Ok(Err(RejectedRequest {
+                code,
+                message,
+                limit,
+            })) => Err(AcpError::Rpc {
                 method,
                 code,
                 message,
+                limit,
             }),
             Err(_) => Err(AcpError::Closed { method }),
         }

@@ -100,6 +100,17 @@ fn config_options(current: &str) -> Value {
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     record_launch()?;
 
+    let args: Vec<_> = std::env::args_os().collect();
+    if let Some(output) = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--usage-response").then_some(&pair[1]))
+    {
+        return fake_usage_command(&args, output);
+    }
+    let turn_error = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--turn-error").then_some(&pair[1]));
+
     let scenario = std::env::args()
         .skip_while(|arg| arg != "--scenario")
         .nth(1)
@@ -255,6 +266,14 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let Some(req_id) = id else {
                     continue;
                 };
+                if let Some(path) = turn_error {
+                    let error: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                    send_json(
+                        &mut stdout,
+                        &json!({"jsonrpc":"2.0", "id":req_id, "error":error}),
+                    )?;
+                    continue;
+                }
 
                 let stop_reason = match scenario.as_str() {
                     "crash" => {
@@ -373,6 +392,20 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
     }
 
+    Ok(ExitCode::SUCCESS)
+}
+
+fn fake_usage_command(
+    args: &[std::ffi::OsString],
+    path: &std::ffi::OsStr,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use std::io::Write as _;
+
+    if !args.ends_with(&["-p", "/usage", "--output-format", "json"].map(std::ffi::OsString::from)) {
+        return Ok(ExitCode::FAILURE);
+    }
+    let payload = std::fs::read(path)?;
+    std::io::stdout().write_all(&payload)?;
     Ok(ExitCode::SUCCESS)
 }
 

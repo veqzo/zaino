@@ -1,0 +1,243 @@
+#![expect(
+    clippy::expect_used,
+    reason = "a missing test runtime, mock response or UI element fails the test"
+)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use tokio::runtime::{Builder, Runtime};
+use zaino_protocol::{
+    HarnessKind, LineupAssignmentDto, LineupDto, LineupListResult, UsageGetResult, UsageSnapshot,
+    UsageStatus, UsageWindowDto,
+};
+
+use zaino::assets::FontFamilies;
+use zaino::daemon_client::{DaemonClient as _, MockDaemonClient};
+use zaino::ui::ZainoShell;
+
+fn runtime() -> Arc<Runtime> {
+    Arc::new(
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime"),
+    )
+}
+
+fn fonts() -> FontFamilies {
+    FontFamilies {
+        ui: ".SystemUIFont".into(),
+        mono: ".SystemUIFont".into(),
+    }
+}
+
+async fn start<'a>(
+    app: &'a mut TestAppContext,
+    rt: &Arc<Runtime>,
+    client: &Arc<MockDaemonClient>,
+) -> &'a mut VisualTestContext {
+    let mut init = client.initialize().await.expect("mock initialize");
+    init.capabilities.usage = true;
+    app.add_window_view(|_, cx| {
+        ZainoShell::new_with_client(rt.clone(), fonts(), client.clone(), init, cx)
+    })
+    .1
+}
+
+fn wait_for(
+    view: &mut VisualTestContext,
+    rt: &Runtime,
+    description: &str,
+    check: impl Fn(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        view.run_until_parked();
+        if check(view) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{description}");
+        rt.block_on(tokio::task::yield_now());
+    }
+}
+
+fn click(view: &mut VisualTestContext, selector: &'static str) {
+    let bounds = view.debug_bounds(selector).expect("usage element");
+    view.simulate_click(bounds.center(), Modifiers::default());
+}
+
+const RESET: u64 = 1_893_553_445;
+
+fn fixture(harness: HarnessKind, five_hour: f64, week: f64, observed: u64) -> UsageGetResult {
+    let windows = [
+        ("five_hour", 18_000, five_hour),
+        ("seven_day", 604_800, week),
+    ]
+    .into_iter()
+    .map(|(id, seconds, value)| UsageWindowDto {
+        id: id.into(),
+        label: id.into(),
+        duration_seconds: Some(seconds),
+        used_percent: Some(value),
+        resets_at_epoch_seconds: Some(RESET),
+    })
+    .collect();
+    UsageGetResult {
+        harnesses: BTreeMap::from([(
+            harness.as_str().into(),
+            UsageSnapshot {
+                status: UsageStatus::Available,
+                manual_refresh: harness == HarnessKind::Agy,
+                observed_at_epoch_ms: Some(observed * 1000),
+                resets_at_epoch_seconds: None,
+                windows,
+                ..UsageSnapshot::default()
+            },
+        )]),
+    }
+}
+
+#[gpui::test]
+async fn unknown_usage_appears_in_sidebar_and_opens_lineups(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let view = start(app, &rt, &client).await;
+    click(view, "usage-sidebar-claude-unknown");
+    assert!(view.debug_bounds("usage-table-claude-5h-unknown").is_some());
+}
+
+#[gpui::test]
+async fn usage_sidebar_can_select_week_and_unpin_a_harness(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    client.set_usage(fixture(HarnessKind::Claude, 90.0, 40.0, RESET - 100));
+    let view = start(app, &rt, &client).await;
+    wait_for(view, &rt, "the 5-hour Usage did not render", |view| {
+        view.debug_bounds("usage-sidebar-claude-90%").is_some()
+    });
+    click(view, "week");
+    assert!(view.debug_bounds("usage-sidebar-claude-40%").is_some());
+    click(view, "usage-pins");
+    click(view, "claude");
+    assert!(view.debug_bounds("usage-sidebar-claude-40%").is_none());
+    assert!(view.debug_bounds("usage-sidebar-agy-unknown").is_some());
+}
+
+#[gpui::test]
+async fn lineups_manual_refresh_displays_agy_windows(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    client.set_usage(UsageGetResult {
+        harnesses: BTreeMap::from([(
+            "agy".into(),
+            UsageSnapshot {
+                manual_refresh: true,
+                ..UsageSnapshot::default()
+            },
+        )]),
+    });
+    client.set_usage_after_refresh(fixture(HarnessKind::Agy, 25.0, 35.0, RESET - 100));
+    let view = start(app, &rt, &client).await;
+    click(view, "nav-lineups");
+    assert!(view.debug_bounds("usage-table-agy-5h-unknown").is_some());
+    wait_for(
+        view,
+        &rt,
+        "the manual Usage refresh did not render",
+        |view| view.debug_bounds("usage-refresh-agy").is_some(),
+    );
+    click(view, "usage-refresh-agy");
+    wait_for(
+        view,
+        &rt,
+        "agy refresh did not display the snapshot",
+        |view| {
+            view.debug_bounds("usage-table-agy-5h-25%").is_some()
+                && view.debug_bounds("usage-table-agy-week-35%").is_some()
+        },
+    );
+}
+
+fn lineup(id: &str, harness: HarnessKind) -> LineupDto {
+    LineupDto {
+        id: id.into(),
+        name: id.into(),
+        description: String::new(),
+        roles: BTreeMap::from([(
+            "Default".into(),
+            LineupAssignmentDto {
+                harness: harness.as_str().into(),
+                model: None,
+            },
+        )]),
+        fallback: None,
+        thresholds: BTreeMap::new(),
+    }
+}
+
+#[gpui::test]
+async fn usage_notice_switches_only_on_confirmation_and_offers_switch_back(
+    app: &mut TestAppContext,
+) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let mut day = lineup("day", HarnessKind::Claude);
+    day.fallback = Some("alternate".into());
+    day.thresholds =
+        BTreeMap::from([("claude".into(), BTreeMap::from([("five_hour".into(), 70)]))]);
+    client.set_lineups(
+        LineupListResult {
+            active_id: Some(day.id.clone()),
+            machine: None,
+            lineups: vec![day, lineup("alternate", HarnessKind::Agy)],
+        },
+        None,
+    );
+    client.set_usage(fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100));
+    let view = start(app, &rt, &client).await;
+    wait_for(view, &rt, "threshold notice did not appear", |view| {
+        view.debug_bounds("usage-switch").is_some()
+    });
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("day")
+    );
+    click(view, "usage-switch");
+    wait_for(view, &rt, "notice did not close after switch", |view| {
+        view.debug_bounds("usage-notice").is_none()
+    });
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("alternate")
+    );
+    client.set_usage(fixture(HarnessKind::Claude, 0.0, 1.0, RESET + 100));
+    wait_for(view, &rt, "switch-back offer did not appear", |view| {
+        view.debug_bounds("usage-switch").is_some()
+    });
+    click(view, "usage-switch");
+    wait_for(view, &rt, "switch-back offer did not close", |view| {
+        view.debug_bounds("usage-notice").is_none()
+    });
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("day")
+    );
+}

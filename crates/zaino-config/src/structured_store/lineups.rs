@@ -28,6 +28,10 @@ pub struct LineupEntry {
     pub name: String,
     /// Optional Lineup description.
     pub description: String,
+    /// Optional fallback Lineup ID used in Usage limit suggestions.
+    pub fallback: Option<String>,
+    /// Usage warning thresholds by Harness and window ID.
+    pub thresholds: BTreeMap<String, BTreeMap<String, u8>>,
     /// Per-Role Harness and model assignments keyed by Role identifier.
     pub roles: BTreeMap<String, LineupRoleAssignment>,
 }
@@ -38,6 +42,9 @@ struct RawLineup {
     name: Option<String>,
     #[serde(default)]
     description: String,
+    fallback: Option<String>,
+    #[serde(default)]
+    thresholds: BTreeMap<String, BTreeMap<String, u8>>,
     #[serde(default)]
     roles: BTreeMap<String, RawLineupRoleAssignment>,
 }
@@ -56,6 +63,18 @@ pub(super) fn parse_lineup_entry(
     raw: &str,
 ) -> Result<LineupEntry, StructuredStoreError> {
     let parsed: RawLineup = toml::from_str(raw)?;
+    if parsed
+        .thresholds
+        .values()
+        .flatten()
+        .any(|(_, &percent)| percent > 100)
+    {
+        return Err(StructuredStoreError::InvalidUsageThreshold);
+    }
+    let fallback = parsed.fallback.as_deref().map(str::trim).map(str::to_owned);
+    if fallback.as_deref() == Some("") {
+        return Err(StructuredStoreError::EmptyLineupField { field: "fallback" });
+    }
     let name = parsed
         .name
         .as_deref()
@@ -103,6 +122,8 @@ pub(super) fn parse_lineup_entry(
         store_path: store_path.to_owned(),
         name,
         description: parsed.description,
+        fallback,
+        thresholds: parsed.thresholds,
         roles,
     })
 }

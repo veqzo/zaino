@@ -520,6 +520,7 @@ fn shared_source_adds_no_harness_names() {
                 | "zaino-harness/src/harness.rs"
                 | "zaino-harness/src/lib.rs"
         ) || relative.starts_with("zaino-harness/src/claude/")
+            || relative.starts_with("zaino-harness/src/agy/")
         {
             continue;
         }

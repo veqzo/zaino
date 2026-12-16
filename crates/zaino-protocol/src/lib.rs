@@ -6,6 +6,7 @@ mod harness_kind;
 mod jsonrpc;
 mod lineup;
 mod methods;
+mod usage;
 
 use serde::{Deserialize, Serialize};
 
@@ -178,6 +179,10 @@ impl Default for ProtocolVersion {
 
 mod worktree;
 
+pub use usage::{
+    METHOD_USAGE_GET, METHOD_USAGE_REFRESH, NOTIFY_USAGE_CHANGED, UsageGetResult,
+    UsageRefreshParams, UsageSnapshot, UsageStatus, UsageWindowDto,
+};
 pub use worktree::{
     METHOD_WORKSPACE_ARCHIVE, METHOD_WORKSPACE_CANCEL_OPERATION, METHOD_WORKSPACE_CREATE_WORKTREE,
     METHOD_WORKSPACE_RUN_SCRIPT, NOTIFY_SCRIPT_OUTPUT, NOTIFY_WORKSPACE_CHANGED, ScriptOutputEvent,

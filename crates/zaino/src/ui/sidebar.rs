@@ -62,7 +62,7 @@ pub(crate) fn render_sidebar<V: 'static>(
     focus: &SidebarFocus,
     daemon_connected: bool,
     pulse: &Entity<SyncPulseRing>,
-    (new_session, workspace_rows): (Option<AnyElement>, Div),
+    (new_session, workspace_rows, usage): (Option<AnyElement>, Div, Option<Div>),
     cx: &mut Context<V>,
     on_activate: impl Fn(&mut V, SidebarItem, &mut Window, &mut Context<V>) + Copy + 'static,
 ) -> Div {
@@ -176,6 +176,7 @@ pub(crate) fn render_sidebar<V: 'static>(
         .child(packages_row)
         .child(lineups_row)
         .child(workspace_rows)
+        .children(usage)
         .child(sync_row)
         .child(settings_row)
 }

@@ -26,6 +26,7 @@ use zaino_protocol::{
     SyncRunResult, SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams,
     WorkspaceAddResult, WorkspaceListResult,
 };
+use zaino_protocol::{UsageGetResult, UsageRefreshParams};
 
 use zaino_protocol::{LineupActivateParams, LineupListResult};
 
@@ -48,6 +49,8 @@ pub enum DaemonNotification {
     PackagesChanged(PackagesChangedNotification),
     /// A Daemon committed an active Lineup change.
     LineupChanged,
+    /// A Daemon updated its account Usage limits.
+    UsageChanged,
     /// A Session produced a live sequenced event (`session.event`).
     SessionEvent(SessionEventEnvelope),
     /// The WebSocket transport closed; the Client must enter the offline state.
@@ -247,6 +250,12 @@ pub trait DaemonClient: Send + Sync {
 
     /// Activates a Lineup on this Daemon.
     fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult>;
+
+    /// Gets the Daemon's most recent account Usage observations.
+    fn usage_get(&self) -> ClientFuture<'_, UsageGetResult>;
+
+    /// Requests a manual Usage refresh.
+    fn usage_refresh(&self, params: UsageRefreshParams) -> ClientFuture<'_, UsageGetResult>;
 
     /// Lists registered Workspaces via `workspace.list`.
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult>;

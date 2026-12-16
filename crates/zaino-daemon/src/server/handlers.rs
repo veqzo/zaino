@@ -60,6 +60,7 @@ use workspace::{handle_workspace_add, handle_workspace_list};
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
+    pub(crate) usage: Arc<crate::usage::UsageManager>,
     pub(crate) auth: DaemonAuth,
     pub(crate) paths: DaemonPaths,
     pub(crate) env_role: Option<String>,
@@ -142,6 +143,13 @@ pub(crate) async fn dispatch_request(
         METHOD_WORKSPACE_LIST => handle_workspace_list(state, req.params).await,
         METHOD_LINEUP_LIST => lineup::list(state, req.params).await,
         METHOD_LINEUP_ACTIVATE => lineup::activate(state, req.params).await,
+        zaino_protocol::METHOD_USAGE_GET => match reject_unexpected_params(req.params) {
+            Ok(()) => to_json(&state.usage.get().await),
+            Err(error) => Err(error),
+        },
+        zaino_protocol::METHOD_USAGE_REFRESH => {
+            handle_usage_refresh(state, req.params, &cancellation).await
+        }
         METHOD_SESSION_CREATE => handle_session_create(state, req.params).await,
         METHOD_SESSION_LIST => handle_session_list(state, req.params).await,
         METHOD_SESSION_GET => handle_session_get(state, req.params).await,
@@ -166,6 +174,20 @@ pub(crate) async fn dispatch_request(
 fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, JsonRpcError> {
     let val = params.unwrap_or(Value::Object(serde_json::Map::new()));
     serde_json::from_value(val).map_err(|err| JsonRpcError::invalid_params(err.to_string()))
+}
+
+async fn handle_usage_refresh(
+    state: &ServerState,
+    params: Option<Value>,
+    cancellation: &CancellationToken,
+) -> Result<Value, JsonRpcError> {
+    let params: zaino_protocol::UsageRefreshParams = parse_required_params(params)?;
+    to_json(
+        &state
+            .usage
+            .refresh(params.harness.as_str(), cancellation)
+            .await?,
+    )
 }
 
 fn parse_required_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, JsonRpcError> {

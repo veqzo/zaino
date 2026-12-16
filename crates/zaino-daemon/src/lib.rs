@@ -15,6 +15,7 @@ mod server;
 mod session;
 mod status;
 mod sync;
+mod usage;
 mod workspace;
 
 use zaino_harness::Harness;

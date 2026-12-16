@@ -1,5 +1,6 @@
 mod guards;
 mod lineups;
+mod usage;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -654,7 +655,10 @@ async fn claude_session_uses_private_role_config_and_removes_it_on_archive() -> 
     )?;
     let record_path = root.join("launch.json");
     let local_settings = root.join("config/daemon.toml");
-    let mut settings: toml::Value = toml::from_str(&std::fs::read_to_string(&local_settings)?)?;
+    let mut settings: toml::Value = toml::from_str(&format!(
+        "{}\n[usage.claude]\nbase_url = 'http://127.0.0.1:0'\n",
+        std::fs::read_to_string(&local_settings)?
+    ))?;
     let programs = toml::from_str(&format!(
         "[claude-agent-acp]\ncommand = {}\nargs = ['--record-launch', {}]\n",
         json!(env!("CARGO_BIN_EXE_fake-acp-agent")),

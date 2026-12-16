@@ -110,6 +110,7 @@ mod tests {
                 store_sync: true,
                 sessions: false,
                 lineups: false,
+                usage: false,
                 supported_harnesses: Vec::new(),
             },
         });

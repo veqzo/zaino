@@ -65,7 +65,7 @@ async fn lineup_switch_preserves_running_sessions_and_applies_to_new_sessions() 
     std::fs::write(
         settings,
         format!(
-            "{existing}\n[programs.claude-agent-acp]\ncommand = {program}\nargs = [\"--scenario\", \"config_options\"]\n"
+            "{existing}\n[programs.claude-agent-acp]\ncommand = {program}\nargs = [\"--scenario\", \"config_options\"]\n[usage.claude]\nbase_url = 'http://127.0.0.1:0'\n"
         ),
     )?;
     std::fs::write(

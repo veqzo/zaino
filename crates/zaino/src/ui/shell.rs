@@ -3,6 +3,7 @@
 mod lineups;
 mod packages;
 mod quit;
+mod usage;
 mod workspaces;
 
 use crate::ui::KeyboardControl as _;
@@ -48,6 +49,7 @@ pub struct ZainoShell {
     state: ShellState,
     workspace_shell: workspaces::WorkspaceShell,
     lineups: lineups::Lineups,
+    usage: usage::UsageView,
     connection: ConnectionState,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
@@ -137,6 +139,7 @@ impl ZainoShell {
             },
             workspace_shell: workspaces::WorkspaceShell::default(),
             lineups: lineups::Lineups::default(),
+            usage: usage::UsageView::default(),
             connection: ConnectionState::Connecting,
             client: None,
             managed_daemon: None,
@@ -231,6 +234,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
     ) {
         let sessions_supported = init.capabilities.sessions;
+        self.usage.set_supported(init.capabilities.usage);
         let lineup_daemons = if init.capabilities.lineups {
             vec![(
                 init.machine
@@ -251,6 +255,7 @@ impl ZainoShell {
             .update(cx, |view, cx| view.attach_client(&client, cx));
         self.load_sync_status(cx);
         self.listen_for_daemon_notifications(cx);
+        self.load_usage(None, cx);
         if sessions_supported && !self.quitting {
             self.watch_workspaces(Arc::clone(&client), cx);
         } else if self.state.route == NavRoute::Workspace {
@@ -259,7 +264,7 @@ impl ZainoShell {
         if self.state.route == NavRoute::SkillPackages {
             self.reload_skill_packages(cx);
         }
-        if self.state.route == NavRoute::Lineups {
+        if self.state.route == NavRoute::Lineups || self.usage.supported {
             self.update_lineups(None, cx);
         }
         // `connect` takes ownership, so this consumes the last reference.
@@ -296,6 +301,7 @@ impl ZainoShell {
                             if was_connected && shell.connection.is_offline() {
                                 shell.client = None;
                                 shell.lineups.set_daemons(Vec::new());
+                                shell.usage.set_supported(false);
                                 shell.workspace_shell.watch = None;
                                 if shell.restart_pending {
                                     shell.restart_pending = false;
@@ -305,7 +311,12 @@ impl ZainoShell {
                                 }
                             }
                             if shell.connection.is_connected()
-                                && shell.state.route == NavRoute::Lineups
+                                && matches!(notification, DaemonNotification::UsageChanged)
+                            {
+                                shell.load_usage(None, cx);
+                            }
+                            if shell.connection.is_connected()
+                                && (shell.state.route == NavRoute::Lineups || shell.usage.supported)
                             {
                                 match &notification {
                                     DaemonNotification::LineupChanged => {
@@ -330,6 +341,7 @@ impl ZainoShell {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "daemon notification receiver lagged");
+                        drop(this.update(cx, |shell, cx| shell.load_usage(None, cx)));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -670,6 +682,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> gpui::Div {
+        let usage_notice = self.render_usage_notice(cx);
         let content = match &self.connection {
             ConnectionState::Connecting | ConnectionState::Retrying => div()
                 .size_full()
@@ -757,6 +770,7 @@ impl ZainoShell {
                     .when(self.connection.is_connected(), |panel| {
                         panel.child(self.render_tabs(window, cx, now))
                     })
+                    .children(usage_notice)
                     .child(div().flex_1().min_h(px(0.0)).child(content)),
             )
     }
@@ -909,13 +923,14 @@ impl Render for ZainoShell {
             view.set_editor_template(editor_template.clone());
         });
 
-        let workspace_rows = self.render_workspace_rows(cx);
+        let (new_session, workspace_rows) = self.render_workspace_rows(cx);
+        let usage_sidebar = self.render_usage_sidebar(window, cx, now);
         let sidebar = render_sidebar(
             &self.state,
             &self.sidebar_focus,
             self.connection.is_connected(),
             &self.sync_pulse,
-            workspace_rows,
+            (new_session, workspace_rows, usage_sidebar),
             cx,
             Self::activate_sidebar,
         );

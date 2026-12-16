@@ -111,6 +111,16 @@ impl Harness {
         self.adapter().phase2
     }
 
+    /// Supplies the sessionless Usage limit reader and its refresh rule.
+    pub const fn usage_reader(self) -> &'static crate::UsageReader {
+        &self.adapter().usage_reader
+    }
+
+    /// Normalizes a Harness ACP turn error if it reports an account Usage limit.
+    pub fn limit_signal(self, code: i64, data: &serde_json::Value) -> Option<crate::LimitSignal> {
+        (self.adapter().limit_signal)(code, data)
+    }
+
     /// Returns the ACP subprocess launch specification for this Harness.
     pub fn acp_launch_spec(self) -> AcpLaunchSpec {
         (self.adapter().acp_launch_spec)()
@@ -256,18 +266,12 @@ pub struct NotSupportedYet;
 /// Phase 2 adapter slots that are pending implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Phase2Slots {
-    /// Sessionless usage reader and refresh rule.
-    pub usage_reader: NotSupportedYet,
-    /// Interpretation of a native limit signal.
-    pub limit_signal: NotSupportedYet,
     /// Native Session permission policies and hooks.
     pub guards: NotSupportedYet,
 }
 
 impl Phase2Slots {
     pub(crate) const NOT_SUPPORTED_YET: Self = Self {
-        usage_reader: NotSupportedYet,
-        limit_signal: NotSupportedYet,
         guards: NotSupportedYet,
     };
 }
@@ -300,6 +304,8 @@ pub(crate) struct Adapter {
     pub(crate) hook_matcher: fn(HookTool) -> Option<&'static str>,
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
     pub(crate) phase2: Phase2Slots,
+    pub(crate) usage_reader: crate::UsageReader,
+    pub(crate) limit_signal: crate::usage::ParseLimitSignal,
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
     pub(crate) session_login_requires_program: bool,
     pub(crate) session_login_file: fn(&Path) -> Option<PathBuf>,

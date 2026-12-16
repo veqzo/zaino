@@ -14,7 +14,7 @@ use crate::{
 
 use super::{ClaudePaths, ENV_NATIVE_CONFIG_DIR, ROOT_INSTRUCTION_NAME, acp_launch_spec};
 
-const LOGIN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+pub(super) const LOGIN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const SESSION_SETTINGS: &str = "session-settings.json";
 
 pub(super) const CONFIG_SLOT: SessionConfigSlot = SessionConfigSlot {

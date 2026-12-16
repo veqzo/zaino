@@ -68,6 +68,9 @@ _Avoid_: Ticket and Step progress
 The files that shape how a **Harness** behaves: skills, rules files (CLAUDE.md, AGENTS.md, GEMINI.md), MCP server configs and command permission policies.
 _Avoid_: coding configs, settings, dotfiles
 
+**Guard**:
+A permission policy or hook from the **Store** that checks or blocks a **Harness** action. Define it once and apply it in each **Session** in the native form for its **Harness**.
+
 **Skill package**:
 A set of skills installed from a git repository. Local patches and license notices stay in place when the package is updated.
 _Avoid_: plugin, bundle, skill pack

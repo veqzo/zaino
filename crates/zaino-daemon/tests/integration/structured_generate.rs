@@ -16,7 +16,7 @@ mod links;
 pub(super) mod permissions;
 mod targets;
 
-fn daemon_cmd(tmp: &TempDir) -> Command {
+pub(super) fn daemon_cmd(tmp: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
     cmd.env_remove(ENV_HOME)
         .env_remove(ENV_STORE_DIR)

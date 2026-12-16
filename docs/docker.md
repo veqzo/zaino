@@ -46,7 +46,9 @@ logins and Session history.
 
 ## Connections and host paths
 
-Compose publishes only `127.0.0.1:7432`. Inside the container,
+Compose publishes only `127.0.0.1:7432`. Keep the host port at 7432.
+The Daemon rejects WebSocket upgrades if the port in the `Host` header
+differs from its listening port. Inside the container,
 `ZAINO_BIND=0.0.0.0:7432` requires the explicit `--allow-remote-bind`
 in the image command. Each WebSocket upgrade still needs proof of the
 current token. The Daemon creates `/var/lib/zaino/auth-token` at startup.

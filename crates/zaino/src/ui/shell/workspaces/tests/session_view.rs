@@ -4,6 +4,61 @@ use zaino_protocol::{
     PermissionOptionDto, SessionEventEnvelope, SessionEventKind, SessionGetParams,
 };
 
+#[gpui::test]
+async fn diff_drawer_opens_one_virtualized_tab_and_returns_to_session(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: "src/lib.rs".into(),
+            old_path: None,
+            status: zaino_protocol::DiffStatus::Modified,
+            added: Some(10000),
+            removed: Some(1),
+        },
+        patch: format!("@@ -1 +1,10000 @@\n-before\n{}", "+after\n".repeat(10000)),
+        sizes: None,
+    });
+    fixture.open_session();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    assert!(fixture.view.debug_bounds("diff-editor").is_some());
+    assert!(fixture.view.debug_bounds("diff-line-9999").is_none());
+    assert!(fixture.view.debug_bounds("session-send").is_none());
+    fixture.click("diff-file-0");
+    assert!(fixture.view.debug_bounds("tab-label-2").is_none());
+    fixture.click("panel-toggle");
+    assert!(fixture.view.debug_bounds("diff-file-0").is_none());
+    fixture.click("panel-toggle");
+    fixture.wait("diff-file-0");
+    fixture.click("close-tab-1");
+    fixture.wait("session-send");
+    assert!(fixture.view.debug_bounds("tab-label-1").is_none());
+}
+
+#[gpui::test]
+async fn diff_drawer_deleted_file_disables_editor(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: "gone.rs".into(),
+            old_path: None,
+            status: zaino_protocol::DiffStatus::Deleted,
+            added: Some(0),
+            removed: Some(1),
+        },
+        patch: "@@ -1 +0,0 @@\n-removed\n".into(),
+        sizes: None,
+    });
+    fixture.open_session();
+    fixture.click("panel-toggle");
+    fixture.click("diff-panel");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    assert!(fixture.view.debug_bounds("diff-editor-disabled").is_some());
+    assert!(fixture.view.debug_bounds("diff-editor").is_none());
+}
+
 struct Fixture<'a> {
     runtime: Arc<tokio::runtime::Runtime>,
     client: Arc<MockDaemonClient>,

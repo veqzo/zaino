@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::sync::{broadcast, oneshot};
 use zaino_protocol::{
@@ -112,6 +112,7 @@ pub struct MockDaemonClient {
     session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
     lineups: Mutex<LineupListResult>,
     lineup_refusal: Mutex<Option<String>>,
+    fail_usage: AtomicBool,
     usage: Mutex<UsageGetResult>,
     usage_after_refresh: Mutex<UsageGetResult>,
     sync_run_calls: AtomicUsize,
@@ -246,6 +247,7 @@ impl MockDaemonClient {
             session_events: Mutex::new(Vec::new()),
             lineups: Mutex::new(LineupListResult::default()),
             lineup_refusal: Mutex::new(None),
+            fail_usage: AtomicBool::new(false),
             usage: Mutex::new(UsageGetResult::default()),
             usage_after_refresh: Mutex::new(UsageGetResult::default()),
             shutdown_calls: AtomicUsize::new(0),
@@ -465,6 +467,11 @@ impl MockDaemonClient {
         self.emit_notification(DaemonNotification::UsageChanged);
     }
 
+    /// Makes both Usage RPCs fail until the flag is cleared.
+    pub fn set_usage_failure(&self, fail: bool) {
+        self.fail_usage.store(fail, Ordering::SeqCst);
+    }
+
     /// Sets the result returned by the mock Usage refresh.
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_usage_after_refresh(&self, usage: UsageGetResult) {
@@ -631,6 +638,15 @@ fn selection_not_advertised(kind: &str) -> DaemonClientError {
 }
 
 impl MockDaemonClient {
+    fn check_usage_failure(&self) -> MockResponse<()> {
+        if self.fail_usage.load(Ordering::SeqCst) {
+            return Err(DaemonClientError::Transport {
+                detail: "mock Usage request failed".into(),
+            });
+        }
+        Ok(())
+    }
+
     fn select_session_choice(
         &self,
         session_id: &str,
@@ -1113,12 +1129,16 @@ impl DaemonClient for MockDaemonClient {
 
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     fn usage_get(&self) -> ClientFuture<'_, UsageGetResult> {
-        Box::pin(async move { Ok(self.usage.lock().expect("mock lock").clone()) })
+        Box::pin(async move {
+            self.check_usage_failure()?;
+            Ok(self.usage.lock().expect("mock lock").clone())
+        })
     }
 
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     fn usage_refresh(&self, params: UsageRefreshParams) -> ClientFuture<'_, UsageGetResult> {
         Box::pin(async move {
+            self.check_usage_failure()?;
             let mut observed = self.usage.lock().expect("mock lock");
             let after = self.usage_after_refresh.lock().expect("mock lock");
             let id = params.harness.as_str();

@@ -267,7 +267,9 @@ impl ZainoShell {
                         RefreshState::Failed
                     };
                 }
-                usage.observed = response.unwrap_or_default();
+                if let Some(observed) = response {
+                    usage.observed = observed;
+                }
                 if std::mem::take(&mut usage.pending) {
                     shell.load_usage(None, cx);
                 }
@@ -714,4 +716,92 @@ fn tick_bar(harness: HarnessKind, period: Period, window: Option<&UsageWindowDto
                         .child(percent_label(value, "—")),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::FontFamilies;
+    use crate::daemon_client::{DaemonClient as _, MockDaemonClient};
+    use gpui::{AppContext as _, TestAppContext};
+    use std::sync::Arc;
+
+    #[gpui::test]
+    async fn failed_usage_get_keeps_last_observation(app: &mut TestAppContext) {
+        assert_failed_usage_keeps_last_observation(app, None).await;
+    }
+
+    #[gpui::test]
+    async fn failed_usage_refresh_keeps_last_observation(app: &mut TestAppContext) {
+        assert_failed_usage_keeps_last_observation(app, Some(HarnessKind::DEFAULT)).await;
+    }
+
+    async fn assert_failed_usage_keeps_last_observation(
+        app: &mut TestAppContext,
+        refresh: Option<HarnessKind>,
+    ) {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let client = Arc::new(MockDaemonClient::new());
+        let harness = HarnessKind::DEFAULT;
+        let observed_at = Some(1_893_553_445_000);
+        client.set_usage(UsageGetResult {
+            harnesses: [(
+                harness.as_str().into(),
+                zaino_protocol::UsageSnapshot {
+                    observed_at_epoch_ms: observed_at,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        });
+        let mut init = client.initialize().await.unwrap();
+        init.capabilities.usage = true;
+        let shell = app.new(|cx| {
+            ZainoShell::new_with_client(
+                runtime.clone(),
+                FontFamilies {
+                    ui: ".SystemUIFont".into(),
+                    mono: ".SystemUIFont".into(),
+                },
+                client.clone(),
+                init,
+                cx,
+            )
+        });
+        // Complete the startup request before injecting an RPC failure.
+        runtime.block_on(tokio::task::yield_now());
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(shell.read(cx).usage.task.is_none());
+            assert_eq!(
+                shell.read(cx).usage.observed.harnesses[harness.as_str()].observed_at_epoch_ms,
+                observed_at
+            );
+        });
+        client.set_usage_failure(true);
+        shell.update(app, |shell, cx| shell.load_usage(refresh, cx));
+        runtime.block_on(tokio::task::yield_now());
+        app.run_until_parked();
+        app.update(|cx| {
+            let usage = &shell.read(cx).usage;
+            assert!(usage.task.is_none());
+            assert_eq!(
+                usage
+                    .observed
+                    .harnesses
+                    .get(harness.as_str())
+                    .and_then(|entry| entry.observed_at_epoch_ms),
+                observed_at,
+                "lost the previous observation after a failed Usage request"
+            );
+            if refresh.is_some() {
+                assert!(usage.refresh == RefreshState::Failed);
+            }
+        });
+    }
 }

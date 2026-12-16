@@ -287,6 +287,17 @@ pub struct GenerationPlan {
     pub errored_json_sections: BTreeMap<PathBuf, BTreeSet<String>>,
     /// Standalone JSON targets with per-entry carryover instructions on missing `${VAR}`.
     pub standalone_json_carryovers: Vec<StandaloneJsonCarryover>,
+    /// Store policy file names applied during planning, if any.
+    pub applied_policies: Vec<String>,
+}
+
+pub(crate) fn policy_file_name(policy: &zaino_config::ResolvedPolicy) -> Option<String> {
+    policy
+        .store_path
+        .as_deref()
+        .and_then(|path| Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
 }
 
 /// Errors returned while planning native Harness generation.

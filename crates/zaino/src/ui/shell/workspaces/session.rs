@@ -689,6 +689,22 @@ impl ZainoShell {
                 card.child(marked("permission-expired", seq).child("Permission expired"))
             }
         };
+        if !row.policy_files.is_empty() {
+            let policy_label = row
+                .policy_files
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>()
+                .join(", ");
+            card = card.child(
+                div()
+                    .debug_selector(move || format!("session-permission-policy-{seq}"))
+                    .text_size(px(12.0))
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .font_family(self.fonts.mono.clone())
+                    .child(policy_label),
+            );
+        }
         card = card.child(
             div()
                 .p(px(8.0))

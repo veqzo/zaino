@@ -82,6 +82,9 @@ pub(super) fn plan_settings_json(
                 settings.any_substituted |= sub;
                 settings.sources.extend(policy_sources);
                 settings.sections.insert("permissions".to_owned(), perm_val);
+                if let Some(file_name) = crate::plan::policy_file_name(&policy) {
+                    plan.applied_policies.push(file_name);
+                }
             }
             Err(err) => {
                 plan.entry_errors.push(err);

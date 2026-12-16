@@ -1069,6 +1069,9 @@ pub enum SessionEventKind {
         tool_call_id: Option<String>,
         /// Human-readable description of the requested action.
         title: String,
+        /// Store policy file names applied to this Session by the Daemon, if any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        policy_files: Vec<String>,
         /// Available decision options.
         options: Vec<PermissionOptionDto>,
     },

@@ -160,3 +160,134 @@ fn private_dir(home: &std::path::Path, reply: &Value) -> anyhow::Result<std::pat
         .context("Session ID")?;
     Ok(home.join("data/sessions").join(id).join("config"))
 }
+
+#[tokio::test]
+async fn permission_request_carries_applied_policy_file_names() -> anyhow::Result<()> {
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, params) = agy_fixture(program).await?;
+    drop(ws);
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    std::fs::write(
+        &settings,
+        existing.replace(
+            "[\"--record-launch\", \"launch-record.json\"]",
+            "[\"--scenario\", \"permission_allow_deny\"]",
+        ),
+    )?;
+    std::fs::write(
+        home.join(".zaino/policies/review.toml"),
+        "mode = 'accept_edits'\n",
+    )?;
+    std::fs::write(
+        home.join(".zaino/settings.toml"),
+        "default_policy = 'review'\n",
+    )?;
+
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+
+    // 1. Session with a Store policy file applied carries `review.toml`.
+    let created = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+    assert!(created["error"].is_null(), "{created}");
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .context("session id")?
+        .to_owned();
+
+    let prompt = send_rpc(
+        &mut ws,
+        3,
+        zaino_protocol::METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": session_id, "text": "check" })),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+
+    let (perm_event, _) = super::wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    assert_eq!(perm_event["event"]["policy_files"], json!(["review.toml"]));
+    let request_id = perm_event["event"]["request_id"]
+        .as_str()
+        .context("request_id")?
+        .to_owned();
+    let allow = send_rpc(
+        &mut ws,
+        4,
+        zaino_protocol::METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": session_id,
+            "request_id": request_id,
+            "decision": "allow"
+        })),
+    )
+    .await?;
+    assert!(allow["error"].is_null(), "{allow}");
+
+    // 2. After restart, persisted session.events replay still carries `review.toml`.
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 5).await?;
+    let events_reply = send_rpc(
+        &mut ws,
+        6,
+        zaino_protocol::METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": session_id })),
+    )
+    .await?;
+    let replayed = events_reply["result"]["events"]
+        .as_array()
+        .context("events array")?
+        .iter()
+        .find(|ev| ev["event"]["kind"] == "permission_requested")
+        .context("replayed permission_requested")?;
+    assert_eq!(replayed["event"]["policy_files"], json!(["review.toml"]));
+
+    // 3. Session with built-in default (no Store policy file) omits `policy_files`.
+    std::fs::write(harness.tmp.path().join(".zaino/settings.toml"), "")?;
+    let created_builtin = send_rpc(&mut ws, 7, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created_builtin["error"].is_null(), "{created_builtin}");
+    let builtin_id = created_builtin["result"]["session"]["id"]
+        .as_str()
+        .context("builtin session id")?
+        .to_owned();
+    let prompt_builtin = send_rpc(
+        &mut ws,
+        8,
+        zaino_protocol::METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": builtin_id, "text": "check" })),
+    )
+    .await?;
+    assert!(prompt_builtin["error"].is_null(), "{prompt_builtin}");
+    let (builtin_perm, _) = super::wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == builtin_id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    assert!(
+        builtin_perm["event"]["policy_files"].is_null(),
+        "expected no policy_files when built-in default applied: {builtin_perm}"
+    );
+    let builtin_req_id = builtin_perm["event"]["request_id"]
+        .as_str()
+        .context("builtin request_id")?
+        .to_owned();
+    let _ = send_rpc(
+        &mut ws,
+        9,
+        zaino_protocol::METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": builtin_id,
+            "request_id": builtin_req_id,
+            "decision": "deny"
+        })),
+    )
+    .await?;
+
+    harness.handle.shutdown().await;
+    Ok(())
+}

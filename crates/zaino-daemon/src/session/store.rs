@@ -14,6 +14,8 @@ pub(crate) struct PersistedSessionMeta {
     pub(crate) cwd: PathBuf,
     pub(crate) agent_session_id: Option<String>,
     pub(crate) supports_load_session: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) applied_policies: Vec<String>,
 }
 
 /// Manages Session directories, `meta.json`, and `events.jsonl` in the Daemon data directory.

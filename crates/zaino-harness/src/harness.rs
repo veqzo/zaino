@@ -205,6 +205,8 @@ pub struct SessionConfigFiles {
     pub credential_links: Vec<CredentialLink>,
     /// Content-addressed hook scripts shared with Machine generation.
     pub hook_scripts: Option<crate::HookScriptSnapshot>,
+    /// Store policy file names applied to this Session, if any.
+    pub applied_policies: Vec<String>,
 }
 
 /// A credential link to install without copying or changing the native login file.

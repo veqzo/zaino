@@ -37,6 +37,23 @@ struct TabSet {
 }
 
 impl TabSet {
+    fn remove_missing_sessions(&mut self, sessions: &BTreeMap<String, SessionDto>) {
+        // Drop the active tab last so fallback only considers tabs that will survive.
+        let mut closed: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.session_id()
+                    .is_some_and(|id| !sessions.contains_key(id))
+            })
+            .cloned()
+            .collect();
+        closed.sort_by_key(|tab| Some(tab) == self.active.as_ref());
+        for tab in closed {
+            self.close(&tab);
+        }
+    }
+
     fn close(&mut self, tab: &Tab) -> bool {
         let Some(index) = self.tabs.iter().position(|item| item == tab) else {
             return false;
@@ -134,20 +151,7 @@ impl Workspaces {
             if !workspaces.iter().any(|ws| &ws.id == id) {
                 return false;
             }
-            // Drop the active tab last so fallback only considers tabs that will survive.
-            let mut closed: Vec<_> = set
-                .tabs
-                .iter()
-                .filter(|tab| {
-                    tab.session_id()
-                        .is_some_and(|id| !sessions.contains_key(id))
-                })
-                .cloned()
-                .collect();
-            closed.sort_by_key(|tab| Some(tab) == set.active.as_ref());
-            for tab in closed {
-                set.close(&tab);
-            }
+            set.remove_missing_sessions(sessions);
             if !set
                 .active
                 .as_ref()
@@ -195,6 +199,13 @@ impl Workspaces {
             && current.latest_seq <= session.latest_seq
         {
             *current = session;
+        }
+    }
+
+    pub(crate) fn remove_archived_session(&mut self, id: &str) {
+        self.snapshot.sessions.remove(id);
+        for set in self.layout.sets.values_mut() {
+            set.remove_missing_sessions(&self.snapshot.sessions);
         }
     }
 

@@ -272,10 +272,27 @@ impl ZainoShell {
             return;
         };
         let mut notifications = client.subscribe_notifications();
+        let executor = cx.background_executor().clone();
 
         cx.spawn(async move |this, cx| {
             loop {
                 match notifications.recv().await {
+                    Ok(DaemonNotification::SessionEvent(event)) => {
+                        let event = Self::prepare_session_event(event, &executor).await;
+                        let updated = this.update(cx, |shell, cx| {
+                            if shell
+                                .client
+                                .as_ref()
+                                .is_some_and(|current| Arc::ptr_eq(current, &client))
+                            {
+                                shell.session_event(event, cx);
+                                cx.notify();
+                            }
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
                     Ok(notification) => {
                         let updated = this.update(cx, |shell, cx| {
                             let was_connected = shell.connection.is_connected();
@@ -297,6 +314,7 @@ impl ZainoShell {
                                 shell.client = None;
                                 shell.lineups.set_daemons(Vec::new());
                                 shell.workspace_shell.watch = None;
+                                shell.reset_session_streams();
                                 if shell.restart_pending {
                                     shell.restart_pending = false;
                                     shell.retry_daemon(cx);
@@ -330,6 +348,12 @@ impl ZainoShell {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "daemon notification receiver lagged");
+                        if this
+                            .update(cx, |shell, _| shell.reset_session_streams())
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -725,7 +749,7 @@ impl ZainoShell {
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
                 NavRoute::Settings => div().size_full().child(self.settings_page.clone()),
-                NavRoute::Workspace => self.render_workspace_content(cx),
+                NavRoute::Workspace => self.render_workspace_content(window, cx),
                 NavRoute::Lineups => self.render_lineups(window, cx, now),
                 NavRoute::SkillPackages => skill_packages::render_skill_packages_page(
                     &self.skill_packages,
@@ -736,6 +760,7 @@ impl ZainoShell {
                 ),
             },
         };
+        let island = self.render_session_island(window, cx, now);
 
         div()
             .flex_1()
@@ -747,6 +772,7 @@ impl ZainoShell {
             .child(
                 div()
                     .size_full()
+                    .relative()
                     .rounded(px(layout::PANEL_RADIUS))
                     .border_1()
                     .border_color(colors::BORDER_FAINT.to_hsla())
@@ -757,7 +783,8 @@ impl ZainoShell {
                     .when(self.connection.is_connected(), |panel| {
                         panel.child(self.render_tabs(window, cx, now))
                     })
-                    .child(div().flex_1().min_h(px(0.0)).child(content)),
+                    .child(div().flex_1().min_h(px(0.0)).child(content))
+                    .children(island),
             )
     }
     fn render_conflict_popover(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
 use gpui::{FollowMode, ListAlignment, ListState, SharedString, px};
 use serde_json::Value;
@@ -54,7 +55,7 @@ enum Update {
 struct ToolUpdate {
     id: String,
     title: Option<SharedString>,
-    status: Option<String>,
+    status: Option<ToolStatus>,
     sub_agent: bool,
     output: Option<Vec<SharedString>>,
     diffs: Option<Vec<Diff>>,
@@ -138,11 +139,54 @@ pub(super) enum StepStatus {
     Pending,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ToolStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+    Other(SharedString),
+}
+
+impl Default for ToolStatus {
+    fn default() -> Self {
+        Self::Other(SharedString::default())
+    }
+}
+
+impl ToolStatus {
+    fn parse(raw: &str) -> Self {
+        match raw.replace('_', " ").as_str() {
+            "pending" => Self::Pending,
+            "in progress" => Self::InProgress,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            other => Self::Other(other.into()),
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed)
+    }
+}
+
+impl fmt::Display for ToolStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pending => f.write_str("pending"),
+            Self::InProgress => f.write_str("in progress"),
+            Self::Completed => f.write_str("completed"),
+            Self::Failed => f.write_str("failed"),
+            Self::Other(label) => f.write_str(label),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tool {
     pub(super) id: String,
     pub(super) title: SharedString,
-    pub(super) status: SharedString,
+    pub(super) status: ToolStatus,
     pub(super) output: Vec<SharedString>,
     pub(super) diffs: Vec<Diff>,
     pub(super) expanded: bool,
@@ -394,11 +438,12 @@ impl Timeline {
 
 impl Tool {
     fn progress(&self) -> Option<SharedString> {
-        (self.status == "in progress" && self.title != "Tool call").then(|| self.title.clone())
+        (self.status == ToolStatus::InProgress && self.title != "Tool call")
+            .then(|| self.title.clone())
     }
 
     fn result(&self) -> Option<SharedString> {
-        if self.status != "completed" && self.status != "failed" {
+        if !self.status.is_terminal() {
             return None;
         }
         let line = self
@@ -408,7 +453,11 @@ impl Tool {
             .flat_map(|text| text.lines().rev())
             .map(str::trim)
             .find(|line| !line.is_empty());
-        Some(line.map_or_else(|| self.status.clone(), SharedString::from))
+        let text: SharedString = match line {
+            Some(line) => SharedString::from(line),
+            None => self.status.to_string().into(),
+        };
+        Some(text)
     }
 
     fn apply(&mut self, update: ToolUpdate, timestamp: u64) {
@@ -416,11 +465,11 @@ impl Tool {
             self.title = title;
         }
         if let Some(status) = update.status {
-            if matches!(status.as_str(), "completed" | "failed") {
+            if status.is_terminal() {
                 self.duration
                     .get_or_insert(timestamp.saturating_sub(self.started));
             }
-            self.status = status.replace('_', " ").into();
+            self.status = status;
         }
         if let Some(output) = update.output {
             self.output = output;
@@ -483,7 +532,7 @@ impl ToolUpdate {
         Some(Self {
             id,
             title: field(update, "title").map(SharedString::from),
-            status: field(update, "status").map(str::to_owned),
+            status: field(update, "status").map(ToolStatus::parse),
             sub_agent: field(update, "kind") == Some("subagent")
                 || update["_meta"]["subagent"] == true,
             output,

@@ -166,3 +166,45 @@ fn store_relative_paths_reject_ntfs_and_hfs_git_aliases() {
         );
     }
 }
+
+#[test]
+fn permission_requested_deserializes_legacy_events_and_policy_files() {
+    let legacy = json!({
+        "kind": "permission_requested",
+        "request_id": "perm-1",
+        "tool_call_id": "tc-1",
+        "title": "Run cargo test",
+        "options": [
+            { "option_id": "once", "name": "Allow once", "kind": "allow_once" }
+        ]
+    });
+    let parsed: zaino_protocol::SessionEventKind =
+        serde_json::from_value(legacy).expect("legacy permission_requested must deserialize");
+    assert_eq!(
+        parsed,
+        zaino_protocol::SessionEventKind::PermissionRequested {
+            request_id: "perm-1".to_owned(),
+            tool_call_id: Some("tc-1".to_owned()),
+            title: "Run cargo test".to_owned(),
+            policy_files: Vec::new(),
+            options: vec![zaino_protocol::PermissionOptionDto {
+                option_id: "once".to_owned(),
+                name: "Allow once".to_owned(),
+                kind: "allow_once".to_owned(),
+            }],
+        }
+    );
+
+    let with_policies = zaino_protocol::SessionEventKind::PermissionRequested {
+        request_id: "perm-2".to_owned(),
+        tool_call_id: None,
+        title: "Run git status".to_owned(),
+        policy_files: vec!["review.toml".to_owned()],
+        options: vec![],
+    };
+    let encoded = serde_json::to_value(&with_policies).expect("serialize permission_requested");
+    assert_eq!(encoded["policy_files"], json!(["review.toml"]));
+    let roundtrip: zaino_protocol::SessionEventKind =
+        serde_json::from_value(encoded).expect("roundtrip permission_requested");
+    assert_eq!(roundtrip, with_policies);
+}

@@ -87,12 +87,22 @@ impl<'a> Fixture<'a> {
     }
 
     fn permission_for_tool(&self, seq: u64, tool_call_id: Option<&str>) {
+        self.permission_with_policies(seq, tool_call_id, Vec::new());
+    }
+
+    fn permission_with_policies(
+        &self,
+        seq: u64,
+        tool_call_id: Option<&str>,
+        policy_files: Vec<String>,
+    ) {
         self.emit(
             seq,
             SessionEventKind::PermissionRequested {
                 request_id: format!("request-{seq}"),
                 tool_call_id: tool_call_id.map(str::to_owned),
                 title: "Run cargo test".into(),
+                policy_files,
                 options: [
                     ("once", "Allow once", "allow_once"),
                     ("reject", "Deny", "reject_once"),
@@ -620,4 +630,26 @@ async fn notification_lag_replays_the_open_timeline(app: &mut TestAppContext) {
             .emit_notification(crate::daemon_client::DaemonNotification::UsageChanged);
     }
     fixture.wait("session-agent-2");
+}
+
+#[gpui::test]
+async fn permission_card_shows_applied_policy_files_when_present(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_with_policies(1, None, vec!["review.toml".into()]);
+    fixture.wait("session-permission-policy-1");
+}
+
+#[gpui::test]
+async fn permission_card_hides_policy_label_when_none_applied(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission(1);
+    fixture.wait("session-allow-1");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-policy-1")
+            .is_none()
+    );
 }

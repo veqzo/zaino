@@ -112,6 +112,7 @@ struct SessionRecord {
     cwd: PathBuf,
     agent_session_id: Option<String>,
     supports_load_session: bool,
+    applied_policies: Vec<String>,
     events: Vec<SessionEventEnvelope>,
     pending_permissions: HashMap<String, PendingPermission>,
     acp: Option<Arc<AcpClient>>,
@@ -171,6 +172,7 @@ impl SessionManager {
                     cwd: meta.cwd,
                     agent_session_id: meta.agent_session_id,
                     supports_load_session: meta.supports_load_session,
+                    applied_policies: meta.applied_policies,
                     events,
                     pending_permissions: HashMap::new(),
                     acp: None,
@@ -319,6 +321,7 @@ impl SessionManager {
             cwd,
             agent_session_id: Some(agent_session_id),
             supports_load_session,
+            applied_policies: std::mem::take(&mut launch.applied_policies),
             events: Vec::new(),
             pending_permissions: HashMap::new(),
             acp: Some(Arc::clone(&acp)),
@@ -577,6 +580,7 @@ impl SessionManager {
                 cwd: guard.cwd.clone(),
                 agent_session_id: guard.agent_session_id.clone(),
                 supports_load_session: false,
+                applied_policies: guard.applied_policies.clone(),
             };
             if let Err(err) = guard.store.save_meta(&meta) {
                 tracing::warn!(session_id = %guard.dto.id, error = %err, "failed to save read-only session metadata");
@@ -613,6 +617,7 @@ impl SessionManager {
                 cwd: guard.cwd.clone(),
                 agent_session_id: guard.agent_session_id.clone(),
                 supports_load_session: true,
+                applied_policies: guard.applied_policies.clone(),
             };
             if let Err(err) = guard.store.save_meta(&meta) {
                 tracing::warn!(session_id = %guard.dto.id, error = %err, "failed to save resumed session metadata");
@@ -952,6 +957,7 @@ impl SessionManager {
                                 options: options.clone(),
                             },
                         );
+                        let policy_files = guard.applied_policies.clone();
                         record_and_emit(
                             &mut guard,
                             &manager.notifications,
@@ -959,6 +965,7 @@ impl SessionManager {
                                 request_id,
                                 tool_call_id,
                                 title,
+                                policy_files,
                                 options,
                             },
                         );
@@ -1199,6 +1206,7 @@ fn record_and_emit(
         cwd: record.cwd.clone(),
         agent_session_id: record.agent_session_id.clone(),
         supports_load_session: record.supports_load_session,
+        applied_policies: record.applied_policies.clone(),
     };
     if let Err(err) = record.store.save_meta(&meta) {
         tracing::warn!(session_id = %record.dto.id, error = %err, "failed to save session metadata");

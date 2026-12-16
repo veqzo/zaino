@@ -107,6 +107,7 @@ fn plan_session(
             .collect(),
         hook_scripts: plan.hook_scripts,
         credential_links: Vec::new(),
+        applied_policies: plan.applied_policies,
     })
 }
 

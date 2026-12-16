@@ -114,6 +114,7 @@ pub(super) enum Content {
 pub(super) struct Permission {
     pub(super) request_id: String,
     pub(super) title: SharedString,
+    pub(super) policy_files: Vec<SharedString>,
     pub(super) options: Vec<PermissionOptionDto>,
     pub(super) status: PermissionStatus,
     pub(super) progress: Option<SharedString>,
@@ -263,6 +264,7 @@ impl Timeline {
                 request_id,
                 tool_call_id,
                 title,
+                policy_files,
                 options,
             } => {
                 self.thinking = false;
@@ -277,6 +279,7 @@ impl Timeline {
                 self.push(Content::Permission(Permission {
                     request_id,
                     title: title.into(),
+                    policy_files: policy_files.into_iter().map(Into::into).collect(),
                     options,
                     status: PermissionStatus::Pending,
                     progress: None,

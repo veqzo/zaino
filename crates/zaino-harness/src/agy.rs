@@ -659,9 +659,10 @@ fn session_plan(
             contents: file.contents,
         })
         .collect();
+    let (agent_mode, policy_file) = session_policy_mode(ctx)?;
     files.push(crate::SessionConfigFile {
         path: dir.join("antigravity-cli/settings.json"),
-        contents: serde_json::json!({"agentMode": session_policy_mode(ctx)?})
+        contents: serde_json::json!({"agentMode": agent_mode})
             .to_string()
             .into_bytes(),
     });
@@ -685,12 +686,13 @@ fn session_plan(
         files,
         hook_scripts: generation.hook_scripts,
         credential_links,
+        applied_policies: policy_file.into_iter().collect(),
     })
 }
 
 fn session_policy_mode(
     ctx: &GenerationContext<'_>,
-) -> Result<&'static str, HarnessGenerationError> {
+) -> Result<(&'static str, Option<String>), HarnessGenerationError> {
     let settings = ctx
         .store
         .structured
@@ -718,12 +720,13 @@ fn session_policy_mode(
         }
     })?;
     // The ACP subcommand does not accept the interactive CLI's --mode flag.
-    Ok(match policy.mode {
+    let mode = match policy.mode {
         PolicyMode::Default => "",
         PolicyMode::AcceptEdits => "accept-edits",
         PolicyMode::Auto => "auto",
         PolicyMode::Plan => "plan",
-    })
+    };
+    Ok((mode, crate::plan::policy_file_name(&policy)))
 }
 
 use crate::NativeTargetKind;

@@ -1,9 +1,10 @@
 use super::WORKSPACE_GIT_TIMEOUT;
-use crate::git::{run_git, run_git_bounded, run_git_raw, run_git_raw_bounded};
+use crate::git::{GitError, run_git, run_git_bounded, run_git_raw, run_git_raw_bounded};
 use crate::programs::ProgramTable;
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::Mutex;
 use zaino_protocol::{DiffFile, DiffStatus, FileDiff};
@@ -12,20 +13,81 @@ const PATCH_LIMIT: u64 = 1_048_576;
 const CONTENT_LIMIT: u64 = 512 * 1024;
 const REFRESH_BYTES: u64 = 2 * 1024 * 1024;
 const REFRESH_FILES: usize = 16;
-const CACHE_ENTRIES: usize = 8192;
+const CACHE_ENTRIES: usize = if cfg!(test) { 8 } else { 8192 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Stats {
     lines: Option<[u64; 2]>,
     sizes: [u64; 2],
 }
 
+type Summaries = HashMap<u64, Stats>;
+
 #[derive(Default, Debug)]
-pub(crate) struct Cache(Mutex<HashMap<u64, Stats>>);
+pub(crate) struct Cache(Mutex<Snapshots>);
+
+#[derive(Default, Debug)]
+struct Snapshots {
+    memory: HashMap<u64, Summaries>,
+    overflow: Option<tempfile::TempDir>,
+}
+
+impl Cache {
+    fn snapshots(&self) -> Result<std::sync::MutexGuard<'_, Snapshots>> {
+        self.0.lock().map_err(|_| anyhow::anyhow!("cache poisoned"))
+    }
+}
+
+impl Snapshots {
+    // Keep only the latest set of revisions per Workspace. A snapshot that
+    // cannot fit in memory would starve later files if we kept evicting it.
+    fn load(&self, workspace: u64) -> Result<Summaries> {
+        if let Some(stats) = self.memory.get(&workspace) {
+            return Ok(stats.clone());
+        }
+        if let Some(dir) = &self.overflow {
+            let path = dir.path().join(workspace.to_string());
+            if path.try_exists()? {
+                return Ok(serde_json::from_slice(&std::fs::read(path)?)?);
+            }
+        }
+        Ok(Summaries::new())
+    }
+
+    fn save(&mut self, workspace: u64, stats: Summaries) -> Result<()> {
+        self.memory.remove(&workspace);
+        let used = self.memory.values().map(HashMap::len).sum::<usize>();
+        if used + stats.len() <= CACHE_ENTRIES {
+            if let Some(dir) = &self.overflow {
+                let path = dir.path().join(workspace.to_string());
+                if path.try_exists()? {
+                    std::fs::remove_file(path)?;
+                }
+            }
+            if !stats.is_empty() {
+                self.memory.insert(workspace, stats);
+            }
+        } else {
+            if self.overflow.is_none() {
+                self.overflow = Some(tempfile::tempdir()?);
+            }
+            let dir = self
+                .overflow
+                .as_ref()
+                .context("missing overflow directory")?;
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(&serde_json::to_vec(&stats)?)?;
+            file.persist(dir.path().join(workspace.to_string()))?;
+        }
+        Ok(())
+    }
+}
 
 struct Budget {
     files: usize,
     bytes: u64,
+    previous: Summaries,
+    current: Summaries,
 }
 
 impl Default for Budget {
@@ -33,6 +95,8 @@ impl Default for Budget {
         Self {
             files: REFRESH_FILES,
             bytes: REFRESH_BYTES,
+            previous: Summaries::new(),
+            current: Summaries::new(),
         }
     }
 }
@@ -136,15 +200,35 @@ impl<'a> Changes<'a> {
             .to_owned())
     }
 
+    fn workspace_key(&self) -> u64 {
+        let mut key = DefaultHasher::new();
+        self.cwd.hash(&mut key);
+        key.finish()
+    }
+
     pub(crate) fn files(&self) -> Result<Vec<DiffFile>> {
-        let mut budget = Budget::default();
-        self.entries()?
-            .into_iter()
-            .map(|mut entry| {
-                self.summary(&mut entry, &mut budget)?;
-                Ok(entry.file)
-            })
-            .collect()
+        let workspace = self.workspace_key();
+        let mut budget = Budget {
+            previous: self.cache.snapshots()?.load(workspace)?,
+            ..Budget::default()
+        };
+        let mut files = Vec::new();
+        for mut entry in self.entries()? {
+            if let Err(error) = self.summary(&mut entry, &mut budget) {
+                if matches!(
+                    error.downcast_ref::<GitError>(),
+                    Some(GitError::Cancelled { .. })
+                ) {
+                    return Err(error);
+                }
+                entry.file.unavailable = Some("File unavailable".into());
+            }
+            files.push(entry.file);
+        }
+        if !budget.previous.is_empty() || budget.files < REFRESH_FILES {
+            self.cache.snapshots()?.save(workspace, budget.current)?;
+        }
+        Ok(files)
     }
 
     pub(crate) fn patch(&self, path: &str) -> Result<FileDiff> {
@@ -153,8 +237,12 @@ impl<'a> Changes<'a> {
             .into_iter()
             .find(|e| e.file.path == path)
             .context("not a changed path")?;
+        let mut budget = Budget {
+            previous: self.cache.snapshots()?.load(self.workspace_key())?,
+            ..Budget::default()
+        };
         let stats = self
-            .summary(&mut entry, &mut Budget::default())?
+            .summary(&mut entry, &mut budget)?
             .context("patch unavailable")?;
         let (text, sizes) = if stats.lines.is_none() {
             (String::new(), Some(stats.sizes))
@@ -209,13 +297,7 @@ impl<'a> Changes<'a> {
         let Some((revision, new)) = self.revision(entry)? else {
             return Ok(None);
         };
-        let cached = self
-            .cache
-            .0
-            .lock()
-            .map_err(|_| anyhow::anyhow!("cache poisoned"))?
-            .get(&revision)
-            .copied();
+        let cached = budget.previous.remove(&revision);
         let stats = if let Some(stats) = cached {
             stats
         } else {
@@ -262,21 +344,12 @@ impl<'a> Changes<'a> {
                     None => anyhow::bail!("missing statistics"),
                 }
             };
-            let stats = Stats {
+            Stats {
                 lines,
                 sizes: [old, new],
-            };
-            let mut cache = self
-                .cache
-                .0
-                .lock()
-                .map_err(|_| anyhow::anyhow!("cache poisoned"))?;
-            if cache.len() >= CACHE_ENTRIES {
-                cache.clear();
             }
-            cache.insert(revision, stats);
-            stats
         };
+        budget.current.insert(revision, stats);
         if stats.sizes[0] > CONTENT_LIMIT {
             entry.file.unavailable = Some("Base exceeds 512 KiB".into());
             return Ok(None);
@@ -374,7 +447,17 @@ impl<'a> Changes<'a> {
             };
             let path = fields.next().context("missing path")?;
             tracked.insert(path);
-            entries.push(Entry::new(path, old, status, true));
+            let mut entry = Entry::new(path, old, status, true);
+            // Either side can be a gitlink. Its commit belongs to another repository.
+            if header.starts_with(b":160000 ")
+                || header.split(|b| *b == b' ').nth(1) == Some(b"160000")
+            {
+                entry
+                    .file
+                    .unavailable
+                    .get_or_insert_with(|| "Submodule".into());
+            }
+            entries.push(entry);
         }
         let others = run_git(
             self.programs,
@@ -387,5 +470,108 @@ impl<'a> Changes<'a> {
             }
         }
         Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn summaries_converge_across_workspaces_over_capacity() -> Result<()> {
+        let programs = ProgramTable::default();
+        let cache = Cache::default();
+        let repos = [tempfile::tempdir()?, tempfile::tempdir()?];
+        let count = REFRESH_FILES + CACHE_ENTRIES;
+        for repo in &repos {
+            run_git(&programs, Some(repo.path()), ["init"])?;
+            for i in 0..count {
+                fs::write(repo.path().join(format!("file{i}")), "line\n")?;
+            }
+        }
+        for round in 0..3 {
+            for repo in &repos {
+                let files = Changes::new(&programs, repo.path(), &cache)?.files()?;
+                assert_eq!(files.len(), count);
+                assert_eq!(
+                    files.iter().filter(|file| file.added == Some(1)).count(),
+                    if round == 0 { REFRESH_FILES } else { count }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gitlinks_and_large_base_do_not_hide_other_changes() -> Result<()> {
+        let programs = ProgramTable::default();
+        let cache = Cache::default();
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        let git = |args: &[&str]| run_git(&programs, Some(root), args);
+        git(&["init"])?;
+        fs::write(root.join("large"), vec![b'x'; 512 * 1024 + 1])?;
+        fs::write(root.join("missing"), "missing blob")?;
+        git(&["add", "large", "missing"])?;
+        let link = |name: &str, digit: &str| {
+            git(&[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000",
+                &digit.repeat(40),
+                name,
+            ])
+        };
+        link("deleted", "1")?;
+        link("changed", "2")?;
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "base",
+        ])?;
+        git(&["update-index", "--force-remove", "deleted"])?;
+        for name in ["added", "changed"] {
+            fs::create_dir(root.join(name))?;
+            link(name, "3")?;
+        }
+        fs::write(root.join("large"), "small")?;
+        fs::remove_file(root.join("missing"))?;
+        let blob = git(&["rev-parse", "HEAD:missing"])?.stdout_lossy();
+        let (prefix, name) = blob.trim().split_at(2);
+        fs::rename(
+            root.join(".git/objects").join(prefix).join(name),
+            root.join(".git/hidden"),
+        )?;
+        fs::write(root.join("normal"), "line\n")?;
+        let changes = Changes::new(&programs, root, &cache)?;
+        let files = changes.files()?;
+        assert_eq!(files.len(), 6);
+        for (path, status) in [
+            ("added", DiffStatus::Added),
+            ("changed", DiffStatus::Modified),
+            ("deleted", DiffStatus::Deleted),
+        ] {
+            let file = files
+                .iter()
+                .find(|f| f.path == path)
+                .context("missing gitlink")?;
+            assert_eq!(file.status, status);
+            assert!(file.unavailable.is_some());
+            assert_eq!((file.added, file.removed), (None, None));
+            assert!(changes.patch(path).is_err());
+        }
+        assert_eq!(
+            files[3].unavailable.as_deref(),
+            Some("Base exceeds 512 KiB")
+        );
+        assert_eq!(files[4].unavailable.as_deref(), Some("File unavailable"));
+        assert_eq!(files[5].added, Some(1));
+        Ok(())
     }
 }

@@ -158,7 +158,8 @@ deny = ["Bash(rm -rf /)", "Read(~/.claude.json)"]
 ```
 
 - **Built-in defaults:** `standard-dev` (`mode = "auto"`) and `readonly-audit` (`mode = "plan"`).
-- **Native mapping:** Claude Code writes `permissions` (`defaultMode`, `allow`, `ask`, `deny`) in `~/.claude/settings.json`. `agy` has no native global `permissions` list in Phase 1 and skips it on `generate` (Phase 2 passes `--mode` and Guards per session).
+- **Native mapping:** Claude Code writes `permissions` (`defaultMode`, `allow`, `ask`, `deny`) in `~/.claude/settings.json` on `generate` and in the private settings for a Session. Global `agy` generation skips the policy.
+- **agy Sessions:** The Role policy takes precedence over the Machine's resolved `default_policy`, then falls back to `standard-dev`. The adapter writes the policy mode as `agentMode` in the Session's `antigravity-cli/settings.json` because `agy acp` rejects the interactive CLI's `--mode` flag. Hooks in the Session's `config/hooks.json` carry the shared action checks. The `allow`, `ask`, and `deny` patterns in this format are Claude-native.
 - **Machine Role and preview:** with a Machine Role, `generate` uses its `policy` instead of `default_policy`; `Effective config` loads the selected Role's `policy` under the `policy` category (`At start`).
 
 ## 9. Hooks (`hooks/<name>.toml` and `hooks/scripts/`)
@@ -176,7 +177,7 @@ script = "bash-guard.js"       # Resolved from ~/.zaino/hooks/scripts/
 args = ["--agent={harness}"]
 ```
 
-- **Abstract `tool` mapping:** `shell` -> `Bash|PowerShell` (Claude) / `run_command` (`agy`); `edit` -> `Edit|Write` (Claude) / `write_to_file|replace_file_content|multi_replace_file_content` (`agy`); `subagent` -> `Agent|Task` (Claude only).
+- **Abstract `tool` mapping:** `shell` -> `Bash|PowerShell` (Claude) / `run_command` (`agy`); `edit` -> `Edit|Write` (Claude) / `write_to_file|replace_file_content|multi_replace_file_content` (`agy`); `subagent` -> `Agent|Task` (Claude only). The `agy` Session edit matcher also includes `write_file` and `edit_file` for current versions.
 - **Scripts and wrapping:** shared scripts and libs live in `~/.zaino/hooks/scripts/`. Generation points script hooks at a Machine-local copy of the approved tree. Changes to its bytes require new approval. On Windows for `agy`, `generate` wraps the command in PowerShell `-EncodedCommand`. Legacy git-sync hooks (`sync.sh`, `push.sh`) are not imported or emitted (`zaino-daemon sync` replaces them, #49).
 - **Native targets:** Claude writes `hooks` inside `~/.claude/settings.json`; `agy` writes `~/.gemini/config/hooks.json`. `${VAR}` expansion and validation follow Section 5.
 

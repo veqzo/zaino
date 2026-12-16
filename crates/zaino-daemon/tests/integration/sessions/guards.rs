@@ -1,0 +1,162 @@
+use anyhow::Context as _;
+use serde_json::{Value, json};
+
+use super::{agy_fixture, agy_test_login, rerun_without_claude_login, send_rpc};
+use crate::structured_generate::daemon_cmd;
+use zaino_protocol::METHOD_SESSION_CREATE;
+
+#[tokio::test]
+async fn sessions_render_the_same_store_guards_for_each_harness() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::guards::sessions_render_the_same_store_guards_for_each_harness",
+    )? {
+        return Ok(());
+    }
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, params) = agy_fixture(program).await?;
+    drop(ws);
+    let home = harness.tmp.path();
+    let store = home.join(".zaino");
+    agy_test_login(home)?;
+    std::fs::write(
+        home.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n", // secret-scan:allow
+    )?;
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    let program = toml::Value::String(program.to_owned());
+    std::fs::write(
+        settings,
+        format!("{existing}\n[programs.claude-agent-acp]\ncommand = {program}\n"),
+    )?;
+    std::fs::write(
+        store.join("settings.toml"),
+        "default_policy = 'readonly-audit'\n[machines.sessions-test]\ndefault_policy = 'review'\n",
+    )?;
+    std::fs::write(
+        store.join("policies/review.toml"),
+        "mode = 'accept_edits'\n",
+    )?;
+    let hook_path = store.join("hooks/check-shell.toml");
+    let hook = "event = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo fixture'\n";
+    std::fs::write(&hook_path, hook)?;
+    std::fs::write(
+        store.join("hooks/check-edit.toml"),
+        "event = 'PostToolUse'\ntool = 'edit'\ncommand = 'echo fixture'\n",
+    )?;
+    let generated = daemon_cmd(&harness.tmp).arg("generate").output()?;
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let approved = daemon_cmd(&harness.tmp)
+        .args(["approve", "--all"])
+        .output()?;
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let harness = harness.restart().await?;
+    let home = harness.tmp.path();
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+    let main_claude = home.join(".claude/settings.json");
+    let main_settings = std::fs::read(&main_claude)?;
+
+    let agy = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+    assert!(agy["error"].is_null(), "{agy}");
+    let mut params = params;
+    params["harness"] = json!("claude");
+    let claude = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(claude["error"].is_null(), "{claude}");
+
+    let agy = private_dir(home, &agy)?;
+    let claude = private_dir(home, &claude)?;
+    let agy_hooks: Value = serde_json::from_slice(&std::fs::read(agy.join("config/hooks.json"))?)?;
+    let claude_settings: Value =
+        serde_json::from_slice(&std::fs::read(claude.join("settings.json"))?)?;
+    assert_eq!(
+        agy_hooks["check-shell"]["PreToolUse"][0]["matcher"],
+        "run_command"
+    );
+    assert_eq!(
+        claude_settings["hooks"]["PreToolUse"][0]["matcher"],
+        "Bash|PowerShell"
+    );
+    assert_eq!(
+        claude_settings["hooks"]["PostToolUse"][0]["matcher"],
+        "Edit|Write"
+    );
+    assert_eq!(
+        agy_hooks["check-edit"]["PostToolUse"][0]["matcher"],
+        "write_to_file|replace_file_content|multi_replace_file_content|write_file|edit_file"
+    );
+    assert_eq!(claude_settings["permissions"]["defaultMode"], "acceptEdits");
+    let agy_settings: Value =
+        serde_json::from_slice(&std::fs::read(agy.join("antigravity-cli/settings.json"))?)?;
+    assert_eq!(agy_settings["agentMode"], "accept-edits");
+    assert_eq!(std::fs::read_to_string(hook_path)?, hook);
+    assert_eq!(std::fs::read(main_claude)?, main_settings);
+    assert!(!home.join(".gemini/config/hooks.json").exists());
+    assert!(!home.join(".gemini/antigravity-cli/settings.json").exists());
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_session_uses_the_default_policy_and_mode() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    std::fs::write(
+        home.join(".zaino/policies/interactive.toml"),
+        "mode = 'default'\n",
+    )?;
+    let settings = home.join(".zaino/settings.toml");
+    for (id, policy, mode) in [(3, "", "auto"), (4, "default_policy = 'interactive'", "")] {
+        std::fs::write(&settings, policy)?;
+        let reply = send_rpc(&mut ws, id, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+        assert!(reply["error"].is_null(), "{reply}");
+        let file = private_dir(home, &reply)?.join("antigravity-cli/settings.json");
+        let native: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+        assert_eq!(native["agentMode"], mode);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+        }
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_session_refuses_an_unknown_policy_before_launch() -> anyhow::Result<()> {
+    let (harness, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    let role = home.join(".zaino/roles/reviewer.toml");
+    let contents = "policy = 'missing-policy'\n";
+    std::fs::write(&role, contents)?;
+    params["role"] = json!("reviewer");
+    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let error = reply["error"]["message"]
+        .as_str()
+        .context("expected a policy error")?;
+    assert!(error.contains("missing-policy"), "{error}");
+    assert!(error.contains("roles/reviewer.toml"), "{error}");
+    assert!(!home.join("repo/launch-record.json").exists());
+    assert!(!home.join("data/sessions/sess-1/config").exists());
+    assert_eq!(std::fs::read_to_string(role)?, contents);
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+fn private_dir(home: &std::path::Path, reply: &Value) -> anyhow::Result<std::path::PathBuf> {
+    let id = reply["result"]["session"]["id"]
+        .as_str()
+        .context("Session ID")?;
+    Ok(home.join("data/sessions").join(id).join("config"))
+}

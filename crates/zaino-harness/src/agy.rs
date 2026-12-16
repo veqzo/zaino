@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use zaino_config::{
     ConditionContext, ExpansionMode, Frontmatter, HookEvent, HookMatcher, HookTool,
-    McpServerConfig, McpTransport, SecretMap, expand_json_value, extract_first_h1,
+    McpServerConfig, McpTransport, PolicyMode, SecretMap, expand_json_value, extract_first_h1,
 };
 
 use crate::hooks::{
@@ -36,6 +36,8 @@ pub const AGY_ALWAYS_ON_TOKEN_BUDGET: usize = 20_000;
 
 /// Threshold (80% of `AGY_ALWAYS_ON_TOKEN_BUDGET`) at which `generate` warns.
 pub const AGY_ALWAYS_ON_WARN_THRESHOLD: usize = 16_000;
+
+const LEGACY_EDIT_MATCHER: &str = "write_to_file|replace_file_content|multi_replace_file_content";
 
 pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {
     home_dir.join(".gemini").join("config")
@@ -170,7 +172,7 @@ fn plan_at(
     // Phase 1 `agy` skips Store `commands/`, `agents/`, and global `policies/` without error.
 
     plan_mcp(ctx, root, plan, allow)?;
-    plan_hooks(ctx, root, plan, allow)?;
+    plan_hooks(ctx, root, session, plan, allow)?;
     plan_config_json(ctx, root, plan);
 
     Ok(())
@@ -267,6 +269,7 @@ fn plan_mcp(
 fn plan_hooks(
     ctx: &GenerationContext<'_>,
     root: &Path,
+    session: bool,
     plan: &mut GenerationPlan,
     allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
@@ -291,6 +294,7 @@ fn plan_hooks(
         let Some(agy_matcher) = translate_agy_matcher(
             hook.event,
             hook.matcher.as_ref(),
+            session,
             ctx.secrets,
             &mut missing,
             &mut hook_sub,
@@ -439,6 +443,7 @@ fn agy_hook_handler(
 fn translate_agy_matcher(
     event: HookEvent,
     matcher: Option<&HookMatcher>,
+    session: bool,
     secrets: &SecretMap,
     missing: &mut Vec<String>,
     substituted: &mut bool,
@@ -451,6 +456,10 @@ fn translate_agy_matcher(
     }
     match matcher {
         None => Some("*".to_owned()),
+        // The Session matcher also covers the current ACP file tools.
+        Some(HookMatcher::Tool(HookTool::Edit)) if session => {
+            Some(format!("{LEGACY_EDIT_MATCHER}|write_file|edit_file"))
+        }
         Some(HookMatcher::Tool(tool)) => hook_matcher(*tool).map(str::to_owned),
         Some(HookMatcher::Raw(raw)) => Some(
             expand_raw_matcher(raw, secrets, missing, substituted)
@@ -650,6 +659,12 @@ fn session_plan(
             contents: file.contents,
         })
         .collect();
+    files.push(crate::SessionConfigFile {
+        path: dir.join("antigravity-cli/settings.json"),
+        contents: serde_json::json!({"agentMode": session_policy_mode(ctx)?})
+            .to_string()
+            .into_bytes(),
+    });
     for patch in generation.json_patches {
         let merged = crate::apply_json_patch(None, &patch, None, &BTreeSet::new())?;
         files.push(crate::SessionConfigFile {
@@ -670,6 +685,44 @@ fn session_plan(
         files,
         hook_scripts: generation.hook_scripts,
         credential_links,
+    })
+}
+
+fn session_policy_mode(
+    ctx: &GenerationContext<'_>,
+) -> Result<&'static str, HarnessGenerationError> {
+    let settings = ctx
+        .store
+        .structured
+        .settings
+        .as_ref()
+        .map(|settings| settings.resolve_for_machine(ctx.machine));
+    let (policy, store_path) = ctx
+        .role
+        .and_then(|role| {
+            role.policy
+                .as_deref()
+                .map(|id| (id, role.store_path.as_str()))
+        })
+        .or_else(|| {
+            settings
+                .as_ref()
+                .and_then(|settings| settings.default_policy.as_deref())
+                .map(|id| (id, "settings.toml"))
+        })
+        .unwrap_or(("standard-dev", "settings.toml"));
+    let policy = ctx.store.structured.resolve_policy(policy).ok_or_else(|| {
+        HarnessGenerationError::UnknownDefaultPolicy {
+            policy: policy.to_owned(),
+            store_path: store_path.to_owned(),
+        }
+    })?;
+    // The ACP subcommand does not accept the interactive CLI's --mode flag.
+    Ok(match policy.mode {
+        PolicyMode::Default => "",
+        PolicyMode::AcceptEdits => "accept-edits",
+        PolicyMode::Auto => "auto",
+        PolicyMode::Plan => "plan",
     })
 }
 
@@ -739,7 +792,7 @@ fn native_rule_frontmatter(
 fn hook_matcher(tool: HookTool) -> Option<&'static str> {
     match tool {
         HookTool::Shell => Some("run_command"),
-        HookTool::Edit => Some("write_to_file|replace_file_content|multi_replace_file_content"),
+        HookTool::Edit => Some(LEGACY_EDIT_MATCHER),
         HookTool::Subagent => None,
     }
 }

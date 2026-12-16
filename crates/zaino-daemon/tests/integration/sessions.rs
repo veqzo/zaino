@@ -1,3 +1,4 @@
+mod guards;
 mod lineups;
 mod usage;
 
@@ -419,7 +420,11 @@ async fn agy_session_isolates_role_config_and_removes_it_on_archive() -> anyhow:
     std::fs::create_dir_all(store.join("rules"))?;
     std::fs::write(
         store.join("roles/build.toml"),
-        "name = 'Build'\ninstructions = 'Build instructions.'\n",
+        "name = 'Build'\ninstructions = 'Build instructions.'\npolicy = 'readonly-audit'\n",
+    )?;
+    std::fs::write(
+        store.join("settings.toml"),
+        "default_policy = 'standard-dev'\n",
     )?;
     std::fs::write(
         store.join("rules/base.md"),
@@ -447,6 +452,11 @@ async fn agy_session_isolates_role_config_and_removes_it_on_archive() -> anyhow:
         ]
     );
     let dir = Path::new(argv[5].as_str().context("Session config dir")?);
+    let policy_file = dir.join("antigravity-cli/settings.json");
+    let policy: Value = serde_json::from_slice(
+        &std::fs::read(&policy_file).context("private agy policy settings")?,
+    )?;
+    assert_eq!(policy["agentMode"], "plan");
     let rule = dir.join("config/AGENTS.md");
     let instructions = std::fs::read_to_string(&rule)?;
     assert!(instructions.contains("Shared rule."));
@@ -470,6 +480,7 @@ async fn agy_session_isolates_role_config_and_removes_it_on_archive() -> anyhow:
     std::fs::create_dir(&old_root)?;
     let legacy_dir = old_root.join(id.as_str().context("Session ID")?);
     std::fs::rename(dir, &legacy_dir)?;
+    std::fs::remove_file(store.join("roles/build.toml"))?;
     let harness = harness.restart().await?;
     let mut ws = harness.connect().await?;
     initialize_v3(&mut ws, 1).await?;
@@ -491,6 +502,10 @@ async fn agy_session_isolates_role_config_and_removes_it_on_archive() -> anyhow:
     let resumed = resumed["argv"].as_array().context("resumed arguments")?;
     assert_eq!(&resumed[..5], &argv[..5]);
     assert_eq!(resumed[5], json!(legacy_dir));
+    let resumed_policy: Value = serde_json::from_slice(&std::fs::read(
+        legacy_dir.join("antigravity-cli/settings.json"),
+    )?)?;
+    assert_eq!(resumed_policy["agentMode"], "plan");
     let archived = send_rpc(
         &mut ws,
         4,

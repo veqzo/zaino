@@ -109,6 +109,7 @@ pub struct MockDaemonClient {
     sync_status_calls: AtomicUsize,
     workspaces: Mutex<Vec<WorkspaceDto>>,
     sessions: Mutex<Vec<SessionDto>>,
+    session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
     lineups: Mutex<LineupListResult>,
     lineup_refusal: Mutex<Option<String>>,
     usage: Mutex<UsageGetResult>,
@@ -242,6 +243,7 @@ impl MockDaemonClient {
             restart_calls: AtomicUsize::new(0),
             workspaces: Mutex::new(Vec::new()),
             sessions: Mutex::new(Vec::new()),
+            session_events: Mutex::new(Vec::new()),
             lineups: Mutex::new(LineupListResult::default()),
             lineup_refusal: Mutex::new(None),
             usage: Mutex::new(UsageGetResult::default()),
@@ -474,6 +476,32 @@ impl MockDaemonClient {
         drop(self.notifications.send(notification));
     }
 
+    /// Supplies persisted Session history without sending a live notification.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn record_session_event(&self, event: zaino_protocol::SessionEventEnvelope) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("mock lock")
+            .iter_mut()
+            .find(|session| session.id == event.session_id && session.latest_seq <= event.seq)
+        {
+            session.latest_seq = event.seq;
+            match &event.event {
+                zaino_protocol::SessionEventKind::ModelModeChanged { model, mode } => {
+                    session.model.clone_from(model);
+                    session.mode.clone_from(mode);
+                }
+                zaino_protocol::SessionEventKind::StateChanged { state, error, .. } => {
+                    session.state = *state;
+                    session.error.clone_from(error);
+                }
+                _ => {}
+            }
+        }
+        self.session_events.lock().expect("mock lock").push(event);
+    }
+
     /// Replaces the `packages.list` result.
     pub fn set_packages(&self, packages: PackagesListResult) {
         if let Ok(mut guard) = self.packages.lock() {
@@ -599,6 +627,37 @@ fn selection_not_advertised(kind: &str) -> DaemonClientError {
         code: DOMAIN_ERROR,
         message: format!("Harness did not advertise the requested {kind}"),
         data: None,
+    }
+}
+
+impl MockDaemonClient {
+    fn select_session_choice(
+        &self,
+        session_id: &str,
+        choice: &str,
+        model: bool,
+    ) -> MockResponse<SessionDto> {
+        let lock_error = |_| DaemonClientError::Transport {
+            detail: "mock lock poisoned".into(),
+        };
+        let mut sessions = self.sessions.lock().map_err(lock_error)?;
+        let kind = if model { "model" } else { "mode" };
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.id == session_id)
+            .ok_or_else(|| selection_not_advertised(kind))?;
+        let selection = if model {
+            &mut session.model
+        } else {
+            &mut session.mode
+        };
+        let selected = selection
+            .as_mut()
+            .filter(|selection| selection.available.iter().any(|option| option.id == choice))
+            .ok_or_else(|| selection_not_advertised(kind))?;
+        selected.current_id = choice.into();
+        session.latest_seq += 1;
+        Ok(session.clone())
     }
 }
 
@@ -1207,9 +1266,18 @@ impl DaemonClient for MockDaemonClient {
                     data: None,
                 })?;
             session.state = SessionStateKind::WaitingForReply;
-            Ok(SessionPromptResult {
-                session: session.clone(),
-            })
+            session.latest_seq += 1;
+            let event = zaino_protocol::SessionEventEnvelope {
+                session_id: session.id.clone(),
+                seq: session.latest_seq,
+                timestamp_ms: 0,
+                event: zaino_protocol::SessionEventKind::PromptSubmitted { text: params.text },
+            };
+            let session = session.clone();
+            drop(guard);
+            self.record_session_event(event.clone());
+            self.emit_notification(DaemonNotification::SessionEvent(event));
+            Ok(SessionPromptResult { session })
         })
     }
 
@@ -1238,16 +1306,22 @@ impl DaemonClient for MockDaemonClient {
 
     fn session_set_model(
         &self,
-        _params: SessionSetModelParams,
+        params: SessionSetModelParams,
     ) -> ClientFuture<'_, SessionSetModelResult> {
-        Box::pin(async { Err(selection_not_advertised("model")) })
+        Box::pin(async move {
+            self.select_session_choice(&params.session_id, &params.model_id, true)
+                .map(|session| SessionSetModelResult { session })
+        })
     }
 
     fn session_set_mode(
         &self,
-        _params: SessionSetModeParams,
+        params: SessionSetModeParams,
     ) -> ClientFuture<'_, SessionSetModeResult> {
-        Box::pin(async { Err(selection_not_advertised("mode")) })
+        Box::pin(async move {
+            self.select_session_choice(&params.session_id, &params.mode_id, false)
+                .map(|session| SessionSetModeResult { session })
+        })
     }
 
     fn session_permission(
@@ -1323,10 +1397,23 @@ impl DaemonClient for MockDaemonClient {
                     message: format!("session `{}` not found", params.session_id),
                     data: None,
                 })?;
-            let latest_seq = session.latest_seq;
+            let events: Vec<_> = self
+                .session_events
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".into(),
+                })?
+                .iter()
+                .filter(|event| {
+                    event.session_id == params.session_id
+                        && event.seq > params.after_seq.unwrap_or(0)
+                })
+                .cloned()
+                .collect();
+            let latest_seq = events.last().map_or(session.latest_seq, |event| event.seq);
             Ok(SessionSubscribeResult {
                 session,
-                events: Vec::new(),
+                events,
                 latest_seq,
             })
         })

@@ -1,7 +1,7 @@
 use gpui::{App, Bounds, InputHandler, Pixels, Point, UTF16Selection, Window};
 use std::{ops::Range, rc::Rc};
 
-use super::{Composition, Field, FieldLayout, Selection, single_line};
+use super::{Composition, Field, FieldLayout, Selection};
 
 pub(super) struct NativeInput {
     pub(super) field: Field,
@@ -73,7 +73,7 @@ impl InputHandler for NativeInput {
         if !self.field.focus.is_focused(window) {
             return;
         }
-        let text = single_line(text);
+        let text = self.field.clean_text(text);
         let mut editor = self.field.editor.borrow_mut();
         if text.is_empty() {
             editor.cancel_composition();
@@ -139,14 +139,10 @@ impl InputHandler for NativeInput {
     ) -> Option<usize> {
         let layout = &self.layout;
         let editor = self.field.editor.borrow();
-        if !layout.bounds.contains(&point) || !layout.shows(&editor.text) {
+        if !layout.bounds().contains(&point) || !layout.shows(&editor.text) {
             return None;
         }
-        Some(
-            editor.text[..layout.index_at(point.x)]
-                .encode_utf16()
-                .count(),
-        )
+        Some(editor.text[..layout.index_at(point)].encode_utf16().count())
     }
 }
 

@@ -20,6 +20,8 @@ use crate::theme::{colors, layout};
 use crate::ui::KeyboardControl as _;
 use crate::ui::sync_row::sync_tooltip;
 
+mod session;
+
 const TAB_WIDTH: f32 = 160.0;
 const TAB_INSET: f32 = 16.0;
 const WORKSPACE_REFRESH: Duration = Duration::from_secs(2);
@@ -37,6 +39,7 @@ pub(super) struct WorkspaceShell {
     pub(super) watch: Option<gpui::Task<()>>,
     pub(super) save: Option<tokio::task::JoinHandle<()>>,
     selection_menu: Option<(String, SelectionControl)>,
+    sessions: session::Sessions,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +108,7 @@ impl ZainoShell {
                             }
                             cx.notify();
                         }
+                        shell.watch_selected_session(cx);
                     }
                     Ok(Err(err)) => tracing::warn!(%err, "could not list Workspaces and Sessions"),
                     Err(err) => tracing::warn!(%err, "Workspace refresh worker stopped"),
@@ -146,6 +150,7 @@ impl ZainoShell {
         let previous = self.workspace_shell.model.layout.clone();
         if change(&mut self.workspace_shell.model) {
             self.state.navigate(NavRoute::Workspace);
+            self.watch_selected_session(cx);
             if previous != self.workspace_shell.model.layout {
                 self.save_workspace_tabs();
             }
@@ -512,6 +517,7 @@ impl ZainoShell {
                             .hover(|style| style.text_color(colors::TEXT.to_hsla()))
                             .on_click(cx.listener(move |shell, _, _, cx| {
                                 if shell.workspace_shell.model.close(&close_tab) {
+                                    shell.watch_selected_session(cx);
                                     shell.save_workspace_tabs();
                                     cx.notify();
                                 }
@@ -592,10 +598,12 @@ impl ZainoShell {
             .iter()
             .find(|option| option.id == selection.current_id)
             .map_or(selection.current_id.as_str(), |option| option.name.as_str());
+        let current_selector = format!("session-current-{label}-{}", selection.current_id);
         div()
             .child(
                 div()
                     .id(label)
+                    .debug_selector(move || format!("session-select-{label}"))
                     .px(px(8.0))
                     .py(px(6.0))
                     .rounded(px(layout::ROW_RADIUS))
@@ -606,7 +614,12 @@ impl ZainoShell {
                         shell.workspace_shell.selection_menu = (!open).then(|| menu.clone());
                         cx.notify();
                     }))
-                    .child(format!("{label} · {current}")),
+                    .child(
+                        div()
+                            .id("current-choice")
+                            .debug_selector(move || current_selector)
+                            .child(format!("{label} · {current}")),
+                    ),
             )
             .children(open.then(|| {
                 div()
@@ -619,8 +632,10 @@ impl ZainoShell {
                         let session_id = session_id.to_owned();
                         let id = option.id.clone();
                         let current = option.id == selection.current_id;
+                        let selector = format!("session-option-{label}-{id}");
                         div()
                             .id(gpui::SharedString::from(id.clone()))
+                            .debug_selector(move || selector)
                             .px(px(8.0))
                             .py(px(6.0))
                             .rounded(px(layout::ROW_RADIUS))
@@ -639,8 +654,33 @@ impl ZainoShell {
             }))
     }
 
-    pub(super) fn render_workspace_content(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_workspace_content(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let model = &self.workspace_shell.model;
+        if let Some(Tab::Session(id)) = model.active()
+            && let Some(session) = model.session(id)
+        {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(self.render_session_metadata(session, cx))
+                .child(self.render_session_timeline(
+                    session,
+                    cx,
+                    session::motion_enabled(window, cx),
+                ))
+                .children(session.error.as_ref().map(|error| {
+                    div()
+                        .w_full()
+                        .max_w(px(660.0))
+                        .px(px(20.0))
+                        .pb(px(10.0))
+                        .text_color(colors::DANGER.to_hsla())
+                        .child(error.clone())
+                }))
+                .child(self.render_composer(session, window, cx));
+        }
         let text = match model.active() {
             Some(Tab::Session(id)) => model
                 .session(id)
@@ -657,32 +697,30 @@ impl ZainoShell {
             .flex_col()
             .gap(px(12.0))
             .text_color(colors::TEXT_2.to_hsla())
-            .child(text)
-            .children(
-                model
-                    .active()
-                    .and_then(Tab::session_id)
-                    .and_then(|id| model.session(id))
-                    .map(|session| {
-                        div().flex().gap(px(8.0)).children(
-                            [
-                                (SelectionControl::Model, &session.model),
-                                (SelectionControl::Mode, &session.mode),
-                            ]
-                            .into_iter()
-                            .filter_map(|(control, selection)| {
-                                let selection =
-                                    selection.as_ref().filter(|s| !s.available.is_empty())?;
-                                Some(self.render_selection_control(
-                                    &session.id,
-                                    control,
-                                    selection,
-                                    cx,
-                                ))
-                            }),
-                        )
-                    }),
+            .child(
+                div()
+                    .id("workspace-placeholder")
+                    .debug_selector(|| "workspace-no-tabs".to_owned())
+                    .child(text),
             )
+    }
+
+    fn render_session_selections(
+        &self,
+        session: &zaino_protocol::SessionDto,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div().flex().gap(px(8.0)).children(
+            [
+                (SelectionControl::Model, &session.model),
+                (SelectionControl::Mode, &session.mode),
+            ]
+            .into_iter()
+            .filter_map(|(control, selection)| {
+                let selection = selection.as_ref().filter(|s| !s.available.is_empty())?;
+                Some(self.render_selection_control(&session.id, control, selection, cx))
+            }),
+        )
     }
 }
 
@@ -710,6 +748,7 @@ fn session_status(state: SessionStateKind) -> (crate::theme::ColorToken, Option<
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
+    mod session_view;
     use gpui::{Modifiers, TestAppContext};
     use tokio::runtime::Builder;
     use zaino_protocol::{SessionCreateParams, WorkspaceAddParams};

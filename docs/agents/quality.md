@@ -13,8 +13,17 @@ Review new license terms before extending the list in `deny.toml`.
 
 ## What blocks Rust quality
 
-The full suite must pass on Linux, Windows and macOS. The Linux policy
-job must also pass. Keep `Rust quality` as the single required check.
+Each OS runs `node scripts/check.mjs --ci lint` and
+`node scripts/check.mjs --ci tests` in parallel. Both suites must pass
+on Linux, Windows and macOS. Dependency checks, coverage and mutation
+testing run on separate Linux runners. Keep `Rust quality` as the single
+required check. A new PR commit cancels the previous run for that PR.
+
+Each suite caches Cargo downloads separately. Build jobs also cache
+compiled dependencies per platform and toolchain. They rebuild workspace
+crates and rerun checks on every run. Native jobs omit debug symbols
+to reduce compile time and cache size. Debug assertions stay enabled.
+For a cold build, change the relevant cache key in the workflow.
 
 - Tidy limits GPUI to the Client. Only the Client and Daemon may declare
   Tokio, tokio-util or tokio-tungstenite as normal dependencies.
@@ -24,7 +33,7 @@ job must also pass. Keep `Rust quality` as the single required check.
   lines). Run `cargo llvm-cov --locked -p zaino-protocol --summary-only`
   with the llvm-tools-preview component. Raise the floor in the workflow
   when coverage improves.
-- The policy job changes Harness metadata and bind logic in its disposable
+- The mutation job changes Harness metadata and bind logic in its disposable
   checkout. Each change that compiles must make a test fail. To repeat this
   locally, use a clean checkout and run
   `cargo mutants -p zaino-protocol -f harness_kind.rs -f bind.rs -C=--locked -o target`

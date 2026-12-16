@@ -14,11 +14,17 @@ function cargo(...args) {
   }
 }
 
-cargo("fmt", "--all", "--check");
-cargo("lint");
+// CI runs these suites on separate runners. Bare --ci still runs both locally.
+const [mode, suite] = process.argv.slice(2);
+if (suite !== "tests") {
+  cargo("fmt", "--all", "--check");
+  cargo("lint");
+}
 // Keep the warm local run short. CI also runs the process and Git suites.
-const selection = process.argv.includes("--ci")
-  ? ["--no-fail-fast"]
-  : ["--max-fail=5", "-E", "kind(lib) | package(=zaino-protocol) | test(/^tidy::/)"];
-cargo("nextest", "run", "--workspace", "--locked", ...selection);
-cargo("test", "--workspace", "--doc", "--locked");
+if (suite !== "lint") {
+  const selection = mode === "--ci"
+    ? ["--no-fail-fast"]
+    : ["--max-fail=5", "-E", "kind(lib) | package(=zaino-protocol) | test(/^tidy::/)"];
+  cargo("nextest", "run", "--workspace", "--locked", ...selection);
+  cargo("test", "--workspace", "--doc", "--locked");
+}

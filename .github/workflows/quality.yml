@@ -8,41 +8,81 @@ on:
 permissions:
   contents: read
 
+# A newer commit replaces only the previous run for the same pull request.
+concurrency:
+  group: quality-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   native:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2025, macos-15]
+        suite: [tests, lint]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      # Omit debug symbols while retaining debug assertions and overflow checks.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.os }}-${{ matrix.suite }}
+          cache-bin: false
+      - if: matrix.suite == 'tests'
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
           tool: cargo-nextest@0.9.154
-      - run: node scripts/check.mjs --ci
+      - run: node scripts/check.mjs --ci ${{ matrix.suite }}
 
   policy:
+    name: policy (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: mutations
+            tools: cargo-mutants@27.1.0
+            target: target
+          - suite: coverage
+            tools: cargo-llvm-cov@0.9.4
+            target: target/llvm-cov-target
+          - suite: dependencies
+            tools: cargo-deny@0.22.3,cargo-audit@0.23.0
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.suite }}
+          cache-bin: false
+          cache-targets: ${{ matrix.suite != 'dependencies' }}
+          workspaces: . -> ${{ matrix.target || 'target' }}
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
         with:
-          tool: cargo-deny@0.22.3,cargo-audit@0.23.0,cargo-llvm-cov@0.9.4,cargo-mutants@27.1.0
-      - run: cargo deny --locked check
-      - run: cargo audit
-      - run: rustup component add llvm-tools-preview
-      - run: cargo llvm-cov --locked -p zaino-protocol --summary-only --fail-under-lines 82.96
+          tool: ${{ matrix.tools }}
+      - if: matrix.suite == 'dependencies'
+        run: |
+          cargo deny --locked check
+          cargo audit
+      - if: matrix.suite == 'coverage'
+        run: |
+          rustup component add llvm-tools-preview
+          cargo llvm-cov --locked -p zaino-protocol --summary-only --fail-under-lines 82.96
       - name: Require tests to catch changes to Harness metadata and bind policy
+        if: matrix.suite == 'mutations'
         # A mutation can leave parameters unused. Test the changed behavior anyway.
         env:
           CARGO_BUILD_WARNINGS: warn
+          CARGO_INCREMENTAL: "1"
         run: cargo mutants --in-place -p zaino-protocol -f harness_kind.rs -f bind.rs -C=--locked -o target
 
   quality:

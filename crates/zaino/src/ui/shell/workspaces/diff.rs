@@ -110,14 +110,22 @@ struct Position {
 type Key = (String, String, String);
 
 #[derive(Default)]
+enum Preview {
+    #[default]
+    Loading,
+    Unchanged,
+    Failed(String),
+    Ready(Arc<FileDiff>, Arc<Patch>),
+}
+
+#[derive(Default)]
 pub(super) struct Drawer {
     panel: Option<Panel>,
     workspace: Option<String>,
     files: Option<Result<Vec<DiffFile>, String>>,
-    list_task: Option<gpui::Task<()>>,
+    refresh_task: Option<gpui::Task<()>>,
     key: Option<Key>,
-    patch: Option<Result<(FileDiff, Arc<Patch>), String>>,
-    patch_task: Option<gpui::Task<()>>,
+    patch: Preview,
     positions: BTreeMap<Key, Position>,
     selection: Option<(usize, usize)>,
 }
@@ -136,7 +144,6 @@ impl ZainoShell {
             .map(|s| s.workspace_id.clone());
         if drawer.workspace != workspace {
             drawer.files = None;
-            drawer.list_task = None;
             drawer.workspace.clone_from(&workspace);
         }
         let key = match (model.current(), active) {
@@ -153,8 +160,7 @@ impl ZainoShell {
                     ))
         });
         if drawer.key != key {
-            drawer.patch_task = None;
-            drawer.patch = None;
+            drawer.patch = Preview::Loading;
             drawer.selection = None;
             drawer.key.clone_from(&key);
         }
@@ -162,54 +168,81 @@ impl ZainoShell {
             drawer.panel = None;
             return;
         };
-        if drawer.list_task.is_none() {
-            let params = WorkspaceDiffParams {
-                workspace_id: workspace_id.clone(),
-            };
-            let client = client.clone();
-            let job = self
-                .tokio_rt
-                .spawn(async move { client.workspace_diff(params).await });
-            drawer.list_task = Some(cx.spawn(async move |this, cx| {
-                let result = job
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()));
-                drop(this.update(cx, |shell, cx| {
-                    let drawer = &mut shell.workspace_shell.drawer;
-                    drawer.files = Some(result);
-                    drawer.list_task = None;
-                    cx.notify();
-                }));
-            }));
+        // One refresh owns both calls. Keep the current preview visible while it runs.
+        if drawer.refresh_task.is_some() {
+            return;
         }
-        if let Some(key) = key
-            && drawer.patch.is_none()
-            && drawer.patch_task.is_none()
-        {
-            let params = FileDiffParams {
-                workspace_id,
-                path: key.2.clone(),
-            };
-            drawer.positions.entry(key).or_default();
-            let job = self.tokio_rt.spawn(async move {
-                let mut file = client.file_diff(params).await.map_err(|e| e.to_string())?;
-                tokio::task::spawn_blocking(move || {
-                    let patch = Patch::parse(&file.patch, file.file.status);
-                    file.patch = String::new();
-                    (file, Arc::new(patch))
+        let previous = match &drawer.patch {
+            Preview::Ready(file, patch) => Some((file.clone(), patch.clone())),
+            _ => None,
+        };
+        let path = key.as_ref().map(|k| k.2.clone());
+        if let Some(k) = &key {
+            drawer.positions.entry(k.clone()).or_default();
+        }
+        let target = workspace_id.clone();
+        let job = self.tokio_rt.spawn(async move {
+            let files = client
+                .workspace_diff(WorkspaceDiffParams {
+                    workspace_id: target.clone(),
                 })
                 .await
-                .map_err(|e| e.to_string())
-            });
-            drawer.patch_task = Some(cx.spawn(async move |this, cx| {
-                let result = job.await.unwrap_or_else(|e| Err(e.to_string()));
-                drop(this.update(cx, |shell, cx| {
-                    shell.workspace_shell.drawer.patch = Some(result);
-                    cx.notify();
-                }));
+                .map_err(|e| e.to_string())?;
+            let preview = if let Some(path) = path.filter(|p| files.iter().any(|f| f.path == *p)) {
+                match client
+                    .file_diff(FileDiffParams {
+                        workspace_id: target,
+                        path,
+                    })
+                    .await
+                {
+                    Ok(file) => tokio::task::spawn_blocking(move || {
+                        // Counts alone cannot identify edits. Compare the source off the UI thread.
+                        let rows = match previous {
+                            Some((old, parsed))
+                                if old.patch == file.patch
+                                    && old.file.status == file.file.status =>
+                            {
+                                parsed
+                            }
+                            _ => Arc::new(Patch::parse(&file.patch, file.file.status)),
+                        };
+                        Preview::Ready(Arc::new(file), rows)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?,
+                    Err(e) => Preview::Failed(e.to_string()),
+                }
+            } else {
+                Preview::Unchanged
+            };
+            Ok::<_, String>((files, preview))
+        });
+        drawer.refresh_task = Some(cx.spawn(async move |this, cx| {
+            let result = job.await.unwrap_or_else(|e| Err(e.to_string()));
+            drop(this.update(cx, |shell, cx| {
+                let drawer = &mut shell.workspace_shell.drawer;
+                drawer.refresh_task = None;
+                if drawer.key != key || drawer.workspace.as_ref() != Some(&workspace_id) {
+                    shell.watch_diff(cx);
+                    return;
+                }
+                let (files, preview) = match result {
+                    Ok((files, preview)) => (Ok(files), preview),
+                    Err(e) => (Err(e.clone()), Preview::Failed(e)),
+                };
+                let same = match (&drawer.patch, &preview) {
+                    (Preview::Ready(_, old), Preview::Ready(_, new)) => Arc::ptr_eq(old, new),
+                    _ => false,
+                };
+                if !same {
+                    drawer.selection = None;
+                }
+                drawer.files = Some(files);
+                drawer.patch = preview;
+                cx.notify();
             }));
-        }
+        }));
     }
 
     pub(in crate::ui::shell) fn toggle_panel(&mut self, cx: &mut Context<Self>) {
@@ -363,8 +396,6 @@ impl ZainoShell {
 
     fn retry_diff(cx: &Context<Self>) -> gpui::Stateful<Div> {
         button("diff-retry", "Retry").on_click(cx.listener(|shell, _, _, cx| {
-            shell.workspace_shell.drawer.patch = None;
-            shell.workspace_shell.drawer.patch_task = None;
             shell.watch_diff(cx);
             cx.notify();
         }))
@@ -450,15 +481,23 @@ impl ZainoShell {
             .font_family(self.fonts.mono.clone())
             .text_size(px(12.));
         let (file, patch) = match &drawer.patch {
-            None => return body.child("Loading…"),
-            Some(Err(e)) => {
+            Preview::Loading => return body.child("Loading…"),
+            Preview::Unchanged => {
+                return body.items_center().justify_center().child(
+                    div()
+                        .id("diff-unchanged")
+                        .debug_selector(|| "diff-unchanged".into())
+                        .child("This file has no changes."),
+                );
+            }
+            Preview::Failed(e) => {
                 return body
                     .items_center()
                     .justify_center()
                     .child(e.clone())
                     .child(Self::retry_diff(cx));
             }
-            Some(Ok(data)) => data,
+            Preview::Ready(file, patch) => (file, patch),
         };
         let Some(position) = drawer.key.as_ref().and_then(|k| drawer.positions.get(k)) else {
             return body;
@@ -635,7 +674,7 @@ impl ZainoShell {
         }
         if key == "c"
             && let Some((a, b)) = drawer.selection
-            && let Some(Ok((_, patch))) = &drawer.patch
+            && let Preview::Ready(_, patch) = &drawer.patch
         {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(patch.copy(a, b)));
             return true;

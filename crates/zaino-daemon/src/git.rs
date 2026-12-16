@@ -630,10 +630,21 @@ pub(crate) fn run_git_bounded<'a>(
     limit: u64,
 ) -> Result<GitOutput, GitError> {
     let args: Vec<_> = args.into_iter().collect();
-    let output = run_git_raw_full(
+    let output = run_git_raw_bounded(programs, cwd, &args, limit)?;
+    require_git_success(output, &args)
+}
+
+/// As for `run_git_bounded`, but let the caller interpret Git's exit code.
+pub(crate) fn run_git_raw_bounded(
+    programs: &ProgramTable,
+    cwd: Option<&Path>,
+    args: &[&str],
+    limit: u64,
+) -> Result<GitOutput, GitError> {
+    run_git_raw_full(
         programs,
         cwd,
-        &args,
+        args,
         DEFAULT_GIT_TIMEOUT,
         false,
         None,
@@ -641,8 +652,7 @@ pub(crate) fn run_git_bounded<'a>(
             stdout: limit,
             ..CaptureLimits::default()
         },
-    )?;
-    require_git_success(output, &args)
+    )
 }
 
 /// Requires a zero exit status and redacts Git diagnostics.

@@ -1,9 +1,11 @@
 use super::WORKSPACE_GIT_TIMEOUT;
-use crate::git::{run_git, run_git_raw};
+use crate::git::{run_git, run_git_raw, run_git_raw_bounded};
 use crate::programs::ProgramTable;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use zaino_protocol::{DiffFile, DiffStatus};
+
+const PATCH_LIMIT: u64 = 1_048_576;
 
 pub(crate) struct Changes<'a> {
     programs: &'a ProgramTable,
@@ -44,11 +46,27 @@ impl<'a> Changes<'a> {
     }
 
     pub(crate) fn patch(&self, path: &str) -> Result<zaino_protocol::FileDiff> {
-        let file = self
-            .files()?
-            .into_iter()
-            .find(|f| f.path == path)
-            .context("not a changed path")?;
+        let Some(file) = self.tracked()?.into_iter().find(|f| f.path == path) else {
+            let paths = self.untracked()?;
+            ensure!(
+                paths.split_terminator('\0').any(|p| p == path),
+                "not a changed path"
+            );
+            let file = self.addition(path)?;
+            let (text, sizes) = if file.added.is_some() {
+                (self.compare_empty(path, "--patch")?, None)
+            } else {
+                (
+                    String::new(),
+                    Some([0, self.cwd.join(path).symlink_metadata()?.len()]),
+                )
+            };
+            return Ok(zaino_protocol::FileDiff {
+                file,
+                patch: text,
+                sizes,
+            });
+        };
         if file.added.is_none() {
             let old = if file.status == DiffStatus::Added {
                 0
@@ -89,7 +107,7 @@ impl<'a> Changes<'a> {
         if let Some(old) = &file.old_path {
             args.push(old);
         }
-        let output = crate::git::run_git_bounded(self.programs, Some(self.cwd), args, 1_048_576)?;
+        let output = crate::git::run_git_bounded(self.programs, Some(self.cwd), args, PATCH_LIMIT)?;
         Ok(zaino_protocol::FileDiff {
             file,
             patch: output.stdout_lossy(),
@@ -98,6 +116,77 @@ impl<'a> Changes<'a> {
     }
 
     pub(crate) fn files(&self) -> Result<Vec<DiffFile>> {
+        let mut files = self.tracked()?;
+        let tracked: std::collections::HashSet<_> = files.iter().map(|f| f.path.clone()).collect();
+        for path in self.untracked()?.split_terminator('\0') {
+            if !path.ends_with('/') && !tracked.contains(path) {
+                files.push(self.addition(path)?);
+            }
+        }
+        Ok(files)
+    }
+
+    fn untracked(&self) -> Result<String> {
+        let output = run_git(
+            self.programs,
+            Some(self.cwd),
+            ["ls-files", "--others", "--exclude-standard", "-z", "--"],
+        )?;
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
+    fn addition(&self, path: &str) -> Result<DiffFile> {
+        let stats = self.compare_empty(path, "--numstat")?;
+        let count = stats.split_once('\t').context("missing numstat")?.0;
+        let added = if count == "-" {
+            None
+        } else {
+            Some(count.parse()?)
+        };
+        Ok(DiffFile {
+            path: path.to_owned(),
+            old_path: None,
+            status: DiffStatus::Added,
+            added,
+            removed: added.map(|_| 0),
+        })
+    }
+
+    fn compare_empty(&self, path: &str, format: &str) -> Result<String> {
+        let full = self.cwd.join(path);
+        let parent = full.parent().context("missing parent")?;
+        ensure!(
+            dunce::canonicalize(parent)?.starts_with(dunce::canonicalize(self.cwd)?),
+            "outside Workspace"
+        );
+        let kind = full.symlink_metadata()?.file_type();
+        ensure!(kind.is_file() || kind.is_symlink(), "not a file");
+        // Git treats /dev/null as an empty file on all platforms. With --no-index
+        // it reads the link itself and returns 1 for differences.
+        let output = run_git_raw_bounded(
+            self.programs,
+            Some(self.cwd),
+            &[
+                "diff",
+                "--no-index",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                format,
+                "--",
+                "/dev/null",
+                path,
+            ],
+            PATCH_LIMIT,
+        )?;
+        ensure!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "cannot compare untracked file"
+        );
+        Ok(output.stdout_lossy())
+    }
+
+    fn tracked(&self) -> Result<Vec<DiffFile>> {
         let output = run_git(
             self.programs,
             Some(self.cwd),

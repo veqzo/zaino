@@ -65,6 +65,7 @@ impl ZainoShell {
         client: Arc<dyn DaemonClient>,
         cx: &mut Context<Self>,
     ) {
+        let daemon = self.daemon.clone();
         let path = self.workspace_shell.path.clone();
         let load = !self.workspace_shell.loaded;
         let runtime = self.tokio_rt.clone();
@@ -97,9 +98,10 @@ impl ZainoShell {
             // List RPCs are authoritative for new and archived Sessions even when no
             // Client subscribed to that Session's stream.
             loop {
+                let daemon = daemon.clone();
                 let client = client.clone();
                 let result = runtime
-                    .spawn(async move { WorkspaceSnapshot::fetch(client.as_ref()).await })
+                    .spawn(async move { WorkspaceSnapshot::fetch(client.as_ref(), &daemon).await })
                     .await;
                 let update = this.update(cx, |shell, cx| match result {
                     Ok(Ok(snapshot)) => {
@@ -442,7 +444,9 @@ impl ZainoShell {
                     .flatten()
             });
             let title = match tab {
-                Tab::Session(_) => session.map_or_else(|| "Session".into(), session_title),
+                Tab::Session(_) => {
+                    session.map_or_else(|| "Session".into(), |session| session_title(session))
+                }
                 Tab::Diff { path, .. } => {
                     path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
                 }
@@ -707,7 +711,7 @@ impl ZainoShell {
         let text = match model.active() {
             Some(Tab::Session(id)) => model
                 .session(id)
-                .map_or_else(|| "Session".into(), session_title),
+                .map_or_else(|| "Session".into(), |session| session_title(session)),
             Some(Tab::Diff { path, .. }) => path.clone(),
             Some(Tab::NewSession) => "New session".into(),
             None => "No open tabs. Pick a session on the left.".into(),

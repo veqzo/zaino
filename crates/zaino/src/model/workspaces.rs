@@ -9,6 +9,35 @@ use zaino_protocol::{SessionDto, SessionListParams, WorkspaceDto};
 use super::settings::{ClientSettingsError, load_client_json, save_client_json};
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DaemonId(pub(crate) Option<String>);
+
+impl DaemonId {
+    pub(crate) fn tabs_file(&self) -> String {
+        use sha2::{Digest as _, Sha256};
+        match &self.0 {
+            None => "workspace-tabs.json".into(),
+            Some(destination) => format!(
+                "workspace-tabs-{:x}.json",
+                Sha256::digest(destination.as_bytes())
+            ),
+        }
+    }
+}
+
+/// Wire IDs are unique only within their originating Daemon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedByDaemon<T> {
+    pub(crate) daemon: DaemonId,
+    value: T,
+}
+impl<T> std::ops::Deref for OwnedByDaemon<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -37,7 +66,7 @@ struct TabSet {
 }
 
 impl TabSet {
-    fn remove_missing_sessions(&mut self, sessions: &BTreeMap<String, SessionDto>) {
+    fn remove_missing_sessions(&mut self, sessions: &BTreeMap<String, OwnedByDaemon<SessionDto>>) {
         // Drop the active tab last so fallback only considers tabs that will survive.
         let mut closed: Vec<_> = self
             .tabs
@@ -94,12 +123,15 @@ impl TabLayout {
 
 #[derive(Default, Eq, PartialEq)]
 pub(crate) struct WorkspaceSnapshot {
-    workspaces: Vec<WorkspaceDto>,
-    sessions: BTreeMap<String, SessionDto>,
+    workspaces: Vec<OwnedByDaemon<WorkspaceDto>>,
+    sessions: BTreeMap<String, OwnedByDaemon<SessionDto>>,
 }
 
 impl WorkspaceSnapshot {
-    pub(crate) async fn fetch(client: &dyn DaemonClient) -> Result<Self, DaemonClientError> {
+    pub(crate) async fn fetch(
+        client: &dyn DaemonClient,
+        daemon: &DaemonId,
+    ) -> Result<Self, DaemonClientError> {
         let (workspaces, sessions) = tokio::try_join!(
             client.workspace_list(),
             client.session_list(SessionListParams::default()),
@@ -114,10 +146,25 @@ impl WorkspaceSnapshot {
                         .iter()
                         .any(|ws| ws.id == session.workspace_id)
             })
-            .map(|session| (session.id.clone(), session))
+            .map(|session| {
+                (
+                    session.id.clone(),
+                    OwnedByDaemon {
+                        daemon: daemon.clone(),
+                        value: session,
+                    },
+                )
+            })
             .collect();
         Ok(Self {
-            workspaces: workspaces.workspaces,
+            workspaces: workspaces
+                .workspaces
+                .into_iter()
+                .map(|value| OwnedByDaemon {
+                    daemon: daemon.clone(),
+                    value,
+                })
+                .collect(),
             sessions,
         })
     }
@@ -172,25 +219,25 @@ impl Workspaces {
         true
     }
 
-    pub(crate) fn workspaces(&self) -> &[WorkspaceDto] {
+    pub(crate) fn workspaces(&self) -> &[OwnedByDaemon<WorkspaceDto>] {
         &self.snapshot.workspaces
     }
 
-    pub(crate) fn workspace(&self, id: &str) -> Option<&WorkspaceDto> {
+    pub(crate) fn workspace(&self, id: &str) -> Option<&OwnedByDaemon<WorkspaceDto>> {
         self.workspaces().iter().find(|ws| ws.id == id)
     }
 
     pub(crate) fn sessions_in<'a>(
         &'a self,
         workspace: &'a str,
-    ) -> impl Iterator<Item = &'a SessionDto> {
+    ) -> impl Iterator<Item = &'a OwnedByDaemon<SessionDto>> {
         self.snapshot
             .sessions
             .values()
             .filter(move |session| session.workspace_id == workspace)
     }
 
-    pub(crate) fn session(&self, id: &str) -> Option<&SessionDto> {
+    pub(crate) fn session(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {
         self.snapshot.sessions.get(id)
     }
 
@@ -198,7 +245,7 @@ impl Workspaces {
         if let Some(current) = self.snapshot.sessions.get_mut(&session.id)
             && current.latest_seq <= session.latest_seq
         {
-            *current = session;
+            current.value = session;
         }
     }
 

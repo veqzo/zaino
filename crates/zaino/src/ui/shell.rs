@@ -46,6 +46,7 @@ const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
 pub struct ZainoShell {
     tokio_rt: Arc<Runtime>,
     fonts: FontFamilies,
+    daemon: crate::model::workspaces::DaemonId,
     state: ShellState,
     workspace_shell: workspaces::WorkspaceShell,
     lineups: lineups::Lineups,
@@ -79,9 +80,9 @@ impl ZainoShell {
     /// Creates the shell and starts connecting / auto-launching `zaino-daemon` in the background.
     pub fn new(tokio_rt: Arc<Runtime>, fonts: FontFamilies, cx: &mut Context<Self>) -> Self {
         let settings_path = crate::model::client_settings_path().ok();
-        let tabs_path = settings_path
-            .as_ref()
-            .map(|path| path.with_file_name("workspace-tabs.json"));
+        let tabs_path = settings_path.as_ref().map(|path| {
+            path.with_file_name(crate::model::workspaces::DaemonId::default().tabs_file())
+        });
         let settings_page =
             cx.new(|cx| SettingsPage::new(Arc::clone(&tokio_rt), settings_path, cx));
         let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
@@ -133,6 +134,7 @@ impl ZainoShell {
         let mut shell = Self {
             tokio_rt,
             fonts,
+            daemon: crate::model::workspaces::DaemonId::default(),
             state: ShellState {
                 reduce_motion,
                 ..ShellState::default()

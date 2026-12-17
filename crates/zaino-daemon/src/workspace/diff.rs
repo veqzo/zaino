@@ -1,5 +1,8 @@
 use super::WORKSPACE_GIT_TIMEOUT;
-use crate::git::{GitError, run_git, run_git_bounded, run_git_raw, run_git_raw_bounded};
+use crate::git::{
+    GitError, WorkspaceGitAccess, run_workspace_git, run_workspace_git_bounded,
+    run_workspace_git_raw, run_workspace_git_raw_bounded,
+};
 use crate::programs::ProgramTable;
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
@@ -143,11 +146,12 @@ pub(crate) struct Changes<'a> {
 
 impl<'a> Changes<'a> {
     pub(crate) fn new(programs: &'a ProgramTable, cwd: &'a Path, cache: &'a Cache) -> Result<Self> {
-        let head = run_git_raw(
+        let head = run_workspace_git_raw(
             programs,
             Some(cwd),
             ["rev-parse", "--verify", "--quiet", "HEAD"],
             WORKSPACE_GIT_TIMEOUT,
+            WorkspaceGitAccess::ReadOnly,
         )?;
         let base = if head.status.success() {
             Self::merge_base(programs, cwd)?
@@ -155,10 +159,11 @@ impl<'a> Changes<'a> {
             ensure!(head.status.code() == Some(1), "cannot resolve HEAD");
             // Git supplies the empty tree even before the first commit. Hash
             // empty stdin without -w so this also works in SHA-256 repositories.
-            run_git(
+            run_workspace_git(
                 programs,
                 Some(cwd),
                 ["hash-object", "-t", "tree", "--stdin"],
+                WorkspaceGitAccess::ReadOnly,
             )?
             .stdout_lossy()
             .trim()
@@ -178,26 +183,35 @@ impl<'a> Changes<'a> {
             "refs/heads/main",
             "refs/heads/master",
         ] {
-            let check = run_git_raw(
+            let check = run_workspace_git_raw(
                 programs,
                 Some(cwd),
                 ["rev-parse", "--verify", "--quiet", candidate],
                 WORKSPACE_GIT_TIMEOUT,
+                WorkspaceGitAccess::ReadOnly,
             )?;
             if check.status.success() {
-                return Ok(
-                    run_git(programs, Some(cwd), ["merge-base", "HEAD", candidate])?
-                        .stdout_lossy()
-                        .trim()
-                        .to_owned(),
-                );
+                return Ok(run_workspace_git(
+                    programs,
+                    Some(cwd),
+                    ["merge-base", "HEAD", candidate],
+                    WorkspaceGitAccess::ReadOnly,
+                )?
+                .stdout_lossy()
+                .trim()
+                .to_owned());
             }
             ensure!(check.status.code() == Some(1), "cannot resolve base branch");
         }
-        Ok(run_git(programs, Some(cwd), ["rev-parse", "HEAD"])?
-            .stdout_lossy()
-            .trim()
-            .to_owned())
+        Ok(run_workspace_git(
+            programs,
+            Some(cwd),
+            ["rev-parse", "HEAD"],
+            WorkspaceGitAccess::ReadOnly,
+        )?
+        .stdout_lossy()
+        .trim()
+        .to_owned())
     }
 
     fn workspace_key(&self) -> u64 {
@@ -318,10 +332,15 @@ impl<'a> Changes<'a> {
                     self.base,
                     entry.file.old_path.as_ref().unwrap_or(&entry.file.path)
                 );
-                run_git(self.programs, Some(self.cwd), ["cat-file", "-s", &object])?
-                    .stdout_lossy()
-                    .trim()
-                    .parse::<u64>()?
+                run_workspace_git(
+                    self.programs,
+                    Some(self.cwd),
+                    ["cat-file", "-s", &object],
+                    WorkspaceGitAccess::ReadOnly,
+                )?
+                .stdout_lossy()
+                .trim()
+                .parse::<u64>()?
             };
             let lines = if old > CONTENT_LIMIT {
                 // Cache the size refusal too. Otherwise large deletions consume
@@ -380,9 +399,13 @@ impl<'a> Changes<'a> {
             if let Some(old) = &file.old_path {
                 args.push(old);
             }
-            return Ok(
-                run_git_bounded(self.programs, Some(self.cwd), args, PATCH_LIMIT)?.stdout_lossy(),
-            );
+            return Ok(run_workspace_git_bounded(
+                self.programs,
+                Some(self.cwd),
+                args,
+                PATCH_LIMIT,
+            )?
+            .stdout_lossy());
         }
         let full = self.cwd.join(&file.path);
         let parent = full.parent().context("missing parent")?;
@@ -392,10 +415,10 @@ impl<'a> Changes<'a> {
         );
         // Prefix a literal dash so Git cannot interpret it as stdin.
         let path = if file.path == "-" { "./-" } else { &file.path };
-        let output = run_git_raw_bounded(
+        let output = run_workspace_git_raw_bounded(
             self.programs,
             Some(self.cwd),
-            &[
+            [
                 "diff",
                 "--no-index",
                 "--no-color",
@@ -416,7 +439,7 @@ impl<'a> Changes<'a> {
     }
 
     fn entries(&self) -> Result<Vec<Entry>> {
-        let output = run_git(
+        let output = run_workspace_git(
             self.programs,
             Some(self.cwd),
             [
@@ -429,6 +452,7 @@ impl<'a> Changes<'a> {
                 &self.base,
                 "--",
             ],
+            WorkspaceGitAccess::ReadOnly,
         )?;
         let mut fields = output.stdout.split(|b| *b == 0);
         let mut entries = Vec::new();
@@ -459,10 +483,11 @@ impl<'a> Changes<'a> {
             }
             entries.push(entry);
         }
-        let others = run_git(
+        let others = run_workspace_git(
             self.programs,
             Some(self.cwd),
             ["ls-files", "--others", "--exclude-standard", "-z", "--"],
+            WorkspaceGitAccess::ReadOnly,
         )?;
         for path in others.stdout.split(|b| *b == 0) {
             if !path.is_empty() && !path.ends_with(b"/") && !tracked.contains(path) {
@@ -476,6 +501,7 @@ impl<'a> Changes<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::run_git;
     use std::fs;
 
     #[test]

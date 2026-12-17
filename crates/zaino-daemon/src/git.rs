@@ -655,6 +655,119 @@ pub(crate) fn run_git_raw_bounded(
     )
 }
 
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
+
+/// Whether a workspace Git command mutates repository state or only reads it.
+#[derive(Clone, Copy)]
+pub(crate) enum WorkspaceGitAccess {
+    ReadOnly,
+    Mutating,
+}
+
+fn workspace_git_args<I, S>(access: WorkspaceGitAccess, args: I) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut prefixed = Vec::new();
+    if matches!(access, WorkspaceGitAccess::ReadOnly) {
+        prefixed.push(std::ffi::OsString::from("--no-optional-locks"));
+    }
+    prefixed.push(std::ffi::OsString::from("-c"));
+    prefixed.push(std::ffi::OsString::from("core.fsmonitor=false"));
+    prefixed.push(std::ffi::OsString::from("-c"));
+    prefixed.push(std::ffi::OsString::from(format!(
+        "core.hooksPath={NULL_DEVICE}"
+    )));
+    prefixed.extend(args.into_iter().map(|arg| arg.as_ref().to_os_string()));
+    prefixed
+}
+
+/// Runs a hardened Git command in a workspace checkout and returns raw output.
+pub(crate) fn run_workspace_git_raw<I, S>(
+    programs: &ProgramTable,
+    cwd: Option<&Path>,
+    args: I,
+    timeout: Duration,
+    access: WorkspaceGitAccess,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_raw(programs, cwd, workspace_git_args(access, args), timeout)
+}
+
+/// Runs a hardened Git command in a workspace checkout and requires a zero exit status.
+pub(crate) fn run_workspace_git<I, S>(
+    programs: &ProgramTable,
+    cwd: Option<&Path>,
+    args: I,
+    access: WorkspaceGitAccess,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git(programs, cwd, workspace_git_args(access, args))
+}
+
+/// Runs a hardened read-only Git command in a workspace checkout with a stdout limit.
+pub(crate) fn run_workspace_git_bounded<I, S>(
+    programs: &ProgramTable,
+    cwd: Option<&Path>,
+    args: I,
+    limit: u64,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let prefixed = workspace_git_args(WorkspaceGitAccess::ReadOnly, args);
+    let output = run_git_raw_full(
+        programs,
+        cwd,
+        &prefixed,
+        DEFAULT_GIT_TIMEOUT,
+        false,
+        None,
+        CaptureLimits {
+            stdout: limit,
+            ..CaptureLimits::default()
+        },
+    )?;
+    require_git_success(output, &prefixed)
+}
+
+/// As for `run_workspace_git_bounded`, but lets the caller interpret Git's exit code.
+pub(crate) fn run_workspace_git_raw_bounded<I, S>(
+    programs: &ProgramTable,
+    cwd: Option<&Path>,
+    args: I,
+    limit: u64,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let prefixed = workspace_git_args(WorkspaceGitAccess::ReadOnly, args);
+    run_git_raw_full(
+        programs,
+        cwd,
+        &prefixed,
+        DEFAULT_GIT_TIMEOUT,
+        false,
+        None,
+        CaptureLimits {
+            stdout: limit,
+            ..CaptureLimits::default()
+        },
+    )
+}
+
 /// Requires a zero exit status and redacts Git diagnostics.
 pub(crate) fn require_git_success<S: AsRef<OsStr>>(
     output: GitOutput,

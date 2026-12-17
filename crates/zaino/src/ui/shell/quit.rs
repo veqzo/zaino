@@ -120,6 +120,50 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn quit_shortcut_reaches_owner_with_remote_selected(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let client = Arc::new(MockDaemonClient::new());
+        let init = client.initialize().await.unwrap();
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let (root, view) = app.add_window_view(|_, cx| {
+            let mut shell = ZainoShell::new_with_client(
+                rt.clone(),
+                fonts.clone(),
+                client.clone(),
+                init.clone(),
+                cx,
+            );
+            let peer =
+                cx.new(|cx| ZainoShell::new_with_client(rt.clone(), fonts, client, init, cx));
+            shell.set_remotes(vec![("Build".into(), peer)], cx);
+            shell.state.navigate(crate::model::NavRoute::Settings);
+            shell
+        });
+        view.update(|_, cx| ZainoShell::register_quit(&root, cx));
+        let button = view.debug_bounds("daemon-select-1").unwrap();
+        view.simulate_click(button.center(), gpui::Modifiers::default());
+        view.update(|_, cx| assert!(root.read(cx).selected_remote.is_some()));
+        view.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-q"
+        } else {
+            "ctrl-q"
+        });
+        view.update(|_, cx| {
+            let shell = root.read(cx);
+            assert!(shell.quitting);
+            assert!(shell.remotes[0].read(cx).quitting);
+        });
+    }
+
+    #[gpui::test]
     async fn daemon_scope_quit_stops_remote_watch_without_shutting_down_peer(
         app: &mut TestAppContext,
     ) {

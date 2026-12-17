@@ -137,6 +137,8 @@ pub struct ServeHandle {
     pub shutdown: CancellationToken,
     #[cfg(feature = "test-support")]
     harnesses: Arc<HarnessRegistry>,
+    #[cfg(test)]
+    agent_task: tokio::task::AbortHandle,
     task: tokio::task::JoinHandle<Result<(), ServerError>>,
 }
 
@@ -285,9 +287,11 @@ pub(crate) async fn start_server_with_read_timeout(
     let shutdown = config.shutdown.clone();
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
+    let agent_server = tokio::spawn(orchestration::serve(mcp, endpoint, state.clone()));
+    #[cfg(test)]
+    let agent_task = agent_server.abort_handle();
     let task = tokio::spawn(async move {
         let delivery = tokio::spawn(sessions.clone().forward_results());
-        let agent_server = tokio::spawn(orchestration::serve(mcp, endpoint, state.clone()));
         let mut conn_tasks = tokio::task::JoinSet::new();
         loop {
             while let Some(res) = conn_tasks.try_join_next() {
@@ -371,8 +375,45 @@ pub(crate) async fn start_server_with_read_timeout(
         shutdown: config.shutdown,
         #[cfg(feature = "test-support")]
         harnesses,
+        #[cfg(test)]
+        agent_task,
         task,
     })
+}
+
+#[tokio::test]
+async fn transient_token_lock_and_failed_mcp_task_still_allow_restart() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = DaemonPaths::resolve(&crate::PathOverrides {
+        home_dir: Some(dir.path().to_owned()),
+        store_dir: Some(dir.path().join(".zaino")),
+        config_dir: Some(dir.path().join("config")),
+        data_dir: Some(dir.path().join("data")),
+        ..crate::PathOverrides::default()
+    })?;
+    zaino_config::init_store(paths.store_root())?;
+    let start = || {
+        start_server(ServeConfig {
+            paths: paths.clone(),
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            env_role: None,
+            shutdown: CancellationToken::new(),
+        })
+    };
+    let lock = crate::lock_file::open_lock_file(&paths.data_dir().join("auth-token.lock"))?;
+    lock.try_lock()?;
+    let release = async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(lock);
+    };
+    let (server, ()) = tokio::join!(start(), release);
+    let server = server?;
+    server.agent_task.abort();
+    server.shutdown.cancel();
+    assert!(matches!(server.wait().await,Err(ServerError::Task(err)) if err.is_cancelled()));
+    assert!(!paths.auth_token_path().exists());
+    start().await?.shutdown().await;
+    Ok(())
 }
 
 /// Runs `zaino-daemon serve` synchronously until a shutdown signal or lifecycle RPC.

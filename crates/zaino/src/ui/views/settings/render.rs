@@ -172,9 +172,7 @@ impl SettingsPage {
                 row.child("Run the RTK installer on this Daemon?")
                     .child(
                         button("Confirm install").on_click(cx.listener(|page, _, _, cx| {
-                            if matches!(page.rtk, RtkView::Confirm) {
-                                page.run_rtk(RtkAction::InstallConfirmed, cx);
-                            }
+                            page.confirm_rtk_install(cx);
                         })),
                     )
                     .child(button("Cancel install").on_click(
@@ -189,8 +187,7 @@ impl SettingsPage {
                     .child("Missing")
                     .child(
                         button("Install RTK").on_click(cx.listener(|page, _, _, cx| {
-                            page.rtk = RtkView::Confirm;
-                            cx.notify();
+                            page.request_rtk_install(cx);
                         })),
                     )
                     .child(refresh),

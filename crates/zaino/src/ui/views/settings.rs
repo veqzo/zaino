@@ -137,6 +137,17 @@ impl SettingsPage {
         self.model.apply_sync_status(status);
     }
 
+    fn request_rtk_install(&mut self, cx: &mut Context<Self>) {
+        self.rtk = RtkView::Confirm;
+        cx.notify();
+    }
+
+    fn confirm_rtk_install(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.rtk, RtkView::Confirm) {
+            self.run_rtk(RtkAction::InstallConfirmed, cx);
+        }
+    }
+
     fn run_rtk(&mut self, action: RtkAction, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -538,6 +549,46 @@ mod tests {
 
     use super::*;
     use crate::model::settings::CLIENT_SETTINGS_FILE;
+
+    #[gpui::test]
+    async fn rtk_install_requires_confirmation(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime"),
+        );
+        let mock = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let missing = mock.rtk(RtkAction::Status).await.expect("status");
+        let page = app.new(|cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.client = Some(mock.clone());
+            page.rtk = RtkView::Ready(missing);
+            page
+        });
+
+        page.update(app, SettingsPage::request_rtk_install);
+        rt.block_on(tokio::task::yield_now());
+        app.run_until_parked();
+        app.update(|cx| assert!(matches!(page.read(cx).rtk, RtkView::Confirm)));
+        assert!(
+            mock.rtk(RtkAction::Status)
+                .await
+                .expect("status")
+                .version
+                .is_none()
+        );
+
+        page.update(app, SettingsPage::confirm_rtk_install);
+        rt.block_on(tokio::task::yield_now());
+        app.run_until_parked();
+        assert!(
+            mock.rtk(RtkAction::Status)
+                .await
+                .expect("status")
+                .version
+                .is_some()
+        );
+    }
 
     #[gpui::test]
     async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppContext) {

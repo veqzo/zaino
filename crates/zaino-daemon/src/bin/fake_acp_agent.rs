@@ -101,6 +101,14 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     record_launch()?;
     if std::env::args_os()
         .nth(1)
+        .is_some_and(|arg| arg == "--broken-rtk")
+    {
+        use std::io::Write as _;
+        writeln!(std::io::stderr(), "private detail\nversion unavailable")?;
+        return Ok(ExitCode::from(7));
+    }
+    if std::env::args_os()
+        .nth(1)
         .is_some_and(|arg| arg == "--fake-rtk" || arg == "--namesake")
     {
         use std::io::Write as _;

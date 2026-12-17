@@ -25,6 +25,11 @@ async fn configure_probe(
     } else {
         fake.clone()
     };
+    let installer = if mode == "--broken-rtk" {
+        "--version"
+    } else {
+        "--record-launch"
+    };
     let record = toml::Value::String(
         harness
             .tmp
@@ -42,7 +47,7 @@ command = {command}
 args = ["{mode}"]
 [programs.rtk-installer]
 command = {fake}
-args = ["--fake-rtk", "--record-launch", {record}]
+args = ["--fake-rtk", "{installer}", {record}]
 "#
         ),
     )?;
@@ -165,5 +170,25 @@ async fn wire_refuses_a_link_to_matching_bytes() -> anyhow::Result<()> {
     let response = send_rpc(&mut ws, 3, METHOD_RTK_WIRE, None).await?;
     assert!(response["error"].is_object());
     assert_eq!(fs::read_link(path)?, outside);
+    Ok(())
+}
+
+#[tokio::test]
+async fn broken_version_reports_last_error_before_and_after_install() -> anyhow::Result<()> {
+    let (_h, mut ws) =
+        configure_probe(SessionTestHarness::start().await?, false, "--broken-rtk").await?;
+    for (method, params) in [
+        (METHOD_RTK_STATUS, None),
+        (METHOD_RTK_INSTALL, Some(json!({"confirmed":true}))),
+    ] {
+        let response = send_rpc(&mut ws, 2, method, params).await?;
+        let message = response["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("fake-acp-agent") && message.contains('7'),
+            "{response}"
+        );
+        assert!(message.ends_with("version unavailable"), "{response}");
+        assert!(!message.contains("private detail"));
+    }
     Ok(())
 }

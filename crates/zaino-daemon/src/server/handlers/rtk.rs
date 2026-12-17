@@ -160,35 +160,40 @@ async fn run(
         Ok(output) => output,
         Err(e) => {
             drop(child.kill().await);
-            return Err(JsonRpcError::domain_error(format!("{name}: {e}")));
+            return Err(process_error(&name, &e, &stderr));
         }
     };
-    if !status.success() && !install {
+    if !status.success() && args == ["gain", "--help"] {
         // The executable exists but rejected the identity probe.
         return Ok(Some(String::new()));
     }
     if !status.success() {
-        let stderr = String::from_utf8_lossy(if install && stderr.is_empty() {
-            &stdout
-        } else {
-            &stderr
-        });
-        let reason = stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or_default()
-            .chars()
-            .take(240)
-            .collect::<String>();
-        return Err(JsonRpcError::domain_error(format!(
-            "{name} failed ({status}): {reason}"
-        )));
+        return Err(process_error(
+            &name,
+            &status,
+            if install && stderr.is_empty() {
+                &stdout
+            } else {
+                &stderr
+            },
+        ));
     }
     if install {
         return Ok(None);
     }
     Ok(Some(String::from_utf8_lossy(&stdout).trim().to_owned()))
+}
+
+fn process_error(name: &str, status: &dyn std::fmt::Display, bytes: &[u8]) -> JsonRpcError {
+    let reason = String::from_utf8_lossy(bytes)
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .chars()
+        .take(240)
+        .collect::<String>();
+    JsonRpcError::domain_error(format!("{name} failed ({status}): {reason}"))
 }
 
 // Drain both pipes concurrently. Package managers can emit long progress logs.

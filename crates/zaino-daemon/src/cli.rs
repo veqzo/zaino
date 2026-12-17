@@ -274,7 +274,7 @@ where
             if all || !ids.is_empty() {
                 writeln!(out, "Approved {} command(s).", outcome.result.approved)?;
                 for entry in &outcome.approved_entries {
-                    writeln!(out, "  {} {}", entry.id, escape_output_path(&entry.new))?;
+                    writeln!(out, "  {} {}", entry.id, escape_terminal_text(&entry.new))?;
                 }
                 if all && outcome.skipped_workspace > 0 {
                     writeln!(
@@ -304,7 +304,7 @@ where
             writeln!(
                 out,
                 "Adopted into {} ({bytes} bytes)",
-                escape_output_path(&store_path)
+                escape_terminal_text(&store_path)
             )?;
             Ok(())
         }
@@ -426,12 +426,12 @@ fn write_pending_approval(
         "Pending approval {} for {} {:?}",
         entry.id, entry.harness, entry.store_path,
     )?;
-    writeln!(
-        out,
-        "  Old: {}",
-        entry.old.as_deref().unwrap_or("(none identified)")
-    )?;
-    writeln!(out, "  New: {}", escape_output_path(&entry.new))
+    let old_text = entry
+        .old
+        .as_deref()
+        .map_or_else(|| "(none identified)".to_owned(), escape_terminal_text);
+    writeln!(out, "  Old: {old_text}")?;
+    writeln!(out, "  New: {}", escape_terminal_text(&entry.new))
 }
 
 fn run_sync_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {
@@ -565,7 +565,7 @@ fn run_import_command(
         writeln!(
             err,
             "conflict: skipped existing Store file {} (pass --force to overwrite)",
-            escape_output_path(&conflict.display().to_string())
+            escape_terminal_text(&conflict.display().to_string())
         )?;
     }
     let mut seen_skipped_files = std::collections::HashSet::new();
@@ -645,7 +645,7 @@ fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(
                 report.manifest.skills.len()
             )?;
             for path in &report.skipped_symlinks {
-                writeln!(out, "Skipped symlink: {}", escape_output_path(path))?;
+                writeln!(out, "Skipped symlink: {}", escape_terminal_text(path))?;
             }
             Ok(())
         }
@@ -731,11 +731,11 @@ fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(
                         outcome.conflicts.len()
                     )?;
                     for conflict in outcome.conflicts {
-                        writeln!(out, "  conflict: {}", escape_output_path(&conflict))?;
+                        writeln!(out, "  conflict: {}", escape_terminal_text(&conflict))?;
                     }
                 }
                 for path in &outcome.skipped_symlinks {
-                    writeln!(out, "Skipped symlink: {}", escape_output_path(path))?;
+                    writeln!(out, "Skipped symlink: {}", escape_terminal_text(path))?;
                 }
             }
             Ok(())
@@ -786,14 +786,14 @@ fn short_commit(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
 }
 
-/// Escapes control characters in repository-controlled paths so they cannot move the cursor.
-fn escape_output_path(value: &str) -> String {
+/// Escapes control, bidi, and zero-width format characters in terminal output.
+fn escape_terminal_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for character in value.chars() {
-        if character.is_control() {
-            out.extend(character.escape_debug());
-        } else {
+        if matches!(character, '\\' | '\'' | '"') {
             out.push(character);
+        } else {
+            out.extend(character.escape_debug());
         }
     }
     out
@@ -801,14 +801,22 @@ fn escape_output_path(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_output_path;
+    use super::escape_terminal_text;
 
     #[test]
-    fn escape_output_path_neutralizes_terminal_control_characters() {
+    fn escape_terminal_text_neutralizes_control_bidi_and_zero_width_characters() {
         assert_eq!(
-            escape_output_path("alpha/\u{1b}[2Jleak\n.txt"),
+            escape_terminal_text("alpha/\u{1b}[2Jleak\n.txt"),
             "alpha/\\u{1b}[2Jleak\\n.txt"
         );
-        assert_eq!(escape_output_path("alpha/leak.txt"), "alpha/leak.txt");
+        assert_eq!(
+            escape_terminal_text("cmd \u{202e}evil\u{200b}text"),
+            "cmd \\u{202e}evil\\u{200b}text"
+        );
+        assert_eq!(
+            escape_terminal_text(r#"{"command":"echo 'ok'"}"#),
+            r#"{"command":"echo 'ok'"}"#
+        );
+        assert_eq!(escape_terminal_text("alpha/leak.txt"), "alpha/leak.txt");
     }
 }

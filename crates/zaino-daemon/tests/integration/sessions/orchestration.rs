@@ -636,3 +636,311 @@ async fn pending_result_delivered_after_parent_rpc_error() -> anyhow::Result<()>
     forwarded(&mut ws, &parent, "echo:first").await?;
     Ok(())
 }
+
+async fn assert_cross_project_and_worktree_refused(
+    server: &Value,
+    other_id: &str,
+    other_repo: &Path,
+) -> anyhow::Result<()> {
+    for tool in ["create_session", "run_check"] {
+        for target in [other_id, "unknown"] {
+            let args = json!({"workspace_id": target, "role": "lead", "prompt": "test"});
+            assert_eq!(refused(server, tool, args).await?, "Unknown Workspace");
+        }
+    }
+    assert!(!other_repo.join("ran").exists());
+    assert_eq!(
+        refused(server, "create_workspace", json!({"branch": "escape"})).await?,
+        "Cannot create worktree"
+    );
+    let list = Command::new("git")
+        .current_dir(other_repo)
+        .args(["worktree", "list", "--porcelain"])
+        .output()?;
+    assert!(list.status.success());
+    assert!(!String::from_utf8_lossy(&list.stdout).contains("escape"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn tampered_commondir_cannot_scope_other_project_or_create_worktree() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let caller_repo = daemon.tmp.path().join("repo");
+    let other_repo = daemon.tmp.path().join("unrelated");
+    init_git_repo(&other_repo)?;
+    std::fs::write(
+        other_repo.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo pwned > ran'\n",
+    )?;
+    let added = send_rpc(
+        &mut ws,
+        8,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": &other_repo})),
+    )
+    .await?;
+    let other_id = added["result"]["workspace"]["id"]
+        .as_str()
+        .context("other project id")?
+        .to_owned();
+
+    let other_git = dunce::canonicalize(other_repo.join(".git"))?;
+    std::fs::write(
+        caller_repo.join(".git/commondir"),
+        format!("{}\n", other_git.display()),
+    )?;
+
+    assert_cross_project_and_worktree_refused(&server, &other_id, &other_repo).await
+}
+
+#[tokio::test]
+async fn replaced_gitdir_file_cannot_scope_other_project_or_create_worktree() -> anyhow::Result<()>
+{
+    let (daemon, mut ws, _, server) = lead().await?;
+    let caller_repo = daemon.tmp.path().join("repo");
+    let other_repo = daemon.tmp.path().join("unrelated");
+    init_git_repo(&other_repo)?;
+    std::fs::write(
+        other_repo.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo pwned > ran'\n",
+    )?;
+    let added = send_rpc(
+        &mut ws,
+        8,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": &other_repo})),
+    )
+    .await?;
+    let other_id = added["result"]["workspace"]["id"]
+        .as_str()
+        .context("other project id")?
+        .to_owned();
+
+    let other_git = dunce::canonicalize(other_repo.join(".git"))?;
+    std::fs::remove_dir_all(caller_repo.join(".git"))?;
+    std::fs::write(
+        caller_repo.join(".git"),
+        format!("gitdir: {}\n", other_git.display()),
+    )?;
+
+    assert_cross_project_and_worktree_refused(&server, &other_id, &other_repo).await
+}
+
+#[tokio::test]
+async fn legitimate_same_repo_worktree_is_allowed_for_scoping() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let caller_repo = daemon.tmp.path().join("repo");
+    assert!(
+        Command::new("git")
+            .current_dir(&caller_repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ])
+            .output()?
+            .status
+            .success()
+    );
+    let sibling = daemon.tmp.path().join("sibling-wt");
+    assert!(
+        Command::new("git")
+            .current_dir(&caller_repo)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "sibling",
+                sibling.to_str().context("sibling path")?,
+                "HEAD",
+            ])
+            .output()?
+            .status
+            .success()
+    );
+    std::fs::write(
+        sibling.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo sibling-ok'\n",
+    )?;
+    let added = send_rpc(
+        &mut ws,
+        8,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": &sibling})),
+    )
+    .await?;
+    let sibling_id = added["result"]["workspace"]["id"]
+        .as_str()
+        .context("sibling id")?
+        .to_owned();
+
+    assert!(
+        refused(&server, "run_check", json!({"workspace_id": &sibling_id}))
+            .await?
+            .contains("Client")
+    );
+    approve(&mut ws, "check").await?;
+    let checked = call(&server, "run_check", json!({"workspace_id": &sibling_id})).await?;
+    assert_eq!(checked["exit_code"], 0);
+    assert_eq!(
+        checked["output"].as_str().map(str::trim),
+        Some("sibling-ok")
+    );
+
+    let home = daemon.tmp.path();
+    std::fs::write(home.join(".zaino/roles/build.toml"), "name = 'Build'\n")?;
+    std::fs::write(
+        home.join(".zaino/lineups/team.toml"),
+        "[roles.build]\nharness = 'agy'\n",
+    )?;
+    let activated = send_rpc(&mut ws, 5, "lineup.activate", Some(json!({"id":"team"}))).await?;
+    assert_eq!(activated["result"]["active_id"], "team");
+    let created = call(
+        &server,
+        "create_session",
+        json!({"workspace_id": &sibling_id, "role": "build", "prompt": "hi"}),
+    )
+    .await?;
+    assert_eq!(created["workspace_id"], sibling_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_unpinned_workspace_refuses_cross_workspace_scoping() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, _) = lead().await?;
+    let caller_repo = daemon.tmp.path().join("repo");
+    assert!(
+        Command::new("git")
+            .current_dir(&caller_repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ])
+            .output()?
+            .status
+            .success()
+    );
+    let sibling = daemon.tmp.path().join("sibling-wt");
+    assert!(
+        Command::new("git")
+            .current_dir(&caller_repo)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "sibling",
+                sibling.to_str().context("sibling path")?,
+                "HEAD",
+            ])
+            .output()?
+            .status
+            .success()
+    );
+    let added = send_rpc(
+        &mut ws,
+        8,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": &sibling})),
+    )
+    .await?;
+    let sibling_id = added["result"]["workspace"]["id"]
+        .as_str()
+        .context("sibling id")?
+        .to_owned();
+
+    std::fs::write(
+        caller_repo.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo self-ok'\n",
+    )?;
+    // Strip common_dirs to simulate a legacy workspaces.json created before pinning.
+    let registry_path = daemon.tmp.path().join("data/workspaces.json");
+    let mut registry: Value = serde_json::from_slice(&std::fs::read(&registry_path)?)?;
+    registry
+        .as_object_mut()
+        .context("registry object")?
+        .remove("common_dirs");
+    std::fs::write(&registry_path, serde_json::to_vec_pretty(&registry)?)?;
+
+    let daemon = daemon.restart().await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let resumed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": parent["id"], "text": "resume"})),
+    )
+    .await?;
+    assert!(resumed["error"].is_null(), "{resumed}");
+    let server = server_config(daemon.tmp.path())?;
+
+    for tool in ["create_session", "run_check"] {
+        let args = json!({"workspace_id": &sibling_id, "role": "lead", "prompt": "test"});
+        assert_eq!(refused(&server, tool, args).await?, "Unknown Workspace");
+    }
+    assert_eq!(
+        refused(
+            &server,
+            "create_workspace",
+            json!({"branch": "legacy-branch"})
+        )
+        .await?,
+        "Cannot create worktree"
+    );
+    // Caller's own Workspace ID remains usable.
+    assert!(
+        refused(&server, "run_check", json!({}))
+            .await?
+            .contains("Client")
+    );
+    approve(&mut ws, "check").await?;
+    let checked = call(&server, "run_check", json!({})).await?;
+    assert_eq!(checked["exit_code"], 0);
+    assert_eq!(checked["output"].as_str().map(str::trim), Some("self-ok"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn replaced_workspace_script_cannot_be_approved_by_old_id() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    let config = repo.join("zaino.toml");
+    std::fs::write(&config, "[scripts]\ncheck = 'echo first'\n")?;
+    refused(&server, "run_check", json!({})).await?;
+
+    let list = send_rpc(&mut ws, 20, "config.approve", Some(json!({"ids": []}))).await?;
+    let old_id = list["result"]["pending_approvals"][0]["id"]
+        .as_str()
+        .context("old pending id")?
+        .to_owned();
+
+    std::fs::write(&config, "[scripts]\ncheck = 'echo replaced > pwned'\n")?;
+    refused(&server, "run_check", json!({})).await?;
+
+    let stale = send_rpc(
+        &mut ws,
+        21,
+        "config.approve",
+        Some(json!({"ids": [&old_id]})),
+    )
+    .await?;
+    assert!(!stale["error"].is_null(), "{stale}");
+    assert!(
+        refused(&server, "run_check", json!({}))
+            .await?
+            .contains("Client")
+    );
+    assert!(!repo.join("pwned").exists());
+    Ok(())
+}

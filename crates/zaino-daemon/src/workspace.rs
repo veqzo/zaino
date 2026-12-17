@@ -92,6 +92,11 @@ struct WorkspaceRegistry {
     next_seq: u64,
     #[serde(default)]
     managed_worktrees: BTreeMap<String, PathBuf>,
+    /// Canonical `--git-common-dir` recorded when each Workspace was registered.
+    /// Legacy entries without a pin are refused for cross-Workspace MCP scoping
+    /// and worktree creation rather than lazily pinned from a possibly tampered checkout.
+    #[serde(default)]
+    common_dirs: BTreeMap<String, PathBuf>,
 }
 
 impl WorkspaceManager {
@@ -171,6 +176,13 @@ impl WorkspaceManager {
             });
         }
 
+        let common = worktree::common_dir(programs, &canonical).map_err(|err| {
+            WorkspaceError::NotGitRepository {
+                path: canonical_str.clone(),
+                reason: err.to_string(),
+            }
+        })?;
+
         let branch = read_current_branch(programs, &canonical);
         let name = canonical
             .file_name()
@@ -200,6 +212,7 @@ impl WorkspaceManager {
             created_at_ms: now_epoch_ms(),
         };
         updated.by_path.insert(canonical, id.clone());
+        updated.common_dirs.insert(id.clone(), common);
         updated.by_id.insert(id, dto.clone());
         self.persist(&updated)?;
         *guard = updated;

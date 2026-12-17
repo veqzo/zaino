@@ -11,7 +11,8 @@ use crate::programs::ProgramTable;
 
 impl WorkspaceManager {
     /// Every MCP checkout is a worktree of its creator's repository, including
-    /// checkouts made by descendants. Check the registry pin for managed paths.
+    /// checkouts made by descendants. Compare only pinned common dirs and refuse
+    /// unpinned legacy Workspaces beyond the caller's own Workspace id.
     pub(crate) fn scoped_workspace(
         &self,
         programs: &ProgramTable,
@@ -20,15 +21,19 @@ impl WorkspaceManager {
     ) -> Result<WorkspaceDto> {
         let workspace = self.get(target)?;
         if source != target {
-            let identity = |ws: &WorkspaceDto| -> Result<PathBuf> {
+            let verified_pin = |ws: &WorkspaceDto| -> Result<PathBuf> {
+                // Legacy entries without a recorded common_dir cannot be lazily pinned
+                // because the checkout may already be tampered; refuse scoping across IDs.
+                let pinned = self
+                    .pinned_common_dir(&ws.id)?
+                    .context("Unknown Workspace")?;
                 let actual = common_dir(programs, Path::new(&ws.path))?;
-                if let Ok((_, registered)) = self.managed_worktree(&ws.id) {
-                    ensure!(registered == actual, "Workspace repository changed");
-                }
-                Ok(actual)
+                ensure!(pinned == actual, "Unknown Workspace");
+                Ok(pinned)
             };
+            let source_ws = self.get(source)?;
             ensure!(
-                identity(&self.get(source)?)? == identity(&workspace)?,
+                verified_pin(&source_ws)? == verified_pin(&workspace)?,
                 "Unknown Workspace"
             );
         }
@@ -46,14 +51,21 @@ impl WorkspaceManager {
     ) -> Result<WorkspaceDto> {
         let source = self.get(source)?;
         let cwd = Path::new(&source.path);
+        // Use the source Workspace's pinned common dir, never a fresh rev-parse.
+        // Legacy unpinned Workspaces are refused because their checkout cannot be trusted.
+        let common = self
+            .pinned_common_dir(&source.id)?
+            .context("Workspace has no pinned Git common directory")?;
         let reference = format!("refs/heads/{branch}");
-        let common = with_git_cancellation(Some(cancellation.clone()), || {
+        with_git_cancellation(Some(cancellation.clone()), || {
             ensure!(!branch.starts_with('-'), "invalid worktree branch");
+            let actual = common_dir(programs, cwd)?;
+            ensure!(actual == common, "Workspace repository changed");
             git(programs, cwd, &["check-ref-format", &reference])?;
             if !new_branch {
                 git(programs, cwd, &["show-ref", "--verify", &reference])?;
             }
-            common_dir(programs, cwd)
+            Ok(())
         })?;
         fs::create_dir_all(root).context("create Workspace root")?;
         let root = dunce::canonicalize(root).context("resolve Workspace root")?;
@@ -94,6 +106,7 @@ impl WorkspaceManager {
             };
             updated.by_path.insert(path.clone(), id.clone());
             updated.managed_worktrees.insert(id.clone(), common.clone());
+            updated.common_dirs.insert(id.clone(), common.clone());
             updated.by_id.insert(id, workspace.clone());
             self.persist(&updated)?;
             *registry = updated;
@@ -204,6 +217,7 @@ impl WorkspaceManager {
         let mut updated = registry.clone();
         updated.by_path.remove(&path);
         updated.managed_worktrees.remove(id);
+        updated.common_dirs.remove(id);
         updated.by_id.remove(id);
         self.persist(&updated)?;
         *registry = updated;
@@ -216,6 +230,18 @@ impl WorkspaceManager {
             tracing::debug!(?error, "could not remove empty worktree slot");
         }
         Ok(())
+    }
+
+    fn pinned_common_dir(&self, id: &str) -> Result<Option<PathBuf>> {
+        let registry = self
+            .inner
+            .lock()
+            .map_err(|_| super::WorkspaceError::LockPoisoned)?;
+        Ok(registry
+            .common_dirs
+            .get(id)
+            .or_else(|| registry.managed_worktrees.get(id))
+            .cloned())
     }
 
     fn managed_worktree(&self, id: &str) -> Result<(PathBuf, PathBuf)> {
@@ -235,7 +261,7 @@ impl WorkspaceManager {
     }
 }
 
-fn common_dir(programs: &ProgramTable, cwd: &Path) -> Result<PathBuf> {
+pub(super) fn common_dir(programs: &ProgramTable, cwd: &Path) -> Result<PathBuf> {
     let output = git(
         programs,
         cwd,

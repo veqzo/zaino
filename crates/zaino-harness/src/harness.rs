@@ -195,6 +195,10 @@ impl Harness {
 
 /// Native launch overrides for a Session with an isolated config directory.
 pub struct SessionConfigLaunch {
+    /// Relative native MCP file under the private Session root.
+    pub mcp_path: &'static str,
+    /// Native HTTP server entry with the Session authorization header.
+    pub http_server: fn(String, String) -> serde_json::Value,
     /// Launch program, arguments and environment for this Session.
     pub launch: AcpLaunchSpec,
     /// Adapter-specific ACP request metadata for new and resumed Sessions.

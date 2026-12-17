@@ -1,0 +1,488 @@
+use super::*;
+
+#[tokio::test]
+async fn orchestration_requires_role_opt_in() -> anyhow::Result<()> {
+    let (daemon, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = daemon.tmp.path();
+    agy_test_login(home)?;
+    std::fs::create_dir_all(home.join(".zaino/roles"))?;
+    std::fs::write(
+        home.join(".zaino/roles/lead.toml"),
+        "name = 'Lead'\ninclude_mcp = ['orchestration']\n",
+    )?;
+    for role in ["Default", "lead"] {
+        params["role"] = json!(role);
+        let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+        assert!(created["error"].is_null(), "{created}");
+        let launch: Value =
+            serde_json::from_slice(&std::fs::read(home.join("repo/launch-record.json"))?)?;
+        let path = Path::new(launch["argv"][5].as_str().context("config dir")?)
+            .join("config/mcp_config.json");
+        let config: Value = if path.exists() {
+            serde_json::from_slice(&std::fs::read(path)?)?
+        } else {
+            Value::Null
+        };
+        assert_eq!(
+            config["mcpServers"]["orchestration"].is_object(),
+            role == "lead"
+        );
+    }
+    Ok(())
+}
+async fn lead() -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> {
+    let (daemon, _, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let settings = daemon.tmp.path().join("config/daemon.toml");
+    let source = std::fs::read_to_string(&settings)?;
+    std::fs::write(
+        settings,
+        source.replace("args = [", "args = ['--scenario', 'orchestration', "),
+    )?;
+    let daemon = daemon.restart().await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let home = daemon.tmp.path();
+    agy_test_login(home)?;
+    std::fs::create_dir_all(home.join(".zaino/roles"))?;
+    std::fs::write(
+        home.join(".zaino/roles/lead.toml"),
+        "name = 'Lead'\ninclude_mcp = ['orchestration']\n",
+    )?;
+    params["role"] = json!("lead");
+    let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let server = server_config(home)?;
+    Ok((daemon, ws, created["result"]["session"].clone(), server))
+}
+
+fn server_config(home: &Path) -> anyhow::Result<Value> {
+    let launch: Value =
+        serde_json::from_slice(&std::fs::read(home.join("repo/launch-record.json"))?)?;
+    let path = Path::new(
+        launch["argv"]
+            .as_array()
+            .and_then(|args| args.last())
+            .and_then(Value::as_str)
+            .context("config dir")?,
+    )
+    .join("config/mcp_config.json");
+    let config: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    Ok(config["mcpServers"]["orchestration"].clone())
+}
+
+async fn post(server: &Value, method: &str, params: Value) -> anyhow::Result<reqwest::Response> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()?
+        .post(server["url"].as_str().context("url")?)
+        .header(
+            "Authorization",
+            server["headers"]["Authorization"]
+                .as_str()
+                .context("credential")?,
+        )
+        .header("Content-Type", "application/json")
+        .body(json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}).to_string())
+        .send()
+        .await?)
+}
+
+#[tokio::test]
+async fn only_live_callers_can_initialize_orchestration() -> anyhow::Result<()> {
+    let (_daemon, mut ws, parent, server) = lead().await?;
+    let mut unknown = server.clone();
+    unknown["headers"]["Authorization"] = json!("Bearer unknown");
+    assert_eq!(post(&unknown, "initialize", json!({})).await?.status(), 401);
+    let response: Value = serde_json::from_slice(
+        &post(
+            &server,
+            "initialize",
+            json!({"protocolVersion":"2025-03-26"}),
+        )
+        .await?
+        .bytes()
+        .await?,
+    )?;
+    assert_eq!(response["result"]["capabilities"]["tools"], json!({}));
+    send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id":parent["id"]})),
+    )
+    .await?;
+    assert_eq!(post(&server, "initialize", json!({})).await?.status(), 401);
+    Ok(())
+}
+async fn call(server: &Value, name: &str, arguments: Value) -> anyhow::Result<Value> {
+    let reply: Value = serde_json::from_slice(
+        &post(
+            server,
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        )
+        .await?
+        .bytes()
+        .await?,
+    )?;
+    anyhow::ensure!(
+        reply["result"]["isError"] == false,
+        "tool {name} failed: {reply}"
+    );
+    Ok(serde_json::from_str(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .context("missing result")?,
+    )?)
+}
+
+#[tokio::test]
+async fn check_runs_in_the_callers_workspace() -> anyhow::Result<()> {
+    let (daemon, _, _, server) = lead().await?;
+    std::fs::write(
+        daemon.tmp.path().join("repo/zaino.toml"),
+        "[scripts]\ncheck = 'echo verified'\n",
+    )?;
+    let result = call(&server, "run_check", json!({})).await?;
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["output"].as_str().map(str::trim), Some("verified"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_workspace_checks_out_a_new_branch_and_runs_setup() -> anyhow::Result<()> {
+    let (daemon, _, _, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(
+        repo.join("zaino.toml"),
+        "[scripts]\nsetup = 'echo ready > ready.txt'\n",
+    )?;
+    for args in [
+        vec!["add", "zaino.toml"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()?
+                .status
+                .success()
+        );
+    }
+    let result = call(&server, "create_workspace", json!({"branch":"feature"})).await?;
+    assert_eq!(result["workspace"]["branch"], "feature");
+    assert!(
+        Path::new(result["workspace"]["path"].as_str().context("worktree")?)
+            .join("ready.txt")
+            .is_file()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn agents_can_discover_workspace_tools() -> anyhow::Result<()> {
+    let (_daemon, _, _, server) = lead().await?;
+    let list: Value = serde_json::from_slice(
+        &post(&server, "tools/list", json!({}))
+            .await?
+            .bytes()
+            .await?,
+    )?;
+    let tools = list["result"]["tools"]
+        .as_array()
+        .context("missing tools")?;
+    for name in ["run_check", "create_workspace"] {
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == name && tool["inputSchema"]["type"] == "object")
+        );
+    }
+    Ok(())
+}
+
+async fn child(
+    daemon: &SessionTestHarness,
+    ws: &mut WsClient,
+    server: &Value,
+) -> anyhow::Result<Value> {
+    let home = daemon.tmp.path();
+    std::fs::write(home.join(".zaino/roles/build.toml"), "name = 'Build'\n")?;
+    std::fs::write(
+        home.join(".zaino/lineups/team.toml"),
+        "[roles.build]\nharness = 'agy'\n",
+    )?;
+    let activated = send_rpc(ws, 5, "lineup.activate", Some(json!({"id":"team"}))).await?;
+    assert_eq!(activated["result"]["active_id"], "team");
+    call(
+        server,
+        "create_session",
+        json!({"role":"build","prompt":"first"}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn create_session_uses_active_lineup_and_submits_prompt() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    assert_eq!(created["role"], "build");
+    assert_eq!(created["harness"], "agy");
+    assert_eq!(created["lineup_id"], "team");
+    assert_eq!(created["workspace_id"], parent["workspace_id"]);
+    let replay = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":created["id"]})),
+    )
+    .await?;
+    assert!(
+        replay["result"]["events"]
+            .as_array()
+            .context("events")?
+            .iter()
+            .any(|e| e["event"]["text"] == "first")
+    );
+    Ok(())
+}
+
+async fn idle(server: &Value, id: &Value) -> anyhow::Result<Value> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = call(server, "get_session", json!({"session_id":id})).await?;
+            if result["state"] == "idle" {
+                return Ok(result);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn get_session_reports_state_and_completed_result() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    let result = idle(&server, &created["id"]).await?;
+    assert_eq!(result["last_result"], "echo:first");
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_prompt_replaces_the_last_completed_result() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    let id = &created["id"];
+    idle(&server, id).await?;
+    call(
+        &server,
+        "send_prompt",
+        json!({"session_id":id,"prompt":"second"}),
+    )
+    .await?;
+    assert_eq!(idle(&server, id).await?["last_result"], "echo:second");
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_session_preserves_completed_result() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    let id = &created["id"];
+    idle(&server, id).await?;
+    let args = json!({"session_id":id});
+    call(&server, "archive_session", args.clone()).await?;
+    let result = call(&server, "get_session", args).await?;
+    assert_eq!(result["archived"], true);
+    assert_eq!(result["last_result"], "echo:first");
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_session_cannot_claim_a_child_by_id() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let other = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id":parent["workspace_id"],"role":"lead","harness":"agy"})),
+    )
+    .await?;
+    assert!(other["error"].is_null());
+    let other_server = server_config(daemon.tmp.path())?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    idle(&server, &created["id"]).await?;
+    for name in ["get_session", "send_prompt", "archive_session"] {
+        let reply:Value=serde_json::from_slice(&post(&other_server,"tools/call",json!({"name":name,"arguments":{"session_id":created["id"],"caller_id":parent["id"],"prompt":"claim"}})).await?.bytes().await?)?;
+        assert_eq!(reply["result"]["isError"], true, "{name}");
+    }
+    Ok(())
+}
+
+async fn forwarded(ws: &mut WsClient, parent: &Value, expected: &str) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let replay = send_rpc(
+                ws,
+                10,
+                METHOD_SESSION_SUBSCRIBE,
+                Some(json!({"session_id":parent["id"]})),
+            )
+            .await?;
+            let events = replay["result"]["events"]
+                .as_array()
+                .context("parent events")?;
+            if events.iter().any(|e| {
+                e["event"]["kind"] == "agent_message_chunk"
+                    && e["event"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(expected))
+            }) {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e["event"]["kind"] == "prompt_submitted"
+                            && e["event"]["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains(expected)))
+                        .count(),
+                    1
+                );
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("parent did not receive child result")?
+}
+
+#[tokio::test]
+async fn child_results_reach_parent_before_and_after_restart() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    forwarded(&mut ws, &parent, "echo:first").await?;
+    let daemon = daemon.restart().await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let resumed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":parent["id"],"text":"resume"})),
+    )
+    .await?;
+    assert!(resumed["error"].is_null(), "{resumed}");
+    let fresh = server_config(daemon.tmp.path())?;
+    let mut stale = server;
+    stale["url"] = fresh["url"].clone();
+    assert_eq!(post(&stale, "ping", json!({})).await?.status(), 401);
+    call(
+        &fresh,
+        "send_prompt",
+        json!({"session_id":created["id"],"prompt":"after restart"}),
+    )
+    .await?;
+    forwarded(&mut ws, &parent, "echo:after restart").await?;
+    forwarded(&mut ws, &parent, "echo:first").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn busy_parent_receives_pending_result_on_restart() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let busy = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":parent["id"],"text":"wait for child"})),
+    )
+    .await?;
+    assert!(busy["error"].is_null());
+    let created = child(&daemon, &mut ws, &server).await?;
+    idle(&server, &created["id"]).await?;
+    let before = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id":parent["id"]})),
+    )
+    .await?;
+    assert_eq!(before["result"]["session"]["state"], "running");
+    let daemon = daemon.restart().await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    forwarded(&mut ws, &parent, "echo:first").await?;
+    Ok(())
+}
+
+async fn pending_child_result() -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let busy = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":parent["id"],"text":"fail after child"})),
+    )
+    .await?;
+    assert!(busy["error"].is_null());
+    let created = child(&daemon, &mut ws, &server).await?;
+    idle(&server, &created["id"]).await?;
+
+    Ok((daemon, ws, parent, created))
+}
+
+#[tokio::test]
+async fn pending_result_cleared_after_parent_archive() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, created) = pending_child_result().await?;
+    let path = daemon
+        .tmp
+        .path()
+        .join("data/sessions")
+        .join(created["id"].as_str().context("child id")?)
+        .join("meta.json");
+    let metadata =
+        || -> anyhow::Result<Value> { Ok(serde_json::from_slice(&std::fs::read(&path)?)?) };
+    assert!(metadata()?["pending_results"].is_array());
+    let archived = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id":parent["id"]})),
+    )
+    .await?;
+    assert!(archived["error"].is_null());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while metadata()?["pending_results"].is_array() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn pending_result_delivered_after_parent_rpc_error() -> anyhow::Result<()> {
+    let (_daemon, mut ws, parent, _) = pending_child_result().await?;
+    // Release the fake agent only after the child has finished.
+    let release = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id":parent["id"]})),
+    )
+    .await?;
+    assert!(release["error"].is_null());
+    forwarded(&mut ws, &parent, "echo:first").await?;
+    Ok(())
+}

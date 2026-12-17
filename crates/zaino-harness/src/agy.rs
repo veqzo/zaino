@@ -610,6 +610,8 @@ fn session_launch(dir: &Path) -> std::io::Result<crate::SessionConfigLaunch> {
         .args
         .extend(["--gemini-dir".to_owned(), path.to_owned()]);
     Ok(crate::SessionConfigLaunch {
+        mcp_path: "config/mcp_config.json",
+        http_server: |url, auth| serde_json::json!({"url":url,"headers":{"Authorization":auth}}),
         launch,
         metadata: Value::Null,
     })

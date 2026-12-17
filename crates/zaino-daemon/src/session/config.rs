@@ -19,6 +19,7 @@ use crate::paths::{
 use super::adapter::SessionHarnessAdapter;
 
 pub(super) struct PreparedLaunch {
+    pub(super) authorization: Option<String>,
     pub(super) spec: AcpLaunchSpec,
     pub(super) metadata: Value,
     pub(super) role: Option<String>,
@@ -55,9 +56,11 @@ pub(super) fn prepare(
     root: &Path,
     role: Option<String>,
     env_role: Option<&str>,
-    resume: bool,
+    (previous, endpoint): (Option<bool>, std::net::SocketAddr),
 ) -> anyhow::Result<PreparedLaunch> {
+    let resume = previous.is_some();
     let mut launch = PreparedLaunch {
+        authorization: None,
         spec: adapter.launch_spec(cwd),
         metadata: Value::Null,
         role,
@@ -102,6 +105,7 @@ pub(super) fn prepare(
         };
         validate_location(paths, root)?;
         // A resumed Harness needs its native conversation data in the original directory.
+        let mut enabled = previous.unwrap_or(false);
         if !config_exists {
             let store = load_store(paths.store_root())?;
             let role = launch
@@ -115,6 +119,9 @@ pub(super) fn prepare(
                         .with_context(|| format!("unknown Role `{role}`"))
                 })
                 .transpose()?;
+            enabled = previous.unwrap_or_else(|| {
+                role.is_some_and(zaino_config::RoleEntry::includes_orchestration)
+            });
             let machine = resolve_machine_identity(paths, read_env_machine()?.as_deref())?.name;
             // Hook approvals bind the script's content-addressed Machine path.
             let hook_script_dir = paths.data_dir().join("approved-hook-scripts");
@@ -177,6 +184,9 @@ pub(super) fn prepare(
                     })?;
             }
         }
+        if enabled {
+            launch.authorization = configure_server(root, &native_launch, endpoint, config_exists)?;
+        }
         launch.spec = native_launch.launch;
         if let Some((name, value)) = login {
             launch.spec.env.insert(name.to_owned(), value.to_owned());
@@ -195,6 +205,57 @@ pub(super) fn prepare(
         );
     }
     Ok(launch)
+}
+
+fn configure_server(
+    root: &Path,
+    native: &zaino_harness::SessionConfigLaunch,
+    endpoint: std::net::SocketAddr,
+    resume: bool,
+) -> anyhow::Result<Option<String>> {
+    use base64::Engine as _;
+    let path = root.join(native.mcp_path);
+    let parent = path.parent().context("missing MCP parent")?;
+    if parent != root && parent.try_exists()? {
+        ensure!(parent.symlink_metadata()?.is_dir(), "invalid MCP directory");
+    }
+    let mut document: Value = match path.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "invalid MCP configuration");
+            serde_json::from_slice(&std::fs::read(&path)?)?
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound && resume => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => serde_json::json!({"mcpServers":{}}),
+        Err(err) => return Err(err.into()),
+    };
+    let existing = &document["mcpServers"]["orchestration"];
+    if resume
+        && !existing["url"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("http://127.0.0.1:") && s.ends_with("/mcp"))
+    {
+        return Ok(None);
+    }
+    ensure!(
+        resume || existing.is_null(),
+        "orchestration MCP name already in use"
+    );
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("cannot generate Session credential"))?;
+    let auth = format!(
+        "Bearer {}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    );
+    document["mcpServers"]["orchestration"] =
+        (native.http_server)(format!("http://{endpoint}/mcp"), auth.clone());
+    create_private_dir_all(parent)?;
+    write_bytes_atomic_nofollow(
+        &path,
+        &serde_json::to_vec(&document)?,
+        FilePermissions::UserOnly,
+    )?;
+    Ok(Some(auth))
 }
 
 // Sessions created before the shared layout keep their original native data directory.

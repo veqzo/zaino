@@ -123,5 +123,10 @@ fn launch_session(root: &Path) -> SessionConfigLaunch {
     // The ACP adapter forwards SDK options to Claude Code. Its own argv does
     // not forward settings to the SDK when running in ACP mode.
     let metadata = json!({"claudeCode": {"options": {"settings": settings}}});
-    SessionConfigLaunch { launch, metadata }
+    SessionConfigLaunch {
+        launch,
+        metadata,
+        mcp_path: ".claude.json",
+        http_server: |url, auth| json!({"type":"http","url":url,"headers":{"Authorization":auth}}),
+    }
 }

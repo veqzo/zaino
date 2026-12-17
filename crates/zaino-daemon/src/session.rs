@@ -527,7 +527,6 @@ impl SessionManager {
                         Some("turn_completed".to_owned()),
                         None,
                     );
-                    result_ready.notify_one();
                 }
                 Err(AcpError::Closed { .. }) => {
                     // Process exit / stdout EOF is reported by `AcpIncoming::Exited` with the ExitStatus.
@@ -553,6 +552,7 @@ impl SessionManager {
                     }
                 }
             }
+            result_ready.notify_one();
         });
 
         Ok(dto_snapshot)
@@ -863,6 +863,7 @@ impl SessionManager {
             Some("archived".to_owned()),
             None,
         );
+        self.result_ready.notify_one();
         removed
             .map_err(|error| SessionError::Config(error.into()))?
             .map_err(SessionError::Config)?;
@@ -961,7 +962,9 @@ impl SessionManager {
                     matches!(&ev.event,SessionEventKind::PromptSubmitted{text} if *text==message));
                 if !delivered {
                     match self.prompt(&parent, message).await {
-                        Ok(_) => {}
+                        // A terminal refusal retires the pending turn just like delivery.
+                        Ok(_)
+                        | Err(SessionError::Archived { .. } | SessionError::ReadOnly { .. }) => {}
                         Err(SessionError::Busy { .. }) => continue,
                         Err(_) => {
                             tracing::warn!(%parent,"cannot deliver Session result");
@@ -1147,6 +1150,8 @@ impl SessionManager {
                             Some("agent_exited".to_owned()),
                             Some(exit_detail),
                         );
+                        // Closed can resolve before this pump clears the busy state.
+                        manager.result_ready.notify_one();
                         break;
                     }
                 }

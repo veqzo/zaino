@@ -425,3 +425,64 @@ async fn busy_parent_receives_pending_result_on_restart() -> anyhow::Result<()> 
     forwarded(&mut ws, &parent, "echo:first").await?;
     Ok(())
 }
+
+async fn pending_child_result() -> anyhow::Result<(SessionTestHarness, WsClient, Value, Value)> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let busy = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":parent["id"],"text":"fail after child"})),
+    )
+    .await?;
+    assert!(busy["error"].is_null());
+    let created = child(&daemon, &mut ws, &server).await?;
+    idle(&server, &created["id"]).await?;
+
+    Ok((daemon, ws, parent, created))
+}
+
+#[tokio::test]
+async fn pending_result_cleared_after_parent_archive() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, created) = pending_child_result().await?;
+    let path = daemon
+        .tmp
+        .path()
+        .join("data/sessions")
+        .join(created["id"].as_str().context("child id")?)
+        .join("meta.json");
+    let metadata =
+        || -> anyhow::Result<Value> { Ok(serde_json::from_slice(&std::fs::read(&path)?)?) };
+    assert!(metadata()?["pending_results"].is_array());
+    let archived = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id":parent["id"]})),
+    )
+    .await?;
+    assert!(archived["error"].is_null());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while metadata()?["pending_results"].is_array() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn pending_result_delivered_after_parent_rpc_error() -> anyhow::Result<()> {
+    let (_daemon, mut ws, parent, _) = pending_child_result().await?;
+    // Release the fake agent only after the child has finished.
+    let release = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id":parent["id"]})),
+    )
+    .await?;
+    assert!(release["error"].is_null());
+    forwarded(&mut ws, &parent, "echo:first").await?;
+    Ok(())
+}

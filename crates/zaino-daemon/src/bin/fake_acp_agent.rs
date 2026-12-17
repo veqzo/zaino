@@ -317,7 +317,11 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         }
                     }
                     "hold_open" | "orchestration"
-                        if scenario == "hold_open" || prompt_text == "wait for child" =>
+                        if scenario == "hold_open"
+                            || matches!(
+                                prompt_text.as_str(),
+                                "wait for child" | "fail after child"
+                            ) =>
                     {
                         send_update(&mut stdout, &session_id, "holding open")?;
                         while let Ok(Some(next_msg)) = rx.recv() {
@@ -326,6 +330,13 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             {
                                 break;
                             }
+                        }
+                        if prompt_text == "fail after child" {
+                            send_json(
+                                &mut stdout,
+                                &json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32603,"message":"turn failed"}}),
+                            )?;
+                            continue;
                         }
                         "cancelled"
                     }

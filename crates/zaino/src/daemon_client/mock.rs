@@ -1483,6 +1483,7 @@ impl DaemonClient for MockDaemonClient {
                 .collect();
             let latest_seq = events.last().map_or(session.latest_seq, |event| event.seq);
             Ok(SessionSubscribeResult {
+                effective_config: None,
                 session,
                 events,
                 latest_seq,

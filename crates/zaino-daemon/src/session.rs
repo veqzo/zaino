@@ -112,6 +112,7 @@ struct SessionRecord {
     cwd: PathBuf,
     agent_session_id: Option<String>,
     supports_load_session: bool,
+    effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
     applied_policies: Vec<String>,
     events: Vec<SessionEventEnvelope>,
     pending_permissions: HashMap<String, PendingPermission>,
@@ -172,6 +173,7 @@ impl SessionManager {
                     cwd: meta.cwd,
                     agent_session_id: meta.agent_session_id,
                     supports_load_session: meta.supports_load_session,
+                    effective_config: meta.effective_config,
                     applied_policies: meta.applied_policies,
                     events,
                     pending_permissions: HashMap::new(),
@@ -321,6 +323,7 @@ impl SessionManager {
             cwd,
             agent_session_id: Some(agent_session_id),
             supports_load_session,
+            effective_config: launch.effective_config.take(),
             applied_policies: launch.applied_policies.take().unwrap_or_default(),
             events: Vec::new(),
             pending_permissions: HashMap::new(),
@@ -580,6 +583,7 @@ impl SessionManager {
                 cwd: guard.cwd.clone(),
                 agent_session_id: guard.agent_session_id.clone(),
                 supports_load_session: false,
+                effective_config: guard.effective_config.clone(),
                 applied_policies: guard.applied_policies.clone(),
             };
             if let Err(err) = guard.store.save_meta(&meta) {
@@ -611,6 +615,7 @@ impl SessionManager {
             guard.dto.error = None;
             if let Some(applied_policies) = launch.applied_policies.take() {
                 guard.applied_policies = applied_policies;
+                guard.effective_config = launch.effective_config.take();
             }
             if apply_advertisement(&mut guard, &advertised) {
                 emit_selections(&mut guard, &self.notifications);
@@ -620,6 +625,7 @@ impl SessionManager {
                 cwd: guard.cwd.clone(),
                 agent_session_id: guard.agent_session_id.clone(),
                 supports_load_session: true,
+                effective_config: guard.effective_config.clone(),
                 applied_policies: guard.applied_policies.clone(),
             };
             if let Err(err) = guard.store.save_meta(&meta) {
@@ -844,6 +850,7 @@ impl SessionManager {
             })
             .collect();
         Ok(SessionSubscribeResult {
+            effective_config: guard.effective_config.clone(),
             session: guard.dto.clone(),
             events,
             latest_seq: guard.dto.latest_seq,
@@ -1209,6 +1216,7 @@ fn record_and_emit(
         cwd: record.cwd.clone(),
         agent_session_id: record.agent_session_id.clone(),
         supports_load_session: record.supports_load_session,
+        effective_config: record.effective_config.clone(),
         applied_policies: record.applied_policies.clone(),
     };
     if let Err(err) = record.store.save_meta(&meta) {

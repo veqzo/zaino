@@ -204,6 +204,69 @@ pub enum StatusError {
     },
 }
 
+impl From<EffectiveConfigRow> for zaino_protocol::EffectiveConfigRowDto {
+    fn from(row: EffectiveConfigRow) -> Self {
+        use zaino_protocol::{ConfigCategoryKind, ItemSourceDto, LoadTimingKind, TokenEstimateDto};
+        Self {
+            name: row.name,
+            path: row.path,
+            category: match row.category {
+                ConfigCategory::Rules => ConfigCategoryKind::Rules,
+                ConfigCategory::Skills => ConfigCategoryKind::Skills,
+                ConfigCategory::Mcp => ConfigCategoryKind::Mcp,
+                ConfigCategory::Policy => ConfigCategoryKind::Policy,
+            },
+            timing: match row.timing {
+                LoadTiming::AtStart => LoadTimingKind::AtStart,
+                LoadTiming::OnDemand => LoadTimingKind::OnDemand,
+            },
+            source: match row.source {
+                ItemSource::Zaino {
+                    store_path,
+                    drifted,
+                    overridden_by_project,
+                } => ItemSourceDto::Zaino {
+                    store_path,
+                    drifted,
+                    overridden_by_project,
+                },
+                ItemSource::Project => ItemSourceDto::Project,
+                ItemSource::Unmanaged => ItemSourceDto::Unmanaged,
+                ItemSource::Leak { reason, hint } => ItemSourceDto::Leak { reason, hint },
+            },
+            tokens: match row.tokens {
+                TokenEstimate::Exact(tokens) => TokenEstimateDto::Exact { tokens },
+                TokenEstimate::Unknown { hint } => TokenEstimateDto::Unknown { hint },
+            },
+        }
+    }
+}
+
+struct CachedOnly;
+impl McpProber for CachedOnly {
+    fn probe_tools_list(&self, _: &str, _: &McpProbeTarget) -> Result<usize, String> {
+        Err("No cached MCP schema at launch".to_owned())
+    }
+}
+
+pub(crate) fn session_config(
+    paths: &DaemonPaths,
+    machine: &MachineName,
+    store: &zaino_config::StoreSnapshot,
+    request: &EffectiveConfigRequest<'_>,
+) -> Result<zaino_protocol::SessionEffectiveConfig, StatusError> {
+    let report = evaluate_snapshot(paths, machine, request, &CachedOnly, store, true)?;
+    Ok(zaino_protocol::SessionEffectiveConfig {
+        rows: report
+            .at_start_rows
+            .into_iter()
+            .chain(report.on_demand_rows)
+            .map(Into::into)
+            .collect(),
+        total_at_start_tokens: report.at_start_tokens,
+    })
+}
+
 /// Evaluates the Effective config for `request` on `machine` using `prober` for uncached MCP servers.
 pub fn evaluate_effective_config(
     paths: &DaemonPaths,
@@ -212,6 +275,17 @@ pub fn evaluate_effective_config(
     prober: &dyn McpProber,
 ) -> Result<EffectiveConfigReport, StatusError> {
     let store = load_store(paths.store_root())?;
+    evaluate_snapshot(paths, machine, request, prober, &store, false)
+}
+
+fn evaluate_snapshot(
+    paths: &DaemonPaths,
+    machine: &MachineName,
+    request: &EffectiveConfigRequest<'_>,
+    prober: &dyn McpProber,
+    store: &zaino_config::StoreSnapshot,
+    private_session: bool,
+) -> Result<EffectiveConfigReport, StatusError> {
     let explicit_role = request.role;
     let role_is_machine = explicit_role.is_none_or(|role| {
         request
@@ -260,7 +334,7 @@ pub fn evaluate_effective_config(
                 .to_owned(),
         })
     });
-    let compute_drift = role_entry.is_none() || role_is_machine;
+    let compute_drift = !private_session && (role_entry.is_none() || role_is_machine);
 
     let directory_issue = check_directory(request.dir);
     let manifest = load_optional_manifest(paths);
@@ -566,22 +640,32 @@ pub fn evaluate_effective_config(
     }
 
     // 6. Unmanaged native items
-    rows.extend(discover_unmanaged_items(
-        paths.home_dir(),
-        &paths.native_override_paths(),
-        request.harness,
-        manifest.as_ref(),
-        &mut cache,
-        prober,
-        &mut cache_dirty,
-    ));
+    if !private_session {
+        rows.extend(discover_unmanaged_items(
+            paths.home_dir(),
+            &paths.native_override_paths(),
+            request.harness,
+            manifest.as_ref(),
+            &mut cache,
+            prober,
+            &mut cache_dirty,
+        ));
+    }
 
     // 7. Project items & Leaks
     if let Some(discovery) = project_discovery {
-        rows.extend(discovery.rows);
+        rows.extend(
+            discovery
+                .rows
+                .into_iter()
+                .filter(|row| !private_session || !matches!(row.source, ItemSource::Leak { .. })),
+        );
     }
 
-    if cache_dirty && let Err(err) = cache.save(paths) {
+    if !private_session
+        && cache_dirty
+        && let Err(err) = cache.save(paths)
+    {
         tracing::debug!(?err, "failed to persist MCP schema cache");
     }
 

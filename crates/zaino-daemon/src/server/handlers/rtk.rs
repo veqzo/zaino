@@ -62,7 +62,7 @@ pub(super) async fn handle(
     });
     if version.is_some() {
         let help = run(spec, &["gain", "--help"], &cancel).await?;
-        if !help.is_some_and(|text| text.contains("rtk gain") && text.contains("token savings")) {
+        if !help.is_some_and(|text| is_gain_help(&text)) {
             version = None;
         }
     }
@@ -103,6 +103,24 @@ pub(super) async fn handle(
     })
 }
 
+fn is_gain_help(text: &str) -> bool {
+    text.contains("token savings")
+        && text.lines().any(|line| {
+            let Some((program, rest)) = line
+                .trim()
+                .strip_prefix("Usage: ")
+                .and_then(|usage| usage.rsplit_once(" gain"))
+            else {
+                return false;
+            };
+            let file = program.rsplit(['/', '\\']).next().unwrap_or_default();
+            (rest.is_empty() || rest.starts_with(' '))
+                && Path::new(file)
+                    .file_stem()
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case("rtk"))
+        })
+}
+
 async fn run(
     spec: &ProgramSpec,
     args: &[&str],
@@ -137,7 +155,7 @@ async fn run(
                     .map_err(|_| io::Error::other("timed out"))?
             };
             tokio::pin!(wait);
-            let pipes = async { tokio::try_join!(tail(out, &mut stdout), tail(err, &mut stderr)) };
+            let pipes = async { tokio::try_join!(drain(out, &mut stdout, !install), drain(err, &mut stderr, false)) };
             tokio::pin!(pipes);
             tokio::select! {
                 drained = &mut pipes => {
@@ -197,13 +215,22 @@ fn process_error(name: &str, status: &dyn std::fmt::Display, bytes: &[u8]) -> Js
 }
 
 // Drain both pipes concurrently. Package managers can emit long progress logs.
-async fn tail(pipe: Option<impl AsyncRead + Unpin>, bytes: &mut Vec<u8>) -> io::Result<()> {
+async fn drain(
+    pipe: Option<impl AsyncRead + Unpin>,
+    bytes: &mut Vec<u8>,
+    keep_start: bool,
+) -> io::Result<()> {
     let mut pipe = pipe.ok_or_else(|| io::Error::other("missing process pipe"))?;
     let mut buffer = [0; 4096];
     loop {
         let n = pipe.read(&mut buffer).await?;
         if n == 0 {
             return Ok(());
+        }
+        if keep_start {
+            let count = n.min(65536 - bytes.len());
+            bytes.extend_from_slice(&buffer[..count]);
+            continue;
         }
         bytes.extend_from_slice(&buffer[..n]);
         bytes.drain(..bytes.len().saturating_sub(buffer.len()));

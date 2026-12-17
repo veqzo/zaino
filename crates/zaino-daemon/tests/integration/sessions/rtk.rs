@@ -58,14 +58,16 @@ args = ["--fake-rtk", "{installer}", {record}]
 }
 
 #[tokio::test]
-async fn installed_version_round_trips() -> anyhow::Result<()> {
-    let (_h, mut ws) = configure(SessionTestHarness::start().await?, false).await?;
-    let response = send_rpc(&mut ws, 2, METHOD_RTK_STATUS, None).await?;
-    let status: RtkStatus = serde_json::from_value(response["result"].clone())?;
-    assert_eq!(status.version.as_deref(), Some("rtk 1.3.0"));
-    assert!(!status.other_tool);
-    assert!(!status.wired);
-    assert_eq!(serde_json::to_value(status)?, response["result"]);
+async fn installed_version_round_trips_with_long_help() -> anyhow::Result<()> {
+    for mode in ["--fake-rtk", "--path-rtk"] {
+        let (_h, mut ws) = configure_probe(SessionTestHarness::start().await?, false, mode).await?;
+        let response = send_rpc(&mut ws, 2, METHOD_RTK_STATUS, None).await?;
+        let status: RtkStatus = serde_json::from_value(response["result"].clone())?;
+        assert_eq!(status.version.as_deref(), Some("rtk 1.3.0"));
+        assert!(!status.other_tool);
+        assert!(!status.wired);
+        assert_eq!(serde_json::to_value(status)?, response["result"]);
+    }
     Ok(())
 }
 

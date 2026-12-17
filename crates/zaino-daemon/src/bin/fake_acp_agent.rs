@@ -109,7 +109,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
     if std::env::args_os()
         .nth(1)
-        .is_some_and(|arg| arg == "--fake-rtk" || arg == "--namesake")
+        .is_some_and(|arg| arg == "--fake-rtk" || arg == "--path-rtk" || arg == "--namesake")
     {
         use std::io::Write as _;
         if std::env::args_os()
@@ -121,7 +121,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         if std::env::args_os()
             .nth(1)
-            .is_some_and(|arg| arg == "--fake-rtk")
+            .is_some_and(|arg| arg == "--fake-rtk" || arg == "--path-rtk")
             && std::env::args_os().nth(2).is_some_and(|arg| arg == "gain")
             && std::env::args_os()
                 .nth(3)
@@ -129,7 +129,16 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         {
             writeln!(
                 std::io::stdout(),
-                "Show token savings summary and history\nUsage: rtk gain [OPTIONS]"
+                "Show token savings summary and history\nUsage: {} gain [OPTIONS]\n{}",
+                if std::env::args_os()
+                    .nth(1)
+                    .is_some_and(|arg| arg == "--path-rtk")
+                {
+                    r"C:\Program Files\rtk.exe"
+                } else {
+                    "rtk"
+                },
+                "x".repeat(8192)
             )?;
             return Ok(ExitCode::SUCCESS);
         }

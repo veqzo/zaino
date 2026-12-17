@@ -80,10 +80,14 @@ model = "agy-fast-2"
 
 The Daemon writes its active Lineup ID to `active-lineup.toml` in the Daemon config directory. `lineup.activate` checks each assigned Harness's local login prerequisites before it replaces that file. A refusal keeps the prior selection. `lineup.list` reports the selected ID and the definitions in the Store. New Sessions take a snapshot of the active Lineup's Role assignment. A missing definition or Role assignment produces an error before a Harness starts.
 
-An optional top-level `fallback` names a Lineup ID. Optional `thresholds` map
+An optional top-level `fallback` names another Lineup by filename stem in
+the same Store. Empty, missing and self-referencing targets fail validation.
+Optional `thresholds` map
 Harness IDs and Usage window IDs to whole percentages from 0 through 100.
 The Client suggests the fallback when an assigned Harness reaches its threshold
-or reports a Usage limit hit. The user confirms the switch.
+or reports a Usage limit hit. After a confirmed switch, a fresh observation
+after the reset can suggest a return to the original Lineup. Both directions
+require **Switch**. **Not now** dismisses the suggestion.
 
 ```toml
 fallback = "agy-only"

@@ -173,6 +173,14 @@ pub enum StructuredStoreError {
     /// A Usage warning threshold exceeded the maximum percentage.
     #[error("Usage thresholds must be integers from 0 through 100")]
     InvalidUsageThreshold,
+    /// A fallback must identify another Lineup in the same Store.
+    #[error("Lineup `{lineup}` has invalid fallback {fallback:?}: expected another Lineup ID")]
+    InvalidFallback {
+        /// Source Lineup ID.
+        lineup: String,
+        /// Invalid target ID.
+        fallback: String,
+    },
 }
 
 /// Loads both Markdown and structured TOML entries from `root`.
@@ -189,7 +197,22 @@ pub fn load_store(root: &StoreRoot) -> Result<StoreSnapshot, StoreLoadError> {
 pub fn load_lineups(root: &StoreRoot) -> Result<Vec<LineupEntry>, StoreLoadError> {
     let root = root.as_path();
     ensure_store_root_exists(root)?;
-    load_toml_dir(root, "lineups", lineups::parse_lineup_entry)
+    let entries = load_toml_dir(root, "lineups", lineups::parse_lineup_entry)?;
+    let ids: BTreeSet<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
+    for entry in &entries {
+        if let Some(fallback) = &entry.fallback
+            && (fallback.is_empty() || fallback == &entry.id || !ids.contains(fallback.as_str()))
+        {
+            return Err(StoreLoadError::Structured {
+                store_path: entry.store_path.clone(),
+                source: StructuredStoreError::InvalidFallback {
+                    lineup: entry.id.clone(),
+                    fallback: fallback.clone(),
+                },
+            });
+        }
+    }
+    Ok(entries)
 }
 
 /// Loads and validates `mcp/*.toml`, `policies/*.toml`, `hooks/*.toml`, `hooks/scripts/`, and `settings.toml`.
@@ -199,7 +222,7 @@ pub fn load_structured_store(root: &StoreRoot) -> Result<StructuredStore, StoreL
 
     let mcp_servers = load_toml_dir(root_path, "mcp", mcp::parse_mcp_entry)?;
     let roles = load_toml_dir(root_path, "roles", roles::parse_role_entry)?;
-    let lineups = load_toml_dir(root_path, "lineups", lineups::parse_lineup_entry)?;
+    let lineups = load_lineups(root)?;
     let policies = load_toml_dir(root_path, "policies", policies::parse_policy_entry)?;
     let hooks = load_toml_dir(root_path, "hooks", hooks::parse_hook_entry)?;
     let hook_scripts = load_hook_scripts(&root_path.join("hooks").join("scripts"))?;

@@ -124,7 +124,8 @@ and branch before restarting the Daemon. The retry mapping is in memory.
   `session_id`. The snapshot includes the last completed result.
 
 After an MCP prompt finishes, the Daemon submits the child's text to the
-parent as a prompt. Session metadata keeps the parent ID and pending turn
+parent in an untrusted block with quoted content. Both the block and the
+snapshot result have a 64 KiB limit and mark truncation. Session metadata keeps the parent ID and pending turn
 sequence numbers. Delivery waits for a busy parent and resumes on startup.
 The parent event log records each submitted result with its child ID and
 turn number. Client prompts do not request forwarding.

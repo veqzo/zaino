@@ -490,6 +490,11 @@ impl ZainoShell {
                     .py(px(10.0))
                     .child(text.clone()),
             ),
+            Content::ChildResult(text) => div().child(
+                marked("child-result", seq)
+                    .text_color(colors::TEXT_2.to_hsla())
+                    .child(text.clone()),
+            ),
             Content::Agent(text) => div().child(marked("agent", seq).child(text.clone())),
             Content::Permission(permission) => self.render_permission(id, seq, permission, shell),
             Content::Plan(steps) => {

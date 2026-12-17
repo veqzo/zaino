@@ -115,6 +115,7 @@ pub(super) struct Row {
 
 pub(super) enum Content {
     User(SharedString),
+    ChildResult(SharedString),
     Agent(String),
     Permission(Permission),
     Plan(Vec<Step>),
@@ -256,6 +257,11 @@ impl Timeline {
                 self.plan = None;
                 self.deck = None;
                 self.push(Content::User(text.into()));
+            }
+            SessionEventKind::ChildResultSubmitted { text, .. } => {
+                self.plan = None;
+                self.deck = None;
+                self.push(Content::ChildResult(text.into()));
             }
             SessionEventKind::AgentMessageChunk { text } => {
                 self.thinking = false;

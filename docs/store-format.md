@@ -220,6 +220,14 @@ through `config.approve`. The existing CLI approval commands also use this
 record. No approval comes from the Store or the checkout. The hash does
 not cover programs or files that the command uses.
 
+### Machine-local Session events
+
+The Daemon appends `child_result_submitted` to the parent Session's
+`events.jsonl` when it submits a child result. The event carries the child
+`session_id`, completed turn sequence `turn` and the bounded, quoted
+`text` sent to the Harness. Replay uses the child ID and turn for delivery
+receipts. Existing `prompt_submitted` entries stay readable and unchanged.
+
 ## 10. Settings (`settings.toml`)
 
 ```toml

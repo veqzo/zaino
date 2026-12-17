@@ -1061,6 +1061,15 @@ pub enum SessionEventKind {
         /// Prompt text.
         text: String,
     },
+    /// Untrusted child output submitted to the parent Harness.
+    ChildResultSubmitted {
+        /// Child Session ID.
+        session_id: String,
+        /// Sequence of the completed child turn.
+        turn: u64,
+        /// Bounded and escaped prompt sent to the parent.
+        text: String,
+    },
     /// Agent streamed a text chunk.
     AgentMessageChunk {
         /// Text chunk content.

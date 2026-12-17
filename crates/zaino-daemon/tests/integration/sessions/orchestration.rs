@@ -488,7 +488,7 @@ async fn forwarded(ws: &mut WsClient, parent: &Value, expected: &str) -> anyhow:
                 assert_eq!(
                     events
                         .iter()
-                        .filter(|e| e["event"]["kind"] == "prompt_submitted"
+                        .filter(|e| e["event"]["kind"] == "child_result_submitted"
                             && e["event"]["text"]
                                 .as_str()
                                 .is_some_and(|text| text.contains(expected)))

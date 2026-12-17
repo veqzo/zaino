@@ -16,6 +16,23 @@ use tokio::{
 };
 use zaino_protocol::{METHOD_RTK_INSTALL, METHOD_RTK_WIRE, RtkInstallParams, RtkStatus};
 
+// Reject overlapping installs across connections without blocking Store edits.
+fn reserve_install() -> Result<tokio::sync::MutexGuard<'static, ()>, JsonRpcError> {
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    INSTALL
+        .try_lock()
+        .map_err(|_| JsonRpcError::domain_error("RTK install already running"))
+}
+
+#[test]
+fn overlapping_install_is_rejected_until_guard_drops() {
+    let first = reserve_install();
+    assert!(first.is_ok());
+    assert!(reserve_install().is_err());
+    drop(first);
+    assert!(reserve_install().is_ok());
+}
+
 pub(super) async fn handle(
     state: &ServerState,
     method: &str,
@@ -23,12 +40,14 @@ pub(super) async fn handle(
     cancel: CancellationToken,
 ) -> Result<Value, JsonRpcError> {
     let programs = state.paths.programs();
+    let _install_guard;
     if method == METHOD_RTK_INSTALL {
         if !parse_required_params::<RtkInstallParams>(params)?.confirmed {
             return Err(JsonRpcError::invalid_params(
                 "Confirm RTK installation first",
             ));
         }
+        _install_guard = reserve_install()?;
         run(programs.get(ExternalProgram::RtkInstaller), true, &cancel).await?;
     } else {
         reject_unexpected_params(params)?;

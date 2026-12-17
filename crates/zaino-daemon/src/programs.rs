@@ -78,7 +78,16 @@ impl Default for ProgramTable {
             rtk: ProgramSpec::new("rtk", Vec::<OsString>::new()),
             // https://github.com/rtk-ai/rtk/blob/master/docs/guide/getting-started/installation.md
             rtk_installer: if cfg!(windows) {
-                ProgramSpec::new("winget", ["install", "rtk-ai.rtk"])
+                // https://learn.microsoft.com/en-us/windows/package-manager/winget/install
+                ProgramSpec::new(
+                    "winget",
+                    [
+                        "install",
+                        "rtk-ai.rtk",
+                        "--accept-source-agreements",
+                        "--accept-package-agreements",
+                    ],
+                )
             } else {
                 ProgramSpec::new("brew", ["install", "rtk-ai/tap/rtk"])
             },

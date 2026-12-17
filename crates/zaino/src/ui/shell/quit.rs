@@ -64,15 +64,18 @@ impl ZainoShell {
                 if let Some(connecting) = connecting {
                     connecting.await;
                 }
-                let completion = this.update(cx, |shell, _| {
-                    shell.managed_daemon.take().map(|process| {
-                        process.stop_in_background(shell.client.take(), shell.tokio_rt.clone())
-                    })
+                let owned_daemon = this.update(cx, |shell, _| {
+                    shell
+                        .managed_daemon
+                        .take()
+                        .map(|process| (process, shell.client.take()))
                 });
-                if let Ok(Some(completion)) = completion
-                    && completion.await.is_err()
-                {
-                    tracing::warn!("Daemon shutdown worker stopped unexpectedly");
+                if let Ok(Some((process, client))) = owned_daemon {
+                    // The shell keeps the Client runtime alive. The GPUI scheduler delivers
+                    // completion without letting a detached worker tear down pending UI tasks.
+                    cx.background_executor()
+                        .spawn(async move { process.stop_gracefully(client) })
+                        .await;
                 }
                 if let Some(save) = workspace_save
                     && let Err(err) = save.await

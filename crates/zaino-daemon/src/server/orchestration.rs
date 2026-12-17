@@ -15,6 +15,35 @@ use tokio::task::JoinSet;
 
 use super::handlers::ServerState;
 
+#[tokio::test]
+async fn retries_failed_accept() {
+    let mut attempts = 0;
+    let accepted = accept_with_retry(|| {
+        attempts += 1;
+        std::future::ready(if attempts == 1 {
+            Err(std::io::ErrorKind::ConnectionAborted.into())
+        } else {
+            Ok(42)
+        })
+    })
+    .await;
+    assert_eq!(accepted, 42);
+}
+
+async fn accept_with_retry<T, F: Future<Output = std::io::Result<T>>>(
+    mut accept: impl FnMut() -> F,
+) -> T {
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(err) => {
+                tracing::warn!(%err, "MCP accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
 pub(super) async fn serve(listener: TcpListener, endpoint: SocketAddr, state: ServerState) {
     let mut connections = JoinSet::new();
     loop {
@@ -23,8 +52,7 @@ pub(super) async fn serve(listener: TcpListener, endpoint: SocketAddr, state: Se
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(err) = result { tracing::warn!(%err,"MCP task failed"); }
             }
-            accepted = listener.accept(), if connections.len() < 32 => {
-                let Ok((stream,_)) = accepted else { tracing::warn!("MCP accept failed"); break };
+            (stream, _) = accept_with_retry(|| listener.accept()), if connections.len() < 32 => {
                 let state = state.clone();
                 connections.spawn(async move {
                     let service = service_fn(|request| async {

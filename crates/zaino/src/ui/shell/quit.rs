@@ -34,6 +34,9 @@ impl ZainoShell {
                 return;
             }
             shell.quitting = true;
+            shell
+                .settings_page
+                .update(cx, |page, _| page.cancel_rtk_status());
             // A quit during startup must also collect the child the launcher is still starting.
             let connecting = shell.connecting.take();
             shell.workspace_shell.watch = None;

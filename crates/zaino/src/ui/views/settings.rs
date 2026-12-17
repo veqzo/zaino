@@ -94,10 +94,23 @@ pub(crate) struct SettingsPage {
     client_settings_writable: bool,
     busy: bool,
     rtk: RtkView,
+    rtk_status: Option<tokio::task::AbortHandle>,
     save_queue: ClientSaveQueue,
 }
 
+impl Drop for SettingsPage {
+    fn drop(&mut self) {
+        self.cancel_rtk_status();
+    }
+}
+
 impl SettingsPage {
+    pub(crate) fn cancel_rtk_status(&mut self) {
+        if let Some(task) = self.rtk_status.take() {
+            task.abort();
+        }
+    }
+
     /// Creates the Settings page and loads per-device Client settings off the UI thread.
     pub fn new(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut page = Self {
@@ -109,6 +122,7 @@ impl SettingsPage {
             client_settings_writable: false,
             busy: false,
             rtk: RtkView::Pending("Disconnected"),
+            rtk_status: None,
             save_queue: ClientSaveQueue::default(),
         };
         page.load_client_settings(cx);
@@ -159,9 +173,19 @@ impl SettingsPage {
         });
         cx.notify();
         let target = client.clone();
+        self.cancel_rtk_status();
         let task = self.rt.spawn(async move { target.rtk(action).await });
+        if action == RtkAction::Status {
+            self.rtk_status = Some(task.abort_handle());
+        }
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            if result
+                .as_ref()
+                .is_err_and(tokio::task::JoinError::is_cancelled)
+            {
+                return;
+            }
             drop(this.update(cx, |page, cx| {
                 if !page
                     .client
@@ -611,6 +635,7 @@ mod tests {
                 client_settings_writable: true,
                 busy: false,
                 rtk: RtkView::Pending("Disconnected"),
+                rtk_status: None,
                 save_queue: ClientSaveQueue::default(),
             })
         });
@@ -673,6 +698,7 @@ mod tests {
                 client_settings_writable: false,
                 busy: false,
                 rtk: RtkView::Pending("Disconnected"),
+                rtk_status: None,
                 save_queue: ClientSaveQueue::default(),
             }
         })

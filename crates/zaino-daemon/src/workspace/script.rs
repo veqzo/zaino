@@ -15,12 +15,25 @@ use crate::git::ChildGuard;
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Workspace script requires approval")]
+pub(crate) struct ApprovalRequired;
+
 pub(crate) fn run_script(
+    mcp: Option<&crate::paths::DaemonPaths>,
     cwd: &Path,
     script: WorkspaceScript,
     cancellation: &CancellationToken,
     emit: impl Fn(ScriptOutputEvent),
 ) -> Result<Option<i32>> {
+    let canonical;
+    let cwd = if mcp.is_some() {
+        canonical = dunce::canonicalize(cwd)?;
+        ensure!(canonical == cwd, "Workspace path changed");
+        &canonical
+    } else {
+        cwd
+    };
     let scripts = load_scripts(cwd)?;
     let command = match script {
         WorkspaceScript::Setup => {
@@ -33,7 +46,41 @@ pub(crate) fn run_script(
     };
     ensure!(!command.trim().is_empty(), "Workspace script is empty");
     ensure!(!cancellation.is_cancelled(), "Workspace script cancelled");
+    if let Some(paths) = mcp {
+        let name = match script {
+            WorkspaceScript::Setup => "setup",
+            WorkspaceScript::Check => "check",
+        };
+        if !crate::generate::approval::workspace_script(
+            paths,
+            cwd.to_str().context("invalid Workspace path")?,
+            name,
+            &command,
+        )? {
+            return Err(ApprovalRequired.into());
+        }
+    }
     let mut command = shell_command(&command);
+    if mcp.is_some() {
+        command.env_clear();
+        for key in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "SystemRoot",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    ensure!(!cancellation.is_cancelled(), "Workspace script cancelled");
     command
         .current_dir(cwd)
         .stdin(Stdio::null())

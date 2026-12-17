@@ -13,6 +13,7 @@ impl Render for SettingsPage {
             .gap(px(12.0))
             .child(self.render_daemon_card(cx))
             .child(self.render_rtk_card(cx))
+            .child(self.render_scripts(cx))
             .child(self.render_machine_card(window, cx))
             .child(self.render_sync_card(window, cx))
             .child(self.render_directories_card(window, cx))
@@ -135,6 +136,42 @@ impl SettingsPage {
                         .child("Restart"),
                 ),
         )
+    }
+
+    fn render_scripts(&self, cx: &mut Context<Self>) -> Div {
+        let button = |label: &'static str, index: usize, ids: Vec<String>| {
+            div()
+                .id((label, index))
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(colors::BORDER.to_hsla())
+                .cursor_pointer()
+                .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                .keyboard_control()
+                .on_click(cx.listener(move |page, _, _, cx| page.review_scripts(ids.clone(), cx)))
+                .child(label)
+        };
+        let mut view = card("Workspace scripts")
+            .text_size(px(13.))
+            .text_color(colors::TEXT_2.to_hsla())
+            .child(button("Review pending scripts", 0, Vec::new()));
+        if let Some(scripts) = &self.scripts {
+            if scripts.is_empty() {
+                return view.child("No scripts pending.");
+            }
+            view = view.child(
+                "Approve only trusted checkouts. Commands can run other files in the checkout.",
+            );
+            for (index, script) in scripts.iter().enumerate() {
+                view = view
+                    .child(format!("{:?}", script.store_path))
+                    .child(script.new.clone())
+                    .child(button("Approve script", index, vec![script.id.clone()]));
+            }
+        }
+        view
     }
 
     fn render_rtk_card(&self, cx: &mut Context<Self>) -> Div {

@@ -97,6 +97,7 @@ pub(crate) struct SettingsPage {
     settings_path: Option<PathBuf>,
     client_settings_writable: bool,
     busy: bool,
+    scripts: Option<Vec<zaino_protocol::PendingApproval>>,
     rtk: RtkView,
     rtk_status: Option<tokio::task::AbortHandle>,
     save_queue: ClientSaveQueue,
@@ -152,6 +153,7 @@ impl SettingsPage {
             client_settings_writable: false,
             busy: false,
             rtk: RtkView::Pending("Disconnected"),
+            scripts: None,
             rtk_status: None,
             save_queue: ClientSaveQueue::default(),
         }
@@ -169,6 +171,7 @@ impl SettingsPage {
 
     /// Connects the page to the Daemon and loads its values.
     pub fn connect(&mut self, client: Arc<dyn DaemonClient>, cx: &mut Context<Self>) {
+        self.scripts = None;
         self.client = Some(client);
         self.run_rtk(RtkAction::Status, cx);
         self.reload(cx);
@@ -188,6 +191,42 @@ impl SettingsPage {
         if matches!(self.rtk, RtkView::Confirm) {
             self.run_rtk(RtkAction::InstallConfirmed, cx);
         }
+    }
+
+    fn review_scripts(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let target = client.clone();
+        let task = self.rt.spawn(async move { target.approve(ids).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            drop(this.update(cx, |page, cx| {
+                if !page
+                    .client
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
+                    return;
+                }
+                if let Ok(Ok(response)) = result {
+                    page.scripts = Some(
+                        response
+                            .pending_approvals
+                            .into_iter()
+                            .filter(|p| p.harness == "workspace")
+                            .collect(),
+                    );
+                } else {
+                    cx.emit(SettingsEvent::Toast {
+                        text: "Cannot update script approvals. Refresh and retry.".into(),
+                        is_error: true,
+                    });
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
     }
 
     fn run_rtk(&mut self, action: RtkAction, cx: &mut Context<Self>) {
@@ -812,6 +851,7 @@ mod tests {
                 client_settings_writable: true,
                 busy: false,
                 rtk: RtkView::Pending("Disconnected"),
+                scripts: None,
                 rtk_status: None,
                 save_queue: ClientSaveQueue::default(),
             })
@@ -877,6 +917,7 @@ mod tests {
                 client_settings_writable: false,
                 busy: false,
                 rtk: RtkView::Pending("Disconnected"),
+                scripts: None,
                 rtk_status: None,
                 save_queue: ClientSaveQueue::default(),
             }

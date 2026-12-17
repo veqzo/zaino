@@ -1162,6 +1162,15 @@ impl DaemonClient for MockDaemonClient {
         Box::pin(async move { Ok(self.lineups.lock().expect("mock lock").clone()) })
     }
 
+    fn approve(&self, ids: Vec<String>) -> ClientFuture<'_, zaino_protocol::ConfigApproveResult> {
+        Box::pin(async move {
+            Ok(zaino_protocol::ConfigApproveResult {
+                approved: ids.len(),
+                pending_approvals: Vec::new(),
+            })
+        })
+    }
+
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     fn rtk(&self, action: super::RtkAction) -> ClientFuture<'_, zaino_protocol::RtkStatus> {
         Box::pin(async move {

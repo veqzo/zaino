@@ -100,6 +100,49 @@ fn save(paths: &DaemonPaths, record: &Record) -> Result<(), GenerateError> {
         .map_err(|source| GenerateError::ApprovalIo { path, source })
 }
 
+const WORKSPACE: &str = "workspace";
+
+/// Only config.approve can move this ID from pending to approved.
+pub(crate) fn workspace_script(
+    paths: &DaemonPaths,
+    cwd: &str,
+    name: &str,
+    text: &str,
+) -> Result<bool, GenerateError> {
+    let id = sha256_hex(
+        json!(["workspace-script-v1", cwd, name, text])
+            .to_string()
+            .as_bytes(),
+    );
+    let _lock = lock_record(paths)?;
+    let mut record = match load(paths)? {
+        Some(record) => record,
+        None => Record {
+            approved: read_native_commands(paths)?
+                .iter()
+                .map(|entry| entry.command().id())
+                .collect(),
+            pending: Vec::new(),
+        },
+    };
+    if record.approved.contains(&id) {
+        return Ok(true);
+    }
+    let store_path = format!("{cwd}/zaino.toml [scripts].{name}");
+    record
+        .pending
+        .retain(|p| p.harness != WORKSPACE || p.store_path != store_path);
+    record.pending.push(PendingApproval {
+        id,
+        harness: WORKSPACE.to_owned(),
+        store_path,
+        old: None,
+        new: format!("{text:?}"),
+    });
+    save(paths, &record)?;
+    Ok(false)
+}
+
 pub(crate) fn approve(
     paths: &DaemonPaths,
     ids: &[String],
@@ -152,12 +195,15 @@ impl Approvals {
             || native.iter().map(|entry| entry.command().id()).collect(),
             |record| record.approved.clone(),
         );
+        let pending = original
+            .iter()
+            .flat_map(|r| &r.pending)
+            .filter(|p| p.harness == WORKSPACE)
+            .cloned()
+            .collect();
         Ok(Self {
             original,
-            record: Record {
-                approved,
-                pending: Vec::new(),
-            },
+            record: Record { approved, pending },
             native,
             _lock: lock,
         })

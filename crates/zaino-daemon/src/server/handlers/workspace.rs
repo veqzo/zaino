@@ -317,7 +317,7 @@ async fn run_workspace_script(
     let path = workspace.path;
     let output = event_sender.clone();
     let result = tokio::task::spawn_blocking(move || {
-        run_script(Path::new(&path), script, &cancellation, output)
+        run_script(None, Path::new(&path), script, &cancellation, output)
     })
     .await;
     let event = match result {

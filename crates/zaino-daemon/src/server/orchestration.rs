@@ -70,6 +70,14 @@ pub(super) async fn serve(listener: TcpListener, endpoint: SocketAddr, state: Se
     connections.shutdown().await;
 }
 
+#[derive(Default)]
+pub(super) struct Tools {
+    // A refused setup must be retried in exactly the checkout shown for review.
+    pending: tokio::sync::Mutex<std::collections::BTreeMap<(String, String), String>>,
+}
+
+const SETUP_APPROVAL: &str = "Workspace registered. Approve the setup script in the Client, then retry with the same branch.";
+
 type Reply = Response<Full<Bytes>>;
 
 fn empty(status: StatusCode) -> Reply {
@@ -253,19 +261,25 @@ async fn execute(
             let cancel = state.shutdown.child_token();
             let _stop = cancel.clone().drop_guard();
             let _guard = workspaces.lifecycle.clone().read_owned().await;
-            let workspace = tokio::task::spawn_blocking(move || {
-                workspaces.create_worktree(
-                    paths.workspace_root()?,
-                    paths.programs(),
-                    &source,
-                    &branch,
-                    true,
-                    &cancel,
-                )
-            })
-            .await
-            .map_err(|_| "Workspace task failed")?
-            .map_err(|_| "Cannot create worktree")?;
+            let key = (caller.id.clone(), branch.clone());
+            let retry = state.orchestration.pending.lock().await.remove(&key);
+            let workspace = if let Some(id) = retry {
+                workspaces.get(&id).map_err(|_| "Unknown Workspace")?
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    workspaces.create_worktree(
+                        paths.workspace_root()?,
+                        paths.programs(),
+                        &source,
+                        &branch,
+                        true,
+                        &cancel,
+                    )
+                })
+                .await
+                .map_err(|_| "Workspace task failed")?
+                .map_err(|_| "Cannot create worktree")?
+            };
             let changed = WorkspaceChangedNotification {
                 operation_id: None,
                 workspace_id: workspace.id.clone(),
@@ -282,8 +296,17 @@ async fn execute(
                 workspace.clone(),
                 zaino_protocol::WorkspaceScript::Setup,
             )
-            .await
-            .unwrap_or_else(|message| json!({"error":message}));
+            .await;
+            if matches!(setup, Err(SETUP_APPROVAL)) {
+                state
+                    .orchestration
+                    .pending
+                    .lock()
+                    .await
+                    .insert(key, workspace.id);
+                return Err(SETUP_APPROVAL);
+            }
+            let setup = setup.unwrap_or_else(|message| json!({"error":message}));
             Ok(json!({"workspace":workspace,"setup":setup}))
         }
         Some("run_check") => {
@@ -311,6 +334,7 @@ async fn script(
     };
     let cancel = state.shutdown.child_token();
     let _stop = cancel.clone().drop_guard();
+    let paths = state.paths.clone();
     let notifications = state.notifications.clone();
     let operation_id = format!(
         "mcp-{}",
@@ -331,6 +355,7 @@ async fn script(
             )));
         };
         let result = crate::workspace::script::run_script(
+            Some(&paths),
             std::path::Path::new(&workspace.path),
             kind,
             &cancel,
@@ -356,7 +381,18 @@ async fn script(
         }
         result
             .map(|code| json!({"exit_code":code,"output":output.into_inner()}))
-            .map_err(|_| "Workspace script failed")
+            .map_err(|error| {
+                if error.is::<crate::workspace::script::ApprovalRequired>() {
+                    match kind {
+                        zaino_protocol::WorkspaceScript::Setup => SETUP_APPROVAL,
+                        zaino_protocol::WorkspaceScript::Check => {
+                            "Approve the check script in the Client before running it."
+                        }
+                    }
+                } else {
+                    "Workspace script failed"
+                }
+            })
     })
     .await
     .map_err(|_| "Script task failed")?

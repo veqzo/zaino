@@ -136,22 +136,90 @@ async fn call(server: &Value, name: &str, arguments: Value) -> anyhow::Result<Va
     )?)
 }
 
+async fn refused(server: &Value, name: &str, arguments: Value) -> anyhow::Result<String> {
+    let reply: Value = serde_json::from_slice(
+        &post(
+            server,
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        )
+        .await?
+        .bytes()
+        .await?,
+    )?;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    Ok(reply["result"]["content"][0]["text"]
+        .as_str()
+        .context("missing error")?
+        .to_owned())
+}
+
+async fn approve(ws: &mut WsClient, kind: &str) -> anyhow::Result<()> {
+    let list = send_rpc(ws, 20, "config.approve", Some(json!({"ids":[]}))).await?;
+    let item = &list["result"]["pending_approvals"][0];
+    assert!(
+        item["store_path"]
+            .as_str()
+            .context("pending script")?
+            .ends_with(kind)
+    );
+    let approved = send_rpc(ws, 21, "config.approve", Some(json!({"ids":[item["id"]]}))).await?;
+    assert_eq!(approved["result"]["approved"], 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn check_runs_in_the_callers_workspace() -> anyhow::Result<()> {
-    let (daemon, _, _, server) = lead().await?;
+    let (daemon, mut ws, _, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    let config = repo.join("zaino.toml");
     std::fs::write(
-        daemon.tmp.path().join("repo/zaino.toml"),
-        "[scripts]\ncheck = 'echo verified'\n",
+        &config,
+        "[scripts]\ncheck = 'echo verified && echo ok > ran'\n",
     )?;
+    refused(&server, "config.approve", json!({"all":true})).await?;
+    let error = refused(&server, "run_check", json!({"approved":true})).await?;
+    assert!(error.contains("check") && error.contains("Client"));
+    assert!(!repo.join("ran").exists());
+    approve(&mut ws, "check").await?;
     let result = call(&server, "run_check", json!({})).await?;
     assert_eq!(result["exit_code"], 0);
     assert_eq!(result["output"].as_str().map(str::trim), Some("verified"));
+    assert!(repo.join("ran").is_file());
+    std::fs::write(&config, "[scripts]\ncheck = 'echo changed > edited'\n")?;
+    refused(&server, "run_check", json!({})).await?;
+    assert!(!repo.join("edited").exists());
+    #[cfg(unix)]
+    {
+        std::fs::write(&config, "[scripts]\ncheck = 'env | cut -d= -f1'\n")?;
+        refused(&server, "run_check", json!({})).await?;
+        approve(&mut ws, "check").await?;
+        let env = call(&server, "run_check", json!({})).await?;
+        let names = env["output"].as_str().context("environment")?;
+        assert!(names.lines().any(|key| key == "PATH"));
+        assert!(names.lines().all(|key| matches!(
+            key,
+            "PATH"
+                | "HOME"
+                | "TMPDIR"
+                | "TEMP"
+                | "TMP"
+                | "PWD"
+                | "SHLVL"
+                | "_"
+                | "USERPROFILE"
+                | "HOMEDRIVE"
+                | "HOMEPATH"
+                | "SystemRoot"
+                | "PATHEXT"
+        )));
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn create_workspace_checks_out_a_new_branch_and_runs_setup() -> anyhow::Result<()> {
-    let (daemon, _, _, server) = lead().await?;
+    let (daemon, mut ws, _, server) = lead().await?;
     let repo = daemon.tmp.path().join("repo");
     std::fs::write(
         repo.join("zaino.toml"),
@@ -178,6 +246,21 @@ async fn create_workspace_checks_out_a_new_branch_and_runs_setup() -> anyhow::Re
                 .success()
         );
     }
+    let error = refused(&server, "create_workspace", json!({"branch":"feature"})).await?;
+    assert!(error.contains("setup") && error.contains("Client"));
+    let list = send_rpc(&mut ws, 19, "workspace.list", None).await?;
+    let tree = list["result"]["workspaces"]
+        .as_array()
+        .context("workspaces")?
+        .iter()
+        .find(|w| w["branch"] == "feature")
+        .context("registered worktree")?;
+    assert!(
+        !Path::new(tree["path"].as_str().context("checkout")?)
+            .join("ready.txt")
+            .exists()
+    );
+    approve(&mut ws, "setup").await?;
     let result = call(&server, "create_workspace", json!({"branch":"feature"})).await?;
     assert_eq!(result["workspace"]["branch"], "feature");
     assert!(

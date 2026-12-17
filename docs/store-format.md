@@ -209,6 +209,17 @@ conflicting files. If only one write succeeds, retry to add the other file.
 The usual Machine approval and Role selection rules apply. Wiring does not
 edit native files or run `rtk init`.
 
+### Workspace script approvals
+
+MCP attempts add pending entries to the existing Machine-local
+`command-approvals.json`. The `workspace` entry shows the checkout path,
+script name and quoted command. Its ID hashes a JSON array containing
+`workspace-script-v1`, the canonical checkout path, the script name and
+the exact parsed command. Review individual entries in Client Settings
+through `config.approve`. The existing CLI approval commands also use this
+record. No approval comes from the Store or the checkout. The hash does
+not cover programs or files that the command uses.
+
 ## 10. Settings (`settings.toml`)
 
 ```toml

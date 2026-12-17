@@ -266,6 +266,7 @@ pub(crate) async fn start_server_with_read_timeout(
     let workspace_jobs = Arc::new(handlers::workspace::WorkspaceJobs::default());
     let mut usage_tasks = usage.start_pollers(&config.shutdown);
     let state = ServerState {
+        orchestration: Arc::default(),
         container_paths,
         workspace_jobs: Arc::clone(&workspace_jobs),
         auth,

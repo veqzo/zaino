@@ -527,6 +527,16 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call::<(), _>(METHOD_LINEUP_LIST, None).await })
     }
 
+    fn approve(&self, ids: Vec<String>) -> ClientFuture<'_, zaino_protocol::ConfigApproveResult> {
+        Box::pin(async move {
+            self.call(
+                zaino_protocol::METHOD_CONFIG_APPROVE,
+                Some(&zaino_protocol::ConfigApproveParams { ids }),
+            )
+            .await
+        })
+    }
+
     fn rtk(&self, action: super::RtkAction) -> ClientFuture<'_, zaino_protocol::RtkStatus> {
         use super::RtkAction;
         Box::pin(async move {

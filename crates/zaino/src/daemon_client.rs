@@ -261,6 +261,9 @@ pub trait DaemonClient: Send + Sync {
     /// Activates a Lineup on this Daemon.
     fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult>;
 
+    /// Review Machine commands or approve the selected IDs.
+    fn approve(&self, ids: Vec<String>) -> ClientFuture<'_, zaino_protocol::ConfigApproveResult>;
+
     /// Probe, install or wire RTK on this Machine.
     fn rtk(&self, action: RtkAction) -> ClientFuture<'_, zaino_protocol::RtkStatus>;
 

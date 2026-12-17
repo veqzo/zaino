@@ -111,6 +111,7 @@ struct SessionRecord {
     authorization: Option<String>,
     orchestration: bool,
     parent_id: Option<String>,
+    pending_results: std::collections::VecDeque<u64>,
     dto: SessionDto,
     cwd: PathBuf,
     agent_session_id: Option<String>,
@@ -124,6 +125,21 @@ struct SessionRecord {
     store: SessionDiskStore,
 }
 
+impl SessionRecord {
+    fn metadata(&self) -> PersistedSessionMeta {
+        PersistedSessionMeta {
+            dto: self.dto.clone(),
+            pending_results: self.pending_results.clone(),
+            cwd: self.cwd.clone(),
+            agent_session_id: self.agent_session_id.clone(),
+            parent_id: self.parent_id.clone(),
+            orchestration: self.orchestration,
+            supports_load_session: self.supports_load_session,
+            applied_policies: self.applied_policies.clone(),
+        }
+    }
+}
+
 pub(crate) struct SessionEntry {
     record: Mutex<SessionRecord>,
     lifecycle: Mutex<()>,
@@ -133,6 +149,7 @@ pub(crate) struct SessionEntry {
 pub(crate) struct SessionManager {
     endpoint: std::net::SocketAddr,
     sessions: RwLock<BTreeMap<String, Arc<SessionEntry>>>,
+    result_ready: Arc<tokio::sync::Notify>,
     next_session_seq: AtomicU64,
     next_perm_seq: AtomicU64,
     notifications: broadcast::Sender<JsonRpcNotification>,
@@ -176,6 +193,7 @@ impl SessionManager {
                     authorization: None,
                     orchestration: meta.orchestration,
                     parent_id: meta.parent_id,
+                    pending_results: meta.pending_results,
                     dto: meta.dto,
                     cwd: meta.cwd,
                     agent_session_id: meta.agent_session_id,
@@ -195,6 +213,7 @@ impl SessionManager {
         Ok(Self {
             endpoint,
             sessions: RwLock::new(sessions),
+            result_ready: Arc::default(),
             next_session_seq: AtomicU64::new(max_seq_num + 1),
             next_perm_seq: AtomicU64::new(1),
             notifications,
@@ -336,6 +355,7 @@ impl SessionManager {
 
         let mut record = SessionRecord {
             parent_id,
+            pending_results: std::collections::VecDeque::new(),
             orchestration: launch.authorization.is_some(),
             authorization: launch.authorization.take(),
             dto: dto.clone(),
@@ -414,6 +434,23 @@ impl SessionManager {
         session_id: &str,
         text: String,
     ) -> Result<SessionDto, SessionError> {
+        self.submit(session_id, text, false).await
+    }
+
+    pub(crate) async fn agent_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+    ) -> Result<SessionDto, SessionError> {
+        self.submit(session_id, text, true).await
+    }
+
+    async fn submit(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        forward: bool,
+    ) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
         let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry).await?;
 
@@ -462,6 +499,7 @@ impl SessionManager {
         };
 
         let notifications = self.notifications.clone();
+        let result_ready = self.result_ready.clone();
         let entry_bg = Arc::clone(&entry);
         let usage = self.usage.clone();
         tokio::spawn(async move {
@@ -472,6 +510,10 @@ impl SessionManager {
             }
             match result {
                 Ok(stop_reason) => {
+                    if forward && stop_reason != "cancelled" {
+                        let seq = guard.dto.latest_seq + 1;
+                        guard.pending_results.push_back(seq);
+                    }
                     record_and_emit(
                         &mut guard,
                         &notifications,
@@ -484,6 +526,7 @@ impl SessionManager {
                         Some("turn_completed".to_owned()),
                         None,
                     );
+                    result_ready.notify_one();
                 }
                 Err(AcpError::Closed { .. }) => {
                     // Process exit / stdout EOF is reported by `AcpIncoming::Exited` with the ExitStatus.
@@ -597,15 +640,7 @@ impl SessionManager {
             guard.dto.read_only = true;
             guard.dto.read_only_reason = Some(reason.clone());
             guard.supports_load_session = false;
-            let meta = PersistedSessionMeta {
-                dto: guard.dto.clone(),
-                cwd: guard.cwd.clone(),
-                agent_session_id: guard.agent_session_id.clone(),
-                orchestration: guard.orchestration,
-                parent_id: guard.parent_id.clone(),
-                supports_load_session: false,
-                applied_policies: guard.applied_policies.clone(),
-            };
+            let meta = guard.metadata();
             if let Err(err) = guard.store.save_meta(&meta) {
                 tracing::warn!(session_id = %guard.dto.id, error = %err, "failed to save read-only session metadata");
             }
@@ -640,15 +675,7 @@ impl SessionManager {
             if apply_advertisement(&mut guard, &advertised) {
                 emit_selections(&mut guard, &self.notifications);
             }
-            let meta = PersistedSessionMeta {
-                dto: guard.dto.clone(),
-                cwd: guard.cwd.clone(),
-                agent_session_id: guard.agent_session_id.clone(),
-                orchestration: guard.orchestration,
-                parent_id: guard.parent_id.clone(),
-                supports_load_session: true,
-                applied_policies: guard.applied_policies.clone(),
-            };
+            let meta = guard.metadata();
             if let Err(err) = guard.store.save_meta(&meta) {
                 tracing::warn!(session_id = %guard.dto.id, error = %err, "failed to save resumed session metadata");
             }
@@ -890,6 +917,65 @@ impl SessionManager {
             };
             if let Some(acp) = acp {
                 acp.kill_and_reap().await;
+            }
+        }
+    }
+
+    /// One consumer serializes deliveries. If a parent is busy, its turn
+    /// completion wakes this loop again. Never hold both Session locks.
+    pub(crate) async fn forward_results(self: Arc<Self>) {
+        self.result_ready.notify_one();
+        loop {
+            self.result_ready.notified().await;
+            let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
+            for entry in entries {
+                let (parent, message) = {
+                    let guard = entry.record.lock().await;
+                    let Some(seq) = guard.pending_results.front() else {
+                        continue;
+                    };
+                    let Some(parent) = guard.parent_id.clone() else {
+                        continue;
+                    };
+                    let end = guard.events.partition_point(|event| event.seq <= *seq);
+                    if !guard.events[..end].last().is_some_and(|ev| {
+                        ev.seq == *seq && matches!(ev.event, SessionEventKind::TurnCompleted { .. })
+                    }) {
+                        continue;
+                    }
+                    let Some(text) = last_result(&guard.events[..end]) else {
+                        continue;
+                    };
+                    (
+                        parent,
+                        format!("Result from Session {} (turn {seq})\n{text}", guard.dto.id),
+                    )
+                };
+                // A restart may fall between recording the parent's message
+                // and clearing the child's pending turn.
+                let Ok(target) = self.lookup(&parent).await else {
+                    continue;
+                };
+                let delivered=target.record.lock().await.events.iter().rev().any(|ev|
+                    matches!(&ev.event,SessionEventKind::PromptSubmitted{text} if *text==message));
+                if !delivered {
+                    match self.prompt(&parent, message).await {
+                        Ok(_) => {}
+                        Err(SessionError::Busy { .. }) => continue,
+                        Err(_) => {
+                            tracing::warn!(%parent,"cannot deliver Session result");
+                            continue;
+                        }
+                    }
+                }
+                let mut child = entry.record.lock().await;
+                child.pending_results.pop_front();
+                if let Err(err) = child.store.save_meta(&child.metadata()) {
+                    tracing::warn!(%err,"cannot save Session delivery receipt");
+                }
+                if !child.pending_results.is_empty() {
+                    self.result_ready.notify_one();
+                }
             }
         }
     }
@@ -1280,15 +1366,7 @@ fn record_and_emit(
     if let Err(err) = record.store.append_event(&record.dto.id, &envelope) {
         tracing::warn!(session_id = %record.dto.id, error = %err, "failed to append session event");
     }
-    let meta = PersistedSessionMeta {
-        dto: record.dto.clone(),
-        cwd: record.cwd.clone(),
-        agent_session_id: record.agent_session_id.clone(),
-        parent_id: record.parent_id.clone(),
-        orchestration: record.orchestration,
-        supports_load_session: record.supports_load_session,
-        applied_policies: record.applied_policies.clone(),
-    };
+    let meta = record.metadata();
     if let Err(err) = record.store.save_meta(&meta) {
         tracing::warn!(session_id = %record.dto.id, error = %err, "failed to save session metadata");
     }

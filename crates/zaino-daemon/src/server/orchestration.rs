@@ -179,7 +179,7 @@ async fn execute(
                 )?;
             let session = state
                 .sessions
-                .prompt(&created.id, text.to_owned())
+                .agent_prompt(&created.id, text.to_owned())
                 .await
                 .map_err(|_| "Session created but prompt failed")?;
             Ok(json!(session))
@@ -200,7 +200,7 @@ async fn execute(
                 .ok_or("Missing prompt")?;
             state
                 .sessions
-                .prompt(id, text.to_owned())
+                .agent_prompt(id, text.to_owned())
                 .await
                 .map(|dto| json!(dto))
                 .map_err(|_| "Cannot prompt Session")

@@ -316,7 +316,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    "hold_open" => {
+                    "hold_open" | "orchestration"
+                        if scenario == "hold_open" || prompt_text == "wait for child" =>
+                    {
                         send_update(&mut stdout, &session_id, "holding open")?;
                         while let Ok(Some(next_msg)) = rx.recv() {
                             if next_msg.get("method").and_then(Value::as_str)

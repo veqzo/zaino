@@ -15,6 +15,8 @@ pub(crate) struct PersistedSessionMeta {
     pub(crate) orchestration: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
+    pub(crate) pending_results: std::collections::VecDeque<u64>,
     pub(crate) cwd: PathBuf,
     pub(crate) agent_session_id: Option<String>,
     pub(crate) supports_load_session: bool,

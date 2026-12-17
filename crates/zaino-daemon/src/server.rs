@@ -281,6 +281,7 @@ pub(crate) async fn start_server_with_read_timeout(
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     let task = tokio::spawn(async move {
+        let delivery = tokio::spawn(sessions.clone().forward_results());
         let agent_server = tokio::spawn(orchestration::serve(mcp, endpoint, state.clone()));
         let mut conn_tasks = tokio::task::JoinSet::new();
         loop {
@@ -333,6 +334,8 @@ pub(crate) async fn start_server_with_read_timeout(
         while conn_tasks.join_next().await.is_some() {}
         workspace_jobs.shutdown().await;
         agent_server.await.map_err(ServerError::Task)?;
+        delivery.abort();
+        drop(delivery.await);
         sessions.shutdown_all().await;
         while usage_tasks.join_next().await.is_some() {}
         if let Err(err) = watcher_task.await {

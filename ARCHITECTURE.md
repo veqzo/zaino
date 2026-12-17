@@ -79,6 +79,32 @@ branch. A Git removal error leaves the registry entry for a retry, with the
 Sessions already archived. If Git removal succeeds and the registry write
 fails, a retry completes registry cleanup without the checkout.
 
+## Orchestration MCP
+
+Add `include_mcp = ["orchestration"]` to a Role to enable the built-in
+server. An explicit exclusion wins. No Store MCP definition is needed.
+The Daemon records the selection at Session creation. It writes a fresh
+bearer credential to the private native MCP file on launch and resume.
+The server accepts POST requests on a separate IPv4 loopback listener.
+Only live Sessions can call it.
+
+- `create_workspace` takes a new branch name and runs setup in a managed
+  worktree of the caller's Workspace. A setup failure leaves the worktree
+  registered and returns its details with the setup outcome.
+- `run_check` runs the Workspace check and returns the exit code and up to
+  64 KiB of output. Script events also stream to Clients.
+- `create_session` takes a Role and prompt. The active Lineup selects the
+  Harness and model. This tool and `run_check` default to the caller's
+  Workspace and accept an explicit local `workspace_id`.
+- `send_prompt`, `get_session` and `archive_session` take a direct child's
+  `session_id`. The snapshot includes the last completed result.
+
+After an MCP prompt finishes, the Daemon submits the child's text to the
+parent as a prompt. Session metadata keeps the parent ID and pending turn
+sequence numbers. Delivery waits for a busy parent and resumes on startup.
+The parent event log records each submitted result with its child ID and
+turn number. Client prompts do not request forwarding.
+
 ## Domain References
 
 - Terminology: [GLOSSARY.md](GLOSSARY.md)

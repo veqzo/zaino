@@ -325,12 +325,27 @@ fn matching_workspace_ref(
     registry: &WorkspaceRegistry,
     common_dir: &Path,
 ) -> Option<zaino_protocol::MatchingWorkspaceRef> {
-    let matched_id = registry
-        .common_dirs
-        .iter()
-        .chain(registry.managed_worktrees.iter())
-        .find_map(|(id, pinned)| (pinned == common_dir).then_some(id))?;
-    let ws = registry.by_id.get(matched_id)?;
+    let ws = registry
+        .by_id
+        .values()
+        .filter(|ws| {
+            registry
+                .common_dirs
+                .get(&ws.id)
+                .or_else(|| registry.managed_worktrees.get(&ws.id))
+                .is_some_and(|pin| pin == common_dir)
+        })
+        .min_by_key(|ws| {
+            // IDs encode registration order, but ws-10 sorts before ws-2 as text.
+            let sequence = ws
+                .id
+                .strip_prefix("ws-")
+                .and_then(|n| n.parse::<u64>().ok());
+            (
+                registry.managed_worktrees.contains_key(&ws.id),
+                sequence.unwrap_or(u64::MAX),
+            )
+        })?;
     Some(zaino_protocol::MatchingWorkspaceRef {
         id: ws.id.clone(),
         path: ws.path.clone(),

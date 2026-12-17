@@ -1638,6 +1638,19 @@ async fn add_requires_confirmation_for_reclaimed_worktree_of_registered_repo() -
     let mut ws = harness.connect().await?;
     initialize_v3(&mut ws, 1).await?;
 
+    // Make the managed checkout (ws-10) sort before the main Workspace (ws-9).
+    for n in 1..=8 {
+        let path = harness.tmp.path().join(format!("other-{n}"));
+        init_git_repo(&path)?;
+        let added = send_rpc(
+            &mut ws,
+            10 + n,
+            METHOD_WORKSPACE_ADD,
+            Some(json!({"path": path})),
+        )
+        .await?;
+        assert!(added["error"].is_null(), "{added}");
+    }
     let root_resp = send_rpc(
         &mut ws,
         2,
@@ -1652,6 +1665,17 @@ async fn add_requires_confirmation_for_reclaimed_worktree_of_registered_repo() -
     let root_path = root_resp["result"]["workspace"]["path"]
         .as_str()
         .context("root workspace path")?;
+
+    let created = send_rpc(
+        &mut ws,
+        20,
+        "workspace.create_worktree",
+        Some(json!({"workspace_id": root_id, "branch": "managed", "new_branch": true})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    let changed = notification(&mut ws, "workspace.changed").await?;
+    assert_eq!(changed["workspace"]["id"], "ws-10");
 
     let unconfirmed = send_rpc(
         &mut ws,
@@ -1687,7 +1711,7 @@ async fn add_requires_confirmation_for_reclaimed_worktree_of_registered_repo() -
         listed_before_confirm["result"]["workspaces"]
             .as_array()
             .map(Vec::len),
-        Some(1),
+        Some(10),
         "{listed_before_confirm}"
     );
 

@@ -1736,6 +1736,50 @@ async fn add_requires_confirmation_for_reclaimed_worktree_of_registered_repo() -
 }
 
 #[tokio::test]
+async fn readd_checks_the_live_common_dir_without_changing_the_pin() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let path = harness.tmp.path().join("repo-a");
+    init_git_repo(&path)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let params = json!({"path": path});
+    let added = send_rpc(&mut ws, 2, METHOD_WORKSPACE_ADD, Some(params.clone())).await?;
+    assert!(added["error"].is_null(), "{added}");
+    let file = harness.tmp.path().join("data/workspaces.json");
+    let original = std::fs::read(&file)?;
+    let repeated = send_rpc(&mut ws, 3, METHOD_WORKSPACE_ADD, Some(params.clone())).await?;
+    assert_eq!(repeated["result"], added["result"]);
+
+    let other = harness.tmp.path().join("repo-b");
+    init_git_repo(&other)?;
+    std::fs::write(other.join("file"), "fixture")?;
+    commit(&other)?;
+    std::fs::rename(&path, harness.tmp.path().join("original"))?;
+    git(
+        &other,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--",
+            path.to_str().context("checkout path")?,
+            "HEAD",
+        ],
+    )?;
+
+    let refused = send_rpc(&mut ws, 4, METHOD_WORKSPACE_ADD, Some(params)).await?;
+    assert_eq!(refused["error"]["code"], zaino_protocol::DOMAIN_ERROR);
+    assert_eq!(
+        refused["error"]["message"],
+        "The Git common directory for this Workspace has changed since registration."
+    );
+    assert!(refused["error"]["data"].is_null());
+    assert_eq!(std::fs::read(file)?, original);
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_repin_of_linked_worktree_requires_confirmation() -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let repo = harness.tmp.path().join("repo-legacy");

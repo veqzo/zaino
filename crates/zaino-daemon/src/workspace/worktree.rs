@@ -279,11 +279,7 @@ impl WorkspaceManager {
             .inner
             .lock()
             .map_err(|_| super::WorkspaceError::LockPoisoned)?;
-        Ok(registry
-            .common_dirs
-            .get(id)
-            .or_else(|| registry.managed_worktrees.get(id))
-            .cloned())
+        Ok(registry.pin(id).cloned())
     }
 
     fn managed_worktree(&self, id: &str) -> Result<(PathBuf, PathBuf)> {

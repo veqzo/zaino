@@ -1325,6 +1325,59 @@ mod tests {
     }
 
     #[gpui::test]
+    fn workspace_add_shows_changed_pin_error_without_confirmation(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let response = client.hold_workspace_add();
+        let (page, view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client.clone(), cx);
+            page
+        });
+        let loaded = Instant::now() + Duration::from_secs(5);
+        while page.read_with(view, |page, _| page.busy) {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            assert!(Instant::now() < loaded, "Settings load timed out");
+        }
+        page.update(view, |page, cx| {
+            page.set_text(SettingsField::WorkspacePath, "/repo".to_owned(), cx);
+            page.add_workspace(cx);
+        });
+        let message = "The Git common directory for this Workspace has changed since registration.";
+        assert!(
+            response
+                .send(Err(DaemonClientError::Rpc {
+                    code: zaino_protocol::DOMAIN_ERROR,
+                    message: message.to_owned(),
+                    data: None,
+                }))
+                .is_ok()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while page.read_with(view, |page, _| page.workspace_add_busy) {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            assert!(Instant::now() < deadline, "Workspace add timed out");
+        }
+        page.read_with(view, |page, _| {
+            assert!(
+                page.model
+                    .error()
+                    .is_some_and(|error| error.contains(message))
+            );
+            assert!(page.model.notice().is_none());
+            assert!(page.workspace_confirm.is_none());
+            assert_eq!(page.model.workspace_path(), "/repo");
+        });
+    }
+
+    #[gpui::test]
     fn workspace_add_ignores_stale_response_for_other_daemon_or_path(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()

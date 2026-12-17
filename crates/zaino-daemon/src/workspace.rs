@@ -47,6 +47,9 @@ pub enum WorkspaceError {
         /// Reason reported by git.
         reason: String,
     },
+    /// The registered path now resolves to a different repository.
+    #[error("The Git common directory for this Workspace has changed since registration.")]
+    CommonDirChanged,
     /// Adding a linked worktree requires confirming its resolved Git common directory.
     #[error("{}", .0.reason)]
     ConfirmCommonDir(Box<ConfirmCommonDirError>),
@@ -118,6 +121,14 @@ struct WorkspaceRegistry {
     /// and worktree creation rather than lazily pinned from a possibly tampered checkout.
     #[serde(default)]
     common_dirs: BTreeMap<String, PathBuf>,
+}
+
+impl WorkspaceRegistry {
+    fn pin(&self, id: &str) -> Option<&PathBuf> {
+        self.common_dirs
+            .get(id)
+            .or_else(|| self.managed_worktrees.get(id))
+    }
 }
 
 impl WorkspaceManager {
@@ -222,9 +233,11 @@ impl WorkspaceManager {
         if let Some(existing_id) = guard.by_path.get(&canonical).cloned()
             && let Some(existing) = guard.by_id.get(&existing_id).cloned()
         {
-            if !guard.common_dirs.contains_key(&existing_id)
-                && !guard.managed_worktrees.contains_key(&existing_id)
-            {
+            if let Some(pin) = guard.pin(&existing_id) {
+                if pin != &verified.common_dir {
+                    return Err(WorkspaceError::CommonDirChanged);
+                }
+            } else {
                 ensure_linked_worktree_confirmed(
                     &guard,
                     &verified,
@@ -328,13 +341,7 @@ fn matching_workspace_ref(
     let ws = registry
         .by_id
         .values()
-        .filter(|ws| {
-            registry
-                .common_dirs
-                .get(&ws.id)
-                .or_else(|| registry.managed_worktrees.get(&ws.id))
-                .is_some_and(|pin| pin == common_dir)
-        })
+        .filter(|ws| registry.pin(&ws.id).is_some_and(|pin| pin == common_dir))
         .min_by_key(|ws| {
             // IDs encode registration order, but ws-10 sorts before ws-2 as text.
             let sequence = ws

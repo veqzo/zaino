@@ -2557,7 +2557,7 @@ async fn stalled_handshake_does_not_block_shutdown_and_bind_failure_preserves_to
         shutdown: CancellationToken::new(),
     })
     .await;
-    assert!(matches!(conflicting, Err(ServerError::WriteToken { .. })));
+    assert!(matches!(conflicting, Err(ServerError::TokenLockBusy)));
     let unchanged =
         std::fs::read_to_string(&harness.handle.token_path).expect("read token") == harness.token;
     assert!(unchanged, "a lock conflict must preserve the token");

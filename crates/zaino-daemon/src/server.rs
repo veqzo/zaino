@@ -62,6 +62,9 @@ pub enum ServerError {
         /// Underlying RNG error description.
         detail: String,
     },
+    /// Another process still owns the token.
+    #[error("token lock busy")]
+    TokenLockBusy,
     /// Failed to write the Daemon auth token file.
     #[error("failed to write auth token file `{path}`: {source}")]
     WriteToken {
@@ -234,7 +237,7 @@ pub(crate) async fn start_server_with_read_timeout(
     let endpoint = mcp
         .local_addr()
         .map_err(|source| ServerError::Bind { addr, source })?;
-    let (auth, token_lock) = publish_token(&config.paths)?;
+    let (auth, token_lock) = publish_token(&config.paths).await?;
     let token_path = config.paths.auth_token_path();
     let cleanup_path = token_path.clone();
 
@@ -334,7 +337,9 @@ pub(crate) async fn start_server_with_read_timeout(
         // Wait for connection tasks, active ACP sessions, and watcher to finish cleanly.
         while conn_tasks.join_next().await.is_some() {}
         workspace_jobs.shutdown().await;
-        agent_server.await.map_err(ServerError::Task)?;
+        let agent_result = agent_server
+            .await
+            .inspect_err(|err| tracing::error!(task = %err.id(), "MCP server task failed"));
         delivery.abort();
         drop(delivery.await);
         sessions.shutdown_all().await;
@@ -355,7 +360,8 @@ pub(crate) async fn start_server_with_read_timeout(
             result
         })
         .await
-        .map_err(ServerError::Task)?
+        .map_err(ServerError::Task)??;
+        agent_result.map_err(ServerError::Task)
     });
 
     Ok(ServeHandle {

@@ -688,6 +688,42 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn remote_rtk_actions_use_the_remote_daemon(app: &mut TestAppContext) {
+        use crate::daemon_client::MockDaemonClient;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap(),
+        );
+        let local = Arc::new(MockDaemonClient::new());
+        let remote = Arc::new(MockDaemonClient::new());
+        let local_page = app.new(|cx| SettingsPage::new(rt.clone(), None, cx));
+        local_page.update(app, |page, cx| page.connect(local.clone(), cx));
+        let remote_page = app.new(|cx| SettingsPage::for_remote(&local_page, cx));
+        remote_page.update(app, |page, cx| page.connect(remote.clone(), cx));
+        let drain = |app: &mut TestAppContext| {
+            rt.block_on(tokio::task::yield_now());
+            app.run_until_parked();
+        };
+        drain(app);
+        remote_page.update(app, SettingsPage::request_rtk_install);
+        remote_page.update(app, SettingsPage::confirm_rtk_install);
+        drain(app);
+        for action in [RtkAction::Wire, RtkAction::Status] {
+            remote_page.update(app, |page, cx| page.run_rtk(action, cx));
+            drain(app);
+        }
+        app.update(|cx| {
+            assert!(matches!(&remote_page.read(cx).rtk, RtkView::Ready(status)
+                if status.version.is_some() && status.wired));
+        });
+        let unchanged = local.rtk(RtkAction::Status).await.unwrap();
+        assert!(unchanged.version.is_none() && !unchanged.wired);
+    }
+
+    #[gpui::test]
     fn completed_status_cannot_replace_pending_install(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()

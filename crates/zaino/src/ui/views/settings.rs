@@ -25,6 +25,7 @@ mod render;
 /// Events sent from the Settings page to the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SettingsEvent {
+    Destinations(Vec<crate::model::settings::RemoteDaemon>),
     /// The Daemon accepted `daemon.restart`; reconnect when the transport closes.
     RestartAccepted,
     /// A short result toast.
@@ -79,6 +80,7 @@ impl SettingsFocus {
 
 /// GPUI entity that owns the Settings view model and its local text-field focus.
 pub(crate) struct SettingsPage {
+    pub(crate) connections: Option<gpui::Entity<crate::ui::shell::daemons::Connections>>,
     rt: Arc<Runtime>,
     model: SettingsViewModel,
     focus: SettingsFocus,
@@ -93,6 +95,7 @@ impl SettingsPage {
     /// Creates the Settings page and loads per-device Client settings off the UI thread.
     pub fn new(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut page = Self {
+            connections: None,
             rt,
             model: SettingsViewModel::new(ClientSettings::default()),
             focus: SettingsFocus::new(cx),
@@ -151,6 +154,9 @@ impl SettingsPage {
                     Ok(settings) => {
                         page.client_settings_writable = true;
                         cx.set_reduce_motion(settings.reduce_motion);
+                        if page.connections.is_some() && !settings.daemons.is_empty() {
+                            cx.emit(SettingsEvent::Destinations(settings.daemons.clone()));
+                        }
                         page.model.set_client_settings(settings);
                     }
                     Err(error) => {
@@ -509,6 +515,7 @@ mod tests {
         let path = tmp.path().join(CLIENT_SETTINGS_FILE);
         let page = app.update(|cx| {
             cx.new(|cx| SettingsPage {
+                connections: None,
                 rt: rt.clone(),
                 model: SettingsViewModel::new(ClientSettings::default()),
                 focus: SettingsFocus::new(cx),
@@ -570,6 +577,7 @@ mod tests {
             let mut model = SettingsViewModel::new(ClientSettings::default());
             model.set_machine(value);
             SettingsPage {
+                connections: None,
                 rt,
                 model,
                 focus,

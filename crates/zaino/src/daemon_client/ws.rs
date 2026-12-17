@@ -118,12 +118,26 @@ enum OutboundCommand {
     Shutdown,
 }
 
+pub(crate) struct SshProcess {
+    stop: oneshot::Sender<()>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl SshProcess {
+    pub(crate) async fn stop(self) {
+        drop(self.stop);
+        if let Err(err) = self.worker.await {
+            tracing::warn!(%err,"SSH cleanup task stopped");
+        }
+    }
+}
+
 /// Live WebSocket JSON-RPC 2.0 client connected to `zaino-daemon serve`.
 pub struct WsDaemonClient {
     endpoint: String,
     // The remote Bridge checks the proof before it forwards initialize.
     auth: Option<DaemonAuth>,
-    stop_ssh: Option<oneshot::Sender<()>>,
+    pub(crate) ssh: Option<SshProcess>,
     next_id: AtomicI64,
     tx: mpsc::Sender<OutboundCommand>,
     notifications: broadcast::Sender<DaemonNotification>,
@@ -139,7 +153,7 @@ impl fmt::Debug for WsDaemonClient {
 
 impl Drop for WsDaemonClient {
     fn drop(&mut self) {
-        drop(self.stop_ssh.take());
+        drop(self.ssh.take());
         // Let the I/O loop send a close frame and release the socket. It exits on Shutdown,
         // or when the channel closes after this sender drops.
         drop(self.tx.try_send(OutboundCommand::Shutdown));
@@ -265,10 +279,10 @@ impl WsDaemonClient {
         let (notif_tx, _) = broadcast::channel::<DaemonNotification>(NOTIFICATION_CAPACITY);
         let notif_tx_bg = notif_tx.clone();
         let io = run_ws_loop(ws_stream, rx, notif_tx_bg);
-        let stop_ssh = if let Some(mut child) = child {
+        let ssh = if let Some(mut child) = child {
             let (stop, cancel) = oneshot::channel();
-            drop(tokio::spawn(async move {
-                tokio::select! {()=io=>{}, _=cancel=>{}}
+            let worker = tokio::spawn(async move {
+                tokio::select! { () = io => {}, _ = cancel => {} }
                 // kill waits for exit on Windows and reaps the child on Unix.
                 if let Err(err) = child.kill().await {
                     tracing::warn!(%err,"failed to stop ssh");
@@ -276,8 +290,8 @@ impl WsDaemonClient {
                         tracing::warn!(%err,"failed to collect ssh");
                     }
                 }
-            }));
-            Some(stop)
+            });
+            Some(SshProcess { stop, worker })
         } else {
             drop(tokio::spawn(io));
             None
@@ -286,7 +300,7 @@ impl WsDaemonClient {
         let client = Self {
             endpoint,
             auth,
-            stop_ssh,
+            ssh,
             next_id: AtomicI64::new(1),
             tx,
             notifications: notif_tx,

@@ -1,0 +1,262 @@
+//! A shell per Daemon keeps every asynchronous reply in its original view.
+use super::*;
+use crate::model::{settings::RemoteDaemon, workspaces::DaemonId};
+use gpui::{Entity, WeakEntity};
+
+pub(crate) struct Connections {
+    rows: Vec<(String, WeakEntity<ZainoShell>)>,
+    selected: usize,
+}
+
+impl ZainoShell {
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.connection.is_offline() {
+            self.retry_daemon(cx);
+        } else if self.connection.is_connected() && !self.quitting {
+            self.connection = ConnectionState::Retrying;
+            self.workspace_shell.watch = None;
+            self.reset_session_streams();
+            self.client = None;
+            self.start_daemon_connection(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn start_remotes(&mut self, entries: &[RemoteDaemon], cx: &mut Context<Self>) {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut remotes = Vec::new();
+        for entry in entries {
+            if !seen.insert(&entry.destination) {
+                continue;
+            }
+            let daemon = DaemonId(Some(entry.destination.clone()));
+            let rt = self.tokio_rt.clone();
+            let fonts = self.fonts.clone();
+            let peer = cx.new(|cx| {
+                let settings = crate::model::client_settings_path().ok();
+                let tabs = settings
+                    .as_ref()
+                    .map(|path| path.with_file_name(daemon.tabs_file()));
+                let page = cx.new(|cx| SettingsPage::new(rt.clone(), settings, cx));
+                let mut peer = Self::build(rt, fonts, page, cx);
+                peer.daemon = daemon;
+                peer.workspace_shell.path = tabs;
+                peer.state.navigate(NavRoute::Workspace);
+                peer.start_daemon_connection(cx);
+                peer
+            });
+            remotes.push((entry.label.clone(), peer));
+        }
+        self.set_remotes(remotes, cx);
+    }
+
+    pub(super) fn set_remotes(
+        &mut self,
+        remotes: Vec<(String, Entity<Self>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut rows = vec![("Local".into(), cx.weak_entity())];
+        let mut pages = vec![self.settings_page.clone()];
+        for (label, peer) in remotes {
+            rows.push((label, peer.downgrade()));
+            pages.push(peer.read(cx).settings_page.clone());
+            self.remotes.push(peer);
+        }
+        let connections = cx.new(|cx| {
+            for (_, shell) in &rows {
+                if let Some(shell) = shell.upgrade() {
+                    cx.observe(&shell, |_, _, cx| cx.notify()).detach();
+                }
+            }
+            Connections { rows, selected: 0 }
+        });
+        for page in pages {
+            page.update(cx, |page, cx| {
+                page.connections = Some(connections.clone());
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+}
+
+impl Connections {
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(target) = self.rows[index].1.upgrade() else {
+            return;
+        };
+        if let Some(old) = self.rows[self.selected].1.upgrade() {
+            old.update(cx, |shell, _| shell.focus_lost = None);
+        }
+        target.update(cx, |shell, cx| {
+            shell.state.navigate(NavRoute::Settings);
+            cx.notify();
+        });
+        if let Some(local) = self.rows[0].1.upgrade() {
+            local.update(cx, |shell, cx| {
+                shell.selected_remote = (index != 0).then_some(target);
+                cx.notify();
+            });
+        }
+        self.selected = index;
+        cx.notify();
+    }
+}
+
+impl Render for Connections {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div().flex().flex_col().gap(px(4.0)).text_size(px(13.0));
+        for (index, (label, peer)) in self.rows.iter().enumerate() {
+            let Some(peer) = peer.upgrade() else { continue };
+            let state = &peer.read(cx).connection;
+            let status = match state {
+                ConnectionState::Connected { .. } => "Connected".to_owned(),
+                ConnectionState::Offline { reason } => format!("Offline · {reason}"),
+                _ => "Connecting…".to_owned(),
+            };
+            let color = if state.is_connected() {
+                colors::SUCCESS
+            } else {
+                colors::IDLE
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .when(index == self.selected, |row| {
+                        row.bg(colors::BG_SELECTED.to_hsla())
+                    })
+                    .child(div().size(px(6.0)).rounded_full().bg(color.to_hsla()))
+                    .child(
+                        div()
+                            .id(gpui::SharedString::from(format!("daemon-select-{index}")))
+                            .debug_selector(|| format!("daemon-select-{index}"))
+                            .keyboard_control()
+                            .flex_1()
+                            .cursor_pointer()
+                            .text_color(colors::TEXT.to_hsla())
+                            .on_click(cx.listener(move |this, _, _, cx| this.select(index, cx)))
+                            .child(format!("{label} · {status}")),
+                    )
+                    .when(state.is_offline() || state.is_connected(), |row| {
+                        row.child(
+                            div()
+                                .id(format!("daemon-reconnect-{index}"))
+                                .debug_selector(|| format!("daemon-reconnect-{index}"))
+                                .keyboard_control()
+                                .cursor_pointer()
+                                .text_color(colors::TEXT_2.to_hsla())
+                                .on_click(move |_, _, cx| {
+                                    peer.update(cx, ZainoShell::reconnect);
+                                })
+                                .child("Reconnect"),
+                        )
+                    }),
+            );
+        }
+        list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon_client::MockDaemonClient;
+    use gpui::{Modifiers, TestAppContext};
+    use zaino_protocol::{ConfigCategoryKind, ConfigListResult, StoreEntrySummary};
+
+    #[gpui::test]
+    async fn daemon_scope_reconnect_targets_only_selected_row(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let client = Arc::new(MockDaemonClient::new());
+        let init = client.initialize().await.unwrap();
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let (root, view) = app.add_window_view(|_, cx| {
+            let mut shell = ZainoShell::new_with_client(rt.clone(), fonts, client, init, cx);
+            shell.start_remotes(
+                &[RemoteDaemon {
+                    destination: "-invalid".into(),
+                    label: "Offline".into(),
+                }],
+                cx,
+            );
+            shell.state.navigate(NavRoute::Settings);
+            shell
+        });
+        rt.block_on(tokio::task::yield_now());
+        view.run_until_parked();
+        let button = view.debug_bounds("daemon-reconnect-1").unwrap();
+        view.simulate_click(button.center(), Modifiers::default());
+        view.update(|_, cx| {
+            let local = root.read(cx);
+            assert!(local.connection.is_connected());
+            assert_eq!(
+                local.remotes[0].read(cx).connection,
+                ConnectionState::Retrying
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn daemon_scope_settings_selects_remote_store(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let local = Arc::new(MockDaemonClient::new());
+        let remote = Arc::new(MockDaemonClient::new());
+        remote.set_config_entries(ConfigListResult {
+            entries: vec![StoreEntrySummary {
+                path: "rules/remote.md".into(),
+                category: ConfigCategoryKind::Rules,
+                name: "remote".into(),
+                approx_tokens: None,
+                drifted: false,
+                native_path: None,
+                one_to_one: false,
+                adopt_into_source: false,
+            }],
+        });
+        let init = local.initialize().await.unwrap();
+        let other = remote.initialize().await.unwrap();
+        let (root, view) = app.add_window_view(|_, cx| {
+            let mut shell = ZainoShell::new_with_client(rt.clone(), fonts.clone(), local, init, cx);
+            let peer =
+                cx.new(|cx| ZainoShell::new_with_client(rt.clone(), fonts, remote, other, cx));
+            shell.set_remotes(vec![("Build".into(), peer)], cx);
+            shell.state.navigate(NavRoute::Settings);
+            shell
+        });
+        let button = view.debug_bounds("daemon-select-1").unwrap();
+        view.simulate_click(button.center(), Modifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            if view.update(|_, cx| {
+                let selected = root.read(cx).selected_remote.as_ref().unwrap().read(cx);
+                selected.files_view.read(cx).selected_path() == Some("rules/remote.md")
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+    }
+}

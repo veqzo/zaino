@@ -34,11 +34,33 @@ impl ZainoShell {
                 return;
             }
             shell.quitting = true;
+            let mut peers = Vec::new();
+            for peer in &shell.remotes {
+                let (connecting, save) = peer.update(cx, |peer, _| {
+                    peer.quitting = true;
+                    peer.workspace_shell.watch = None;
+                    (peer.connecting.take(), peer.workspace_shell.save.take())
+                });
+                peers.push((peer.clone(), connecting, save));
+            }
             // A quit during startup must also collect the child the launcher is still starting.
             let connecting = shell.connecting.take();
             shell.workspace_shell.watch = None;
             let workspace_save = shell.workspace_shell.save.take();
             cx.spawn(async move |this, cx| {
+                for (peer, connecting, save) in peers {
+                    if let Some(connecting) = connecting {
+                        connecting.await;
+                    }
+                    if let Some(ssh) = peer.update(cx, |peer, _| peer.ssh.take()) {
+                        ssh.stop().await;
+                    }
+                    if let Some(save) = save
+                        && let Err(err) = save.await
+                    {
+                        tracing::warn!(%err,"Remote tab writer stopped during quit");
+                    }
+                }
                 if let Some(connecting) = connecting {
                     connecting.await;
                 }
@@ -92,6 +114,23 @@ mod tests {
         let shell = app.new(|cx| ZainoShell::new_with_client(rt, fonts, mock.clone(), init, cx));
         app.update(|cx| ZainoShell::register_quit(&shell, cx));
         (shell, mock)
+    }
+
+    #[gpui::test]
+    async fn daemon_scope_quit_stops_remote_watch_without_shutting_down_peer(
+        app: &mut TestAppContext,
+    ) {
+        let (root, _) = shell(app).await;
+        let (remote, mock) = shell(app).await;
+        app.update(|cx| {
+            root.update(cx, |root, cx| {
+                root.set_remotes(vec![("Build".into(), remote.clone())], cx);
+            });
+            ZainoShell::quit(&root, cx);
+            assert!(remote.read(cx).quitting);
+            assert!(remote.read(cx).workspace_shell.watch.is_none());
+            assert_eq!(mock.shutdown_count(), 0);
+        });
     }
 
     #[gpui::test]

@@ -263,6 +263,17 @@ async fn create_workspace_checks_out_a_new_branch_and_runs_setup() -> anyhow::Re
     approve(&mut ws, "setup").await?;
     let result = call(&server, "create_workspace", json!({"branch":"feature"})).await?;
     assert_eq!(result["workspace"]["branch"], "feature");
+    let id = &result["workspace"]["id"];
+    let path = Path::new(result["workspace"]["path"].as_str().context("checkout")?);
+    std::fs::write(
+        path.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo managed'\n",
+    )?;
+    assert!(
+        refused(&server, "run_check", json!({"workspace_id":id}))
+            .await?
+            .contains("Client")
+    );
     assert!(
         Path::new(result["workspace"]["path"].as_str().context("worktree")?)
             .join("ready.txt")
@@ -289,6 +300,24 @@ async fn agents_can_discover_workspace_tools() -> anyhow::Result<()> {
                 .iter()
                 .any(|tool| tool["name"] == name && tool["inputSchema"]["type"] == "object")
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_projects_are_indistinguishable_from_unknown_workspaces() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let repo = daemon.tmp.path().join("unrelated");
+    init_git_repo(&repo)?;
+    let added = send_rpc(&mut ws, 8, METHOD_WORKSPACE_ADD, Some(json!({"path":repo}))).await?;
+    let id = added["result"]["workspace"]["id"]
+        .as_str()
+        .context("project")?;
+    for tool in ["create_session", "run_check"] {
+        for target in [id, "unknown"] {
+            let args = json!({"workspace_id":target,"role":"lead","prompt":"test"});
+            assert_eq!(refused(&server, tool, args).await?, "Unknown Workspace");
+        }
     }
     Ok(())
 }

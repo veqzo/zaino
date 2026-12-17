@@ -10,6 +10,31 @@ use crate::git::{GitOutput, run_git_raw, with_git_cancellation};
 use crate::programs::ProgramTable;
 
 impl WorkspaceManager {
+    /// Every MCP checkout is a worktree of its creator's repository, including
+    /// checkouts made by descendants. Check the registry pin for managed paths.
+    pub(crate) fn scoped_workspace(
+        &self,
+        programs: &ProgramTable,
+        source: &str,
+        target: &str,
+    ) -> Result<WorkspaceDto> {
+        let workspace = self.get(target)?;
+        if source != target {
+            let identity = |ws: &WorkspaceDto| -> Result<PathBuf> {
+                let actual = common_dir(programs, Path::new(&ws.path))?;
+                if let Ok((_, registered)) = self.managed_worktree(&ws.id) {
+                    ensure!(registered == actual, "Workspace repository changed");
+                }
+                Ok(actual)
+            };
+            ensure!(
+                identity(&self.get(source)?)? == identity(&workspace)?,
+                "Unknown Workspace"
+            );
+        }
+        Ok(workspace)
+    }
+
     pub(crate) fn create_worktree(
         &self,
         root: &Path,

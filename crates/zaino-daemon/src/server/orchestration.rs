@@ -173,6 +173,23 @@ fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> 
     json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
 }
 
+async fn scoped_workspace(
+    state: &ServerState,
+    caller: &zaino_protocol::SessionDto,
+    args: &Value,
+) -> Result<zaino_protocol::WorkspaceDto, &'static str> {
+    let source = caller.workspace_id.clone();
+    let target = args["workspace_id"].as_str().unwrap_or(&source).to_owned();
+    let paths = state.paths.clone();
+    let workspaces = state.workspaces.clone();
+    tokio::task::spawn_blocking(move || {
+        workspaces.scoped_workspace(paths.programs(), &source, &target)
+    })
+    .await
+    .map_err(|_| "Unknown Workspace")?
+    .map_err(|_| "Unknown Workspace")
+}
+
 async fn execute(
     state: &ServerState,
     caller: &zaino_protocol::SessionDto,
@@ -194,14 +211,13 @@ async fn execute(
                 .as_str()
                 .filter(|v| !v.trim().is_empty())
                 .ok_or("Missing Role")?;
+            let _guard = state.workspaces.lifecycle.read().await;
+            let workspace = scoped_workspace(state, caller, args).await?;
             let created = state
                 .sessions
                 .create_with_parent(
                     zaino_protocol::SessionCreateParams {
-                        workspace_id: args["workspace_id"]
-                            .as_str()
-                            .unwrap_or(&caller.workspace_id)
-                            .to_owned(),
+                        workspace_id: workspace.id,
                         harness: String::new(),
                         model: None,
                         role: Some(role.to_owned()),
@@ -310,14 +326,8 @@ async fn execute(
             Ok(json!({"workspace":workspace,"setup":setup}))
         }
         Some("run_check") => {
-            let workspace_id = args["workspace_id"]
-                .as_str()
-                .unwrap_or(&caller.workspace_id);
             let _guard = state.workspaces.lifecycle.read().await;
-            let workspace = state
-                .workspaces
-                .get(workspace_id)
-                .map_err(|_| "Unknown Workspace")?;
+            let workspace = scoped_workspace(state, caller, args).await?;
             script(state, workspace, zaino_protocol::WorkspaceScript::Check).await
         }
         _ => Err("Unknown tool"),

@@ -274,6 +274,7 @@ impl SessionManager {
         self: &Arc<Self>,
         params: SessionCreateParams,
     ) -> Result<SessionDto, SessionError> {
+        let _workspace_lifecycle = self.workspaces.lifecycle.read().await;
         self.create_with_parent(params, None).await
     }
 
@@ -282,7 +283,6 @@ impl SessionManager {
         mut params: SessionCreateParams,
         parent_id: Option<String>,
     ) -> Result<SessionDto, SessionError> {
-        let _workspace_lifecycle = self.workspaces.lifecycle.read().await;
         let workspace = self.workspaces.get(&params.workspace_id)?;
         let paths = self.paths.clone();
         let requested_role = params.role.clone();

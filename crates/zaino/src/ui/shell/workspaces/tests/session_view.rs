@@ -271,6 +271,77 @@ async fn open_diff_refreshes_equal_counts_in_place_and_clears_stale_selection(
     assert!(fixture.view.debug_bounds("diff-line-35").is_none());
 }
 
+async fn seeded_session() -> anyhow::Result<(Arc<MockDaemonClient>, String)> {
+    let client = Arc::new(MockDaemonClient::new());
+    let workspace = client
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/project".into(),
+        })
+        .await?
+        .workspace;
+    let session = client
+        .session_create(SessionCreateParams {
+            workspace_id: workspace.id,
+            title: Some("Review changes".into()),
+            harness: zaino_protocol::HarnessKind::DEFAULT.as_str().into(),
+            role: None,
+            model: None,
+        })
+        .await?
+        .session;
+    Ok((client, session.id))
+}
+
+#[gpui::test]
+async fn effective_drawer_uses_remote_session_with_same_local_id(app: &mut TestAppContext) {
+    use crate::ui::shell::SettingsPage;
+    use gpui::AppContext as _;
+    let runtime = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
+    let (local, local_id) = seeded_session().await.unwrap();
+    let (remote, session_id) = seeded_session().await.unwrap();
+    assert_eq!(local_id, session_id);
+    for (client, tokens) in [(&local, 11), (&remote, 42)] {
+        client.record_session_config(
+            session_id.clone(),
+            zaino_protocol::SessionEffectiveConfig {
+                total_at_start_tokens: tokens,
+                rows: Vec::new(),
+            },
+        );
+    }
+    let init = local.initialize().await.unwrap();
+    let other = remote.initialize().await.unwrap();
+    let (_, view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let mut shell =
+            ZainoShell::new_with_client(runtime.clone(), fonts.clone(), local, init, cx);
+        let peer = cx.new(|cx| {
+            let page = cx.new(|cx| SettingsPage::for_remote(&shell.settings_page, cx));
+            let mut peer = ZainoShell::build(runtime.clone(), fonts, page, cx);
+            peer.daemon = crate::model::workspaces::DaemonId(Some("build".into()));
+            peer.state.navigate(NavRoute::Workspace);
+            peer.attach_daemon(remote.clone(), other, None, cx);
+            peer
+        });
+        shell.set_remotes(vec![("Build".into(), peer.clone())], cx);
+        shell.selected_remote = Some(peer);
+        shell
+    });
+    let mut fixture = Fixture {
+        runtime,
+        client: remote,
+        view,
+        session_id,
+    };
+    fixture.open_session();
+    fixture.click("panel-toggle");
+    fixture.wait("session-estimate-42");
+    assert!(fixture.view.debug_bounds("session-estimate-11").is_none());
+}
+
 struct Fixture<'a> {
     runtime: Arc<tokio::runtime::Runtime>,
     client: Arc<MockDaemonClient>,
@@ -281,23 +352,7 @@ struct Fixture<'a> {
 impl<'a> Fixture<'a> {
     async fn new(app: &'a mut TestAppContext) -> anyhow::Result<Self> {
         let runtime = Arc::new(Builder::new_current_thread().enable_all().build()?);
-        let client = Arc::new(MockDaemonClient::new());
-        let workspace = client
-            .workspace_add(WorkspaceAddParams {
-                path: "/work/project".into(),
-            })
-            .await?
-            .workspace;
-        let session = client
-            .session_create(SessionCreateParams {
-                workspace_id: workspace.id,
-                title: Some("Review changes".into()),
-                harness: zaino_protocol::HarnessKind::DEFAULT.as_str().into(),
-                role: None,
-                model: None,
-            })
-            .await?
-            .session;
+        let (client, session_id) = seeded_session().await?;
         let init = client.initialize().await?;
         let (_, view) = app.add_window_view(|_, cx| {
             let fonts = FontFamilies {
@@ -310,7 +365,7 @@ impl<'a> Fixture<'a> {
             runtime,
             client,
             view,
-            session_id: session.id,
+            session_id,
         })
     }
 

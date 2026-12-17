@@ -12,6 +12,7 @@ impl Render for SettingsPage {
             .flex_col()
             .gap(px(12.0))
             .child(self.render_daemon_card(cx))
+            .child(self.render_workspaces_card(window, cx))
             .child(self.render_rtk_card(cx))
             .child(self.render_scripts(cx))
             .child(self.render_machine_card(window, cx))
@@ -136,6 +137,119 @@ impl SettingsPage {
                         .child("Restart"),
                 ),
         )
+    }
+
+    fn render_workspaces_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let mut view = card("Workspaces").child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(text_field(
+                    "settings-new-workspace",
+                    self.model.workspace_path(),
+                    "Add a git repository…",
+                    SettingsField::WorkspacePath,
+                    &self.focus,
+                    window,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .id("settings-add-workspace")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(colors::BORDER.to_hsla())
+                        .text_size(px(11.0))
+                        .text_color(colors::TEXT_2.to_hsla())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .keyboard_control()
+                        .on_click(cx.listener(|this, _, _, cx| this.add_workspace(cx)))
+                        .child("Add workspace"),
+                ),
+        );
+        if let Some(pending) = &self.workspace_confirm {
+            view = view.child(
+                div()
+                    .id("workspace-confirm-card")
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(11.0))
+                    .border_1()
+                    .border_color(colors::NOTICE_BORDER.to_hsla())
+                    .bg(colors::NOTICE_BG.to_hsla())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors::TEXT.to_hsla())
+                            .child("Confirm repository"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(colors::TEXT_3.to_hsla())
+                            .child("This checkout belongs to another repository. Add it only if you chose this path."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .font_family(layout::FONT_MONO)
+                            .text_size(px(11.0))
+                            .text_color(colors::TEXT_2.to_hsla())
+                            .child(format!("Path: {}", pending.path))
+                            .child(format!("Common dir: {}", pending.common_dir)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("workspace-confirm-add")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(colors::PRIMARY_BG.to_hsla())
+                                    .text_size(px(11.0))
+                                    .text_color(colors::PRIMARY_FG.to_hsla())
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                                    .keyboard_control()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_workspace_add(cx);
+                                    }))
+                                    .child("Add"),
+                            )
+                            .child(
+                                div()
+                                    .id("workspace-confirm-cancel")
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .text_size(px(11.0))
+                                    .text_color(colors::TEXT_3.to_hsla())
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                                    .keyboard_control()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_workspace_confirm(cx);
+                                    }))
+                                    .child("Cancel"),
+                            ),
+                    ),
+            );
+        }
+        view
     }
 
     fn render_scripts(&self, cx: &mut Context<Self>) -> Div {

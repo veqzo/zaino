@@ -108,6 +108,9 @@ pub struct MockDaemonClient {
     restart_accepted: Mutex<bool>,
     sync_status_calls: AtomicUsize,
     workspaces: Mutex<Vec<WorkspaceDto>>,
+    workspace_add_calls: Mutex<Vec<WorkspaceAddParams>>,
+    workspace_confirmations: Mutex<HashMap<String, (String, String)>>,
+    workspace_add_responses: ControlledResponses<WorkspaceAddResult>,
     diff: Mutex<Option<zaino_protocol::FileDiff>>,
     pub(crate) install_calls: AtomicUsize,
     pub(crate) patch_calls: AtomicUsize,
@@ -248,6 +251,9 @@ impl MockDaemonClient {
             settings_update_calls: AtomicUsize::new(0),
             restart_calls: AtomicUsize::new(0),
             workspaces: Mutex::new(Vec::new()),
+            workspace_add_calls: Mutex::new(Vec::new()),
+            workspace_confirmations: Mutex::new(HashMap::new()),
+            workspace_add_responses: ControlledResponses::new(),
             diff: Mutex::new(None),
             install_calls: AtomicUsize::new(0),
             patch_calls: AtomicUsize::new(0),
@@ -708,6 +714,32 @@ impl MockDaemonClient {
         session.latest_seq += 1;
         Ok(session.clone())
     }
+
+    /// Configures `path` to require linked-worktree confirmation for `(common_dir, git_dir)`.
+    #[cfg(test)]
+    pub fn require_workspace_confirmation(
+        &self,
+        path: impl Into<String>,
+        common_dir: impl Into<String>,
+        git_dir: impl Into<String>,
+    ) {
+        self.workspace_confirmations
+            .lock()
+            .expect("mock lock")
+            .insert(path.into(), (common_dir.into(), git_dir.into()));
+    }
+
+    /// Holds the next `workspace.add` response until the returned sender resolves.
+    #[cfg(test)]
+    pub fn hold_workspace_add(&self) -> oneshot::Sender<MockResponse<WorkspaceAddResult>> {
+        self.workspace_add_responses.hold()
+    }
+
+    /// Returns all recorded `workspace.add` parameter payloads.
+    #[cfg(test)]
+    pub fn workspace_add_calls(&self) -> Vec<WorkspaceAddParams> {
+        self.workspace_add_calls.lock().expect("mock lock").clone()
+    }
 }
 
 impl DaemonClient for MockDaemonClient {
@@ -1130,6 +1162,41 @@ impl DaemonClient for MockDaemonClient {
 
     fn workspace_add(&self, params: WorkspaceAddParams) -> ClientFuture<'_, WorkspaceAddResult> {
         Box::pin(async move {
+            self.workspace_add_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params.clone());
+            if let Some(controlled) = self.workspace_add_responses.next().await {
+                return controlled;
+            }
+            let confirmation = self
+                .workspace_confirmations
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .get(&params.path)
+                .cloned();
+            if let Some((common_dir, git_dir)) = confirmation
+                && params.confirmed_common_dir.as_deref() != Some(common_dir.as_str())
+            {
+                let reason = "This checkout is a linked worktree of another repository. Confirm its Git common directory to add it.".to_owned();
+                let data =
+                    serde_json::to_value(zaino_protocol::WorkspaceAddErrorData::ConfirmCommonDir {
+                        common_dir,
+                        git_dir,
+                        path: params.path,
+                        reason: reason.clone(),
+                    })
+                    .ok();
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: reason,
+                    data,
+                });
+            }
             let mut guard = self
                 .workspaces
                 .lock()

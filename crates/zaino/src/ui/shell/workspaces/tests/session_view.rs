@@ -276,6 +276,7 @@ async fn seeded_session() -> anyhow::Result<(Arc<MockDaemonClient>, String)> {
     let workspace = client
         .workspace_add(WorkspaceAddParams {
             path: "/work/project".into(),
+            confirmed_common_dir: None,
         })
         .await?
         .workspace;
@@ -319,7 +320,13 @@ async fn effective_drawer_uses_remote_session_with_same_local_id(app: &mut TestA
         let mut shell =
             ZainoShell::new_with_client(runtime.clone(), fonts.clone(), local, init, cx);
         let peer = cx.new(|cx| {
-            let page = cx.new(|cx| SettingsPage::for_remote(&shell.settings_page, cx));
+            let page = cx.new(|cx| {
+                SettingsPage::for_remote(
+                    &shell.settings_page,
+                    crate::model::workspaces::DaemonId::default(),
+                    cx,
+                )
+            });
             let mut peer = ZainoShell::build(runtime.clone(), fonts, page, cx);
             peer.daemon = crate::model::workspaces::DaemonId(Some("build".into()));
             peer.state.navigate(NavRoute::Workspace);

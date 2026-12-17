@@ -791,6 +791,7 @@ mod tests {
         let workspace = client
             .workspace_add(WorkspaceAddParams {
                 path: "/work/project".into(),
+                confirmed_common_dir: None,
             })
             .await
             .unwrap()

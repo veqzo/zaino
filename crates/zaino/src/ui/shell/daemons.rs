@@ -37,7 +37,8 @@ impl ZainoShell {
                 let tabs = settings
                     .as_ref()
                     .map(|path| path.with_file_name(daemon.tabs_file()));
-                let page = cx.new(|cx| SettingsPage::for_remote(&self.settings_page, cx));
+                let page =
+                    cx.new(|cx| SettingsPage::for_remote(&self.settings_page, daemon.clone(), cx));
                 let mut peer = Self::build(rt, fonts, page, cx);
                 peer.daemon = daemon;
                 peer.workspace_shell.path = tabs;

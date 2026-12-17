@@ -12,7 +12,17 @@ use gpui::{
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
-use crate::daemon_client::{DaemonClient, RtkAction};
+use crate::daemon_client::{DaemonClient, DaemonClientError, RtkAction};
+use crate::model::workspaces::DaemonId;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingWorkspaceConfirm {
+    daemon: DaemonId,
+    path: String,
+    common_dir: String,
+    git_dir: String,
+    reason: String,
+}
 
 enum RtkView {
     Pending(&'static str),
@@ -51,6 +61,7 @@ pub(crate) struct SettingsFocus {
     machine: FocusHandle,
     remote: FocusHandle,
     search_root: FocusHandle,
+    workspace_path: FocusHandle,
     custom_template: FocusHandle,
 }
 
@@ -60,6 +71,7 @@ impl SettingsFocus {
             machine: cx.focus_handle().tab_stop(true),
             remote: cx.focus_handle().tab_stop(true),
             search_root: cx.focus_handle().tab_stop(true),
+            workspace_path: cx.focus_handle().tab_stop(true),
             custom_template: cx.focus_handle().tab_stop(true),
         }
     }
@@ -69,6 +81,7 @@ impl SettingsFocus {
             SettingsField::Machine => &self.machine,
             SettingsField::Remote => &self.remote,
             SettingsField::SearchRoot => &self.search_root,
+            SettingsField::WorkspacePath => &self.workspace_path,
             SettingsField::CustomTemplate => &self.custom_template,
         }
     }
@@ -78,6 +91,7 @@ impl SettingsFocus {
             SettingsField::Machine,
             SettingsField::Remote,
             SettingsField::SearchRoot,
+            SettingsField::WorkspacePath,
             SettingsField::CustomTemplate,
         ]
         .into_iter()
@@ -97,6 +111,10 @@ pub(crate) struct SettingsPage {
     settings_path: Option<PathBuf>,
     client_settings_writable: bool,
     busy: bool,
+    daemon: DaemonId,
+    workspace_add_seq: u64,
+    workspace_add_busy: bool,
+    workspace_confirm: Option<PendingWorkspaceConfirm>,
     scripts: Option<Vec<zaino_protocol::PendingApproval>>,
     rtk: RtkView,
     rtk_status: Option<tokio::task::AbortHandle>,
@@ -110,13 +128,18 @@ impl Drop for SettingsPage {
 }
 
 impl SettingsPage {
-    pub(crate) fn for_remote(local: &gpui::Entity<Self>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn for_remote(
+        local: &gpui::Entity<Self>,
+        daemon: DaemonId,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(local, |page, local, cx| {
             page.sync_client_settings(local.read(cx));
             cx.notify();
         })
         .detach();
         let mut page = Self::build(local.read(cx).rt.clone(), None, cx);
+        page.daemon = daemon;
         page.local = Some(local.clone());
         page.sync_client_settings(local.read(cx));
         page
@@ -152,6 +175,10 @@ impl SettingsPage {
             settings_path,
             client_settings_writable: false,
             busy: false,
+            daemon: DaemonId::default(),
+            workspace_add_seq: 0,
+            workspace_add_busy: false,
+            workspace_confirm: None,
             rtk: RtkView::Pending("Disconnected"),
             scripts: None,
             rtk_status: None,
@@ -172,6 +199,9 @@ impl SettingsPage {
     /// Connects the page to the Daemon and loads its values.
     pub fn connect(&mut self, client: Arc<dyn DaemonClient>, cx: &mut Context<Self>) {
         self.scripts = None;
+        self.workspace_confirm = None;
+        self.workspace_add_busy = false;
+        self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
         self.client = Some(client);
         self.run_rtk(RtkAction::Status, cx);
         self.reload(cx);
@@ -647,6 +677,8 @@ impl SettingsPage {
             "enter" => {
                 if field == SettingsField::SearchRoot {
                     self.add_root(cx);
+                } else if field == SettingsField::WorkspacePath {
+                    self.add_workspace(cx);
                 } else if field == SettingsField::CustomTemplate {
                     self.persist_client_settings(cx);
                 } else {
@@ -661,10 +693,155 @@ impl SettingsPage {
 
     fn set_text(&mut self, field: SettingsField, text: String, cx: &mut Context<Self>) {
         self.model.set_text(field, text);
-        if field == SettingsField::CustomTemplate {
+        if field == SettingsField::WorkspacePath {
+            self.workspace_confirm = None;
+            self.workspace_add_busy = false;
+            self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
+        } else if field == SettingsField::CustomTemplate {
             self.schedule_client_save(cx);
         }
         cx.notify();
+    }
+
+    fn add_workspace(&mut self, cx: &mut Context<Self>) {
+        let path = self.model.workspace_path().trim().to_owned();
+        if path.is_empty() {
+            return;
+        }
+        self.send_workspace_add(path, None, cx);
+    }
+
+    fn confirm_workspace_add(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.workspace_confirm.clone() else {
+            return;
+        };
+        if pending.daemon != self.daemon {
+            self.workspace_confirm = None;
+            cx.notify();
+            return;
+        }
+        self.send_workspace_add(pending.path, Some(pending.common_dir), cx);
+    }
+
+    fn cancel_workspace_confirm(&mut self, cx: &mut Context<Self>) {
+        self.workspace_confirm = None;
+        self.workspace_add_busy = false;
+        self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn send_workspace_add(
+        &mut self,
+        path: String,
+        confirmed_common_dir: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            self.model.set_error("Daemon is not connected");
+            cx.notify();
+            return;
+        };
+        if self.workspace_add_busy {
+            return;
+        }
+        self.workspace_add_busy = true;
+        if confirmed_common_dir.is_none() {
+            self.workspace_confirm = None;
+        }
+        self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
+        let seq = self.workspace_add_seq;
+        let daemon = self.daemon.clone();
+        self.model.clear_error();
+        cx.notify();
+
+        let target = client.clone();
+        let params = zaino_protocol::WorkspaceAddParams {
+            path,
+            confirmed_common_dir,
+        };
+        let (tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let outcome = target.workspace_add(params).await;
+            drop(tx.send(outcome));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                drop(this.update(cx, |page, cx| {
+                    if page.workspace_add_seq == seq && page.daemon == daemon {
+                        page.workspace_add_busy = false;
+                        page.model
+                            .set_error("Workspace add task stopped unexpectedly");
+                        cx.notify();
+                    }
+                }));
+                return;
+            };
+            drop(this.update(cx, |page, cx| {
+                if !page
+                    .client
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &client))
+                    || page.daemon != daemon
+                    || page.workspace_add_seq != seq
+                {
+                    tracing::debug!(seq, "ignored stale workspace.add response");
+                    return;
+                }
+                page.workspace_add_busy = false;
+                match result {
+                    Ok(added) => {
+                        page.workspace_confirm = None;
+                        page.model.clear_workspace_path();
+                        page.model
+                            .set_notice(format!("Added workspace {}", added.workspace.name));
+                        Self::emit_toast(
+                            format!("Added workspace {}", added.workspace.name),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(pending) = workspace_add_confirmation(&daemon, &err) {
+                            page.workspace_confirm = Some(pending);
+                        } else {
+                            page.workspace_confirm = None;
+                            page.model.set_error(err.to_string());
+                            Self::emit_toast(err.to_string(), true, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+}
+
+fn workspace_add_confirmation(
+    daemon: &DaemonId,
+    err: &DaemonClientError,
+) -> Option<PendingWorkspaceConfirm> {
+    let DaemonClientError::Rpc {
+        data: Some(data), ..
+    } = err
+    else {
+        return None;
+    };
+    let parsed =
+        serde_json::from_value::<zaino_protocol::WorkspaceAddErrorData>(data.clone()).ok()?;
+    match parsed {
+        zaino_protocol::WorkspaceAddErrorData::ConfirmCommonDir {
+            common_dir,
+            git_dir,
+            path,
+            reason,
+        } => Some(PendingWorkspaceConfirm {
+            daemon: daemon.clone(),
+            path,
+            common_dir,
+            git_dir,
+            reason,
+        }),
     }
 }
 
@@ -701,7 +878,9 @@ mod tests {
         wait(app, &|app| {
             app.update(|cx| local.read(cx).client_settings_writable)
         });
-        let remote = app.update(|cx| cx.new(|cx| SettingsPage::for_remote(&local, cx)));
+        let remote = app.update(|cx| {
+            cx.new(|cx| SettingsPage::for_remote(&local, DaemonId(Some("remote".into())), cx))
+        });
         wait(app, &|app| {
             app.update(|cx| remote.read(cx).client_settings_writable)
         });
@@ -740,7 +919,8 @@ mod tests {
         let remote = Arc::new(MockDaemonClient::new());
         let local_page = app.new(|cx| SettingsPage::new(rt.clone(), None, cx));
         local_page.update(app, |page, cx| page.connect(local.clone(), cx));
-        let remote_page = app.new(|cx| SettingsPage::for_remote(&local_page, cx));
+        let remote_page = app
+            .new(|cx| SettingsPage::for_remote(&local_page, DaemonId(Some("remote".into())), cx));
         remote_page.update(app, |page, cx| page.connect(remote.clone(), cx));
         let drain = |app: &mut TestAppContext| {
             rt.block_on(tokio::task::yield_now());
@@ -850,6 +1030,10 @@ mod tests {
                 settings_path: Some(path.clone()),
                 client_settings_writable: true,
                 busy: false,
+                daemon: DaemonId::default(),
+                workspace_add_seq: 0,
+                workspace_add_busy: false,
+                workspace_confirm: None,
                 rtk: RtkView::Pending("Disconnected"),
                 scripts: None,
                 rtk_status: None,
@@ -916,6 +1100,10 @@ mod tests {
                 settings_path: None,
                 client_settings_writable: false,
                 busy: false,
+                daemon: DaemonId::default(),
+                workspace_add_seq: 0,
+                workspace_add_busy: false,
+                workspace_confirm: None,
                 rtk: RtkView::Pending("Disconnected"),
                 scripts: None,
                 rtk_status: None,
@@ -989,5 +1177,169 @@ mod tests {
         cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
         cx.simulate_input("x");
         page.read_with(cx, |page, _| assert_eq!(page.model.machine(), "x"));
+    }
+
+    #[gpui::test]
+    fn workspace_add_confirmation_card_cancel_and_confirm_send_exact_common_dir(
+        app: &mut TestAppContext,
+    ) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        client.require_workspace_confirmation(
+            "/tmp/wt-unseen",
+            "/tmp/repo-b/.git",
+            "/tmp/repo-b/.git/worktrees/wt-unseen",
+        );
+
+        let (page, view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client.clone(), cx);
+            page
+        });
+
+        page.update(view, |page, cx| {
+            page.set_text(
+                SettingsField::WorkspacePath,
+                "/tmp/wt-unseen".to_owned(),
+                cx,
+            );
+            page.add_workspace(cx);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            if page.read_with(view, |page, _| page.workspace_confirm.is_some()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "confirmation card did not appear"
+            );
+        }
+
+        page.read_with(view, |page, _| {
+            let confirm = page.workspace_confirm.as_ref().expect("confirmation");
+            assert_eq!(confirm.path, "/tmp/wt-unseen");
+            assert_eq!(confirm.common_dir, "/tmp/repo-b/.git");
+        });
+
+        // Cancel clears the card and registers nothing.
+        page.update(view, SettingsPage::cancel_workspace_confirm);
+        view.run_until_parked();
+        page.read_with(view, |page, _| assert!(page.workspace_confirm.is_none()));
+        assert_eq!(client.workspace_add_calls().len(), 1);
+        assert_eq!(
+            rt.block_on(client.workspace_list())
+                .expect("list")
+                .workspaces
+                .len(),
+            0
+        );
+
+        // Retry and click Add: sends the exact shown common dir.
+        page.update(view, SettingsPage::add_workspace);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            if page.read_with(view, |page, _| page.workspace_confirm.is_some()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "confirmation card did not reopen"
+            );
+        }
+
+        page.update(view, SettingsPage::confirm_workspace_add);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            if page.read_with(view, |page, _| {
+                page.workspace_confirm.is_none() && !page.workspace_add_busy
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "confirmed add did not finish");
+        }
+
+        let calls = client.workspace_add_calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].path, "/tmp/wt-unseen");
+        assert_eq!(
+            calls[2].confirmed_common_dir.as_deref(),
+            Some("/tmp/repo-b/.git")
+        );
+        assert_eq!(
+            rt.block_on(client.workspace_list())
+                .expect("list")
+                .workspaces
+                .len(),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn workspace_add_ignores_stale_response_for_other_daemon_or_path(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client_one = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let client_two = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let held_path = client_one.hold_workspace_add();
+        let held_daemon = client_one.hold_workspace_add();
+
+        let (page, view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client_one.clone(), cx);
+            page
+        });
+
+        let stale_err = || DaemonClientError::Rpc {
+            code: zaino_protocol::DOMAIN_ERROR,
+            message: "confirm".to_owned(),
+            data: serde_json::to_value(zaino_protocol::WorkspaceAddErrorData::ConfirmCommonDir {
+                common_dir: "/tmp/repo-old/.git".to_owned(),
+                git_dir: "/tmp/repo-old/.git/worktrees/wt-old".to_owned(),
+                path: "/tmp/wt-old".to_owned(),
+                reason: "confirm".to_owned(),
+            })
+            .ok(),
+        };
+
+        // 1. Editing the path while a request is in flight invalidates the stale response.
+        page.update(view, |page, cx| {
+            page.set_text(SettingsField::WorkspacePath, "/tmp/wt-old".to_owned(), cx);
+            page.add_workspace(cx);
+        });
+        page.update(view, |page, cx| {
+            page.set_text(SettingsField::WorkspacePath, "/tmp/wt-new".to_owned(), cx);
+        });
+        drop(held_path.send(Err(stale_err())));
+        rt.block_on(tokio::task::yield_now());
+        view.run_until_parked();
+        page.read_with(view, |page, _| assert!(page.workspace_confirm.is_none()));
+
+        // 2. Switching Daemon/client while a request is in flight invalidates the stale response.
+        page.update(view, SettingsPage::add_workspace);
+        page.update(view, |page, cx| {
+            page.daemon = DaemonId(Some("other-daemon".to_owned()));
+            page.connect(client_two.clone(), cx);
+        });
+        drop(held_daemon.send(Err(stale_err())));
+        rt.block_on(tokio::task::yield_now());
+        view.run_until_parked();
+        page.read_with(view, |page, _| assert!(page.workspace_confirm.is_none()));
     }
 }

@@ -22,6 +22,7 @@ async fn daemon_scope_survives_workspace_and_session_lookup() {
     let workspace = daemon
         .workspace_add(WorkspaceAddParams {
             path: "/project".into(),
+            confirmed_common_dir: None,
         })
         .await
         .unwrap()
@@ -51,7 +52,10 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
     let mut ids = Vec::new();
     for path in ["/work/alpha", "/work/beta"] {
         let workspace = daemon
-            .workspace_add(WorkspaceAddParams { path: path.into() })
+            .workspace_add(WorkspaceAddParams {
+                path: path.into(),
+                confirmed_common_dir: None,
+            })
             .await
             .unwrap()
             .workspace;

@@ -270,6 +270,8 @@ pub(crate) enum SettingsField {
     Remote,
     /// New directory search root.
     SearchRoot,
+    /// Repository path to register as a Workspace.
+    WorkspacePath,
     /// Custom editor command template.
     CustomTemplate,
 }
@@ -398,6 +400,7 @@ pub(crate) struct SettingsViewModel {
     remote: String,
     search_roots: Vec<String>,
     new_root: String,
+    workspace_path: String,
     saved: DaemonDraft,
     error: Option<String>,
     notice: Option<String>,
@@ -659,6 +662,7 @@ impl SettingsViewModel {
             SettingsField::Machine => &mut self.machine,
             SettingsField::Remote => &mut self.remote,
             SettingsField::SearchRoot => &mut self.new_root,
+            SettingsField::WorkspacePath => &mut self.workspace_path,
             SettingsField::CustomTemplate => &mut self.client.custom_local_template,
         };
         *draft = text;
@@ -677,6 +681,21 @@ impl SettingsViewModel {
     /// Returns the new directory search-root draft.
     pub fn new_root(&self) -> &str {
         &self.new_root
+    }
+
+    /// Returns the new Workspace repository path draft.
+    pub fn workspace_path(&self) -> &str {
+        &self.workspace_path
+    }
+
+    /// Clears the Workspace repository path draft.
+    pub fn clear_workspace_path(&mut self) {
+        self.workspace_path.clear();
+    }
+
+    /// Clears any displayed error message.
+    pub fn clear_error(&mut self) {
+        self.error = None;
     }
 
     /// Returns the directory search roots draft.

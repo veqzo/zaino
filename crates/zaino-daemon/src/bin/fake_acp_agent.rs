@@ -101,7 +101,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     record_launch()?;
     if std::env::args_os()
         .nth(1)
-        .is_some_and(|arg| arg == "--fake-rtk")
+        .is_some_and(|arg| arg == "--fake-rtk" || arg == "--namesake")
     {
         use std::io::Write as _;
         if std::env::args_os()
@@ -109,6 +109,20 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             .is_some_and(|arg| arg == "--version")
         {
             writeln!(std::io::stdout(), "rtk 1.3.0")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--fake-rtk")
+            && std::env::args_os().nth(2).is_some_and(|arg| arg == "gain")
+            && std::env::args_os()
+                .nth(3)
+                .is_some_and(|arg| arg == "--help")
+        {
+            writeln!(
+                std::io::stdout(),
+                "Show token savings summary and history\nUsage: rtk gain [OPTIONS]"
+            )?;
             return Ok(ExitCode::SUCCESS);
         }
         writeln!(std::io::stderr(), "package unavailable")?;

@@ -181,6 +181,9 @@ impl SettingsPage {
                         cx.listener(|page, _, _, cx| page.run_rtk(RtkAction::Status, cx)),
                     ))
             }
+            RtkView::Ready(status) if status.other_tool => row
+                .child("Other tool named rtk on the Daemon PATH")
+                .child(refresh),
             RtkView::Ready(status) => match &status.version {
                 None => row
                     .child("Missing")

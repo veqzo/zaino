@@ -254,6 +254,7 @@ impl MockDaemonClient {
             lineup_refusal: Mutex::new(None),
             fail_usage: AtomicBool::new(false),
             rtk: Mutex::new(zaino_protocol::RtkStatus {
+                other_tool: false,
                 version: None,
                 wired: false,
             }),

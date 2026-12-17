@@ -48,11 +48,30 @@ pub(super) async fn handle(
             ));
         }
         _install_guard = reserve_install()?;
-        run(programs.get(ExternalProgram::RtkInstaller), true, &cancel).await?;
+        run(programs.get(ExternalProgram::RtkInstaller), &[], &cancel).await?;
     } else {
         reject_unexpected_params(params)?;
     }
-    let version = run(programs.get(ExternalProgram::Rtk), false, &cancel).await?;
+    let spec = programs.get(ExternalProgram::Rtk);
+    // Verified locally with RTK 1.3.0: `rtk --version` and `rtk gain --help`.
+    // A namesake can print the same version prefix but lack token accounting.
+    let probe = run(spec, &["--version"], &cancel).await?;
+    let found = probe.is_some();
+    let mut version = probe.filter(|line| {
+        line.starts_with("rtk ") && line.len() <= 128 && !line.contains(char::is_control)
+    });
+    if version.is_some() {
+        let help = run(spec, &["gain", "--help"], &cancel).await?;
+        if !help.is_some_and(|text| text.contains("rtk gain") && text.contains("token savings")) {
+            version = None;
+        }
+    }
+    let other_tool = found && version.is_none();
+    if other_tool && matches!(method, METHOD_RTK_INSTALL | METHOD_RTK_WIRE) {
+        return Err(JsonRpcError::domain_error(
+            "Other tool named rtk on the Daemon PATH",
+        ));
+    }
     if version.is_none() && method == METHOD_RTK_INSTALL {
         return Err(JsonRpcError::domain_error(
             "Installer finished but rtk is missing from the Daemon PATH",
@@ -77,12 +96,16 @@ pub(super) async fn handle(
         hooks(&dir, wire).map_err(|e| JsonRpcError::domain_error(format!("RTK Store hooks: {e}")))
     })
     .await?;
-    to_json(&RtkStatus { version, wired })
+    to_json(&RtkStatus {
+        version,
+        wired,
+        other_tool,
+    })
 }
 
 async fn run(
     spec: &ProgramSpec,
-    install: bool,
+    args: &[&str],
     cancel: &CancellationToken,
 ) -> Result<Option<String>, JsonRpcError> {
     let name = spec.command().to_string_lossy();
@@ -93,9 +116,8 @@ async fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if !install {
-        command.arg("--version");
-    }
+    command.args(args);
+    let install = args.is_empty();
     let timeout = Duration::from_secs(if install { 600 } else { 5 });
     let mut child = match command.spawn() {
         Err(e) if !install && e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -134,6 +156,10 @@ async fn run(
             return Err(JsonRpcError::domain_error(format!("{name}: {e}")));
         }
     };
+    if !status.success() && !install {
+        // The executable exists but rejected the identity probe.
+        return Ok(Some(String::new()));
+    }
     if !status.success() {
         let stderr = String::from_utf8_lossy(if install && stderr.is_empty() {
             &stdout
@@ -155,12 +181,7 @@ async fn run(
     if install {
         return Ok(None);
     }
-    let version = String::from_utf8_lossy(&stdout);
-    let version = version.trim();
-    if version.is_empty() || version.len() > 128 || version.contains(char::is_control) {
-        return Err(JsonRpcError::domain_error("Invalid RTK version output"));
-    }
-    Ok(Some(version.to_owned()))
+    Ok(Some(String::from_utf8_lossy(&stdout).trim().to_owned()))
 }
 
 // Drain both pipes concurrently. Package managers can emit long progress logs.
@@ -183,7 +204,7 @@ async fn installer_exit_wins_over_inherited_unix_pipes() -> anyhow::Result<()> {
     let spec = ProgramSpec::new("sh", ["-c", "sleep 4 & exit 0"]);
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        run(&spec, true, &CancellationToken::new()),
+        run(&spec, &[], &CancellationToken::new()),
     )
     .await?;
     assert!(result.is_ok(), "{result:?}");

@@ -16,7 +16,10 @@ pub struct RtkInstallParams {
 /// Result of each RTK operation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RtkStatus {
-    /// Version line, absent when the executable is missing.
+    /// A different executable occupies the RTK program entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_tool: bool,
+    /// Version line for a recognized RTK executable.
     pub version: Option<String>,
     /// Both Store definitions match. Native approval is separate.
     pub wired: bool,

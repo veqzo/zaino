@@ -9,6 +9,14 @@ pub(super) async fn configure(
     harness: SessionTestHarness,
     missing: bool,
 ) -> anyhow::Result<(SessionTestHarness, WsClient)> {
+    configure_probe(harness, missing, "--fake-rtk").await
+}
+
+async fn configure_probe(
+    harness: SessionTestHarness,
+    missing: bool,
+    mode: &str,
+) -> anyhow::Result<(SessionTestHarness, WsClient)> {
     let settings = harness.tmp.path().join("config/daemon.toml");
     let existing = fs::read_to_string(&settings)?;
     let fake = toml::Value::String(env!("CARGO_BIN_EXE_fake-acp-agent").to_owned());
@@ -31,7 +39,7 @@ pub(super) async fn configure(
             r#"{existing}
 [programs.rtk]
 command = {command}
-args = ["--fake-rtk"]
+args = ["{mode}"]
 [programs.rtk-installer]
 command = {fake}
 args = ["--fake-rtk", "--record-launch", {record}]
@@ -50,8 +58,30 @@ async fn installed_version_round_trips() -> anyhow::Result<()> {
     let response = send_rpc(&mut ws, 2, METHOD_RTK_STATUS, None).await?;
     let status: RtkStatus = serde_json::from_value(response["result"].clone())?;
     assert_eq!(status.version.as_deref(), Some("rtk 1.3.0"));
+    assert!(!status.other_tool);
     assert!(!status.wired);
     assert_eq!(serde_json::to_value(status)?, response["result"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn namesake_cannot_wire_even_with_matching_version() -> anyhow::Result<()> {
+    let (h, mut ws) =
+        configure_probe(SessionTestHarness::start().await?, false, "--namesake").await?;
+    let response = send_rpc(&mut ws, 2, METHOD_RTK_STATUS, None).await?;
+    assert_eq!(
+        response["result"],
+        json!({"version":null,"wired":false,"other_tool":true})
+    );
+    let response = send_rpc(&mut ws, 3, METHOD_RTK_WIRE, None).await?;
+    assert!(
+        response["error"]["message"]
+            .to_string()
+            .contains("Other tool named rtk")
+    );
+    for name in ["rtk-claude.toml", "rtk-agy.toml"] {
+        assert!(!h.tmp.path().join(".zaino/hooks").join(name).exists());
+    }
     Ok(())
 }
 

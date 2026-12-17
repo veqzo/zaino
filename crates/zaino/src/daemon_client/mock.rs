@@ -109,6 +109,7 @@ pub struct MockDaemonClient {
     sync_status_calls: AtomicUsize,
     workspaces: Mutex<Vec<WorkspaceDto>>,
     diff: Mutex<Option<zaino_protocol::FileDiff>>,
+    pub(crate) install_calls: AtomicUsize,
     pub(crate) patch_calls: AtomicUsize,
     sessions: Mutex<Vec<SessionDto>>,
     session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
@@ -247,6 +248,7 @@ impl MockDaemonClient {
             restart_calls: AtomicUsize::new(0),
             workspaces: Mutex::new(Vec::new()),
             diff: Mutex::new(None),
+            install_calls: AtomicUsize::new(0),
             patch_calls: AtomicUsize::new(0),
             sessions: Mutex::new(Vec::new()),
             session_events: Mutex::new(Vec::new()),
@@ -1152,6 +1154,7 @@ impl DaemonClient for MockDaemonClient {
             match action {
                 super::RtkAction::Status => {}
                 super::RtkAction::InstallConfirmed => {
+                    self.install_calls.fetch_add(1, Ordering::SeqCst);
                     status.version = Some("rtk fixture".to_owned());
                 }
                 super::RtkAction::Wire => status.wired = true,

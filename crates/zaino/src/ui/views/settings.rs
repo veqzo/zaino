@@ -590,28 +590,22 @@ mod tests {
             page
         });
 
+        let installs = || mock.install_calls.load(std::sync::atomic::Ordering::SeqCst);
+        page.update(app, SettingsPage::confirm_rtk_install);
+        rt.block_on(tokio::task::yield_now());
+        app.run_until_parked();
+        assert_eq!(installs(), 0);
+
         page.update(app, SettingsPage::request_rtk_install);
         rt.block_on(tokio::task::yield_now());
         app.run_until_parked();
         app.update(|cx| assert!(matches!(page.read(cx).rtk, RtkView::Confirm)));
-        assert!(
-            mock.rtk(RtkAction::Status)
-                .await
-                .expect("status")
-                .version
-                .is_none()
-        );
+        assert_eq!(installs(), 0);
 
         page.update(app, SettingsPage::confirm_rtk_install);
         rt.block_on(tokio::task::yield_now());
         app.run_until_parked();
-        assert!(
-            mock.rtk(RtkAction::Status)
-                .await
-                .expect("status")
-                .version
-                .is_some()
-        );
+        assert_eq!(installs(), 1);
     }
 
     #[gpui::test]

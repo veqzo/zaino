@@ -178,16 +178,14 @@ fn lineup(id: &str, harness: HarnessKind) -> LineupDto {
     }
 }
 
-#[gpui::test]
-async fn usage_notice_switches_only_on_confirmation_and_offers_switch_back(
-    app: &mut TestAppContext,
-) {
-    let rt = runtime();
+fn switching_client() -> Arc<MockDaemonClient> {
     let client = Arc::new(MockDaemonClient::new());
     let mut day = lineup("day", HarnessKind::Claude);
     day.fallback = Some("alternate".into());
-    day.thresholds =
-        BTreeMap::from([("claude".into(), BTreeMap::from([("five_hour".into(), 70)]))]);
+    day.thresholds = BTreeMap::from([(
+        "claude".into(),
+        BTreeMap::from([("five_hour".into(), 70), ("seven_day".into(), 90)]),
+    )]);
     client.set_lineups(
         LineupListResult {
             active_id: Some(day.id.clone()),
@@ -196,6 +194,130 @@ async fn usage_notice_switches_only_on_confirmation_and_offers_switch_back(
         },
         None,
     );
+
+    client
+}
+
+#[gpui::test]
+async fn threshold_toast_waits_for_confirmation(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = switching_client();
+    client.set_usage(fixture(HarnessKind::Claude, 69.0, 1.0, RESET - 100));
+    let view = start(app, &rt, &client).await;
+    wait_for(view, &rt, "usage did not load", |view| {
+        view.debug_bounds("usage-sidebar-claude-69%").is_some()
+    });
+    assert!(view.debug_bounds("suggestion-switch").is_none());
+    client.set_usage(fixture(HarnessKind::Claude, 70.0, 1.0, RESET - 99));
+    wait_for(view, &rt, "missing threshold toast", |view| {
+        view.debug_bounds("suggestion-switch").is_some()
+    });
+    click(view, "suggestion-dismiss");
+    view.run_until_parked();
+    assert!(view.debug_bounds("suggestion-switch").is_none());
+    client.set_usage(fixture(HarnessKind::Claude, 71.0, 90.0, RESET - 98));
+    wait_for(view, &rt, "missing weekly toast", |view| {
+        view.debug_bounds("suggestion-switch").is_some()
+    });
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("day")
+    );
+}
+
+#[gpui::test]
+async fn limit_hit_after_dismissal_offers_a_new_switch(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = switching_client();
+    let mut usage = fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100);
+    client.set_usage(usage.clone());
+    let view = start(app, &rt, &client).await;
+    wait_for(view, &rt, "missing threshold toast", |view| {
+        view.debug_bounds("suggestion-dismiss").is_some()
+    });
+    click(view, "suggestion-dismiss");
+    view.run_until_parked();
+    assert!(view.debug_bounds("suggestion-switch").is_none());
+    let snapshot = usage.harnesses.get_mut("claude").expect("fake usage");
+    snapshot.status = UsageStatus::Limited;
+    snapshot.resets_at_epoch_seconds = Some(RESET);
+    client.set_usage(usage);
+    wait_for(view, &rt, "missing limit toast", |view| {
+        view.debug_bounds("suggestion-switch").is_some()
+    });
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("day")
+    );
+}
+
+#[gpui::test]
+async fn limit_toast_offers_return_only_after_reset(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = switching_client();
+    let mut usage = fixture(HarnessKind::Claude, 1.0, 1.0, RESET - 100);
+    let snapshot = usage.harnesses.get_mut("claude").expect("fake usage");
+    snapshot.status = UsageStatus::Limited;
+    snapshot.windows.clear();
+    snapshot.resets_at_epoch_seconds = Some(RESET);
+    client.set_usage(usage);
+    let view = start(app, &rt, &client).await;
+    wait_for(view, &rt, "missing limit toast", |view| {
+        view.debug_bounds("suggestion-switch").is_some()
+    });
+    click(view, "suggestion-switch");
+    wait_for(view, &rt, "limit notice stayed open", |view| {
+        view.debug_bounds("usage-notice").is_none()
+    });
+    client.set_usage(fixture(HarnessKind::Claude, 2.0, 1.0, RESET - 1));
+    wait_for(view, &rt, "missing pre-reset reading", |view| {
+        view.debug_bounds("usage-sidebar-claude-2%").is_some()
+    });
+    assert!(view.debug_bounds("suggestion-switch").is_none());
+    client.set_usage(fixture(HarnessKind::Claude, 0.0, 1.0, RESET));
+    wait_for(view, &rt, "missing return toast", |view| {
+        view.debug_bounds("suggestion-switch").is_some()
+    });
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("alternate")
+    );
+    click(view, "suggestion-switch");
+    wait_for(view, &rt, "return notice stayed open", |view| {
+        view.debug_bounds("usage-notice").is_none()
+    });
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("day")
+    );
+}
+
+#[gpui::test]
+async fn usage_notice_switches_only_on_confirmation_and_offers_switch_back(
+    app: &mut TestAppContext,
+) {
+    let rt = runtime();
+    let client = switching_client();
     client.set_usage(fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100));
     let view = start(app, &rt, &client).await;
     wait_for(view, &rt, "threshold notice did not appear", |view| {

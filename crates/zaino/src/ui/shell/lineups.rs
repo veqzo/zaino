@@ -138,7 +138,9 @@ impl ZainoShell {
                 if let Some(status) = lineups.first_status() {
                     shell.usage.lineup_selected(status.active_id.as_deref());
                 }
-                if std::mem::take(&mut lineups.refresh_pending) {
+                let pending = std::mem::take(&mut lineups.refresh_pending);
+                shell.refresh_suggestion(cx);
+                if pending {
                     shell.update_lineups(None, cx);
                 }
                 cx.notify();

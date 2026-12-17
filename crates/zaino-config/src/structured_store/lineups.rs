@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::StructuredStoreError;
 
 /// One Role assignment inside a [`LineupEntry`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LineupRoleAssignment {
     /// Target Harness identifier.
     pub harness: String,
@@ -16,13 +16,16 @@ pub struct LineupRoleAssignment {
 }
 
 /// Parsed Lineup definition from `~/.zaino/lineups/<name>.toml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LineupEntry {
     /// File name including `.toml` extension.
+    #[serde(skip)]
     pub file_name: String,
     /// Lineup identifier derived from filename stem.
+    #[serde(skip)]
     pub id: String,
     /// Store-relative POSIX path (`"lineups/<name>.toml"`).
+    #[serde(skip)]
     pub store_path: String,
     /// Human-readable display name.
     pub name: String,
@@ -72,9 +75,6 @@ pub(super) fn parse_lineup_entry(
         return Err(StructuredStoreError::InvalidUsageThreshold);
     }
     let fallback = parsed.fallback.as_deref().map(str::trim).map(str::to_owned);
-    if fallback.as_deref() == Some("") {
-        return Err(StructuredStoreError::EmptyLineupField { field: "fallback" });
-    }
     let name = parsed
         .name
         .as_deref()

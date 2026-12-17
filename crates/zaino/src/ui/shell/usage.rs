@@ -19,6 +19,8 @@ use crate::ui::segmented::SlidingHighlight;
 use super::ZainoShell;
 use super::lineups::Lineups;
 
+mod suggestions;
+use suggestions::{LastSwitch, NoticeKey, Suggestion};
 const WARNING_PERCENT: f64 = 80.0;
 const PERIOD_WIDTHS: [f32; 2] = [42.0; 2];
 
@@ -68,25 +70,6 @@ impl Period {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct NoticeKey {
-    lineup: String,
-    harness: HarnessKind,
-    window: Option<String>,
-    reset: Option<u64>,
-    returning: bool,
-}
-
-struct Notice {
-    key: NoticeKey,
-    target: Option<(String, String)>,
-}
-
-struct LastSwitch {
-    from: NoticeKey,
-    to: String,
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum RefreshState {
     #[default]
@@ -105,7 +88,8 @@ pub(super) struct UsageView {
     task: Option<gpui::Task<()>>,
     pending: bool,
     refresh: RefreshState,
-    dismissed: Option<NoticeKey>,
+    suggestion: Option<Suggestion>,
+    dismissed: Vec<NoticeKey>,
     last_switch: Option<LastSwitch>,
     period_highlight: Option<SlidingHighlight>,
 }
@@ -149,94 +133,6 @@ impl UsageView {
         self.snapshot(harness)
             .is_some_and(|entry| entry.status == UsageStatus::Limited)
     }
-
-    fn notice(&self, lineups: &Lineups) -> Option<Notice> {
-        let status = lineups.first_status()?;
-        let active = status.active_id.as_deref()?;
-        let lineup = status.lineups.iter().find(|lineup| lineup.id == active)?;
-        let target = |id: &str| {
-            status
-                .lineups
-                .iter()
-                .find(|candidate| candidate.id == id && candidate.id != active)
-                .map(|candidate| (candidate.id.clone(), candidate.name.clone()))
-        };
-        for harness in HarnessKind::ALL {
-            let id = harness.as_str();
-            if !lineup
-                .roles
-                .values()
-                .any(|assignment| assignment.harness == id)
-            {
-                continue;
-            }
-            let Some(entry) = self.snapshot(harness) else {
-                continue;
-            };
-            let thresholds = lineup.thresholds.get(id);
-            let threshold_window = entry.windows.iter().find(|window| {
-                let threshold = thresholds
-                    .and_then(|thresholds| thresholds.get(&window.id))
-                    .or_else(|| entry.default_thresholds.get(&window.id))
-                    .copied()
-                    .map(f64::from);
-                threshold
-                    .zip(window.used_percent)
-                    .is_some_and(|(threshold, used)| used >= threshold)
-            });
-            if entry.status != UsageStatus::Limited && threshold_window.is_none() {
-                continue;
-            }
-            let key = NoticeKey {
-                lineup: active.into(),
-                harness,
-                window: threshold_window.map(|window| window.id.clone()),
-                reset: entry
-                    .resets_at_epoch_seconds
-                    .or_else(|| threshold_window.and_then(|window| window.resets_at_epoch_seconds)),
-                returning: false,
-            };
-            if self.dismissed.as_ref() != Some(&key) {
-                return Some(Notice {
-                    key,
-                    target: lineup.fallback.as_deref().and_then(target),
-                });
-            }
-        }
-
-        let last = self.last_switch.as_ref().filter(|last| last.to == active)?;
-        let entry = self.snapshot(last.from.harness)?;
-        let observed = entry.observed_at_epoch_ms?;
-        let reset = last.from.reset?;
-        if observed / 1000 < reset || entry.status != UsageStatus::Available {
-            return None;
-        }
-        if let Some(window) = &last.from.window {
-            let source = status
-                .lineups
-                .iter()
-                .find(|lineup| lineup.id == last.from.lineup)?;
-            let threshold = source
-                .thresholds
-                .get(last.from.harness.as_str())
-                .and_then(|thresholds| thresholds.get(window))
-                .copied()
-                .map_or(WARNING_PERCENT, f64::from);
-            if !entry.windows.iter().any(|entry| {
-                entry.id == *window && entry.used_percent.is_some_and(|used| used < threshold)
-            }) {
-                return None;
-            }
-        }
-        let key = NoticeKey {
-            returning: true,
-            ..last.from.clone()
-        };
-        (self.dismissed.as_ref() != Some(&key)).then(|| Notice {
-            key,
-            target: target(&last.from.lineup),
-        })
-    }
 }
 
 impl ZainoShell {
@@ -279,6 +175,7 @@ impl ZainoShell {
                 if std::mem::take(&mut usage.pending) {
                     shell.load_usage(None, cx);
                 }
+                shell.refresh_suggestion(cx);
                 cx.notify();
             }));
         }));
@@ -447,61 +344,6 @@ impl ZainoShell {
                 .children(rows)
                 .children(pins),
         )
-    }
-
-    pub(super) fn render_usage_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let notice = self.usage.notice(&self.lineups)?;
-        let name = notice.key.harness.display_name();
-        let label = if notice.key.returning {
-            format!("{name} Usage has reset.")
-        } else if self.usage.is_limited(notice.key.harness) {
-            format!("{name} reached a Usage limit.")
-        } else {
-            format!("{name} is near a Usage limit.")
-        };
-        let mut row = div()
-            .debug_selector(|| "usage-notice".into())
-            .min_h(px(40.0))
-            .px(px(12.0))
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .border_b_1()
-            .border_color(colors::NOTICE_BORDER.to_hsla())
-            .bg(colors::NOTICE_BG.to_hsla())
-            .text_size(px(12.0))
-            .child(
-                div()
-                    .text_color(colors::ACCENT_TEXT.to_hsla())
-                    .child("Usage limit"),
-            )
-            .child(div().flex_1().child(label));
-        if let Some((id, target)) = notice.target {
-            let key = notice.key.clone();
-            let returning = key.returning;
-            let label = if returning { "Switch back" } else { "Switch" };
-            row = row
-                .child(div().text_color(colors::TEXT_2.to_hsla()).child(target))
-                .child(
-                    button("usage-switch", label).when(!self.lineups.busy(), |button| {
-                        button.on_click(cx.listener(move |shell, _, _, cx| {
-                            if !returning {
-                                shell.usage.last_switch = Some(LastSwitch {
-                                    from: key.clone(),
-                                    to: id.clone(),
-                                });
-                            }
-                            shell.update_lineups(Some(id.clone()), cx);
-                        }))
-                    }),
-                );
-        }
-        Some(row.child(button("usage-dismiss", "×").on_click(cx.listener(
-            move |shell, _, _, cx| {
-                shell.usage.dismissed = Some(notice.key.clone());
-                cx.notify();
-            },
-        ))))
     }
 
     pub(super) fn render_usage_table(&self, cx: &mut Context<Self>) -> Option<Div> {

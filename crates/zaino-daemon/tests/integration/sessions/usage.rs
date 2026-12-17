@@ -362,15 +362,19 @@ async fn lineup_list_exposes_usage_threshold_and_fallback() -> anyhow::Result<()
     let daemon = SessionTestHarness::start().await?;
     let definition = daemon.tmp.path().join(".zaino/lineups/day-to-day.toml");
     std::fs::write(
+        definition.with_file_name("agy-only.toml"),
+        "[roles.Default]\nharness = 'agy'\n",
+    )?;
+    std::fs::write(
         &definition,
         "fallback = 'agy-only'\n[thresholds.claude]\nfive_hour = 70\n",
     )?;
     let mut ws = daemon.connect().await?;
     initialize_v3(&mut ws, 1).await?;
     let reply = send_rpc(&mut ws, 2, "lineup.list", None).await?;
-    assert_eq!(reply["result"]["lineups"][0]["fallback"], "agy-only");
+    assert_eq!(reply["result"]["lineups"][1]["fallback"], "agy-only");
     assert_eq!(
-        reply["result"]["lineups"][0]["thresholds"]["claude"]["five_hour"],
+        reply["result"]["lineups"][1]["thresholds"]["claude"]["five_hour"],
         70
     );
     std::fs::write(&definition, "[thresholds.claude]\nfive_hour = 101\n")?;

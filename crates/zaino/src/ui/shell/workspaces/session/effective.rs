@@ -31,6 +31,14 @@ impl ZainoShell {
         else {
             return panel.child("Loading…");
         };
+        let panel = panel.children(timeline.usage.map(|usage| {
+            let super::timeline::ContextUsage { used, size } = usage;
+            div()
+                .debug_selector(|| format!("session-context-{used}-{size}"))
+                .font_family(self.fonts.mono.clone())
+                .text_color(colors::TEXT_2.to_hsla())
+                .child(format!("Context {used} / {size} tok"))
+        }));
         let Some(config) = &timeline.config else {
             return panel.child("No config recorded for this Session.");
         };

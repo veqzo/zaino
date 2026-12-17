@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use subtle::ConstantTimeEq as _;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use zaino_protocol::{
@@ -1002,7 +1003,9 @@ impl SessionManager {
             if !record.dto.archived
                 && !record.archiving
                 && record.acp.is_some()
-                && record.authorization.as_deref() == Some(authorization)
+                && record.authorization.as_ref().is_some_and(|expected| {
+                    bool::from(expected.as_bytes().ct_eq(authorization.as_bytes()))
+                })
             {
                 return Some(record.dto.clone());
             }

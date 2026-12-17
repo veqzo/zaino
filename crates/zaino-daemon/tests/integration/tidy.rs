@@ -659,3 +659,15 @@ fn tidy_checker_flags_violations_and_accepts_clean_code() {
     check_source(dummy, &clean, &mut clean_found);
     assert_eq!(clean_found, Vec::<String>::new());
 }
+
+#[test]
+fn orchestration_caller_uses_constant_time_comparison() -> anyhow::Result<()> {
+    // Successful and failed requests alone cannot detect an early-exit comparison.
+    let source = include_str!("../../src/session.rs");
+    let (_, body) = source
+        .split_once("async fn caller(")
+        .context("Session caller")?;
+    let (caller, _) = body.split_once("\n    }").context("caller body")?;
+    assert!(caller.contains(".ct_eq("));
+    Ok(())
+}

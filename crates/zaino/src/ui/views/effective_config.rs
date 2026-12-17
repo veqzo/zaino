@@ -1057,7 +1057,7 @@ impl EffectiveConfigView {
             .into_any_element()
     }
 
-    fn render_category_bar(
+    pub(crate) fn render_category_bar(
         totals: &[crate::model::effective::CategoryTotal; BAR_SEGMENTS],
         values: &[f32; BAR_SEGMENTS],
     ) -> AnyElement {
@@ -1383,7 +1383,7 @@ fn role_item(
     item
 }
 
-fn render_source_pill(source: &SourceKind) -> AnyElement {
+pub(crate) fn render_source_pill(source: &SourceKind) -> AnyElement {
     let (label, text, background) = match source {
         SourceKind::Zaino { .. } => ("Zaino", colors::TEXT_2, colors::BG_HOVER),
         SourceKind::Project => ("Project", colors::INFO, colors::PILL_PROJECT_BG),

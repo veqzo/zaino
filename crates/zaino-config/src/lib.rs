@@ -7,8 +7,10 @@ mod machine;
 mod manifest;
 mod markdown_store;
 mod packages;
+mod rtk;
 mod secrets;
 mod store;
+pub use rtk::rtk_hook;
 mod structured_store;
 mod workspace_scripts;
 

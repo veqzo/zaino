@@ -48,7 +48,7 @@ fn write_file(root: &Path, rel: &str, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn decode_ps_encoded_command(wrapped: &str) -> Result<String, String> {
+pub(crate) fn decode_ps_encoded_command(wrapped: &str) -> Result<String, String> {
     use base64::Engine as _;
 
     let b64 = wrapped

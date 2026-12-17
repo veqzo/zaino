@@ -181,6 +181,22 @@ args = ["--agent={harness}"]
 - **Scripts and wrapping:** shared scripts and libs live in `~/.zaino/hooks/scripts/`. Generation points script hooks at a Machine-local copy of the approved tree. Changes to its bytes require new approval. On Windows for `agy`, `generate` wraps the command in PowerShell `-EncodedCommand`. Legacy git-sync hooks (`sync.sh`, `push.sh`) are not imported or emitted (`zaino-daemon sync` replaces them, #49).
 - **Native targets:** Claude writes `hooks` inside `~/.claude/settings.json`; `agy` writes `~/.gemini/config/hooks.json`. `${VAR}` expansion and validation follow Section 5.
 
+### Optional RTK hooks
+
+Settings probes `rtk --version` on the Daemon. After confirmation it runs
+`brew install rtk-ai/tap/rtk` on macOS and Linux or `winget install rtk-ai.rtk`
+on Windows. See the [RTK installation guide](https://github.com/rtk-ai/rtk/blob/master/docs/guide/getting-started/installation.md).
+The Daemon-local entries `programs.rtk` and `programs.rtk-installer` can
+override the probe and installer. Sessions need `rtk` on PATH.
+
+**Wire RTK** adds two `PreToolUse` hooks with the abstract `shell` matcher.
+`hooks/rtk-claude.toml` runs `rtk hook claude` and `hooks/rtk-agy.toml` runs
+`rtk hook antigravity`. These [RTK processors](https://github.com/rtk-ai/rtk/blob/master/src/hooks/hook_cmd.rs)
+read different native JSON formats. Zaino skips identical files and refuses
+conflicting files. If only one write succeeds, retry to add the other file.
+The usual Machine approval and Role selection rules apply. Wiring does not
+edit native files or run `rtk init`.
+
 ## 10. Settings (`settings.toml`)
 
 ```toml

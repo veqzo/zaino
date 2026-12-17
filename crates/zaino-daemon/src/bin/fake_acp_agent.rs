@@ -99,6 +99,21 @@ fn config_options(current: &str) -> Value {
 
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     record_launch()?;
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--fake-rtk")
+    {
+        use std::io::Write as _;
+        if std::env::args_os()
+            .nth(2)
+            .is_some_and(|arg| arg == "--version")
+        {
+            writeln!(std::io::stdout(), "rtk 1.3.0")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        writeln!(std::io::stderr(), "package unavailable")?;
+        return Ok(ExitCode::FAILURE);
+    }
 
     let args: Vec<_> = std::env::args_os().collect();
     if let Some(output) = args

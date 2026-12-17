@@ -12,7 +12,14 @@ use gpui::{
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
-use crate::daemon_client::DaemonClient;
+use crate::daemon_client::{DaemonClient, RtkAction};
+
+enum RtkView {
+    Pending(&'static str),
+    Ready(zaino_protocol::RtkStatus),
+    Confirm,
+    Failed(String),
+}
 use crate::editor;
 use crate::model::{
     ClientSaveQueue, ClientSettings, EditorPreset, SaveFinish, SaveStart, SettingsField,
@@ -86,6 +93,7 @@ pub(crate) struct SettingsPage {
     settings_path: Option<PathBuf>,
     client_settings_writable: bool,
     busy: bool,
+    rtk: RtkView,
     save_queue: ClientSaveQueue,
 }
 
@@ -100,6 +108,7 @@ impl SettingsPage {
             settings_path,
             client_settings_writable: false,
             busy: false,
+            rtk: RtkView::Pending("Disconnected"),
             save_queue: ClientSaveQueue::default(),
         };
         page.load_client_settings(cx);
@@ -119,12 +128,46 @@ impl SettingsPage {
     /// Connects the page to the Daemon and loads its values.
     pub fn connect(&mut self, client: Arc<dyn DaemonClient>, cx: &mut Context<Self>) {
         self.client = Some(client);
+        self.run_rtk(RtkAction::Status, cx);
         self.reload(cx);
     }
 
     /// Applies a `sync.status` payload to the read-only branch row.
     pub fn apply_sync_status(&mut self, status: zaino_protocol::SyncStatusResult) {
         self.model.apply_sync_status(status);
+    }
+
+    fn run_rtk(&mut self, action: RtkAction, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.rtk = RtkView::Pending(match action {
+            RtkAction::Status => "Checking RTK…",
+            RtkAction::InstallConfirmed => "Installing RTK…",
+            RtkAction::Wire => "Adding Store hooks…",
+        });
+        cx.notify();
+        let target = client.clone();
+        let task = self.rt.spawn(async move { target.rtk(action).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            drop(this.update(cx, |page, cx| {
+                if !page
+                    .client
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
+                    return;
+                }
+                page.rtk = match result {
+                    Ok(Ok(status)) => RtkView::Ready(status),
+                    Ok(Err(err)) => RtkView::Failed(err.to_string()),
+                    Err(err) => RtkView::Failed(err.to_string()),
+                };
+                cx.notify();
+            }));
+        })
+        .detach();
     }
 
     fn load_client_settings(&mut self, cx: &mut Context<Self>) {
@@ -516,6 +559,7 @@ mod tests {
                 settings_path: Some(path.clone()),
                 client_settings_writable: true,
                 busy: false,
+                rtk: RtkView::Pending("Disconnected"),
                 save_queue: ClientSaveQueue::default(),
             })
         });
@@ -577,6 +621,7 @@ mod tests {
                 settings_path: None,
                 client_settings_writable: false,
                 busy: false,
+                rtk: RtkView::Pending("Disconnected"),
                 save_queue: ClientSaveQueue::default(),
             }
         })

@@ -114,6 +114,7 @@ pub fn parse_claude_policy_mode(raw: &str) -> Option<PolicyMode> {
 }
 
 pub(crate) const ADAPTER: Adapter = Adapter {
+    rtk_processor: Some("claude"),
     plan,
     classify,
     scan_files,

@@ -801,6 +801,7 @@ fn hook_matcher(tool: HookTool) -> Option<&'static str> {
 }
 
 pub(crate) const ADAPTER: Adapter = Adapter {
+    rtk_processor: Some("antigravity"),
     plan,
     classify,
     scan_files,

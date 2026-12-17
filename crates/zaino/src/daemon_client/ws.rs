@@ -253,7 +253,16 @@ impl WsDaemonClient {
                 detail: "WebSocket client loop is closed".to_owned(),
             })?;
 
-        let value = if let Ok(reply) = tokio::time::timeout(RPC_TIMEOUT, reply_rx).await {
+        let value = if let Ok(reply) = tokio::time::timeout(
+            if method == zaino_protocol::METHOD_RTK_INSTALL {
+                Duration::from_secs(620)
+            } else {
+                RPC_TIMEOUT
+            },
+            reply_rx,
+        )
+        .await
+        {
             reply.map_err(|_| DaemonClientError::Transport {
                 detail: "WebSocket connection closed before RPC response".to_owned(),
             })??
@@ -421,6 +430,29 @@ impl DaemonClient for WsDaemonClient {
 
     fn lineup_list(&self) -> ClientFuture<'_, LineupListResult> {
         Box::pin(async move { self.call::<(), _>(METHOD_LINEUP_LIST, None).await })
+    }
+
+    fn rtk(&self, action: super::RtkAction) -> ClientFuture<'_, zaino_protocol::RtkStatus> {
+        use super::RtkAction;
+        Box::pin(async move {
+            match action {
+                RtkAction::Status => {
+                    self.call::<(), _>(zaino_protocol::METHOD_RTK_STATUS, None)
+                        .await
+                }
+                RtkAction::InstallConfirmed => {
+                    self.call(
+                        zaino_protocol::METHOD_RTK_INSTALL,
+                        Some(&zaino_protocol::RtkInstallParams { confirmed: true }),
+                    )
+                    .await
+                }
+                RtkAction::Wire => {
+                    self.call::<(), _>(zaino_protocol::METHOD_RTK_WIRE, None)
+                        .await
+                }
+            }
+        })
     }
 
     fn usage_get(&self) -> ClientFuture<'_, UsageGetResult> {

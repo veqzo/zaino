@@ -15,6 +15,10 @@ async fn sessions_render_the_same_store_guards_for_each_harness() -> anyhow::Res
     let program = env!("CARGO_BIN_EXE_fake-acp-agent");
     let (harness, ws, params) = agy_fixture(program).await?;
     drop(ws);
+    let (harness, mut ws) = super::rtk::configure(harness, false).await?;
+    let wired = send_rpc(&mut ws, 10, zaino_protocol::METHOD_RTK_WIRE, None).await?;
+    assert_eq!(wired["result"]["wired"], true, "{wired}");
+    drop(ws);
     let home = harness.tmp.path();
     let store = home.join(".zaino");
     agy_test_login(home)?;
@@ -92,6 +96,19 @@ async fn sessions_render_the_same_store_guards_for_each_harness() -> anyhow::Res
     assert_eq!(
         agy_hooks["check-edit"]["PostToolUse"][0]["matcher"],
         "write_to_file|replace_file_content|multi_replace_file_content|write_file|edit_file"
+    );
+    let processor = agy_hooks["rtk-agy"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .context("missing RTK processor")?;
+    #[cfg(windows)]
+    let processor = crate::structured_generate::decode_ps_encoded_command(processor)
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(processor, "rtk hook antigravity");
+    assert!(
+        claude_settings["hooks"]["PreToolUse"]
+            .to_string()
+            .contains("rtk hook claude"),
+        "{claude_settings}"
     );
     assert_eq!(claude_settings["permissions"]["defaultMode"], "acceptEdits");
     let agy_settings: Value =

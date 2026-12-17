@@ -64,6 +64,13 @@ impl Harness {
         }
     }
 
+    /// Portable Store hook when RTK supports this Harness's native input.
+    pub fn rtk_hook(self) -> Option<String> {
+        self.adapter()
+            .rtk_processor
+            .map(|processor| zaino_config::rtk_hook(self.as_str(), processor))
+    }
+
     /// Returns whether a routed skill is supported by this native format.
     pub fn supports_skill(self, skill: &zaino_config::SkillEntry) -> bool {
         (self.adapter().supports_skill)(skill)
@@ -318,6 +325,7 @@ pub(crate) struct Adapter {
     pub(crate) supports_mcp: fn(&zaino_config::McpServerConfig) -> bool,
     pub(crate) supports_skill: fn(&zaino_config::SkillEntry) -> bool,
     pub(crate) import_frontmatter: fn(Frontmatter, bool) -> Frontmatter,
+    pub(crate) rtk_processor: Option<&'static str>,
     pub(crate) hook_matcher: fn(HookTool) -> Option<&'static str>,
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
     pub(crate) phase2: Phase2Slots,

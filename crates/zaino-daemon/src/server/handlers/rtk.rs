@@ -1,0 +1,190 @@
+use super::{
+    CancellationToken, JsonRpcError, ServerState, Value, parse_required_params,
+    reject_unexpected_params, run_blocking, to_json,
+};
+use crate::programs::{ExternalProgram, ProgramSpec};
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _},
+    process::Command,
+};
+use zaino_protocol::{METHOD_RTK_INSTALL, METHOD_RTK_WIRE, RtkInstallParams, RtkStatus};
+
+pub(super) async fn handle(
+    state: &ServerState,
+    method: &str,
+    params: Option<Value>,
+    cancel: CancellationToken,
+) -> Result<Value, JsonRpcError> {
+    let programs = state.paths.programs();
+    if method == METHOD_RTK_INSTALL {
+        if !parse_required_params::<RtkInstallParams>(params)?.confirmed {
+            return Err(JsonRpcError::invalid_params(
+                "Confirm RTK installation first",
+            ));
+        }
+        run(programs.get(ExternalProgram::RtkInstaller), true, &cancel).await?;
+    } else {
+        reject_unexpected_params(params)?;
+    }
+    let version = run(programs.get(ExternalProgram::Rtk), false, &cancel).await?;
+    if version.is_none() && method == METHOD_RTK_INSTALL {
+        return Err(JsonRpcError::domain_error(
+            "Installer finished but rtk is missing from the Daemon PATH",
+        ));
+    }
+    let wire = method == METHOD_RTK_WIRE;
+    if wire && version.is_none() {
+        return Err(JsonRpcError::domain_error("Install RTK before wiring"));
+    }
+    let dir = state.paths.store_root().as_path().join("hooks");
+    let lock = state.mutation_lock.clone();
+    let guard = if wire {
+        Some(lock.lock_owned().await)
+    } else {
+        None
+    };
+    let wired = run_blocking(move || {
+        let _guard = guard;
+        if cancel.is_cancelled() {
+            return Err(JsonRpcError::domain_error("RTK request cancelled"));
+        }
+        hooks(&dir, wire).map_err(|e| JsonRpcError::domain_error(format!("RTK Store hooks: {e}")))
+    })
+    .await?;
+    to_json(&RtkStatus { version, wired })
+}
+
+async fn run(
+    spec: &ProgramSpec,
+    install: bool,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, JsonRpcError> {
+    let name = spec.command().to_string_lossy();
+    let mut command = Command::new(spec.command());
+    command
+        .args(spec.leading_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if !install {
+        command.arg("--version");
+    }
+    let timeout = Duration::from_secs(if install { 600 } else { 5 });
+    let mut child = match command.spawn() {
+        Err(e) if !install && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result.map_err(|e| JsonRpcError::domain_error(format!("{name}: {e}")))?,
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    // kill_on_drop also covers a disconnected WebSocket dropping the request.
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(io::Error::other("request cancelled")),
+        () = tokio::time::sleep(timeout) => Err(io::Error::other("timed out")),
+        output = async { tokio::try_join!(child.wait(), tail(stdout), tail(stderr)) } => output,
+    };
+    let (status, stdout, stderr) = match result {
+        Ok(output) => output,
+        Err(e) => {
+            drop(child.kill().await);
+            return Err(JsonRpcError::domain_error(format!("{name}: {e}")));
+        }
+    };
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(if install && stderr.is_empty() {
+            &stdout
+        } else {
+            &stderr
+        });
+        let reason = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default()
+            .chars()
+            .take(240)
+            .collect::<String>();
+        return Err(JsonRpcError::domain_error(format!(
+            "{name} failed ({status}): {reason}"
+        )));
+    }
+    if install {
+        return Ok(None);
+    }
+    let version = String::from_utf8_lossy(&stdout);
+    let version = version.trim();
+    if version.is_empty() || version.len() > 128 || version.contains(char::is_control) {
+        return Err(JsonRpcError::domain_error("Invalid RTK version output"));
+    }
+    Ok(Some(version.to_owned()))
+}
+
+// Drain both pipes concurrently. Package managers can emit long progress logs.
+async fn tail(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+    let mut pipe = pipe.ok_or_else(|| io::Error::other("missing process pipe"))?;
+    let mut buffer = [0; 4096];
+    let mut bytes = Vec::new();
+    loop {
+        let n = pipe.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&buffer[..n]);
+        bytes.drain(..bytes.len().saturating_sub(buffer.len()));
+    }
+}
+
+fn hooks(dir: &Path, wire: bool) -> io::Result<bool> {
+    match dir.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(io::Error::other("hooks must be a real directory"));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !wire {
+                return Ok(false);
+            }
+            fs::create_dir(dir)?;
+        }
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    // Preflight both names. A failed second publish leaves the first complete
+    // and a retry skips it. Never replace a foreign file, including a symlink.
+    let mut pending = Vec::new();
+    for harness in zaino_harness::Harness::ALL {
+        let Some(body) = harness.rtk_hook() else {
+            continue;
+        };
+        let name = format!("rtk-{harness}.toml");
+        let path = dir.join(&name);
+        match path.symlink_metadata() {
+            Ok(meta)
+                if meta.is_file()
+                    && meta.len() == body.len() as u64
+                    && fs::read(&path)? == body.as_bytes() => {}
+            Ok(_) if !wire => return Ok(false),
+            Ok(_) => return Err(io::Error::other(format!("refusing to replace {name}"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !wire {
+                    return Ok(false);
+                }
+                let mut file = tempfile::NamedTempFile::new_in(dir)?;
+                file.write_all(body.as_bytes())?;
+                pending.push((file, path));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    for (file, path) in pending {
+        file.persist_noclobber(path)?;
+    }
+    Ok(true)
+}

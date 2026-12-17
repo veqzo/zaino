@@ -5,6 +5,9 @@ use zaino_protocol::{
     METHOD_RTK_INSTALL, METHOD_RTK_STATUS, METHOD_RTK_WIRE, RtkInstallParams, RtkStatus,
 };
 
+// Both confirmed installs share the process-wide Daemon install lock.
+static INSTALL_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(super) async fn configure(
     harness: SessionTestHarness,
     missing: bool,
@@ -121,10 +124,33 @@ async fn no_install_without_consent() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn confirmed_install_reports_reason() -> anyhow::Result<()> {
+async fn confirmed_install_blocks_status_and_wire_then_reports_reason() -> anyhow::Result<()> {
+    let _guard = INSTALL_TEST.lock().await;
     let (h, mut ws) = configure(SessionTestHarness::start().await?, true).await?;
     let params = serde_json::to_value(RtkInstallParams { confirmed: true })?;
-    let response = send_rpc(&mut ws, 2, METHOD_RTK_INSTALL, Some(params)).await?;
+    let mut observer = h.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let record = h.tmp.path().join("install.json");
+    let hold = record.with_extension("hold");
+    fs::write(&hold, [])?;
+    let observe = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !record.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        for method in [METHOD_RTK_STATUS, METHOD_RTK_WIRE] {
+            let response = send_rpc(&mut observer, 2, method, None).await?;
+            assert_eq!(response["error"]["message"], "RTK install in progress");
+        }
+        fs::remove_file(hold)?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (response, ()) = tokio::try_join!(
+        send_rpc(&mut ws, 2, METHOD_RTK_INSTALL, Some(params)),
+        observe
+    )?;
     assert!(
         response["error"]["message"]
             .to_string()
@@ -177,6 +203,7 @@ async fn wire_refuses_a_link_to_matching_bytes() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn broken_version_reports_last_error_before_and_after_install() -> anyhow::Result<()> {
+    let _guard = INSTALL_TEST.lock().await;
     let (_h, mut ws) =
         configure_probe(SessionTestHarness::start().await?, false, "--broken-rtk").await?;
     for (method, params) in [

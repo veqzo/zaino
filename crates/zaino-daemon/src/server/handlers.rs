@@ -68,6 +68,7 @@ pub(crate) struct ServerState {
     pub(crate) env_role: Option<String>,
     pub(crate) notifications: broadcast::Sender<JsonRpcNotification>,
     pub(crate) shutdown: CancellationToken,
+    pub(crate) rtk_probes: Arc<tokio::sync::RwLock<()>>,
     pub(crate) mutation_lock: Arc<Mutex<()>>,
     pub(crate) workspace_jobs: Arc<workspace::WorkspaceJobs>,
     pub(crate) workspaces: Arc<WorkspaceManager>,

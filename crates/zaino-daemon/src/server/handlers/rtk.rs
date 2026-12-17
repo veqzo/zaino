@@ -41,6 +41,8 @@ pub(super) async fn handle(
 ) -> Result<Value, JsonRpcError> {
     let programs = state.paths.programs();
     let _install_guard;
+    let _exclusive;
+    let _probe;
     if method == METHOD_RTK_INSTALL {
         if !parse_required_params::<RtkInstallParams>(params)?.confirmed {
             return Err(JsonRpcError::invalid_params(
@@ -48,9 +50,15 @@ pub(super) async fn handle(
             ));
         }
         _install_guard = reserve_install()?;
+        // Wait for earlier probes and exclude new ones through post-install verification.
+        _exclusive = state.rtk_probes.write().await;
         run(programs.get(ExternalProgram::RtkInstaller), &[], &cancel).await?;
     } else {
         reject_unexpected_params(params)?;
+        _probe = state
+            .rtk_probes
+            .try_read()
+            .map_err(|_| JsonRpcError::domain_error("RTK install in progress"))?;
     }
     let spec = programs.get(ExternalProgram::Rtk);
     // Verified locally with RTK 1.3.0: `rtk --version` and `rtk gain --help`.

@@ -142,6 +142,13 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             )?;
             return Ok(ExitCode::SUCCESS);
         }
+        if let Some(record) = std::env::args_os().nth(3) {
+            let hold = PathBuf::from(record).with_extension("hold");
+            let start = Instant::now();
+            while hold.exists() && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         writeln!(std::io::stderr(), "package unavailable")?;
         return Ok(ExitCode::FAILURE);
     }

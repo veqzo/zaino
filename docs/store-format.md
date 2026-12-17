@@ -183,8 +183,16 @@ args = ["--agent={harness}"]
 
 ### Optional RTK hooks
 
-Settings probes `rtk --version` on the Daemon. After confirmation it runs
-`brew install rtk-ai/tap/rtk` on macOS and Linux or `winget install rtk-ai.rtk`
+Settings runs `rtk --version` on the Daemon. For an `rtk ` version prefix,
+it checks `rtk gain --help` for token savings and a usage line with the
+executable stem `rtk` and subcommand `gain`. A program that runs but fails
+these identity checks is a namesake (`other_tool`). Wiring refuses it.
+A missing executable shows as missing. A failed version probe reports an
+error, including after installation. The error includes the program, exit
+status and bounded last nonempty stderr line when available.
+
+After confirmation the Daemon runs `brew install rtk-ai/tap/rtk` on macOS and Linux
+or `winget install rtk-ai.rtk --accept-source-agreements --accept-package-agreements`
 on Windows. See the [RTK installation guide](https://github.com/rtk-ai/rtk/blob/master/docs/guide/getting-started/installation.md).
 The Daemon-local entries `programs.rtk` and `programs.rtk-installer` can
 override the probe and installer. Sessions need `rtk` on PATH.

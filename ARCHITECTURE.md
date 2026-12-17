@@ -1,6 +1,16 @@
 # Zaino Architecture
 
-Zaino is an agentic development environment (ADE) built around a headless **Daemon** (`zaino-daemon`) that owns the plain-text **Store** (`~/.zaino`) and native **Harness** integrations, and a native GPUI **Client** (`zaino`) that talks to the local Daemon over JSON-RPC 2.0 on a localhost WebSocket.
+Zaino is an agentic development environment (ADE) built around a headless **Daemon** (`zaino-daemon`) that owns the plain-text **Store** (`~/.zaino`) and native **Harness** integrations, and a native GPUI **Client** (`zaino`) that talks to local and remote Daemons over JSON-RPC 2.0.
+
+Each Daemon has its own Client shell, RPC connection and tab layout.
+The local shell owns the remote shells. The SSH destination identifies
+a remote Daemon on this device. The display label can change.
+
+The Client runs `ssh <destination> zaino-daemon bridge`. SSH carries
+WebSocket frames over stdio. The Bridge reads the remote token, upgrades
+a loopback WebSocket and checks the Daemon proof before forwarding results.
+The Client never needs the remote token. Reconnect and quit stop and wait
+for the SSH child. Neither operation shuts down the remote Daemon.
 
 ## Crate Map and Dependency Direction
 

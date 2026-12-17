@@ -118,10 +118,26 @@ enum OutboundCommand {
     Shutdown,
 }
 
+pub(crate) struct SshProcess {
+    stop: oneshot::Sender<()>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl SshProcess {
+    pub(crate) async fn stop(self) {
+        drop(self.stop);
+        if let Err(err) = self.worker.await {
+            tracing::warn!(%err,"SSH cleanup task stopped");
+        }
+    }
+}
+
 /// Live WebSocket JSON-RPC 2.0 client connected to `zaino-daemon serve`.
 pub struct WsDaemonClient {
-    addr: SocketAddr,
-    auth: DaemonAuth,
+    endpoint: String,
+    // The remote Bridge checks the proof before it forwards initialize.
+    auth: Option<DaemonAuth>,
+    pub(crate) ssh: Option<SshProcess>,
     next_id: AtomicI64,
     tx: mpsc::Sender<OutboundCommand>,
     notifications: broadcast::Sender<DaemonNotification>,
@@ -130,13 +146,14 @@ pub struct WsDaemonClient {
 impl fmt::Debug for WsDaemonClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WsDaemonClient")
-            .field("addr", &self.addr)
+            .field("endpoint", &self.endpoint)
             .finish_non_exhaustive()
     }
 }
 
 impl Drop for WsDaemonClient {
     fn drop(&mut self) {
+        drop(self.ssh.take());
         // Let the I/O loop send a close frame and release the socket. It exits on Shutdown,
         // or when the channel closes after this sender drops.
         drop(self.tx.try_send(OutboundCommand::Shutdown));
@@ -206,14 +223,91 @@ impl WsDaemonClient {
             },
         })?;
 
+        Self::start(ws_stream, url, Some(auth), None).await
+    }
+
+    /// Starts SSH with a destination and a fixed remote command. The command
+    /// parameter lets tests substitute an executable without changing PATH.
+    pub async fn connect_ssh(
+        mut ssh: tokio::process::Command,
+        destination: &str,
+    ) -> Result<(Self, InitializeResult), DaemonClientError> {
+        use std::process::Stdio;
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let error = |detail: String| DaemonClientError::Transport { detail };
+        if destination.is_empty()
+            || destination.starts_with('-')
+            || !destination
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"@._-:[]".contains(&b))
+        {
+            return Err(error("invalid SSH destination".into()));
+        }
+        let mut child = ssh
+            .args(["-oBatchMode=yes", destination, "zaino-daemon", "bridge"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| error(format!("ssh: {err}")))?;
+        let pipes = tokio::io::join(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| error("missing SSH stdout".into()))?,
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| error("missing SSH stdin".into()))?,
+        );
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_FRAME_SIZE_BYTES))
+            .max_frame_size(Some(MAX_FRAME_SIZE_BYTES));
+        let stream = WebSocketStream::from_raw_socket(pipes, Role::Client, Some(config)).await;
+        Self::start(stream, destination.into(), None, Some(child))
+            .await
+            .map_err(|err| match err {
+                DaemonClientError::Transport { .. } | DaemonClientError::Timeout { .. } => error(
+                    "SSH Bridge failed to initialize. Check SSH authentication and the host key. Interactive prompts are disabled.".into(),
+                ),
+                other => other,
+            })
+    }
+
+    async fn start<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+        ws_stream: tokio_tungstenite::WebSocketStream<S>,
+        endpoint: String,
+        auth: Option<DaemonAuth>,
+        child: Option<tokio::process::Child>,
+    ) -> Result<(Self, InitializeResult), DaemonClientError> {
         let (tx, rx) = mpsc::channel::<OutboundCommand>(64);
         let (notif_tx, _) = broadcast::channel::<DaemonNotification>(NOTIFICATION_CAPACITY);
         let notif_tx_bg = notif_tx.clone();
-        drop(tokio::spawn(run_ws_loop(ws_stream, rx, notif_tx_bg)));
+        let io = run_ws_loop(ws_stream, rx, notif_tx_bg);
+        let ssh = if let Some(mut child) = child {
+            let (stop, cancel) = oneshot::channel();
+            let worker = tokio::spawn(async move {
+                tokio::select! { () = io => {}, _ = cancel => {} }
+                // kill waits for exit on Windows and reaps the child on Unix.
+                if let Err(err) = child.kill().await {
+                    tracing::warn!(%err,"failed to stop ssh");
+                    if let Err(err) = child.wait().await {
+                        tracing::warn!(%err,"failed to collect ssh");
+                    }
+                }
+            });
+            Some(SshProcess { stop, worker })
+        } else {
+            drop(tokio::spawn(io));
+            None
+        };
 
         let client = Self {
-            addr,
+            endpoint,
             auth,
+            ssh,
             next_id: AtomicI64::new(1),
             tx,
             notifications: notif_tx,
@@ -285,9 +379,10 @@ impl DaemonClient for WsDaemonClient {
                 },
             };
             let init: InitializeResult = self.call(METHOD_INITIALIZE, Some(&params)).await?;
-            if !init
-                .daemon_proof
-                .is_some_and(|proof| self.auth.verify_daemon_proof(&nonce, &proof))
+            if let Some(auth) = &self.auth
+                && !init
+                    .daemon_proof
+                    .is_some_and(|proof| auth.verify_daemon_proof(&nonce, &proof))
             {
                 return Err(DaemonClientError::InvalidDaemonProof);
             }
@@ -517,11 +612,8 @@ impl DaemonClient for WsDaemonClient {
     }
 }
 
-type WsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn run_ws_loop(
-    ws_stream: WsStream,
+async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws_stream: tokio_tungstenite::WebSocketStream<S>,
     mut rx: mpsc::Receiver<OutboundCommand>,
     notif_tx: broadcast::Sender<DaemonNotification>,
 ) {

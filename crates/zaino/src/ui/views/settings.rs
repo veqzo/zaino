@@ -25,6 +25,7 @@ mod render;
 /// Events sent from the Settings page to the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SettingsEvent {
+    Destinations(Vec<crate::model::settings::RemoteDaemon>),
     /// The Daemon accepted `daemon.restart`; reconnect when the transport closes.
     RestartAccepted,
     /// A short result toast.
@@ -79,6 +80,9 @@ impl SettingsFocus {
 
 /// GPUI entity that owns the Settings view model and its local text-field focus.
 pub(crate) struct SettingsPage {
+    // The Local page owns the device settings and serializes all writes.
+    local: Option<gpui::Entity<Self>>,
+    pub(crate) connections: Option<gpui::Entity<crate::ui::shell::daemons::Connections>>,
     rt: Arc<Runtime>,
     model: SettingsViewModel,
     focus: SettingsFocus,
@@ -90,9 +94,35 @@ pub(crate) struct SettingsPage {
 }
 
 impl SettingsPage {
+    pub(crate) fn for_remote(local: &gpui::Entity<Self>, cx: &mut Context<Self>) -> Self {
+        cx.observe(local, |page, local, cx| {
+            page.sync_client_settings(local.read(cx));
+            cx.notify();
+        })
+        .detach();
+        let mut page = Self::build(local.read(cx).rt.clone(), None, cx);
+        page.local = Some(local.clone());
+        page.sync_client_settings(local.read(cx));
+        page
+    }
+
+    fn sync_client_settings(&mut self, local: &Self) {
+        self.client_settings_writable = local.client_settings_writable;
+        self.model
+            .set_client_settings(local.model.client_settings().clone());
+    }
+
     /// Creates the Settings page and loads per-device Client settings off the UI thread.
     pub fn new(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
-        let mut page = Self {
+        let mut page = Self::build(rt, settings_path, cx);
+        page.load_client_settings(cx);
+        page
+    }
+
+    fn build(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        Self {
+            local: None,
+            connections: None,
             rt,
             model: SettingsViewModel::new(ClientSettings::default()),
             focus: SettingsFocus::new(cx),
@@ -101,9 +131,7 @@ impl SettingsPage {
             client_settings_writable: false,
             busy: false,
             save_queue: ClientSaveQueue::default(),
-        };
-        page.load_client_settings(cx);
-        page
+        }
     }
 
     /// Returns the Reduce motion preference loaded from local Client settings.
@@ -151,6 +179,9 @@ impl SettingsPage {
                     Ok(settings) => {
                         page.client_settings_writable = true;
                         cx.set_reduce_motion(settings.reduce_motion);
+                        if page.connections.is_some() && !settings.daemons.is_empty() {
+                            cx.emit(SettingsEvent::Destinations(settings.daemons.clone()));
+                        }
                         page.model.set_client_settings(settings);
                     }
                     Err(error) => {
@@ -166,7 +197,28 @@ impl SettingsPage {
         .detach();
     }
 
+    // Publish edits before debouncing so another page sees pending template edits too.
+    fn forward_client_edit(
+        &self,
+        save: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(local) = &self.local else {
+            return false;
+        };
+        local.update(cx, |page, cx| {
+            page.model
+                .set_client_settings(self.model.client_settings().clone());
+            save(page, cx);
+            cx.notify();
+        });
+        true
+    }
+
     fn persist_client_settings(&mut self, cx: &mut Context<Self>) {
+        if self.forward_client_edit(Self::persist_client_settings, cx) {
+            return;
+        }
         if !self.client_settings_writable {
             return;
         }
@@ -230,6 +282,9 @@ impl SettingsPage {
     }
 
     fn schedule_client_save(&mut self, cx: &mut Context<Self>) {
+        if self.forward_client_edit(Self::schedule_client_save, cx) {
+            return;
+        }
         let generation = self.save_queue.next_debounce();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -497,6 +552,54 @@ mod tests {
     use crate::model::settings::CLIENT_SETTINGS_FILE;
 
     #[gpui::test]
+    fn local_motion_change_preserves_remote_editor(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        let local =
+            app.update(|cx| cx.new(|cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx)));
+        let wait = |app: &mut TestAppContext, ready: &dyn Fn(&mut TestAppContext) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready(app) {
+                assert!(Instant::now() < deadline);
+                rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+                app.run_until_parked();
+            }
+        };
+        wait(app, &|app| {
+            app.update(|cx| local.read(cx).client_settings_writable)
+        });
+        let remote = app.update(|cx| cx.new(|cx| SettingsPage::for_remote(&local, cx)));
+        wait(app, &|app| {
+            app.update(|cx| remote.read(cx).client_settings_writable)
+        });
+        app.update(|cx| {
+            remote.update(cx, |page, cx| {
+                page.model.set_editor_preset(EditorPreset::Zed);
+                page.persist_client_settings(cx);
+            });
+        });
+        wait(app, &|_| {
+            ClientSettings::load_from_path(&path)
+                .is_ok_and(|s| s.editor_preset == EditorPreset::Zed)
+        });
+        app.update(|cx| local.update(cx, SettingsPage::toggle_reduce_motion));
+        assert!(app.update(|cx| remote.read(cx).reduce_motion()));
+        wait(app, &|_| {
+            ClientSettings::load_from_path(&path).is_ok_and(|s| s.reduce_motion)
+        });
+        assert_eq!(
+            ClientSettings::load_from_path(&path).unwrap().editor_preset,
+            EditorPreset::Zed
+        );
+    }
+
+    #[gpui::test]
     async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppContext) {
         tokio::task::yield_now().await;
         let rt = Arc::new(
@@ -509,6 +612,8 @@ mod tests {
         let path = tmp.path().join(CLIENT_SETTINGS_FILE);
         let page = app.update(|cx| {
             cx.new(|cx| SettingsPage {
+                local: None,
+                connections: None,
                 rt: rt.clone(),
                 model: SettingsViewModel::new(ClientSettings::default()),
                 focus: SettingsFocus::new(cx),
@@ -570,6 +675,8 @@ mod tests {
             let mut model = SettingsViewModel::new(ClientSettings::default());
             model.set_machine(value);
             SettingsPage {
+                local: None,
+                connections: None,
                 rt,
                 model,
                 focus,

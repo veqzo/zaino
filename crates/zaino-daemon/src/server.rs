@@ -5,7 +5,7 @@ mod handlers;
 mod handshake;
 mod watcher;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -469,7 +469,7 @@ async fn handle_connection(
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut notif_rx = state.notifications.subscribe();
     let mut initialized = false;
-    let mut pending = None;
+    let mut pending = VecDeque::new();
     let read_deadline = tokio::time::sleep(read_timeout);
     tokio::pin!(read_deadline);
     // A healthy Client can stay connected without sending RPC requests.
@@ -478,7 +478,7 @@ async fn handle_connection(
         tokio::time::interval_at(Instant::now() + heartbeat_period, heartbeat_period);
 
     loop {
-        let reading_socket = pending.is_none();
+        let reading_socket = pending.is_empty();
         tokio::select! {
             () = shutdown.cancelled() => break,
             () = &mut read_deadline => break,
@@ -488,7 +488,7 @@ async fn handle_connection(
                 }
             }
             maybe_msg = async {
-                match pending.take() {
+                match pending.pop_front() {
                     Some(msg) => Some(Ok(msg)),
                     None => ws_rx.next().await,
                 }
@@ -533,14 +533,16 @@ async fn handle_connection(
                                         }
                                         Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
                                         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
-                                            // Keep the response order and keep reading for close or EOF.
-                                            if pending.is_none() {
-                                                pending = Some(msg);
-                                            } else {
-                                                tracing::debug!(
-                                                    "dropping pipelined frame beyond the one-frame buffer"
-                                                );
+                                            // Startup RPCs can arrive together over SSH. Keep reading
+                                            // for EOF, but close on overload instead of losing requests.
+                                            if pending.len() >= 64
+                                                || pending.iter().map(Message::len).sum::<usize>()
+                                                    + msg.len() > MAX_FRAME_SIZE_BYTES
+                                            {
+                                                tracing::debug!("WebSocket request queue full");
+                                                break None;
                                             }
+                                            pending.push_back(msg);
                                         }
                                         Some(Err(err)) => {
                                             tracing::debug!(?err, "WebSocket read error");

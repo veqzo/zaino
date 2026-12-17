@@ -34,23 +34,48 @@ impl ZainoShell {
                 return;
             }
             shell.quitting = true;
+            let mut peers = Vec::new();
+            for peer in &shell.remotes {
+                let (connecting, save) = peer.update(cx, |peer, _| {
+                    peer.quitting = true;
+                    peer.workspace_shell.watch = None;
+                    (peer.connecting.take(), peer.workspace_shell.save.take())
+                });
+                peers.push((peer.clone(), connecting, save));
+            }
             // A quit during startup must also collect the child the launcher is still starting.
             let connecting = shell.connecting.take();
             shell.workspace_shell.watch = None;
             let workspace_save = shell.workspace_shell.save.take();
             cx.spawn(async move |this, cx| {
+                for (peer, connecting, save) in peers {
+                    if let Some(connecting) = connecting {
+                        connecting.await;
+                    }
+                    if let Some(ssh) = peer.update(cx, |peer, _| peer.ssh.take()) {
+                        ssh.stop().await;
+                    }
+                    if let Some(save) = save
+                        && let Err(err) = save.await
+                    {
+                        tracing::warn!(%err,"Remote tab writer stopped during quit");
+                    }
+                }
                 if let Some(connecting) = connecting {
                     connecting.await;
                 }
-                let completion = this.update(cx, |shell, _| {
-                    shell.managed_daemon.take().map(|process| {
-                        process.stop_in_background(shell.client.take(), shell.tokio_rt.clone())
-                    })
+                let owned_daemon = this.update(cx, |shell, _| {
+                    shell
+                        .managed_daemon
+                        .take()
+                        .map(|process| (process, shell.client.take()))
                 });
-                if let Ok(Some(completion)) = completion
-                    && completion.await.is_err()
-                {
-                    tracing::warn!("Daemon shutdown worker stopped unexpectedly");
+                if let Ok(Some((process, client))) = owned_daemon {
+                    // The shell keeps the Client runtime alive. The GPUI scheduler delivers
+                    // completion without letting a detached worker tear down pending UI tasks.
+                    cx.background_executor()
+                        .spawn(async move { process.stop_gracefully(client) })
+                        .await;
                 }
                 if let Some(save) = workspace_save
                     && let Err(err) = save.await
@@ -92,6 +117,67 @@ mod tests {
         let shell = app.new(|cx| ZainoShell::new_with_client(rt, fonts, mock.clone(), init, cx));
         app.update(|cx| ZainoShell::register_quit(&shell, cx));
         (shell, mock)
+    }
+
+    #[gpui::test]
+    async fn quit_shortcut_reaches_owner_with_remote_selected(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let client = Arc::new(MockDaemonClient::new());
+        let init = client.initialize().await.unwrap();
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let (root, view) = app.add_window_view(|_, cx| {
+            let mut shell = ZainoShell::new_with_client(
+                rt.clone(),
+                fonts.clone(),
+                client.clone(),
+                init.clone(),
+                cx,
+            );
+            let peer =
+                cx.new(|cx| ZainoShell::new_with_client(rt.clone(), fonts, client, init, cx));
+            shell.set_remotes(vec![("Build".into(), peer)], cx);
+            shell.state.navigate(crate::model::NavRoute::Settings);
+            shell
+        });
+        view.update(|_, cx| ZainoShell::register_quit(&root, cx));
+        let button = view.debug_bounds("daemon-select-1").unwrap();
+        view.simulate_click(button.center(), gpui::Modifiers::default());
+        view.update(|_, cx| assert!(root.read(cx).selected_remote.is_some()));
+        view.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-q"
+        } else {
+            "ctrl-q"
+        });
+        view.update(|_, cx| {
+            let shell = root.read(cx);
+            assert!(shell.quitting);
+            assert!(shell.remotes[0].read(cx).quitting);
+        });
+    }
+
+    #[gpui::test]
+    async fn daemon_scope_quit_stops_remote_watch_without_shutting_down_peer(
+        app: &mut TestAppContext,
+    ) {
+        let (root, _) = shell(app).await;
+        let (remote, mock) = shell(app).await;
+        app.update(|cx| {
+            root.update(cx, |root, cx| {
+                root.set_remotes(vec![("Build".into(), remote.clone())], cx);
+            });
+            ZainoShell::quit(&root, cx);
+            assert!(remote.read(cx).quitting);
+            assert!(remote.read(cx).workspace_shell.watch.is_none());
+            assert_eq!(mock.shutdown_count(), 0);
+        });
     }
 
     #[gpui::test]

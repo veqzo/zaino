@@ -5,6 +5,46 @@ use zaino_protocol::{
     WorkspaceAddParams,
 };
 
+#[test]
+fn daemon_scope_keeps_local_tabs_and_separates_remote_files() {
+    let local = DaemonId::default().tabs_file();
+    let first = DaemonId(Some("a@host".into())).tabs_file();
+    let second = DaemonId(Some("b@host".into())).tabs_file();
+    assert_eq!(local, "workspace-tabs.json");
+    assert_ne!(first, local);
+    assert_ne!(first, second);
+    assert!(!first.contains("a@host"));
+}
+
+#[tokio::test]
+async fn daemon_scope_survives_workspace_and_session_lookup() {
+    let daemon = MockDaemonClient::new();
+    let workspace = daemon
+        .workspace_add(WorkspaceAddParams {
+            path: "/project".into(),
+        })
+        .await
+        .unwrap()
+        .workspace;
+    let session = daemon
+        .session_create(SessionCreateParams {
+            workspace_id: workspace.id.clone(),
+            harness: zaino_protocol::HarnessKind::DEFAULT.as_str().into(),
+            role: None,
+            model: None,
+            title: None,
+        })
+        .await
+        .unwrap()
+        .session;
+    for id in [DaemonId::default(), DaemonId(Some("alice@dev".into()))] {
+        let mut model = Workspaces::default();
+        model.apply(WorkspaceSnapshot::fetch(&daemon, &id).await.unwrap());
+        assert_eq!(model.workspace(&workspace.id).unwrap().daemon, id);
+        assert_eq!(model.session(&session.id).unwrap().daemon, id);
+    }
+}
+
 #[tokio::test]
 async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
     let daemon = MockDaemonClient::new();
@@ -31,7 +71,11 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
     let (alpha, first) = &ids[0];
     let (beta, second) = &ids[1];
     let mut shell = Workspaces::default();
-    shell.apply(WorkspaceSnapshot::fetch(&daemon).await.unwrap());
+    shell.apply(
+        WorkspaceSnapshot::fetch(&daemon, &DaemonId::default())
+            .await
+            .unwrap(),
+    );
     assert_eq!(
         shell.sessions_in(alpha).next().unwrap().state,
         SessionStateKind::Idle
@@ -44,7 +88,11 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
         })
         .await
         .unwrap();
-    shell.apply(WorkspaceSnapshot::fetch(&daemon).await.unwrap());
+    shell.apply(
+        WorkspaceSnapshot::fetch(&daemon, &DaemonId::default())
+            .await
+            .unwrap(),
+    );
     assert_eq!(
         shell.session(first).unwrap().state,
         SessionStateKind::WaitingForReply
@@ -78,7 +126,11 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
     let path = dir.path().join("workspace-tabs.json");
     shell.layout.save(&path).unwrap();
     let mut shell = Workspaces::with_layout(TabLayout::load(&path).unwrap());
-    shell.apply(WorkspaceSnapshot::fetch(&daemon).await.unwrap());
+    shell.apply(
+        WorkspaceSnapshot::fetch(&daemon, &DaemonId::default())
+            .await
+            .unwrap(),
+    );
     assert_eq!(shell.active(), Some(&Tab::Session(second.clone())));
     assert!(shell.select_workspace(alpha));
     assert_eq!(shell.tabs().len(), 3);
@@ -90,7 +142,11 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
         })
         .await
         .unwrap();
-    shell.apply(WorkspaceSnapshot::fetch(&daemon).await.unwrap());
+    shell.apply(
+        WorkspaceSnapshot::fetch(&daemon, &DaemonId::default())
+            .await
+            .unwrap(),
+    );
     assert_eq!(shell.tabs(), &[Tab::Session(first.clone())]);
     assert!(shell.select_workspace(beta));
     assert_eq!(shell.tabs(), []);

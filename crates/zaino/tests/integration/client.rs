@@ -372,6 +372,180 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     Ok(())
 }
 
+/// Writes a fake `ssh` that records its own PID and runs the local Bridge.
+fn write_fake_ssh(dir: &Path) -> anyhow::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fake = dir.join("ssh");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+[ "$#" = 4 ] && [ "$1" = -oBatchMode=yes ] && [ "$2" = user@remote ] && [ "$3" = zaino-daemon ] && [ "$4" = bridge ] || exit 1
+echo $$ > "$PID_FILE"
+exec "$DAEMON" bridge
+"#,
+        )?;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+        Ok(fake)
+    }
+    #[cfg(windows)]
+    {
+        // A batch file cannot exec, so it records its own PID through its PowerShell child.
+        // That child reads NUL so it cannot consume the handshake from the stdin pipe.
+        let fake = dir.join("ssh.cmd");
+        std::fs::write(
+            &fake,
+            "@echo off\r\n\
+if not \"%~1\"==\"-oBatchMode=yes\" exit /b 1\r\n\
+if not \"%~2\"==\"user@remote\" exit /b 1\r\n\
+if not \"%~3\"==\"zaino-daemon\" exit /b 1\r\n\
+if not \"%~4\"==\"bridge\" exit /b 1\r\n\
+if not \"%~5\"==\"\" exit /b 1\r\n\
+for /f \"usebackq\" %%p in (`powershell -NoProfile -Command \"(Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId\" ^<nul`) do >\"%PID_FILE%\" echo %%p\r\n\
+\"%DAEMON%\" bridge\r\n",
+        )?;
+        Ok(fake)
+    }
+}
+
+fn process_exists(pid: u32) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    {
+        let pid = i32::try_from(pid)?;
+        Ok(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok())
+    }
+    #[cfg(windows)]
+    {
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()?;
+        anyhow::ensure!(out.status.success(), "tasklist failed");
+        let pid = pid.to_string();
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .any(|word| word == pid))
+    }
+}
+
+#[tokio::test]
+async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let daemon = resolve_or_build_daemon_bin()?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, allocate_free_loopback_port()?));
+    let store = tmp.path().join("store");
+    let data = tmp.path().join("data");
+    let env = vec![
+        ("ZAINO_HOME".to_owned(), tmp.path().display().to_string()),
+        ("ZAINO_DATA_DIR".to_owned(), data.display().to_string()),
+        ("ZAINO_STORE_DIR".to_owned(), store.display().to_string()),
+        (
+            "ZAINO_CONFIG_DIR".to_owned(),
+            tmp.path().join("config").display().to_string(),
+        ),
+    ];
+    let init = Command::new(&daemon)
+        .args(["init", "--machine", "remote"])
+        .envs(env.clone())
+        .output()?;
+    anyhow::ensure!(init.status.success(), "init failed");
+    let live = connect_or_launch(&DaemonLaunchConfig {
+        bind_addr: addr,
+        data_dir: data,
+        daemon_bin: Some(daemon.clone()),
+        startup_timeout: Duration::from_secs(10),
+        env_overrides: env.clone(),
+    })
+    .await?;
+    let fake = write_fake_ssh(tmp.path())?;
+    let pid_path = tmp.path().join("pid");
+    for attempt in 0..2 {
+        let mut ssh = tokio::process::Command::new(&fake);
+        ssh.envs(env.clone())
+            .env("DAEMON", &daemon)
+            .env("ZAINO_BIND", addr.to_string())
+            .env("PID_FILE", &pid_path);
+        let (client, init) = WsDaemonClient::connect_ssh(ssh, "user@remote").await?;
+        assert_eq!(init.machine.as_deref(), Some("remote"));
+        // Settings competes with the other startup requests on the same connection.
+        let (sync, usage, workspaces, lineups, status) = tokio::join!(
+            biased;
+            client.sync_status(),
+            client.usage_get(),
+            client.workspace_list(),
+            client.lineup_list(),
+            client.daemon_status(),
+        );
+        assert_eq!(status?.machine, init.machine);
+        sync?;
+        usage?;
+        workspaces?;
+        lineups?;
+        let mut events = client.subscribe_notifications();
+        std::fs::create_dir_all(store.join("rules"))?;
+        std::fs::write(store.join(format!("rules/remote-{attempt}.md")), "# Remote")?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(events.recv().await?, DaemonNotification::ConfigChanged(_)) {}
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let pid: u32 = std::fs::read_to_string(&pid_path)?.trim().parse()?;
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while process_exists(pid)? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert_eq!(
+            live.client.daemon_status().await?.machine.as_deref(),
+            Some("remote")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssh_bridge_reports_login_checks_on_early_exit() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let ssh = tokio::process::Command::new(write_fake_ssh(tmp.path())?);
+    // The fake rejects any destination other than user@remote before starting the Bridge.
+    let err = WsDaemonClient::connect_ssh(ssh, "unknown")
+        .await
+        .err()
+        .context("unexpected SSH success")?;
+    assert!(
+        err.to_string()
+            .contains("SSH authentication and the host key")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssh_bridge_rejects_options_before_spawning() {
+    for destination in ["", "-oProxyCommand=bad", "a b", "a\nb", "host;bad"] {
+        let err =
+            WsDaemonClient::connect_ssh(tokio::process::Command::new("missing-ssh"), destination)
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("invalid SSH destination"));
+    }
+}
+
+#[test]
+fn ssh_bridge_version_error_identifies_both_peers() {
+    let message = DaemonClientError::IncompatibleProtocolVersion {
+        received: 12,
+        expected: 11,
+    }
+    .to_string();
+    assert!(
+        message.contains("Client 11") && message.contains("Daemon 12"),
+        "{message}"
+    );
+}
+
 fn allocate_free_loopback_port() -> anyhow::Result<u16> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     Ok(listener.local_addr()?.port())

@@ -99,7 +99,7 @@ impl SettingsPage {
                 "Daemon status unavailable".to_owned(),
             ),
         };
-        card("Daemon").child(
+        card("Daemon").children(self.connections.clone()).child(
             div()
                 .flex()
                 .items_center()

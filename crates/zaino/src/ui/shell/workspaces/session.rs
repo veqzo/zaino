@@ -185,7 +185,7 @@ impl ZainoShell {
             .session(&id)
             .filter(|session| session.latest_seq < envelope.seq)
         {
-            let mut session = session.clone();
+            let mut session = SessionDto::clone(session);
             let changed = match envelope.wire() {
                 Some(SessionEventKind::StateChanged { state, error, .. }) => {
                     session.state = *state;

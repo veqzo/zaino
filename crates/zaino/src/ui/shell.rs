@@ -1,5 +1,6 @@
 //! Root GPUI window shell (`DESIGN.md` §3, §15.1).
 
+pub(crate) mod daemons;
 mod lineups;
 mod packages;
 mod quit;
@@ -46,6 +47,9 @@ const MODE_SWITCH_WIDTHS: [f32; 2] = [80.0, 80.0];
 pub struct ZainoShell {
     tokio_rt: Arc<Runtime>,
     fonts: FontFamilies,
+    daemon: crate::model::workspaces::DaemonId,
+    remotes: Vec<gpui::Entity<Self>>,
+    selected_remote: Option<gpui::Entity<Self>>,
     state: ShellState,
     workspace_shell: workspaces::WorkspaceShell,
     lineups: lineups::Lineups,
@@ -53,6 +57,7 @@ pub struct ZainoShell {
     connection: ConnectionState,
     client: Option<Arc<dyn DaemonClient>>,
     managed_daemon: Option<ManagedDaemonProcess>,
+    ssh: Option<crate::daemon_client::ws::SshProcess>,
     connecting: Option<gpui::Task<()>>,
     quitting: bool,
     files_view: gpui::Entity<AgentConfigFiles>,
@@ -79,14 +84,15 @@ impl ZainoShell {
     /// Creates the shell and starts connecting / auto-launching `zaino-daemon` in the background.
     pub fn new(tokio_rt: Arc<Runtime>, fonts: FontFamilies, cx: &mut Context<Self>) -> Self {
         let settings_path = crate::model::client_settings_path().ok();
-        let tabs_path = settings_path
-            .as_ref()
-            .map(|path| path.with_file_name("workspace-tabs.json"));
+        let tabs_path = settings_path.as_ref().map(|path| {
+            path.with_file_name(crate::model::workspaces::DaemonId::default().tabs_file())
+        });
         let settings_page =
             cx.new(|cx| SettingsPage::new(Arc::clone(&tokio_rt), settings_path, cx));
         let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
         shell.state.navigate(NavRoute::Workspace);
         shell.workspace_shell.path = tabs_path;
+        shell.set_remotes(Vec::new(), cx);
         shell.start_daemon_connection(cx);
         shell
     }
@@ -133,6 +139,9 @@ impl ZainoShell {
         let mut shell = Self {
             tokio_rt,
             fonts,
+            daemon: crate::model::workspaces::DaemonId::default(),
+            remotes: Vec::new(),
+            selected_remote: None,
             state: ShellState {
                 reduce_motion,
                 ..ShellState::default()
@@ -143,6 +152,7 @@ impl ZainoShell {
             connection: ConnectionState::Connecting,
             client: None,
             managed_daemon: None,
+            ssh: None,
             connecting: None,
             quitting: false,
             files_view,
@@ -167,6 +177,11 @@ impl ZainoShell {
         let subscription = cx.subscribe(
             &shell.settings_page,
             |shell, _page, event, cx| match event {
+                SettingsEvent::Destinations(entries) => {
+                    if shell.daemon.0.is_none() && shell.remotes.is_empty() && !shell.quitting {
+                        shell.start_remotes(entries, cx);
+                    }
+                }
                 SettingsEvent::RestartAccepted => {
                     if shell.connection.is_offline() {
                         shell.retry_daemon(cx);
@@ -193,13 +208,32 @@ impl ZainoShell {
 
     fn start_daemon_connection(&mut self, cx: &mut Context<Self>) {
         let rt = Arc::clone(&self.tokio_rt);
+        let previous = self.ssh.take();
+        let destination = self.daemon.0.clone();
         let (tx, rx) = oneshot::channel();
         rt.spawn(async move {
-            let outcome = match DaemonLaunchConfig::from_env() {
-                Ok(config) => connect_or_launch(&config)
-                    .await
-                    .map_err(|err| err.to_string()),
-                Err(err) => Err(err.to_string()),
+            if let Some(previous) = previous {
+                previous.stop().await;
+            }
+            let outcome = if let Some(destination) = destination {
+                crate::daemon_client::WsDaemonClient::connect_ssh(
+                    tokio::process::Command::new("ssh"),
+                    &destination,
+                )
+                .await
+                .map(|(client, init)| crate::daemon_launcher::LaunchedDaemon {
+                    client,
+                    init,
+                    process: None,
+                })
+                .map_err(|err| err.to_string())
+            } else {
+                match DaemonLaunchConfig::from_env() {
+                    Ok(config) => connect_or_launch(&config)
+                        .await
+                        .map_err(|err| err.to_string()),
+                    Err(err) => Err(err.to_string()),
+                }
             };
             drop(tx.send(outcome));
         });
@@ -210,7 +244,8 @@ impl ZainoShell {
                 .unwrap_or_else(|_| Err("daemon connection task stopped unexpectedly".to_owned()));
             drop(this.update(cx, |shell, cx| {
                 match outcome {
-                    Ok(launched) => {
+                    Ok(mut launched) => {
+                        shell.ssh = launched.client.ssh.take();
                         let client: Arc<dyn DaemonClient> = Arc::new(launched.client);
                         shell.attach_daemon(client, launched.init, launched.process, cx);
                     }
@@ -248,7 +283,9 @@ impl ZainoShell {
         self.lineups.set_daemons(lineup_daemons);
         self.connection.mark_connected(init);
         self.client = Some(Arc::clone(&client));
-        self.managed_daemon = process;
+        if process.is_some() {
+            self.managed_daemon = process;
+        }
         self.files_view
             .update(cx, |view, cx| view.attach_client(&client, cx));
         self.effective_view
@@ -277,6 +314,7 @@ impl ZainoShell {
             return;
         };
         let mut notifications = client.subscribe_notifications();
+        let client = Arc::downgrade(&client);
         let executor = cx.background_executor().clone();
 
         cx.spawn(async move |this, cx| {
@@ -288,7 +326,7 @@ impl ZainoShell {
                             if shell
                                 .client
                                 .as_ref()
-                                .is_some_and(|current| Arc::ptr_eq(current, &client))
+                                .is_some_and(|current| client.ptr_eq(&Arc::downgrade(current)))
                             {
                                 shell.session_event(event, cx);
                                 cx.notify();
@@ -300,6 +338,13 @@ impl ZainoShell {
                     }
                     Ok(notification) => {
                         let updated = this.update(cx, |shell, cx| {
+                            if !shell
+                                .client
+                                .as_ref()
+                                .is_some_and(|current| client.ptr_eq(&Arc::downgrade(current)))
+                            {
+                                return;
+                            }
                             let was_connected = shell.connection.is_connected();
                             shell.connection.apply_notification(&notification);
                             if was_connected
@@ -592,6 +637,13 @@ impl ZainoShell {
             .items_center()
             .border_b_1()
             .border_color(colors::BORDER_FAINT.to_hsla())
+            .children(self.daemon.0.as_ref().map(|destination| {
+                div()
+                    .mr(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(colors::TEXT_2.to_hsla())
+                    .child(destination.clone())
+            }))
             .child(
                 div()
                     .p(px(2.0))
@@ -808,6 +860,9 @@ impl ZainoShell {
                     .when(self.connection.is_connected(), |panel| {
                         panel.child(self.render_tabs(window, cx, now))
                     })
+                    .when(!self.connection.is_connected(), |panel| {
+                        panel.children(self.settings_page.read(cx).connections.clone())
+                    })
                     .children(usage_notice)
                     .child(div().flex_1().min_h(px(0.0)).child(content))
                     .children(island),
@@ -926,6 +981,9 @@ impl Drop for ZainoShell {
 
 impl Render for ZainoShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(remote) = &self.selected_remote {
+            return div().size_full().child(remote.clone()).into_any_element();
+        }
         // Keep shell shortcuts reachable at startup and after the focused control disappears.
         if self.focus_lost.is_none() {
             self.focus_lost = Some(cx.on_focus_lost(window, |shell, window, cx| {
@@ -1055,6 +1113,7 @@ impl Render for ZainoShell {
             .child(main_panel)
             .when_some(popover, gpui::ParentElement::child)
             .when_some(toast, gpui::ParentElement::child)
+            .into_any_element()
     }
 }
 

@@ -35,6 +35,47 @@ use zaino_protocol::{
 
 type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+#[tokio::test]
+async fn bridge_authenticates_on_the_daemon_machine() -> anyhow::Result<()> {
+    use std::process::Stdio;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let harness = TestHarness::start().await?;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+        .arg("bridge")
+        .env("ZAINO_DATA_DIR", harness.tmp.path().join("data"))
+        .env("ZAINO_BIND", harness.handle.local_addr.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pipes = tokio::io::join(
+        child.stdout.take().context("stdout")?,
+        child.stdin.take().context("stdin")?,
+    );
+    let mut client = WebSocketStream::from_raw_socket(pipes, Role::Client, None).await;
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocol_version": PROTOCOL_VERSION,"nonce": ([42_u8;32]),"client_name":"test",
+        "client_version":"1","capabilities":{"live_notifications":true}
+    }});
+    client.send(Message::text(request.to_string())).await?;
+    let response = tokio::time::timeout(Duration::from_secs(5), client.next())
+        .await?
+        .context("initialize")??;
+    let text = response.to_text()?;
+    assert!(!text.contains(harness.token.trim()));
+    assert_eq!(
+        serde_json::from_str::<Value>(text)?["result"]["protocol_version"],
+        PROTOCOL_VERSION
+    );
+    client.close(None).await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await??
+            .success()
+    );
+    Ok(())
+}
+
 struct TestHarness {
     tmp: TempDir,
     paths: DaemonPaths,

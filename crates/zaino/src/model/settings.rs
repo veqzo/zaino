@@ -66,10 +66,17 @@ impl EditorPreset {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RemoteDaemon {
+    pub(crate) destination: String,
+    pub(crate) label: String,
+}
+
 /// Per-device Client settings that never sync to `~/.zaino`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ClientSettings {
+    pub(crate) daemons: Vec<RemoteDaemon>,
     /// External editor preset.
     pub editor_preset: EditorPreset,
     /// Local command template used when `editor_preset` is [`EditorPreset::Custom`].
@@ -83,6 +90,7 @@ pub(crate) struct ClientSettings {
 impl Default for ClientSettings {
     fn default() -> Self {
         Self {
+            daemons: Vec::new(),
             editor_preset: EditorPreset::VsCode,
             custom_local_template: "code --goto {path}:{line}".to_owned(),
             custom_remote_template: String::new(),
@@ -850,6 +858,23 @@ mod tests {
             update.search_roots,
             Some(vec!["/home/me/code".to_owned(), "/tmp/code".to_owned()])
         );
+    }
+
+    #[test]
+    fn daemon_scope_device_settings_survive_preference_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("client-settings.json");
+        std::fs::write(
+            &path,
+            r#"{"daemons":[{"destination":"a@host","label":"Build"}]}"#,
+        )
+        .unwrap();
+        let mut settings = ClientSettings::load_from_path(&path).unwrap();
+        settings.reduce_motion = true;
+        settings.save_to_path(&path).unwrap();
+        let loaded = ClientSettings::load_from_path(&path).unwrap();
+        assert_eq!(loaded.daemons[0].label, "Build");
+        assert_eq!(loaded.daemons[0].destination, "a@host");
     }
 
     #[tokio::test]

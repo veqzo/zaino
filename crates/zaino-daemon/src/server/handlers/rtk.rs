@@ -82,16 +82,33 @@ async fn run(
         Err(e) if !install && e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result.map_err(|e| JsonRpcError::domain_error(format!("{name}: {e}")))?,
     };
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let out = child.stdout.take();
+    let err = child.stderr.take();
     // kill_on_drop also covers a disconnected WebSocket dropping the request.
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(io::Error::other("request cancelled")),
         () = tokio::time::sleep(timeout) => Err(io::Error::other("timed out")),
-        output = async { tokio::try_join!(child.wait(), tail(stdout), tail(stderr)) } => output,
+        result = async {
+            let pipes = async { tokio::try_join!(tail(out, &mut stdout), tail(err, &mut stderr)) };
+            tokio::pin!(pipes);
+            tokio::select! {
+                drained = &mut pipes => {
+                    drained?;
+                    child.wait().await
+                }
+                status = child.wait() => {
+                    // Descendants may inherit the pipes. Keep partial output and
+                    // let the direct child's exit decide the result.
+                    let _ = tokio::time::timeout(Duration::from_millis(150), pipes).await;
+                    status
+                }
+            }
+        } => result,
     };
-    let (status, stdout, stderr) = match result {
+    let status = match result {
         Ok(output) => output,
         Err(e) => {
             drop(child.kill().await);
@@ -128,18 +145,30 @@ async fn run(
 }
 
 // Drain both pipes concurrently. Package managers can emit long progress logs.
-async fn tail(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+async fn tail(pipe: Option<impl AsyncRead + Unpin>, bytes: &mut Vec<u8>) -> io::Result<()> {
     let mut pipe = pipe.ok_or_else(|| io::Error::other("missing process pipe"))?;
     let mut buffer = [0; 4096];
-    let mut bytes = Vec::new();
     loop {
         let n = pipe.read(&mut buffer).await?;
         if n == 0 {
-            return Ok(bytes);
+            return Ok(());
         }
         bytes.extend_from_slice(&buffer[..n]);
         bytes.drain(..bytes.len().saturating_sub(buffer.len()));
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installer_exit_wins_over_inherited_unix_pipes() -> anyhow::Result<()> {
+    let spec = ProgramSpec::new("sh", ["-c", "sleep 4 & exit 0"]);
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        run(&spec, true, &CancellationToken::new()),
+    )
+    .await?;
+    assert!(result.is_ok(), "{result:?}");
+    Ok(())
 }
 
 fn hooks(dir: &Path, wire: bool) -> io::Result<bool> {

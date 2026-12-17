@@ -172,10 +172,33 @@ impl SettingsPage {
                 ),
         );
         if let Some(pending) = &self.workspace_confirm {
+            let lines = super::workspace_confirm_display_lines(pending);
+            let mut details = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .font_family(layout::FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(colors::TEXT_2.to_hsla());
+            if let Some(matched) = lines.matches_workspace {
+                details = details.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_color(colors::TEXT.to_hsla())
+                        .child(matched),
+                );
+            }
+            details = details
+                .child(div().w_full().min_w_0().child(lines.path))
+                .child(div().w_full().min_w_0().child(lines.common_dir));
             view = view.child(
                 div()
                     .id("workspace-confirm-card")
                     .w_full()
+                    .min_w_0()
                     .p(px(12.0))
                     .rounded(px(11.0))
                     .border_1()
@@ -197,17 +220,7 @@ impl SettingsPage {
                             .text_color(colors::TEXT_3.to_hsla())
                             .child("This checkout belongs to another repository. Add it only if you chose this path."),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .font_family(layout::FONT_MONO)
-                            .text_size(px(11.0))
-                            .text_color(colors::TEXT_2.to_hsla())
-                            .child(format!("Path: {}", pending.path))
-                            .child(format!("Common dir: {}", pending.common_dir)),
-                    )
+                    .child(details)
                     .child(
                         div()
                             .flex()

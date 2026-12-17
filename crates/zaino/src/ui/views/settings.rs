@@ -22,6 +22,41 @@ struct PendingWorkspaceConfirm {
     common_dir: String,
     git_dir: String,
     reason: String,
+    matches_workspace: Option<zaino_protocol::MatchingWorkspaceRef>,
+}
+
+struct WorkspaceConfirmDisplayLines {
+    matches_workspace: Option<String>,
+    path: String,
+    common_dir: String,
+}
+
+fn workspace_confirm_display_lines(
+    pending: &PendingWorkspaceConfirm,
+) -> WorkspaceConfirmDisplayLines {
+    let matches_workspace = pending.matches_workspace.as_ref().map(|mw| {
+        let name = std::path::Path::new(&mw.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&mw.id);
+        format!(
+            "Belongs to Workspace {} ({})",
+            zaino_protocol::escape_terminal_text(name),
+            zaino_protocol::escape_terminal_text(&mw.path)
+        )
+    });
+    WorkspaceConfirmDisplayLines {
+        matches_workspace,
+        path: format!(
+            "Path: {}",
+            zaino_protocol::escape_terminal_text(&pending.path)
+        ),
+        common_dir: format!(
+            "Common dir: {}",
+            zaino_protocol::escape_terminal_text(&pending.common_dir)
+        ),
+    }
 }
 
 enum RtkView {
@@ -835,12 +870,14 @@ fn workspace_add_confirmation(
             git_dir,
             path,
             reason,
+            matches_workspace,
         } => Some(PendingWorkspaceConfirm {
             daemon: daemon.clone(),
             path,
             common_dir,
             git_dir,
             reason,
+            matches_workspace,
         }),
     }
 }
@@ -1314,6 +1351,7 @@ mod tests {
                 git_dir: "/tmp/repo-old/.git/worktrees/wt-old".to_owned(),
                 path: "/tmp/wt-old".to_owned(),
                 reason: "confirm".to_owned(),
+                matches_workspace: None,
             })
             .ok(),
         };
@@ -1341,5 +1379,64 @@ mod tests {
         rt.block_on(tokio::task::yield_now());
         view.run_until_parked();
         page.read_with(view, |page, _| assert!(page.workspace_confirm.is_none()));
+    }
+
+    #[gpui::test]
+    fn workspace_add_confirmation_card_shows_matching_workspace_and_escapes_controls(
+        app: &mut TestAppContext,
+    ) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let client = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let crafted_path = "/tmp/wt-\u{202e}evil\nline";
+        let crafted_common = "/tmp/repo-\u{202e}b\n/.git";
+        client.require_workspace_confirmation_with_match(
+            crafted_path,
+            crafted_common,
+            "/tmp/repo-b/.git/worktrees/wt",
+            zaino_protocol::MatchingWorkspaceRef {
+                id: "ws-1".to_owned(),
+                path: "/tmp/repo-\u{202e}b\n".to_owned(),
+            },
+        );
+
+        let (page, view) = app.add_window_view(|_, cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.connect(client.clone(), cx);
+            page
+        });
+
+        page.update(view, |page, cx| {
+            page.set_text(SettingsField::WorkspacePath, crafted_path.to_owned(), cx);
+            page.add_workspace(cx);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            if page.read_with(view, |page, _| page.workspace_confirm.is_some()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "confirmation card did not appear"
+            );
+        }
+
+        page.read_with(view, |page, _| {
+            let confirm = page.workspace_confirm.as_ref().expect("confirmation");
+            let lines = workspace_confirm_display_lines(confirm);
+            assert_eq!(
+                lines.matches_workspace.as_deref(),
+                Some("Belongs to Workspace repo-\\u{202e}b\\n (/tmp/repo-\\u{202e}b\\n)")
+            );
+            assert_eq!(lines.path, "Path: /tmp/wt-\\u{202e}evil\\nline");
+            assert_eq!(lines.common_dir, "Common dir: /tmp/repo-\\u{202e}b\\n/.git");
+        });
     }
 }

@@ -71,6 +71,13 @@ impl<T> ControlledResponses<T> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct MockWorkspaceConfirmation {
+    common_dir: String,
+    git_dir: String,
+    matches_workspace: Option<zaino_protocol::MatchingWorkspaceRef>,
+}
+
 /// Deterministic in-memory mock implementing [`DaemonClient`].
 #[derive(Debug)]
 pub struct MockDaemonClient {
@@ -109,7 +116,7 @@ pub struct MockDaemonClient {
     sync_status_calls: AtomicUsize,
     workspaces: Mutex<Vec<WorkspaceDto>>,
     workspace_add_calls: Mutex<Vec<WorkspaceAddParams>>,
-    workspace_confirmations: Mutex<HashMap<String, (String, String)>>,
+    workspace_confirmations: Mutex<HashMap<String, MockWorkspaceConfirmation>>,
     workspace_add_responses: ControlledResponses<WorkspaceAddResult>,
     diff: Mutex<Option<zaino_protocol::FileDiff>>,
     pub(crate) install_calls: AtomicUsize,
@@ -726,7 +733,36 @@ impl MockDaemonClient {
         self.workspace_confirmations
             .lock()
             .expect("mock lock")
-            .insert(path.into(), (common_dir.into(), git_dir.into()));
+            .insert(
+                path.into(),
+                MockWorkspaceConfirmation {
+                    common_dir: common_dir.into(),
+                    git_dir: git_dir.into(),
+                    matches_workspace: None,
+                },
+            );
+    }
+
+    /// Configures `path` to require linked-worktree confirmation with a matching registered Workspace.
+    #[cfg(test)]
+    pub fn require_workspace_confirmation_with_match(
+        &self,
+        path: impl Into<String>,
+        common_dir: impl Into<String>,
+        git_dir: impl Into<String>,
+        matches_workspace: zaino_protocol::MatchingWorkspaceRef,
+    ) {
+        self.workspace_confirmations
+            .lock()
+            .expect("mock lock")
+            .insert(
+                path.into(),
+                MockWorkspaceConfirmation {
+                    common_dir: common_dir.into(),
+                    git_dir: git_dir.into(),
+                    matches_workspace: Some(matches_workspace),
+                },
+            );
     }
 
     /// Holds the next `workspace.add` response until the returned sender resolves.
@@ -1179,16 +1215,17 @@ impl DaemonClient for MockDaemonClient {
                 })?
                 .get(&params.path)
                 .cloned();
-            if let Some((common_dir, git_dir)) = confirmation
-                && params.confirmed_common_dir.as_deref() != Some(common_dir.as_str())
+            if let Some(confirm) = confirmation
+                && params.confirmed_common_dir.as_deref() != Some(confirm.common_dir.as_str())
             {
                 let reason = "This checkout is a linked worktree of another repository. Confirm its Git common directory to add it.".to_owned();
                 let data =
                     serde_json::to_value(zaino_protocol::WorkspaceAddErrorData::ConfirmCommonDir {
-                        common_dir,
-                        git_dir,
+                        common_dir: confirm.common_dir,
+                        git_dir: confirm.git_dir,
                         path: params.path,
                         reason: reason.clone(),
+                        matches_workspace: confirm.matches_workspace,
                     })
                     .ok();
                 return Err(DaemonClientError::Rpc {

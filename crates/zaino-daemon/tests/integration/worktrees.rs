@@ -894,6 +894,14 @@ async fn add_accepts_plain_repo_linked_worktree_submodule_and_separate_git_dir()
             separate_work.to_str().context("separate_work path")?,
         ],
     )?;
+    git(
+        &separate_git,
+        &[
+            "config",
+            "core.worktree",
+            separate_work.to_str().context("separate_work path")?,
+        ],
+    )?;
 
     let mut ws = harness.connect().await?;
     initialize_v3(&mut ws, 1).await?;
@@ -949,6 +957,22 @@ async fn add_accepts_plain_repo_linked_worktree_submodule_and_separate_git_dir()
     )
     .await?;
     assert!(separate_resp["error"].is_null(), "{separate_resp}");
+    let separate_id = separate_resp["result"]["workspace"]["id"]
+        .as_str()
+        .context("separate workspace id")?
+        .to_owned();
+
+    let separate_readd = send_rpc(
+        &mut ws,
+        7,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": separate_work})),
+    )
+    .await?;
+    assert_eq!(
+        separate_readd["result"]["workspace"]["id"], separate_id,
+        "{separate_readd}"
+    );
 
     harness.handle.shutdown().await;
     Ok(())
@@ -1109,6 +1133,232 @@ async fn add_refuses_tampered_commondir_fake_admin_dir_and_symlink() -> anyhow::
             "expected symlinked .git to be refused: {resp}"
         );
     }
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_refuses_separate_git_dir_without_core_worktree_and_foreign_git_file_targets()
+-> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let commit_args = [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "init",
+    ];
+
+    // 1. Separate-git-dir B without core.worktree, and checkout A pointing at B.gitdir.
+    let store_b = harness.tmp.path().join("store/B.gitdir");
+    std::fs::create_dir_all(store_b.parent().context("store parent")?)?;
+    let repo_b = harness.tmp.path().join("B");
+    git(
+        harness.tmp.path(),
+        &[
+            "init",
+            "--separate-git-dir",
+            store_b.to_str().context("store_b path")?,
+            repo_b.to_str().context("repo_b path")?,
+        ],
+    )?;
+
+    let repo_a = harness.tmp.path().join("A");
+    std::fs::create_dir_all(&repo_a)?;
+    std::fs::write(
+        repo_a.join(".git"),
+        format!("gitdir: {}\n", store_b.display()),
+    )?;
+
+    // 2. Include-supplied core.worktree must not satisfy --no-includes.
+    let include_git = harness.tmp.path().join("store/included.gitdir");
+    let include_work = harness.tmp.path().join("included-work");
+    git(
+        harness.tmp.path(),
+        &[
+            "init",
+            "--separate-git-dir",
+            include_git.to_str().context("include_git path")?,
+            include_work.to_str().context("include_work path")?,
+        ],
+    )?;
+    let inc_file = harness.tmp.path().join("store/inc.gitconfig");
+    std::fs::write(
+        &inc_file,
+        format!("[core]\n\tworktree = {}\n", include_work.display()),
+    )?;
+    git(
+        &include_git,
+        &[
+            "config",
+            "include.path",
+            inc_file.to_str().context("inc_file path")?,
+        ],
+    )?;
+
+    // 3. Checkout pointing at a registered submodule's modules dir from another checkout.
+    let sub_origin = harness.tmp.path().join("sub-origin");
+    init_git_repo(&sub_origin)?;
+    git(&sub_origin, &commit_args)?;
+    let super_repo = harness.tmp.path().join("super");
+    init_git_repo(&super_repo)?;
+    git(&super_repo, &commit_args)?;
+    git(
+        &super_repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_origin.to_str().context("sub_origin path")?,
+            "libs/sub",
+        ],
+    )?;
+    let sub_hijack = harness.tmp.path().join("sub-hijack");
+    std::fs::create_dir_all(&sub_hijack)?;
+    std::fs::write(
+        sub_hijack.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            super_repo.join(".git/modules/libs/sub").display()
+        ),
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let b_resp = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_b})),
+    )
+    .await?;
+    let b_msg = b_resp["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        b_resp["error"].is_object()
+            && b_msg.contains("core.worktree")
+            && b_msg.contains("git --git-dir="),
+        "expected actionable core.worktree refusal for separate-git-dir repo: {b_resp}"
+    );
+
+    for (next_id, path) in (3..).zip([&repo_a, &include_work, &sub_hijack]) {
+        let resp = send_rpc(
+            &mut ws,
+            next_id,
+            METHOD_WORKSPACE_ADD,
+            Some(json!({"path": path})),
+        )
+        .await?;
+        assert!(
+            resp["error"].is_object(),
+            "expected foreign/unpinned gitdir target at {} to be refused: {resp}",
+            path.display()
+        );
+    }
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn add_refuses_symlinked_worktree_backref_and_accepts_symlinked_parent_of_real_worktree()
+-> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo_b = harness.tmp.path().join("repo-b");
+    init_git_repo(&repo_b)?;
+    git(
+        &repo_b,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    // 1. Stale worktree admin entry whose recorded path is replaced by a symlink to A.
+    let wt_stale = harness.tmp.path().join("wt-stale");
+    git(
+        &repo_b,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "stale-wt",
+            "--",
+            wt_stale.to_str().context("wt_stale path")?,
+            "HEAD",
+        ],
+    )?;
+    std::fs::remove_dir_all(&wt_stale)?;
+
+    let repo_a = harness.tmp.path().join("repo-a");
+    std::fs::create_dir_all(&repo_a)?;
+    std::os::unix::fs::symlink(&repo_a, &wt_stale)?;
+    std::fs::write(
+        repo_a.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            repo_b.join(".git/worktrees/wt-stale").display()
+        ),
+    )?;
+
+    // 2. Real linked worktree added via a symlinked parent path.
+    let real_parent = harness.tmp.path().join("real-parent");
+    std::fs::create_dir_all(&real_parent)?;
+    let real_wt = real_parent.join("wt-real");
+    git(
+        &repo_b,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "real-wt",
+            "--",
+            real_wt.to_str().context("real_wt path")?,
+            "HEAD",
+        ],
+    )?;
+    let symlink_parent = harness.tmp.path().join("symlink-parent");
+    std::os::unix::fs::symlink(&real_parent, &symlink_parent)?;
+    let symlinked_wt_path = symlink_parent.join("wt-real");
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let takeover_resp = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_a})),
+    )
+    .await?;
+    assert!(
+        takeover_resp["error"].is_object(),
+        "expected symlinked worktree back-reference takeover to be refused: {takeover_resp}"
+    );
+
+    let legit_resp = send_rpc(
+        &mut ws,
+        3,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": symlinked_wt_path})),
+    )
+    .await?;
+    assert!(
+        legit_resp["error"].is_null(),
+        "expected real linked worktree accessed via symlinked parent to be accepted: {legit_resp}"
+    );
 
     harness.handle.shutdown().await;
     Ok(())

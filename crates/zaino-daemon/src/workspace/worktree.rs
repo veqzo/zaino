@@ -155,12 +155,13 @@ impl WorkspaceManager {
                             );
                         }
                     } else {
-                        // Drop the temporary checkout before pruning so Git removes the stale admin entry.
+                        // Drop the temporary checkout before removing only this call's admin entry.
                         drop(slot);
-                        if let Err(cleanup) =
-                            git_mutating(programs, &common, &["worktree", "prune"])
-                        {
-                            tracing::debug!(?cleanup, "could not prune mismatched worktree");
+                        if let Err(cleanup) = remove_worktree_admin_entry(&common, &path) {
+                            tracing::debug!(
+                                ?cleanup,
+                                "could not remove mismatched worktree admin entry"
+                            );
                         }
                     }
                     if start_point.is_some()
@@ -359,9 +360,9 @@ pub(super) fn verify_and_resolve_common_dir(
         } else {
             gitdir.join(backref)
         };
-        let resolved_canonical = dunce::canonicalize(&resolved).ok();
+        let resolved_without_symlinks = normalize_backref_without_symlinks(&resolved);
         ensure!(
-            resolved_canonical.as_ref() == Some(&dot_git),
+            resolved_without_symlinks.as_ref() == Some(&dot_git),
             "Linked worktree back-reference does not match this checkout; run git worktree repair if the worktree was moved."
         );
         return Ok(common);
@@ -386,20 +387,26 @@ pub(super) fn verify_and_resolve_common_dir(
         "Git worktree root does not match the workspace directory."
     );
 
-    if let Some(configured_worktree) = read_core_worktree(programs, repo_dir, &gitdir)? {
-        let resolved = if configured_worktree.is_absolute() {
-            configured_worktree
-        } else {
-            gitdir.join(configured_worktree)
-        };
-        let resolved_canonical = dunce::canonicalize(&resolved).map_err(|_| {
-            anyhow::anyhow!("Configured core.worktree does not resolve to the workspace directory.")
+    let configured_worktree =
+        read_core_worktree(programs, repo_dir, &gitdir)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Separate Git directory requires core.worktree in its config; run `git --git-dir={} config core.worktree {}`.",
+                gitdir.display(),
+                repo_dir.display(),
+            )
         })?;
-        ensure!(
-            resolved_canonical == repo_dir,
-            "Configured core.worktree does not match the workspace directory."
-        );
-    }
+    let resolved = if configured_worktree.is_absolute() {
+        configured_worktree
+    } else {
+        gitdir.join(configured_worktree)
+    };
+    let resolved_canonical = dunce::canonicalize(&resolved).map_err(|_| {
+        anyhow::anyhow!("Configured core.worktree does not resolve to the workspace directory.")
+    })?;
+    ensure!(
+        resolved_canonical == repo_dir,
+        "Configured core.worktree does not match the workspace directory."
+    );
 
     Ok(common)
 }
@@ -418,6 +425,90 @@ fn show_toplevel(programs: &ProgramTable, cwd: &Path) -> Result<PathBuf> {
     let output = git(programs, cwd, &["rev-parse", "--show-toplevel"])?;
     let value = output.stdout_lossy();
     dunce::canonicalize(value.trim_end_matches(['\r', '\n'])).context("resolve Git worktree root")
+}
+
+fn normalize_lexical_no_parent(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            std::path::Component::RootDir => normalized.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => return None,
+            std::path::Component::Normal(part) => normalized.push(part),
+        }
+    }
+    Some(normalized)
+}
+
+fn normalize_backref_without_symlinks(path: &Path) -> Option<PathBuf> {
+    let normalized = normalize_lexical_no_parent(path)?;
+    let mut prefix = PathBuf::new();
+    for component in normalized.components() {
+        match component {
+            std::path::Component::Prefix(p) => prefix.push(p.as_os_str()),
+            std::path::Component::RootDir => prefix.push(component.as_os_str()),
+            std::path::Component::Normal(part) => {
+                prefix.push(part);
+                match fs::symlink_metadata(&prefix) {
+                    Ok(meta) if meta.file_type().is_symlink() => return None,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+            }
+            std::path::Component::CurDir | std::path::Component::ParentDir => return None,
+        }
+    }
+    Some(normalized)
+}
+
+fn remove_worktree_admin_entry(common: &Path, checkout_path: &Path) -> Result<()> {
+    let worktrees_dir = common.join("worktrees");
+    if !worktrees_dir.is_dir() {
+        return Ok(());
+    }
+    let canonical_worktrees = dunce::canonicalize(&worktrees_dir)
+        .context("canonicalize Git worktrees admin directory")?;
+    let expected_gitdir = checkout_path.join(".git");
+    for entry in fs::read_dir(&worktrees_dir).context("read Git worktrees admin directory")? {
+        let entry = entry?;
+        let entry_path = entry.path();
+        if !fs::symlink_metadata(&entry_path)?.is_dir() {
+            continue;
+        }
+        let gitdir_file = entry_path.join("gitdir");
+        let Ok(gitdir_meta) = fs::symlink_metadata(&gitdir_file) else {
+            continue;
+        };
+        if !gitdir_meta.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&gitdir_file) else {
+            continue;
+        };
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        let recorded = Path::new(trimmed);
+        let resolved = if recorded.is_absolute() {
+            recorded.to_path_buf()
+        } else {
+            entry_path.join(recorded)
+        };
+        if normalize_lexical_no_parent(&resolved).as_ref() == Some(&expected_gitdir) {
+            let canonical_entry =
+                dunce::canonicalize(&entry_path).context("canonicalize worktree admin entry")?;
+            ensure!(
+                canonical_entry.parent() == Some(canonical_worktrees.as_path()),
+                "worktree admin entry is not a direct child of worktrees directory"
+            );
+            fs::remove_dir_all(&canonical_entry).context("remove worktree admin entry")?;
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn has_commondir_file(dir: &Path) -> Result<bool> {
@@ -440,7 +531,14 @@ fn read_core_worktree(
     let output = run_workspace_git_raw(
         programs,
         Some(repo_dir),
-        ["config", "--file", config_str, "--get", "core.worktree"],
+        [
+            "config",
+            "--file",
+            config_str,
+            "--no-includes",
+            "--get",
+            "core.worktree",
+        ],
         WORKSPACE_GIT_TIMEOUT,
         WorkspaceGitAccess::ReadOnly,
     )?;
@@ -610,6 +708,58 @@ mod tests {
             &cancel,
         )?;
         assert_eq!(retried.branch.as_deref(), Some("raced-branch"));
+        Ok(())
+    }
+
+    #[test]
+    fn create_worktree_mismatch_cleanup_preserves_unrelated_stale_admin_entry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let programs = ProgramTable::default();
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        init_repo(&programs, &repo_a)?;
+        init_repo(&programs, &repo_b)?;
+
+        let stale_admin = repo_a.join(".git/worktrees/stale-unmounted");
+        fs::create_dir_all(&stale_admin)?;
+        fs::write(
+            stale_admin.join("gitdir"),
+            "/nonexistent/unmounted-drive/wt/.git\n",
+        )?;
+        fs::write(stale_admin.join("HEAD"), "ref: refs/heads/main\n")?;
+
+        let manager = WorkspaceManager::load_or_new(tmp.path())?;
+        let ws_a = manager.add(&programs, repo_a.to_str().context("repo_a utf8")?)?;
+
+        let repo_b_git = repo_b.join(".git");
+        POST_WORKTREE_ADD_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |checkout_path: &Path| {
+                fs::write(
+                    checkout_path.join(".git"),
+                    format!("gitdir: {}\n", repo_b_git.display()),
+                )
+                .expect("swap .git file");
+            }));
+        });
+
+        let wt_root = tmp.path().join("worktrees");
+        let cancel = CancellationToken::new();
+        let err = manager
+            .create_worktree(&wt_root, &programs, &ws_a.id, "raced-branch", true, &cancel)
+            .expect_err("post-add common_dir mismatch must fail");
+        assert!(
+            err.to_string().contains("Workspace repository changed"),
+            "{err:#}"
+        );
+
+        assert!(
+            stale_admin.exists(),
+            "unrelated stale admin entry must survive mismatch cleanup"
+        );
+        let entries: Vec<_> = fs::read_dir(repo_a.join(".git/worktrees"))?
+            .map(|entry| entry.map(|item| item.file_name()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(entries, vec![OsStr::new("stale-unmounted")]);
         Ok(())
     }
 

@@ -175,6 +175,7 @@ impl SettingsPage {
         let target = client.clone();
         self.cancel_rtk_status();
         let task = self.rt.spawn(async move { target.rtk(action).await });
+        let request = task.id();
         if action == RtkAction::Status {
             self.rtk_status = Some(task.abort_handle());
         }
@@ -191,6 +192,15 @@ impl SettingsPage {
                     .client
                     .as_ref()
                     .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
+                    return;
+                }
+                // A finished task can still have a queued GPUI callback after abort.
+                if action == RtkAction::Status
+                    && page
+                        .rtk_status
+                        .as_ref()
+                        .is_none_or(|active| active.id() != request)
                 {
                     return;
                 }
@@ -573,6 +583,38 @@ mod tests {
 
     use super::*;
     use crate::model::settings::CLIENT_SETTINGS_FILE;
+
+    #[gpui::test]
+    fn completed_status_cannot_replace_pending_install(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime"),
+        );
+        let page = app.new(|cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.client = Some(Arc::new(crate::daemon_client::MockDaemonClient::new()));
+            page.run_rtk(RtkAction::Status, cx);
+            page
+        });
+        rt.block_on(tokio::task::yield_now());
+        page.update(app, |page, cx| {
+            assert!(
+                page.rtk_status
+                    .as_ref()
+                    .is_some_and(tokio::task::AbortHandle::is_finished)
+            );
+            page.request_rtk_install(cx);
+            page.confirm_rtk_install(cx);
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(matches!(
+                page.read(cx).rtk,
+                RtkView::Pending("Installing RTK…")
+            ));
+        });
+    }
 
     #[gpui::test]
     async fn rtk_install_requires_confirmation(app: &mut TestAppContext) {

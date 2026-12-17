@@ -110,7 +110,7 @@ pub enum DaemonClientError {
     #[error("Daemon authentication failed: missing or invalid proof")]
     InvalidDaemonProof,
     /// The Daemon returned an unsupported protocol version.
-    #[error("incompatible Daemon protocol version: received {received}, expected {expected}")]
+    #[error("incompatible protocol versions: Client {expected}, Daemon {received}")]
     IncompatibleProtocolVersion {
         /// Protocol version in the Daemon response.
         received: u32,

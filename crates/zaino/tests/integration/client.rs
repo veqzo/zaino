@@ -372,6 +372,104 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = TempDir::new()?;
+    let daemon = resolve_or_build_daemon_bin()?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, allocate_free_loopback_port()?));
+    let store = tmp.path().join("store");
+    let data = tmp.path().join("data");
+    let env = vec![
+        ("ZAINO_HOME".to_owned(), tmp.path().display().to_string()),
+        ("ZAINO_DATA_DIR".to_owned(), data.display().to_string()),
+        ("ZAINO_STORE_DIR".to_owned(), store.display().to_string()),
+        (
+            "ZAINO_CONFIG_DIR".to_owned(),
+            tmp.path().join("config").display().to_string(),
+        ),
+    ];
+    let init = Command::new(&daemon)
+        .args(["init", "--machine", "remote"])
+        .envs(env.clone())
+        .output()?;
+    anyhow::ensure!(init.status.success(), "init failed");
+    let live = connect_or_launch(&DaemonLaunchConfig {
+        bind_addr: addr,
+        data_dir: data,
+        daemon_bin: Some(daemon.clone()),
+        startup_timeout: Duration::from_secs(10),
+        env_overrides: env.clone(),
+    })
+    .await?;
+    let fake = tmp.path().join("ssh");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = user@remote ] && [ "$2" = zaino-daemon ] && [ "$3" = bridge ] || exit 1
+echo $$ > "$PID_FILE"
+exec "$DAEMON" bridge
+"#,
+    )?;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+    let pid_path = tmp.path().join("pid");
+    for attempt in 0..2 {
+        let mut ssh = tokio::process::Command::new(&fake);
+        ssh.envs(env.clone())
+            .env("DAEMON", &daemon)
+            .env("ZAINO_BIND", addr.to_string())
+            .env("PID_FILE", &pid_path);
+        let (client, init) = WsDaemonClient::connect_ssh(ssh, "user@remote").await?;
+        assert_eq!(init.machine.as_deref(), Some("remote"));
+        let mut events = client.subscribe_notifications();
+        std::fs::create_dir_all(store.join("rules"))?;
+        std::fs::write(store.join(format!("rules/remote-{attempt}.md")), "# Remote")?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(events.recv().await?, DaemonNotification::ConfigChanged(_)) {}
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let pid = nix::unistd::Pid::from_raw(std::fs::read_to_string(&pid_path)?.trim().parse()?);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while nix::sys::signal::kill(pid, None).is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            live.client.daemon_status().await?.machine.as_deref(),
+            Some("remote")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssh_bridge_rejects_options_before_spawning() {
+    for destination in ["", "-oProxyCommand=bad", "a b", "a\nb", "host;bad"] {
+        let err =
+            WsDaemonClient::connect_ssh(tokio::process::Command::new("missing-ssh"), destination)
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("invalid SSH destination"));
+    }
+}
+
+#[test]
+fn ssh_bridge_version_error_identifies_both_peers() {
+    let message = DaemonClientError::IncompatibleProtocolVersion {
+        received: 12,
+        expected: 11,
+    }
+    .to_string();
+    assert!(
+        message.contains("Client 11") && message.contains("Daemon 12"),
+        "{message}"
+    );
+}
+
 fn allocate_free_loopback_port() -> anyhow::Result<u16> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     Ok(listener.local_addr()?.port())

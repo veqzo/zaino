@@ -12,7 +12,14 @@ use gpui::{
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
-use crate::daemon_client::DaemonClient;
+use crate::daemon_client::{DaemonClient, RtkAction};
+
+enum RtkView {
+    Pending(&'static str),
+    Ready(zaino_protocol::RtkStatus),
+    Confirm,
+    Failed(String),
+}
 use crate::editor;
 use crate::model::{
     ClientSaveQueue, ClientSettings, EditorPreset, SaveFinish, SaveStart, SettingsField,
@@ -90,7 +97,15 @@ pub(crate) struct SettingsPage {
     settings_path: Option<PathBuf>,
     client_settings_writable: bool,
     busy: bool,
+    rtk: RtkView,
+    rtk_status: Option<tokio::task::AbortHandle>,
     save_queue: ClientSaveQueue,
+}
+
+impl Drop for SettingsPage {
+    fn drop(&mut self) {
+        self.cancel_rtk_status();
+    }
 }
 
 impl SettingsPage {
@@ -112,6 +127,12 @@ impl SettingsPage {
             .set_client_settings(local.model.client_settings().clone());
     }
 
+    pub(crate) fn cancel_rtk_status(&mut self) {
+        if let Some(task) = self.rtk_status.take() {
+            task.abort();
+        }
+    }
+
     /// Creates the Settings page and loads per-device Client settings off the UI thread.
     pub fn new(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut page = Self::build(rt, settings_path, cx);
@@ -130,6 +151,8 @@ impl SettingsPage {
             settings_path,
             client_settings_writable: false,
             busy: false,
+            rtk: RtkView::Pending("Disconnected"),
+            rtk_status: None,
             save_queue: ClientSaveQueue::default(),
         }
     }
@@ -147,12 +170,77 @@ impl SettingsPage {
     /// Connects the page to the Daemon and loads its values.
     pub fn connect(&mut self, client: Arc<dyn DaemonClient>, cx: &mut Context<Self>) {
         self.client = Some(client);
+        self.run_rtk(RtkAction::Status, cx);
         self.reload(cx);
     }
 
     /// Applies a `sync.status` payload to the read-only branch row.
     pub fn apply_sync_status(&mut self, status: zaino_protocol::SyncStatusResult) {
         self.model.apply_sync_status(status);
+    }
+
+    fn request_rtk_install(&mut self, cx: &mut Context<Self>) {
+        self.rtk = RtkView::Confirm;
+        cx.notify();
+    }
+
+    fn confirm_rtk_install(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.rtk, RtkView::Confirm) {
+            self.run_rtk(RtkAction::InstallConfirmed, cx);
+        }
+    }
+
+    fn run_rtk(&mut self, action: RtkAction, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.rtk = RtkView::Pending(match action {
+            RtkAction::Status => "Checking RTK…",
+            RtkAction::InstallConfirmed => "Installing RTK…",
+            RtkAction::Wire => "Adding Store hooks…",
+        });
+        cx.notify();
+        let target = client.clone();
+        self.cancel_rtk_status();
+        let task = self.rt.spawn(async move { target.rtk(action).await });
+        let request = task.id();
+        if action == RtkAction::Status {
+            self.rtk_status = Some(task.abort_handle());
+        }
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            if result
+                .as_ref()
+                .is_err_and(tokio::task::JoinError::is_cancelled)
+            {
+                return;
+            }
+            drop(this.update(cx, |page, cx| {
+                if !page
+                    .client
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
+                    return;
+                }
+                // A finished task can still have a queued GPUI callback after abort.
+                if action == RtkAction::Status
+                    && page
+                        .rtk_status
+                        .as_ref()
+                        .is_none_or(|active| active.id() != request)
+                {
+                    return;
+                }
+                page.rtk = match result {
+                    Ok(Ok(status)) => RtkView::Ready(status),
+                    Ok(Err(err)) => RtkView::Failed(err.to_string()),
+                    Err(err) => RtkView::Failed(err.to_string()),
+                };
+                cx.notify();
+            }));
+        })
+        .detach();
     }
 
     fn load_client_settings(&mut self, cx: &mut Context<Self>) {
@@ -600,6 +688,72 @@ mod tests {
     }
 
     #[gpui::test]
+    fn completed_status_cannot_replace_pending_install(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime"),
+        );
+        let page = app.new(|cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.client = Some(Arc::new(crate::daemon_client::MockDaemonClient::new()));
+            page.run_rtk(RtkAction::Status, cx);
+            page
+        });
+        rt.block_on(tokio::task::yield_now());
+        page.update(app, |page, cx| {
+            assert!(
+                page.rtk_status
+                    .as_ref()
+                    .is_some_and(tokio::task::AbortHandle::is_finished)
+            );
+            page.request_rtk_install(cx);
+            page.confirm_rtk_install(cx);
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(matches!(
+                page.read(cx).rtk,
+                RtkView::Pending("Installing RTK…")
+            ));
+        });
+    }
+
+    #[gpui::test]
+    async fn rtk_install_requires_confirmation(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime"),
+        );
+        let mock = Arc::new(crate::daemon_client::MockDaemonClient::new());
+        let missing = mock.rtk(RtkAction::Status).await.expect("status");
+        let page = app.new(|cx| {
+            let mut page = SettingsPage::new(rt.clone(), None, cx);
+            page.client = Some(mock.clone());
+            page.rtk = RtkView::Ready(missing);
+            page
+        });
+
+        let installs = || mock.install_calls.load(std::sync::atomic::Ordering::SeqCst);
+        page.update(app, SettingsPage::confirm_rtk_install);
+        rt.block_on(tokio::task::yield_now());
+        app.run_until_parked();
+        assert_eq!(installs(), 0);
+
+        page.update(app, SettingsPage::request_rtk_install);
+        rt.block_on(tokio::task::yield_now());
+        app.run_until_parked();
+        app.update(|cx| assert!(matches!(page.read(cx).rtk, RtkView::Confirm)));
+        assert_eq!(installs(), 0);
+
+        page.update(app, SettingsPage::confirm_rtk_install);
+        rt.block_on(tokio::task::yield_now());
+        app.run_until_parked();
+        assert_eq!(installs(), 1);
+    }
+
+    #[gpui::test]
     async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppContext) {
         tokio::task::yield_now().await;
         let rt = Arc::new(
@@ -621,6 +775,8 @@ mod tests {
                 settings_path: Some(path.clone()),
                 client_settings_writable: true,
                 busy: false,
+                rtk: RtkView::Pending("Disconnected"),
+                rtk_status: None,
                 save_queue: ClientSaveQueue::default(),
             })
         });
@@ -684,6 +840,8 @@ mod tests {
                 settings_path: None,
                 client_settings_writable: false,
                 busy: false,
+                rtk: RtkView::Pending("Disconnected"),
+                rtk_status: None,
                 save_queue: ClientSaveQueue::default(),
             }
         })

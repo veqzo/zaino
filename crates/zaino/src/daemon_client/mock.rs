@@ -109,12 +109,14 @@ pub struct MockDaemonClient {
     sync_status_calls: AtomicUsize,
     workspaces: Mutex<Vec<WorkspaceDto>>,
     diff: Mutex<Option<zaino_protocol::FileDiff>>,
+    pub(crate) install_calls: AtomicUsize,
     pub(crate) patch_calls: AtomicUsize,
     sessions: Mutex<Vec<SessionDto>>,
     session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
     lineups: Mutex<LineupListResult>,
     lineup_refusal: Mutex<Option<String>>,
     fail_usage: AtomicBool,
+    rtk: Mutex<zaino_protocol::RtkStatus>,
     usage: Mutex<UsageGetResult>,
     usage_after_refresh: Mutex<UsageGetResult>,
     sync_run_calls: AtomicUsize,
@@ -246,12 +248,18 @@ impl MockDaemonClient {
             restart_calls: AtomicUsize::new(0),
             workspaces: Mutex::new(Vec::new()),
             diff: Mutex::new(None),
+            install_calls: AtomicUsize::new(0),
             patch_calls: AtomicUsize::new(0),
             sessions: Mutex::new(Vec::new()),
             session_events: Mutex::new(Vec::new()),
             lineups: Mutex::new(LineupListResult::default()),
             lineup_refusal: Mutex::new(None),
             fail_usage: AtomicBool::new(false),
+            rtk: Mutex::new(zaino_protocol::RtkStatus {
+                other_tool: false,
+                version: None,
+                wired: false,
+            }),
             usage: Mutex::new(UsageGetResult::default()),
             usage_after_refresh: Mutex::new(UsageGetResult::default()),
             shutdown_calls: AtomicUsize::new(0),
@@ -1137,6 +1145,22 @@ impl DaemonClient for MockDaemonClient {
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     fn lineup_list(&self) -> ClientFuture<'_, LineupListResult> {
         Box::pin(async move { Ok(self.lineups.lock().expect("mock lock").clone()) })
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn rtk(&self, action: super::RtkAction) -> ClientFuture<'_, zaino_protocol::RtkStatus> {
+        Box::pin(async move {
+            let mut status = self.rtk.lock().expect("mock lock");
+            match action {
+                super::RtkAction::Status => {}
+                super::RtkAction::InstallConfirmed => {
+                    self.install_calls.fetch_add(1, Ordering::SeqCst);
+                    status.version = Some("rtk fixture".to_owned());
+                }
+                super::RtkAction::Wire => status.wired = true,
+            }
+            Ok(status.clone())
+        })
     }
 
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]

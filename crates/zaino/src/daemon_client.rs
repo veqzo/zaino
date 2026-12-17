@@ -26,6 +26,16 @@ use zaino_protocol::{
     SyncRunResult, SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams,
     WorkspaceAddResult, WorkspaceListResult,
 };
+/// Settings actions for the optional RTK executable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtkAction {
+    /// Read the version and Store state.
+    Status,
+    /// The user confirmed the install.
+    InstallConfirmed,
+    /// Add Store hooks.
+    Wire,
+}
 use zaino_protocol::{UsageGetResult, UsageRefreshParams};
 
 use zaino_protocol::{LineupActivateParams, LineupListResult};
@@ -250,6 +260,9 @@ pub trait DaemonClient: Send + Sync {
 
     /// Activates a Lineup on this Daemon.
     fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult>;
+
+    /// Probe, install or wire RTK on this Machine.
+    fn rtk(&self, action: RtkAction) -> ClientFuture<'_, zaino_protocol::RtkStatus>;
 
     /// Gets the Daemon's most recent account Usage observations.
     fn usage_get(&self) -> ClientFuture<'_, UsageGetResult>;

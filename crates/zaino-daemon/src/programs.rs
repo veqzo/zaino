@@ -17,12 +17,16 @@ use thiserror::Error;
 pub(crate) enum ExternalProgram {
     /// System `git` used by Store sync and Skill packages.
     Git,
+    Rtk,
+    RtkInstaller,
 }
 
 impl ExternalProgram {
     fn from_settings_key(key: &str) -> Option<Self> {
         match key {
             "git" => Some(Self::Git),
+            "rtk" => Some(Self::Rtk),
+            "rtk-installer" => Some(Self::RtkInstaller),
             _ => None,
         }
     }
@@ -61,6 +65,8 @@ impl ProgramSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProgramTable {
     git: ProgramSpec,
+    rtk: ProgramSpec,
+    rtk_installer: ProgramSpec,
     session: BTreeMap<String, ProgramSpec>,
     usage: BTreeMap<String, UsagePollSettings>,
 }
@@ -69,6 +75,22 @@ impl Default for ProgramTable {
     fn default() -> Self {
         Self {
             git: ProgramSpec::new("git", Vec::<OsString>::new()),
+            rtk: ProgramSpec::new("rtk", Vec::<OsString>::new()),
+            // https://github.com/rtk-ai/rtk/blob/master/docs/guide/getting-started/installation.md
+            rtk_installer: if cfg!(windows) {
+                // https://learn.microsoft.com/en-us/windows/package-manager/winget/install
+                ProgramSpec::new(
+                    "winget",
+                    [
+                        "install",
+                        "rtk-ai.rtk",
+                        "--accept-source-agreements",
+                        "--accept-package-agreements",
+                    ],
+                )
+            } else {
+                ProgramSpec::new("brew", ["install", "rtk-ai/tap/rtk"])
+            },
             session: BTreeMap::new(),
             usage: BTreeMap::new(),
         }
@@ -88,12 +110,16 @@ impl ProgramTable {
     pub(crate) fn get(&self, program: ExternalProgram) -> &ProgramSpec {
         match program {
             ExternalProgram::Git => &self.git,
+            ExternalProgram::Rtk => &self.rtk,
+            ExternalProgram::RtkInstaller => &self.rtk_installer,
         }
     }
 
     fn set(&mut self, program: ExternalProgram, spec: ProgramSpec) {
         match program {
             ExternalProgram::Git => self.git = spec,
+            ExternalProgram::Rtk => self.rtk = spec,
+            ExternalProgram::RtkInstaller => self.rtk_installer = spec,
         }
     }
 

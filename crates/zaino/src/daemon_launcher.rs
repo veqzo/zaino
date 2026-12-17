@@ -209,6 +209,14 @@ impl ManagedDaemonProcess {
             done.send(()).ok();
             return completion;
         }
+        // Only a multi-thread runtime can drive the client independently here.
+        // Dropping a current-thread runtime on this worker would cancel pending
+        // requests and wake their GPUI tasks off the owning thread.
+        let runtime = matches!(
+            runtime.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        )
+        .then_some(runtime);
         std::thread::spawn(move || {
             self.stop_gracefully(client);
             // The Drop path keeps the RPC transport alive for the shutdown request.

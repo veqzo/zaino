@@ -3,6 +3,7 @@
 mod config;
 mod lineup;
 mod packages;
+mod rtk;
 mod session;
 mod status;
 pub(super) mod workspace;
@@ -67,6 +68,7 @@ pub(crate) struct ServerState {
     pub(crate) env_role: Option<String>,
     pub(crate) notifications: broadcast::Sender<JsonRpcNotification>,
     pub(crate) shutdown: CancellationToken,
+    pub(crate) rtk_probes: Arc<tokio::sync::RwLock<()>>,
     pub(crate) mutation_lock: Arc<Mutex<()>>,
     pub(crate) workspace_jobs: Arc<workspace::WorkspaceJobs>,
     pub(crate) workspaces: Arc<WorkspaceManager>,
@@ -159,6 +161,11 @@ pub(crate) async fn dispatch_request(
         },
         zaino_protocol::METHOD_USAGE_REFRESH => {
             handle_usage_refresh(state, req.params, &cancellation).await
+        }
+        zaino_protocol::METHOD_RTK_STATUS
+        | zaino_protocol::METHOD_RTK_INSTALL
+        | zaino_protocol::METHOD_RTK_WIRE => {
+            rtk::handle(state, &req.method, req.params, cancellation).await
         }
         METHOD_SESSION_CREATE => handle_session_create(state, req.params).await,
         METHOD_SESSION_LIST => handle_session_list(state, req.params).await,

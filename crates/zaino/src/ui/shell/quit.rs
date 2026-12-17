@@ -36,13 +36,18 @@ impl ZainoShell {
             shell.quitting = true;
             let mut peers = Vec::new();
             for peer in &shell.remotes {
-                let (connecting, save) = peer.update(cx, |peer, _| {
+                let (connecting, save) = peer.update(cx, |peer, cx| {
+                    peer.settings_page
+                        .update(cx, |page, _| page.cancel_rtk_status());
                     peer.quitting = true;
                     peer.workspace_shell.watch = None;
                     (peer.connecting.take(), peer.workspace_shell.save.take())
                 });
                 peers.push((peer.clone(), connecting, save));
             }
+            shell
+                .settings_page
+                .update(cx, |page, _| page.cancel_rtk_status());
             // A quit during startup must also collect the child the launcher is still starting.
             let connecting = shell.connecting.take();
             shell.workspace_shell.watch = None;

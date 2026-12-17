@@ -7,7 +7,11 @@ mod harness_kind;
 mod jsonrpc;
 mod lineup;
 mod methods;
+mod rtk;
 mod usage;
+pub use rtk::{
+    METHOD_RTK_INSTALL, METHOD_RTK_STATUS, METHOD_RTK_WIRE, RtkInstallParams, RtkStatus,
+};
 
 use serde::{Deserialize, Serialize};
 

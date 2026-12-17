@@ -261,6 +261,7 @@ pub(crate) async fn start_server_with_read_timeout(
         env_role: config.env_role.clone(),
         notifications: notif_tx.clone(),
         shutdown: config.shutdown.clone(),
+        rtk_probes: Arc::default(),
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         workspaces,
         sessions: Arc::clone(&sessions),

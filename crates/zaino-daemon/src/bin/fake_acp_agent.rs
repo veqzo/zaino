@@ -99,6 +99,59 @@ fn config_options(current: &str) -> Value {
 
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     record_launch()?;
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--broken-rtk")
+    {
+        use std::io::Write as _;
+        writeln!(std::io::stderr(), "private detail\nversion unavailable")?;
+        return Ok(ExitCode::from(7));
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--fake-rtk" || arg == "--path-rtk" || arg == "--namesake")
+    {
+        use std::io::Write as _;
+        if std::env::args_os()
+            .nth(2)
+            .is_some_and(|arg| arg == "--version")
+        {
+            writeln!(std::io::stdout(), "rtk 1.3.0")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--fake-rtk" || arg == "--path-rtk")
+            && std::env::args_os().nth(2).is_some_and(|arg| arg == "gain")
+            && std::env::args_os()
+                .nth(3)
+                .is_some_and(|arg| arg == "--help")
+        {
+            writeln!(
+                std::io::stdout(),
+                "Show token savings summary and history\nUsage: {} gain [OPTIONS]\n{}",
+                if std::env::args_os()
+                    .nth(1)
+                    .is_some_and(|arg| arg == "--path-rtk")
+                {
+                    r"C:\Program Files\rtk.exe"
+                } else {
+                    "rtk"
+                },
+                "x".repeat(8192)
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let Some(record) = std::env::args_os().nth(3) {
+            let hold = PathBuf::from(record).with_extension("hold");
+            let start = Instant::now();
+            while hold.exists() && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        writeln!(std::io::stderr(), "package unavailable")?;
+        return Ok(ExitCode::FAILURE);
+    }
 
     let args: Vec<_> = std::env::args_os().collect();
     if let Some(output) = args

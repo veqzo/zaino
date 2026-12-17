@@ -12,6 +12,7 @@ impl Render for SettingsPage {
             .flex_col()
             .gap(px(12.0))
             .child(self.render_daemon_card(cx))
+            .child(self.render_rtk_card(cx))
             .child(self.render_machine_card(window, cx))
             .child(self.render_sync_card(window, cx))
             .child(self.render_directories_card(window, cx))
@@ -134,6 +135,77 @@ impl SettingsPage {
                         .child("Restart"),
                 ),
         )
+    }
+
+    fn render_rtk_card(&self, cx: &mut Context<Self>) -> Div {
+        let button = |label: &'static str| {
+            div()
+                .id(label)
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(colors::BORDER.to_hsla())
+                .cursor_pointer()
+                .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                .keyboard_control()
+                .child(label)
+        };
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(13.))
+            .text_color(colors::TEXT_2.to_hsla());
+        let refresh = button("Refresh RTK")
+            .on_click(cx.listener(|page, _, _, cx| page.run_rtk(RtkAction::Status, cx)));
+        row = match &self.rtk {
+            RtkView::Pending(text) => row.child(*text),
+            RtkView::Failed(reason) => row
+                .child(
+                    div()
+                        .text_color(colors::DANGER.to_hsla())
+                        .child(reason.clone()),
+                )
+                .child(refresh),
+            RtkView::Confirm => {
+                row.child("Run the RTK installer on this Daemon?")
+                    .child(
+                        button("Confirm install").on_click(cx.listener(|page, _, _, cx| {
+                            page.confirm_rtk_install(cx);
+                        })),
+                    )
+                    .child(button("Cancel install").on_click(
+                        cx.listener(|page, _, _, cx| page.run_rtk(RtkAction::Status, cx)),
+                    ))
+            }
+            RtkView::Ready(status) if status.other_tool => row
+                .child("Other tool named rtk on the Daemon PATH")
+                .child(refresh),
+            RtkView::Ready(status) => match &status.version {
+                None => row
+                    .child("Missing")
+                    .child(
+                        button("Install RTK").on_click(cx.listener(|page, _, _, cx| {
+                            page.request_rtk_install(cx);
+                        })),
+                    )
+                    .child(refresh),
+                Some(version) => row
+                    .child(version.clone())
+                    .when_else(
+                        status.wired,
+                        |row| row.child("Store hooks added. Check Machine approvals before use."),
+                        |row| {
+                            row.child(button("Wire RTK").on_click(
+                                cx.listener(|page, _, _, cx| page.run_rtk(RtkAction::Wire, cx)),
+                            ))
+                        },
+                    )
+                    .child(refresh),
+            },
+        };
+        card("Rust Token Killer").child(row)
     }
 
     fn render_machine_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {

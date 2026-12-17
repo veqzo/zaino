@@ -22,6 +22,9 @@ use super::{GenerateError, read_optional_bytes};
 #[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Record {
+    // An MCP refusal may create this file before the first generate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awaiting_first_generate: bool,
     approved: BTreeSet<String>,
     pending: Vec<PendingApproval>,
 }
@@ -102,7 +105,7 @@ fn save(paths: &DaemonPaths, record: &Record) -> Result<(), GenerateError> {
 
 const WORKSPACE: &str = "workspace";
 
-/// Only config.approve can move this ID from pending to approved.
+/// Propose the exact command without initializing any native approvals.
 pub(crate) fn workspace_script(
     paths: &DaemonPaths,
     cwd: &str,
@@ -115,16 +118,10 @@ pub(crate) fn workspace_script(
             .as_bytes(),
     );
     let _lock = lock_record(paths)?;
-    let mut record = match load(paths)? {
-        Some(record) => record,
-        None => Record {
-            approved: read_native_commands(paths)?
-                .iter()
-                .map(|entry| entry.command().id())
-                .collect(),
-            pending: Vec::new(),
-        },
-    };
+    let mut record = load(paths)?.unwrap_or_else(|| Record {
+        awaiting_first_generate: true,
+        ..Record::default()
+    });
     if record.approved.contains(&id) {
         return Ok(true);
     }
@@ -184,17 +181,25 @@ pub(super) struct Approvals {
 
 impl Approvals {
     pub(super) fn has_pending(&self) -> bool {
-        !self.record.pending.is_empty()
+        self.record
+            .pending
+            .iter()
+            .any(|entry| entry.harness != WORKSPACE)
     }
 
     pub(super) fn open(paths: &DaemonPaths) -> Result<Self, GenerateError> {
         let lock = lock_record(paths)?;
         let original = load(paths)?;
         let native = read_native_commands(paths)?;
-        let approved = original.as_ref().map_or_else(
-            || native.iter().map(|entry| entry.command().id()).collect(),
-            |record| record.approved.clone(),
-        );
+        let mut approved = original
+            .as_ref()
+            .map_or_else(BTreeSet::new, |r| r.approved.clone());
+        if original
+            .as_ref()
+            .is_none_or(|record| record.awaiting_first_generate)
+        {
+            approved.extend(native.iter().map(|entry| entry.command().id()));
+        }
         let pending = original
             .iter()
             .flat_map(|r| &r.pending)
@@ -203,7 +208,11 @@ impl Approvals {
             .collect();
         Ok(Self {
             original,
-            record: Record { approved, pending },
+            record: Record {
+                approved,
+                pending,
+                awaiting_first_generate: false,
+            },
             native,
             _lock: lock,
         })
@@ -267,7 +276,13 @@ impl Approvals {
         if self.original.as_ref() != Some(&self.record) {
             save(paths, &self.record)?;
         }
-        Ok(self.record.pending.clone())
+        Ok(self
+            .record
+            .pending
+            .iter()
+            .filter(|p| p.harness != WORKSPACE)
+            .cloned()
+            .collect())
     }
 }
 

@@ -206,6 +206,11 @@ async fn check_runs_in_the_callers_workspace() -> anyhow::Result<()> {
     let error = refused(&server, "run_check", json!({"approved":true})).await?;
     assert!(error.contains("check") && error.contains("Client"));
     assert!(!repo.join("ran").exists());
+    let record: Value = serde_json::from_slice(&std::fs::read(
+        daemon.tmp.path().join("data/command-approvals.json"),
+    )?)?;
+    assert_eq!(record["awaiting_first_generate"], true);
+    assert_eq!(record["approved"], json!([]));
     approve(&mut ws, "check").await?;
     let result = call(&server, "run_check", json!({})).await?;
     assert_eq!(result["exit_code"], 0);

@@ -214,6 +214,14 @@ impl ManagedDaemonProcess {
         #[cfg(unix)]
         let parent_pipe = self.parent_pipe.take();
 
+        // Only a multi-thread runtime can drive the client independently here.
+        // Dropping a current-thread runtime on this worker would cancel pending
+        // requests and wake their GPUI tasks off the owning thread.
+        let runtime = matches!(
+            runtime.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        )
+        .then_some(runtime);
         std::thread::spawn(move || {
             let grace = match client {
                 Some(client) => try_graceful_shutdown(&client),

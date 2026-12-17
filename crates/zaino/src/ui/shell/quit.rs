@@ -50,10 +50,24 @@ impl ZainoShell {
                         process.stop_in_background(shell.client.take(), shell.tokio_rt.clone())
                     })
                 });
-                if let Ok(Some(completion)) = completion
-                    && completion.await.is_err()
-                {
-                    tracing::warn!("Daemon shutdown worker stopped unexpectedly");
+                if let Ok(Some(mut completion)) = completion {
+                    use tokio::sync::oneshot::error::TryRecvError;
+                    // Keep the GPUI wake on its scheduler during teardown. The
+                    // native shutdown thread can outlive the local executor.
+                    loop {
+                        match completion.try_recv() {
+                            Ok(()) => break,
+                            Err(TryRecvError::Closed) => {
+                                tracing::warn!("Daemon shutdown worker stopped unexpectedly");
+                                break;
+                            }
+                            Err(TryRecvError::Empty) => {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(10))
+                                    .await;
+                            }
+                        }
+                    }
                 }
                 if let Some(save) = workspace_save
                     && let Err(err) = save.await

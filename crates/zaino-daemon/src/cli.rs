@@ -790,13 +790,28 @@ fn short_commit(commit: &str) -> &str {
 fn escape_terminal_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for character in value.chars() {
-        if matches!(character, '\\' | '\'' | '"') {
-            out.push(character);
+        if character.is_control() || is_bidi_or_zero_width(character) {
+            out.extend(character.escape_default());
         } else {
-            out.extend(character.escape_debug());
+            out.push(character);
         }
     }
     out
+}
+
+fn is_bidi_or_zero_width(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
 }
 
 #[cfg(test)]
@@ -818,5 +833,10 @@ mod tests {
             r#"{"command":"echo 'ok'"}"#
         );
         assert_eq!(escape_terminal_text("alpha/leak.txt"), "alpha/leak.txt");
+        assert_eq!(
+            escape_terminal_text("caf\u{0065}\u{0301}"),
+            "caf\u{0065}\u{0301}"
+        );
+        assert_eq!(escape_terminal_text("\u{2600}\u{fe0f}"), "\u{2600}\u{fe0f}");
     }
 }

@@ -38,12 +38,15 @@ pub(super) async fn handle_workspace_add(
                 parsed.confirmed_common_dir.as_deref(),
             )
             .map_err(|err| match err {
-                crate::workspace::WorkspaceError::ConfirmCommonDir {
-                    common_dir,
-                    git_dir,
-                    path,
-                    reason,
-                } => JsonRpcError::workspace_confirm_common_dir(common_dir, git_dir, path, reason),
+                crate::workspace::WorkspaceError::ConfirmCommonDir(details) => {
+                    JsonRpcError::workspace_confirm_common_dir(
+                        details.common_dir,
+                        details.git_dir,
+                        details.path,
+                        details.reason,
+                        details.matches_workspace,
+                    )
+                }
                 other => JsonRpcError::domain_error(other.to_string()),
             })
     })

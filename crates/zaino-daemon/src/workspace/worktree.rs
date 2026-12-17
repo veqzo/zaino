@@ -443,8 +443,7 @@ fn git_dir(programs: &ProgramTable, cwd: &Path) -> Result<PathBuf> {
         cwd,
         &["rev-parse", "--path-format=absolute", "--git-dir"],
     )?;
-    let value = output.stdout_lossy();
-    dunce::canonicalize(value.trim_end_matches(['\r', '\n'])).context("resolve Git directory")
+    canonicalize_git_path_output(&output, "resolve Git directory")
 }
 
 fn show_toplevel(programs: &ProgramTable, cwd: &Path) -> Result<PathBuf> {
@@ -624,9 +623,24 @@ pub(super) fn common_dir(programs: &ProgramTable, cwd: &Path) -> Result<PathBuf>
         cwd,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
+    canonicalize_git_path_output(&output, "resolve Git common directory")
+}
+
+#[cfg(unix)]
+fn canonicalize_git_path_output(output: &GitOutput, context_label: &str) -> Result<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut bytes = output.stdout.as_slice();
+    while bytes.last().is_some_and(|b| matches!(b, b'\r' | b'\n')) {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    dunce::canonicalize(Path::new(OsStr::from_bytes(bytes))).context(context_label.to_owned())
+}
+
+#[cfg(not(unix))]
+fn canonicalize_git_path_output(output: &GitOutput, context_label: &str) -> Result<PathBuf> {
     let value = output.stdout_lossy();
-    dunce::canonicalize(value.trim_end_matches(['\r', '\n']))
-        .context("resolve Git common directory")
+    dunce::canonicalize(value.trim_end_matches(['\r', '\n'])).context(context_label.to_owned())
 }
 
 fn git(programs: &ProgramTable, cwd: &Path, args: &[&str]) -> Result<GitOutput> {

@@ -8,6 +8,7 @@ mod jsonrpc;
 mod lineup;
 mod methods;
 mod rtk;
+mod text;
 mod usage;
 pub use rtk::{
     METHOD_RTK_INSTALL, METHOD_RTK_STATUS, METHOD_RTK_WIRE, RtkInstallParams, RtkStatus,
@@ -22,8 +23,8 @@ pub use harness_kind::HarnessKind;
 pub use jsonrpc::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
     ImportFileErrorData, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, NOT_INITIALIZED, PARSE_ERROR,
-    RequestId, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
+    JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, MatchingWorkspaceRef, NOT_INITIALIZED,
+    PARSE_ERROR, RequestId, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
     SyncRemoteUnreachableErrorData, WorkspaceAddErrorData,
 };
 pub use lineup::{
@@ -65,6 +66,7 @@ pub use methods::{
     SyncStatusChangedNotification, SyncStatusResult, TokenEstimateDto, UpstreamStatusDto,
     WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
+pub use text::escape_terminal_text;
 
 /// Current integer wire protocol version negotiated during `initialize`.
 pub const PROTOCOL_VERSION: u32 = 3;

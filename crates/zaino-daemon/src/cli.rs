@@ -11,6 +11,7 @@ use zaino_config::{
     validate_remote_url,
 };
 use zaino_harness::Harness;
+use zaino_protocol::escape_terminal_text;
 
 use crate::generate::approval::approve_with_details;
 use crate::generate::{
@@ -786,120 +787,5 @@ fn short_commit(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
 }
 
-/// Escapes control, format, non-ASCII space, filler, private-use, unassigned,
-/// and unattached combining/variation-selector characters in terminal output.
-fn escape_terminal_text(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut prev_was_base = false;
-    let mut prev_was_non_ascii_base = false;
-    for character in value.chars() {
-        if matches!(character, '\u{fe00}'..='\u{fe0f}') {
-            if prev_was_non_ascii_base {
-                out.push(character);
-            } else {
-                out.extend(character.escape_debug());
-            }
-            prev_was_base = false;
-            prev_was_non_ascii_base = false;
-        } else if character == '\u{034f}' || is_invisible_filler(character) {
-            out.extend(character.escape_debug());
-            prev_was_base = false;
-            prev_was_non_ascii_base = false;
-        } else if is_combining_mark(character) {
-            if prev_was_base {
-                out.push(character);
-            } else {
-                out.extend(character.escape_debug());
-                prev_was_base = false;
-            }
-            prev_was_non_ascii_base = false;
-        } else if matches!(character, '\\' | '\'' | '"') || is_rust_printable_base(character) {
-            out.push(character);
-            prev_was_base = true;
-            prev_was_non_ascii_base = !character.is_ascii();
-        } else {
-            out.extend(character.escape_debug());
-            prev_was_base = false;
-            prev_was_non_ascii_base = false;
-        }
-    }
-    out
-}
-
-fn is_rust_printable_base(character: char) -> bool {
-    let mut escaped = character.escape_debug();
-    escaped.next() == Some(character) && escaped.next().is_none()
-}
-
-fn is_invisible_filler(character: char) -> bool {
-    matches!(character, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
-}
-
-fn is_combining_mark(character: char) -> bool {
-    matches!(
-        character,
-        '\u{0300}'..='\u{036f}'
-            | '\u{0483}'..='\u{0489}'
-            | '\u{0591}'..='\u{05bd}'
-            | '\u{05bf}'
-            | '\u{05c1}'..='\u{05c2}'
-            | '\u{05c4}'..='\u{05c5}'
-            | '\u{05c7}'
-            | '\u{0610}'..='\u{061a}'
-            | '\u{064b}'..='\u{065f}'
-            | '\u{0670}'
-            | '\u{06d6}'..='\u{06dc}'
-            | '\u{06df}'..='\u{06e4}'
-            | '\u{06e7}'..='\u{06e8}'
-            | '\u{06ea}'..='\u{06ed}'
-            | '\u{0900}'..='\u{0903}'
-            | '\u{093a}'..='\u{094f}'
-            | '\u{0951}'..='\u{0957}'
-            | '\u{0962}'..='\u{0963}'
-            | '\u{1ab0}'..='\u{1ace}'
-            | '\u{1dc0}'..='\u{1dff}'
-            | '\u{20d0}'..='\u{20f0}'
-            | '\u{fe20}'..='\u{fe2f}'
-    )
-}
-
 #[cfg(test)]
-mod tests {
-    use super::escape_terminal_text;
-
-    #[test]
-    fn escape_terminal_text_neutralizes_control_bidi_and_zero_width_characters() {
-        assert_eq!(
-            escape_terminal_text("alpha/\u{1b}[2Jleak\n.txt"),
-            "alpha/\\u{1b}[2Jleak\\n.txt"
-        );
-        assert_eq!(
-            escape_terminal_text("cmd \u{202e}evil\u{200b}text"),
-            "cmd \\u{202e}evil\\u{200b}text"
-        );
-        assert_eq!(
-            escape_terminal_text(r#"{"command":"echo 'ok'"}"#),
-            r#"{"command":"echo 'ok'"}"#
-        );
-        assert_eq!(escape_terminal_text("alpha/leak.txt"), "alpha/leak.txt");
-        assert_eq!(
-            escape_terminal_text("caf\u{0065}\u{0301}"),
-            "caf\u{0065}\u{0301}"
-        );
-        assert_eq!(escape_terminal_text("\u{2600}\u{fe0f}"), "\u{2600}\u{fe0f}");
-        assert_eq!(escape_terminal_text("a\u{fe0f}"), "a\\u{fe0f}");
-        assert_eq!(escape_terminal_text("\u{0301}"), "\\u{301}");
-        assert_eq!(
-            escape_terminal_text("tag\u{e0001}\u{e007f}"),
-            "tag\\u{e0001}\\u{e007f}"
-        );
-        assert_eq!(
-            escape_terminal_text("sp\u{00a0}\u{3000}\u{3164}"),
-            "sp\\u{a0}\\u{3000}\\u{3164}"
-        );
-        assert_eq!(
-            escape_terminal_text("pua\u{e000}c1\u{009b}bom\u{feff}"),
-            "pua\\u{e000}c1\\u{9b}bom\\u{feff}"
-        );
-    }
-}
+mod tests {}

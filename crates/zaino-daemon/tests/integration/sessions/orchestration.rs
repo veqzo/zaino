@@ -794,11 +794,15 @@ async fn legitimate_same_repo_worktree_is_allowed_for_scoping() -> anyhow::Resul
         sibling.join("zaino.toml"),
         "[scripts]\ncheck = 'echo sibling-ok'\n",
     )?;
+    let caller_common = dunce::canonicalize(caller_repo.join(".git"))?;
     let added = send_rpc(
         &mut ws,
         8,
         METHOD_WORKSPACE_ADD,
-        Some(json!({"path": &sibling})),
+        Some(json!({
+            "path": &sibling,
+            "confirmed_common_dir": caller_common.display().to_string(),
+        })),
     )
     .await?;
     let sibling_id = added["result"]["workspace"]["id"]
@@ -874,11 +878,15 @@ async fn legacy_unpinned_workspace_refuses_cross_workspace_scoping() -> anyhow::
             .status
             .success()
     );
+    let caller_common = dunce::canonicalize(caller_repo.join(".git"))?;
     let added = send_rpc(
         &mut ws,
         8,
         METHOD_WORKSPACE_ADD,
-        Some(json!({"path": &sibling})),
+        Some(json!({
+            "path": &sibling,
+            "confirmed_common_dir": caller_common.display().to_string(),
+        })),
     )
     .await?;
     let sibling_id = added["result"]["workspace"]["id"]

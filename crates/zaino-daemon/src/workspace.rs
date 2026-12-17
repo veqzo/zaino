@@ -47,18 +47,12 @@ pub enum WorkspaceError {
         /// Reason reported by git.
         reason: String,
     },
-    /// Adding an unseen linked worktree requires confirming its resolved Git common directory.
-    #[error("{reason}")]
-    ConfirmCommonDir {
-        /// Canonical `--git-common-dir` resolved for the linked worktree.
-        common_dir: String,
-        /// Canonical `--git-dir` resolved for the linked worktree.
-        git_dir: String,
-        /// Canonicalized directory path.
-        path: String,
-        /// Human-readable reason confirmation is required.
-        reason: String,
-    },
+    /// Adding a linked worktree requires confirming its resolved Git common directory.
+    #[error("{}", .0.reason)]
+    ConfirmCommonDir(Box<ConfirmCommonDirError>),
+    /// Linked worktree resolved to a non-UTF-8 common directory that cannot be confirmed over JSON-RPC.
+    #[error("The repository's Git common directory path is not valid UTF-8.")]
+    NonUtf8CommonDir,
     /// Failed to execute `git` while inspecting the workspace directory.
     #[error("failed to inspect git repository at `{path}`: {source}")]
     Git {
@@ -86,6 +80,21 @@ pub enum WorkspaceError {
         #[source]
         source: std::io::Error,
     },
+}
+
+/// Details for [`WorkspaceError::ConfirmCommonDir`].
+#[derive(Debug)]
+pub struct ConfirmCommonDirError {
+    /// Canonical `--git-common-dir` resolved for the linked worktree.
+    pub(crate) common_dir: String,
+    /// Canonical `--git-dir` resolved for the linked worktree.
+    pub(crate) git_dir: String,
+    /// Canonicalized directory path.
+    pub(crate) path: String,
+    /// Human-readable reason confirmation is required.
+    pub(crate) reason: String,
+    /// Registered Workspace whose pinned common directory matches, if any.
+    pub(crate) matches_workspace: Option<zaino_protocol::MatchingWorkspaceRef>,
 }
 
 /// Manages registered Workspaces for the Daemon.
@@ -216,6 +225,12 @@ impl WorkspaceManager {
             if !guard.common_dirs.contains_key(&existing_id)
                 && !guard.managed_worktrees.contains_key(&existing_id)
             {
+                ensure_linked_worktree_confirmed(
+                    &guard,
+                    &verified,
+                    &canonical_str,
+                    confirmed_common_dir,
+                )?;
                 let mut updated = guard.clone();
                 updated.common_dirs.insert(existing_id, verified.common_dir);
                 self.persist(&updated)?;
@@ -224,27 +239,7 @@ impl WorkspaceManager {
             return Ok(existing);
         }
 
-        if verified.is_linked_worktree {
-            let common_known = guard
-                .common_dirs
-                .values()
-                .any(|pinned| pinned == &verified.common_dir)
-                || guard
-                    .managed_worktrees
-                    .values()
-                    .any(|pinned| pinned == &verified.common_dir);
-            if !common_known {
-                let common_str = verified.common_dir.display().to_string();
-                if confirmed_common_dir != Some(common_str.as_str()) {
-                    return Err(WorkspaceError::ConfirmCommonDir {
-                        common_dir: common_str,
-                        git_dir: verified.git_dir.display().to_string(),
-                        path: canonical_str,
-                        reason: "This checkout is a linked worktree of another repository. Confirm its Git common directory to add it.".to_owned(),
-                    });
-                }
-            }
-        }
+        ensure_linked_worktree_confirmed(&guard, &verified, &canonical_str, confirmed_common_dir)?;
 
         let mut updated = guard.clone();
         updated.next_seq += 1;
@@ -298,6 +293,48 @@ impl WorkspaceManager {
             .cloned()
             .ok_or_else(|| WorkspaceError::NotFound { id: id.to_owned() })
     }
+}
+
+fn ensure_linked_worktree_confirmed(
+    registry: &WorkspaceRegistry,
+    verified: &worktree::VerifiedGitCheckout,
+    canonical_str: &str,
+    confirmed_common_dir: Option<&str>,
+) -> Result<(), WorkspaceError> {
+    if !verified.is_linked_worktree {
+        return Ok(());
+    }
+    let common_str = verified
+        .common_dir
+        .to_str()
+        .ok_or(WorkspaceError::NonUtf8CommonDir)?;
+    if confirmed_common_dir == Some(common_str) {
+        return Ok(());
+    }
+    let matches_workspace = matching_workspace_ref(registry, &verified.common_dir);
+    Err(WorkspaceError::ConfirmCommonDir(Box::new(ConfirmCommonDirError {
+        common_dir: common_str.to_owned(),
+        git_dir: verified.git_dir.display().to_string(),
+        path: canonical_str.to_owned(),
+        reason: "This checkout is a linked worktree of another repository. Confirm its Git common directory to add it.".to_owned(),
+        matches_workspace,
+    })))
+}
+
+fn matching_workspace_ref(
+    registry: &WorkspaceRegistry,
+    common_dir: &Path,
+) -> Option<zaino_protocol::MatchingWorkspaceRef> {
+    let matched_id = registry
+        .common_dirs
+        .iter()
+        .chain(registry.managed_worktrees.iter())
+        .find_map(|(id, pinned)| (pinned == common_dir).then_some(id))?;
+    let ws = registry.by_id.get(matched_id)?;
+    Some(zaino_protocol::MatchingWorkspaceRef {
+        id: ws.id.clone(),
+        path: ws.path.clone(),
+    })
 }
 
 fn read_current_branch(programs: &ProgramTable, repo_dir: &Path) -> Option<String> {

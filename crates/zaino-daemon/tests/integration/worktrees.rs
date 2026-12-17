@@ -915,11 +915,15 @@ async fn add_accepts_plain_repo_linked_worktree_submodule_and_separate_git_dir()
     .await?;
     assert!(plain_resp["error"].is_null(), "{plain_resp}");
 
+    let linked_common = dunce::canonicalize(plain.join(".git"))?;
     let linked_resp = send_rpc(
         &mut ws,
         3,
         METHOD_WORKSPACE_ADD,
-        Some(json!({"path": linked})),
+        Some(json!({
+            "path": linked,
+            "confirmed_common_dir": linked_common.display().to_string(),
+        })),
     )
     .await?;
     assert!(linked_resp["error"].is_null(), "{linked_resp}");
@@ -1357,11 +1361,15 @@ async fn add_refuses_symlinked_worktree_backref_and_accepts_symlinked_parent_of_
         "expected symlinked worktree back-reference takeover to be refused: {takeover_resp}"
     );
 
+    let legit_common = dunce::canonicalize(repo_b.join(".git"))?;
     let legit_resp = send_rpc(
         &mut ws,
         4,
         METHOD_WORKSPACE_ADD,
-        Some(json!({"path": symlinked_wt_path})),
+        Some(json!({
+            "path": symlinked_wt_path,
+            "confirmed_common_dir": legit_common.display().to_string(),
+        })),
     )
     .await?;
     assert!(
@@ -1490,7 +1498,7 @@ async fn add_requires_confirmation_for_stale_reclaimed_linked_worktree_and_pins_
 }
 
 #[tokio::test]
-async fn add_accepts_second_linked_worktree_of_registered_repo_without_confirmation()
+async fn add_requires_confirmation_for_second_linked_worktree_of_registered_repo()
 -> anyhow::Result<()> {
     let harness = SessionTestHarness::start().await?;
     let repo_a = harness.tmp.path().join("repo-a");
@@ -1534,15 +1542,281 @@ async fn add_accepts_second_linked_worktree_of_registered_repo_without_confirmat
     )
     .await?;
     assert!(root_resp["error"].is_null(), "{root_resp}");
+    let root_id = root_resp["result"]["workspace"]["id"]
+        .as_str()
+        .context("root workspace id")?;
+    let root_path = root_resp["result"]["workspace"]["path"]
+        .as_str()
+        .context("root workspace path")?;
 
-    let wt_resp = send_rpc(
+    let unconfirmed = send_rpc(
         &mut ws,
         3,
         METHOD_WORKSPACE_ADD,
         Some(json!({"path": wt_a})),
     )
     .await?;
-    assert!(wt_resp["error"].is_null(), "{wt_resp}");
+    assert_eq!(unconfirmed["error"]["code"], zaino_protocol::DOMAIN_ERROR);
+    let data = &unconfirmed["error"]["data"];
+    assert_eq!(data["kind"], "confirm_common_dir", "{unconfirmed}");
+    let expected_common = dunce::canonicalize(repo_a.join(".git"))?;
+    assert_eq!(data["common_dir"], expected_common.display().to_string());
+    assert_eq!(data["matches_workspace"]["id"], root_id);
+    assert_eq!(data["matches_workspace"]["path"], root_path);
+
+    let confirmed = send_rpc(
+        &mut ws,
+        4,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({
+            "path": wt_a,
+            "confirmed_common_dir": expected_common.display().to_string()
+        })),
+    )
+    .await?;
+    assert!(confirmed["error"].is_null(), "{confirmed}");
+    let wt_id = confirmed["result"]["workspace"]["id"]
+        .as_str()
+        .context("wt workspace id")?
+        .to_owned();
+    drop(ws);
+    harness.handle.shutdown().await;
+
+    let registry: Value = serde_json::from_slice(&std::fs::read(
+        harness.tmp.path().join("data/workspaces.json"),
+    )?)?;
+    assert_eq!(
+        registry["common_dirs"][&wt_id],
+        registry["common_dirs"][root_id]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_requires_confirmation_for_reclaimed_worktree_of_registered_repo() -> anyhow::Result<()>
+{
+    let harness = SessionTestHarness::start().await?;
+    let repo_b = harness.tmp.path().join("repo-b");
+    init_git_repo(&repo_b)?;
+    git(
+        &repo_b,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    let wt_reclaimed = harness.tmp.path().join("wt-reclaimed");
+    git(
+        &repo_b,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "reclaimed-wt",
+            "--",
+            wt_reclaimed.to_str().context("wt_reclaimed path")?,
+            "HEAD",
+        ],
+    )?;
+    std::fs::remove_dir_all(&wt_reclaimed)?;
+    std::fs::create_dir_all(&wt_reclaimed)?;
+    std::fs::write(
+        wt_reclaimed.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            repo_b.join(".git/worktrees/wt-reclaimed").display()
+        ),
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let root_resp = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_b})),
+    )
+    .await?;
+    assert!(root_resp["error"].is_null(), "{root_resp}");
+    let root_id = root_resp["result"]["workspace"]["id"]
+        .as_str()
+        .context("root workspace id")?;
+    let root_path = root_resp["result"]["workspace"]["path"]
+        .as_str()
+        .context("root workspace path")?;
+
+    let unconfirmed = send_rpc(
+        &mut ws,
+        3,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": wt_reclaimed})),
+    )
+    .await?;
+    assert_eq!(unconfirmed["error"]["code"], zaino_protocol::DOMAIN_ERROR);
+    let data = &unconfirmed["error"]["data"];
+    assert_eq!(data["kind"], "confirm_common_dir", "{unconfirmed}");
+    let expected_common = dunce::canonicalize(repo_b.join(".git"))?;
+    let expected_path = dunce::canonicalize(&wt_reclaimed)?;
+    assert_eq!(data["common_dir"], expected_common.display().to_string());
+    assert_eq!(data["matches_workspace"]["id"], root_id);
+    assert_eq!(data["matches_workspace"]["path"], root_path);
+
+    let wrong = send_rpc(
+        &mut ws,
+        4,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({
+            "path": wt_reclaimed,
+            "confirmed_common_dir": harness.tmp.path().join("wrong/.git")
+        })),
+    )
+    .await?;
+    assert_eq!(wrong["error"]["code"], zaino_protocol::DOMAIN_ERROR);
+    assert_eq!(wrong["error"]["data"]["kind"], "confirm_common_dir");
+
+    let listed_before_confirm = send_rpc(&mut ws, 5, METHOD_WORKSPACE_LIST, None).await?;
+    assert_eq!(
+        listed_before_confirm["result"]["workspaces"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "{listed_before_confirm}"
+    );
+
+    let confirmed = send_rpc(
+        &mut ws,
+        6,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({
+            "path": wt_reclaimed,
+            "confirmed_common_dir": expected_common.display().to_string()
+        })),
+    )
+    .await?;
+    assert!(confirmed["error"].is_null(), "{confirmed}");
+    assert_eq!(
+        confirmed["result"]["workspace"]["path"],
+        expected_path.display().to_string()
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_repin_of_linked_worktree_requires_confirmation() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo-legacy");
+    init_git_repo(&repo)?;
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    let wt_legacy = harness.tmp.path().join("wt-legacy");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "legacy-wt",
+            "--",
+            wt_legacy.to_str().context("wt_legacy path")?,
+            "HEAD",
+        ],
+    )?;
+
+    let expected_common = dunce::canonicalize(repo.join(".git"))?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({
+            "path": wt_legacy,
+            "confirmed_common_dir": expected_common.display().to_string()
+        })),
+    )
+    .await?;
+    assert!(added["error"].is_null(), "{added}");
+    let wt_id = added["result"]["workspace"]["id"]
+        .as_str()
+        .context("wt_id")?
+        .to_owned();
+    drop(ws);
+
+    let registry_path = harness.tmp.path().join("data/workspaces.json");
+    let mut registry: Value = serde_json::from_slice(&std::fs::read(&registry_path)?)?;
+    registry
+        .as_object_mut()
+        .context("registry object")?
+        .remove("common_dirs");
+    std::fs::write(&registry_path, serde_json::to_vec_pretty(&registry)?)?;
+
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let unconfirmed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": wt_legacy})),
+    )
+    .await?;
+    assert_eq!(unconfirmed["error"]["code"], zaino_protocol::DOMAIN_ERROR);
+    assert_eq!(
+        unconfirmed["error"]["data"]["kind"], "confirm_common_dir",
+        "{unconfirmed}"
+    );
+    assert!(
+        unconfirmed["error"]["data"]["matches_workspace"].is_null(),
+        "{unconfirmed}"
+    );
+
+    let after_refusal: Value = serde_json::from_slice(&std::fs::read(&registry_path)?)?;
+    assert!(
+        after_refusal["common_dirs"].is_null()
+            || after_refusal["common_dirs"].get(&wt_id).is_none(),
+        "registry must stay unpinned after refused legacy re-pin: {after_refusal}"
+    );
+
+    let confirmed = send_rpc(
+        &mut ws,
+        3,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({
+            "path": wt_legacy,
+            "confirmed_common_dir": expected_common.display().to_string()
+        })),
+    )
+    .await?;
+    assert!(confirmed["error"].is_null(), "{confirmed}");
+    let after_confirm: Value = serde_json::from_slice(&std::fs::read(&registry_path)?)?;
+    assert_eq!(
+        after_confirm["common_dirs"][&wt_id],
+        expected_common.display().to_string()
+    );
 
     harness.handle.shutdown().await;
     Ok(())
@@ -1664,6 +1938,82 @@ async fn add_refuses_separate_git_dir_core_worktree_with_symlink_or_parent_trave
         parent_resp["error"].is_object()
             && parent_msg.contains("must not contain parent traversal or symlink components"),
         "expected parent-traversal core.worktree refusal: {parent_resp}"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn add_refuses_non_utf8_common_dir_on_unix() -> anyhow::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let harness = SessionTestHarness::start().await?;
+    let non_utf8_repo = harness
+        .tmp
+        .path()
+        .join(OsStr::from_bytes(b"repo-non-utf8-\xff"));
+    init_git_repo(&non_utf8_repo)?;
+    git(
+        &non_utf8_repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    let wt_utf8 = harness.tmp.path().join("wt-utf8");
+    let wt_utf8_str = wt_utf8.to_str().context("wt_utf8 path")?;
+    let out = std::process::Command::new("git")
+        .current_dir(&non_utf8_repo)
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "non-utf8-wt",
+            "--",
+            wt_utf8_str,
+            "HEAD",
+        ])
+        .output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let resp = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": wt_utf8})),
+    )
+    .await?;
+    assert_eq!(resp["error"]["code"], zaino_protocol::DOMAIN_ERROR);
+    assert!(resp["error"]["data"].is_null(), "{resp}");
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("UTF-8")),
+        "{resp}"
+    );
+
+    let listed = send_rpc(&mut ws, 3, METHOD_WORKSPACE_LIST, None).await?;
+    assert_eq!(
+        listed["result"]["workspaces"].as_array().map(Vec::len),
+        Some(0),
+        "{listed}"
     );
 
     harness.handle.shutdown().await;

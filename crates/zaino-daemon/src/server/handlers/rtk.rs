@@ -131,20 +131,27 @@ async fn run(
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(io::Error::other("request cancelled")),
-        () = tokio::time::sleep(timeout) => Err(io::Error::other("timed out")),
         result = async {
+            let wait = async {
+                tokio::time::timeout(timeout, child.wait()).await
+                    .map_err(|_| io::Error::other("timed out"))?
+            };
+            tokio::pin!(wait);
             let pipes = async { tokio::try_join!(tail(out, &mut stdout), tail(err, &mut stderr)) };
             tokio::pin!(pipes);
             tokio::select! {
                 drained = &mut pipes => {
                     drained?;
-                    child.wait().await
+                    wait.await
                 }
-                status = child.wait() => {
+                status = &mut wait => {
+                    let status = status?;
                     // Descendants may inherit the pipes. Keep partial output and
                     // let the direct child's exit decide the result.
-                    let _ = tokio::time::timeout(Duration::from_millis(150), pipes).await;
-                    status
+                    if let Ok(Err(error)) = tokio::time::timeout(Duration::from_millis(150), pipes).await {
+                        tracing::debug!(%error, "RTK pipe read failed after exit");
+                    }
+                    Ok(status)
                 }
             }
         } => result,

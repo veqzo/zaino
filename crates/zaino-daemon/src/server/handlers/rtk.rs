@@ -211,15 +211,27 @@ async fn run(
 }
 
 fn process_error(name: &str, status: &dyn std::fmt::Display, bytes: &[u8]) -> JsonRpcError {
-    let reason = String::from_utf8_lossy(bytes)
+    let output = String::from_utf8_lossy(bytes);
+    let line = output
         .lines()
         .rev()
         .find(|line| !line.trim().is_empty())
-        .unwrap_or_default()
-        .chars()
-        .take(240)
-        .collect::<String>();
+        .unwrap_or_default();
+    let reason = if zaino_config::is_secret_value_pattern(line) {
+        "[redacted]".to_owned()
+    } else {
+        line.chars().take(240).collect::<String>()
+    };
     JsonRpcError::domain_error(format!("{name} failed ({status}): {reason}"))
+}
+
+#[test]
+fn process_error_hides_credentials_before_truncation() {
+    let line = format!("{}Bearer syntheticcredential1234567890", " ".repeat(225));
+    let error = process_error("rtk", &"timed out", line.as_bytes());
+    assert_eq!(error.message, "rtk failed (timed out): [redacted]");
+    let safe = process_error("rtk", &"timed out", b"version unavailable");
+    assert!(safe.message.ends_with("version unavailable"));
 }
 
 // Drain both pipes concurrently. Package managers can emit long progress logs.

@@ -16,7 +16,7 @@ use zaino_harness::FilePermissions;
 use zaino_protocol::WorkspaceDto;
 
 use crate::generate::atomic_write::write_bytes_atomic_nofollow;
-use crate::git::{GitError, run_git_raw};
+use crate::git::{GitError, WorkspaceGitAccess, run_workspace_git_raw};
 use crate::programs::ProgramTable;
 
 const WORKSPACE_GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -152,11 +152,12 @@ impl WorkspaceManager {
             })?;
         let canonical_str = canonical.display().to_string();
 
-        let git_check = run_git_raw(
+        let git_check = run_workspace_git_raw(
             programs,
             Some(&canonical),
             ["rev-parse", "--is-inside-work-tree"],
             WORKSPACE_GIT_TIMEOUT,
+            WorkspaceGitAccess::ReadOnly,
         )
         .map_err(|source| WorkspaceError::Git {
             path: canonical_str.clone(),
@@ -174,6 +175,16 @@ impl WorkspaceManager {
                 path: canonical_str,
                 reason,
             });
+        }
+
+        let dot_git = canonical.join(".git");
+        if dot_git.is_file() {
+            worktree::verify_gitdir_backref(programs, &canonical, &dot_git).map_err(|err| {
+                WorkspaceError::NotGitRepository {
+                    path: canonical_str.clone(),
+                    reason: err.to_string(),
+                }
+            })?;
         }
 
         let common = worktree::common_dir(programs, &canonical).map_err(|err| {
@@ -198,6 +209,14 @@ impl WorkspaceManager {
         if let Some(existing_id) = guard.by_path.get(&canonical).cloned()
             && let Some(existing) = guard.by_id.get(&existing_id).cloned()
         {
+            if !guard.common_dirs.contains_key(&existing_id)
+                && !guard.managed_worktrees.contains_key(&existing_id)
+            {
+                let mut updated = guard.clone();
+                updated.common_dirs.insert(existing_id, common);
+                self.persist(&updated)?;
+                *guard = updated;
+            }
             return Ok(existing);
         }
 
@@ -256,11 +275,12 @@ impl WorkspaceManager {
 }
 
 fn read_current_branch(programs: &ProgramTable, repo_dir: &Path) -> Option<String> {
-    if let Ok(output) = run_git_raw(
+    if let Ok(output) = run_workspace_git_raw(
         programs,
         Some(repo_dir),
         ["rev-parse", "--abbrev-ref", "HEAD"],
         WORKSPACE_GIT_TIMEOUT,
+        WorkspaceGitAccess::ReadOnly,
     ) && output.status.success()
     {
         let branch = output.stdout_lossy().trim().to_owned();
@@ -269,11 +289,12 @@ fn read_current_branch(programs: &ProgramTable, repo_dir: &Path) -> Option<Strin
         }
     }
 
-    let output = run_git_raw(
+    let output = run_workspace_git_raw(
         programs,
         Some(repo_dir),
         ["symbolic-ref", "--short", "HEAD"],
         WORKSPACE_GIT_TIMEOUT,
+        WorkspaceGitAccess::ReadOnly,
     )
     .ok()?;
     if !output.status.success() {

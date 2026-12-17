@@ -659,3 +659,174 @@ async fn creates_and_lists_a_branch_from_a_clone() -> anyhow::Result<()> {
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn legacy_unpinned_workspace_is_pinned_by_readd_and_creates_worktree() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    let ws_id = added["result"]["workspace"]["id"]
+        .as_str()
+        .context("workspace id")?
+        .to_owned();
+    drop(ws);
+
+    // Strip common_dirs to simulate a legacy workspaces.json created before pinning.
+    let registry_path = harness.tmp.path().join("data/workspaces.json");
+    let mut registry: Value = serde_json::from_slice(&std::fs::read(&registry_path)?)?;
+    registry
+        .as_object_mut()
+        .context("registry object")?
+        .remove("common_dirs");
+    std::fs::write(&registry_path, serde_json::to_vec_pretty(&registry)?)?;
+
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let unpinned = send_rpc(
+        &mut ws,
+        2,
+        "workspace.create_worktree",
+        Some(json!({
+            "workspace_id": ws_id,
+            "branch": "before-readd",
+            "new_branch": true,
+        })),
+    )
+    .await?;
+    assert!(unpinned["error"].is_null(), "{unpinned}");
+    let failed = notification(&mut ws, "workspace.changed").await?;
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("add the Workspace again to pin its repository"),
+        "{failed}"
+    );
+
+    let readded = send_rpc(
+        &mut ws,
+        3,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    assert_eq!(readded["result"]["workspace"]["id"], ws_id, "{readded}");
+
+    let created = send_rpc(
+        &mut ws,
+        4,
+        "workspace.create_worktree",
+        Some(json!({
+            "workspace_id": ws_id,
+            "branch": "after-readd",
+            "new_branch": true,
+        })),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    let changed = notification(&mut ws, "workspace.changed").await?;
+    assert!(changed["error"].is_null(), "{changed}");
+    assert_eq!(changed["workspace"]["branch"], "after-readd", "{changed}");
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_refuses_forged_gitdir_file_pointing_at_another_repo() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let other_repo = harness.tmp.path().join("other-repo");
+    init_git_repo(&other_repo)?;
+    git(
+        &other_repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    let forged_main = harness.tmp.path().join("forged-main");
+    std::fs::create_dir_all(&forged_main)?;
+    std::fs::write(
+        forged_main.join(".git"),
+        format!("gitdir: {}\n", other_repo.join(".git").display()),
+    )?;
+
+    let real_wt = harness.tmp.path().join("real-wt");
+    git(
+        &other_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "real-wt",
+            "--",
+            real_wt.to_str().context("real_wt path")?,
+            "HEAD",
+        ],
+    )?;
+    let forged_wt = harness.tmp.path().join("forged-wt");
+    std::fs::create_dir_all(&forged_wt)?;
+    std::fs::write(
+        forged_wt.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            other_repo.join(".git/worktrees/real-wt").display()
+        ),
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    for (path, idx) in [(&forged_main, 2), (&forged_wt, 3)] {
+        let resp = send_rpc(
+            &mut ws,
+            idx,
+            METHOD_WORKSPACE_ADD,
+            Some(json!({"path": path})),
+        )
+        .await?;
+        assert!(
+            resp["error"].is_object(),
+            "expected forged .git file at {} to be refused: {resp}",
+            path.display()
+        );
+    }
+
+    let listed = send_rpc(&mut ws, 4, METHOD_WORKSPACE_LIST, None).await?;
+    assert_eq!(listed["result"]["workspaces"], json!([]), "{listed}");
+
+    harness.handle.shutdown().await;
+    Ok(())
+}

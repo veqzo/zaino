@@ -114,6 +114,31 @@ async fn only_live_callers_can_initialize_orchestration() -> anyhow::Result<()> 
     assert_eq!(post(&server, "initialize", json!({})).await?.status(), 401);
     Ok(())
 }
+#[tokio::test]
+async fn orchestration_requires_exact_host_and_no_origin() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (_daemon, _, _, server) = lead().await?;
+    let url = reqwest::Url::parse(server["url"].as_str().context("url")?)?;
+    let addr = format!("127.0.0.1:{}", url.port().context("port")?);
+    for headers in [
+        String::new(),
+        "Host: evil.test\r\n".into(),
+        format!("Host: {addr}\r\nOrigin: null\r\n"),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(&addr).await?;
+        stream
+            .write_all(
+                format!("POST /mcp HTTP/1.1\r\n{headers}Content-Length: 0\r\n\r\n").as_bytes(),
+            )
+            .await?;
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+            .await??;
+        assert!(response.starts_with("HTTP/1.1 403"));
+    }
+    Ok(())
+}
+
 async fn call(server: &Value, name: &str, arguments: Value) -> anyhow::Result<Value> {
     let reply: Value = serde_json::from_slice(
         &post(
@@ -574,6 +599,14 @@ async fn pending_result_cleared_after_parent_archive() -> anyhow::Result<()> {
     )
     .await?;
     assert!(archived["error"].is_null());
+    let child = send_rpc(
+        &mut ws,
+        8,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id":created["id"]})),
+    )
+    .await?;
+    assert_eq!(child["result"]["session"]["archived"], true);
     tokio::time::timeout(Duration::from_secs(3), async {
         while metadata()?["pending_results"].is_array() {
             tokio::time::sleep(Duration::from_millis(10)).await;

@@ -70,8 +70,18 @@ pub(super) async fn serve(listener: TcpListener, endpoint: SocketAddr, state: Se
     connections.shutdown().await;
 }
 
-#[derive(Default)]
+const MAX_SCRIPTS: usize = 4;
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            scripts: tokio::sync::Semaphore::new(MAX_SCRIPTS),
+            pending: tokio::sync::Mutex::default(),
+        }
+    }
+}
+
 pub(super) struct Tools {
+    scripts: tokio::sync::Semaphore,
     // A refused setup must be retried in exactly the checkout shown for review.
     pending: tokio::sync::Mutex<std::collections::BTreeMap<(String, String), String>>,
 }
@@ -106,7 +116,8 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
     else {
         return empty(StatusCode::UNAUTHORIZED);
     };
-    let Some(caller) = state.sessions.caller(auth).await else {
+    let auth = auth.to_owned();
+    let Some((caller, calls)) = state.sessions.caller(&auth).await else {
         return empty(StatusCode::UNAUTHORIZED);
     };
     let Ok(Ok(body)) = tokio::time::timeout(
@@ -137,7 +148,7 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             tool("create_workspace","Create a worktree on a new branch from your Workspace and run setup.",&["branch"], &[]),
         ]}),
         Some("tools/call") if id.is_string() || id.is_number() => {
-            match execute(state, &caller, &input["params"]).await {
+            match execute(state, &caller, &input["params"], &auth, &calls).await {
                 Ok(value) => {
                     json!({"isError":false,"content":[{"type":"text","text":value.to_string()}]})
                 }
@@ -190,11 +201,73 @@ async fn scoped_workspace(
     .map_err(|_| "Unknown Workspace")
 }
 
+impl Tools {
+    fn admit<'a>(
+        &'a self,
+        calls: &'a tokio::sync::Semaphore,
+        name: Option<&str>,
+    ) -> Result<
+        (
+            tokio::sync::SemaphorePermit<'a>,
+            Option<tokio::sync::SemaphorePermit<'a>>,
+        ),
+        &'static str,
+    > {
+        let call = calls
+            .try_acquire()
+            .map_err(|_| "Session tool call limit reached")?;
+        let script = if matches!(name, Some("run_check" | "create_workspace")) {
+            Some(
+                self.scripts
+                    .try_acquire()
+                    .map_err(|_| "Script limit reached")?,
+            )
+        } else {
+            None
+        };
+
+        Ok((call, script))
+    }
+}
+
+#[test]
+fn orchestration_permits_are_scoped_and_released() {
+    let tools = Tools::default();
+    let sessions: Vec<_> = (0..=MAX_SCRIPTS)
+        .map(|_| tokio::sync::Semaphore::new(crate::session::MAX_CALLS))
+        .collect();
+    let first = tools.admit(&sessions[0], Some("get_session"));
+    let second = tools.admit(&sessions[0], Some("get_session"));
+    assert!(first.is_ok() && second.is_ok());
+    assert!(tools.admit(&sessions[0], Some("get_session")).is_err());
+    let held: Result<Vec<_>, _> = sessions[1..]
+        .iter()
+        .map(|s| tools.admit(s, Some("create_workspace")))
+        .collect();
+    assert!(held.is_ok());
+    assert!(tools.admit(&sessions[1], Some("run_check")).is_err());
+    assert!(tools.admit(&sessions[1], Some("get_session")).is_ok());
+    drop(held);
+    assert!(tools.admit(&sessions[1], Some("run_check")).is_ok());
+}
+
 async fn execute(
     state: &ServerState,
     caller: &zaino_protocol::SessionDto,
     params: &Value,
+    auth: &str,
+    calls: &tokio::sync::Semaphore,
 ) -> Result<Value, &'static str> {
+    let _permits = state.orchestration.admit(calls, params["name"].as_str())?;
+    let live = async || {
+        state
+            .sessions
+            .caller(auth)
+            .await
+            .ok_or("Session is no longer live")
+            .map(drop)
+    };
+    live().await?;
     let args = &params["arguments"];
     if let Some(id) = args["session_id"].as_str()
         && !state.sessions.owns_child(&caller.id, id).await
@@ -213,6 +286,9 @@ async fn execute(
                 .ok_or("Missing Role")?;
             let _guard = state.workspaces.lifecycle.read().await;
             let workspace = scoped_workspace(state, caller, args).await?;
+            let tree = state.sessions.tree.lock().await;
+            state.sessions.check_child_limit(&caller.id).await?;
+            live().await?;
             let created = state
                 .sessions
                 .create_with_parent(
@@ -229,6 +305,7 @@ async fn execute(
                 .map_err(
                     |_| "Cannot start Session. Check the active Lineup, Role and Workspace.",
                 )?;
+            drop(tree);
             let session = state
                 .sessions
                 .agent_prompt(&created.id, text.to_owned())
@@ -278,6 +355,8 @@ async fn execute(
             let _stop = cancel.clone().drop_guard();
             let _guard = workspaces.lifecycle.clone().read_owned().await;
             let key = (caller.id.clone(), branch.clone());
+            let tree = state.sessions.tree.lock().await;
+            live().await?;
             let retry = state.orchestration.pending.lock().await.remove(&key);
             let workspace = if let Some(id) = retry {
                 workspaces.get(&id).map_err(|_| "Unknown Workspace")?
@@ -296,6 +375,7 @@ async fn execute(
                 .map_err(|_| "Workspace task failed")?
                 .map_err(|_| "Cannot create worktree")?
             };
+            drop(tree);
             let changed = WorkspaceChangedNotification {
                 operation_id: None,
                 workspace_id: workspace.id.clone(),
@@ -307,6 +387,7 @@ async fn execute(
                 NOTIFY_WORKSPACE_CHANGED,
                 json!(changed),
             )));
+            live().await?;
             let setup = script(
                 state,
                 workspace.clone(),
@@ -328,6 +409,7 @@ async fn execute(
         Some("run_check") => {
             let _guard = state.workspaces.lifecycle.read().await;
             let workspace = scoped_workspace(state, caller, args).await?;
+            live().await?;
             script(state, workspace, zaino_protocol::WorkspaceScript::Check).await
         }
         _ => Err("Unknown tool"),

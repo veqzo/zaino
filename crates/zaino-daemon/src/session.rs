@@ -143,13 +143,42 @@ impl SessionRecord {
     }
 }
 
+const MAX_CHILDREN: usize = 4;
+const MAX_MCP_SESSIONS: usize = 16;
+const MAX_DEPTH: usize = 3;
+pub(crate) const MAX_CALLS: usize = 2;
+
+fn check_limits(children: usize, total: usize, depth: usize) -> Result<(), &'static str> {
+    if depth >= MAX_DEPTH {
+        return Err("Session depth limit reached");
+    }
+    if children >= MAX_CHILDREN {
+        return Err("Child Session limit reached. Archive a child first.");
+    }
+    if total >= MAX_MCP_SESSIONS {
+        return Err("Global MCP Session limit reached");
+    }
+    Ok(())
+}
+
+#[test]
+fn orchestration_limits() {
+    assert!(check_limits(MAX_CHILDREN - 1, MAX_MCP_SESSIONS - 1, MAX_DEPTH - 1).is_ok());
+    assert!(check_limits(MAX_CHILDREN, 0, 0).is_err());
+    assert!(check_limits(0, MAX_MCP_SESSIONS, 0).is_err());
+    assert!(check_limits(0, 0, MAX_DEPTH).is_err());
+}
+
 pub(crate) struct SessionEntry {
+    calls: Arc<tokio::sync::Semaphore>,
     record: Mutex<SessionRecord>,
     lifecycle: Mutex<()>,
 }
 
 /// Manages active and persisted Sessions across Workspaces.
 pub(crate) struct SessionManager {
+    // Acquire after Workspace lifecycle and before any Session lifecycle.
+    pub(crate) tree: Mutex<()>,
     endpoint: std::net::SocketAddr,
     sessions: RwLock<BTreeMap<String, Arc<SessionEntry>>>,
     result_ready: Arc<tokio::sync::Notify>,
@@ -191,6 +220,7 @@ impl SessionManager {
             }
             let id = meta.dto.id.clone();
             let entry = Arc::new(SessionEntry {
+                calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
                 lifecycle: Mutex::new(()),
                 record: Mutex::new(SessionRecord {
                     authorization: None,
@@ -217,6 +247,7 @@ impl SessionManager {
         Ok(Self {
             endpoint,
             sessions: RwLock::new(sessions),
+            tree: Mutex::new(()),
             result_ready: Arc::default(),
             next_session_seq: AtomicU64::new(max_seq_num + 1),
             next_perm_seq: AtomicU64::new(1),
@@ -276,6 +307,32 @@ impl SessionManager {
     ) -> Result<SessionDto, SessionError> {
         let _workspace_lifecycle = self.workspaces.lifecycle.read().await;
         self.create_with_parent(params, None).await
+    }
+
+    /// Called under the tree lock. Count resumable Sessions too, so restart
+    /// and `send_prompt` cannot bypass admission.
+    pub(crate) async fn check_child_limit(&self, parent: &str) -> Result<(), &'static str> {
+        let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        let mut parents = HashMap::new();
+        for entry in entries {
+            let record = entry.record.lock().await;
+            if !record.dto.archived
+                && let Some(id) = &record.parent_id
+            {
+                parents.insert(record.dto.id.clone(), id.clone());
+            }
+        }
+        let children = parents.values().filter(|id| *id == parent).count();
+        let mut depth = 0;
+        let mut current = parent;
+        while let Some(next) = parents.get(current) {
+            depth += 1;
+            if depth >= MAX_DEPTH {
+                break;
+            }
+            current = next;
+        }
+        check_limits(children, parents.len(), depth)
     }
 
     pub(crate) async fn create_with_parent(
@@ -392,6 +449,7 @@ impl SessionManager {
         let final_dto = record.dto.clone();
 
         let entry = Arc::new(SessionEntry {
+            calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
             record: Mutex::new(record),
             lifecycle: Mutex::new(()),
         });
@@ -838,6 +896,40 @@ impl SessionManager {
 
     /// Archives a Session and kills + reaps its agent subprocess.
     pub(crate) async fn archive(&self, session_id: &str) -> Result<SessionDto, SessionError> {
+        let _tree = self.tree.lock().await;
+        let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        let mut children = HashMap::<String, Vec<String>>::new();
+        for entry in entries {
+            let record = entry.record.lock().await;
+            if !record.dto.archived
+                && let Some(parent) = &record.parent_id
+            {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(record.dto.id.clone());
+            }
+        }
+        let mut tree = vec![session_id.to_owned()];
+        let mut index = 0;
+        while index < tree.len() {
+            if let Some(ids) = children.remove(&tree[index]) {
+                tree.extend(ids);
+            }
+            index += 1;
+        }
+        // Stop descendants first. A cleanup error must not leave siblings live.
+        let mut failure = None;
+        for id in tree.iter().skip(1).rev() {
+            if let Err(error) = self.archive_one(id).await {
+                failure = Some(error);
+            }
+        }
+        let dto = self.archive_one(session_id).await?;
+        failure.map_or(Ok(dto), Err)
+    }
+
+    async fn archive_one(&self, session_id: &str) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
         let _lifecycle = entry.lifecycle.lock().await;
         let config_dir = self
@@ -1005,7 +1097,10 @@ impl SessionManager {
         Ok(result)
     }
 
-    pub(crate) async fn caller(&self, authorization: &str) -> Option<SessionDto> {
+    pub(crate) async fn caller(
+        &self,
+        authorization: &str,
+    ) -> Option<(SessionDto, Arc<tokio::sync::Semaphore>)> {
         let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
         for entry in entries {
             let record = entry.record.lock().await;
@@ -1016,7 +1111,7 @@ impl SessionManager {
                     bool::from(expected.as_bytes().ct_eq(authorization.as_bytes()))
                 })
             {
-                return Some(record.dto.clone());
+                return Some((record.dto.clone(), entry.calls.clone()));
             }
         }
         None

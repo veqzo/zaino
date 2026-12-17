@@ -96,7 +96,20 @@ server. An explicit exclusion wins. No Store MCP definition is needed.
 The Daemon records the selection at Session creation. It writes a fresh
 bearer credential to the private native MCP file on launch and resume.
 The server accepts POST requests on a separate IPv4 loopback listener.
-Only live Sessions can call it.
+Only live Sessions can call it. Harnesses run as the same OS user.
+An agent with file or shell access can read another Session's MCP
+credential file. Session scoping protects the protocol only.
+
+Each Session can have two concurrent calls. Four calls across the Daemon
+can run script tools at once. A parent can have four children. The Daemon
+allows three levels below a root and 16 unarchived MCP Sessions, including
+resumable Sessions. Archiving a parent stops and archives its descendants.
+
+MCP runs setup and check only after Machine approval in Client Settings
+under Workspace scripts. Review the command and its checkout. Scripts
+inherit only search paths, home, system and temporary directory variables.
+A refusal leaves the checkout registered. Retry setup with the same Session
+and branch before restarting the Daemon. The retry mapping is in memory.
 
 - `create_workspace` takes a new branch name and runs setup in a managed
   worktree of the caller's Workspace. A setup failure leaves the worktree
@@ -105,7 +118,8 @@ Only live Sessions can call it.
   64 KiB of output. Script events also stream to Clients.
 - `create_session` takes a Role and prompt. The active Lineup selects the
   Harness and model. This tool and `run_check` default to the caller's
-  Workspace and accept an explicit local `workspace_id`.
+  Workspace and accept another registered checkout of the same Git repository.
+  This includes worktrees created by the Session tree.
 - `send_prompt`, `get_session` and `archive_session` take a direct child's
   `session_id`. The snapshot includes the last completed result.
 

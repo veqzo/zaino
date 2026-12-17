@@ -71,6 +71,10 @@ table and does not schedule agy reads.
 ## Managed Workspaces
 
 The Daemon registers Workspaces in its data directory in `workspaces.json`.
+Each registered Workspace pins its canonical `--git-common-dir` at registration.
+Adding a linked worktree whose resolved common directory is not already pinned
+by a registered Workspace or managed worktree requires one confirmation of
+`confirmed_common_dir` from the Client.
 It creates managed Git worktrees under `ZAINO_WORKSPACE_ROOT`, which defaults
 to `workspaces` in the data directory. Creating a worktree runs its optional
 `[scripts].setup` from the repository root's `zaino.toml`.

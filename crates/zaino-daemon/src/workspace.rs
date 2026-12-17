@@ -47,6 +47,18 @@ pub enum WorkspaceError {
         /// Reason reported by git.
         reason: String,
     },
+    /// Adding an unseen linked worktree requires confirming its resolved Git common directory.
+    #[error("{reason}")]
+    ConfirmCommonDir {
+        /// Canonical `--git-common-dir` resolved for the linked worktree.
+        common_dir: String,
+        /// Canonical `--git-dir` resolved for the linked worktree.
+        git_dir: String,
+        /// Canonicalized directory path.
+        path: String,
+        /// Human-readable reason confirmation is required.
+        reason: String,
+    },
     /// Failed to execute `git` while inspecting the workspace directory.
     #[error("failed to inspect git repository at `{path}`: {source}")]
     Git {
@@ -136,6 +148,7 @@ impl WorkspaceManager {
         &self,
         programs: &ProgramTable,
         raw_path: &str,
+        confirmed_common_dir: Option<&str>,
     ) -> Result<WorkspaceDto, WorkspaceError> {
         let trimmed = raw_path.trim();
         let path = Path::new(trimmed);
@@ -177,7 +190,7 @@ impl WorkspaceManager {
             });
         }
 
-        let common =
+        let verified =
             worktree::verify_and_resolve_common_dir(programs, &canonical).map_err(|err| {
                 WorkspaceError::NotGitRepository {
                     path: canonical_str.clone(),
@@ -204,11 +217,33 @@ impl WorkspaceManager {
                 && !guard.managed_worktrees.contains_key(&existing_id)
             {
                 let mut updated = guard.clone();
-                updated.common_dirs.insert(existing_id, common);
+                updated.common_dirs.insert(existing_id, verified.common_dir);
                 self.persist(&updated)?;
                 *guard = updated;
             }
             return Ok(existing);
+        }
+
+        if verified.is_linked_worktree {
+            let common_known = guard
+                .common_dirs
+                .values()
+                .any(|pinned| pinned == &verified.common_dir)
+                || guard
+                    .managed_worktrees
+                    .values()
+                    .any(|pinned| pinned == &verified.common_dir);
+            if !common_known {
+                let common_str = verified.common_dir.display().to_string();
+                if confirmed_common_dir != Some(common_str.as_str()) {
+                    return Err(WorkspaceError::ConfirmCommonDir {
+                        common_dir: common_str,
+                        git_dir: verified.git_dir.display().to_string(),
+                        path: canonical_str,
+                        reason: "This checkout is a linked worktree of another repository. Confirm its Git common directory to add it.".to_owned(),
+                    });
+                }
+            }
         }
 
         let mut updated = guard.clone();
@@ -222,7 +257,7 @@ impl WorkspaceManager {
             created_at_ms: now_epoch_ms(),
         };
         updated.by_path.insert(canonical, id.clone());
-        updated.common_dirs.insert(id.clone(), common);
+        updated.common_dirs.insert(id.clone(), verified.common_dir);
         updated.by_id.insert(id, dto.clone());
         self.persist(&updated)?;
         *guard = updated;

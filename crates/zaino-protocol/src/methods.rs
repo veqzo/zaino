@@ -908,6 +908,10 @@ pub struct WorkspaceDto {
 pub struct WorkspaceAddParams {
     /// Filesystem path to an existing git repository.
     pub path: String,
+    /// Canonical `--git-common-dir` confirmed by the user when adding a
+    /// linked worktree of a repository that Zaino has not yet registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_common_dir: Option<String>,
 }
 
 /// Result returned by `workspace.add`.

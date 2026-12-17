@@ -32,8 +32,20 @@ pub(super) async fn handle_workspace_add(
     let programs = state.paths.programs().clone();
     let workspace = run_blocking(move || {
         workspaces
-            .add(&programs, &parsed.path)
-            .map_err(|err| JsonRpcError::domain_error(err.to_string()))
+            .add(
+                &programs,
+                &parsed.path,
+                parsed.confirmed_common_dir.as_deref(),
+            )
+            .map_err(|err| match err {
+                crate::workspace::WorkspaceError::ConfirmCommonDir {
+                    common_dir,
+                    git_dir,
+                    path,
+                    reason,
+                } => JsonRpcError::workspace_confirm_common_dir(common_dir, git_dir, path, reason),
+                other => JsonRpcError::domain_error(other.to_string()),
+            })
     })
     .await?;
     to_json(&WorkspaceAddResult { workspace })

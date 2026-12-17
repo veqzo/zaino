@@ -303,10 +303,16 @@ impl WorkspaceManager {
     }
 }
 
+pub(super) struct VerifiedGitCheckout {
+    pub(super) common_dir: PathBuf,
+    pub(super) git_dir: PathBuf,
+    pub(super) is_linked_worktree: bool,
+}
+
 pub(super) fn verify_and_resolve_common_dir(
     programs: &ProgramTable,
     repo_dir: &Path,
-) -> Result<PathBuf> {
+) -> Result<VerifiedGitCheckout> {
     let dot_git = repo_dir.join(".git");
     let dot_git_meta = fs::symlink_metadata(&dot_git)
         .map_err(|_| anyhow::anyhow!("Workspace checkout has no .git entry."))?;
@@ -327,7 +333,11 @@ pub(super) fn verify_and_resolve_common_dir(
             !has_commondir_file(&gitdir)?,
             "Git directory must not contain a commondir file."
         );
-        return Ok(common);
+        return Ok(VerifiedGitCheckout {
+            common_dir: common,
+            git_dir: gitdir,
+            is_linked_worktree: false,
+        });
     }
 
     ensure!(
@@ -355,17 +365,21 @@ pub(super) fn verify_and_resolve_common_dir(
         })?;
         let backref_trimmed = backref_raw.trim_end_matches(['\r', '\n']);
         let backref = Path::new(backref_trimmed);
-        let resolved = if backref.is_absolute() {
-            backref.to_path_buf()
-        } else {
-            gitdir.join(backref)
-        };
+        ensure!(
+            backref.is_absolute(),
+            "Relative linked worktree back-references are not supported; run `git worktree repair` with absolute paths."
+        );
+        let resolved = backref.to_path_buf();
         let resolved_without_symlinks = normalize_backref_without_symlinks(&resolved);
         ensure!(
             resolved_without_symlinks.as_ref() == Some(&dot_git),
             "Linked worktree back-reference does not match this checkout; run git worktree repair if the worktree was moved."
         );
-        return Ok(common);
+        return Ok(VerifiedGitCheckout {
+            common_dir: common,
+            git_dir: gitdir,
+            is_linked_worktree: true,
+        });
     }
 
     ensure!(
@@ -396,19 +410,31 @@ pub(super) fn verify_and_resolve_common_dir(
             )
         })?;
     let resolved = if configured_worktree.is_absolute() {
-        configured_worktree
+        configured_worktree.clone()
     } else {
-        gitdir.join(configured_worktree)
+        gitdir.join(&configured_worktree)
     };
-    let resolved_canonical = dunce::canonicalize(&resolved).map_err(|_| {
-        anyhow::anyhow!("Configured core.worktree does not resolve to the workspace directory.")
-    })?;
+    let resolved_without_symlinks =
+        if is_submodule_gitdir(&gitdir) && !configured_worktree.is_absolute() {
+            normalize_lexical_allowing_parent_without_symlinks(&resolved)
+        } else {
+            normalize_backref_without_symlinks(&resolved)
+        }
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Configured core.worktree must not contain parent traversal or symlink components."
+            )
+        })?;
     ensure!(
-        resolved_canonical == repo_dir,
+        resolved_without_symlinks == repo_dir,
         "Configured core.worktree does not match the workspace directory."
     );
 
-    Ok(common)
+    Ok(VerifiedGitCheckout {
+        common_dir: common,
+        git_dir: gitdir,
+        is_linked_worktree: false,
+    })
 }
 
 fn git_dir(programs: &ProgramTable, cwd: &Path) -> Result<PathBuf> {
@@ -439,6 +465,44 @@ fn normalize_lexical_no_parent(path: &Path) -> Option<PathBuf> {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => return None,
             std::path::Component::Normal(part) => normalized.push(part),
+        }
+    }
+    Some(normalized)
+}
+
+fn is_submodule_gitdir(gitdir: &Path) -> bool {
+    gitdir.ancestors().any(|ancestor| {
+        ancestor.file_name() == Some(OsStr::new("modules"))
+            && ancestor.parent().is_some_and(|parent| {
+                parent.file_name() == Some(OsStr::new(".git")) && parent.is_dir()
+            })
+    })
+}
+
+fn normalize_lexical_allowing_parent_without_symlinks(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            std::path::Component::RootDir => normalized.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(part) => {
+                normalized.push(part);
+                match fs::symlink_metadata(&normalized) {
+                    Ok(meta) if meta.file_type().is_symlink() => return None,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+            }
         }
     }
     Some(normalized)
@@ -637,7 +701,7 @@ mod tests {
         init_repo(&programs, &repo_b)?;
 
         let manager = WorkspaceManager::load_or_new(tmp.path())?;
-        let ws_a = manager.add(&programs, repo_a.to_str().context("repo_a utf8")?)?;
+        let ws_a = manager.add(&programs, repo_a.to_str().context("repo_a utf8")?, None)?;
 
         let repo_b_git = repo_b.join(".git");
         POST_WORKTREE_ADD_HOOK.with(|slot| {
@@ -729,7 +793,7 @@ mod tests {
         fs::write(stale_admin.join("HEAD"), "ref: refs/heads/main\n")?;
 
         let manager = WorkspaceManager::load_or_new(tmp.path())?;
-        let ws_a = manager.add(&programs, repo_a.to_str().context("repo_a utf8")?)?;
+        let ws_a = manager.add(&programs, repo_a.to_str().context("repo_a utf8")?, None)?;
 
         let repo_b_git = repo_b.join(".git");
         POST_WORKTREE_ADD_HOOK.with(|slot| {
@@ -825,7 +889,7 @@ mod tests {
         )?;
 
         let manager = WorkspaceManager::load_or_new(tmp.path())?;
-        let ws = manager.add(&programs, repo.to_str().context("repo utf8")?)?;
+        let ws = manager.add(&programs, repo.to_str().context("repo utf8")?, None)?;
 
         let wt_root = tmp.path().join("worktrees");
         let cancel = CancellationToken::new();

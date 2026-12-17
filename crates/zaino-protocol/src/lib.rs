@@ -24,7 +24,7 @@ pub use jsonrpc::{
     ImportFileErrorData, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
     JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, NOT_INITIALIZED, PARSE_ERROR,
     RequestId, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
-    SyncRemoteUnreachableErrorData,
+    SyncRemoteUnreachableErrorData, WorkspaceAddErrorData,
 };
 pub use lineup::{
     LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, METHOD_LINEUP_ACTIVATE,

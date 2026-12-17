@@ -114,6 +114,33 @@ async fn only_live_callers_can_initialize_orchestration() -> anyhow::Result<()> 
     assert_eq!(post(&server, "initialize", json!({})).await?.status(), 401);
     Ok(())
 }
+
+#[tokio::test]
+async fn orchestration_tool_list_has_no_workspace_add() -> anyhow::Result<()> {
+    let (_daemon, _, _, server) = lead().await?;
+    let listed: Value = serde_json::from_slice(
+        &post(&server, "tools/list", json!({}))
+            .await?
+            .bytes()
+            .await?,
+    )?;
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .context("tools array")?;
+    assert_ne!(tools.len(), 0);
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap_or_default();
+        assert!(
+            !matches!(name, "workspace.add" | "workspace_add" | "add_workspace"),
+            "unexpected workspace add tool in MCP list: {name}"
+        );
+        assert!(
+            tool["inputSchema"]["properties"]["confirmed_common_dir"].is_null(),
+            "unexpected confirmed_common_dir param on MCP tool {name}"
+        );
+    }
+    Ok(())
+}
 #[tokio::test]
 async fn orchestration_requires_exact_host_and_no_origin() -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

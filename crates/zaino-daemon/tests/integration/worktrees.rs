@@ -1336,9 +1336,18 @@ async fn add_refuses_symlinked_worktree_backref_and_accepts_symlinked_parent_of_
     let mut ws = harness.connect().await?;
     initialize_v3(&mut ws, 1).await?;
 
-    let takeover_resp = send_rpc(
+    let repo_b_resp = send_rpc(
         &mut ws,
         2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_b})),
+    )
+    .await?;
+    assert!(repo_b_resp["error"].is_null(), "{repo_b_resp}");
+
+    let takeover_resp = send_rpc(
+        &mut ws,
+        3,
         METHOD_WORKSPACE_ADD,
         Some(json!({"path": repo_a})),
     )
@@ -1350,7 +1359,7 @@ async fn add_refuses_symlinked_worktree_backref_and_accepts_symlinked_parent_of_
 
     let legit_resp = send_rpc(
         &mut ws,
-        3,
+        4,
         METHOD_WORKSPACE_ADD,
         Some(json!({"path": symlinked_wt_path})),
     )
@@ -1358,6 +1367,303 @@ async fn add_refuses_symlinked_worktree_backref_and_accepts_symlinked_parent_of_
     assert!(
         legit_resp["error"].is_null(),
         "expected real linked worktree accessed via symlinked parent to be accepted: {legit_resp}"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_requires_confirmation_for_stale_reclaimed_linked_worktree_and_pins_when_confirmed()
+-> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo_b = harness.tmp.path().join("repo-b");
+    init_git_repo(&repo_b)?;
+    git(
+        &repo_b,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    let wt_reclaimed = harness.tmp.path().join("wt-reclaimed");
+    git(
+        &repo_b,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "reclaimed-wt",
+            "--",
+            wt_reclaimed.to_str().context("wt_reclaimed path")?,
+            "HEAD",
+        ],
+    )?;
+    std::fs::remove_dir_all(&wt_reclaimed)?;
+    std::fs::create_dir_all(&wt_reclaimed)?;
+    std::fs::write(
+        wt_reclaimed.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            repo_b.join(".git/worktrees/wt-reclaimed").display()
+        ),
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let unconfirmed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": wt_reclaimed})),
+    )
+    .await?;
+    assert_eq!(unconfirmed["error"]["code"], zaino_protocol::DOMAIN_ERROR);
+    let data = &unconfirmed["error"]["data"];
+    assert_eq!(data["kind"], "confirm_common_dir", "{unconfirmed}");
+    let expected_common = dunce::canonicalize(repo_b.join(".git"))?;
+    let expected_git = dunce::canonicalize(repo_b.join(".git/worktrees/wt-reclaimed"))?;
+    let expected_path = dunce::canonicalize(&wt_reclaimed)?;
+    assert_eq!(data["common_dir"], expected_common.display().to_string());
+    assert_eq!(data["git_dir"], expected_git.display().to_string());
+    assert_eq!(data["path"], expected_path.display().to_string());
+    assert!(
+        data["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "{unconfirmed}"
+    );
+
+    let listed = send_rpc(&mut ws, 3, METHOD_WORKSPACE_LIST, None).await?;
+    assert_eq!(
+        listed["result"]["workspaces"].as_array().map(Vec::len),
+        Some(0),
+        "{listed}"
+    );
+
+    let wrong = send_rpc(
+        &mut ws,
+        4,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({
+            "path": wt_reclaimed,
+            "confirmed_common_dir": harness.tmp.path().join("wrong/.git")
+        })),
+    )
+    .await?;
+    assert_eq!(wrong["error"]["code"], zaino_protocol::DOMAIN_ERROR);
+    assert_eq!(wrong["error"]["data"]["kind"], "confirm_common_dir");
+
+    let listed_after_wrong = send_rpc(&mut ws, 5, METHOD_WORKSPACE_LIST, None).await?;
+    assert_eq!(
+        listed_after_wrong["result"]["workspaces"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "{listed_after_wrong}"
+    );
+
+    let confirmed = send_rpc(
+        &mut ws,
+        6,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({
+            "path": wt_reclaimed,
+            "confirmed_common_dir": expected_common.display().to_string()
+        })),
+    )
+    .await?;
+    assert!(confirmed["error"].is_null(), "{confirmed}");
+    assert_eq!(
+        confirmed["result"]["workspace"]["path"],
+        expected_path.display().to_string()
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_accepts_second_linked_worktree_of_registered_repo_without_confirmation()
+-> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo_a = harness.tmp.path().join("repo-a");
+    init_git_repo(&repo_a)?;
+    git(
+        &repo_a,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    let wt_a = harness.tmp.path().join("wt-a");
+    git(
+        &repo_a,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-a-branch",
+            "--",
+            wt_a.to_str().context("wt_a path")?,
+            "HEAD",
+        ],
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let root_resp = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_a})),
+    )
+    .await?;
+    assert!(root_resp["error"].is_null(), "{root_resp}");
+
+    let wt_resp = send_rpc(
+        &mut ws,
+        3,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": wt_a})),
+    )
+    .await?;
+    assert!(wt_resp["error"].is_null(), "{wt_resp}");
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_refuses_relative_linked_worktree_backref_and_mentions_repair() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    let wt = harness.tmp.path().join("wt-rel");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "rel-branch",
+            "--",
+            wt.to_str().context("wt path")?,
+            "HEAD",
+        ],
+    )?;
+    std::fs::write(
+        repo.join(".git/worktrees/wt-rel/gitdir"),
+        "../../../wt-rel/.git\n",
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let resp = send_rpc(&mut ws, 2, METHOD_WORKSPACE_ADD, Some(json!({"path": wt}))).await?;
+    let msg = resp["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        resp["error"].is_object()
+            && msg.contains("Relative linked worktree back-references")
+            && msg.contains("git worktree repair"),
+        "expected relative backref refusal mentioning git worktree repair: {resp}"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn add_refuses_separate_git_dir_core_worktree_with_symlink_or_parent_traversal()
+-> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let separate_git = harness.tmp.path().join("separate-git");
+    let separate_work = harness.tmp.path().join("separate-work");
+    git(
+        harness.tmp.path(),
+        &[
+            "init",
+            "--separate-git-dir",
+            separate_git.to_str().context("separate_git path")?,
+            separate_work.to_str().context("separate_work path")?,
+        ],
+    )?;
+
+    let symlink_work = harness.tmp.path().join("symlink-work");
+    std::os::unix::fs::symlink(&separate_work, &symlink_work)?;
+    git(
+        &separate_git,
+        &[
+            "config",
+            "core.worktree",
+            symlink_work.to_str().context("symlink_work path")?,
+        ],
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let symlink_resp = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": separate_work})),
+    )
+    .await?;
+    let msg = symlink_resp["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        symlink_resp["error"].is_object()
+            && msg.contains("must not contain parent traversal or symlink components"),
+        "expected symlinked core.worktree refusal: {symlink_resp}"
+    );
+
+    git(
+        &separate_git,
+        &["config", "core.worktree", "../separate-work"],
+    )?;
+    let parent_resp = send_rpc(
+        &mut ws,
+        3,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": separate_work})),
+    )
+    .await?;
+    let parent_msg = parent_resp["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        parent_resp["error"].is_object()
+            && parent_msg.contains("must not contain parent traversal or symlink components"),
+        "expected parent-traversal core.worktree refusal: {parent_resp}"
     );
 
     harness.handle.shutdown().await;

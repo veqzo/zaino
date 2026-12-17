@@ -99,3 +99,98 @@ async fn only_live_callers_can_initialize_orchestration() -> anyhow::Result<()> 
     assert_eq!(post(&server, "initialize", json!({})).await?.status(), 401);
     Ok(())
 }
+async fn call(server: &Value, name: &str, arguments: Value) -> anyhow::Result<Value> {
+    let reply: Value = serde_json::from_slice(
+        &post(
+            server,
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        )
+        .await?
+        .bytes()
+        .await?,
+    )?;
+    anyhow::ensure!(
+        reply["result"]["isError"] == false,
+        "tool {name} failed: {reply}"
+    );
+    Ok(serde_json::from_str(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .context("missing result")?,
+    )?)
+}
+
+#[tokio::test]
+async fn check_runs_in_the_callers_workspace() -> anyhow::Result<()> {
+    let (daemon, _, _, server) = lead().await?;
+    std::fs::write(
+        daemon.tmp.path().join("repo/zaino.toml"),
+        "[scripts]\ncheck = 'echo verified'\n",
+    )?;
+    let result = call(&server, "run_check", json!({})).await?;
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["output"].as_str().map(str::trim), Some("verified"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_workspace_checks_out_a_new_branch_and_runs_setup() -> anyhow::Result<()> {
+    let (daemon, _, _, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(
+        repo.join("zaino.toml"),
+        "[scripts]\nsetup = 'echo ready > ready.txt'\n",
+    )?;
+    for args in [
+        vec!["add", "zaino.toml"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()?
+                .status
+                .success()
+        );
+    }
+    let result = call(&server, "create_workspace", json!({"branch":"feature"})).await?;
+    assert_eq!(result["workspace"]["branch"], "feature");
+    assert!(
+        Path::new(result["workspace"]["path"].as_str().context("worktree")?)
+            .join("ready.txt")
+            .is_file()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn agents_can_discover_workspace_tools() -> anyhow::Result<()> {
+    let (_daemon, _, _, server) = lead().await?;
+    let list: Value = serde_json::from_slice(
+        &post(&server, "tools/list", json!({}))
+            .await?
+            .bytes()
+            .await?,
+    )?;
+    let tools = list["result"]["tools"]
+        .as_array()
+        .context("missing tools")?;
+    for name in ["run_check", "create_workspace"] {
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == name && tool["inputSchema"]["type"] == "object")
+        );
+    }
+    Ok(())
+}

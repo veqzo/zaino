@@ -70,9 +70,9 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
     else {
         return empty(StatusCode::UNAUTHORIZED);
     };
-    if state.sessions.caller(auth).await.is_none() {
+    let Some(caller) = state.sessions.caller(auth).await else {
         return empty(StatusCode::UNAUTHORIZED);
-    }
+    };
     let Ok(Ok(body)) = tokio::time::timeout(
         Duration::from_secs(5),
         Limited::new(request.into_body(), 1024 * 1024).collect(),
@@ -92,6 +92,18 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
         Some("initialize") => {
             json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"zaino","version":env!("CARGO_PKG_VERSION")}})
         }
+        Some("tools/list") => json!({"tools": [
+            tool("run_check","Run check in a Workspace. Defaults to your own.",&[], &["workspace_id"]),
+            tool("create_workspace","Create a worktree on a new branch from your Workspace and run setup.",&["branch"], &[]),
+        ]}),
+        Some("tools/call") if id.is_string() || id.is_number() => {
+            match execute(state, &caller, &input["params"]).await {
+                Ok(value) => {
+                    json!({"isError":false,"content":[{"type":"text","text":value.to_string()}]})
+                }
+                Err(message) => json!({"isError":true,"content":[{"type":"text","text":message}]}),
+            }
+        }
         Some("ping") => json!({}),
         Some(method) if method.starts_with("notifications/") => return empty(StatusCode::ACCEPTED),
         _ => {
@@ -110,4 +122,140 @@ fn rpc(body: &Value) -> Reply {
         http::HeaderValue::from_static("application/json"),
     );
     response
+}
+
+fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> Value {
+    let properties: serde_json::Map<String, Value> = required
+        .iter()
+        .chain(optional)
+        .map(|key| ((*key).to_owned(), json!({"type":"string","minLength":1})))
+        .collect();
+    json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+}
+
+async fn execute(
+    state: &ServerState,
+    caller: &zaino_protocol::SessionDto,
+    params: &Value,
+) -> Result<Value, &'static str> {
+    let args = &params["arguments"];
+    match params["name"].as_str() {
+        Some("create_workspace") => {
+            use zaino_protocol::{
+                JsonRpcNotification, NOTIFY_WORKSPACE_CHANGED, WorkspaceChangedNotification,
+            };
+            let source = caller.workspace_id.clone();
+            let branch = args["branch"].as_str().ok_or("Missing branch")?.to_owned();
+            let paths = state.paths.clone();
+            let workspaces = state.workspaces.clone();
+            let cancel = state.shutdown.child_token();
+            let _stop = cancel.clone().drop_guard();
+            let _guard = workspaces.lifecycle.clone().read_owned().await;
+            let workspace = tokio::task::spawn_blocking(move || {
+                workspaces.create_worktree(
+                    paths.workspace_root()?,
+                    paths.programs(),
+                    &source,
+                    &branch,
+                    true,
+                    &cancel,
+                )
+            })
+            .await
+            .map_err(|_| "Workspace task failed")?
+            .map_err(|_| "Cannot create worktree")?;
+            let changed = WorkspaceChangedNotification {
+                operation_id: None,
+                workspace_id: workspace.id.clone(),
+                workspace: Some(workspace.clone()),
+                archived: false,
+                error: None,
+            };
+            drop(state.notifications.send(JsonRpcNotification::new(
+                NOTIFY_WORKSPACE_CHANGED,
+                json!(changed),
+            )));
+            let setup = script(
+                state,
+                workspace.clone(),
+                zaino_protocol::WorkspaceScript::Setup,
+            )
+            .await
+            .unwrap_or_else(|message| json!({"error":message}));
+            Ok(json!({"workspace":workspace,"setup":setup}))
+        }
+        Some("run_check") => {
+            let workspace_id = args["workspace_id"]
+                .as_str()
+                .unwrap_or(&caller.workspace_id);
+            let _guard = state.workspaces.lifecycle.read().await;
+            let workspace = state
+                .workspaces
+                .get(workspace_id)
+                .map_err(|_| "Unknown Workspace")?;
+            script(state, workspace, zaino_protocol::WorkspaceScript::Check).await
+        }
+        _ => Err("Unknown tool"),
+    }
+}
+
+async fn script(
+    state: &ServerState,
+    workspace: zaino_protocol::WorkspaceDto,
+    kind: zaino_protocol::WorkspaceScript,
+) -> Result<Value, &'static str> {
+    use zaino_protocol::{
+        JsonRpcNotification, NOTIFY_SCRIPT_OUTPUT, ScriptOutputEvent, ScriptOutputNotification,
+    };
+    let cancel = state.shutdown.child_token();
+    let _stop = cancel.clone().drop_guard();
+    let notifications = state.notifications.clone();
+    let operation_id = format!(
+        "mcp-{}",
+        getrandom::u64().map_err(|_| "Cannot start script")?
+    );
+    tokio::task::spawn_blocking(move || {
+        let output = std::cell::RefCell::new(String::new());
+        let send = |event| {
+            let payload = ScriptOutputNotification {
+                operation_id: operation_id.clone(),
+                workspace_id: workspace.id.clone(),
+                script: kind,
+                event,
+            };
+            drop(notifications.send(JsonRpcNotification::new(
+                NOTIFY_SCRIPT_OUTPUT,
+                json!(payload),
+            )));
+        };
+        let result = crate::workspace::script::run_script(
+            std::path::Path::new(&workspace.path),
+            kind,
+            &cancel,
+            |event| {
+                if let ScriptOutputEvent::Stdout { text } | ScriptOutputEvent::Stderr { text } =
+                    &event
+                {
+                    let mut out = output.borrow_mut();
+                    let remaining = 65536usize.saturating_sub(out.len());
+                    out.push_str(&text[..text.floor_char_boundary(remaining.min(text.len()))]);
+                }
+                send(event);
+            },
+        );
+        if !matches!(result, Ok(None)) {
+            send(ScriptOutputEvent::Finished {
+                exit_code: result.as_ref().ok().copied().flatten(),
+                error: result
+                    .as_ref()
+                    .err()
+                    .map(|_| "Workspace script failed".to_owned()),
+            });
+        }
+        result
+            .map(|code| json!({"exit_code":code,"output":output.into_inner()}))
+            .map_err(|_| "Workspace script failed")
+    })
+    .await
+    .map_err(|_| "Script task failed")?
 }

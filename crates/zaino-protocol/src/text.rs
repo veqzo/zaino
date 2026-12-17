@@ -1,11 +1,14 @@
 //! Shared text-escaping helpers for terminal and UI display.
 
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
 /// Escapes control, format, non-ASCII space, filler, private-use, unassigned,
 /// and unattached combining/variation-selector characters for safe display.
+/// Keeps at most two combining marks per base.
 #[must_use]
 pub fn escape_terminal_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
-    let mut prev_was_base = false;
+    let mut marks_left = 0;
     let mut prev_was_non_ascii_base = false;
     for character in value.chars() {
         if matches!(character, '\u{fe00}'..='\u{fe0f}') {
@@ -14,27 +17,27 @@ pub fn escape_terminal_text(value: &str) -> String {
             } else {
                 out.extend(character.escape_debug());
             }
-            prev_was_base = false;
+            marks_left = 0;
             prev_was_non_ascii_base = false;
         } else if character == '\u{034f}' || is_invisible_filler(character) {
-            out.extend(character.escape_debug());
-            prev_was_base = false;
+            out.extend(character.escape_unicode());
+            marks_left = 0;
             prev_was_non_ascii_base = false;
         } else if is_combining_mark(character) {
-            if prev_was_base {
+            if marks_left > 0 {
+                marks_left -= 1;
                 out.push(character);
             } else {
-                out.extend(character.escape_debug());
-                prev_was_base = false;
+                out.extend(character.escape_unicode());
             }
             prev_was_non_ascii_base = false;
         } else if matches!(character, '\\' | '\'' | '"') || is_rust_printable_base(character) {
             out.push(character);
-            prev_was_base = true;
+            marks_left = 2;
             prev_was_non_ascii_base = !character.is_ascii();
         } else {
             out.extend(character.escape_debug());
-            prev_was_base = false;
+            marks_left = 0;
             prev_was_non_ascii_base = false;
         }
     }
@@ -47,7 +50,10 @@ fn is_rust_printable_base(character: char) -> bool {
 }
 
 fn is_invisible_filler(character: char) -> bool {
-    matches!(character, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
+    matches!(
+        character,
+        '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{2800}' | '\u{ffa0}'
+    )
 }
 
 fn is_combining_mark(character: char) -> bool {
@@ -75,12 +81,24 @@ fn is_combining_mark(character: char) -> bool {
             | '\u{1dc0}'..='\u{1dff}'
             | '\u{20d0}'..='\u{20f0}'
             | '\u{fe20}'..='\u{fe2f}'
-    )
+    ) || (character.general_category_group() == GeneralCategoryGroup::Mark
+        && is_rust_printable_base(character))
 }
 
 #[cfg(test)]
 mod tests {
     use super::escape_terminal_text;
+
+    #[test]
+    fn escape_terminal_text_limits_marks_per_base_and_escapes_braille_blank() {
+        assert_eq!(escape_terminal_text("plain"), "plain");
+        assert_eq!(escape_terminal_text("e\u{301}"), "e\u{301}");
+        assert_eq!(escape_terminal_text("a\u{2800}b"), r"a\u{2800}b");
+        assert_eq!(
+            escape_terminal_text(&format!("a{}e\u{301}", "\u{301}".repeat(16))),
+            format!("a\u{301}\u{301}{}e\u{301}", r"\u{301}".repeat(14))
+        );
+    }
 
     #[test]
     fn escape_terminal_text_neutralizes_control_bidi_and_zero_width_characters() {

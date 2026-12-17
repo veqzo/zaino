@@ -245,7 +245,7 @@ impl WsDaemonClient {
             return Err(error("invalid SSH destination".into()));
         }
         let mut child = ssh
-            .args([destination, "zaino-daemon", "bridge"])
+            .args(["-oBatchMode=yes", destination, "zaino-daemon", "bridge"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -266,7 +266,14 @@ impl WsDaemonClient {
             .max_message_size(Some(MAX_FRAME_SIZE_BYTES))
             .max_frame_size(Some(MAX_FRAME_SIZE_BYTES));
         let stream = WebSocketStream::from_raw_socket(pipes, Role::Client, Some(config)).await;
-        Self::start(stream, destination.into(), None, Some(child)).await
+        Self::start(stream, destination.into(), None, Some(child))
+            .await
+            .map_err(|err| match err {
+                DaemonClientError::Transport { .. } | DaemonClientError::Timeout { .. } => error(
+                    "SSH Bridge failed to initialize. Check SSH authentication and the host key. Interactive prompts are disabled.".into(),
+                ),
+                other => other,
+            })
     }
 
     async fn start<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(

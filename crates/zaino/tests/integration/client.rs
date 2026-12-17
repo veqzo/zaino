@@ -381,7 +381,7 @@ fn write_fake_ssh(dir: &Path) -> anyhow::Result<PathBuf> {
         std::fs::write(
             &fake,
             r#"#!/bin/sh
-[ "$#" = 3 ] && [ "$1" = user@remote ] && [ "$2" = zaino-daemon ] && [ "$3" = bridge ] || exit 1
+[ "$#" = 4 ] && [ "$1" = -oBatchMode=yes ] && [ "$2" = user@remote ] && [ "$3" = zaino-daemon ] && [ "$4" = bridge ] || exit 1
 echo $$ > "$PID_FILE"
 exec "$DAEMON" bridge
 "#,
@@ -397,10 +397,11 @@ exec "$DAEMON" bridge
         std::fs::write(
             &fake,
             "@echo off\r\n\
-if not \"%~1\"==\"user@remote\" exit /b 1\r\n\
-if not \"%~2\"==\"zaino-daemon\" exit /b 1\r\n\
-if not \"%~3\"==\"bridge\" exit /b 1\r\n\
-if not \"%~4\"==\"\" exit /b 1\r\n\
+if not \"%~1\"==\"-oBatchMode=yes\" exit /b 1\r\n\
+if not \"%~2\"==\"user@remote\" exit /b 1\r\n\
+if not \"%~3\"==\"zaino-daemon\" exit /b 1\r\n\
+if not \"%~4\"==\"bridge\" exit /b 1\r\n\
+if not \"%~5\"==\"\" exit /b 1\r\n\
 for /f \"usebackq\" %%p in (`powershell -NoProfile -Command \"(Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId\" ^<nul`) do >\"%PID_FILE%\" echo %%p\r\n\
 \"%DAEMON%\" bridge\r\n",
         )?;
@@ -502,6 +503,22 @@ async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()>
             Some("remote")
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssh_bridge_reports_login_checks_on_early_exit() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let ssh = tokio::process::Command::new(write_fake_ssh(tmp.path())?);
+    // The fake rejects any destination other than user@remote before starting the Bridge.
+    let err = WsDaemonClient::connect_ssh(ssh, "unknown")
+        .await
+        .err()
+        .context("unexpected SSH success")?;
+    assert!(
+        err.to_string()
+            .contains("SSH authentication and the host key")
+    );
     Ok(())
 }
 

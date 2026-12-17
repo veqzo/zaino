@@ -1,5 +1,6 @@
 //! Zaino Daemon library and CLI orchestration.
 
+mod bridge;
 mod cli;
 mod drift;
 mod generate;

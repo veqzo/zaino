@@ -46,6 +46,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Forward WebSocket frames over SSH stdio to the loopback Daemon.
+    Bridge,
     /// Initialize the Store and Machine-local Daemon configuration.
     Init {
         /// Unique name for this Machine.
@@ -224,6 +226,9 @@ pub enum DaemonError {
     /// Evaluating Effective config failed.
     #[error(transparent)]
     Status(#[from] StatusError),
+    /// The SSH Bridge failed.
+    #[error("bridge failed: {0}")]
+    Bridge(anyhow::Error),
     /// WebSocket server failed to start or run.
     #[error(transparent)]
     Serve(#[from] ServerError),
@@ -306,6 +311,11 @@ where
             role,
             probe_project_mcp,
         } => run_status_command(&dir, harness.0, role.as_deref(), probe_project_mcp, out),
+        Command::Bridge => {
+            let paths = DaemonPaths::resolve_from_env()?;
+            crate::bridge::run(resolve_bind_addr(None, false)?, &paths.auth_token_path())
+                .map_err(DaemonError::Bridge)
+        }
         Command::Serve {
             bind,
             allow_remote_bind,

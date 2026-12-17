@@ -3,6 +3,7 @@
 mod auth;
 mod handlers;
 mod handshake;
+mod orchestration;
 mod watcher;
 
 use std::collections::BTreeMap;
@@ -280,6 +281,7 @@ pub(crate) async fn start_server_with_read_timeout(
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     let task = tokio::spawn(async move {
+        let agent_server = tokio::spawn(orchestration::serve(mcp, endpoint, state.clone()));
         let mut conn_tasks = tokio::task::JoinSet::new();
         loop {
             while let Some(res) = conn_tasks.try_join_next() {
@@ -330,7 +332,7 @@ pub(crate) async fn start_server_with_read_timeout(
         // Wait for connection tasks, active ACP sessions, and watcher to finish cleanly.
         while conn_tasks.join_next().await.is_some() {}
         workspace_jobs.shutdown().await;
-        drop(mcp);
+        agent_server.await.map_err(ServerError::Task)?;
         sessions.shutdown_all().await;
         while usage_tasks.join_next().await.is_some() {}
         if let Err(err) = watcher_task.await {

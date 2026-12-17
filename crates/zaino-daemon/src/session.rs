@@ -881,6 +881,21 @@ impl SessionManager {
         }
     }
 
+    pub(crate) async fn caller(&self, authorization: &str) -> Option<SessionDto> {
+        let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        for entry in entries {
+            let record = entry.record.lock().await;
+            if !record.dto.archived
+                && !record.archiving
+                && record.acp.is_some()
+                && record.authorization.as_deref() == Some(authorization)
+            {
+                return Some(record.dto.clone());
+            }
+        }
+        None
+    }
+
     async fn lookup(&self, session_id: &str) -> Result<Arc<SessionEntry>, SessionError> {
         self.sessions
             .read()

@@ -226,6 +226,13 @@ pub(crate) async fn start_server_with_read_timeout(
         source,
     })?;
 
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mcp = TcpListener::bind(addr)
+        .await
+        .map_err(|source| ServerError::Bind { addr, source })?;
+    let endpoint = mcp
+        .local_addr()
+        .map_err(|source| ServerError::Bind { addr, source })?;
     let (auth, token_lock) = publish_token(&config.paths)?;
     let token_path = config.paths.auth_token_path();
     let cleanup_path = token_path.clone();
@@ -242,6 +249,7 @@ pub(crate) async fn start_server_with_read_timeout(
     ));
     let sessions = Arc::new(
         SessionManager::load_or_new(
+            endpoint,
             config.paths.clone(),
             config.env_role.clone(),
             notif_tx.clone(),
@@ -322,6 +330,7 @@ pub(crate) async fn start_server_with_read_timeout(
         // Wait for connection tasks, active ACP sessions, and watcher to finish cleanly.
         while conn_tasks.join_next().await.is_some() {}
         workspace_jobs.shutdown().await;
+        drop(mcp);
         sessions.shutdown_all().await;
         while usage_tasks.join_next().await.is_some() {}
         if let Err(err) = watcher_task.await {

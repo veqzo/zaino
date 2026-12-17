@@ -52,6 +52,12 @@ pub struct RoleEntry {
 }
 
 impl RoleEntry {
+    /// The Daemon's built-in server requires explicit Role selection.
+    pub fn includes_orchestration(&self) -> bool {
+        let names = ["orchestration", "mcp/orchestration.toml"];
+        matches_any(&self.include_mcp, &names) && !matches_any(&self.exclude_mcp, &names)
+    }
+
     /// Evaluates whether a rule is selected for this Role on `harness` and `machine`.
     pub fn selects_rule(&self, rule: &RuleEntry, harness: &str, machine: &MachineName) -> bool {
         self.selects_with_lists(

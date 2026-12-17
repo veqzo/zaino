@@ -108,6 +108,8 @@ struct PendingPermission {
 }
 
 struct SessionRecord {
+    authorization: Option<String>,
+    orchestration: bool,
     dto: SessionDto,
     cwd: PathBuf,
     agent_session_id: Option<String>,
@@ -128,6 +130,7 @@ pub(crate) struct SessionEntry {
 
 /// Manages active and persisted Sessions across Workspaces.
 pub(crate) struct SessionManager {
+    endpoint: std::net::SocketAddr,
     sessions: RwLock<BTreeMap<String, Arc<SessionEntry>>>,
     next_session_seq: AtomicU64,
     next_perm_seq: AtomicU64,
@@ -143,6 +146,7 @@ pub(crate) struct SessionManager {
 impl SessionManager {
     /// Creates a [`SessionManager`] and loads any persisted Sessions from `<data_dir>/sessions`.
     pub(crate) fn load_or_new(
+        endpoint: std::net::SocketAddr,
         paths: DaemonPaths,
         env_role: Option<String>,
         notifications: broadcast::Sender<JsonRpcNotification>,
@@ -168,6 +172,8 @@ impl SessionManager {
             let entry = Arc::new(SessionEntry {
                 lifecycle: Mutex::new(()),
                 record: Mutex::new(SessionRecord {
+                    authorization: None,
+                    orchestration: meta.orchestration,
                     dto: meta.dto,
                     cwd: meta.cwd,
                     agent_session_id: meta.agent_session_id,
@@ -185,6 +191,7 @@ impl SessionManager {
         }
 
         Ok(Self {
+            endpoint,
             sessions: RwLock::new(sessions),
             next_session_seq: AtomicU64::new(max_seq_num + 1),
             next_perm_seq: AtomicU64::new(1),
@@ -211,8 +218,9 @@ impl SessionManager {
         cwd: &Path,
         session_id: &str,
         role: Option<String>,
-        resume: bool,
+        resume: Option<bool>,
     ) -> Result<PreparedLaunch, SessionError> {
+        let endpoint = self.endpoint;
         let paths = self.paths.clone();
         let cwd = cwd.to_owned();
         let root = self
@@ -228,7 +236,7 @@ impl SessionManager {
                 &root,
                 role,
                 env_role.as_deref(),
-                resume,
+                (resume, endpoint),
             )
         })
         .await
@@ -268,7 +276,7 @@ impl SessionManager {
         let seq_num = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("sess-{seq_num}");
         let mut launch = self
-            .prepare_launch(Arc::clone(&adapter), &cwd, &session_id, params.role, false)
+            .prepare_launch(Arc::clone(&adapter), &cwd, &session_id, params.role, None)
             .await?;
         let (acp, in_rx) = AcpClient::spawn(
             &launch.spec,
@@ -317,6 +325,8 @@ impl SessionManager {
         };
 
         let mut record = SessionRecord {
+            orchestration: launch.authorization.is_some(),
+            authorization: launch.authorization.take(),
             dto: dto.clone(),
             cwd,
             agent_session_id: Some(agent_session_id),
@@ -499,7 +509,7 @@ impl SessionManager {
         entry: &Arc<SessionEntry>,
     ) -> Result<(Arc<AcpClient>, String), SessionError> {
         let _lifecycle = entry.lifecycle.lock().await;
-        let (harness_id, cwd, agent_session_id, role) = {
+        let (harness_id, cwd, agent_session_id, role, enabled) = {
             let guard = entry.record.lock().await;
             if guard.dto.archived {
                 return Err(SessionError::Archived {
@@ -544,6 +554,7 @@ impl SessionManager {
                 guard.cwd.clone(),
                 agent_session_id,
                 guard.dto.role.clone(),
+                guard.orchestration,
             )
         };
 
@@ -555,7 +566,7 @@ impl SessionManager {
                 })?;
         let harness = adapter.config_harness();
         let mut launch = self
-            .prepare_launch(adapter, &cwd, session_id, role, true)
+            .prepare_launch(adapter, &cwd, session_id, role, Some(enabled))
             .await?;
         let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take(), harness)?;
         let acp = Arc::new(acp);
@@ -579,6 +590,7 @@ impl SessionManager {
                 dto: guard.dto.clone(),
                 cwd: guard.cwd.clone(),
                 agent_session_id: guard.agent_session_id.clone(),
+                orchestration: guard.orchestration,
                 supports_load_session: false,
                 applied_policies: guard.applied_policies.clone(),
             };
@@ -605,6 +617,7 @@ impl SessionManager {
 
         {
             let mut guard = entry.record.lock().await;
+            guard.authorization = launch.authorization.take();
             guard.acp = Some(Arc::clone(&acp));
             guard.supports_load_session = true;
             guard.archiving = false;
@@ -619,6 +632,7 @@ impl SessionManager {
                 dto: guard.dto.clone(),
                 cwd: guard.cwd.clone(),
                 agent_session_id: guard.agent_session_id.clone(),
+                orchestration: guard.orchestration,
                 supports_load_session: true,
                 applied_policies: guard.applied_policies.clone(),
             };
@@ -1208,6 +1222,7 @@ fn record_and_emit(
         dto: record.dto.clone(),
         cwd: record.cwd.clone(),
         agent_session_id: record.agent_session_id.clone(),
+        orchestration: record.orchestration,
         supports_load_session: record.supports_load_session,
         applied_policies: record.applied_policies.clone(),
     };

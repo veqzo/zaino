@@ -11,6 +11,8 @@ use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, Session
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PersistedSessionMeta {
     pub(crate) dto: SessionDto,
+    #[serde(default)]
+    pub(crate) orchestration: bool,
     pub(crate) cwd: PathBuf,
     pub(crate) agent_session_id: Option<String>,
     pub(crate) supports_load_session: bool,

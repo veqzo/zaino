@@ -1,5 +1,6 @@
 mod guards;
 mod lineups;
+mod orchestration;
 mod subagents;
 mod usage;
 

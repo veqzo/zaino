@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -96,7 +97,9 @@ impl WorkspaceManager {
         } else {
             args.extend(["--", path_str, branch]);
         }
+        let mut worktree_added = false;
         let created = git_mutating(programs, &common, &args).and_then(|_| {
+            worktree_added = true;
             #[cfg(test)]
             run_post_worktree_add_hook(&path);
 
@@ -105,15 +108,6 @@ impl WorkspaceManager {
                 fs::symlink_metadata(&dot_git).is_ok_and(|meta| meta.is_file());
             let actual_common = common_dir(programs, &path).ok();
             if !dot_git_is_regular_file || actual_common.as_ref() != Some(&common) {
-                if let Some(live_common) = actual_common
-                    && let Err(cleanup) = git_mutating(
-                        programs,
-                        &live_common,
-                        &["worktree", "remove", "--force", "--", path_str],
-                    )
-                {
-                    tracing::debug!(?cleanup, "could not remove mismatched worktree");
-                }
                 bail!("Workspace repository changed");
             }
 
@@ -146,16 +140,35 @@ impl WorkspaceManager {
                 Ok(workspace)
             }
             Err(error) => {
-                if fs::symlink_metadata(path.join(".git")).is_ok_and(|meta| meta.is_file())
-                    && common_dir(programs, &path).ok().as_ref() == Some(&common)
-                    && let Err(cleanup) = git_mutating(
-                        programs,
-                        &common,
-                        &["worktree", "remove", "--force", "--", path_str],
-                    )
-                {
-                    drop(slot.keep());
-                    return Err(error.context(format!("cleanup failed at {path_str}: {cleanup:#}")));
+                if worktree_added {
+                    if fs::symlink_metadata(path.join(".git")).is_ok_and(|meta| meta.is_file())
+                        && common_dir(programs, &path).ok().as_ref() == Some(&common)
+                    {
+                        if let Err(cleanup) = git_mutating(
+                            programs,
+                            &common,
+                            &["worktree", "remove", "--force", "--", path_str],
+                        ) {
+                            drop(slot.keep());
+                            return Err(
+                                error.context(format!("cleanup failed at {path_str}: {cleanup:#}"))
+                            );
+                        }
+                    } else {
+                        // Drop the temporary checkout before pruning so Git removes the stale admin entry.
+                        drop(slot);
+                        if let Err(cleanup) =
+                            git_mutating(programs, &common, &["worktree", "prune"])
+                        {
+                            tracing::debug!(?cleanup, "could not prune mismatched worktree");
+                        }
+                    }
+                    if start_point.is_some()
+                        && let Err(cleanup) =
+                            git_mutating(programs, &common, &["branch", "-D", "--", branch])
+                    {
+                        tracing::debug!(?cleanup, "could not delete branch from failed worktree");
+                    }
                 }
                 Err(error)
             }
@@ -289,42 +302,158 @@ impl WorkspaceManager {
     }
 }
 
-pub(super) fn verify_gitdir_backref(
+pub(super) fn verify_and_resolve_common_dir(
     programs: &ProgramTable,
     repo_dir: &Path,
-    dot_git: &Path,
-) -> Result<()> {
+) -> Result<PathBuf> {
+    let dot_git = repo_dir.join(".git");
+    let dot_git_meta = fs::symlink_metadata(&dot_git)
+        .map_err(|_| anyhow::anyhow!("Workspace checkout has no .git entry."))?;
+    ensure!(
+        !dot_git_meta.file_type().is_symlink(),
+        "Workspace .git entry must not be a symlink."
+    );
+
+    let gitdir = git_dir(programs, repo_dir)?;
+    let common = common_dir(programs, repo_dir)?;
+
+    if dot_git_meta.is_dir() {
+        ensure!(
+            gitdir == common && gitdir == dot_git,
+            "Git directory must match Git common directory."
+        );
+        ensure!(
+            !has_commondir_file(&gitdir)?,
+            "Git directory must not contain a commondir file."
+        );
+        return Ok(common);
+    }
+
+    ensure!(
+        dot_git_meta.is_file(),
+        "Workspace .git entry must be a directory or regular file."
+    );
+    ensure!(
+        !gitdir.starts_with(repo_dir),
+        "Git directory must not reside inside the workspace checkout."
+    );
+
+    if gitdir
+        .parent()
+        .is_some_and(|parent| parent == common.join("worktrees"))
+    {
+        ensure!(
+            !has_commondir_file(&common)?,
+            "Git common directory must not contain a commondir file."
+        );
+        let backref_path = gitdir.join("gitdir");
+        let backref_raw = fs::read_to_string(&backref_path).map_err(|_| {
+            anyhow::anyhow!(
+                "Linked worktree back-reference is missing; run git worktree repair if the worktree was moved."
+            )
+        })?;
+        let backref_trimmed = backref_raw.trim_end_matches(['\r', '\n']);
+        let backref = Path::new(backref_trimmed);
+        let resolved = if backref.is_absolute() {
+            backref.to_path_buf()
+        } else {
+            gitdir.join(backref)
+        };
+        let resolved_canonical = dunce::canonicalize(&resolved).ok();
+        ensure!(
+            resolved_canonical.as_ref() == Some(&dot_git),
+            "Linked worktree back-reference does not match this checkout; run git worktree repair if the worktree was moved."
+        );
+        return Ok(common);
+    }
+
+    ensure!(
+        !has_commondir_file(&gitdir)?,
+        "Git directory must not contain a commondir file."
+    );
+    ensure!(
+        gitdir == common,
+        "Git directory must match Git common directory."
+    );
+    ensure!(
+        gitdir.file_name() != Some(OsStr::new(".git")),
+        "Git file target must not point to another checkout's .git directory."
+    );
+
+    let toplevel = show_toplevel(programs, repo_dir)?;
+    ensure!(
+        toplevel == repo_dir,
+        "Git worktree root does not match the workspace directory."
+    );
+
+    if let Some(configured_worktree) = read_core_worktree(programs, repo_dir, &gitdir)? {
+        let resolved = if configured_worktree.is_absolute() {
+            configured_worktree
+        } else {
+            gitdir.join(configured_worktree)
+        };
+        let resolved_canonical = dunce::canonicalize(&resolved).map_err(|_| {
+            anyhow::anyhow!("Configured core.worktree does not resolve to the workspace directory.")
+        })?;
+        ensure!(
+            resolved_canonical == repo_dir,
+            "Configured core.worktree does not match the workspace directory."
+        );
+    }
+
+    Ok(common)
+}
+
+fn git_dir(programs: &ProgramTable, cwd: &Path) -> Result<PathBuf> {
     let output = git(
         programs,
-        repo_dir,
+        cwd,
         &["rev-parse", "--path-format=absolute", "--git-dir"],
     )?;
-    let gitdir_raw = output.stdout_lossy();
-    let gitdir = dunce::canonicalize(gitdir_raw.trim_end_matches(['\r', '\n']))
-        .context("resolve Git directory")?;
-    let backref_path = gitdir.join("gitdir");
-    let backref_raw = fs::read_to_string(&backref_path).with_context(|| {
-        format!(
-            ".git file target {} has no gitdir back-reference",
-            gitdir.display()
-        )
-    })?;
-    let backref_trimmed = backref_raw.trim_end_matches(['\r', '\n']);
-    let backref = Path::new(backref_trimmed);
-    let resolved = if backref.is_absolute() {
-        backref.to_path_buf()
-    } else {
-        gitdir.join(backref)
-    };
-    let resolved_canonical = dunce::canonicalize(&resolved)
-        .with_context(|| format!("resolve gitdir back-reference {}", resolved.display()))?;
-    ensure!(
-        resolved_canonical == dot_git,
-        ".git file target {} does not point back to {}",
-        gitdir.display(),
-        dot_git.display()
-    );
-    Ok(())
+    let value = output.stdout_lossy();
+    dunce::canonicalize(value.trim_end_matches(['\r', '\n'])).context("resolve Git directory")
+}
+
+fn show_toplevel(programs: &ProgramTable, cwd: &Path) -> Result<PathBuf> {
+    let output = git(programs, cwd, &["rev-parse", "--show-toplevel"])?;
+    let value = output.stdout_lossy();
+    dunce::canonicalize(value.trim_end_matches(['\r', '\n'])).context("resolve Git worktree root")
+}
+
+fn has_commondir_file(dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(dir.join("commondir")) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).context("inspect commondir"),
+    }
+}
+
+fn read_core_worktree(
+    programs: &ProgramTable,
+    repo_dir: &Path,
+    gitdir: &Path,
+) -> Result<Option<PathBuf>> {
+    let config_path = gitdir.join("config");
+    let config_str = config_path
+        .to_str()
+        .context("Git config path is not UTF-8")?;
+    let output = run_workspace_git_raw(
+        programs,
+        Some(repo_dir),
+        ["config", "--file", config_str, "--get", "core.worktree"],
+        WORKSPACE_GIT_TIMEOUT,
+        WorkspaceGitAccess::ReadOnly,
+    )?;
+    if output.status.success() {
+        let value = output.stdout_lossy();
+        let trimmed = value.trim_end_matches(['\r', '\n']);
+        ensure!(!trimmed.is_empty(), "Configured core.worktree is empty.");
+        return Ok(Some(PathBuf::from(trimmed)));
+    }
+    if output.status.code() == Some(1) && output.stderr.is_empty() {
+        return Ok(None);
+    }
+    bail!("Failed to inspect core.worktree in Git configuration.");
 }
 
 pub(super) fn common_dir(programs: &ProgramTable, cwd: &Path) -> Result<PathBuf> {
@@ -453,6 +582,34 @@ mod tests {
             &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
         )?;
         assert_eq!(b_refs.stdout_lossy().trim(), "main");
+
+        // No leftover branch or worktree admin entry remains in repo_a.
+        let a_refs = git(
+            &programs,
+            &repo_a,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        )?;
+        assert_eq!(a_refs.stdout_lossy().trim(), "main");
+        let worktrees_admin = repo_a.join(".git/worktrees");
+        if worktrees_admin.exists() {
+            let entries: Vec<_> =
+                fs::read_dir(&worktrees_admin)?.collect::<std::result::Result<Vec<_>, _>>()?;
+            assert!(
+                entries.is_empty(),
+                "expected empty .git/worktrees in repo_a: {entries:?}"
+            );
+        }
+
+        // Retrying with the same branch name and new_branch=true succeeds.
+        let retried = manager.create_worktree(
+            &wt_root,
+            &programs,
+            &ws_a.id,
+            "raced-branch",
+            true,
+            &cancel,
+        )?;
+        assert_eq!(retried.branch.as_deref(), Some("raced-branch"));
         Ok(())
     }
 

@@ -830,3 +830,286 @@ async fn add_refuses_forged_gitdir_file_pointing_at_another_repo() -> anyhow::Re
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn add_accepts_plain_repo_linked_worktree_submodule_and_separate_git_dir()
+-> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let commit_args = [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "init",
+    ];
+
+    let plain = harness.tmp.path().join("plain");
+    init_git_repo(&plain)?;
+    git(&plain, &commit_args)?;
+
+    let linked = harness.tmp.path().join("linked-wt");
+    git(
+        &plain,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "linked",
+            "--",
+            linked.to_str().context("linked path")?,
+            "HEAD",
+        ],
+    )?;
+
+    let sub_origin = harness.tmp.path().join("sub-origin");
+    init_git_repo(&sub_origin)?;
+    git(&sub_origin, &commit_args)?;
+    let super_repo = harness.tmp.path().join("super");
+    init_git_repo(&super_repo)?;
+    git(&super_repo, &commit_args)?;
+    git(
+        &super_repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_origin.to_str().context("sub_origin path")?,
+            "libs/sub",
+        ],
+    )?;
+    let submodule = super_repo.join("libs/sub");
+
+    let separate_git = harness.tmp.path().join("separate-git");
+    let separate_work = harness.tmp.path().join("separate-work");
+    git(
+        harness.tmp.path(),
+        &[
+            "init",
+            "--separate-git-dir",
+            separate_git.to_str().context("separate_git path")?,
+            separate_work.to_str().context("separate_work path")?,
+        ],
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let plain_resp = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": plain})),
+    )
+    .await?;
+    assert!(plain_resp["error"].is_null(), "{plain_resp}");
+
+    let linked_resp = send_rpc(
+        &mut ws,
+        3,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": linked})),
+    )
+    .await?;
+    assert!(linked_resp["error"].is_null(), "{linked_resp}");
+
+    let sub_resp = send_rpc(
+        &mut ws,
+        4,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": submodule})),
+    )
+    .await?;
+    assert!(sub_resp["error"].is_null(), "{sub_resp}");
+    let sub_id = sub_resp["result"]["workspace"]["id"]
+        .as_str()
+        .context("submodule workspace id")?
+        .to_owned();
+
+    let sub_readd = send_rpc(
+        &mut ws,
+        5,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": submodule})),
+    )
+    .await?;
+    assert_eq!(
+        sub_readd["result"]["workspace"]["id"], sub_id,
+        "{sub_readd}"
+    );
+
+    let separate_resp = send_rpc(
+        &mut ws,
+        6,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": separate_work})),
+    )
+    .await?;
+    assert!(separate_resp["error"].is_null(), "{separate_resp}");
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_refuses_moved_linked_worktree_and_mentions_repair() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    let original_wt = harness.tmp.path().join("wt-original");
+    let moved_wt = harness.tmp.path().join("wt-moved");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "moved-branch",
+            "--",
+            original_wt.to_str().context("original_wt path")?,
+            "HEAD",
+        ],
+    )?;
+    std::fs::rename(&original_wt, &moved_wt)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let resp = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": moved_wt})),
+    )
+    .await?;
+    let msg = resp["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        resp["error"].is_object() && msg.contains("git worktree repair"),
+        "expected refusal mentioning `git worktree repair`: {resp}"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_refuses_tampered_commondir_fake_admin_dir_and_symlink() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let other_repo = harness.tmp.path().join("other-repo");
+    init_git_repo(&other_repo)?;
+    git(
+        &other_repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    )?;
+
+    // 1. .git directory containing an agent-written commondir file.
+    let dir_commondir = harness.tmp.path().join("dir-commondir");
+    init_git_repo(&dir_commondir)?;
+    std::fs::write(
+        dir_commondir.join(".git/commondir"),
+        format!("{}\n", other_repo.join(".git").display()),
+    )?;
+
+    // 2. Fake admin dir inside the checkout with matching gitdir back-reference and commondir.
+    let fake_admin_checkout = harness.tmp.path().join("fake-admin-checkout");
+    let fake_admin = fake_admin_checkout.join("fake-admin");
+    std::fs::create_dir_all(fake_admin.join("objects"))?;
+    std::fs::create_dir_all(fake_admin.join("refs"))?;
+    std::fs::write(fake_admin.join("HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::write(
+        fake_admin.join("commondir"),
+        format!("{}\n", other_repo.join(".git").display()),
+    )?;
+    std::fs::write(
+        fake_admin.join("gitdir"),
+        format!("{}\n", fake_admin_checkout.join(".git").display()),
+    )?;
+    std::fs::write(
+        fake_admin_checkout.join(".git"),
+        format!("gitdir: {}\n", fake_admin.display()),
+    )?;
+
+    // 3. Previously registered workspace tampered before re-add.
+    let readd_tampered = harness.tmp.path().join("readd-tampered");
+    init_git_repo(&readd_tampered)?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+
+    let registered = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": readd_tampered})),
+    )
+    .await?;
+    assert!(registered["error"].is_null(), "{registered}");
+    std::fs::write(
+        readd_tampered.join(".git/commondir"),
+        format!("{}\n", other_repo.join(".git").display()),
+    )?;
+
+    let mut next_id = 3;
+    for path in [&dir_commondir, &fake_admin_checkout, &readd_tampered] {
+        let resp = send_rpc(
+            &mut ws,
+            next_id,
+            METHOD_WORKSPACE_ADD,
+            Some(json!({"path": path})),
+        )
+        .await?;
+        next_id += 1;
+        assert!(
+            resp["error"].is_object(),
+            "expected tampered checkout at {} to be refused: {resp}",
+            path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let symlink_checkout = harness.tmp.path().join("symlink-checkout");
+        std::fs::create_dir_all(&symlink_checkout)?;
+        std::os::unix::fs::symlink(other_repo.join(".git"), symlink_checkout.join(".git"))?;
+        let resp = send_rpc(
+            &mut ws,
+            next_id,
+            METHOD_WORKSPACE_ADD,
+            Some(json!({"path": symlink_checkout})),
+        )
+        .await?;
+        assert!(
+            resp["error"].is_object(),
+            "expected symlinked .git to be refused: {resp}"
+        );
+    }
+
+    harness.handle.shutdown().await;
+    Ok(())
+}

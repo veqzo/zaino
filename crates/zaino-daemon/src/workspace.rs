@@ -177,22 +177,13 @@ impl WorkspaceManager {
             });
         }
 
-        let dot_git = canonical.join(".git");
-        if dot_git.is_file() {
-            worktree::verify_gitdir_backref(programs, &canonical, &dot_git).map_err(|err| {
+        let common =
+            worktree::verify_and_resolve_common_dir(programs, &canonical).map_err(|err| {
                 WorkspaceError::NotGitRepository {
                     path: canonical_str.clone(),
                     reason: err.to_string(),
                 }
             })?;
-        }
-
-        let common = worktree::common_dir(programs, &canonical).map_err(|err| {
-            WorkspaceError::NotGitRepository {
-                path: canonical_str.clone(),
-                reason: err.to_string(),
-            }
-        })?;
 
         let branch = read_current_branch(programs, &canonical);
         let name = canonical

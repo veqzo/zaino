@@ -372,10 +372,63 @@ async fn ws_daemon_client_auto_starts_live_daemon_and_receives_watch_notificatio
     Ok(())
 }
 
-#[cfg(unix)]
+/// Writes a fake `ssh` that records its own PID and runs the local Bridge.
+fn write_fake_ssh(dir: &Path) -> anyhow::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fake = dir.join("ssh");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = user@remote ] && [ "$2" = zaino-daemon ] && [ "$3" = bridge ] || exit 1
+echo $$ > "$PID_FILE"
+exec "$DAEMON" bridge
+"#,
+        )?;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+        Ok(fake)
+    }
+    #[cfg(windows)]
+    {
+        // A batch file cannot exec, so it records its own PID through its PowerShell child.
+        // That child reads NUL so it cannot consume the handshake from the stdin pipe.
+        let fake = dir.join("ssh.cmd");
+        std::fs::write(
+            &fake,
+            "@echo off\r\n\
+if not \"%~1\"==\"user@remote\" exit /b 1\r\n\
+if not \"%~2\"==\"zaino-daemon\" exit /b 1\r\n\
+if not \"%~3\"==\"bridge\" exit /b 1\r\n\
+if not \"%~4\"==\"\" exit /b 1\r\n\
+for /f \"usebackq\" %%p in (`powershell -NoProfile -Command \"(Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId\" ^<nul`) do >\"%PID_FILE%\" echo %%p\r\n\
+\"%DAEMON%\" bridge\r\n",
+        )?;
+        Ok(fake)
+    }
+}
+
+fn process_exists(pid: u32) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    {
+        let pid = i32::try_from(pid)?;
+        Ok(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok())
+    }
+    #[cfg(windows)]
+    {
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()?;
+        anyhow::ensure!(out.status.success(), "tasklist failed");
+        let pid = pid.to_string();
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .any(|word| word == pid))
+    }
+}
+
 #[tokio::test]
 async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     let tmp = TempDir::new()?;
     let daemon = resolve_or_build_daemon_bin()?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, allocate_free_loopback_port()?));
@@ -403,16 +456,7 @@ async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()>
         env_overrides: env.clone(),
     })
     .await?;
-    let fake = tmp.path().join("ssh");
-    std::fs::write(
-        &fake,
-        r#"#!/bin/sh
-[ "$#" = 3 ] && [ "$1" = user@remote ] && [ "$2" = zaino-daemon ] && [ "$3" = bridge ] || exit 1
-echo $$ > "$PID_FILE"
-exec "$DAEMON" bridge
-"#,
-    )?;
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+    let fake = write_fake_ssh(tmp.path())?;
     let pid_path = tmp.path().join("pid");
     for attempt in 0..2 {
         let mut ssh = tokio::process::Command::new(&fake);
@@ -430,14 +474,15 @@ exec "$DAEMON" bridge
             Ok::<_, anyhow::Error>(())
         })
         .await??;
-        let pid = nix::unistd::Pid::from_raw(std::fs::read_to_string(&pid_path)?.trim().parse()?);
+        let pid: u32 = std::fs::read_to_string(&pid_path)?.trim().parse()?;
         drop(client);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while nix::sys::signal::kill(pid, None).is_ok() {
+            while process_exists(pid)? {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            Ok::<_, anyhow::Error>(())
         })
-        .await?;
+        .await??;
         assert_eq!(
             live.client.daemon_status().await?.machine.as_deref(),
             Some("remote")

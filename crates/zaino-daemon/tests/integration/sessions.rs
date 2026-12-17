@@ -477,7 +477,7 @@ async fn agy_session_isolates_role_config_and_removes_it_on_archive() -> anyhow:
 
     let id = &created["result"]["session"]["id"];
     // Model an existing Session from before both Harnesses shared a config layout.
-    let old_root = home.join("data/session-configs");
+    let old_root = home.join("data").join("session-configs");
     std::fs::create_dir(&old_root)?;
     let legacy_dir = old_root.join(id.as_str().context("Session ID")?);
     std::fs::rename(dir, &legacy_dir)?;

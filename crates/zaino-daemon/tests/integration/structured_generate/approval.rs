@@ -284,3 +284,87 @@ fn generate_bootstraps_native_mcp_and_withholds_changes_on_piped_stdin() -> anyh
     assert_eq!(retained["spinnerTipsEnabled"], false);
     Ok(())
 }
+
+#[test]
+fn approve_all_skips_workspace_entries_and_explicit_id_prints_escaped_text() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let store = tmp.path().join(".zaino");
+    write_file(
+        &store,
+        "hooks/fixture.toml",
+        br#"
+harnesses = ["agy"]
+event = "SessionStart"
+command = "echo native-action"
+"#,
+    )?;
+    let first = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(first.status.success(), "{}", stderr_text(&first));
+
+    let record_path = tmp.path().join("data/command-approvals.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&record_path)?)?;
+    let native_id = record["pending"][0]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing native pending id"))?
+        .to_owned();
+    let ws_id = "ws-script-id-fixture".to_owned();
+    record["pending"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("pending array"))?
+        .push(json!({
+            "id": ws_id,
+            "harness": "workspace",
+            "store_path": "/tmp/repo/zaino.toml [scripts].check",
+            "old": null,
+            "new": "\"echo ws-action\u{1b}[2J\""
+        }));
+    fs::write(&record_path, serde_json::to_vec_pretty(&record)?)?;
+
+    let all = daemon_cmd(&tmp).args(["approve", "--all"]).output()?;
+    assert!(all.status.success(), "{}", stderr_text(&all));
+    let all_out = String::from_utf8(all.stdout)?;
+    assert!(all_out.contains("Approved 1 command(s)."), "{all_out}");
+    assert!(all_out.contains(&native_id), "{all_out}");
+    assert!(all_out.contains("echo native-action"), "{all_out}");
+    assert!(
+        all_out.contains("Left 1 workspace script(s) pending"),
+        "{all_out}"
+    );
+    assert!(all_out.contains(&ws_id), "{all_out}");
+    assert!(!all_out.contains('\u{1b}'), "{all_out}");
+
+    let after_all: Value = serde_json::from_slice(&fs::read(&record_path)?)?;
+    assert_eq!(after_all["approved"], json!([native_id]));
+    assert_eq!(after_all["pending"].as_array().map(Vec::len), Some(1));
+    assert_eq!(after_all["pending"][0]["id"], ws_id);
+
+    let explicit = daemon_cmd(&tmp).args(["approve", &ws_id]).output()?;
+    assert!(explicit.status.success(), "{}", stderr_text(&explicit));
+    let explicit_out = String::from_utf8(explicit.stdout)?;
+    assert!(
+        explicit_out.contains("Approved 1 command(s)."),
+        "{explicit_out}"
+    );
+    assert!(explicit_out.contains(&ws_id), "{explicit_out}");
+    assert!(
+        explicit_out.contains("echo ws-action\\u{1b}[2J"),
+        "{explicit_out}"
+    );
+    assert!(!explicit_out.contains('\u{1b}'), "{explicit_out}");
+    assert!(
+        explicit_out.contains("No pending command approvals."),
+        "{explicit_out}"
+    );
+
+    let after_explicit: Value = serde_json::from_slice(&fs::read(&record_path)?)?;
+    assert_eq!(after_explicit["pending"], json!([]));
+    assert!(
+        after_explicit["approved"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == &ws_id))
+    );
+    Ok(())
+}

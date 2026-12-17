@@ -217,7 +217,8 @@ script name and quoted command. Its ID hashes a JSON array containing
 `workspace-script-v1`, the canonical checkout path, the script name and
 the exact parsed command. Review individual entries in Client Settings
 through `config.approve`. The existing CLI approval commands also use this
-record. If MCP creates the record before the first generation, the optional
+record, except `zaino-daemon approve --all` skips `workspace` entries so each
+workspace script requires an explicit ID. If MCP creates the record before the first generation, the optional
 `awaiting_first_generate` flag keeps native approval initialization with
 that generation. No approval comes from the Store or the checkout. The hash does
 not cover programs or files that the command uses.

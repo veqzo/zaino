@@ -12,7 +12,7 @@ use zaino_config::{
 };
 use zaino_harness::Harness;
 
-use crate::generate::approval::approve;
+use crate::generate::approval::approve_with_details;
 use crate::generate::{
     GenerateError, GenerateOptions, GenerateReport, run_generate_with_options,
     run_generate_with_prompt,
@@ -270,14 +270,24 @@ where
         } => run_init(&machine, remote.as_deref(), role.as_deref(), out),
         Command::Generate { overwrite } => run_generate_command(overwrite, out, err),
         Command::Approve { all, ids } => {
-            let result = approve(&DaemonPaths::resolve_from_env()?, &ids, all)?;
+            let outcome = approve_with_details(&DaemonPaths::resolve_from_env()?, &ids, all)?;
             if all || !ids.is_empty() {
-                writeln!(out, "Approved {} command(s).", result.approved)?;
+                writeln!(out, "Approved {} command(s).", outcome.result.approved)?;
+                for entry in &outcome.approved_entries {
+                    writeln!(out, "  {} {}", entry.id, escape_output_path(&entry.new))?;
+                }
+                if all && outcome.skipped_workspace > 0 {
+                    writeln!(
+                        out,
+                        "Left {} workspace script(s) pending; pass explicit IDs to approve them.",
+                        outcome.skipped_workspace
+                    )?;
+                }
             }
-            if result.pending_approvals.is_empty() {
+            if outcome.result.pending_approvals.is_empty() {
                 writeln!(out, "No pending command approvals.")?;
             }
-            for entry in &result.pending_approvals {
+            for entry in &outcome.result.pending_approvals {
                 write_pending_approval(out, entry)?;
             }
             Ok(())
@@ -421,7 +431,7 @@ fn write_pending_approval(
         "  Old: {}",
         entry.old.as_deref().unwrap_or("(none identified)")
     )?;
-    writeln!(out, "  New: {}", entry.new)
+    writeln!(out, "  New: {}", escape_output_path(&entry.new))
 }
 
 fn run_sync_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {

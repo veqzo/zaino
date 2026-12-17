@@ -140,11 +140,25 @@ pub(crate) fn workspace_script(
     Ok(false)
 }
 
+pub(crate) struct ApproveOutcome {
+    pub(crate) result: ConfigApproveResult,
+    pub(crate) approved_entries: Vec<PendingApproval>,
+    pub(crate) skipped_workspace: usize,
+}
+
 pub(crate) fn approve(
     paths: &DaemonPaths,
     ids: &[String],
     all: bool,
 ) -> Result<ConfigApproveResult, GenerateError> {
+    approve_with_details(paths, ids, all).map(|outcome| outcome.result)
+}
+
+pub(crate) fn approve_with_details(
+    paths: &DaemonPaths,
+    ids: &[String],
+    all: bool,
+) -> Result<ApproveOutcome, GenerateError> {
     let _lock = lock_record(paths)?;
     let mut record = load(paths)?.unwrap_or_default();
     if ids
@@ -153,22 +167,39 @@ pub(crate) fn approve(
     {
         return Err(GenerateError::UnknownApproval);
     }
-    let before = record.pending.len();
-    record.pending.retain(|entry| {
-        if all || ids.contains(&entry.id) {
+    let mut approved_entries = Vec::new();
+    let mut retained = Vec::with_capacity(record.pending.len());
+    for entry in record.pending.drain(..) {
+        // `--all` approves only native entries; agent-triggered workspace scripts
+        // require explicit IDs after reviewing the checkout and command text.
+        if (all && entry.harness != WORKSPACE) || ids.contains(&entry.id) {
             record.approved.insert(entry.id.clone());
-            false
+            approved_entries.push(entry);
         } else {
-            true
+            retained.push(entry);
         }
-    });
-    let approved = before - record.pending.len();
+    }
+    record.pending = retained;
+    let approved = approved_entries.len();
     if approved > 0 {
         save(paths, &record)?;
     }
-    Ok(ConfigApproveResult {
-        approved,
-        pending_approvals: record.pending,
+    let skipped_workspace = if all {
+        record
+            .pending
+            .iter()
+            .filter(|entry| entry.harness == WORKSPACE)
+            .count()
+    } else {
+        0
+    };
+    Ok(ApproveOutcome {
+        result: ConfigApproveResult {
+            approved,
+            pending_approvals: record.pending,
+        },
+        approved_entries,
+        skipped_workspace,
     })
 }
 

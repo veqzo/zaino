@@ -466,6 +466,20 @@ async fn ssh_bridge_reconnects_and_receives_store_events() -> anyhow::Result<()>
             .env("PID_FILE", &pid_path);
         let (client, init) = WsDaemonClient::connect_ssh(ssh, "user@remote").await?;
         assert_eq!(init.machine.as_deref(), Some("remote"));
+        // Settings competes with the other startup requests on the same connection.
+        let (sync, usage, workspaces, lineups, status) = tokio::join!(
+            biased;
+            client.sync_status(),
+            client.usage_get(),
+            client.workspace_list(),
+            client.lineup_list(),
+            client.daemon_status(),
+        );
+        assert_eq!(status?.machine, init.machine);
+        sync?;
+        usage?;
+        workspaces?;
+        lineups?;
         let mut events = client.subscribe_notifications();
         std::fs::create_dir_all(store.join("rules"))?;
         std::fs::write(store.join(format!("rules/remote-{attempt}.md")), "# Remote")?;

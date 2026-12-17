@@ -13,6 +13,8 @@ pub(crate) struct PersistedSessionMeta {
     pub(crate) dto: SessionDto,
     #[serde(default)]
     pub(crate) orchestration: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) parent_id: Option<String>,
     pub(crate) cwd: PathBuf,
     pub(crate) agent_session_id: Option<String>,
     pub(crate) supports_load_session: bool,

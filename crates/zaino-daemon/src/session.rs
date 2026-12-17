@@ -110,6 +110,7 @@ struct PendingPermission {
 struct SessionRecord {
     authorization: Option<String>,
     orchestration: bool,
+    parent_id: Option<String>,
     dto: SessionDto,
     cwd: PathBuf,
     agent_session_id: Option<String>,
@@ -174,6 +175,7 @@ impl SessionManager {
                 record: Mutex::new(SessionRecord {
                     authorization: None,
                     orchestration: meta.orchestration,
+                    parent_id: meta.parent_id,
                     dto: meta.dto,
                     cwd: meta.cwd,
                     agent_session_id: meta.agent_session_id,
@@ -247,7 +249,15 @@ impl SessionManager {
     /// Creates a Session in a Workspace, spawns its ACP Harness subprocess, and completes handshake.
     pub(crate) async fn create(
         self: &Arc<Self>,
+        params: SessionCreateParams,
+    ) -> Result<SessionDto, SessionError> {
+        self.create_with_parent(params, None).await
+    }
+
+    pub(crate) async fn create_with_parent(
+        self: &Arc<Self>,
         mut params: SessionCreateParams,
+        parent_id: Option<String>,
     ) -> Result<SessionDto, SessionError> {
         let _workspace_lifecycle = self.workspaces.lifecycle.read().await;
         let workspace = self.workspaces.get(&params.workspace_id)?;
@@ -325,6 +335,7 @@ impl SessionManager {
         };
 
         let mut record = SessionRecord {
+            parent_id,
             orchestration: launch.authorization.is_some(),
             authorization: launch.authorization.take(),
             dto: dto.clone(),
@@ -591,6 +602,7 @@ impl SessionManager {
                 cwd: guard.cwd.clone(),
                 agent_session_id: guard.agent_session_id.clone(),
                 orchestration: guard.orchestration,
+                parent_id: guard.parent_id.clone(),
                 supports_load_session: false,
                 applied_policies: guard.applied_policies.clone(),
             };
@@ -633,6 +645,7 @@ impl SessionManager {
                 cwd: guard.cwd.clone(),
                 agent_session_id: guard.agent_session_id.clone(),
                 orchestration: guard.orchestration,
+                parent_id: guard.parent_id.clone(),
                 supports_load_session: true,
                 applied_policies: guard.applied_policies.clone(),
             };
@@ -881,6 +894,21 @@ impl SessionManager {
         }
     }
 
+    pub(crate) async fn owns_child(&self, parent: &str, id: &str) -> bool {
+        let Ok(entry) = self.lookup(id).await else {
+            return false;
+        };
+        entry.record.lock().await.parent_id.as_deref() == Some(parent)
+    }
+
+    pub(crate) async fn snapshot(&self, id: &str) -> Result<Value, SessionError> {
+        let entry = self.lookup(id).await?;
+        let guard = entry.record.lock().await;
+        let mut result = serde_json::json!(guard.dto);
+        result["last_result"] = serde_json::json!(last_result(&guard.events));
+        Ok(result)
+    }
+
     pub(crate) async fn caller(&self, authorization: &str) -> Option<SessionDto> {
         let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
         for entry in entries {
@@ -918,6 +946,7 @@ impl SessionManager {
         tokio::spawn(async move {
             while let Some(msg) = in_rx.recv().await {
                 match msg {
+                    AcpIncoming::Flush(done) => drop(done.send(())),
                     AcpIncoming::Update(params) => {
                         let mut guard = entry.record.lock().await;
                         if guard.dto.archived {
@@ -1122,6 +1151,24 @@ fn emit_selections(
     record_and_emit(record, notifications, event);
 }
 
+fn last_result(events: &[SessionEventEnvelope]) -> Option<String> {
+    let end = events
+        .iter()
+        .rposition(|ev| matches!(ev.event, SessionEventKind::TurnCompleted { .. }))?;
+    let start = events[..end]
+        .iter()
+        .rposition(|ev| matches!(ev.event, SessionEventKind::PromptSubmitted { .. }))?;
+    Some(
+        events[start..end]
+            .iter()
+            .filter_map(|ev| match &ev.event {
+                SessionEventKind::AgentMessageChunk { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
 fn parse_acp_update(params: &Value) -> SessionEventKind {
     let update = params
         .get("update")
@@ -1237,6 +1284,7 @@ fn record_and_emit(
         dto: record.dto.clone(),
         cwd: record.cwd.clone(),
         agent_session_id: record.agent_session_id.clone(),
+        parent_id: record.parent_id.clone(),
         orchestration: record.orchestration,
         supports_load_session: record.supports_load_session,
         applied_policies: record.applied_policies.clone(),

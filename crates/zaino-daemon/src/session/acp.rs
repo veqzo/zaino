@@ -150,6 +150,8 @@ impl SelectionKind {
 pub(crate) enum AcpIncoming {
     /// Agent emitted `session/update`.
     Update(Value),
+    /// All ACP updates preceding a prompt response have reached the Session.
+    Flush(oneshot::Sender<()>),
     /// Agent sent `session/request_permission`.
     PermissionRequest {
         /// Raw JSON-RPC request ID to echo in the response.
@@ -222,6 +224,7 @@ pub(crate) struct AcpClient {
     next_id: AtomicI64,
     outbound: mpsc::UnboundedSender<String>,
     pending: PendingResponses,
+    incoming: mpsc::UnboundedSender<AcpIncoming>,
     child: Arc<Mutex<Option<Child>>>,
     #[cfg_attr(
         not(unix),
@@ -281,6 +284,7 @@ impl AcpClient {
 
         let pending: PendingResponses = Arc::new(StdMutex::new(HashMap::new()));
         let (in_tx, in_rx) = mpsc::unbounded_channel::<AcpIncoming>();
+        let incoming = in_tx.clone();
         let reader_pending = Arc::clone(&pending);
         let launch_values: Vec<_> = spec
             .env
@@ -380,6 +384,7 @@ impl AcpClient {
                 next_id: AtomicI64::new(1),
                 outbound: out_tx,
                 pending,
+                incoming,
                 child: Arc::new(Mutex::new(Some(child))),
                 pid,
             },
@@ -639,6 +644,14 @@ impl AcpClient {
                 None,
             )
             .await?;
+        // The reader queues updates before resolving the response. Drain those
+        // updates before recording TurnCompleted, even on a multithreaded runtime.
+        let (done, flushed) = oneshot::channel();
+        if self.incoming.send(AcpIncoming::Flush(done)).is_ok() {
+            flushed.await.map_err(|_| AcpError::Closed {
+                method: "session/prompt",
+            })?;
+        }
         Ok(result
             .get("stopReason")
             .and_then(Value::as_str)

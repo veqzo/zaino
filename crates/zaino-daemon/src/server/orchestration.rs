@@ -93,6 +93,10 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"zaino","version":env!("CARGO_PKG_VERSION")}})
         }
         Some("tools/list") => json!({"tools": [
+            tool("create_session","Start a Session with an active Lineup Role and prompt. Defaults to your Workspace.",&["role","prompt"],&["workspace_id"]),
+            tool("get_session","Read Session state and last completed result.",&["session_id"],&[]),
+            tool("send_prompt","Send another prompt to a child Session.",&["session_id","prompt"],&[]),
+            tool("archive_session","Archive a child Session, keeping its history.",&["session_id"],&[]),
             tool("run_check","Run check in a Workspace. Defaults to your own.",&[], &["workspace_id"]),
             tool("create_workspace","Create a worktree on a new branch from your Workspace and run setup.",&["branch"], &[]),
         ]}),
@@ -139,7 +143,77 @@ async fn execute(
     params: &Value,
 ) -> Result<Value, &'static str> {
     let args = &params["arguments"];
+    if let Some(id) = args["session_id"].as_str()
+        && !state.sessions.owns_child(&caller.id, id).await
+    {
+        return Err("Unknown child Session");
+    }
     match params["name"].as_str() {
+        Some("create_session") => {
+            let text = args["prompt"]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or("Missing prompt")?;
+            let role = args["role"]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or("Missing Role")?;
+            let created = state
+                .sessions
+                .create_with_parent(
+                    zaino_protocol::SessionCreateParams {
+                        workspace_id: args["workspace_id"]
+                            .as_str()
+                            .unwrap_or(&caller.workspace_id)
+                            .to_owned(),
+                        harness: String::new(),
+                        model: None,
+                        role: Some(role.to_owned()),
+                        title: None,
+                    },
+                    Some(caller.id.clone()),
+                )
+                .await
+                .map_err(
+                    |_| "Cannot start Session. Check the active Lineup, Role and Workspace.",
+                )?;
+            let session = state
+                .sessions
+                .prompt(&created.id, text.to_owned())
+                .await
+                .map_err(|_| "Session created but prompt failed")?;
+            Ok(json!(session))
+        }
+        Some("get_session") => {
+            let id = args["session_id"].as_str().ok_or("Missing Session ID")?;
+            state
+                .sessions
+                .snapshot(id)
+                .await
+                .map_err(|_| "Unknown Session")
+        }
+        Some("send_prompt") => {
+            let id = args["session_id"].as_str().ok_or("Missing Session ID")?;
+            let text = args["prompt"]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or("Missing prompt")?;
+            state
+                .sessions
+                .prompt(id, text.to_owned())
+                .await
+                .map(|dto| json!(dto))
+                .map_err(|_| "Cannot prompt Session")
+        }
+        Some("archive_session") => {
+            let id = args["session_id"].as_str().ok_or("Missing Session ID")?;
+            state
+                .sessions
+                .archive(id)
+                .await
+                .map(|dto| json!(dto))
+                .map_err(|_| "Cannot archive Session")
+        }
         Some("create_workspace") => {
             use zaino_protocol::{
                 JsonRpcNotification, NOTIFY_WORKSPACE_CHANGED, WorkspaceChangedNotification,

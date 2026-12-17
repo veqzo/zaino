@@ -194,3 +194,122 @@ async fn agents_can_discover_workspace_tools() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+async fn child(
+    daemon: &SessionTestHarness,
+    ws: &mut WsClient,
+    server: &Value,
+) -> anyhow::Result<Value> {
+    let home = daemon.tmp.path();
+    std::fs::write(home.join(".zaino/roles/build.toml"), "name = 'Build'\n")?;
+    std::fs::write(
+        home.join(".zaino/lineups/team.toml"),
+        "[roles.build]\nharness = 'agy'\n",
+    )?;
+    let activated = send_rpc(ws, 5, "lineup.activate", Some(json!({"id":"team"}))).await?;
+    assert_eq!(activated["result"]["active_id"], "team");
+    call(
+        server,
+        "create_session",
+        json!({"role":"build","prompt":"first"}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn create_session_uses_active_lineup_and_submits_prompt() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    assert_eq!(created["role"], "build");
+    assert_eq!(created["harness"], "agy");
+    assert_eq!(created["lineup_id"], "team");
+    assert_eq!(created["workspace_id"], parent["workspace_id"]);
+    let replay = send_rpc(
+        &mut ws,
+        6,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":created["id"]})),
+    )
+    .await?;
+    assert!(
+        replay["result"]["events"]
+            .as_array()
+            .context("events")?
+            .iter()
+            .any(|e| e["event"]["text"] == "first")
+    );
+    Ok(())
+}
+
+async fn idle(server: &Value, id: &Value) -> anyhow::Result<Value> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = call(server, "get_session", json!({"session_id":id})).await?;
+            if result["state"] == "idle" {
+                return Ok(result);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn get_session_reports_state_and_completed_result() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    let result = idle(&server, &created["id"]).await?;
+    assert_eq!(result["last_result"], "echo:first");
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_prompt_replaces_the_last_completed_result() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    let id = &created["id"];
+    idle(&server, id).await?;
+    call(
+        &server,
+        "send_prompt",
+        json!({"session_id":id,"prompt":"second"}),
+    )
+    .await?;
+    assert_eq!(idle(&server, id).await?["last_result"], "echo:second");
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_session_preserves_completed_result() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    let id = &created["id"];
+    idle(&server, id).await?;
+    let args = json!({"session_id":id});
+    call(&server, "archive_session", args.clone()).await?;
+    let result = call(&server, "get_session", args).await?;
+    assert_eq!(result["archived"], true);
+    assert_eq!(result["last_result"], "echo:first");
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_session_cannot_claim_a_child_by_id() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let other = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id":parent["workspace_id"],"role":"lead","harness":"agy"})),
+    )
+    .await?;
+    assert!(other["error"].is_null());
+    let other_server = server_config(daemon.tmp.path())?;
+    let created = child(&daemon, &mut ws, &server).await?;
+    idle(&server, &created["id"]).await?;
+    for name in ["get_session", "send_prompt", "archive_session"] {
+        let reply:Value=serde_json::from_slice(&post(&other_server,"tools/call",json!({"name":name,"arguments":{"session_id":created["id"],"caller_id":parent["id"],"prompt":"claim"}})).await?.bytes().await?)?;
+        assert_eq!(reply["result"]["isError"], true, "{name}");
+    }
+    Ok(())
+}

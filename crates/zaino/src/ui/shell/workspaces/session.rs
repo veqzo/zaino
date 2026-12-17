@@ -14,6 +14,7 @@ use zaino_protocol::{
 };
 
 mod composer;
+mod effective;
 mod island;
 mod timeline;
 
@@ -338,7 +339,7 @@ impl ZainoShell {
                             }
                         }
                     }
-                    Ok(reply.session)
+                    Ok((reply.session, reply.effective_config))
                 }
                 Ok(Err(err)) => Err(err.to_string()),
                 Err(err) => Err(err.to_string()),
@@ -356,7 +357,8 @@ impl ZainoShell {
                 };
                 timeline.replaying = false;
                 match result {
-                    Ok(session) => {
+                    Ok((session, config)) => {
+                        timeline.config = config;
                         if initial {
                             // Give offscreen rows an estimate until the virtual list measures them.
                             timeline

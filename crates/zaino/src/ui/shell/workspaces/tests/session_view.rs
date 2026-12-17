@@ -5,6 +5,65 @@ use zaino_protocol::{
 };
 
 #[gpui::test]
+async fn effective_drawer_shows_context_from_first_usage_update(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.record_session_config(
+        fixture.session_id.clone(),
+        zaino_protocol::SessionEffectiveConfig {
+            total_at_start_tokens: 0,
+            rows: Vec::new(),
+        },
+    );
+    fixture.open_session();
+    fixture.click("panel-toggle");
+    fixture.wait("session-estimate-0");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-context-323-200000")
+            .is_none()
+    );
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({"sessionUpdate":"usage_update","used":323,"size":200_000}),
+        },
+    );
+    fixture.wait("session-context-323-200000");
+    assert!(fixture.view.debug_bounds("session-estimate-0").is_some());
+}
+
+#[gpui::test]
+async fn effective_drawer_shows_recorded_session_rows(app: &mut TestAppContext) {
+    use zaino_protocol::{
+        ConfigCategoryKind, EffectiveConfigRowDto, ItemSourceDto, LoadTimingKind,
+        SessionEffectiveConfig, TokenEstimateDto,
+    };
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.record_session_config(
+        fixture.session_id.clone(),
+        SessionEffectiveConfig {
+            total_at_start_tokens: 73,
+            rows: vec![EffectiveConfigRowDto {
+                name: "AGENTS.md".into(),
+                path: "/work/project/AGENTS.md".into(),
+                category: ConfigCategoryKind::Rules,
+                timing: LoadTimingKind::AtStart,
+                source: ItemSourceDto::Project,
+                tokens: TokenEstimateDto::Exact { tokens: 73 },
+            }],
+        },
+    );
+    fixture.open_session();
+    fixture.click("panel-toggle");
+    fixture.wait("session-estimate-73");
+    assert_eq!(
+        fixture.wait("session-config-AGENTS.md").size.height,
+        px(40.)
+    );
+}
+
+#[gpui::test]
 async fn diff_drawer_opens_one_virtualized_tab_and_returns_to_session(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.client.set_diff(zaino_protocol::FileDiff {

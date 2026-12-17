@@ -414,6 +414,53 @@ fn agy_test_login(home: &Path) -> anyhow::Result<std::path::PathBuf> {
 }
 
 #[tokio::test]
+async fn subscription_replays_launch_config_after_files_change() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    let rules = home.join(".zaino/rules");
+    std::fs::create_dir_all(&rules)?;
+    std::fs::write(
+        rules.join("launch.md"),
+        "---\nroot: true\n---\nShared instructions.\n",
+    )?;
+    let project = home.join("repo/AGENTS.md");
+    std::fs::write(&project, "Project instructions.")?;
+    let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let id = created["result"]["session"]["id"]
+        .as_str()
+        .context("created Session")?;
+    std::fs::remove_file(rules.join("launch.md"))?;
+    let canonical_project = project.canonicalize()?;
+    std::fs::remove_file(&project)?;
+    drop(ws);
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let response = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": 0})),
+    )
+    .await?;
+    let config = &response["result"]["effective_config"];
+    let rows = config["rows"].as_array().context("recorded config")?;
+    assert!(
+        rows.iter()
+            .any(|row| row["source"]["store_path"] == "rules/launch.md"),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["path"] == canonical_project.to_string_lossy().as_ref()),
+        "{rows:?}"
+    );
+    assert!(config["total_at_start_tokens"].as_u64().unwrap_or_default() > 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn agy_session_isolates_role_config_and_removes_it_on_archive() -> anyhow::Result<()> {
     let (harness, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
     let home = harness.tmp.path();

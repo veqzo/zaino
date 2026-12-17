@@ -112,6 +112,7 @@ pub struct MockDaemonClient {
     pub(crate) install_calls: AtomicUsize,
     pub(crate) patch_calls: AtomicUsize,
     sessions: Mutex<Vec<SessionDto>>,
+    session_configs: Mutex<HashMap<String, zaino_protocol::SessionEffectiveConfig>>,
     session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
     lineups: Mutex<LineupListResult>,
     lineup_refusal: Mutex<Option<String>>,
@@ -251,6 +252,7 @@ impl MockDaemonClient {
             install_calls: AtomicUsize::new(0),
             patch_calls: AtomicUsize::new(0),
             sessions: Mutex::new(Vec::new()),
+            session_configs: Mutex::default(),
             session_events: Mutex::new(Vec::new()),
             lineups: Mutex::new(LineupListResult::default()),
             lineup_refusal: Mutex::new(None),
@@ -499,6 +501,19 @@ impl MockDaemonClient {
     /// Emits a notification to all subscribers.
     pub fn emit_notification(&self, notification: DaemonNotification) {
         drop(self.notifications.send(notification));
+    }
+
+    /// Supplies the recorded launch config for a Session.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn record_session_config(
+        &self,
+        id: String,
+        config: zaino_protocol::SessionEffectiveConfig,
+    ) {
+        self.session_configs
+            .lock()
+            .expect("mock lock")
+            .insert(id, config);
     }
 
     /// Supplies persisted Session history without sending a live notification.
@@ -1507,6 +1522,14 @@ impl DaemonClient for MockDaemonClient {
                 .collect();
             let latest_seq = events.last().map_or(session.latest_seq, |event| event.seq);
             Ok(SessionSubscribeResult {
+                effective_config: self
+                    .session_configs
+                    .lock()
+                    .map_err(|_| DaemonClientError::Transport {
+                        detail: "mock lock poisoned".into(),
+                    })?
+                    .get(&params.session_id)
+                    .cloned(),
                 session,
                 events,
                 latest_seq,

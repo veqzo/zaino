@@ -56,14 +56,14 @@ pub use methods::{
     PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, PendingApproval,
     PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionArchiveResult,
     SessionCancelParams, SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionDto,
-    SessionEventEnvelope, SessionEventKind, SessionGetParams, SessionGetResult, SessionListParams,
-    SessionListResult, SessionPermissionParams, SessionPermissionResult, SessionPromptParams,
-    SessionPromptResult, SessionSelection, SessionSelectionOption, SessionSetModeParams,
-    SessionSetModeResult, SessionSetModelParams, SessionSetModelResult, SessionStateKind,
-    SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
-    StoreEntrySummary, SuggestedDirectory, SyncRunResult, SyncStatusChangedNotification,
-    SyncStatusResult, TokenEstimateDto, UpstreamStatusDto, WorkspaceAddParams, WorkspaceAddResult,
-    WorkspaceDto, WorkspaceListResult,
+    SessionEffectiveConfig, SessionEventEnvelope, SessionEventKind, SessionGetParams,
+    SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
+    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionSelection,
+    SessionSelectionOption, SessionSetModeParams, SessionSetModeResult, SessionSetModelParams,
+    SessionSetModelResult, SessionStateKind, SessionSubscribeParams, SessionSubscribeResult,
+    SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SuggestedDirectory, SyncRunResult,
+    SyncStatusChangedNotification, SyncStatusResult, TokenEstimateDto, UpstreamStatusDto,
+    WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
 
 /// Current integer wire protocol version negotiated during `initialize`.

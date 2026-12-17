@@ -476,34 +476,7 @@ impl EffectiveModel {
     /// `At start` token sums for the stacked bar and legend.
     #[must_use]
     pub fn category_totals(&self) -> [CategoryTotal; BAR_SEGMENTS] {
-        let mut totals = [
-            CategoryTotal {
-                category: BarCategory::Skills,
-                tokens: 0,
-            },
-            CategoryTotal {
-                category: BarCategory::Mcp,
-                tokens: 0,
-            },
-            CategoryTotal {
-                category: BarCategory::Rules,
-                tokens: 0,
-            },
-            CategoryTotal {
-                category: BarCategory::Policy,
-                tokens: 0,
-            },
-        ];
-        for row in self.at_start_rows() {
-            let Some(total) = totals
-                .iter_mut()
-                .find(|total| total.category == bar_category(row.category))
-            else {
-                continue;
-            };
-            total.tokens = total.tokens.saturating_add(row_tokens(row));
-        }
-        totals
+        category_totals(self.at_start_rows())
     }
 
     /// Replaces the directory suggestions from `directories.suggest`.
@@ -824,6 +797,39 @@ pub const fn suggestion_origin_label(origin: DirectoryOrigin) -> &'static str {
         DirectoryOrigin::Recent => "recent",
         DirectoryOrigin::GitRepo => "repo",
     }
+}
+
+pub(crate) fn category_totals<'a>(
+    rows: impl Iterator<Item = &'a EffectiveConfigRowDto>,
+) -> [CategoryTotal; BAR_SEGMENTS] {
+    let mut totals = [
+        CategoryTotal {
+            category: BarCategory::Skills,
+            tokens: 0,
+        },
+        CategoryTotal {
+            category: BarCategory::Mcp,
+            tokens: 0,
+        },
+        CategoryTotal {
+            category: BarCategory::Rules,
+            tokens: 0,
+        },
+        CategoryTotal {
+            category: BarCategory::Policy,
+            tokens: 0,
+        },
+    ];
+    for row in rows {
+        let Some(total) = totals
+            .iter_mut()
+            .find(|total| total.category == bar_category(row.category))
+        else {
+            continue;
+        };
+        total.tokens = total.tokens.saturating_add(row_tokens(row));
+    }
+    totals
 }
 
 fn row_tokens(row: &EffectiveConfigRowDto) -> usize {

@@ -363,7 +363,7 @@ impl ZainoShell {
                     ))),
             );
         if panel == Panel::Effective {
-            return Some(body.child(self.effective_view.clone()));
+            return Some(body.child(self.session_config_panel()));
         }
         let files = match &drawer.files {
             None => return Some(body.child("Loading…")),

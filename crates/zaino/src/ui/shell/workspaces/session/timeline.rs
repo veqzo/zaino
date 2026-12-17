@@ -45,7 +45,14 @@ impl PreparedEvent {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ContextUsage {
+    pub(super) used: u64,
+    pub(super) size: u64,
+}
+
 enum Update {
+    Usage(ContextUsage),
     Thought,
     Plan(Vec<Step>),
     Tool(ToolUpdate),
@@ -66,6 +73,8 @@ pub(super) struct Timeline {
     pub(super) waiting: BTreeMap<u64, PreparedEvent>,
     pub(super) replaying: bool,
     pub(super) subscribed: bool,
+    pub(super) usage: Option<ContextUsage>,
+    pub(super) config: Option<zaino_protocol::SessionEffectiveConfig>,
     pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
     permissions: BTreeMap<String, usize>,
@@ -85,6 +94,8 @@ impl Default for Timeline {
             waiting: BTreeMap::new(),
             replaying: false,
             subscribed: false,
+            usage: None,
+            config: None,
             list,
             rows: Vec::new(),
             permissions: BTreeMap::new(),
@@ -343,6 +354,7 @@ impl Timeline {
 
     fn apply_update(&mut self, update: Update, timestamp: u64) {
         match update {
+            Update::Usage(usage) => self.usage = Some(usage),
             Update::Thought => self.thinking = true,
             Update::Plan(steps) => {
                 if let Some(index) = self.plan {
@@ -499,6 +511,10 @@ impl Tool {
 impl Update {
     fn parse(update: &Value) -> Self {
         match field(update, "sessionUpdate") {
+            Some("usage_update") => match (update["used"].as_u64(), update["size"].as_u64()) {
+                (Some(used), Some(size)) => Self::Usage(ContextUsage { used, size }),
+                _ => Self::Ignored,
+            },
             Some("agent_thought_chunk") => Self::Thought,
             Some("plan") => Self::Plan(
                 items(update, "entries")

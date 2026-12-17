@@ -1274,9 +1274,21 @@ pub struct SessionSubscribeParams {
     pub after_seq: Option<u64>,
 }
 
+/// Effective config recorded when the private Session directory was assembled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEffectiveConfig {
+    /// At-start rows followed by on-demand rows.
+    pub rows: Vec<EffectiveConfigRowDto>,
+    /// Approximate token count at launch.
+    pub total_at_start_tokens: usize,
+}
+
 /// Result returned by `session.subscribe`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSubscribeResult {
+    /// Absent for older Sessions and Harnesses without a private config plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_config: Option<SessionEffectiveConfig>,
     /// Current Session metadata.
     pub session: SessionDto,
     /// Replayed events after `after_seq`.

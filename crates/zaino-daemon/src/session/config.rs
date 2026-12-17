@@ -22,6 +22,7 @@ pub(super) struct PreparedLaunch {
     pub(super) spec: AcpLaunchSpec,
     pub(super) metadata: Value,
     pub(super) role: Option<String>,
+    pub(super) effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
     pub(super) applied_policies: Option<Vec<String>>,
     pub(super) secrets: Option<SecretMap>,
     new_dir: Option<NewConfigDir>,
@@ -60,6 +61,7 @@ pub(super) fn prepare(
         spec: adapter.launch_spec(cwd),
         metadata: Value::Null,
         role,
+        effective_config: None,
         applied_policies: None,
         secrets: None,
         new_dir: None,
@@ -131,6 +133,18 @@ pub(super) fn prepare(
             let files = harness
                 .plan_session_config(&ctx, root, &mut |command| approvals.contains(&command))?
                 .context("missing Session config plan")?;
+            launch.effective_config = Some(crate::status::session_config(
+                paths,
+                &machine,
+                &store,
+                &crate::status::EffectiveConfigRequest {
+                    dir: cwd,
+                    harness,
+                    role: launch.role.as_deref(),
+                    machine_role: None,
+                    probe_project_mcp: false,
+                },
+            )?);
             launch.applied_policies = Some(files.applied_policies);
             create_config_dir(root)?;
             launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));

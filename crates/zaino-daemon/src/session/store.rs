@@ -10,6 +10,8 @@ use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, Session
 /// Persisted metadata for a single Session stored under `<data_dir>/sessions/<id>/meta.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PersistedSessionMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
     pub(crate) dto: SessionDto,
     pub(crate) cwd: PathBuf,
     pub(crate) agent_session_id: Option<String>,

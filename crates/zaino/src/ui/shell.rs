@@ -1022,9 +1022,10 @@ impl Render for ZainoShell {
                     .bg(colors::BG_POPOVER.to_hsla())
                     .text_size(px(12.0))
                     .text_color(color.to_hsla())
-                    .child(toast.text.clone())
+                    .child(div().min_w(px(0.0)).flex_1().child(toast.text.clone()))
             });
 
+        let toast = toast.map(|toast| self.suggestion_toast(toast, now, window, cx));
         div()
             .id("zaino-shell-root")
             .track_focus(&self.root_focus)

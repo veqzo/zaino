@@ -51,11 +51,18 @@ pub(super) struct ContextUsage {
     pub(super) size: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HarnessCommand {
+    pub(super) name: String,
+    pub(super) description: Option<String>,
+}
+
 enum Update {
     Usage(ContextUsage),
     Thought,
     Plan(Vec<Step>),
     Tool(ToolUpdate),
+    Commands(Vec<HarnessCommand>),
     Ignored,
 }
 
@@ -75,6 +82,7 @@ pub(super) struct Timeline {
     pub(super) subscribed: bool,
     pub(super) usage: Option<ContextUsage>,
     pub(super) config: Option<zaino_protocol::SessionEffectiveConfig>,
+    pub(super) commands: Vec<HarnessCommand>,
     pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
     permissions: BTreeMap<String, usize>,
@@ -96,6 +104,7 @@ impl Default for Timeline {
             subscribed: false,
             usage: None,
             config: None,
+            commands: Vec::new(),
             list,
             rows: Vec::new(),
             permissions: BTreeMap::new(),
@@ -362,6 +371,7 @@ impl Timeline {
         match update {
             Update::Usage(usage) => self.usage = Some(usage),
             Update::Thought => self.thinking = true,
+            Update::Commands(commands) => self.commands = commands,
             Update::Plan(steps) => {
                 if let Some(index) = self.plan {
                     self.rows[index].content = Content::Plan(steps);
@@ -539,6 +549,23 @@ impl Update {
             Some("tool_call" | "tool_call_update") => {
                 ToolUpdate::parse(update).map_or(Self::Ignored, Self::Tool)
             }
+            Some("available_commands_update") => Self::Commands(
+                items(update, "availableCommands")
+                    .filter_map(|entry| {
+                        let name = field(entry, "name")?.trim().trim_start_matches('/');
+                        if name.is_empty() {
+                            return None;
+                        }
+                        Some(HarnessCommand {
+                            name: name.to_owned(),
+                            description: field(entry, "description")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned),
+                        })
+                    })
+                    .collect(),
+            ),
             _ => Self::Ignored,
         }
     }

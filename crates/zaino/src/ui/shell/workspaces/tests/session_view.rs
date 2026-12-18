@@ -1224,3 +1224,65 @@ async fn composer_accepts_a_workspace_path(app: &mut TestAppContext) {
         }
     );
 }
+
+#[gpui::test]
+async fn composer_replaces_harness_commands_on_update_and_clears_on_session_change(
+    app: &mut TestAppContext,
+) {
+    let executor = app.executor();
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "compact", "description": "Compact context" },
+                    { "name": "review", "description": "Review diff" }
+                ]
+            }),
+        },
+    );
+    fixture.click("session-composer");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/compact");
+    fixture.wait("completion-/review");
+
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "plan", "description": "Plan work" }
+                ]
+            }),
+        },
+    );
+    fixture.view.simulate_keystrokes("backspace");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/plan");
+    assert!(fixture.view.debug_bounds("completion-/compact").is_none());
+    assert!(fixture.view.debug_bounds("completion-/review").is_none());
+
+    let second = fixture
+        .client
+        .session_create(zaino_protocol::SessionCreateParams {
+            workspace_id: "ws-1".into(),
+            harness: PRIMARY.as_str().into(),
+            model: None,
+            role: None,
+            title: Some("Second".into()),
+        })
+        .await
+        .unwrap()
+        .session;
+    executor.advance_clock(Duration::from_secs(3));
+    fixture.wait(format!("session-{}", second.id).leak());
+    fixture.click(format!("session-{}", second.id).leak());
+    fixture.click("session-composer");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/clear");
+    assert!(fixture.view.debug_bounds("completion-/plan").is_none());
+}

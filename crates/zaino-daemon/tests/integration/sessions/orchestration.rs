@@ -1284,3 +1284,57 @@ async fn cross_path_script_approval_is_refused() -> anyhow::Result<()> {
     assert!(!wt_path.join("ran.txt").exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn parent_reply_to_child_result_is_not_forwarded_to_grandparent() -> anyhow::Result<()> {
+    let (daemon, mut ws, grandparent, grandparent_server) = lead().await?;
+    let home = daemon.tmp.path();
+    std::fs::write(home.join(".zaino/roles/build.toml"), "name = 'Build'\n")?;
+    std::fs::write(
+        home.join(".zaino/lineups/team.toml"),
+        "[roles.lead]\nharness = 'agy'\n[roles.build]\nharness = 'agy'\n",
+    )?;
+    let activated = send_rpc(&mut ws, 5, "lineup.activate", Some(json!({"id":"team"}))).await?;
+    assert_eq!(activated["result"]["active_id"], "team");
+
+    let parent = call(
+        &grandparent_server,
+        "create_session",
+        json!({"role":"lead","prompt":"parent-init"}),
+    )
+    .await?;
+    forwarded(&mut ws, &grandparent, "echo:parent-init").await?;
+    let parent_server = server_config(home)?;
+
+    let _child = call(
+        &parent_server,
+        "create_session",
+        json!({"role":"build","prompt":"grandchild-work"}),
+    )
+    .await?;
+    forwarded(&mut ws, &parent, "echo:grandchild-work").await?;
+    idle(&grandparent_server, &parent["id"]).await?;
+
+    let replay = send_rpc(
+        &mut ws,
+        11,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": grandparent["id"]})),
+    )
+    .await?;
+    let events = replay["result"]["events"]
+        .as_array()
+        .context("grandparent events")?;
+    let forwarded_to_grandparent: Vec<_> = events
+        .iter()
+        .filter(|e| e["event"]["kind"] == "child_result_submitted")
+        .collect();
+    assert_eq!(forwarded_to_grandparent.len(), 1, "{forwarded_to_grandparent:?}");
+    assert!(
+        forwarded_to_grandparent[0]["event"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("echo:parent-init")),
+        "{forwarded_to_grandparent:?}"
+    );
+    Ok(())
+}

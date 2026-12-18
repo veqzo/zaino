@@ -271,6 +271,38 @@ async fn check_runs_in_the_callers_workspace() -> anyhow::Result<()> {
                 | "PATHEXT"
         )));
     }
+    #[cfg(windows)]
+    {
+        std::fs::write(&config, "[scripts]\ncheck = 'set'\n")?;
+        refused(&server, "run_check", json!({})).await?;
+        approve(&mut ws, "check").await?;
+        let env = call(&server, "run_check", json!({})).await?;
+        let names = env["output"].as_str().context("environment")?;
+        let keys: Vec<_> = names
+            .lines()
+            .filter_map(|line| line.split('=').next())
+            .filter(|key| !key.is_empty())
+            .collect();
+        assert!(keys.iter().any(|key| key.eq_ignore_ascii_case("PATH")));
+        assert!(keys.iter().all(|key| {
+            [
+                "PATH",
+                "HOME",
+                "TMPDIR",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+                "HOMEDRIVE",
+                "HOMEPATH",
+                "SystemRoot",
+                "PATHEXT",
+                "ComSpec",
+                "PROMPT",
+            ]
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+        }));
+    }
     Ok(())
 }
 
@@ -1148,5 +1180,76 @@ async fn archiving_worktree_removes_pending_script_approvals() -> anyhow::Result
         .as_array()
         .context("pending_approvals after archive")?;
     assert!(after_entries.is_empty(), "{after}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_path_script_approval_is_refused() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(repo.join("zaino.toml"), "[scripts]\ncheck = 'echo same > ran.txt'\n")?;
+    for args in [
+        vec!["add", "zaino.toml"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "add check script",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()?
+                .status
+                .success()
+        );
+    }
+
+    // Approve and run in the root Workspace.
+    refused(&server, "run_check", json!({})).await?;
+    let list = send_rpc(&mut ws, 40, "config.approve", Some(json!({"ids": []}))).await?;
+    let root_approval_id = list["result"]["pending_approvals"][0]["id"]
+        .as_str()
+        .context("root pending id")?
+        .to_owned();
+    approve(&mut ws, "check").await?;
+    let root_res = call(&server, "run_check", json!({})).await?;
+    assert_eq!(root_res["exit_code"], 0);
+    assert!(repo.join("ran.txt").is_file());
+
+    // Create another checkout with identical zaino.toml content.
+    let created = call(&server, "create_workspace", json!({"branch": "other-checkout"})).await?;
+    let wt_id = created["workspace"]["id"]
+        .as_str()
+        .context("worktree id")?
+        .to_owned();
+    let wt_path = Path::new(
+        created["workspace"]["path"]
+            .as_str()
+            .context("worktree path")?,
+    );
+
+    // Identical script text at a different checkout path must still be refused.
+    let err = refused(&server, "run_check", json!({"workspace_id": wt_id})).await?;
+    assert!(err.contains("Approve"), "{err}");
+    assert!(!wt_path.join("ran.txt").exists());
+
+    // Replaying the root checkout's approval ID must not approve the other checkout.
+    let replay = send_rpc(
+        &mut ws,
+        41,
+        "config.approve",
+        Some(json!({"ids": [&root_approval_id]})),
+    )
+    .await?;
+    assert!(!replay["error"].is_null(), "{replay}");
+    let err_after = refused(&server, "run_check", json!({"workspace_id": wt_id})).await?;
+    assert!(err_after.contains("Approve"), "{err_after}");
+    assert!(!wt_path.join("ran.txt").exists());
     Ok(())
 }

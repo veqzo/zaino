@@ -364,9 +364,8 @@ mod tests {
         let root = dunce::canonicalize(dir.path())?;
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let err = match Index::new(&root, &cancel) {
-            Ok(_) => anyhow::bail!("expected cancelled Index::new to fail"),
-            Err(err) => err,
+        let Err(err) = Index::new(&root, &cancel) else {
+            anyhow::bail!("expected cancelled Index::new to fail");
         };
         assert!(err.to_string().contains("cancelled"), "{err}");
         Ok(())

@@ -349,7 +349,7 @@ async fn completion_skips_unreadable_directory() -> anyhow::Result<()> {
 
     params["query"] = json!("");
     let reply = send_rpc(&mut ws, 3, "complete.paths", Some(params)).await;
-    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
     let reply = reply?;
     assert!(reply["error"].is_null(), "{reply}");
     assert_eq!(

@@ -19,7 +19,10 @@ pub fn escape_terminal_text(value: &str) -> String {
             }
             marks_left = 0;
             prev_was_non_ascii_base = false;
-        } else if character == '\u{034f}' || is_invisible_filler(character) {
+        } else if character == '\u{034f}'
+            || is_invisible_filler(character)
+            || is_confusable_script(character)
+        {
             out.extend(character.escape_unicode());
             marks_left = 0;
             prev_was_non_ascii_base = false;
@@ -53,6 +56,22 @@ fn is_invisible_filler(character: char) -> bool {
     matches!(
         character,
         '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{2800}' | '\u{ffa0}'
+    )
+}
+
+fn is_confusable_script(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0370}'..='\u{058f}'
+            | '\u{13a0}'..='\u{13ff}'
+            | '\u{1c80}'..='\u{1c8f}'
+            | '\u{2100}'..='\u{214f}'
+            | '\u{2460}'..='\u{24ff}'
+            | '\u{2de0}'..='\u{2dff}'
+            | '\u{a640}'..='\u{a69f}'
+            | '\u{ab70}'..='\u{abbf}'
+            | '\u{ff00}'..='\u{ffef}'
+            | '\u{1d400}'..='\u{1d7ff}'
     )
 }
 
@@ -133,6 +152,17 @@ mod tests {
         assert_eq!(
             escape_terminal_text("pua\u{e000}c1\u{009b}bom\u{feff}"),
             "pua\\u{e000}c1\\u{9b}bom\\u{feff}"
+        );
+    }
+
+    #[test]
+    fn escape_terminal_text_escapes_cyrillic_lookalikes_and_preserves_ascii() {
+        // Nearest safe value: an ASCII path must stay unchanged.
+        assert_eq!(escape_terminal_text("/tmp/repo/zaino"), "/tmp/repo/zaino");
+        // Synthetic Cyrillic-lookalike path ('е' U+0435, 'о' U+043E).
+        assert_eq!(
+            escape_terminal_text("/tmp/r\u{0435}po/zain\u{043e}"),
+            "/tmp/r\\u{435}po/zain\\u{43e}"
         );
     }
 }

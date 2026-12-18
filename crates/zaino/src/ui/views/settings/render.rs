@@ -292,8 +292,14 @@ impl SettingsPage {
                 "Approve only trusted checkouts. Commands can run other files in the checkout.",
             );
             for (index, script) in scripts.iter().enumerate() {
+                let escaped_path = zaino_protocol::escape_terminal_text(&script.store_path);
+                let selector_path = escaped_path.clone();
                 view = view
-                    .child(format!("{:?}", script.store_path))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("settings-script-path-{selector_path}"))
+                            .child(escaped_path),
+                    )
                     .child(script.new.clone())
                     .child(button("Approve script", index, vec![script.id.clone()]));
             }

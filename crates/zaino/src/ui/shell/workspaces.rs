@@ -21,6 +21,7 @@ use crate::ui::KeyboardControl as _;
 use crate::ui::sync_row::sync_tooltip;
 
 mod diff;
+mod new_session;
 mod session;
 
 const TAB_WIDTH: f32 = 160.0;
@@ -30,6 +31,7 @@ const WORKSPACE_REFRESH: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub(super) struct WorkspaceShell {
     model: Workspaces,
+    new_session: new_session::Draft,
     drawer: diff::Drawer,
     collapsed: BTreeSet<String>,
     tab_scroll: ScrollHandle,
@@ -165,6 +167,7 @@ impl ZainoShell {
     pub(super) fn open_new_session_tab(&mut self, cx: &mut Context<Self>) {
         if self.connection.is_connected() {
             self.change_workspace_tabs(cx, |model| model.open(Tab::NewSession));
+            self.update_lineups(None, cx);
         }
     }
 
@@ -181,6 +184,7 @@ impl ZainoShell {
         let new_session = model.current().map(|_| {
             div()
                 .id("new-session-tab")
+                .debug_selector(|| "new-session-tab".into())
                 .h(px(32.0))
                 .px(px(8.0))
                 .flex()
@@ -713,7 +717,7 @@ impl ZainoShell {
                 .session(id)
                 .map_or_else(|| "Session".into(), |session| session_title(session)),
             Some(Tab::Diff { path, .. }) => path.clone(),
-            Some(Tab::NewSession) => "New session".into(),
+            Some(Tab::NewSession) => return self.render_new_session(window, cx),
             None => "No open tabs. Pick a session on the left.".into(),
         };
         div()

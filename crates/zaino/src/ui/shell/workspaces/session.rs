@@ -263,6 +263,7 @@ impl ZainoShell {
                 }
             });
         }
+        self.sync_new_session(cx);
         if let Some(Tab::Session(id)) = self.workspace_shell.model.active() {
             let id = id.clone();
             self.workspace_shell

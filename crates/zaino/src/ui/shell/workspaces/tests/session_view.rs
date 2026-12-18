@@ -1,8 +1,158 @@
 use super::*;
 use gpui::{Bounds, Pixels, VisualTestContext};
 use zaino_protocol::{
-    PermissionOptionDto, SessionEventEnvelope, SessionEventKind, SessionGetParams,
+    HarnessKind, PermissionOptionDto, SessionEventEnvelope, SessionEventKind, SessionGetParams,
 };
+
+const PRIMARY: HarnessKind = HarnessKind::ALL[0];
+const ALTERNATE: HarnessKind = HarnessKind::ALL[1];
+
+fn model_selector(harness: HarnessKind, model: &str) -> &'static str {
+    format!("new-model-{}-{model}", harness.as_str()).leak()
+}
+
+async fn new_session_fixture(app: &mut TestAppContext) -> anyhow::Result<Fixture<'_>> {
+    let mut fixture = Fixture::new(app).await?;
+    fixture.client.set_lineups(
+        serde_json::from_value(serde_json::json!({
+            "active_id":"one", "lineups":[
+                {"id":"one","name":"One","description":"","roles":{
+                    "planner":{"harness":PRIMARY.as_str(),"model":"large"},
+                    "reviewer":{"harness":ALTERNATE.as_str(),"model":"fast"}
+                }},
+                {"id":"two","name":"Two","description":"","roles":{
+                    "reviewer":{"harness":PRIMARY.as_str(),"model":"small"}
+                }}
+            ]
+        }))?,
+        None,
+    );
+    fixture.wait("session-sess-1");
+    fixture.click("new-session-tab");
+    fixture.wait(model_selector(PRIMARY, "large"));
+    Ok(fixture)
+}
+
+#[gpui::test]
+async fn new_session_resets_model_on_role_and_lineup_changes(app: &mut TestAppContext) {
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    fixture.click(model_selector(PRIMARY, "large"));
+    fixture.click("model-override");
+    fixture.view.simulate_input("custom");
+    fixture.wait(model_selector(PRIMARY, "custom"));
+    fixture.click("role-reviewer");
+    fixture.click(model_selector(ALTERNATE, "fast"));
+    fixture.click("model-override");
+    fixture.view.simulate_input("other");
+    fixture.wait(model_selector(ALTERNATE, "other"));
+    fixture.click("new-lineup");
+    fixture.click("activate-two");
+    fixture.wait(model_selector(PRIMARY, "small"));
+}
+
+#[gpui::test]
+async fn new_session_previews_workspace_pack(app: &mut TestAppContext) {
+    use zaino_protocol::{
+        ConfigCategoryKind, EffectiveComputeResult, EffectiveConfigRowDto, ItemSourceDto,
+        LoadTimingKind, TokenEstimateDto,
+    };
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    fixture.client.set_effective_result(EffectiveComputeResult {
+        dir: "/work/project".into(),
+        harness: ALTERNATE,
+        machine: "test".into(),
+        role_id: Some("reviewer".into()),
+        role_name: None,
+        harness_installed: true,
+        directory_issue: None,
+        total_at_start_tokens: 73,
+        warnings: vec![],
+        rows: vec![EffectiveConfigRowDto {
+            name: "rules.md".into(),
+            path: "rules.md".into(),
+            category: ConfigCategoryKind::Rules,
+            timing: LoadTimingKind::AtStart,
+            source: ItemSourceDto::Project,
+            tokens: TokenEstimateDto::Exact { tokens: 73 },
+        }],
+    });
+    fixture.click("role-reviewer");
+    fixture.click("Loads 0 of 0 skills, 1 rules, 0 MCP · ≈73 tok");
+    fixture.wait("pack-item-rules.md");
+    let calls = fixture.client.effective_calls();
+    let last = calls.last().unwrap();
+    assert_eq!(last.dir, "/work/project");
+    assert_eq!(last.harness, ALTERNATE);
+    assert_eq!(last.role.as_deref(), Some("reviewer"));
+    assert!(!last.probe_project_mcp);
+}
+
+#[gpui::test]
+async fn new_session_starts_in_selected_workspace_without_opening_tabs(app: &mut TestAppContext) {
+    let executor = app.executor();
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    let second = fixture
+        .client
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/other".into(),
+            confirmed_common_dir: None,
+        })
+        .await
+        .unwrap()
+        .workspace;
+    executor.advance_clock(Duration::from_secs(3));
+    fixture.click("new-workspace");
+    fixture.click("choose-ws-2");
+    fixture.click(model_selector(PRIMARY, "large"));
+    fixture.click("model-override");
+    fixture.view.simulate_input("custom");
+    fixture.click("new-prompt");
+    fixture.view.simulate_input("Plan changes");
+    fixture.click("start-session");
+    fixture.wait("session-started");
+    let session = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: "sess-2".into(),
+        })
+        .await
+        .unwrap()
+        .session;
+    assert_eq!(session.workspace_id, second.id);
+    assert_eq!(session.role.as_deref(), Some("planner"));
+    assert_eq!(session.harness, PRIMARY.as_str());
+    assert_eq!(session.model.unwrap().current_id, "custom");
+    let history = fixture
+        .client
+        .session_subscribe(zaino_protocol::SessionSubscribeParams {
+            session_id: session.id,
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        history.events[0].event,
+        SessionEventKind::PromptSubmitted {
+            text: "Plan changes".into()
+        }
+    );
+    executor.advance_clock(Duration::from_secs(3));
+    fixture.wait("session-sess-2");
+    assert!(fixture.view.debug_bounds("tab-label-1").is_none());
+}
+
+#[gpui::test]
+async fn new_session_shows_lineup_refusal_and_keeps_selection(app: &mut TestAppContext) {
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    fixture.client.set_lineups(
+        fixture.client.lineup_list().await.unwrap(),
+        Some("Login needed".into()),
+    );
+    fixture.click("new-lineup");
+    fixture.click("activate-two");
+    fixture.wait("new-lineup-error-Login needed");
+    fixture.wait(model_selector(PRIMARY, "large"));
+}
 
 #[gpui::test]
 async fn effective_drawer_shows_context_from_first_usage_update(app: &mut TestAppContext) {

@@ -1,12 +1,32 @@
+use std::collections::HashSet;
+
 use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, Window, div, px,
 };
 use zaino_protocol::{SessionCancelParams, SessionDto, SessionPromptParams, SessionStateKind};
 
-use super::ZainoShell;
+use super::timeline::HarnessCommand;
+use super::{ZainoShell, harness_display_name};
 use crate::theme::{colors, layout};
 use crate::ui::{KeyboardControl as _, text_input::composer_field};
+
+const ZAINO_COMMANDS: &[(&str, &str)] = &[
+    ("clear", "Clear the composer draft"),
+    ("help", "Show available commands"),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CommandCompletion {
+    name: String,
+    source: String,
+    description: Option<String>,
+}
+
+enum CompletionItem {
+    Path(zaino_protocol::PathCompletion),
+    Command(CommandCompletion),
+}
 
 #[derive(Default)]
 pub(super) struct Draft {
@@ -15,7 +35,7 @@ pub(super) struct Draft {
     sending: bool,
     cancelling: bool,
     paths: Vec<zaino_protocol::PromptPath>,
-    suggestions: Vec<zaino_protocol::PathCompletion>,
+    suggestions: Vec<CompletionItem>,
     fragment: std::ops::Range<usize>,
     query: Option<tokio::task::AbortHandle>,
 }
@@ -138,13 +158,15 @@ impl ZainoShell {
             },
         );
         if self.client.is_none() {
-            return dock.child(
-                div()
-                    .p(px(12.))
-                    .rounded(px(16.))
-                    .bg(colors::BG_INPUT.to_hsla())
-                    .child(field),
-            );
+            return dock
+                .children(self.completion_menu(session, draft, cx))
+                .child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(16.))
+                        .bg(colors::BG_INPUT.to_hsla())
+                        .child(field),
+                );
         }
         let send = if active {
             let cancelling = draft.cancelling;
@@ -175,43 +197,71 @@ impl ZainoShell {
                 .child(if draft.sending { "Sending…" } else { "Send" })
                 .on_click(cx.listener(move |shell, _, _, cx| shell.send_prompt(&id, cx)))
         };
-        dock.children(self.path_menu(session, draft, cx)).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .p(px(12.0))
-                .rounded(px(16.0))
-                .border_1()
-                .border_color(colors::BORDER_STRONG.to_hsla())
-                .bg(colors::BG_INPUT.to_hsla())
-                .child(field)
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .child(self.render_session_selections(session, cx))
-                        .children(self.diff_pill(cx))
-                        .child(
-                            send.keyboard_control()
-                                .cursor_pointer()
-                                .rounded(px(layout::BUTTON_RADIUS))
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .text_size(px(12.0)),
-                        ),
-                ),
-        )
+        dock.children(self.completion_menu(session, draft, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(16.0))
+                    .border_1()
+                    .border_color(colors::BORDER_STRONG.to_hsla())
+                    .bg(colors::BG_INPUT.to_hsla())
+                    .child(field)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(self.render_session_selections(session, cx))
+                            .children(self.diff_pill(cx))
+                            .child(
+                                send.keyboard_control()
+                                    .cursor_pointer()
+                                    .rounded(px(layout::BUTTON_RADIUS))
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .text_size(px(12.0)),
+                            ),
+                    ),
+            )
     }
 
     fn edit_prompt(&mut self, id: &str, text: &str, caret: usize, cx: &mut Context<Self>) {
-        let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
-            return;
+        let fragment = {
+            let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
+                return;
+            };
+            draft.edit(text, caret);
+            draft.fragment.clone()
         };
-        draft.edit(text, caret);
         cx.notify();
-        let Some(query) = text[draft.fragment.clone()].strip_prefix('@') else {
+        if let Some(query) = text[fragment.clone()].strip_prefix('/') {
+            let Some(session) = self.workspace_shell.model.session(id) else {
+                return;
+            };
+            let harness_commands = if self.client.is_some() {
+                self.workspace_shell
+                    .sessions
+                    .timelines
+                    .get(id)
+                    .map_or([].as_slice(), |timeline| timeline.commands.as_slice())
+            } else {
+                &[]
+            };
+            let harness_label = harness_display_name(&session.harness);
+            let suggestions = merge_commands(query, harness_commands, harness_label)
+                .into_iter()
+                .map(CompletionItem::Command)
+                .collect();
+            if let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) {
+                draft.suggestions = suggestions;
+                cx.notify();
+            }
+            return;
+        }
+        let Some(query) = text[fragment].strip_prefix('@') else {
             return;
         };
         let Some(client) = self.client.clone() else {
@@ -229,6 +279,9 @@ impl ZainoShell {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             client.complete_paths(params).await
         });
+        let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
+            return;
+        };
         draft.query = Some(task.abort_handle());
         let id = id.to_owned();
         cx.spawn(async move |this, cx| {
@@ -241,7 +294,7 @@ impl ZainoShell {
                         .as_ref()
                         .is_some_and(|handle| handle.id() == task_id)
                 {
-                    draft.suggestions = reply.paths;
+                    draft.suggestions = reply.paths.into_iter().map(CompletionItem::Path).collect();
                     cx.notify();
                 }
             }));
@@ -249,13 +302,17 @@ impl ZainoShell {
         .detach();
     }
 
-    fn path_menu(
+    fn completion_menu(
         &self,
         session: &SessionDto,
         draft: &Draft,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<Div>> {
-        if draft.suggestions.is_empty() || self.client.is_none() {
+        if draft.suggestions.is_empty() {
+            return None;
+        }
+        let is_path_menu = matches!(draft.suggestions.first(), Some(CompletionItem::Path(_)));
+        if is_path_menu && self.client.is_none() {
             return None;
         }
         let mut menu = div()
@@ -267,41 +324,92 @@ impl ZainoShell {
             .p(px(4.));
         for (i, item) in draft.suggestions.iter().enumerate() {
             let id = session.id.clone();
-            let path = item.path.clone();
-            let label = match item.kind {
-                zaino_protocol::PathKind::File => path.clone(),
-                zaino_protocol::PathKind::Directory => format!("{path}/"),
-            };
-            menu = menu.child(
-                div()
-                    .id(("path", i))
-                    .debug_selector(|| format!("completion-{path}"))
-                    .keyboard_control()
-                    .cursor_pointer()
-                    .rounded(px(8.))
-                    .px(px(8.))
-                    .py(px(5.))
-                    .text_size(px(12.))
-                    .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
-                    .child(label)
-                    .on_click(cx.listener(move |shell, _, window, cx| {
-                        if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id) {
-                            let start = draft.fragment.start;
-                            let mut text = draft.text.clone();
-                            text.replace_range(draft.fragment.clone(), &path);
-                            draft.edit(&text, start + path.len());
-                            draft.paths.push(zaino_protocol::PromptPath {
-                                start,
-                                path: path.clone(),
-                            });
-                            draft.paths.sort_by_key(|p| p.start);
-                            if let Some(focus) = &draft.focus {
-                                window.focus(focus, cx);
-                            }
-                            cx.notify();
-                        }
-                    })),
-            );
+            match item {
+                CompletionItem::Path(item) => {
+                    let path = item.path.clone();
+                    let label = match item.kind {
+                        zaino_protocol::PathKind::File => path.clone(),
+                        zaino_protocol::PathKind::Directory => format!("{path}/"),
+                    };
+                    menu = menu.child(
+                        div()
+                            .id(("path", i))
+                            .debug_selector(|| format!("completion-{path}"))
+                            .keyboard_control()
+                            .cursor_pointer()
+                            .rounded(px(8.))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .text_size(px(12.))
+                            .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                            .child(label)
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                if let Some(draft) =
+                                    shell.workspace_shell.sessions.drafts.get_mut(&id)
+                                {
+                                    let start = draft.fragment.start;
+                                    let mut text = draft.text.clone();
+                                    text.replace_range(draft.fragment.clone(), &path);
+                                    draft.edit(&text, start + path.len());
+                                    draft.paths.push(zaino_protocol::PromptPath {
+                                        start,
+                                        path: path.clone(),
+                                    });
+                                    draft.paths.sort_by_key(|p| p.start);
+                                    if let Some(focus) = &draft.focus {
+                                        window.focus(focus, cx);
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                CompletionItem::Command(cmd) => {
+                    let name = cmd.name.clone();
+                    let source = cmd.source.clone();
+                    let insert = format!("/{name}");
+                    let selector_name = insert.clone();
+                    let selector_source = format!("completion-source-/{name}-{source}");
+                    menu = menu.child(
+                        div()
+                            .id(("command", i))
+                            .debug_selector(move || format!("completion-{selector_name}"))
+                            .keyboard_control()
+                            .cursor_pointer()
+                            .rounded(px(8.))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .text_size(px(12.))
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(12.))
+                            .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                            .child(insert.clone())
+                            .child(
+                                div()
+                                    .debug_selector(move || selector_source.clone())
+                                    .text_size(px(11.))
+                                    .text_color(colors::TEXT_MUTED.to_hsla())
+                                    .child(source),
+                            )
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                if let Some(draft) =
+                                    shell.workspace_shell.sessions.drafts.get_mut(&id)
+                                {
+                                    let start = draft.fragment.start;
+                                    let mut text = draft.text.clone();
+                                    text.replace_range(draft.fragment.clone(), &insert);
+                                    draft.edit(&text, start + insert.len());
+                                    if let Some(focus) = &draft.focus {
+                                        window.focus(focus, cx);
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+            }
         }
         Some(menu)
     }
@@ -404,4 +512,40 @@ fn turn_active(state: SessionStateKind) -> bool {
         state,
         SessionStateKind::Running | SessionStateKind::WaitingForReply | SessionStateKind::NeedsYou
     )
+}
+
+fn merge_commands(
+    query: &str,
+    harness_commands: &[HarnessCommand],
+    harness_label: &str,
+) -> Vec<CommandCompletion> {
+    let filter = query.to_lowercase();
+    let harness_names: HashSet<&str> = harness_commands
+        .iter()
+        .map(|cmd| cmd.name.as_str())
+        .collect();
+    let mut merged: Vec<CommandCompletion> = harness_commands
+        .iter()
+        .map(|cmd| CommandCompletion {
+            name: cmd.name.clone(),
+            source: harness_label.to_owned(),
+            description: cmd.description.clone(),
+        })
+        .collect();
+    for &(name, description) in ZAINO_COMMANDS {
+        let resolved = if harness_names.contains(name) {
+            format!("zaino:{name}")
+        } else {
+            name.to_owned()
+        };
+        merged.push(CommandCompletion {
+            name: resolved,
+            source: "Zaino".to_owned(),
+            description: Some(description.to_owned()),
+        });
+    }
+    if !filter.is_empty() {
+        merged.retain(|cmd| cmd.name.to_lowercase().contains(&filter));
+    }
+    merged
 }

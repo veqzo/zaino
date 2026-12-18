@@ -79,6 +79,13 @@ pub(super) struct Sessions {
     archiving: HashSet<String>,
 }
 
+pub(super) fn harness_display_name(harness: &str) -> &str {
+    zaino_protocol::HarnessKind::ALL
+        .into_iter()
+        .find(|kind| kind.as_str() == harness)
+        .map_or(harness, |kind| kind.display_name())
+}
+
 impl ZainoShell {
     pub(super) fn render_session_metadata(
         &self,
@@ -86,10 +93,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
     ) -> Div {
         let model = &self.workspace_shell.model;
-        let harness = zaino_protocol::HarnessKind::ALL
-            .into_iter()
-            .find(|kind| kind.as_str() == session.harness)
-            .map_or(session.harness.as_str(), |kind| kind.display_name());
+        let harness = harness_display_name(&session.harness);
         let metadata = model.workspace(&session.workspace_id).map_or_else(
             || harness.to_owned(),
             |workspace| match &workspace.branch {
@@ -233,6 +237,7 @@ impl ZainoShell {
         for timeline in self.workspace_shell.sessions.timelines.values_mut() {
             timeline.subscribed = false;
             timeline.replaying = false;
+            timeline.commands.clear();
         }
     }
 

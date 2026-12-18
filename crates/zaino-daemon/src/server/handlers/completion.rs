@@ -154,7 +154,9 @@ impl Index {
             .cloned()
             .collect();
         for dir in to_unwatch {
-            let _ = self.watch.unwatch(&dir);
+            if let Err(err) = self.watch.unwatch(&dir) {
+                tracing::debug!(dir = %dir.display(), error = %err, "failed to unwatch directory");
+            }
             self.watched_dirs.remove(&dir);
         }
         for dir in desired_dirs {
@@ -166,7 +168,7 @@ impl Index {
                 Ok(()) => {
                     self.watched_dirs.insert(dir.clone());
                 }
-                Err(err) if matches!(err.kind, notify::ErrorKind::PathNotFound) => continue,
+                Err(err) if matches!(err.kind, notify::ErrorKind::PathNotFound) => {}
                 Err(err) => return Err(map_watch_error(err)),
             }
         }

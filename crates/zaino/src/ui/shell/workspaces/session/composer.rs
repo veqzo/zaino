@@ -199,33 +199,33 @@ impl ZainoShell {
         };
         dock.children(self.completion_menu(session, draft, cx))
             .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .p(px(12.0))
-                .rounded(px(16.0))
-                .border_1()
-                .border_color(colors::BORDER_STRONG.to_hsla())
-                .bg(colors::BG_INPUT.to_hsla())
-                .child(field)
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .child(self.render_session_selections(session, cx))
-                        .children(self.diff_pill(cx))
-                        .child(
-                            send.keyboard_control()
-                                .cursor_pointer()
-                                .rounded(px(layout::BUTTON_RADIUS))
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .text_size(px(12.0)),
-                        ),
-                ),
-        )
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(16.0))
+                    .border_1()
+                    .border_color(colors::BORDER_STRONG.to_hsla())
+                    .bg(colors::BG_INPUT.to_hsla())
+                    .child(field)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(self.render_session_selections(session, cx))
+                            .children(self.diff_pill(cx))
+                            .child(
+                                send.keyboard_control()
+                                    .cursor_pointer()
+                                    .rounded(px(layout::BUTTON_RADIUS))
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .text_size(px(12.0)),
+                            ),
+                    ),
+            )
     }
 
     fn edit_prompt(&mut self, id: &str, text: &str, caret: usize, cx: &mut Context<Self>) {
@@ -246,8 +246,7 @@ impl ZainoShell {
                     .sessions
                     .timelines
                     .get(id)
-                    .map(|timeline| timeline.commands.as_slice())
-                    .unwrap_or(&[])
+                    .map_or([].as_slice(), |timeline| timeline.commands.as_slice())
             } else {
                 &[]
             };

@@ -719,8 +719,9 @@ fn script_checkout_path_warning(command: &str) -> Option<&'static str> {
             && !token.contains("://")
             && (token.contains('/') || token.contains('\\'))
     });
-    names_checkout_path
-        .then_some("Warning: the file behind this command can be edited by an agent after approval.")
+    names_checkout_path.then_some(
+        "Warning: the file behind this command can be edited by an agent after approval.",
+    )
 }
 
 fn text_field(

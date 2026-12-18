@@ -1602,11 +1602,13 @@ mod tests {
         view.run_until_parked();
 
         assert!(
-            view.debug_bounds("settings-script-path-warning-0").is_some(),
+            view.debug_bounds("settings-script-path-warning-0")
+                .is_some(),
             "relative checkout path command should show a warning"
         );
         assert!(
-            view.debug_bounds("settings-script-path-warning-1").is_none(),
+            view.debug_bounds("settings-script-path-warning-1")
+                .is_none(),
             "nearest non-path command (`cargo test`) should not show a warning"
         );
     }

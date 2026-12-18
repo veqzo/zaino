@@ -65,12 +65,9 @@ pub(super) async fn handle_session_prompt(
                 .get(selected.start..)
                 .is_some_and(|tail| tail.starts_with(&selected.path))
             || selected.path.contains(['\\', '\0', ':'])
-            || selected
-                .path
-                .split('/')
-                .any(|part| {
-                    matches!(part, "" | "." | "..") || crate::workspace::is_git_component(part)
-                })
+            || selected.path.split('/').any(|part| {
+                matches!(part, "" | "." | "..") || crate::workspace::is_git_component(part)
+            })
         {
             return Err(JsonRpcError::invalid_params(
                 "invalid Workspace path reference",

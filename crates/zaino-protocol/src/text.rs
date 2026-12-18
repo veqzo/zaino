@@ -5,7 +5,8 @@ use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 /// Escapes control, format, non-ASCII space, filler, private-use, unassigned,
 /// and unattached combining/variation-selector characters for safe display, and
 /// escapes confusable script characters in mixed-script segments (containing
-/// both an ASCII letter/digit and a confusable character).
+/// both an ASCII letter/digit and a confusable character) or whole-script
+/// Latin-lookalike segments (where every character is a Latin confusable).
 /// Keeps at most two combining marks per base.
 #[must_use]
 pub fn escape_terminal_text(value: &str) -> String {
@@ -55,8 +56,11 @@ fn escape_segment(
     marks_left: &mut usize,
     prev_was_non_ascii_base: &mut bool,
 ) {
-    let escape_confusables = segment.chars().any(|ch| ch.is_ascii_alphanumeric())
-        && segment.chars().any(is_confusable_script);
+    let has_ascii_alnum = segment.chars().any(|ch| ch.is_ascii_alphanumeric());
+    let escape_confusables = (has_ascii_alnum && segment.chars().any(is_confusable_script))
+        || (!has_ascii_alnum
+            && !segment.is_empty()
+            && segment.chars().all(is_latin_confusable_char));
     for character in segment.chars() {
         escape_char(
             character,
@@ -119,6 +123,73 @@ fn is_invisible_filler(character: char) -> bool {
         character,
         '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{2800}' | '\u{ffa0}'
     )
+}
+
+/// Characters that closely resemble an ASCII letter or digit, used to detect
+/// whole-script Latin-lookalike segments while keeping real non-Latin words readable.
+fn is_latin_confusable_char(character: char) -> bool {
+    matches!(
+        character,
+        // Cyrillic lookalikes (А, В, Е, К, М, Н, О, Р, С, Т, Х, Ѕ, І, Ј, а, е, о, р, с, у, х, ѕ, і, ј)
+        '\u{0405}'
+            | '\u{0406}'
+            | '\u{0408}'
+            | '\u{0410}'
+            | '\u{0412}'
+            | '\u{0415}'
+            | '\u{041a}'
+            | '\u{041c}'
+            | '\u{041d}'
+            | '\u{041e}'
+            | '\u{0420}'
+            | '\u{0421}'
+            | '\u{0422}'
+            | '\u{0425}'
+            | '\u{0430}'
+            | '\u{0435}'
+            | '\u{043e}'
+            | '\u{0440}'
+            | '\u{0441}'
+            | '\u{0443}'
+            | '\u{0445}'
+            | '\u{0455}'
+            | '\u{0456}'
+            | '\u{0458}'
+            // Greek lookalikes (Α, Β, Ε, Ζ, Η, Ι, Κ, Μ, Ν, Ο, Ρ, Τ, Υ, Χ, α, ε, ι, κ, ν, ο, ρ, υ, χ)
+            | '\u{0391}'
+            | '\u{0392}'
+            | '\u{0395}'
+            | '\u{0396}'
+            | '\u{0397}'
+            | '\u{0399}'
+            | '\u{039a}'
+            | '\u{039c}'
+            | '\u{039d}'
+            | '\u{039f}'
+            | '\u{03a1}'
+            | '\u{03a4}'
+            | '\u{03a5}'
+            | '\u{03a7}'
+            | '\u{03b1}'
+            | '\u{03b5}'
+            | '\u{03b9}'
+            | '\u{03ba}'
+            | '\u{03bd}'
+            | '\u{03bf}'
+            | '\u{03c1}'
+            | '\u{03c5}'
+            | '\u{03c7}'
+            // Armenian, IPA/Latin-ext, and fullwidth ASCII lookalikes
+            | '\u{0131}'
+            | '\u{0251}'
+            | '\u{0261}'
+            | '\u{0570}'
+            | '\u{057d}'
+            | '\u{0585}'
+            | '\u{ff10}'..='\u{ff19}'
+            | '\u{ff21}'..='\u{ff3a}'
+            | '\u{ff41}'..='\u{ff5a}'
+    ) || is_letterlike_ascii_lookalike(character)
 }
 
 fn is_confusable_script(character: char) -> bool {
@@ -308,6 +379,20 @@ mod tests {
         assert_eq!(
             escape_terminal_text("/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo"),
             "/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo"
+        );
+    }
+
+    #[test]
+    fn escape_terminal_text_escapes_whole_script_latin_lookalikes_and_keeps_real_words() {
+        // Must catch: whole-script Cyrillic lookalike segment (`ѕрасе` -> "space").
+        assert_eq!(
+            escape_terminal_text("\u{0455}\u{0440}\u{0430}\u{0441}\u{0435}"),
+            "\\u{455}\\u{440}\\u{430}\\u{441}\\u{435}"
+        );
+        // Must keep: real Cyrillic word (`Иван`) with non-confusable letters stays readable.
+        assert_eq!(
+            escape_terminal_text("\u{0418}\u{0432}\u{0430}\u{043d}"),
+            "\u{0418}\u{0432}\u{0430}\u{043d}"
         );
     }
 }

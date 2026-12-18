@@ -20,21 +20,34 @@ impl WorkspaceManager {
         source: &str,
         target: &str,
     ) -> Result<WorkspaceDto> {
-        let workspace = self.get(target)?;
-        if source != target {
-            let verified_pin = |ws: &WorkspaceDto| -> Result<PathBuf> {
-                // Legacy entries without a recorded common_dir cannot be lazily pinned
-                // because the checkout may already be tampered; refuse scoping across IDs.
-                let pinned = self
-                    .pinned_common_dir(&ws.id)?
-                    .context("Unknown Workspace")?;
-                let actual = common_dir(programs, Path::new(&ws.path))?;
-                ensure!(pinned == actual, "Unknown Workspace");
-                Ok(pinned)
-            };
-            let source_ws = self.get(source)?;
+        let (workspace, pins) = {
+            let registry = self
+                .inner
+                .lock()
+                .map_err(|_| super::WorkspaceError::LockPoisoned)?;
+            let target_ws = registry.by_id.get(target).cloned();
+            let source_ws = registry.by_id.get(source).cloned();
+            let target_pin = registry.pin(target).cloned();
+            let source_pin = registry.pin(source).cloned();
+            if source == target {
+                let ws = target_ws.context("Unknown Workspace")?;
+                (ws, None)
+            } else {
+                // Compare pinned common dirs in memory first so unknown and foreign
+                // Workspace ids fail identically without spawning git processes.
+                match (source_ws, target_ws, source_pin, target_pin) {
+                    (Some(s_ws), Some(t_ws), Some(s_pin), Some(t_pin)) if s_pin == t_pin => {
+                        let result = t_ws.clone();
+                        (result, Some((s_ws, t_ws, s_pin, t_pin)))
+                    }
+                    _ => bail!("Unknown Workspace"),
+                }
+            }
+        };
+        if let Some((source_ws, target_ws, source_pin, target_pin)) = pins {
             ensure!(
-                verified_pin(&source_ws)? == verified_pin(&workspace)?,
+                common_dir(programs, Path::new(&source_ws.path))? == source_pin
+                    && common_dir(programs, Path::new(&target_ws.path))? == target_pin,
                 "Unknown Workspace"
             );
         }
@@ -928,6 +941,58 @@ mod tests {
             !hook_marker.exists(),
             "post-checkout hook must not execute during create_worktree"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_workspace_rejects_unknown_and_foreign_without_spawning_git() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let programs = ProgramTable::default();
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        init_repo(&programs, &repo_a)?;
+        init_repo(&programs, &repo_b)?;
+
+        let manager = WorkspaceManager::load_or_new(tmp.path())?;
+        let ws_a = manager.add(&programs, repo_a.to_str().context("repo_a utf8")?, None)?;
+        let ws_b = manager.add(&programs, repo_b.to_str().context("repo_b utf8")?, None)?;
+
+        let git_log = tmp.path().join("git-invocations.log");
+        let wrapper = tmp.path().join("git-wrapper.sh");
+        fs::write(
+            &wrapper,
+            format!("#!/bin/sh\necho invoked >> '{}'\nexec git \"$@\"\n", git_log.display()),
+        )?;
+        let mut perms = fs::metadata(&wrapper)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms)?;
+
+        let daemon_toml = tmp.path().join("daemon.toml");
+        fs::write(
+            &daemon_toml,
+            format!("[programs.git]\ncommand = '{}'\n", wrapper.display()),
+        )?;
+        let counting_programs = ProgramTable::from_settings_file(&daemon_toml)?;
+
+        let unknown_err = manager
+            .scoped_workspace(&counting_programs, &ws_a.id, "ws-999")
+            .expect_err("unknown workspace must fail");
+        assert!(
+            !git_log.exists(),
+            "unknown workspace must not spawn git"
+        );
+
+        let foreign_err = manager
+            .scoped_workspace(&counting_programs, &ws_a.id, &ws_b.id)
+            .expect_err("foreign workspace must fail");
+        assert!(
+            !git_log.exists(),
+            "foreign workspace must not spawn git"
+        );
+        assert_eq!(unknown_err.to_string(), foreign_err.to_string());
         Ok(())
     }
 }

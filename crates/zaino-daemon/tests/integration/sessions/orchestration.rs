@@ -1025,7 +1025,14 @@ async fn archiving_session_stops_running_script() -> anyhow::Result<()> {
     approve(&mut ws, "check").await?;
 
     let server_clone = server.clone();
-    let check_task = tokio::spawn(async move { post(&server_clone, "tools/call", json!({"name": "run_check", "arguments": {}})).await });
+    let check_task = tokio::spawn(async move {
+        post(
+            &server_clone,
+            "tools/call",
+            json!({"name": "run_check", "arguments": {}}),
+        )
+        .await
+    });
 
     loop {
         let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
@@ -1088,7 +1095,12 @@ async fn create_workspace_enforces_managed_limit() -> anyhow::Result<()> {
     }
     let mut created_ids = Vec::new();
     for i in 0..16 {
-        let created = call(&server, "create_workspace", json!({"branch": format!("wt-{i}")})).await?;
+        let created = call(
+            &server,
+            "create_workspace",
+            json!({"branch": format!("wt-{i}")}),
+        )
+        .await?;
         let id = created["workspace"]["id"]
             .as_str()
             .context("workspace id")?
@@ -1108,7 +1120,10 @@ async fn create_workspace_enforces_managed_limit() -> anyhow::Result<()> {
     assert!(archived["error"].is_null(), "{archived}");
 
     let after_archive = call(&server, "create_workspace", json!({"branch": "wt-16"})).await?;
-    assert!(after_archive["workspace"]["id"].is_string(), "{after_archive}");
+    assert!(
+        after_archive["workspace"]["id"].is_string(),
+        "{after_archive}"
+    );
     Ok(())
 }
 
@@ -1116,7 +1131,10 @@ async fn create_workspace_enforces_managed_limit() -> anyhow::Result<()> {
 async fn archiving_worktree_removes_pending_script_approvals() -> anyhow::Result<()> {
     let (daemon, mut ws, _, server) = lead().await?;
     let repo = daemon.tmp.path().join("repo");
-    std::fs::write(repo.join("zaino.toml"), "[scripts]\nsetup = 'echo setup-ok'\n")?;
+    std::fs::write(
+        repo.join("zaino.toml"),
+        "[scripts]\nsetup = 'echo setup-ok'\n",
+    )?;
     for args in [
         vec!["add", "zaino.toml"],
         vec![
@@ -1139,7 +1157,12 @@ async fn archiving_worktree_removes_pending_script_approvals() -> anyhow::Result
         );
     }
 
-    let err = refused(&server, "create_workspace", json!({"branch": "pending-cleanup"})).await?;
+    let err = refused(
+        &server,
+        "create_workspace",
+        json!({"branch": "pending-cleanup"}),
+    )
+    .await?;
     assert!(err.contains("Approve"), "{err}");
 
     let pending = send_rpc(&mut ws, 32, "config.approve", Some(json!({"ids": []}))).await?;
@@ -1187,7 +1210,10 @@ async fn archiving_worktree_removes_pending_script_approvals() -> anyhow::Result
 async fn cross_path_script_approval_is_refused() -> anyhow::Result<()> {
     let (daemon, mut ws, _, server) = lead().await?;
     let repo = daemon.tmp.path().join("repo");
-    std::fs::write(repo.join("zaino.toml"), "[scripts]\ncheck = 'echo same > ran.txt'\n")?;
+    std::fs::write(
+        repo.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo same > ran.txt'\n",
+    )?;
     for args in [
         vec!["add", "zaino.toml"],
         vec![
@@ -1223,7 +1249,12 @@ async fn cross_path_script_approval_is_refused() -> anyhow::Result<()> {
     assert!(repo.join("ran.txt").is_file());
 
     // Create another checkout with identical zaino.toml content.
-    let created = call(&server, "create_workspace", json!({"branch": "other-checkout"})).await?;
+    let created = call(
+        &server,
+        "create_workspace",
+        json!({"branch": "other-checkout"}),
+    )
+    .await?;
     let wt_id = created["workspace"]["id"]
         .as_str()
         .context("worktree id")?

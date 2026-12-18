@@ -261,7 +261,10 @@ pub(super) async fn archive(
                 if let Err(error) =
                     crate::generate::approval::remove_workspace_pending(&paths, &archived_path)
                 {
-                    tracing::warn!(?error, "could not remove pending Workspace script approvals");
+                    tracing::warn!(
+                        ?error,
+                        "could not remove pending Workspace script approvals"
+                    );
                 }
                 Ok(())
             })

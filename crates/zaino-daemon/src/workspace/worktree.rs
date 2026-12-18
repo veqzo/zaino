@@ -964,7 +964,10 @@ mod tests {
         let wrapper = tmp.path().join("git-wrapper.sh");
         fs::write(
             &wrapper,
-            format!("#!/bin/sh\necho invoked >> '{}'\nexec git \"$@\"\n", git_log.display()),
+            format!(
+                "#!/bin/sh\necho invoked >> '{}'\nexec git \"$@\"\n",
+                git_log.display()
+            ),
         )?;
         let mut perms = fs::metadata(&wrapper)?.permissions();
         perms.set_mode(0o755);
@@ -980,18 +983,12 @@ mod tests {
         let unknown_err = manager
             .scoped_workspace(&counting_programs, &ws_a.id, "ws-999")
             .expect_err("unknown workspace must fail");
-        assert!(
-            !git_log.exists(),
-            "unknown workspace must not spawn git"
-        );
+        assert!(!git_log.exists(), "unknown workspace must not spawn git");
 
         let foreign_err = manager
             .scoped_workspace(&counting_programs, &ws_a.id, &ws_b.id)
             .expect_err("foreign workspace must fail");
-        assert!(
-            !git_log.exists(),
-            "foreign workspace must not spawn git"
-        );
+        assert!(!git_log.exists(), "foreign workspace must not spawn git");
         assert_eq!(unknown_err.to_string(), foreign_err.to_string());
         Ok(())
     }

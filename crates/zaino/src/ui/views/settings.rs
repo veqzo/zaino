@@ -1533,6 +1533,7 @@ mod tests {
         let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
 
         let ascii_path = "/tmp/repo/zaino";
+        let cyrillic_user_path = "/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo";
         let cyrillic_path = "/tmp/r\u{0435}po/zain\u{043e}";
 
         page.update(view, |page, cx| {
@@ -1541,6 +1542,13 @@ mod tests {
                     id: "script-ascii".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: ascii_path.to_owned(),
+                    old: None,
+                    new: "cargo test".to_owned(),
+                },
+                zaino_protocol::PendingApproval {
+                    id: "script-cyrillic-user".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: cyrillic_user_path.to_owned(),
                     old: None,
                     new: "cargo test".to_owned(),
                 },
@@ -1562,9 +1570,14 @@ mod tests {
             "ASCII store_path should render unchanged"
         );
         assert!(
+            view.debug_bounds("settings-script-path-/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo")
+                .is_some(),
+            "fully Cyrillic segment store_path should render unchanged"
+        );
+        assert!(
             view.debug_bounds("settings-script-path-/tmp/r\\u{435}po/zain\\u{43e}")
                 .is_some(),
-            "Cyrillic-lookalike store_path should render escaped"
+            "mixed-script Cyrillic-lookalike store_path should render escaped"
         );
     }
 

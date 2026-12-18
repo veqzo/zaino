@@ -3,48 +3,110 @@
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 /// Escapes control, format, non-ASCII space, filler, private-use, unassigned,
-/// and unattached combining/variation-selector characters for safe display.
+/// and unattached combining/variation-selector characters for safe display, and
+/// escapes confusable script characters in mixed-script segments (containing
+/// both an ASCII letter/digit and a confusable character).
 /// Keeps at most two combining marks per base.
 #[must_use]
 pub fn escape_terminal_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut marks_left = 0;
     let mut prev_was_non_ascii_base = false;
-    for character in value.chars() {
-        if matches!(character, '\u{fe00}'..='\u{fe0f}') {
-            if prev_was_non_ascii_base {
-                out.push(character);
-            } else {
-                out.extend(character.escape_debug());
+    let mut segment_start = 0;
+
+    for (idx, character) in value.char_indices() {
+        if is_segment_separator(character) {
+            if segment_start < idx {
+                escape_segment(
+                    &value[segment_start..idx],
+                    &mut out,
+                    &mut marks_left,
+                    &mut prev_was_non_ascii_base,
+                );
             }
-            marks_left = 0;
-            prev_was_non_ascii_base = false;
-        } else if character == '\u{034f}'
-            || is_invisible_filler(character)
-            || is_confusable_script(character)
-        {
-            out.extend(character.escape_unicode());
-            marks_left = 0;
-            prev_was_non_ascii_base = false;
-        } else if is_combining_mark(character) {
-            if marks_left > 0 {
-                marks_left -= 1;
-                out.push(character);
-            } else {
-                out.extend(character.escape_unicode());
-            }
-            prev_was_non_ascii_base = false;
-        } else if matches!(character, '\\' | '\'' | '"') || is_rust_printable_base(character) {
-            out.push(character);
-            marks_left = 2;
-            prev_was_non_ascii_base = !character.is_ascii();
-        } else {
-            out.extend(character.escape_debug());
-            marks_left = 0;
-            prev_was_non_ascii_base = false;
+            escape_char(
+                character,
+                false,
+                &mut out,
+                &mut marks_left,
+                &mut prev_was_non_ascii_base,
+            );
+            segment_start = idx + character.len_utf8();
         }
     }
+    if segment_start < value.len() {
+        escape_segment(
+            &value[segment_start..],
+            &mut out,
+            &mut marks_left,
+            &mut prev_was_non_ascii_base,
+        );
+    }
     out
+}
+
+fn is_segment_separator(character: char) -> bool {
+    matches!(character, '/' | '\\') || character.is_whitespace()
+}
+
+fn escape_segment(
+    segment: &str,
+    out: &mut String,
+    marks_left: &mut usize,
+    prev_was_non_ascii_base: &mut bool,
+) {
+    let escape_confusables = segment.chars().any(|ch| ch.is_ascii_alphanumeric())
+        && segment.chars().any(is_confusable_script);
+    for character in segment.chars() {
+        escape_char(
+            character,
+            escape_confusables,
+            out,
+            marks_left,
+            prev_was_non_ascii_base,
+        );
+    }
+}
+
+fn escape_char(
+    character: char,
+    escape_confusables: bool,
+    out: &mut String,
+    marks_left: &mut usize,
+    prev_was_non_ascii_base: &mut bool,
+) {
+    if matches!(character, '\u{fe00}'..='\u{fe0f}') {
+        if *prev_was_non_ascii_base {
+            out.push(character);
+        } else {
+            out.extend(character.escape_debug());
+        }
+        *marks_left = 0;
+        *prev_was_non_ascii_base = false;
+    } else if character == '\u{034f}'
+        || is_invisible_filler(character)
+        || (escape_confusables && is_confusable_script(character))
+    {
+        out.extend(character.escape_unicode());
+        *marks_left = 0;
+        *prev_was_non_ascii_base = false;
+    } else if is_combining_mark(character) {
+        if *marks_left > 0 {
+            *marks_left -= 1;
+            out.push(character);
+        } else {
+            out.extend(character.escape_unicode());
+        }
+        *prev_was_non_ascii_base = false;
+    } else if matches!(character, '\\' | '\'' | '"') || is_rust_printable_base(character) {
+        out.push(character);
+        *marks_left = 2;
+        *prev_was_non_ascii_base = !character.is_ascii();
+    } else {
+        out.extend(character.escape_debug());
+        *marks_left = 0;
+        *prev_was_non_ascii_base = false;
+    }
 }
 
 fn is_rust_printable_base(character: char) -> bool {
@@ -159,10 +221,21 @@ mod tests {
     fn escape_terminal_text_escapes_cyrillic_lookalikes_and_preserves_ascii() {
         // Nearest safe value: an ASCII path must stay unchanged.
         assert_eq!(escape_terminal_text("/tmp/repo/zaino"), "/tmp/repo/zaino");
-        // Synthetic Cyrillic-lookalike path ('е' U+0435, 'о' U+043E).
+        // Must keep: a fully non-Latin (Cyrillic) segment stays readable and unchanged.
+        assert_eq!(
+            escape_terminal_text("/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo"),
+            "/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo"
+        );
+        // Must catch: synthetic Cyrillic-lookalike path (Latin + Cyrillic in one segment).
         assert_eq!(
             escape_terminal_text("/tmp/r\u{0435}po/zain\u{043e}"),
             "/tmp/r\\u{435}po/zain\\u{43e}"
+        );
+        // Latin segment + fully Cyrillic segment + mixed segment in the same path:
+        // only the mixed segment is escaped.
+        assert_eq!(
+            escape_terminal_text("/home/\u{0418}\u{0432}\u{0430}\u{043d}/r\u{0435}po"),
+            "/home/\u{0418}\u{0432}\u{0430}\u{043d}/r\\u{435}po"
         );
     }
 }

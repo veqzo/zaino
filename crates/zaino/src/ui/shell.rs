@@ -379,7 +379,9 @@ impl ZainoShell {
                                 shell.load_usage(None, cx);
                             }
                             if shell.connection.is_connected()
-                                && (shell.state.route == NavRoute::Lineups || shell.usage.supported)
+                                && (shell.state.route == NavRoute::Lineups
+                                    || shell.usage.supported
+                                    || shell.creating_session())
                             {
                                 match &notification {
                                     DaemonNotification::LineupChanged => {

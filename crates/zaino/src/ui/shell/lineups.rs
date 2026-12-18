@@ -44,6 +44,14 @@ pub(super) struct Lineups {
 }
 
 impl Lineups {
+    pub(super) fn first_error(&self) -> Option<&str> {
+        let daemon = self.daemons.first()?;
+        daemon
+            .load_error
+            .as_deref()
+            .or(daemon.activation_error.as_deref())
+    }
+
     pub(super) fn first_status(&self) -> Option<&LineupListResult> {
         self.daemons.first()?.status.as_ref()
     }
@@ -139,6 +147,7 @@ impl ZainoShell {
                     shell.usage.lineup_selected(status.active_id.as_deref());
                 }
                 let pending = std::mem::take(&mut lineups.refresh_pending);
+                shell.sync_new_session(cx);
                 shell.refresh_suggestion(cx);
                 if pending {
                     shell.update_lineups(None, cx);

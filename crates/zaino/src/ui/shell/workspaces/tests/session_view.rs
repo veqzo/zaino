@@ -1286,3 +1286,66 @@ async fn composer_replaces_harness_commands_on_update_and_clears_on_session_chan
     fixture.wait("completion-/clear");
     assert!(fixture.view.debug_bounds("completion-/plan").is_none());
 }
+
+#[gpui::test]
+async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "clear", "description": "Harness clear" },
+                    { "name": "compact", "description": "Compact context" }
+                ]
+            }),
+        },
+    );
+    fixture.click("session-composer");
+    fixture.view.simulate_input("/cl");
+    fixture.wait("completion-/clear");
+    fixture.wait(format!("completion-source-/clear-{}", PRIMARY.display_name()).leak());
+    fixture.wait("completion-/zaino:clear");
+    fixture.wait("completion-source-/zaino:clear-Zaino");
+    assert!(fixture.view.debug_bounds("completion-/compact").is_none());
+    assert!(fixture.view.debug_bounds("completion-/help").is_none());
+
+    fixture.click("completion-/zaino:clear");
+    fixture.view.run_until_parked();
+    assert!(
+        fixture
+            .view
+            .debug_bounds("completion-/zaino:clear")
+            .is_none()
+    );
+    fixture.click("session-send");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        let history = fixture
+            .client
+            .session_subscribe(zaino_protocol::SessionSubscribeParams {
+                session_id: fixture.session_id.clone(),
+                after_seq: None,
+            })
+            .await
+            .unwrap();
+        if let Some(first) = history.events.first() {
+            assert_eq!(
+                first.event,
+                SessionEventKind::PromptSubmitted {
+                    text: "/zaino:clear".into()
+                }
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "prompt was not submitted");
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+}

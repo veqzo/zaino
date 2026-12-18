@@ -173,6 +173,30 @@ async fn diff_drawer_reuses_patch_revision(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn diff_drawer_unmapped_container_file_disables_editor(app: &mut TestAppContext) {
+    let mut fixture = Fixture::with_container(app, true).await.unwrap();
+    fixture.client.set_diff(zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: "changed.rs".into(),
+            old_path: None,
+            revision: None,
+            unavailable: None,
+            status: zaino_protocol::DiffStatus::Modified,
+            added: Some(1),
+            removed: Some(1),
+        },
+        patch: "@@ -1 +1 @@\n-before\n+after\n".into(),
+        sizes: None,
+    });
+    fixture.open_session();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    assert!(fixture.view.debug_bounds("diff-editor-disabled").is_some());
+    assert!(fixture.view.debug_bounds("diff-editor").is_none());
+}
+
+#[gpui::test]
 async fn diff_drawer_deleted_file_disables_editor(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.client.set_diff(zaino_protocol::FileDiff {
@@ -358,9 +382,14 @@ struct Fixture<'a> {
 
 impl<'a> Fixture<'a> {
     async fn new(app: &'a mut TestAppContext) -> anyhow::Result<Self> {
+        Self::with_container(app, false).await
+    }
+
+    async fn with_container(app: &'a mut TestAppContext, container: bool) -> anyhow::Result<Self> {
         let runtime = Arc::new(Builder::new_current_thread().enable_all().build()?);
         let (client, session_id) = seeded_session().await?;
-        let init = client.initialize().await?;
+        let mut init = client.initialize().await?;
+        init.container = container;
         let (_, view) = app.add_window_view(|_, cx| {
             let fonts = FontFamilies {
                 ui: ".SystemUIFont".into(),

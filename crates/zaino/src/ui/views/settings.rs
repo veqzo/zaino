@@ -98,6 +98,7 @@ pub(crate) struct SettingsFocus {
     search_root: FocusHandle,
     workspace_path: FocusHandle,
     custom_template: FocusHandle,
+    remote_template: FocusHandle,
 }
 
 impl SettingsFocus {
@@ -108,6 +109,7 @@ impl SettingsFocus {
             search_root: cx.focus_handle().tab_stop(true),
             workspace_path: cx.focus_handle().tab_stop(true),
             custom_template: cx.focus_handle().tab_stop(true),
+            remote_template: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -117,6 +119,7 @@ impl SettingsFocus {
             SettingsField::Remote => &self.remote,
             SettingsField::SearchRoot => &self.search_root,
             SettingsField::WorkspacePath => &self.workspace_path,
+            SettingsField::RemoteTemplate => &self.remote_template,
             SettingsField::CustomTemplate => &self.custom_template,
         }
     }
@@ -128,6 +131,7 @@ impl SettingsFocus {
             SettingsField::SearchRoot,
             SettingsField::WorkspacePath,
             SettingsField::CustomTemplate,
+            SettingsField::RemoteTemplate,
         ]
         .into_iter()
         .find(|&field| self.handle(field).is_focused(window))
@@ -136,6 +140,7 @@ impl SettingsFocus {
 
 /// GPUI entity that owns the Settings view model and its local text-field focus.
 pub(crate) struct SettingsPage {
+    pub(crate) host_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
     // The Local page owns the device settings and serializes all writes.
     local: Option<gpui::Entity<Self>>,
     pub(crate) connections: Option<gpui::Entity<crate::ui::shell::daemons::Connections>>,
@@ -202,6 +207,7 @@ impl SettingsPage {
     fn build(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         Self {
             local: None,
+            host_paths: None,
             connections: None,
             rt,
             model: SettingsViewModel::new(ClientSettings::default()),
@@ -226,9 +232,12 @@ impl SettingsPage {
         self.model.reduce_motion()
     }
 
-    /// Returns the active external editor command template.
-    pub fn editor_template(&self) -> String {
-        self.model.client_settings().local_template().to_owned()
+    pub(crate) fn editor(&self) -> editor::Editor {
+        editor::Editor::new(
+            self.model.client_settings(),
+            self.daemon.0.clone(),
+            self.host_paths.clone(),
+        )
     }
 
     /// Connects the page to the Daemon and loads its values.
@@ -655,21 +664,31 @@ impl SettingsPage {
         .detach();
     }
 
+    pub(crate) fn store_editor_disabled(&self) -> Option<&'static str> {
+        let Some(store) = self.model.store_path() else {
+            return Some("Store path unavailable");
+        };
+        self.editor().path(store).err()
+    }
+
     pub fn open_store_in_editor(&mut self, cx: &mut Context<Self>) {
         let Some(store) = self.model.store_path().map(str::to_owned) else {
             self.model.set_error("Store path is unavailable");
             return;
         };
-        let template = self.model.client_settings().local_template().to_owned();
+        let editor = self.editor();
         let (tx, rx) = oneshot::channel();
         let store_for_task = store.clone();
         self.rt.spawn(async move {
-            let result = editor::launch(&template, &store_for_task, None, None);
+            let result = editor
+                .path(&store_for_task)
+                .map_err(str::to_owned)
+                .and_then(|path| editor.open(&path, None));
             drop(tx.send(result));
         });
         cx.spawn(async move |this, cx| {
             let result = match rx.await {
-                Ok(result) => result.map_err(|err| err.to_string()),
+                Ok(result) => result,
                 Err(_) => Err("editor launch task stopped unexpectedly".to_owned()),
             };
             drop(this.update(cx, |page, cx| {
@@ -714,7 +733,10 @@ impl SettingsPage {
                     self.add_root(cx);
                 } else if field == SettingsField::WorkspacePath {
                     self.add_workspace(cx);
-                } else if field == SettingsField::CustomTemplate {
+                } else if matches!(
+                    field,
+                    SettingsField::CustomTemplate | SettingsField::RemoteTemplate
+                ) {
                     self.persist_client_settings(cx);
                 } else {
                     self.save_daemon(cx);
@@ -732,7 +754,10 @@ impl SettingsPage {
             self.workspace_confirm = None;
             self.workspace_add_busy = false;
             self.workspace_add_seq = self.workspace_add_seq.wrapping_add(1);
-        } else if field == SettingsField::CustomTemplate {
+        } else if matches!(
+            field,
+            SettingsField::CustomTemplate | SettingsField::RemoteTemplate
+        ) {
             self.schedule_client_save(cx);
         }
         cx.notify();
@@ -1059,6 +1084,7 @@ mod tests {
         let page = app.update(|cx| {
             cx.new(|cx| SettingsPage {
                 local: None,
+                host_paths: None,
                 connections: None,
                 rt: rt.clone(),
                 model: SettingsViewModel::new(ClientSettings::default()),
@@ -1129,6 +1155,7 @@ mod tests {
             model.set_machine(value);
             SettingsPage {
                 local: None,
+                host_paths: None,
                 connections: None,
                 rt,
                 model,

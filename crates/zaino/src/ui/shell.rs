@@ -203,6 +203,20 @@ impl ZainoShell {
             },
         );
         shell.effective_subscription = Some(effective_subscription);
+        cx.subscribe(
+            &shell.files_view,
+            |shell, _, error: &crate::ui::EditorFailure, cx| {
+                shell.show_toast(error.0.clone(), true, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &shell.effective_view,
+            |shell, _, error: &crate::ui::EditorFailure, cx| {
+                shell.show_toast(error.0.clone(), true, cx);
+            },
+        )
+        .detach();
         shell
     }
 
@@ -264,7 +278,7 @@ impl ZainoShell {
     fn attach_daemon(
         &mut self,
         client: Arc<dyn DaemonClient>,
-        init: InitializeResult,
+        mut init: InitializeResult,
         process: Option<ManagedDaemonProcess>,
         cx: &mut Context<Self>,
     ) {
@@ -281,6 +295,12 @@ impl ZainoShell {
             Vec::new()
         };
         self.lineups.set_daemons(lineup_daemons);
+        // An empty map in Docker disables all files. None means a native Daemon.
+        let paths = init
+            .container
+            .then(|| Arc::new(std::mem::take(&mut init.host_paths)));
+        self.settings_page
+            .update(cx, |page, _| page.host_paths = paths);
         self.connection.mark_connected(init);
         self.client = Some(Arc::clone(&client));
         if process.is_some() {
@@ -921,15 +941,23 @@ impl ZainoShell {
                         .border_color(colors::BORDER.to_hsla())
                         .text_size(px(11.0))
                         .text_color(colors::TEXT_2.to_hsla())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                        .keyboard_control()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_page.update(cx, |page, page_cx| {
-                                page.open_store_in_editor(page_cx);
-                            });
-                            cx.notify();
-                        }))
+                        .map(
+                            |button| match self.settings_page.read(cx).store_editor_disabled() {
+                                Some(reason) => button
+                                    .opacity(0.45)
+                                    .tooltip(crate::ui::sync_row::sync_tooltip(reason.into())),
+                                None => button
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                                    .keyboard_control()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_page.update(cx, |page, page_cx| {
+                                            page.open_store_in_editor(page_cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            },
+                        )
                         .child("Open Store in editor"),
                 )
                 .child(
@@ -1010,14 +1038,14 @@ impl Render for ZainoShell {
         let now = Instant::now();
 
         self.state.drift_count = self.files_view.read(cx).drift_count();
-        let editor_template = self.settings_page.read(cx).editor_template();
+        let editor = self.settings_page.read(cx).editor();
         self.files_view.update(cx, |view, _| {
             view.set_reduce_motion(self.state.reduce_motion);
-            view.set_editor_template(editor_template.clone());
+            view.set_editor(editor.clone());
         });
         self.effective_view.update(cx, |view, _| {
             view.set_reduce_motion(self.state.reduce_motion);
-            view.set_editor_template(editor_template.clone());
+            view.set_editor(editor.clone());
         });
 
         let (new_session, workspace_rows) = self.render_workspace_rows(cx);

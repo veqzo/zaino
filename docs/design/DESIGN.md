@@ -486,10 +486,12 @@ Opens the file at the first changed line in the user's configured editor and sho
 |---|---|
 | Local daemon | The editor opens the local path (local template). |
 | Remote daemon | The editor opens the remote path through its own SSH remote mode. Host = the Bridge's SSH destination for that daemon. The file stays on the daemon: no copy, no write-back. |
-| Daemon in Docker | The daemon maps container path prefixes to host paths (`ZAINO_HOST_PATHS`). An unmapped path disables the button with the tooltip "Not mapped to a host path". |
+| Daemon in Docker | The image sets the container flag. The Daemon sends that flag and the bind mount map (`ZAINO_HOST_PATHS`) in `initialize`. Use the longest matching directory prefix. Local Docker Desktop opens the mapped host path directly. Remote Docker uses the mapped path over SSH. An unmapped path disables the button with the tooltip "Not mapped to a host path". |
 | Deleted file | Disabled (see 10.5). |
 
 The editor is a Client setting for each device: presets VS Code, Cursor and Zed, or Custom with one local and one remote template (`{path}`, `{line}`, `{host}`). An empty remote template disables the button on remote daemons, and the tooltip says why. If a preset cannot jump to a line in a remote file, it opens the file at the top.
+
+The same rules apply to diff tabs and file-backed Agent config entries. MCP servers have no button. VS Code and Cursor request the first changed line with `--goto` locally and over SSH. Zed uses `{path}:{line}` locally. Its remote template opens `ssh://{host}{path}` without a line request.
 
 ### 10.7 Motion
 Opening and switching diff tabs is **instant**: no rise, no row animation. Only the tab underline slides (200ms). Scrolling is never animated.

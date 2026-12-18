@@ -68,7 +68,9 @@ pub(super) async fn handle_session_prompt(
             || selected
                 .path
                 .split('/')
-                .any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
+                .any(|part| {
+                    matches!(part, "" | "." | "..") || crate::workspace::is_git_component(part)
+                })
         {
             return Err(JsonRpcError::invalid_params(
                 "invalid Workspace path reference",

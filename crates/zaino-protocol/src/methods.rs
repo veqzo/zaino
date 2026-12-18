@@ -1024,6 +1024,9 @@ pub struct SessionDto {
     /// True when the Session has been archived.
     #[serde(default)]
     pub archived: bool,
+    /// True when the effective policy defines allow, ask, or deny rules that the Harness cannot enforce.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub policy_rules_unenforced: bool,
     /// Latest per-Session event sequence number.
     pub latest_seq: u64,
     /// Unix epoch milliseconds when the Session was created.

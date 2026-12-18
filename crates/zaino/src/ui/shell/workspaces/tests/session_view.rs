@@ -1405,3 +1405,52 @@ async fn composer_shows_only_zaino_commands_when_disconnected(app: &mut TestAppC
             .is_none()
     );
 }
+
+#[gpui::test]
+async fn session_view_and_permission_card_show_notice_when_policy_rules_unenforced(
+    app: &mut TestAppContext,
+) {
+    let runtime = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
+    let (client, session_id) = seeded_session().await.unwrap();
+    client.set_session_policy_rules_unenforced(&session_id, true);
+    let init = client.initialize().await.unwrap();
+    let (_, view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+    });
+    let mut fixture = Fixture {
+        runtime,
+        client,
+        view,
+        session_id,
+    };
+    fixture.open_session();
+    fixture.wait("session-policy-rules-notice");
+    fixture.permission(1);
+    fixture.wait("session-permission-policy-notice-1");
+}
+
+#[gpui::test]
+async fn session_view_and_permission_card_hide_notice_when_policy_rules_enforced(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission(1);
+    fixture.wait("session-allow-1");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-policy-rules-notice")
+            .is_none()
+    );
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-policy-notice-1")
+            .is_none()
+    );
+}

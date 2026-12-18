@@ -750,6 +750,20 @@ impl ZainoShell {
                     .child(policy_label),
             );
         }
+        if self
+            .workspace_shell
+            .model
+            .session(id)
+            .is_some_and(|session| session.policy_rules_unenforced)
+        {
+            card = card.child(
+                div()
+                    .debug_selector(move || format!("session-permission-policy-notice-{seq}"))
+                    .text_size(px(12.0))
+                    .text_color(colors::WARNING.to_hsla())
+                    .child("Policy allow, ask, and deny rules are not enforced by this Harness."),
+            );
+        }
         card = card.child(
             div()
                 .p(px(8.0))

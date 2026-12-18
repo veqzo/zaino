@@ -604,3 +604,83 @@ fn role_policy_sources_and_errors_name_the_role_file() {
     assert!(message.contains("roles/planner.toml"), "{message}");
     assert!(!message.contains("settings.toml"), "{message}");
 }
+
+#[test]
+fn agy_session_config_flags_unenforced_policy_rules_without_failing() {
+    let tmp = TempDir::new().expect("temp dir");
+    let home = tmp.path();
+    let store_root = StoreRoot::new(home.join(".zaino"));
+    init_store(&store_root).expect("init store");
+    fs::write(
+        store_root.as_path().join("policies").join("guarded.toml"),
+        "mode = \"default\"\ndeny = [\"Bash(rm -rf:*)\"]\n",
+    )
+    .expect("write guarded policy");
+    fs::write(
+        store_root.as_path().join("policies").join("mode-only.toml"),
+        "mode = \"plan\"\n",
+    )
+    .expect("write mode-only policy");
+    fs::write(
+        store_root.as_path().join("settings.toml"),
+        "default_policy = \"guarded\"\n",
+    )
+    .expect("write settings");
+
+    let store = load_store(&store_root).expect("load store");
+    let machine = MachineName::new("workstation").expect("valid machine");
+    let secrets = SecretMap::new();
+    let agy_dir = home.join("agy-session");
+
+    let guarded = Harness::Agy
+        .plan_session_config(
+            &GenerationContext {
+                store: &store,
+                store_root: &store_root,
+                hook_script_dir: None,
+                machine: &machine,
+                role: None,
+                home_dir: home,
+                native_paths: &zaino_harness::ClaudePaths::from_home(home),
+                secrets: &secrets,
+                platform: TargetPlatform::Unix,
+            },
+            &agy_dir,
+            &mut |_| true,
+        )
+        .expect("plan session config")
+        .expect("agy has session config");
+    assert!(
+        guarded.policy_rules_unenforced,
+        "agy session with deny rule must flag policy_rules_unenforced"
+    );
+
+    fs::write(
+        store_root.as_path().join("settings.toml"),
+        "default_policy = \"mode-only\"\n",
+    )
+    .expect("write mode-only settings");
+    let clean_store = load_store(&store_root).expect("load clean store");
+    let mode_only = Harness::Agy
+        .plan_session_config(
+            &GenerationContext {
+                store: &clean_store,
+                store_root: &store_root,
+                hook_script_dir: None,
+                machine: &machine,
+                role: None,
+                home_dir: home,
+                native_paths: &zaino_harness::ClaudePaths::from_home(home),
+                secrets: &secrets,
+                platform: TargetPlatform::Unix,
+            },
+            &agy_dir,
+            &mut |_| true,
+        )
+        .expect("plan clean session config")
+        .expect("agy has session config");
+    assert!(
+        !mode_only.policy_rules_unenforced,
+        "agy session without allow/ask/deny rules must not flag policy_rules_unenforced"
+    );
+}

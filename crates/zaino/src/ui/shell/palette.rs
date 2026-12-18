@@ -105,6 +105,7 @@ impl ZainoShell {
             let root = self.root_focus.clone();
             self.palette.close(window, &root, cx);
         } else {
+            self.context_menu.close(window, cx);
             self.palette.open(self.state.reduce_motion, window, cx);
         }
     }

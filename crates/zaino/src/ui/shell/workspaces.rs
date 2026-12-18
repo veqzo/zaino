@@ -1,11 +1,12 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Div, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
+    AnyElement, Context, Div, FocusHandle, InteractiveElement as _, IntoElement as _,
+    KeyDownEvent, MouseButton, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, Window, div, px, svg,
 };
 use zaino_protocol::{
     SessionSelection, SessionSetModeParams, SessionSetModelParams, SessionStateKind,
@@ -43,6 +44,7 @@ pub(super) struct WorkspaceShell {
     pub(super) watch: Option<gpui::Task<()>>,
     pub(super) save: Option<tokio::task::JoinHandle<()>>,
     selection_menu: Option<(String, SelectionControl)>,
+    pub(super) session_focus: BTreeMap<String, FocusHandle>,
     sessions: session::Sessions,
 }
 
@@ -109,6 +111,30 @@ impl ZainoShell {
                     Ok(Ok(snapshot)) => {
                         let previous = shell.workspace_shell.model.layout.clone();
                         if shell.workspace_shell.model.apply(snapshot) {
+                            let ids: BTreeSet<String> = shell
+                                .workspace_shell
+                                .model
+                                .workspaces()
+                                .iter()
+                                .flat_map(|ws| {
+                                    shell
+                                        .workspace_shell
+                                        .model
+                                        .sessions_in(&ws.id)
+                                        .map(|session| session.id.clone())
+                                })
+                                .collect();
+                            shell
+                                .workspace_shell
+                                .session_focus
+                                .retain(|id, _| ids.contains(id));
+                            for id in ids {
+                                shell
+                                    .workspace_shell
+                                    .session_focus
+                                    .entry(id)
+                                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                            }
                             if previous != shell.workspace_shell.model.layout {
                                 shell.save_workspace_tabs();
                             }
@@ -296,33 +322,89 @@ impl ZainoShell {
                     .border_color(colors::TREE_LINE.to_hsla());
                 for session in model.sessions_in(&workspace.id) {
                     let id = session.id.clone();
+                    let click_id = id.clone();
+                    let middle_id = id.clone();
+                    let right_id = id.clone();
+                    let key_id = id.clone();
                     let selected = self.state.route == NavRoute::Workspace
                         && model.active().and_then(Tab::session_id) == Some(id.as_str());
+                    let menu_open = self.context_menu.target() == Some(id.as_str());
                     let (dot, tag) = session_status(session.state);
+                    let mut row = div()
+                        .id(gpui::SharedString::from(format!("session-{id}")))
+                        .debug_selector(|| format!("session-{id}"))
+                        .keyboard_control();
+                    if let Some(focus) = self.workspace_shell.session_focus.get(&id) {
+                        row = row.track_focus(focus);
+                    }
                     sessions = sessions.child(
-                        div()
-                            .id(gpui::SharedString::from(format!("session-{id}")))
-                            .debug_selector(|| format!("session-{id}"))
-                            .keyboard_control()
-                            .h(px(28.0))
+                        row.h(px(28.0))
                             .px(px(5.0))
                             .flex()
                             .gap(px(6.0))
                             .items_center()
                             .rounded(px(layout::ROW_RADIUS))
                             .cursor_pointer()
-                            .bg(if selected {
+                            .bg(if menu_open {
+                                colors::BG_HOVER
+                            } else if selected {
                                 colors::BG_SELECTED
                             } else {
                                 colors::TRANSPARENT
                             }
                             .to_hsla())
                             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                            .on_click(cx.listener(move |shell, _, _, cx| {
+                            .on_click(cx.listener(move |shell, event: &gpui::ClickEvent, _, cx| {
+                                let modifiers = event.modifiers();
+                                let in_new_tab = if cfg!(target_os = "macos") {
+                                    modifiers.platform
+                                } else {
+                                    modifiers.control
+                                };
                                 shell.change_workspace_tabs(cx, |model| {
-                                    model.open_session(&id, false)
+                                    model.open_session(&click_id, in_new_tab)
                                 });
                             }))
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |shell, _, _, cx| {
+                                    shell.change_workspace_tabs(cx, |model| {
+                                        model.open_session(&middle_id, true)
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                                    shell.open_context_menu(
+                                        &right_id,
+                                        Some(event.position),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_key_down(cx.listener(
+                                move |shell, event: &KeyDownEvent, window, cx| {
+                                    let modifiers = event.keystroke.modifiers;
+                                    let shift_f10 = event.keystroke.key == "f10"
+                                        && modifiers.shift
+                                        && !modifiers.control
+                                        && !modifiers.platform
+                                        && !modifiers.alt;
+                                    let menu_key = event.keystroke.key == "menu"
+                                        && !modifiers.shift
+                                        && !modifiers.control
+                                        && !modifiers.platform
+                                        && !modifiers.alt;
+                                    if shift_f10 || menu_key {
+                                        shell.open_context_menu(&key_id, None, window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
                             .child(
                                 div()
                                     .size(px(6.0))

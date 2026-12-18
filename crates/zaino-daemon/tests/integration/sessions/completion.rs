@@ -359,3 +359,88 @@ async fn completion_skips_unreadable_directory() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn completion_watches_empty_and_ignored_only_directories() -> anyhow::Result<()> {
+    let (harness, mut ws, mut params) = repository(0).await?;
+    let root = harness.tmp.path().join("repo");
+    std::fs::create_dir(root.join("src"))?;
+    std::fs::write(root.join("src/init.rs"), "")?;
+    std::fs::write(root.join(".gitignore"), "*.log\n")?;
+
+    params["query"] = json!("");
+    let initial = send_rpc(&mut ws, 3, "complete.paths", Some(params.clone())).await?;
+    assert!(initial["error"].is_null(), "{initial}");
+
+    // Create an empty directory and a directory with only ignored files,
+    // then rebuild the index before adding tracked/visible files inside them.
+    std::fs::create_dir(root.join("src/new"))?;
+    std::fs::create_dir(root.join("logs"))?;
+    std::fs::write(root.join("logs/app.log"), "ignored\n")?;
+    let rebuilt = send_rpc(&mut ws, 4, "complete.paths", Some(params.clone())).await?;
+    assert!(rebuilt["error"].is_null(), "{rebuilt}");
+
+    std::fs::write(root.join("src/new/a.rs"), "")?;
+    std::fs::write(root.join("logs/README.md"), "")?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = send_rpc(&mut ws, 5, "complete.paths", Some(params.clone())).await?;
+        let paths = reply["result"]["paths"]
+            .as_array()
+            .context("missing paths")?;
+        let has_a = paths.iter().any(|p| p["path"] == "src/new/a.rs");
+        let has_readme = paths.iter().any(|p| p["path"] == "logs/README.md");
+        if has_a && has_readme {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{reply}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn completion_rewatches_deleted_and_recreated_directory() -> anyhow::Result<()> {
+    let (harness, mut ws, mut params) = repository(0).await?;
+    let root = harness.tmp.path().join("repo");
+    let nested = root.join("src/nested");
+    std::fs::create_dir_all(&nested)?;
+    std::fs::write(nested.join("init.rs"), "")?;
+
+    params["query"] = json!("");
+    let initial = send_rpc(&mut ws, 3, "complete.paths", Some(params.clone())).await?;
+    assert!(initial["error"].is_null(), "{initial}");
+
+    std::fs::remove_dir_all(&nested)?;
+    std::fs::create_dir_all(&nested)?;
+    std::fs::write(nested.join("x.rs"), "")?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = send_rpc(&mut ws, 4, "complete.paths", Some(params.clone())).await?;
+        let paths = reply["result"]["paths"]
+            .as_array()
+            .context("missing paths")?;
+        if paths.iter().any(|p| p["path"] == "src/nested/x.rs") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{reply}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    std::fs::write(nested.join("y.rs"), "")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = send_rpc(&mut ws, 5, "complete.paths", Some(params.clone())).await?;
+        let paths = reply["result"]["paths"]
+            .as_array()
+            .context("missing paths")?;
+        if paths.iter().any(|p| p["path"] == "src/nested/y.rs") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{reply}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}

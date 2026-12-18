@@ -161,19 +161,125 @@ impl Index {
         }
         for dir in desired_dirs {
             anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
-            if self.watched_dirs.contains(dir) {
-                continue;
-            }
             match self.watch.watch(dir, RecursiveMode::NonRecursive) {
                 Ok(()) => {
                     self.watched_dirs.insert(dir.clone());
                 }
-                Err(err) if matches!(err.kind, notify::ErrorKind::PathNotFound) => {}
+                Err(err)
+                    if matches!(err.kind, notify::ErrorKind::PathNotFound)
+                        || matches!(
+                            &err.kind,
+                            notify::ErrorKind::Io(io)
+                                if matches!(
+                                    io.kind(),
+                                    std::io::ErrorKind::NotFound
+                                        | std::io::ErrorKind::PermissionDenied
+                                )
+                        ) =>
+                {
+                    tracing::debug!(dir = %dir.display(), error = %err, "skipping unwatched directory");
+                    self.watched_dirs.remove(dir);
+                }
                 Err(err) => return Err(map_watch_error(err)),
             }
         }
         let _ = root;
         Ok(())
+    }
+
+    fn collect_watch_dirs(
+        programs: &ProgramTable,
+        root: &Path,
+        entries: &BTreeMap<&str, PathKind>,
+        max_watched_dirs: usize,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<BTreeSet<PathBuf>> {
+        let mut desired_dirs = BTreeSet::new();
+        desired_dirs.insert(root.to_path_buf());
+        for (path, kind) in entries {
+            if matches!(kind, PathKind::Directory) {
+                desired_dirs.insert(root.join(path));
+            }
+        }
+        if desired_dirs.len() > max_watched_dirs {
+            anyhow::bail!("too many files to watch in workspace (limit {max_watched_dirs})");
+        }
+
+        let ignored = run_workspace_git_bounded(
+            programs,
+            Some(root),
+            [
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+                "--",
+            ],
+            64 * 1024 * 1024,
+        )?;
+        let ignored_dirs: HashSet<PathBuf> = ignored
+            .stdout
+            .split(|b| *b == 0)
+            .filter_map(|raw| std::str::from_utf8(raw).ok())
+            .filter_map(|path| path.strip_suffix('/'))
+            .map(|dir| root.join(dir))
+            .collect();
+
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
+            let read = match std::fs::read_dir(&dir) {
+                Ok(read) => read,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::NotADirectory
+                            | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    tracing::debug!(dir = %dir.display(), error = %err, "skipping unreadable directory");
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            for entry in read {
+                anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        tracing::debug!(dir = %dir.display(), error = %err, "skipping unreadable dir entry");
+                        continue;
+                    }
+                };
+                let Ok(ty) = entry.file_type() else {
+                    continue;
+                };
+                if !ty.is_dir() {
+                    continue;
+                }
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(crate::workspace::is_git_component)
+                {
+                    continue;
+                }
+                let child = entry.path();
+                if ignored_dirs.contains(&child) {
+                    continue;
+                }
+                if desired_dirs.insert(child.clone()) && desired_dirs.len() > max_watched_dirs {
+                    anyhow::bail!(
+                        "too many files to watch in workspace (limit {max_watched_dirs})"
+                    );
+                }
+                stack.push(child);
+            }
+        }
+        Ok(desired_dirs)
     }
 
     fn rebuild(
@@ -229,13 +335,13 @@ impl Index {
                 entries.insert(&path[..end], PathKind::Directory);
             }
         }
-        let mut desired_dirs = BTreeSet::new();
-        desired_dirs.insert(root.to_path_buf());
-        for (path, kind) in &entries {
-            if matches!(kind, PathKind::Directory) {
-                desired_dirs.insert(root.join(path));
-            }
-        }
+        let desired_dirs = Self::collect_watch_dirs(
+            programs,
+            root,
+            &entries,
+            self.max_watched_dirs,
+            cancel,
+        )?;
         self.sync_watches(root, &desired_dirs, cancel)?;
         self.keys.clear();
         self.entries = entries

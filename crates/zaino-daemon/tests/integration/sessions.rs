@@ -1,3 +1,4 @@
+mod completion;
 mod guards;
 mod lineups;
 mod orchestration;

@@ -94,6 +94,7 @@ pub struct MockDaemonClient {
     effective_result: Mutex<EffectiveComputeResult>,
     effective_calls: Mutex<Vec<EffectiveComputeParams>>,
     suggestions: Mutex<DirectoriesSuggestResult>,
+    workspace_paths: Mutex<Vec<String>>,
     suggest_calls: AtomicUsize,
     sync_status: Mutex<SyncStatusResult>,
     sync_run: Mutex<MockSyncRun>,
@@ -193,6 +194,7 @@ impl MockDaemonClient {
                 warnings: Vec::new(),
             }),
             effective_calls: Mutex::new(Vec::new()),
+            workspace_paths: Mutex::default(),
             suggestions: Mutex::new(DirectoriesSuggestResult {
                 directories: Vec::new(),
             }),
@@ -285,6 +287,12 @@ impl MockDaemonClient {
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_offline(&self, reason: Option<String>) {
         *self.fail_initialize.lock().expect("mock lock") = reason;
+    }
+
+    /// Supplies files for Workspace path completion.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_workspace_paths(&self, paths: Vec<String>) {
+        *self.workspace_paths.lock().expect("mock lock") = paths;
     }
 
     /// Supplies a single changed file and its patch.
@@ -1469,6 +1477,33 @@ impl DaemonClient for MockDaemonClient {
                     data: None,
                 })?;
             Ok(SessionGetResult { session })
+        })
+    }
+
+    fn complete_paths(
+        &self,
+        params: zaino_protocol::CompletePathsParams,
+    ) -> ClientFuture<'_, zaino_protocol::CompletePathsResult> {
+        Box::pin(async move {
+            let paths = self
+                .workspace_paths
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".into(),
+                })?
+                .iter()
+                .filter(|path| {
+                    params
+                        .query
+                        .as_ref()
+                        .is_some_and(|query| path.contains(query))
+                })
+                .map(|path| zaino_protocol::PathCompletion {
+                    path: path.clone(),
+                    kind: zaino_protocol::PathKind::File,
+                })
+                .collect();
+            Ok(zaino_protocol::CompletePathsResult { paths })
         })
     }
 

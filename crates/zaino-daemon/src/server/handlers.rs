@@ -1,5 +1,6 @@
 //! JSON-RPC 2.0 method dispatch and Phase 1 Daemon RPC handlers.
 
+pub(super) mod completion;
 mod config;
 mod lineup;
 mod packages;
@@ -61,6 +62,7 @@ use workspace::{handle_workspace_add, handle_workspace_list};
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
+    pub(super) completions: completion::Completions,
     pub(super) orchestration: Arc<super::orchestration::Tools>,
     pub(crate) container_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
     pub(crate) usage: Arc<crate::usage::UsageManager>,
@@ -132,6 +134,9 @@ pub(crate) async fn dispatch_request(
         METHOD_SETTINGS_GET => handle_settings_get(state, req.params).await,
         METHOD_SETTINGS_UPDATE => handle_settings_update(state, req.params).await,
         METHOD_WORKSPACE_ADD => handle_workspace_add(state, req.params).await,
+        zaino_protocol::METHOD_COMPLETE_PATHS => {
+            completion::complete(state, req.params, cancellation).await
+        }
         zaino_protocol::METHOD_WORKSPACE_DIFF | zaino_protocol::METHOD_WORKSPACE_FILE_DIFF => {
             workspace::diff(
                 state,

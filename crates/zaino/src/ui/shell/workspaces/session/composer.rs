@@ -14,9 +14,80 @@ pub(super) struct Draft {
     text: String,
     sending: bool,
     cancelling: bool,
+    paths: Vec<zaino_protocol::PromptPath>,
+    suggestions: Vec<zaino_protocol::PathCompletion>,
+    fragment: std::ops::Range<usize>,
+    query: Option<tokio::task::AbortHandle>,
+}
+
+impl Draft {
+    pub(super) fn stop_completion(&mut self) {
+        if let Some(task) = self.query.take() {
+            task.abort();
+        }
+        self.suggestions.clear();
+    }
+
+    fn edit(&mut self, text: &str, caret: usize) {
+        self.stop_completion();
+        // Keep links outside the edit, adjusting byte offsets after insertions.
+        let prefix = self
+            .text
+            .bytes()
+            .zip(text.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = self
+            .text
+            .bytes()
+            .rev()
+            .zip(text.bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(self.text.len().min(text.len()) - prefix);
+        self.paths.retain_mut(|p| {
+            if p.start + p.path.len() <= prefix {
+                return true;
+            }
+            if p.start < self.text.len() - suffix {
+                return false;
+            }
+            p.start = text.len() - (self.text.len() - p.start);
+            true
+        });
+        text.clone_into(&mut self.text);
+        let before = &text[..caret];
+        let start = before.trim_end_matches(|c: char| !c.is_whitespace()).len();
+        self.fragment = start..caret;
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        self.stop_completion();
+    }
 }
 
 impl ZainoShell {
+    pub(in crate::ui::shell) fn offline_draft(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if self.state.route != crate::model::NavRoute::Workspace {
+            return None;
+        }
+        let model = &self.workspace_shell.model;
+        let super::Tab::Session(id) = model.active()? else {
+            return None;
+        };
+        let session = model.session(id)?;
+        if session.read_only || session.archived {
+            return None;
+        }
+        Some(self.render_composer(session, window, cx))
+    }
+
     pub(in crate::ui::shell::workspaces) fn render_composer(
         &self,
         session: &SessionDto,
@@ -57,18 +128,24 @@ impl ZainoShell {
             focus,
             window,
             cx,
-            move |text, _, cx| {
+            move |text, caret, _, cx| {
                 drop(change_shell.update(cx, |shell, cx| {
-                    if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&change_id) {
-                        text.clone_into(&mut draft.text);
-                        cx.notify();
-                    }
+                    shell.edit_prompt(&change_id, text, caret, cx);
                 }));
             },
             move |_, cx| {
                 drop(submit_shell.update(cx, |shell, cx| shell.send_prompt(&submit_id, cx)));
             },
         );
+        if self.client.is_none() {
+            return dock.child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(16.))
+                    .bg(colors::BG_INPUT.to_hsla())
+                    .child(field),
+            );
+        }
         let send = if active {
             let cancelling = draft.cancelling;
             div()
@@ -98,7 +175,7 @@ impl ZainoShell {
                 .child(if draft.sending { "Sending…" } else { "Send" })
                 .on_click(cx.listener(move |shell, _, _, cx| shell.send_prompt(&id, cx)))
         };
-        dock.child(
+        dock.children(self.path_menu(session, draft, cx)).child(
             div()
                 .flex()
                 .flex_col()
@@ -128,6 +205,107 @@ impl ZainoShell {
         )
     }
 
+    fn edit_prompt(&mut self, id: &str, text: &str, caret: usize, cx: &mut Context<Self>) {
+        let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
+            return;
+        };
+        draft.edit(text, caret);
+        cx.notify();
+        let Some(query) = text[draft.fragment.clone()].strip_prefix('@') else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(session) = self.workspace_shell.model.session(id) else {
+            return;
+        };
+        self.workspace_shell.sessions.completion_workspace = Some(session.workspace_id.clone());
+        let params = zaino_protocol::CompletePathsParams {
+            workspace_id: session.workspace_id.clone(),
+            query: Some(query.into()),
+        };
+        let task = self.tokio_rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            client.complete_paths(params).await
+        });
+        draft.query = Some(task.abort_handle());
+        let id = id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let task_id = task.id();
+            let Ok(Ok(reply)) = task.await else { return };
+            drop(this.update(cx, |shell, cx| {
+                if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id)
+                    && draft
+                        .query
+                        .as_ref()
+                        .is_some_and(|handle| handle.id() == task_id)
+                {
+                    draft.suggestions = reply.paths;
+                    cx.notify();
+                }
+            }));
+        })
+        .detach();
+    }
+
+    fn path_menu(
+        &self,
+        session: &SessionDto,
+        draft: &Draft,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        if draft.suggestions.is_empty() || self.client.is_none() {
+            return None;
+        }
+        let mut menu = div()
+            .id("path-menu")
+            .overflow_y_scroll()
+            .max_h(px(180.))
+            .rounded(px(12.))
+            .bg(colors::BG_POPOVER.to_hsla())
+            .p(px(4.));
+        for (i, item) in draft.suggestions.iter().enumerate() {
+            let id = session.id.clone();
+            let path = item.path.clone();
+            let label = match item.kind {
+                zaino_protocol::PathKind::File => path.clone(),
+                zaino_protocol::PathKind::Directory => format!("{path}/"),
+            };
+            menu = menu.child(
+                div()
+                    .id(("path", i))
+                    .debug_selector(|| format!("completion-{path}"))
+                    .keyboard_control()
+                    .cursor_pointer()
+                    .rounded(px(8.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .text_size(px(12.))
+                    .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                    .child(label)
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id) {
+                            let start = draft.fragment.start;
+                            let mut text = draft.text.clone();
+                            text.replace_range(draft.fragment.clone(), &path);
+                            draft.edit(&text, start + path.len());
+                            draft.paths.push(zaino_protocol::PromptPath {
+                                start,
+                                path: path.clone(),
+                            });
+                            draft.paths.sort_by_key(|p| p.start);
+                            if let Some(focus) = &draft.focus {
+                                window.focus(focus, cx);
+                            }
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        Some(menu)
+    }
+
     fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -146,12 +324,14 @@ impl ZainoShell {
         {
             return;
         }
+        draft.stop_completion();
         draft.sending = true;
         let id = id.to_owned();
         let sent = draft.text.clone();
         let params = SessionPromptParams {
             session_id: id.clone(),
             text: sent.clone(),
+            paths: draft.paths.clone(),
         };
         let request = self
             .tokio_rt
@@ -163,6 +343,8 @@ impl ZainoShell {
                 if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id) {
                     draft.sending = false;
                     if matches!(&result, Ok(Ok(_))) && draft.text == sent {
+                        draft.stop_completion();
+                        draft.paths.clear();
                         draft.text.clear();
                     }
                 }

@@ -89,6 +89,7 @@ async fn workspace_tabs_remember_selection_and_archive_removes_foreign_tabs() {
         .session_prompt(SessionPromptParams {
             session_id: first.clone(),
             text: "Review changes".into(),
+            paths: Vec::new(),
         })
         .await
         .unwrap();

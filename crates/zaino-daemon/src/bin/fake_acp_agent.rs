@@ -324,6 +324,21 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             "session/prompt" => {
+                if scenario == "text_only"
+                    && params
+                        .and_then(|p| p["prompt"].as_array())
+                        .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "resource_link"))
+                {
+                    send_json(
+                        &mut stdout,
+                        &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported content"}}),
+                    )?;
+                    continue;
+                }
+                if let Some([_, output]) = args.windows(2).find(|pair| pair[0] == "--record-prompt")
+                {
+                    std::fs::write(output, serde_json::to_vec(&params)?)?;
+                }
                 let prompt_text = extract_prompt_text(params);
                 let Some(req_id) = id else {
                     continue;

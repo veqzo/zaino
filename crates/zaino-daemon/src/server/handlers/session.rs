@@ -57,9 +57,28 @@ pub(super) async fn handle_session_prompt(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionPromptParams = parse_required_params(params)?;
+    let mut end = 0;
+    for selected in &parsed.paths {
+        if selected.start < end
+            || !parsed
+                .text
+                .get(selected.start..)
+                .is_some_and(|tail| tail.starts_with(&selected.path))
+            || selected.path.contains(['\\', '\0', ':'])
+            || selected
+                .path
+                .split('/')
+                .any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
+        {
+            return Err(JsonRpcError::invalid_params(
+                "invalid Workspace path reference",
+            ));
+        }
+        end = selected.start + selected.path.len();
+    }
     let session = state
         .sessions
-        .prompt(&parsed.session_id, parsed.text)
+        .prompt(&parsed.session_id, parsed.text, parsed.paths)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     to_json(&SessionPromptResult { session })

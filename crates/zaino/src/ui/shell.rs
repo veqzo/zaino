@@ -822,7 +822,8 @@ impl ZainoShell {
                         .keyboard_control()
                         .on_click(cx.listener(|this, _, _, cx| this.retry_daemon(cx)))
                         .child("Retry"),
-                ),
+                )
+                .children(self.offline_draft(window, cx)),
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
                 NavRoute::Settings => div().size_full().child(self.settings_page.clone()),

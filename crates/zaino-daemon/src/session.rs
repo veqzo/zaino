@@ -144,7 +144,7 @@ impl SessionRecord {
 }
 
 enum PromptSource {
-    Client,
+    Client(Vec<zaino_protocol::PromptPath>),
     Parent,
     Child { session_id: String, turn: u64 },
 }
@@ -502,8 +502,10 @@ impl SessionManager {
         self: &Arc<Self>,
         session_id: &str,
         text: String,
+        paths: Vec<zaino_protocol::PromptPath>,
     ) -> Result<SessionDto, SessionError> {
-        self.submit(session_id, text, PromptSource::Client).await
+        self.submit(session_id, text, PromptSource::Client(paths))
+            .await
     }
 
     pub(crate) async fn agent_prompt(
@@ -524,6 +526,7 @@ impl SessionManager {
         let (acp, agent_session_id) = self.ensure_live_agent(session_id, &entry).await?;
 
         let forward = matches!(source, PromptSource::Parent);
+        let mut paths = Vec::new();
         let dto_snapshot = {
             let mut guard = entry.record.lock().await;
             if guard.dto.archived {
@@ -564,7 +567,11 @@ impl SessionManager {
                             text: text.clone(),
                         }
                     }
-                    PromptSource::Client | PromptSource::Parent => {
+                    PromptSource::Client(selected) => {
+                        paths = selected;
+                        SessionEventKind::PromptSubmitted { text: text.clone() }
+                    }
+                    PromptSource::Parent => {
                         SessionEventKind::PromptSubmitted { text: text.clone() }
                     }
                 },
@@ -584,7 +591,7 @@ impl SessionManager {
         let entry_bg = Arc::clone(&entry);
         let usage = self.usage.clone();
         tokio::spawn(async move {
-            let result = acp.prompt(&agent_session_id, &text).await;
+            let result = acp.prompt(&agent_session_id, &text, &paths).await;
             let mut guard = entry_bg.record.lock().await;
             if guard.dto.archived || guard.dto.state == SessionStateKind::Error {
                 return;

@@ -1519,4 +1519,110 @@ mod tests {
             assert_eq!(lines.common_dir, "Common dir: /tmp/repo-\\u{202e}b\\n/.git");
         });
     }
+
+    #[gpui::test]
+    fn render_scripts_escapes_cyrillic_lookalike_store_path_and_preserves_ascii(
+        app: &mut TestAppContext,
+    ) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+
+        let ascii_path = "/tmp/repo/zaino";
+        let cyrillic_user_path = "/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo";
+        let cyrillic_path = "/tmp/r\u{0435}po/zain\u{043e}";
+
+        page.update(view, |page, cx| {
+            page.scripts = Some(vec![
+                zaino_protocol::PendingApproval {
+                    id: "script-ascii".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: ascii_path.to_owned(),
+                    old: None,
+                    new: "cargo test".to_owned(),
+                },
+                zaino_protocol::PendingApproval {
+                    id: "script-cyrillic-user".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: cyrillic_user_path.to_owned(),
+                    old: None,
+                    new: "cargo test".to_owned(),
+                },
+                zaino_protocol::PendingApproval {
+                    id: "script-cyrillic".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: cyrillic_path.to_owned(),
+                    old: None,
+                    new: "cargo test".to_owned(),
+                },
+            ]);
+            cx.notify();
+        });
+        view.run_until_parked();
+
+        assert!(
+            view.debug_bounds("settings-script-path-/tmp/repo/zaino")
+                .is_some(),
+            "ASCII store_path should render unchanged"
+        );
+        assert!(
+            view.debug_bounds("settings-script-path-/home/\u{0418}\u{0432}\u{0430}\u{043d}/repo")
+                .is_some(),
+            "fully Cyrillic segment store_path should render unchanged"
+        );
+        assert!(
+            view.debug_bounds("settings-script-path-/tmp/r\\u{435}po/zain\\u{43e}")
+                .is_some(),
+            "mixed-script Cyrillic-lookalike store_path should render escaped"
+        );
+    }
+
+    #[gpui::test]
+    fn render_scripts_warns_when_command_names_checkout_path(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+
+        page.update(view, |page, cx| {
+            page.scripts = Some(vec![
+                // Must trigger: names a relative path inside the checkout.
+                zaino_protocol::PendingApproval {
+                    id: "script-path".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "./scripts/check.sh".to_owned(),
+                },
+                // Nearest command that must not trigger: bare tool + subcommand with no path separator.
+                zaino_protocol::PendingApproval {
+                    id: "script-bare".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "cargo test".to_owned(),
+                },
+            ]);
+            cx.notify();
+        });
+        view.run_until_parked();
+
+        assert!(
+            view.debug_bounds("settings-script-path-warning-0")
+                .is_some(),
+            "relative checkout path command should show a warning"
+        );
+        assert!(
+            view.debug_bounds("settings-script-path-warning-1")
+                .is_none(),
+            "nearest non-path command (`cargo test`) should not show a warning"
+        );
+    }
 }

@@ -427,6 +427,7 @@ impl SessionManager {
             read_only: false,
             read_only_reason: None,
             archived: false,
+            policy_rules_unenforced: launch.policy_rules_unenforced.take().unwrap_or(false),
             latest_seq: 0,
             created_at_ms: now,
             updated_at_ms: now,
@@ -773,6 +774,9 @@ impl SessionManager {
             if let Some(applied_policies) = launch.applied_policies.take() {
                 guard.applied_policies = applied_policies;
                 guard.effective_config = launch.effective_config.take();
+                if let Some(unenforced) = launch.policy_rules_unenforced.take() {
+                    guard.dto.policy_rules_unenforced = unenforced;
+                }
             }
             if apply_advertisement(&mut guard, &advertised) {
                 emit_selections(&mut guard, &self.notifications);

@@ -223,6 +223,8 @@ pub struct SessionConfigFiles {
     pub hook_scripts: Option<crate::HookScriptSnapshot>,
     /// Store policy file names applied to this Session, if any.
     pub applied_policies: Vec<String>,
+    /// True when the effective policy defines allow, ask, or deny rules that the Harness cannot enforce.
+    pub policy_rules_unenforced: bool,
 }
 
 /// A credential link to install without copying or changing the native login file.

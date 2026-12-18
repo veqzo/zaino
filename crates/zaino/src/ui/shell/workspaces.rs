@@ -780,6 +780,19 @@ impl ZainoShell {
                 .flex_col()
                 .items_center()
                 .child(self.render_session_metadata(session, cx))
+                .children(session.policy_rules_unenforced.then(|| {
+                    div()
+                        .debug_selector(|| "session-policy-rules-notice".into())
+                        .w_full()
+                        .max_w(px(660.0))
+                        .px(px(20.0))
+                        .py(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(colors::WARNING.to_hsla())
+                        .child(
+                            "Policy allow, ask, and deny rules are not enforced by this Harness. Only the policy mode and Store hooks apply.",
+                        )
+                }))
                 .child(self.render_session_timeline(
                     session,
                     cx,

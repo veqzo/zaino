@@ -784,6 +784,20 @@ impl MockDaemonClient {
     pub fn workspace_add_calls(&self) -> Vec<WorkspaceAddParams> {
         self.workspace_add_calls.lock().expect("mock lock").clone()
     }
+
+    /// Sets `policy_rules_unenforced` on a mock Session DTO.
+    #[cfg(test)]
+    pub fn set_session_policy_rules_unenforced(&self, session_id: &str, unenforced: bool) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("mock lock")
+            .iter_mut()
+            .find(|session| session.id == session_id)
+        {
+            session.policy_rules_unenforced = unenforced;
+        }
+    }
 }
 
 impl DaemonClient for MockDaemonClient {
@@ -1427,6 +1441,7 @@ impl DaemonClient for MockDaemonClient {
                 read_only: false,
                 read_only_reason: None,
                 archived: false,
+                policy_rules_unenforced: false,
                 latest_seq: 0,
                 created_at_ms: 0,
                 updated_at_ms: 0,

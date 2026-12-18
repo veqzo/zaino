@@ -661,7 +661,7 @@ fn session_plan(
             contents: file.contents,
         })
         .collect();
-    let (agent_mode, policy_file) = session_policy_mode(ctx)?;
+    let (agent_mode, policy_file, policy_rules_unenforced) = session_policy_mode(ctx)?;
     files.push(crate::SessionConfigFile {
         path: dir.join("antigravity-cli/settings.json"),
         contents: serde_json::json!({"agentMode": agent_mode})
@@ -689,12 +689,13 @@ fn session_plan(
         hook_scripts: generation.hook_scripts,
         credential_links,
         applied_policies: policy_file.into_iter().collect(),
+        policy_rules_unenforced,
     })
 }
 
 fn session_policy_mode(
     ctx: &GenerationContext<'_>,
-) -> Result<(&'static str, Option<String>), HarnessGenerationError> {
+) -> Result<(&'static str, Option<String>, bool), HarnessGenerationError> {
     let settings = ctx
         .store
         .structured
@@ -728,7 +729,13 @@ fn session_policy_mode(
         PolicyMode::Auto => "auto",
         PolicyMode::Plan => "plan",
     };
-    Ok((mode, crate::plan::policy_file_name(&policy)))
+    let has_unenforced_rules =
+        !policy.allow.is_empty() || !policy.ask.is_empty() || !policy.deny.is_empty();
+    Ok((
+        mode,
+        crate::plan::policy_file_name(&policy),
+        has_unenforced_rules,
+    ))
 }
 
 use crate::NativeTargetKind;

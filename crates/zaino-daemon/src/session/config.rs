@@ -25,6 +25,7 @@ pub(super) struct PreparedLaunch {
     pub(super) role: Option<String>,
     pub(super) effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
     pub(super) applied_policies: Option<Vec<String>>,
+    pub(super) policy_rules_unenforced: Option<bool>,
     pub(super) secrets: Option<SecretMap>,
     new_dir: Option<NewConfigDir>,
 }
@@ -66,6 +67,7 @@ pub(super) fn prepare(
         role,
         effective_config: None,
         applied_policies: None,
+        policy_rules_unenforced: None,
         secrets: None,
         new_dir: None,
     };
@@ -153,6 +155,7 @@ pub(super) fn prepare(
                 },
             )?);
             launch.applied_policies = Some(files.applied_policies);
+            launch.policy_rules_unenforced = Some(files.policy_rules_unenforced);
             create_config_dir(root)?;
             launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
             for link in files.credential_links {

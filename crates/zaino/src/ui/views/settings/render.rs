@@ -294,13 +294,21 @@ impl SettingsPage {
             for (index, script) in scripts.iter().enumerate() {
                 let escaped_path = zaino_protocol::escape_terminal_text(&script.store_path);
                 let selector_path = escaped_path.clone();
+                let escaped_command = zaino_protocol::escape_terminal_text(&script.new);
+                let selector_command = escaped_command.clone();
                 view = view
                     .child(
                         div()
                             .debug_selector(move || format!("settings-script-path-{selector_path}"))
                             .child(escaped_path),
                     )
-                    .child(script.new.clone());
+                    .child(
+                        div()
+                            .debug_selector(move || {
+                                format!("settings-script-command-{selector_command}")
+                            })
+                            .child(escaped_command),
+                    );
                 if let Some(warning) = script_checkout_path_warning(&script.new) {
                     view = view.child(
                         div()

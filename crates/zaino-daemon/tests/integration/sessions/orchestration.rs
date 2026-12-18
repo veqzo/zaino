@@ -979,3 +979,51 @@ async fn replaced_workspace_script_cannot_be_approved_by_old_id() -> anyhow::Res
     assert!(!repo.join("pwned").exists());
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn archiving_session_stops_running_script() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(
+        repo.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo started && sleep 30'\n",
+    )?;
+    refused(&server, "run_check", json!({})).await?;
+    approve(&mut ws, "check").await?;
+
+    let server_clone = server.clone();
+    let check_task = tokio::spawn(async move { post(&server_clone, "tools/call", json!({"name": "run_check", "arguments": {}})).await });
+
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await?
+            .context("ws closed before script.output")??;
+        let Message::Text(text) = frame else {
+            continue;
+        };
+        let msg: Value = serde_json::from_str(&text)?;
+        if msg["method"] == "script.output"
+            && msg["params"]["kind"] == "stdout"
+            && msg["params"]["text"] == "started\n"
+        {
+            break;
+        }
+    }
+
+    let archived = send_rpc(
+        &mut ws,
+        30,
+        "session.archive",
+        Some(json!({"session_id": parent["id"]})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+
+    let reply = tokio::time::timeout(Duration::from_secs(5), check_task)
+        .await
+        .context("running script was not stopped when calling Session was archived")???;
+    let body: Value = serde_json::from_slice(&reply.bytes().await?)?;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    Ok(())
+}

@@ -117,7 +117,7 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
         return empty(StatusCode::UNAUTHORIZED);
     };
     let auth = auth.to_owned();
-    let Some((caller, calls)) = state.sessions.caller(&auth).await else {
+    let Some((caller, calls, session_cancel)) = state.sessions.caller(&auth).await else {
         return empty(StatusCode::UNAUTHORIZED);
     };
     let Ok(Ok(body)) = tokio::time::timeout(
@@ -148,7 +148,16 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             tool("create_workspace","Create a worktree on a new branch from your Workspace and run setup.",&["branch"], &[]),
         ]}),
         Some("tools/call") if id.is_string() || id.is_number() => {
-            match execute(state, &caller, &input["params"], &auth, &calls).await {
+            match execute(
+                state,
+                &caller,
+                &input["params"],
+                &auth,
+                &calls,
+                &session_cancel,
+            )
+            .await
+            {
                 Ok(value) => {
                     json!({"isError":false,"content":[{"type":"text","text":value.to_string()}]})
                 }
@@ -251,12 +260,36 @@ fn orchestration_permits_are_scoped_and_released() {
     assert!(tools.admit(&sessions[1], Some("run_check")).is_ok());
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn linked_cancellation(
+    shutdown: &tokio_util::sync::CancellationToken,
+    session_cancel: &tokio_util::sync::CancellationToken,
+) -> (tokio_util::sync::CancellationToken, AbortOnDrop) {
+    let cancel = shutdown.child_token();
+    let watched = cancel.clone();
+    let session = session_cancel.clone();
+    let link = AbortOnDrop(tokio::spawn(async move {
+        tokio::select! {
+            () = watched.cancelled() => {}
+            () = session.cancelled() => watched.cancel(),
+        }
+    }));
+    (cancel, link)
+}
+
 async fn execute(
     state: &ServerState,
     caller: &zaino_protocol::SessionDto,
     params: &Value,
     auth: &str,
     calls: &tokio::sync::Semaphore,
+    session_cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Value, &'static str> {
     let _permits = state.orchestration.admit(calls, params["name"].as_str())?;
     let live = async || {
@@ -351,7 +384,7 @@ async fn execute(
             let branch = args["branch"].as_str().ok_or("Missing branch")?.to_owned();
             let paths = state.paths.clone();
             let workspaces = state.workspaces.clone();
-            let cancel = state.shutdown.child_token();
+            let (cancel, _link) = linked_cancellation(&state.shutdown, session_cancel);
             let _stop = cancel.clone().drop_guard();
             let _guard = workspaces.lifecycle.clone().read_owned().await;
             let key = (caller.id.clone(), branch.clone());
@@ -392,6 +425,7 @@ async fn execute(
                 state,
                 workspace.clone(),
                 zaino_protocol::WorkspaceScript::Setup,
+                session_cancel,
             )
             .await;
             if matches!(setup, Err(SETUP_APPROVAL)) {
@@ -410,7 +444,13 @@ async fn execute(
             let _guard = state.workspaces.lifecycle.read().await;
             let workspace = scoped_workspace(state, caller, args).await?;
             live().await?;
-            script(state, workspace, zaino_protocol::WorkspaceScript::Check).await
+            script(
+                state,
+                workspace,
+                zaino_protocol::WorkspaceScript::Check,
+                session_cancel,
+            )
+            .await
         }
         _ => Err("Unknown tool"),
     }
@@ -420,11 +460,12 @@ async fn script(
     state: &ServerState,
     workspace: zaino_protocol::WorkspaceDto,
     kind: zaino_protocol::WorkspaceScript,
+    session_cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Value, &'static str> {
     use zaino_protocol::{
         JsonRpcNotification, NOTIFY_SCRIPT_OUTPUT, ScriptOutputEvent, ScriptOutputNotification,
     };
-    let cancel = state.shutdown.child_token();
+    let (cancel, _link) = linked_cancellation(&state.shutdown, session_cancel);
     let _stop = cancel.clone().drop_guard();
     let paths = state.paths.clone();
     let notifications = state.notifications.clone();

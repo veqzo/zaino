@@ -76,9 +76,40 @@ pub(super) async fn handle_session_prompt(
         }
         end = selected.start + selected.path.len();
     }
+    let resources = if parsed.paths.is_empty() {
+        Vec::new()
+    } else {
+        let session = state
+            .sessions
+            .get(&parsed.session_id)
+            .await
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        let workspace = state
+            .workspaces
+            .get(&session.workspace_id)
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        // A completion can be stale or supplied by another Client. Resolve
+        // again before recording the turn and pass only checked URIs to ACP.
+        super::run_blocking(move || {
+            let invalid = || JsonRpcError::invalid_params("invalid Workspace path reference");
+            let root = crate::workspace::reference_root(&workspace.path).map_err(|_| invalid())?;
+            parsed
+                .paths
+                .into_iter()
+                .map(|selected| {
+                    let (path, _) = crate::workspace::resolve_reference(&root, &selected.path)
+                        .map_err(|_| invalid())?
+                        .ok_or_else(invalid)?;
+                    let uri = reqwest::Url::from_file_path(path).map_err(|()| invalid())?;
+                    Ok(crate::session::PromptResource { selected, uri })
+                })
+                .collect()
+        })
+        .await?
+    };
     let session = state
         .sessions
-        .prompt(&parsed.session_id, parsed.text, parsed.paths)
+        .prompt(&parsed.session_id, parsed.text, resources)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     to_json(&SessionPromptResult { session })

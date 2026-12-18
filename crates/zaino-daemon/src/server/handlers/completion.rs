@@ -137,8 +137,8 @@ impl Index {
                 continue;
             }
             // Git also lists tracked files deleted from the checkout.
-            match root.join(path).symlink_metadata() {
-                Ok(meta) if !meta.is_dir() => {}
+            match crate::workspace::resolve_reference(root, path) {
+                Ok(Some((_, kind))) if kind.is_file() => {}
                 Ok(_) => continue,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err.into()),
@@ -228,7 +228,7 @@ pub(super) async fn complete(
     let programs = state.paths.programs().clone();
     run_git_blocking(cancel.clone(), move || {
         let search = || -> anyhow::Result<_> {
-            let root = Path::new(&workspace.path);
+            let root = &crate::workspace::reference_root(&workspace.path)?;
             let slot = indexes.acquire(workspace.id)?;
             let mut guard = slot.lock().map_err(|_| anyhow::anyhow!("index poisoned"))?;
             if guard.is_none() {

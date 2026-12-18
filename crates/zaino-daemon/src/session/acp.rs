@@ -221,7 +221,6 @@ pub(crate) enum AcpError {
 
 /// Running ACP agent subprocess and JSON-RPC 2.0 stdio transport.
 pub(crate) struct AcpClient {
-    cwd: std::path::PathBuf,
     next_id: AtomicI64,
     outbound: mpsc::UnboundedSender<String>,
     pending: PendingResponses,
@@ -383,7 +382,6 @@ impl AcpClient {
         Ok((
             Self {
                 next_id: AtomicI64::new(1),
-                cwd: cwd.to_owned(),
                 outbound: out_tx,
                 pending,
                 incoming,
@@ -635,7 +633,7 @@ impl AcpClient {
         &self,
         agent_session_id: &str,
         text: &str,
-        paths: &[zaino_protocol::PromptPath],
+        paths: &[super::PromptResource],
     ) -> Result<String, AcpError> {
         let send = |blocks: Vec<Value>| {
             self.request(
@@ -648,10 +646,7 @@ impl AcpClient {
         };
         let mut blocks = Vec::new();
         let mut offset = 0;
-        for selected in paths {
-            let Ok(uri) = reqwest::Url::from_file_path(self.cwd.join(&selected.path)) else {
-                continue;
-            };
+        for super::PromptResource { selected, uri } in paths {
             if offset < selected.start {
                 blocks.push(json!({"type":"text","text":&text[offset..selected.start]}));
             }

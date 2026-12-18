@@ -31,6 +31,86 @@ async fn leaving_workspace_releases_completion_on_a_live_socket() -> anyhow::Res
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn completion_skips_leaf_symlinks() -> anyhow::Result<()> {
+    let (harness, mut ws, mut params) = repository(0).await?;
+    let root = harness.tmp.path().join("repo");
+    std::fs::write(harness.tmp.path().join("outside.txt"), "")?;
+    std::fs::write(root.join("visible.txt"), "")?;
+    std::os::unix::fs::symlink("../outside.txt", root.join("leak"))?;
+    std::os::unix::fs::symlink("visible.txt", root.join("alias"))?;
+    params["query"] = json!("");
+    let reply = send_rpc(&mut ws, 3, "complete.paths", Some(params)).await?;
+    assert_eq!(
+        reply["result"]["paths"],
+        json!([{"path":"visible.txt","kind":"file"}]),
+        "{reply}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completion_skips_tracked_file_below_replaced_directory() -> anyhow::Result<()> {
+    let (harness, mut ws, mut params) = repository(1).await?;
+    let root = harness.tmp.path().join("repo");
+    let added = Command::new("git")
+        .current_dir(&root)
+        .args(["add", "src0/file00000.rs"])
+        .output()?;
+    anyhow::ensure!(added.status.success(), "git add failed");
+    std::fs::rename(root.join("src0"), harness.tmp.path().join("outside"))?;
+    std::os::unix::fs::symlink("../outside", root.join("src0"))?;
+    params["query"] = json!("");
+    let reply = send_rpc(&mut ws, 3, "complete.paths", Some(params)).await?;
+    assert_eq!(reply["result"]["paths"], json!([]), "{reply}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn prompt_rechecks_selected_path_after_symlink_swap() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = repository(1).await?;
+    register_fake_harness(&harness.handle, "links", None, Vec::new());
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id":params["workspace_id"],"harness":"fake"
+        })),
+    )
+    .await?;
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .context("missing session")?;
+    let reply = send_rpc(&mut ws, 4, "complete.paths", Some(params)).await?;
+    let path = "src0/file00000.rs";
+    assert_eq!(reply["result"]["paths"][0]["path"], path);
+    let root = harness.tmp.path().join("repo");
+    std::fs::rename(root.join("src0"), harness.tmp.path().join("outside"))?;
+    std::os::unix::fs::symlink("../outside", root.join("src0"))?;
+    std::os::unix::fs::symlink("../outside/file00000.rs", root.join("leak"))?;
+    for selected in [path, "leak"] {
+        let reply = send_rpc(
+            &mut ws,
+            5,
+            METHOD_SESSION_PROMPT,
+            Some(json!({
+                "session_id":session_id,"text":selected,"paths":[{"start":0,"path":selected}]
+            })),
+        )
+        .await?;
+        assert_eq!(
+            reply["error"]["code"],
+            zaino_protocol::INVALID_PARAMS,
+            "{reply}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn newer_query_cancels_pending_search() -> anyhow::Result<()> {
     let (_harness, mut ws, mut params) = repository(100).await?;

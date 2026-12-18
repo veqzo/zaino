@@ -143,8 +143,13 @@ impl SessionRecord {
     }
 }
 
+pub(crate) struct PromptResource {
+    pub(crate) selected: zaino_protocol::PromptPath,
+    pub(crate) uri: reqwest::Url,
+}
+
 enum PromptSource {
-    Client(Vec<zaino_protocol::PromptPath>),
+    Client(Vec<PromptResource>),
     Parent,
     Child { session_id: String, turn: u64 },
 }
@@ -502,7 +507,7 @@ impl SessionManager {
         self: &Arc<Self>,
         session_id: &str,
         text: String,
-        paths: Vec<zaino_protocol::PromptPath>,
+        paths: Vec<PromptResource>,
     ) -> Result<SessionDto, SessionError> {
         self.submit(session_id, text, PromptSource::Client(paths))
             .await

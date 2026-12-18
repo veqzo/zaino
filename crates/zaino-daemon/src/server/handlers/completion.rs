@@ -77,6 +77,38 @@ impl Completions {
     }
 }
 
+fn map_watch_error(root: &Path, err: &notify::Error) -> anyhow::Error {
+    if matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
+        || matches!(
+            &err.kind,
+            notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28)
+        )
+    {
+        return anyhow::anyhow!("too many files to watch in workspace");
+    }
+    if matches!(
+        &err.kind,
+        notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied
+    ) {
+        let rel = err
+            .paths
+            .first()
+            .and_then(|path| path.strip_prefix(root).ok())
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .map(|rel| zaino_protocol::escape_terminal_text(&rel.to_string_lossy()));
+        return match rel {
+            Some(rel) => anyhow::anyhow!(
+                "workspace contains an unreadable directory `{rel}`, so file completion is unavailable"
+            ),
+            None => anyhow::anyhow!(
+                "workspace contains an unreadable directory, so file completion is unavailable"
+            ),
+        };
+    }
+    tracing::debug!(error = %err, "workspace file watcher failed");
+    anyhow::anyhow!("workspace file watcher is unavailable")
+}
+
 struct Index {
     _watch: RecommendedWatcher,
     dirty: Arc<AtomicBool>,
@@ -85,18 +117,23 @@ struct Index {
 }
 
 impl Index {
-    fn new(root: &Path) -> anyhow::Result<Self> {
+    fn new(root: &Path, cancel: &CancellationToken) -> anyhow::Result<Self> {
+        anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
         let dirty = Arc::new(AtomicBool::new(true));
         let flag = dirty.clone();
         let mut watcher = RecommendedWatcher::new(
             move |event: notify::Result<Event>| {
-                if !matches!(event,Ok(event) if event.kind.is_access()) {
+                if !matches!(event, Ok(event) if event.kind.is_access()) {
                     flag.store(true, Ordering::Release);
                 }
             },
             notify::Config::default().with_follow_symlinks(false),
         )?;
-        watcher.watch(root, RecursiveMode::Recursive)?;
+        anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
+        watcher
+            .watch(root, RecursiveMode::Recursive)
+            .map_err(|err| map_watch_error(root, &err))?;
+        anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
         Ok(Self {
             _watch: watcher,
             dirty,
@@ -140,7 +177,17 @@ impl Index {
             match crate::workspace::resolve_reference(root, path) {
                 Ok(Some((_, kind))) if kind.is_file() => {}
                 Ok(_) => continue,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::NotADirectory
+                            | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    tracing::debug!(path, error = %err, "skipping unreadable completion entry");
+                    continue;
+                }
                 Err(err) => return Err(err.into()),
             }
             entries.insert(path, PathKind::File);
@@ -205,6 +252,27 @@ impl Index {
     }
 }
 
+fn ensure_index<'a>(
+    slot: &'a Slot,
+    root: &Path,
+    cancel: &CancellationToken,
+    init: impl FnOnce(&Path, &CancellationToken) -> anyhow::Result<Index>,
+) -> anyhow::Result<std::sync::MutexGuard<'a, Option<Index>>> {
+    let needs_init = slot
+        .lock()
+        .map_err(|_| anyhow::anyhow!("index poisoned"))?
+        .is_none();
+    if needs_init {
+        let created = init(root, cancel)?;
+        let mut guard = slot.lock().map_err(|_| anyhow::anyhow!("index poisoned"))?;
+        if guard.is_none() {
+            *guard = Some(created);
+        }
+        return Ok(guard);
+    }
+    slot.lock().map_err(|_| anyhow::anyhow!("index poisoned"))
+}
+
 pub(super) async fn complete(
     state: &ServerState,
     params: Option<Value>,
@@ -230,10 +298,7 @@ pub(super) async fn complete(
         let search = || -> anyhow::Result<_> {
             let root = &crate::workspace::reference_root(&workspace.path)?;
             let slot = indexes.acquire(workspace.id)?;
-            let mut guard = slot.lock().map_err(|_| anyhow::anyhow!("index poisoned"))?;
-            if guard.is_none() {
-                *guard = Some(Index::new(root)?);
-            }
+            let mut guard = ensure_index(&slot, root, &cancel, Index::new)?;
             let index = guard
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("missing index"))?;
@@ -254,4 +319,96 @@ pub(super) async fn complete(
         to_json(&result.map_err(|e| JsonRpcError::domain_error(e.to_string()))?)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_new_checks_cancellation() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let Err(err) = Index::new(&root, &cancel) else {
+            anyhow::bail!("expected cancelled Index::new to fail");
+        };
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn map_watch_error_reports_too_many_files_and_unreadable_dir() {
+        let root = Path::new("/tmp/workspace");
+        let max_files =
+            map_watch_error(root, &notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+        assert!(
+            max_files
+                .to_string()
+                .contains("too many files to watch in workspace"),
+            "{max_files}"
+        );
+
+        let enospc = map_watch_error(
+            root,
+            &notify::Error::new(notify::ErrorKind::Io(std::io::Error::from_raw_os_error(28))),
+        );
+        assert!(
+            enospc
+                .to_string()
+                .contains("too many files to watch in workspace"),
+            "{enospc}"
+        );
+
+        let perm = map_watch_error(
+            root,
+            &notify::Error::new(notify::ErrorKind::Io(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )))
+            .add_path(root.join("secret/sub")),
+        );
+        let perm_msg = perm.to_string();
+        assert!(perm_msg.contains("unreadable directory"), "{perm_msg}");
+        assert!(perm_msg.contains("secret/sub"), "{perm_msg}");
+        assert!(!perm_msg.contains("/tmp/workspace"), "{perm_msg}");
+
+        let other = map_watch_error(root, &notify::Error::new(notify::ErrorKind::PathNotFound));
+        assert!(
+            other
+                .to_string()
+                .contains("workspace file watcher is unavailable"),
+            "{other}"
+        );
+    }
+
+    #[test]
+    fn ensure_index_does_not_hold_slot_mutex_and_recovers_after_failure() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let slot = Slot::default();
+        let cancel = CancellationToken::new();
+
+        let Err(err) = ensure_index(&slot, &root, &cancel, |_, _| {
+            // Slot mutex must not be held while Index::new runs.
+            assert!(slot.try_lock().is_ok());
+            anyhow::bail!("too many files to watch in workspace")
+        }) else {
+            anyhow::bail!("expected initial ensure_index to fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("too many files to watch in workspace"),
+            "{err}"
+        );
+        assert!(
+            slot.lock()
+                .map_err(|_| anyhow::anyhow!("poisoned"))?
+                .is_none()
+        );
+
+        let guard = ensure_index(&slot, &root, &cancel, Index::new)?;
+        assert!(guard.is_some());
+        Ok(())
+    }
 }

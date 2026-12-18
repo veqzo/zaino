@@ -31,6 +31,23 @@ pub(crate) fn reference_root(path: &str) -> std::io::Result<PathBuf> {
     Ok(root)
 }
 
+/// Returns `true` if a path component names `.git` or a Windows lexical alias
+/// (case-insensitive `.git` after trimming trailing spaces/dots, or 8.3 `GIT~<digit>`).
+pub(crate) fn is_git_component(part: &str) -> bool {
+    let trimmed = part.trim_end_matches([' ', '.']);
+    if trimmed.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    let Some(suffix) = trimmed
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("GIT~"))
+        .and_then(|_| trimmed.get(4..))
+    else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Check each component without following links. Git can still list tracked
 /// children of a directory replaced by a symlink after checkout.
 pub(crate) fn resolve_reference(
@@ -43,6 +60,9 @@ pub(crate) fn resolve_reference(
         let std::path::Component::Normal(name) = component else {
             return Ok(None);
         };
+        if name.to_str().is_some_and(is_git_component) {
+            return Ok(None);
+        }
         path.push(name);
         let ty = path.symlink_metadata()?.file_type();
         if !ty.is_file() && !ty.is_dir() {
@@ -51,7 +71,16 @@ pub(crate) fn resolve_reference(
         kind = Some(ty);
     }
     let resolved = dunce::canonicalize(path)?;
-    if !resolved.starts_with(root) {
+    let Ok(rel) = resolved.strip_prefix(root) else {
+        return Ok(None);
+    };
+    if rel.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(name)
+                if name.to_str().is_some_and(is_git_component)
+        )
+    }) {
         return Ok(None);
     }
     Ok(kind.map(|ty| (resolved, ty)))
@@ -429,4 +458,51 @@ fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_reference_rejects_git_lexical_bypasses() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+
+        for bypass in [".git ", ".git.", ".GIT..", "GIT~1", "git~2"] {
+            let sub = root.join(bypass);
+            fs::create_dir_all(&sub)?;
+            fs::write(sub.join("config"), b"secret")?;
+            let rel = format!("{bypass}/config");
+            assert!(
+                resolve_reference(&root, &rel)?.is_none(),
+                "expected `{rel}` to be rejected"
+            );
+        }
+
+        // Nearest safe values must still resolve.
+        fs::create_dir_all(root.join(".github"))?;
+        fs::write(root.join(".github/ci.yml"), b"ok")?;
+        fs::write(root.join(".gitignore"), b"target")?;
+        assert!(resolve_reference(&root, ".github/ci.yml")?.is_some());
+        assert!(resolve_reference(&root, ".gitignore")?.is_some());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_reference_rejects_windows_short_git_name() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let git_dir = root.join(".git");
+        fs::create_dir_all(&git_dir)?;
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n")?;
+
+        // Even if the filesystem resolves `GIT~1/HEAD` to `.git/HEAD` via 8.3
+        // short names, post-canonicalize prefix inspection must reject `.git`.
+        if root.join("GIT~1").join("HEAD").exists() {
+            assert!(resolve_reference(&root, "GIT~1/HEAD")?.is_none());
+        }
+        Ok(())
+    }
 }

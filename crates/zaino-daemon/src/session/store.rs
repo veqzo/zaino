@@ -187,3 +187,62 @@ fn load_events_jsonl(path: &Path) -> std::io::Result<Vec<SessionEventEnvelope>> 
 
     Ok(events)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_dto_omits_false_policy_rules_unenforced_and_meta_parses_without_it()
+    -> std::io::Result<()> {
+        let dto = SessionDto {
+            id: "sess-1".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            harness: "fake".to_owned(),
+            lineup_id: None,
+            role: Some("Default".to_owned()),
+            title: None,
+            model: None,
+            mode: None,
+            state: SessionStateKind::Idle,
+            error: None,
+            read_only: false,
+            read_only_reason: None,
+            archived: false,
+            policy_rules_unenforced: false,
+            latest_seq: 0,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let dto_json = serde_json::to_value(&dto).map_err(std::io::Error::other)?;
+        assert!(
+            dto_json.get("policy_rules_unenforced").is_none(),
+            "false policy_rules_unenforced must be omitted: {dto_json}"
+        );
+
+        let dir = tempfile::tempdir()?;
+        let store = SessionDiskStore::new(dir.path());
+        let meta = PersistedSessionMeta {
+            effective_config: None,
+            dto,
+            orchestration: false,
+            parent_id: None,
+            pending_results: std::collections::VecDeque::new(),
+            cwd: dir.path().to_path_buf(),
+            agent_session_id: None,
+            supports_load_session: false,
+            applied_policies: Vec::new(),
+        };
+        store.save_meta(&meta)?;
+        let raw_meta = fs::read_to_string(dir.path().join("sessions/sess-1/meta.json"))?;
+        assert!(
+            !raw_meta.contains("policy_rules_unenforced"),
+            "stored meta.json should omit false policy_rules_unenforced: {raw_meta}"
+        );
+
+        let loaded = store.load_all()?;
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].0.dto.policy_rules_unenforced);
+        Ok(())
+    }
+}

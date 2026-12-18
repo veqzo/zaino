@@ -1315,30 +1315,62 @@ async fn parent_reply_to_child_result_is_not_forwarded_to_grandparent() -> anyho
     forwarded(&mut ws, &parent, "echo:grandchild-work").await?;
     idle(&grandparent_server, &parent["id"]).await?;
 
-    let replay = send_rpc(
-        &mut ws,
-        11,
-        METHOD_SESSION_SUBSCRIBE,
-        Some(json!({"session_id": grandparent["id"]})),
-    )
-    .await?;
-    let events = replay["result"]["events"]
-        .as_array()
-        .context("grandparent events")?;
-    let forwarded_to_grandparent: Vec<_> = events
-        .iter()
-        .filter(|e| e["event"]["kind"] == "child_result_submitted")
-        .collect();
-    assert_eq!(
-        forwarded_to_grandparent.len(),
-        1,
-        "{forwarded_to_grandparent:?}"
-    );
-    assert!(
-        forwarded_to_grandparent[0]["event"]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("echo:parent-init")),
-        "{forwarded_to_grandparent:?}"
-    );
+    let parent_meta_path = home
+        .join("data/sessions")
+        .join(parent["id"].as_str().context("parent id")?)
+        .join("meta.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let gp = send_rpc(
+            &mut ws,
+            10,
+            METHOD_SESSION_GET,
+            Some(json!({"session_id": grandparent["id"]})),
+        )
+        .await?;
+        let meta: Value = serde_json::from_slice(&std::fs::read(&parent_meta_path)?)?;
+        let pending_empty = meta
+            .get("pending_results")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if gp["result"]["session"]["state"] == "idle" && pending_empty {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{gp} {meta}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let window = std::time::Instant::now() + Duration::from_millis(200);
+    loop {
+        let replay = send_rpc(
+            &mut ws,
+            11,
+            METHOD_SESSION_SUBSCRIBE,
+            Some(json!({"session_id": grandparent["id"]})),
+        )
+        .await?;
+        let events = replay["result"]["events"]
+            .as_array()
+            .context("grandparent events")?;
+        let forwarded_to_grandparent: Vec<_> = events
+            .iter()
+            .filter(|e| e["event"]["kind"] == "child_result_submitted")
+            .collect();
+        assert_eq!(
+            forwarded_to_grandparent.len(),
+            1,
+            "{forwarded_to_grandparent:?}"
+        );
+        assert!(
+            forwarded_to_grandparent[0]["event"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("echo:parent-init")),
+            "{forwarded_to_grandparent:?}"
+        );
+        if std::time::Instant::now() >= window {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     Ok(())
 }

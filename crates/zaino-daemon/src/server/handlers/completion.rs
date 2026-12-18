@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
@@ -77,32 +77,101 @@ impl Completions {
     }
 }
 
+const MAX_WATCHED_DIRS: usize = 4096;
+
+fn map_watch_error(err: notify::Error) -> anyhow::Error {
+    if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) {
+        return anyhow::anyhow!("too many files to watch in workspace");
+    }
+    err.into()
+}
+
 struct Index {
-    _watch: RecommendedWatcher,
+    watch: RecommendedWatcher,
+    watched_dirs: HashSet<PathBuf>,
+    max_watched_dirs: usize,
     dirty: Arc<AtomicBool>,
     entries: Vec<(usize, PathCompletion)>,
     keys: String,
 }
 
 impl Index {
-    fn new(root: &Path) -> anyhow::Result<Self> {
+    fn new(root: &Path, cancel: &CancellationToken) -> anyhow::Result<Self> {
+        Self::new_with_limit(root, cancel, MAX_WATCHED_DIRS)
+    }
+
+    fn new_with_limit(
+        root: &Path,
+        cancel: &CancellationToken,
+        max_watched_dirs: usize,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
         let dirty = Arc::new(AtomicBool::new(true));
         let flag = dirty.clone();
-        let mut watcher = RecommendedWatcher::new(
+        let mut watch = RecommendedWatcher::new(
             move |event: notify::Result<Event>| {
-                if !matches!(event,Ok(event) if event.kind.is_access()) {
+                if !matches!(event, Ok(event) if event.kind.is_access()) {
                     flag.store(true, Ordering::Release);
                 }
             },
             notify::Config::default().with_follow_symlinks(false),
         )?;
-        watcher.watch(root, RecursiveMode::Recursive)?;
+        anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
+        if max_watched_dirs == 0 {
+            anyhow::bail!("too many files to watch in workspace (limit {max_watched_dirs})");
+        }
+        watch
+            .watch(root, RecursiveMode::NonRecursive)
+            .map_err(map_watch_error)?;
+        let mut watched_dirs = HashSet::new();
+        watched_dirs.insert(root.to_path_buf());
         Ok(Self {
-            _watch: watcher,
+            watch,
+            watched_dirs,
+            max_watched_dirs,
             dirty,
             entries: Vec::new(),
             keys: String::new(),
         })
+    }
+
+    fn sync_watches(
+        &mut self,
+        root: &Path,
+        desired_dirs: &BTreeSet<PathBuf>,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        if desired_dirs.len() > self.max_watched_dirs {
+            anyhow::bail!(
+                "too many files to watch in workspace (limit {})",
+                self.max_watched_dirs
+            );
+        }
+        let to_unwatch: Vec<PathBuf> = self
+            .watched_dirs
+            .iter()
+            .filter(|dir| !desired_dirs.contains(*dir))
+            .cloned()
+            .collect();
+        for dir in to_unwatch {
+            let _ = self.watch.unwatch(&dir);
+            self.watched_dirs.remove(&dir);
+        }
+        for dir in desired_dirs {
+            anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
+            if self.watched_dirs.contains(dir) {
+                continue;
+            }
+            match self.watch.watch(dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    self.watched_dirs.insert(dir.clone());
+                }
+                Err(err) if matches!(err.kind, notify::ErrorKind::PathNotFound) => continue,
+                Err(err) => return Err(map_watch_error(err)),
+            }
+        }
+        let _ = root;
+        Ok(())
     }
 
     fn rebuild(
@@ -148,6 +217,14 @@ impl Index {
                 entries.insert(&path[..end], PathKind::Directory);
             }
         }
+        let mut desired_dirs = BTreeSet::new();
+        desired_dirs.insert(root.to_path_buf());
+        for (path, kind) in &entries {
+            if matches!(kind, PathKind::Directory) {
+                desired_dirs.insert(root.join(path));
+            }
+        }
+        self.sync_watches(root, &desired_dirs, cancel)?;
         self.keys.clear();
         self.entries = entries
             .into_iter()
@@ -232,7 +309,7 @@ pub(super) async fn complete(
             let slot = indexes.acquire(workspace.id)?;
             let mut guard = slot.lock().map_err(|_| anyhow::anyhow!("index poisoned"))?;
             if guard.is_none() {
-                *guard = Some(Index::new(root)?);
+                *guard = Some(Index::new(root, &cancel)?);
             }
             let index = guard
                 .as_mut()
@@ -254,4 +331,65 @@ pub(super) async fn complete(
         to_json(&result.map_err(|e| JsonRpcError::domain_error(e.to_string()))?)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_git(root: &Path) -> anyhow::Result<()> {
+        let status = std::process::Command::new("git")
+            .arg("init")
+            .arg(root)
+            .status()?;
+        anyhow::ensure!(status.success(), "git init failed");
+        Ok(())
+    }
+
+    #[test]
+    fn index_new_checks_cancellation() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = match Index::new(&root, &cancel) {
+            Ok(_) => anyhow::bail!("expected cancelled Index::new to fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn index_watches_only_listed_dirs_and_caps_count() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        init_git(&root)?;
+        std::fs::write(root.join(".gitignore"), "target/\nnode_modules/\n")?;
+        std::fs::create_dir_all(root.join("target/debug"))?;
+        std::fs::write(root.join("target/debug/bin"), "")?;
+        std::fs::create_dir_all(root.join("node_modules/pkg"))?;
+        std::fs::write(root.join("node_modules/pkg/index.js"), "")?;
+        std::fs::create_dir_all(root.join("src/nested"))?;
+        std::fs::write(root.join("src/nested/main.rs"), "")?;
+
+        let programs = ProgramTable::default();
+        let cancel = CancellationToken::new();
+        let mut index = Index::new_with_limit(&root, &cancel, 16)?;
+        index.rebuild(&programs, &root, &cancel)?;
+
+        assert!(index.watched_dirs.contains(&root));
+        assert!(index.watched_dirs.contains(&root.join("src")));
+        assert!(index.watched_dirs.contains(&root.join("src/nested")));
+        assert!(!index.watched_dirs.contains(&root.join(".git")));
+        assert!(!index.watched_dirs.contains(&root.join("target")));
+        assert!(!index.watched_dirs.contains(&root.join("node_modules")));
+
+        let mut capped = Index::new_with_limit(&root, &cancel, 2)?;
+        let err = capped
+            .rebuild(&programs, &root, &cancel)
+            .expect_err("expected watch limit error");
+        assert!(err.to_string().contains("too many files"), "{err}");
+        Ok(())
+    }
 }

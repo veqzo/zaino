@@ -130,7 +130,7 @@ impl ZainoShell {
             )
     }
 
-    fn archive_session(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(in crate::ui::shell) fn archive_session(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -157,6 +157,7 @@ impl ZainoShell {
                         shell.workspace_shell.model.remove_archived_session(&id);
                         shell.save_workspace_tabs();
                         shell.watch_selected_session(cx);
+                        shell.show_toast("Session archived", false, cx);
                     }
                     Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
                     Err(err) => shell.show_toast(err.to_string(), true, cx),

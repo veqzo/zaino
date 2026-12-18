@@ -1,8 +1,10 @@
 //! Root GPUI window shell (`DESIGN.md` §3, §15.1).
 
+mod context_menu;
 pub(crate) mod daemons;
 mod lineups;
 mod packages;
+mod palette;
 mod quit;
 mod usage;
 mod workspaces;
@@ -78,6 +80,8 @@ pub struct ZainoShell {
     ui_toast: Option<SyncToast>,
     ui_toast_seq: u64,
     restart_pending: bool,
+    palette: palette::CommandPalette,
+    context_menu: context_menu::SessionContextMenu,
 }
 
 impl ZainoShell {
@@ -173,6 +177,8 @@ impl ZainoShell {
             ui_toast: None,
             ui_toast_seq: 0,
             restart_pending: false,
+            palette: palette::CommandPalette::new(reduce_motion, cx),
+            context_menu: context_menu::SessionContextMenu::default(),
         };
         let subscription = cx.subscribe(
             &shell.settings_page,
@@ -724,26 +730,33 @@ impl ZainoShell {
         }
 
         let modifiers = event.keystroke.modifiers;
-        if (if cfg!(target_os = "macos") {
+        let primary_modifier = if cfg!(target_os = "macos") {
             modifiers.platform
         } else {
             modifiers.control
-        }) && !modifiers.shift
+        };
+        if event.keystroke.key == "k" && primary_modifier && !modifiers.shift && !modifiers.alt {
+            self.toggle_palette(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.handle_palette_key(&event.keystroke.key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.handle_context_menu_key(&event.keystroke.key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if primary_modifier
+            && !modifiers.shift
             && !modifiers.alt
             && self.diff_key(&event.keystroke.key, cx)
         {
             cx.stop_propagation();
             return;
         }
-        if event.keystroke.key == "n"
-            && if cfg!(target_os = "macos") {
-                modifiers.platform
-            } else {
-                modifiers.control
-            }
-            && !modifiers.shift
-            && !modifiers.alt
-        {
+        if event.keystroke.key == "n" && primary_modifier && !modifiers.shift && !modifiers.alt {
             self.open_new_session_tab(cx);
             cx.stop_propagation();
             return;
@@ -1099,6 +1112,7 @@ impl Render for ZainoShell {
                     colors::SUCCESS
                 };
                 div()
+                    .debug_selector(|| "ui-toast".into())
                     .absolute()
                     .bottom(px(16.0))
                     .right(px(16.0))
@@ -1114,6 +1128,8 @@ impl Render for ZainoShell {
                     .child(div().min_w(px(0.0)).flex_1().child(toast.text.clone()))
             });
 
+        let palette = self.render_palette(window, cx, now);
+        let context_menu = self.render_context_menu(window, cx, now);
         let toast = toast.map(|toast| self.suggestion_toast(toast, now, window, cx));
         div()
             .id("zaino-shell-root")
@@ -1127,14 +1143,18 @@ impl Render for ZainoShell {
             .flex()
             .flex_row()
             .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
-                if shell.packages_focus.footer_last.is_focused(window) {
+                if shell.palette.is_open() {
+                    window.focus(&shell.palette.focus, cx);
+                } else if shell.packages_focus.footer_last.is_focused(window) {
                     window.focus(&shell.packages_focus.dialog_repo, cx);
                 } else {
                     window.focus_next(cx);
                 }
             }))
             .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
-                if shell.packages_focus.dialog_repo.is_focused(window) {
+                if shell.palette.is_open() {
+                    window.focus(&shell.palette.focus, cx);
+                } else if shell.packages_focus.dialog_repo.is_focused(window) {
                     window.focus(&shell.packages_focus.footer_last, cx);
                 } else {
                     window.focus_prev(cx);
@@ -1144,6 +1164,8 @@ impl Render for ZainoShell {
             .child(sidebar)
             .child(main_panel)
             .when_some(popover, gpui::ParentElement::child)
+            .when_some(context_menu, gpui::ParentElement::child)
+            .when_some(palette, gpui::ParentElement::child)
             .when_some(toast, gpui::ParentElement::child)
             .into_any_element()
     }

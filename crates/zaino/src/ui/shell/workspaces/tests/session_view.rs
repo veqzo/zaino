@@ -1349,3 +1349,59 @@ async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
             .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
     }
 }
+
+#[gpui::test]
+async fn composer_shows_only_zaino_commands_when_disconnected(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "compact", "description": "Compact context" },
+                    { "name": "clear", "description": "Harness clear" }
+                ]
+            }),
+        },
+    );
+    fixture.click("session-composer");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/compact");
+    fixture.wait("completion-/zaino:clear");
+
+    fixture
+        .client
+        .emit_notification(crate::daemon_client::DaemonNotification::ConnectionClosed {
+            reason: "offline".into(),
+        });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        if fixture.view.debug_bounds("completion-/compact").is_none()
+            && fixture.view.debug_bounds("session-send").is_none()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still connected or showing Harness commands"
+        );
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+
+    fixture.view.simulate_keystrokes("backspace");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/clear");
+    fixture.wait("completion-source-/clear-Zaino");
+    assert!(fixture.view.debug_bounds("completion-/compact").is_none());
+    assert!(
+        fixture
+            .view
+            .debug_bounds("completion-/zaino:clear")
+            .is_none()
+    );
+}

@@ -345,16 +345,44 @@ async fn completion_skips_unreadable_directory() -> anyhow::Result<()> {
         .args(["add", "locked/secret.rs"])
         .output()?;
     anyhow::ensure!(added.status.success(), "git add failed");
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
 
+    // Establish the recursive watch while `locked` is readable, then make it
+    // unreadable before triggering a rebuild so `Index::rebuild` hits
+    // `PermissionDenied` and skips the entry without breaking the index.
     params["query"] = json!("");
-    let reply = send_rpc(&mut ws, 3, "complete.paths", Some(params)).await;
+    let initial = send_rpc(&mut ws, 3, "complete.paths", Some(params.clone())).await?;
+    assert!(initial["error"].is_null(), "{initial}");
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+    if std::fs::read_dir(&locked).is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+        return Ok(());
+    }
+    std::fs::write(root.join("visible2.rs"), "")?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let result = loop {
+        let reply = send_rpc(&mut ws, 4, "complete.paths", Some(params.clone())).await?;
+        if let Some(paths) = reply["result"]["paths"].as_array()
+            && paths.iter().any(|p| p["path"] == "visible2.rs")
+        {
+            break Ok(reply);
+        }
+        if std::time::Instant::now() >= deadline {
+            break Err(anyhow::anyhow!(
+                "timed out waiting for visible2.rs: {reply}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
-    let reply = reply?;
-    assert!(reply["error"].is_null(), "{reply}");
+    let reply = result?;
     assert_eq!(
         reply["result"]["paths"],
-        json!([{"path":"visible.rs","kind":"file"}]),
+        json!([
+            {"path":"visible.rs","kind":"file"},
+            {"path":"visible2.rs","kind":"file"}
+        ]),
         "{reply}"
     );
     Ok(())
@@ -429,14 +457,82 @@ async fn completion_rewatches_deleted_and_recreated_directory() -> anyhow::Resul
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
+    // Let any trailing inotify events from recreate/x.rs settle and clear
+    // `dirty` before writing `y.rs`, so only a real re-watch can detect `y.rs`.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = send_rpc(&mut ws, 5, "complete.paths", Some(params.clone())).await?;
+    assert!(settled["error"].is_null(), "{settled}");
+
     std::fs::write(nested.join("y.rs"), "")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = send_rpc(&mut ws, 6, "complete.paths", Some(params.clone())).await?;
+        let paths = reply["result"]["paths"]
+            .as_array()
+            .context("missing paths")?;
+        if paths.iter().any(|p| p["path"] == "src/nested/y.rs") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{reply}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completion_fails_on_unreadable_directory_and_recovers_when_readable() -> anyhow::Result<()>
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let (harness, mut ws, mut params) = repository(0).await?;
+    let root = harness.tmp.path().join("repo");
+    let locked = root.join("locked");
+    let later = root.join("zzz_later");
+    std::fs::create_dir(&locked)?;
+    std::fs::create_dir(&later)?;
+    std::fs::write(later.join("initial.rs"), "")?;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+    if std::fs::read_dir(&locked).is_ok() {
+        // Running as root bypasses 0o000 permissions.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+        return Ok(());
+    }
+
+    params["query"] = json!("");
+    let failed = send_rpc(&mut ws, 3, "complete.paths", Some(params.clone())).await;
+    let restore = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    let failed = failed?;
+    restore?;
+
+    let msg = failed["error"]["message"]
+        .as_str()
+        .context("expected error message for unreadable directory")?;
+    assert!(msg.contains("unreadable directory"), "{failed}");
+    assert!(msg.contains("locked"), "{failed}");
+    assert!(
+        !msg.contains(&root.display().to_string()),
+        "error must not leak absolute path: {failed}"
+    );
+    assert!(
+        !msg.contains("os error"),
+        "error must not leak raw OS text: {failed}"
+    );
+    assert!(failed["result"].is_null(), "{failed}");
+
+    // Now that the directory is readable again, the next request must retry
+    // Index::new, succeed, and watch `zzz_later` for new files.
+    let recovered = send_rpc(&mut ws, 4, "complete.paths", Some(params.clone())).await?;
+    assert!(recovered["error"].is_null(), "{recovered}");
+    std::fs::write(later.join("added.rs"), "")?;
+
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let reply = send_rpc(&mut ws, 5, "complete.paths", Some(params.clone())).await?;
         let paths = reply["result"]["paths"]
             .as_array()
             .context("missing paths")?;
-        if paths.iter().any(|p| p["path"] == "src/nested/y.rs") {
+        if paths.iter().any(|p| p["path"] == "zzz_later/added.rs") {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "{reply}");

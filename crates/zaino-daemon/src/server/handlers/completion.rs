@@ -77,7 +77,7 @@ impl Completions {
     }
 }
 
-fn map_watch_error(err: notify::Error) -> anyhow::Error {
+fn map_watch_error(root: &Path, err: notify::Error) -> anyhow::Error {
     if matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
         || matches!(
             &err.kind,
@@ -86,7 +86,27 @@ fn map_watch_error(err: notify::Error) -> anyhow::Error {
     {
         return anyhow::anyhow!("too many files to watch in workspace");
     }
-    err.into()
+    if matches!(
+        &err.kind,
+        notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied
+    ) {
+        let rel = err
+            .paths
+            .first()
+            .and_then(|path| path.strip_prefix(root).ok())
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .map(|rel| zaino_protocol::escape_terminal_text(&rel.to_string_lossy()));
+        return match rel {
+            Some(rel) => anyhow::anyhow!(
+                "workspace contains an unreadable directory `{rel}`, so file completion is unavailable"
+            ),
+            None => anyhow::anyhow!(
+                "workspace contains an unreadable directory, so file completion is unavailable"
+            ),
+        };
+    }
+    tracing::debug!(error = %err, "workspace file watcher failed");
+    anyhow::anyhow!("workspace file watcher is unavailable")
 }
 
 struct Index {
@@ -110,23 +130,9 @@ impl Index {
             notify::Config::default().with_follow_symlinks(false),
         )?;
         anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
-        if let Err(err) = watcher.watch(root, RecursiveMode::Recursive) {
-            if matches!(
-                &err.kind,
-                notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied
-            ) {
-                tracing::debug!(
-                    root = %root.display(),
-                    error = %err,
-                    "recursive watch hit permission denied; falling back to root watch"
-                );
-                watcher
-                    .watch(root, RecursiveMode::NonRecursive)
-                    .map_err(map_watch_error)?;
-            } else {
-                return Err(map_watch_error(err));
-            }
-        }
+        watcher
+            .watch(root, RecursiveMode::Recursive)
+            .map_err(|err| map_watch_error(root, err))?;
         anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
         Ok(Self {
             _watch: watcher,
@@ -333,8 +339,9 @@ mod tests {
     }
 
     #[test]
-    fn map_watch_error_reports_too_many_files() {
-        let max_files = map_watch_error(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+    fn map_watch_error_reports_too_many_files_and_unreadable_dir() {
+        let root = Path::new("/tmp/workspace");
+        let max_files = map_watch_error(root, notify::Error::new(notify::ErrorKind::MaxFilesWatch));
         assert!(
             max_files
                 .to_string()
@@ -342,9 +349,10 @@ mod tests {
             "{max_files}"
         );
 
-        let enospc = map_watch_error(notify::Error::new(notify::ErrorKind::Io(
-            std::io::Error::from_raw_os_error(28),
-        )));
+        let enospc = map_watch_error(
+            root,
+            notify::Error::new(notify::ErrorKind::Io(std::io::Error::from_raw_os_error(28))),
+        );
         assert!(
             enospc
                 .to_string()
@@ -352,11 +360,23 @@ mod tests {
             "{enospc}"
         );
 
-        let other = map_watch_error(notify::Error::new(notify::ErrorKind::PathNotFound));
+        let perm = map_watch_error(
+            root,
+            notify::Error::new(notify::ErrorKind::Io(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )))
+            .add_path(root.join("secret/sub")),
+        );
+        let perm_msg = perm.to_string();
+        assert!(perm_msg.contains("unreadable directory"), "{perm_msg}");
+        assert!(perm_msg.contains("secret/sub"), "{perm_msg}");
+        assert!(!perm_msg.contains("/tmp/workspace"), "{perm_msg}");
+
+        let other = map_watch_error(root, notify::Error::new(notify::ErrorKind::PathNotFound));
         assert!(
-            !other
+            other
                 .to_string()
-                .contains("too many files to watch in workspace"),
+                .contains("workspace file watcher is unavailable"),
             "{other}"
         );
     }

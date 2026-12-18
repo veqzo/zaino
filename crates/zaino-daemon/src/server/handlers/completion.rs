@@ -209,7 +209,17 @@ impl Index {
             match crate::workspace::resolve_reference(root, path) {
                 Ok(Some((_, kind))) if kind.is_file() => {}
                 Ok(_) => continue,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::NotADirectory
+                            | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    tracing::debug!(path, error = %err, "skipping unreadable completion entry");
+                    continue;
+                }
                 Err(err) => return Err(err.into()),
             }
             entries.insert(path, PathKind::File);

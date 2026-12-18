@@ -302,3 +302,60 @@ async fn complete_paths_filters_git_and_ignored_files() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn completion_skips_tracked_file_when_parent_replaced_by_file() -> anyhow::Result<()> {
+    let (harness, mut ws, mut params) = repository(0).await?;
+    let root = harness.tmp.path().join("repo");
+    std::fs::create_dir(root.join("dir"))?;
+    std::fs::write(root.join("dir/file.rs"), "")?;
+    std::fs::write(root.join("visible.rs"), "")?;
+    let added = Command::new("git")
+        .current_dir(&root)
+        .args(["add", "dir/file.rs"])
+        .output()?;
+    anyhow::ensure!(added.status.success(), "git add failed");
+    std::fs::remove_dir_all(root.join("dir"))?;
+    std::fs::write(root.join("dir"), "not a dir")?;
+
+    params["query"] = json!("");
+    let reply = send_rpc(&mut ws, 3, "complete.paths", Some(params)).await?;
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(
+        reply["result"]["paths"],
+        json!([{"path":"dir","kind":"file"},{"path":"visible.rs","kind":"file"}]),
+        "{reply}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completion_skips_unreadable_directory() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (harness, mut ws, mut params) = repository(0).await?;
+    let root = harness.tmp.path().join("repo");
+    let locked = root.join("locked");
+    std::fs::create_dir(&locked)?;
+    std::fs::write(locked.join("secret.rs"), "")?;
+    std::fs::write(root.join("visible.rs"), "")?;
+    let added = Command::new("git")
+        .current_dir(&root)
+        .args(["add", "locked/secret.rs"])
+        .output()?;
+    anyhow::ensure!(added.status.success(), "git add failed");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+
+    params["query"] = json!("");
+    let reply = send_rpc(&mut ws, 3, "complete.paths", Some(params)).await;
+    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    let reply = reply?;
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(
+        reply["result"]["paths"],
+        json!([{"path":"visible.rs","kind":"file"}]),
+        "{reply}"
+    );
+    Ok(())
+}

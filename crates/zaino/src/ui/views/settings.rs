@@ -1567,4 +1567,47 @@ mod tests {
             "Cyrillic-lookalike store_path should render escaped"
         );
     }
+
+    #[gpui::test]
+    fn render_scripts_warns_when_command_names_checkout_path(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+
+        page.update(view, |page, cx| {
+            page.scripts = Some(vec![
+                // Must trigger: names a relative path inside the checkout.
+                zaino_protocol::PendingApproval {
+                    id: "script-path".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "./scripts/check.sh".to_owned(),
+                },
+                // Nearest command that must not trigger: bare tool + subcommand with no path separator.
+                zaino_protocol::PendingApproval {
+                    id: "script-bare".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "cargo test".to_owned(),
+                },
+            ]);
+            cx.notify();
+        });
+        view.run_until_parked();
+
+        assert!(
+            view.debug_bounds("settings-script-path-warning-0").is_some(),
+            "relative checkout path command should show a warning"
+        );
+        assert!(
+            view.debug_bounds("settings-script-path-warning-1").is_none(),
+            "nearest non-path command (`cargo test`) should not show a warning"
+        );
+    }
 }

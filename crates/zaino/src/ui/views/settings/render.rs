@@ -300,8 +300,17 @@ impl SettingsPage {
                             .debug_selector(move || format!("settings-script-path-{selector_path}"))
                             .child(escaped_path),
                     )
-                    .child(script.new.clone())
-                    .child(button("Approve script", index, vec![script.id.clone()]));
+                    .child(script.new.clone());
+                if let Some(warning) = script_checkout_path_warning(&script.new) {
+                    view = view.child(
+                        div()
+                            .debug_selector(move || format!("settings-script-path-warning-{index}"))
+                            .text_size(px(12.))
+                            .text_color(colors::WARNING.to_hsla())
+                            .child(warning),
+                    );
+                }
+                view = view.child(button("Approve script", index, vec![script.id.clone()]));
             }
         }
         view
@@ -693,6 +702,25 @@ fn read_only_row(label: &'static str, value: &str) -> Div {
                 .text_color(colors::TEXT_2.to_hsla())
                 .child(value.to_owned()),
         )
+}
+
+/// Returns a short warning when `command` names a relative path inside the checkout.
+///
+/// Heuristic: splits `command` on whitespace, strips surrounding quotes, and flags any
+/// non-flag token that is not an absolute path or URL (`/` or `://`) and contains a
+/// path separator (`/` or `\`), such as `./scripts/check.sh` or `scripts/check.sh`.
+/// Bare tool invocations like `cargo test` do not match.
+fn script_checkout_path_warning(command: &str) -> Option<&'static str> {
+    let names_checkout_path = command.split_whitespace().any(|raw| {
+        let token = raw.trim_matches(|ch| ch == '"' || ch == '\'');
+        !token.is_empty()
+            && !token.starts_with('-')
+            && !token.starts_with('/')
+            && !token.contains("://")
+            && (token.contains('/') || token.contains('\\'))
+    });
+    names_checkout_path
+        .then_some("Warning: the file behind this command can be edited by an agent after approval.")
 }
 
 fn text_field(

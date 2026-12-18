@@ -198,7 +198,7 @@ mod tests {
         let dto = SessionDto {
             id: "sess-1".to_owned(),
             workspace_id: "ws-1".to_owned(),
-            harness: "claude".to_owned(),
+            harness: "fake".to_owned(),
             lineup_id: None,
             role: Some("Default".to_owned()),
             title: None,

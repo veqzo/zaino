@@ -182,6 +182,7 @@ fn orchestration_limits() {
 
 pub(crate) struct SessionEntry {
     calls: Arc<tokio::sync::Semaphore>,
+    cancel: tokio_util::sync::CancellationToken,
     record: Mutex<SessionRecord>,
     lifecycle: Mutex<()>,
 }
@@ -232,6 +233,7 @@ impl SessionManager {
             let id = meta.dto.id.clone();
             let entry = Arc::new(SessionEntry {
                 calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
+                cancel: tokio_util::sync::CancellationToken::new(),
                 lifecycle: Mutex::new(()),
                 record: Mutex::new(SessionRecord {
                     authorization: None,
@@ -461,6 +463,7 @@ impl SessionManager {
 
         let entry = Arc::new(SessionEntry {
             calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
+            cancel: tokio_util::sync::CancellationToken::new(),
             record: Mutex::new(record),
             lifecycle: Mutex::new(()),
         });
@@ -961,6 +964,7 @@ impl SessionManager {
 
     async fn archive_one(&self, session_id: &str) -> Result<SessionDto, SessionError> {
         let entry = self.lookup(session_id).await?;
+        entry.cancel.cancel();
         let _lifecycle = entry.lifecycle.lock().await;
         let config_dir = self
             .store
@@ -1135,7 +1139,11 @@ impl SessionManager {
     pub(crate) async fn caller(
         &self,
         authorization: &str,
-    ) -> Option<(SessionDto, Arc<tokio::sync::Semaphore>)> {
+    ) -> Option<(
+        SessionDto,
+        Arc<tokio::sync::Semaphore>,
+        tokio_util::sync::CancellationToken,
+    )> {
         let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
         for entry in entries {
             let record = entry.record.lock().await;
@@ -1146,7 +1154,11 @@ impl SessionManager {
                     bool::from(expected.as_bytes().ct_eq(authorization.as_bytes()))
                 })
             {
-                return Some((record.dto.clone(), entry.calls.clone()));
+                return Some((
+                    record.dto.clone(),
+                    entry.calls.clone(),
+                    entry.cancel.clone(),
+                ));
             }
         }
         None

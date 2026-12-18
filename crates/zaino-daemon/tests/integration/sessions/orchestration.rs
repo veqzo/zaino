@@ -271,6 +271,38 @@ async fn check_runs_in_the_callers_workspace() -> anyhow::Result<()> {
                 | "PATHEXT"
         )));
     }
+    #[cfg(windows)]
+    {
+        std::fs::write(&config, "[scripts]\ncheck = 'set'\n")?;
+        refused(&server, "run_check", json!({})).await?;
+        approve(&mut ws, "check").await?;
+        let env = call(&server, "run_check", json!({})).await?;
+        let names = env["output"].as_str().context("environment")?;
+        let keys: Vec<_> = names
+            .lines()
+            .filter_map(|line| line.split('=').next())
+            .filter(|key| !key.is_empty())
+            .collect();
+        assert!(keys.iter().any(|key| key.eq_ignore_ascii_case("PATH")));
+        assert!(keys.iter().all(|key| {
+            [
+                "PATH",
+                "HOME",
+                "TMPDIR",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+                "HOMEDRIVE",
+                "HOMEPATH",
+                "SystemRoot",
+                "PATHEXT",
+                "ComSpec",
+                "PROMPT",
+            ]
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+        }));
+    }
     Ok(())
 }
 
@@ -977,5 +1009,278 @@ async fn replaced_workspace_script_cannot_be_approved_by_old_id() -> anyhow::Res
             .contains("Client")
     );
     assert!(!repo.join("pwned").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn archiving_session_stops_running_script() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(
+        repo.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo started && sleep 30'\n",
+    )?;
+    refused(&server, "run_check", json!({})).await?;
+    approve(&mut ws, "check").await?;
+
+    let server_clone = server.clone();
+    let check_task = tokio::spawn(async move {
+        post(
+            &server_clone,
+            "tools/call",
+            json!({"name": "run_check", "arguments": {}}),
+        )
+        .await
+    });
+
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await?
+            .context("ws closed before script.output")??;
+        let Message::Text(text) = frame else {
+            continue;
+        };
+        let msg: Value = serde_json::from_str(&text)?;
+        if msg["method"] == "script.output"
+            && msg["params"]["kind"] == "stdout"
+            && msg["params"]["text"] == "started\n"
+        {
+            break;
+        }
+    }
+
+    let archived = send_rpc(
+        &mut ws,
+        30,
+        "session.archive",
+        Some(json!({"session_id": parent["id"]})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+
+    let reply = tokio::time::timeout(Duration::from_secs(5), check_task)
+        .await
+        .context("running script was not stopped when calling Session was archived")???;
+    let body: Value = serde_json::from_slice(&reply.bytes().await?)?;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_workspace_enforces_managed_limit() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(repo.join("README.md"), "init\n")?;
+    for args in [
+        vec!["add", "README.md"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()?
+                .status
+                .success()
+        );
+    }
+    let mut created_ids = Vec::new();
+    for i in 0..16 {
+        let created = call(
+            &server,
+            "create_workspace",
+            json!({"branch": format!("wt-{i}")}),
+        )
+        .await?;
+        let id = created["workspace"]["id"]
+            .as_str()
+            .context("workspace id")?
+            .to_owned();
+        created_ids.push(id);
+    }
+    let error = refused(&server, "create_workspace", json!({"branch": "wt-16"})).await?;
+    assert!(error.contains("limit"), "{error}");
+
+    let archived = send_rpc(
+        &mut ws,
+        31,
+        "workspace.archive",
+        Some(json!({"workspace_id": created_ids[0], "force": true})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+
+    let after_archive = call(&server, "create_workspace", json!({"branch": "wt-16"})).await?;
+    assert!(
+        after_archive["workspace"]["id"].is_string(),
+        "{after_archive}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn archiving_worktree_removes_pending_script_approvals() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(
+        repo.join("zaino.toml"),
+        "[scripts]\nsetup = 'echo setup-ok'\n",
+    )?;
+    for args in [
+        vec!["add", "zaino.toml"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "add zaino.toml",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()?
+                .status
+                .success()
+        );
+    }
+
+    let err = refused(
+        &server,
+        "create_workspace",
+        json!({"branch": "pending-cleanup"}),
+    )
+    .await?;
+    assert!(err.contains("Approve"), "{err}");
+
+    let pending = send_rpc(&mut ws, 32, "config.approve", Some(json!({"ids": []}))).await?;
+    let entries = pending["result"]["pending_approvals"]
+        .as_array()
+        .context("pending_approvals")?;
+    assert_eq!(entries.len(), 1, "{pending}");
+    let store_path = entries[0]["store_path"]
+        .as_str()
+        .context("store_path")?
+        .to_owned();
+
+    let listed = send_rpc(&mut ws, 33, METHOD_WORKSPACE_LIST, None).await?;
+    let worktree_id = listed["result"]["workspaces"]
+        .as_array()
+        .context("workspaces")?
+        .iter()
+        .find(|w| {
+            w["path"]
+                .as_str()
+                .is_some_and(|p| store_path.starts_with(p))
+        })
+        .and_then(|w| w["id"].as_str())
+        .context("worktree id")?
+        .to_owned();
+
+    let archived = send_rpc(
+        &mut ws,
+        34,
+        "workspace.archive",
+        Some(json!({"workspace_id": worktree_id, "force": true})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+
+    let after = send_rpc(&mut ws, 35, "config.approve", Some(json!({"ids": []}))).await?;
+    let after_entries = after["result"]["pending_approvals"]
+        .as_array()
+        .context("pending_approvals after archive")?;
+    assert!(after_entries.is_empty(), "{after}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_path_script_approval_is_refused() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(
+        repo.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo same > ran.txt'\n",
+    )?;
+    for args in [
+        vec!["add", "zaino.toml"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "add check script",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()?
+                .status
+                .success()
+        );
+    }
+
+    // Approve and run in the root Workspace.
+    refused(&server, "run_check", json!({})).await?;
+    let list = send_rpc(&mut ws, 40, "config.approve", Some(json!({"ids": []}))).await?;
+    let root_approval_id = list["result"]["pending_approvals"][0]["id"]
+        .as_str()
+        .context("root pending id")?
+        .to_owned();
+    approve(&mut ws, "check").await?;
+    let root_res = call(&server, "run_check", json!({})).await?;
+    assert_eq!(root_res["exit_code"], 0);
+    assert!(repo.join("ran.txt").is_file());
+
+    // Create another checkout with identical zaino.toml content.
+    let created = call(
+        &server,
+        "create_workspace",
+        json!({"branch": "other-checkout"}),
+    )
+    .await?;
+    let wt_id = created["workspace"]["id"]
+        .as_str()
+        .context("worktree id")?
+        .to_owned();
+    let wt_path = Path::new(
+        created["workspace"]["path"]
+            .as_str()
+            .context("worktree path")?,
+    );
+
+    // Identical script text at a different checkout path must still be refused.
+    let err = refused(&server, "run_check", json!({"workspace_id": wt_id})).await?;
+    assert!(err.contains("Approve"), "{err}");
+    assert!(!wt_path.join("ran.txt").exists());
+
+    // Replaying the root checkout's approval ID must not approve the other checkout.
+    let replay = send_rpc(
+        &mut ws,
+        41,
+        "config.approve",
+        Some(json!({"ids": [&root_approval_id]})),
+    )
+    .await?;
+    assert!(!replay["error"].is_null(), "{replay}");
+    let err_after = refused(&server, "run_check", json!({"workspace_id": wt_id})).await?;
+    assert!(err_after.contains("Approve"), "{err_after}");
+    assert!(!wt_path.join("ran.txt").exists());
     Ok(())
 }

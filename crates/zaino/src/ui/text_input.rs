@@ -111,7 +111,7 @@ impl Editor {
     }
 }
 
-type Change = dyn Fn(&str, &mut Window, &mut App);
+type Change = dyn Fn(&str, usize, &mut Window, &mut App);
 type Submit = dyn Fn(&mut Window, &mut App);
 
 #[derive(Clone)]
@@ -172,7 +172,8 @@ impl Field {
             })
         };
         if let Some(text) = change {
-            (self.behavior.change)(&text, window, cx);
+            let caret = self.editor.borrow().selection.head;
+            (self.behavior.change)(&text, caret, window, cx);
         }
         window.notify_text_input_changed(&self.focus);
         window.refresh();
@@ -370,7 +371,7 @@ pub(crate) fn text_field(
         window,
         cx,
         FieldBehavior {
-            change: Rc::new(change),
+            change: Rc::new(move |text, _, window, cx| change(text, window, cx)),
             submit: None,
         },
     )
@@ -382,7 +383,7 @@ pub(crate) fn composer_field(
     focus: &FocusHandle,
     window: &Window,
     cx: &App,
-    change: impl Fn(&str, &mut Window, &mut App) + 'static,
+    change: impl Fn(&str, usize, &mut Window, &mut App) + 'static,
     submit: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     render_field(

@@ -2,6 +2,7 @@
 
 mod auth;
 mod bind;
+mod completion;
 mod diff;
 mod harness_kind;
 mod jsonrpc;
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 pub use auth::DaemonAuth;
 pub use bind::{BindAddrError, DEFAULT_DAEMON_PORT, ENV_BIND, resolve_bind_addr};
+pub use completion::*;
 pub use diff::*;
 pub use harness_kind::HarnessKind;
 pub use jsonrpc::{

@@ -633,17 +633,37 @@ impl AcpClient {
         &self,
         agent_session_id: &str,
         text: &str,
+        paths: &[super::PromptResource],
     ) -> Result<String, AcpError> {
-        let result = self
-            .request(
+        let send = |blocks: Vec<Value>| {
+            self.request(
                 "session/prompt",
                 json!({
-                    "sessionId": agent_session_id,
-                    "prompt": [{ "type": "text", "text": text }]
+                    "sessionId":agent_session_id, "prompt":blocks
                 }),
                 None,
             )
-            .await?;
+        };
+        let mut blocks = Vec::new();
+        let mut offset = 0;
+        for super::PromptResource { selected, uri } in paths {
+            if offset < selected.start {
+                blocks.push(json!({"type":"text","text":&text[offset..selected.start]}));
+            }
+            blocks.push(json!({"type":"resource_link","name":selected.path,"uri":uri.as_str()}));
+            offset = selected.start + selected.path.len();
+        }
+        if offset < text.len() || blocks.is_empty() {
+            blocks.push(json!({"type":"text","text":&text[offset..]}));
+        }
+        // Retry only on explicit invalid params. Transport errors leave the
+        // outcome of a turn unknown.
+        let result = match send(blocks).await {
+            Err(AcpError::Rpc { code: -32602, .. }) if offset > 0 => {
+                send(vec![json!({"type":"text","text":text})]).await?
+            }
+            other => other?,
+        };
         // The reader queues updates before resolving the response. Drain those
         // updates before recording TurnCompleted, even on a multithreaded runtime.
         let (done, flushed) = oneshot::channel();

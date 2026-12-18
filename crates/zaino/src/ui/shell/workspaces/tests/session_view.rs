@@ -1011,3 +1011,66 @@ async fn permission_card_hides_policy_label_when_none_applied(app: &mut TestAppC
             .is_none()
     );
 }
+
+#[gpui::test]
+async fn composer_keeps_the_draft_but_hides_paths_offline(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture
+        .client
+        .set_workspace_paths(vec!["src/lib.rs".into()]);
+    fixture.open_session();
+    fixture.click("session-composer");
+    let empty_height = fixture.wait("session-composer").size.height;
+    fixture.view.simulate_input("first");
+    fixture.view.simulate_keystrokes("shift-enter shift-enter");
+    fixture.view.simulate_input("read @lib");
+    fixture.wait("completion-src/lib.rs");
+    let draft_height = fixture.wait("session-composer").size.height;
+    assert!(draft_height > empty_height);
+    fixture
+        .client
+        .emit_notification(crate::daemon_client::DaemonNotification::ConnectionClosed {
+            reason: "offline".into(),
+        });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        if fixture.view.debug_bounds("completion-src/lib.rs").is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "paths still visible");
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+    assert_eq!(fixture.wait("session-composer").size.height, draft_height);
+}
+
+#[gpui::test]
+async fn composer_accepts_a_workspace_path(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture
+        .client
+        .set_workspace_paths(vec!["src/lib.rs".into()]);
+    fixture.open_session();
+    fixture.click("session-composer");
+    fixture.view.simulate_input("read @lib");
+    fixture.wait("completion-src/lib.rs");
+    fixture.click("completion-src/lib.rs");
+    fixture.click("session-send");
+    fixture.wait("session-user-1");
+    let history = fixture
+        .client
+        .session_subscribe(zaino_protocol::SessionSubscribeParams {
+            session_id: fixture.session_id.clone(),
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        history.events[0].event,
+        SessionEventKind::PromptSubmitted {
+            text: "read src/lib.rs".into()
+        }
+    );
+}

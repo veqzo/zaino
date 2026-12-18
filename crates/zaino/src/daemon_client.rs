@@ -296,6 +296,12 @@ pub trait DaemonClient: Send + Sync {
     /// Fetches a single Session via `session.get`.
     fn session_get(&self, params: SessionGetParams) -> ClientFuture<'_, SessionGetResult>;
 
+    /// Search Workspace entries for the Message composer.
+    fn complete_paths(
+        &self,
+        params: zaino_protocol::CompletePathsParams,
+    ) -> ClientFuture<'_, zaino_protocol::CompletePathsResult>;
+
     /// Submits a prompt to a Session via `session.prompt`.
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult>;
 

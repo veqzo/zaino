@@ -74,6 +74,7 @@ pub(super) struct Sessions {
     timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
     drafts: HashMap<String, composer::Draft>,
+    completion_workspace: Option<String>,
     island: island::Island,
     archiving: HashSet<String>,
 }
@@ -225,6 +226,10 @@ impl ZainoShell {
     }
 
     pub(in crate::ui::shell) fn reset_session_streams(&mut self) {
+        self.workspace_shell.sessions.completion_workspace = None;
+        for draft in self.workspace_shell.sessions.drafts.values_mut() {
+            draft.stop_completion();
+        }
         for timeline in self.workspace_shell.sessions.timelines.values_mut() {
             timeline.subscribed = false;
             timeline.replaying = false;
@@ -233,6 +238,31 @@ impl ZainoShell {
 
     pub(in crate::ui::shell) fn watch_selected_session(&mut self, cx: &mut Context<Self>) {
         self.watch_diff(cx);
+        let model = &self.workspace_shell.model;
+        let active = match model.active() {
+            Some(Tab::Session(id)) => model.session(id),
+            _ => None,
+        };
+        let sessions = &mut self.workspace_shell.sessions;
+        for (id, draft) in &mut sessions.drafts {
+            if active.is_none_or(|s| s.id != *id) {
+                draft.stop_completion();
+            }
+        }
+        if sessions.completion_workspace.as_ref() != active.map(|s| &s.workspace_id)
+            && let Some(workspace_id) = sessions.completion_workspace.take()
+            && let Some(client) = self.client.clone()
+        {
+            self.tokio_rt.spawn(async move {
+                let params = zaino_protocol::CompletePathsParams {
+                    workspace_id,
+                    query: None,
+                };
+                if let Err(error) = client.complete_paths(params).await {
+                    tracing::debug!(%error,"failed to release Workspace index");
+                }
+            });
+        }
         if let Some(Tab::Session(id)) = self.workspace_shell.model.active() {
             let id = id.clone();
             self.workspace_shell

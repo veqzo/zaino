@@ -21,6 +21,42 @@ use crate::programs::ProgramTable;
 
 const WORKSPACE_GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Registration pins the canonical root. Reject a replacement symlink before
+/// installing a watch or resolving references for an existing Session.
+pub(crate) fn reference_root(path: &str) -> std::io::Result<PathBuf> {
+    let root = dunce::canonicalize(path)?;
+    if root != Path::new(path) {
+        return Err(std::io::Error::other("Workspace root changed"));
+    }
+    Ok(root)
+}
+
+/// Check each component without following links. Git can still list tracked
+/// children of a directory replaced by a symlink after checkout.
+pub(crate) fn resolve_reference(
+    root: &Path,
+    relative: &str,
+) -> std::io::Result<Option<(PathBuf, fs::FileType)>> {
+    let mut path = root.to_owned();
+    let mut kind = None;
+    for component in Path::new(relative).components() {
+        let std::path::Component::Normal(name) = component else {
+            return Ok(None);
+        };
+        path.push(name);
+        let ty = path.symlink_metadata()?.file_type();
+        if !ty.is_file() && !ty.is_dir() {
+            return Ok(None);
+        }
+        kind = Some(ty);
+    }
+    let resolved = dunce::canonicalize(path)?;
+    if !resolved.starts_with(root) {
+        return Ok(None);
+    }
+    Ok(kind.map(|ty| (resolved, ty)))
+}
+
 /// Errors produced when adding or looking up a Workspace.
 #[derive(Debug, Error)]
 pub enum WorkspaceError {

@@ -268,6 +268,7 @@ pub(crate) async fn start_server_with_read_timeout(
     let workspace_jobs = Arc::new(handlers::workspace::WorkspaceJobs::default());
     let mut usage_tasks = usage.start_pollers(&config.shutdown);
     let state = ServerState {
+        completions: handlers::completion::Completions::default(),
         orchestration: Arc::default(),
         container_paths,
         workspace_jobs: Arc::clone(&workspace_jobs),
@@ -316,7 +317,10 @@ pub(crate) async fn start_server_with_read_timeout(
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
-                            let conn_state = state.clone();
+                            let conn_state = ServerState {
+                                completions: state.completions.connection(),
+                                ..state.clone()
+                            };
                             let conn_shutdown = shutdown.child_token();
                             conn_tasks.spawn(async move {
                                 let _permit = permit;
@@ -571,6 +575,12 @@ async fn handle_connection(
                 match msg {
                     Message::Text(text) => {
                         let cancellation = shutdown.child_token();
+                        let completing = is_completion(&text);
+                        if completing && pending.iter().any(|frame| {
+                            matches!(frame, Message::Text(next) if is_completion(next))
+                        }) {
+                            cancellation.cancel();
+                        }
                         let request = process_text_frame(&state, &mut initialized, text.as_ref(), cancellation.clone());
                         tokio::pin!(request);
                         let outcome = loop {
@@ -604,6 +614,9 @@ async fn handle_connection(
                                             {
                                                 tracing::debug!("WebSocket request queue full");
                                                 break None;
+                                            }
+                                            if completing && matches!(&msg, Message::Text(next) if is_completion(next)) {
+                                                cancellation.cancel();
                                             }
                                             pending.push_back(msg);
                                         }
@@ -686,6 +699,12 @@ async fn send_frame<S: Sink<Message> + Unpin>(socket: &mut S, message: Message) 
 async fn close_socket<S: Sink<Message> + Unpin>(socket: &mut S) {
     // Closing the sink also flushes any Close response queued by the reader.
     drop(tokio::time::timeout(WRITE_TIMEOUT, socket.close()).await);
+}
+
+fn is_completion(text: &str) -> bool {
+    text.contains(zaino_protocol::METHOD_COMPLETE_PATHS)
+        && serde_json::from_str::<JsonRpcRequest>(text)
+            .is_ok_and(|r| r.method == zaino_protocol::METHOD_COMPLETE_PATHS && r.id.is_some())
 }
 
 async fn process_text_frame(

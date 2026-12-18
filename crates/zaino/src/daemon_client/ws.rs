@@ -606,6 +606,16 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call(METHOD_SESSION_GET, Some(&params)).await })
     }
 
+    fn complete_paths(
+        &self,
+        params: zaino_protocol::CompletePathsParams,
+    ) -> ClientFuture<'_, zaino_protocol::CompletePathsResult> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_COMPLETE_PATHS, Some(&params))
+                .await
+        })
+    }
+
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult> {
         Box::pin(async move { self.call(METHOD_SESSION_PROMPT, Some(&params)).await })
     }

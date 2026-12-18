@@ -77,7 +77,7 @@ impl Completions {
     }
 }
 
-fn map_watch_error(root: &Path, err: notify::Error) -> anyhow::Error {
+fn map_watch_error(root: &Path, err: &notify::Error) -> anyhow::Error {
     if matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
         || matches!(
             &err.kind,
@@ -132,7 +132,7 @@ impl Index {
         anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
         watcher
             .watch(root, RecursiveMode::Recursive)
-            .map_err(|err| map_watch_error(root, err))?;
+            .map_err(|err| map_watch_error(root, &err))?;
         anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
         Ok(Self {
             _watch: watcher,
@@ -341,7 +341,8 @@ mod tests {
     #[test]
     fn map_watch_error_reports_too_many_files_and_unreadable_dir() {
         let root = Path::new("/tmp/workspace");
-        let max_files = map_watch_error(root, notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+        let max_files =
+            map_watch_error(root, &notify::Error::new(notify::ErrorKind::MaxFilesWatch));
         assert!(
             max_files
                 .to_string()
@@ -351,7 +352,7 @@ mod tests {
 
         let enospc = map_watch_error(
             root,
-            notify::Error::new(notify::ErrorKind::Io(std::io::Error::from_raw_os_error(28))),
+            &notify::Error::new(notify::ErrorKind::Io(std::io::Error::from_raw_os_error(28))),
         );
         assert!(
             enospc
@@ -362,7 +363,7 @@ mod tests {
 
         let perm = map_watch_error(
             root,
-            notify::Error::new(notify::ErrorKind::Io(std::io::Error::from(
+            &notify::Error::new(notify::ErrorKind::Io(std::io::Error::from(
                 std::io::ErrorKind::PermissionDenied,
             )))
             .add_path(root.join("secret/sub")),
@@ -372,7 +373,7 @@ mod tests {
         assert!(perm_msg.contains("secret/sub"), "{perm_msg}");
         assert!(!perm_msg.contains("/tmp/workspace"), "{perm_msg}");
 
-        let other = map_watch_error(root, notify::Error::new(notify::ErrorKind::PathNotFound));
+        let other = map_watch_error(root, &notify::Error::new(notify::ErrorKind::PathNotFound));
         assert!(
             other
                 .to_string()

@@ -290,8 +290,11 @@ fn linked_cancellation(
 #[tokio::test]
 async fn linked_cancellation_prevents_script_start_when_session_cancelled() {
     let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("zaino.toml"), "[scripts]\ncheck = 'echo ok > marker'\n")
-        .expect("write zaino.toml");
+    std::fs::write(
+        dir.path().join("zaino.toml"),
+        "[scripts]\ncheck = 'echo ok > marker'\n",
+    )
+    .expect("write zaino.toml");
 
     let shutdown = tokio_util::sync::CancellationToken::new();
     let session = tokio_util::sync::CancellationToken::new();

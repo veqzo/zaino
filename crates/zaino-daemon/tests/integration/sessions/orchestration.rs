@@ -1329,7 +1329,11 @@ async fn parent_reply_to_child_result_is_not_forwarded_to_grandparent() -> anyho
         .iter()
         .filter(|e| e["event"]["kind"] == "child_result_submitted")
         .collect();
-    assert_eq!(forwarded_to_grandparent.len(), 1, "{forwarded_to_grandparent:?}");
+    assert_eq!(
+        forwarded_to_grandparent.len(),
+        1,
+        "{forwarded_to_grandparent:?}"
+    );
     assert!(
         forwarded_to_grandparent[0]["event"]["text"]
             .as_str()

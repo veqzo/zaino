@@ -153,7 +153,10 @@ enum PromptSource {
     Parent,
     /// Intentionally non-forwarding: limits how far untrusted child text travels
     /// up the session tree and prevents parent-child reply loops.
-    Child { session_id: String, turn: u64 },
+    Child {
+        session_id: String,
+        turn: u64,
+    },
 }
 
 const MAX_CHILDREN: usize = 4;

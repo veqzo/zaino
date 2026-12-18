@@ -417,3 +417,76 @@ async fn resumed_session_updates_policy_files_only_when_config_rebuilt() -> anyh
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn policy_rules_unenforced_wire_flag_reflects_harness_and_rules() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::guards::policy_rules_unenforced_wire_flag_reflects_harness_and_rules",
+    )? {
+        return Ok(());
+    }
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, params) = agy_fixture(program).await?;
+    drop(ws);
+    let home = harness.tmp.path();
+    let store = home.join(".zaino");
+    agy_test_login(home)?;
+    std::fs::write(
+        home.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n", // secret-scan:allow
+    )?;
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    let program = toml::Value::String(program.to_owned());
+    std::fs::write(
+        settings,
+        format!("{existing}\n[programs.claude-agent-acp]\ncommand = {program}\n"),
+    )?;
+    std::fs::write(
+        store.join("settings.toml"),
+        "default_policy = 'review'\n[machines.sessions-test]\ndefault_policy = 'review'\n",
+    )?;
+    std::fs::write(
+        store.join("policies/review.toml"),
+        "mode = 'accept_edits'\ndeny = ['shell:rm -rf']\n",
+    )?;
+    let generated = daemon_cmd(&harness.tmp).arg("generate").output()?;
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let approved = daemon_cmd(&harness.tmp)
+        .args(["approve", "--all"])
+        .output()?;
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+
+    let agy = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+    assert!(agy["error"].is_null(), "{agy}");
+    assert_eq!(
+        agy["result"]["session"]["policy_rules_unenforced"],
+        json!(true),
+        "{agy}"
+    );
+
+    let mut claude_params = params;
+    claude_params["harness"] = json!("claude");
+    let claude = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(claude_params)).await?;
+    assert!(claude["error"].is_null(), "{claude}");
+    assert!(
+        claude["result"]["session"]
+            .get("policy_rules_unenforced")
+            .is_none(),
+        "false policy_rules_unenforced should be omitted from SessionDto JSON: {claude}"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}

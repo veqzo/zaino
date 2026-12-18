@@ -1314,6 +1314,23 @@ async fn parent_reply_to_child_result_is_not_forwarded_to_grandparent() -> anyho
     .await?;
     forwarded(&mut ws, &parent, "echo:grandchild-work").await?;
     idle(&grandparent_server, &parent["id"]).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let reply = send_rpc(
+                &mut ws,
+                10,
+                METHOD_SESSION_GET,
+                Some(json!({"session_id": grandparent["id"]})),
+            )
+            .await?;
+            if reply["result"]["session"]["state"] == "idle" {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let replay = send_rpc(
         &mut ws,

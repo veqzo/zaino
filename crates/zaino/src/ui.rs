@@ -12,6 +12,8 @@ pub mod pixel_bar;
 
 pub use shell::ZainoShell;
 
+pub(crate) struct EditorFailure(pub(crate) String);
+
 pub(crate) fn with_omitted_secrets(message: String, count: usize) -> String {
     if count == 0 {
         return message;

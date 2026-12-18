@@ -108,6 +108,21 @@ impl ClientSettings {
         }
     }
 
+    pub(crate) fn remote_template(&self) -> &str {
+        match self.editor_preset {
+            EditorPreset::VsCode if cfg!(windows) => {
+                "code.cmd --remote ssh-remote+{host} --goto {path}:{line}"
+            }
+            EditorPreset::Cursor if cfg!(windows) => {
+                "cursor.cmd --remote ssh-remote+{host} --goto {path}:{line}"
+            }
+            EditorPreset::VsCode => "code --remote ssh-remote+{host} --goto {path}:{line}",
+            EditorPreset::Cursor => "cursor --remote ssh-remote+{host} --goto {path}:{line}",
+            EditorPreset::Zed => "zed ssh://{host}{path}",
+            EditorPreset::Custom => &self.custom_remote_template,
+        }
+    }
+
     /// Loads settings from `path`, returning defaults when the file does not exist.
     pub fn load_from_path(path: &Path) -> Result<Self, ClientSettingsError> {
         load_client_json(path)
@@ -274,6 +289,7 @@ pub(crate) enum SettingsField {
     WorkspacePath,
     /// Custom editor command template.
     CustomTemplate,
+    RemoteTemplate,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -664,6 +680,7 @@ impl SettingsViewModel {
             SettingsField::SearchRoot => &mut self.new_root,
             SettingsField::WorkspacePath => &mut self.workspace_path,
             SettingsField::CustomTemplate => &mut self.client.custom_local_template,
+            SettingsField::RemoteTemplate => &mut self.client.custom_remote_template,
         };
         *draft = text;
     }

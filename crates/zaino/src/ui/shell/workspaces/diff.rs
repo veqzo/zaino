@@ -481,34 +481,22 @@ fn counts(file: &DiffFile) -> String {
 }
 
 impl ZainoShell {
-    fn open_changed_file(&mut self, path: &str, line: u32, cx: &mut Context<Self>) {
-        let Some(workspace) = self
-            .workspace_shell
-            .drawer
-            .workspace
-            .as_deref()
-            .and_then(|id| self.workspace_shell.model.workspace(id))
-        else {
-            return;
-        };
-        if !std::path::Path::new(path)
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-        {
-            self.show_toast("Invalid file path", true, cx);
-            return;
-        }
-        let full = std::path::Path::new(&workspace.path).join(path);
-        let template = self.settings_page.read(cx).editor_template();
-        let name = path.to_owned();
-        let job = self.tokio_rt.spawn_blocking(move || {
-            crate::editor::launch(&template, &full.to_string_lossy(), Some(line), None)
-        });
+    fn open_changed_file(
+        &mut self,
+        editor: crate::editor::Editor,
+        full: String,
+        name: String,
+        line: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let job = self
+            .tokio_rt
+            .spawn_blocking(move || editor.open(&full, Some(line)));
         cx.spawn(async move |this, cx| {
             let result = job.await;
             drop(this.update(cx, |shell, cx| match result {
                 Ok(Ok(())) => shell.show_toast(format!("Opened {name} in editor"), false, cx),
-                Ok(Err(e)) => shell.show_toast(e.to_string(), true, cx),
+                Ok(Err(e)) => shell.show_toast(e, true, cx),
                 Err(e) => shell.show_toast(e.to_string(), true, cx),
             }));
         })
@@ -602,16 +590,36 @@ impl ZainoShell {
         if patch.hunks.len() > 1 {
             header = header.child(format!("{} hunks", patch.hunks.len()));
         }
-        let editor = if file.file.status == DiffStatus::Deleted {
-            button("diff-editor-disabled", "Open in editor")
-                .opacity(0.45)
-                .tooltip(super::sync_tooltip("This file was deleted".into()))
+        let launcher = self.settings_page.read(cx).editor();
+        let target = if file.file.status == DiffStatus::Deleted {
+            Err("This file was deleted")
         } else {
-            let relative = file.file.path.clone();
-            let line = patch.first_change.max(1);
-            button("diff-editor", "Open in editor").on_click(cx.listener(move |shell, _, _, cx| {
-                shell.open_changed_file(&relative, line, cx);
-            }))
+            drawer
+                .workspace
+                .as_deref()
+                .and_then(|id| self.workspace_shell.model.workspace(id))
+                .ok_or("Workspace unavailable")
+                .and_then(|workspace| launcher.file(&workspace.path, relative))
+        };
+        let editor = match target {
+            Err(reason) => button("diff-editor-disabled", "Open in editor")
+                .opacity(0.45)
+                .tooltip(super::sync_tooltip(reason.into())),
+            Ok(full) => {
+                let name = relative.clone();
+                let line = patch.first_change.max(1);
+                button("diff-editor", "Open in editor").on_click(cx.listener(
+                    move |shell, _, _, cx| {
+                        shell.open_changed_file(
+                            launcher.clone(),
+                            full.clone(),
+                            name.clone(),
+                            line,
+                            cx,
+                        );
+                    },
+                ))
+            }
         };
         header = header.child(editor.border_1().border_color(colors::BORDER.to_hsla()));
         let mut body = body.child(header);

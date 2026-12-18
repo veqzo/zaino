@@ -418,13 +418,19 @@ impl SettingsPage {
                             .border_color(colors::BORDER.to_hsla())
                             .text_size(px(11.0))
                             .text_color(colors::TEXT_2.to_hsla())
-                            .cursor_pointer()
-                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                            .keyboard_control()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_store_in_editor(cx);
-                                cx.notify();
-                            }))
+                            .map(|button| match self.store_editor_disabled() {
+                                Some(reason) => button
+                                    .opacity(0.45)
+                                    .tooltip(crate::ui::sync_row::sync_tooltip(reason.into())),
+                                None => button
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                                    .keyboard_control()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_store_in_editor(cx);
+                                        cx.notify();
+                                    })),
+                            })
                             .child("Open in editor"),
                     ),
             )
@@ -542,15 +548,25 @@ impl SettingsPage {
             ),
         );
         if self.model.editor_preset() == EditorPreset::Custom {
-            card = card.child(self.edit_row(
-                "settings-custom-template",
-                "Template",
-                self.model.custom_template(),
-                "{path}:{line}",
-                SettingsField::CustomTemplate,
-                window,
-                cx,
-            ));
+            card = card
+                .child(self.edit_row(
+                    "settings-custom-template",
+                    "Local template",
+                    self.model.custom_template(),
+                    "{path}:{line}",
+                    SettingsField::CustomTemplate,
+                    window,
+                    cx,
+                ))
+                .child(self.edit_row(
+                    "settings-remote-template",
+                    "Remote template",
+                    &self.model.client_settings().custom_remote_template,
+                    "editor {host} {path}:{line}",
+                    SettingsField::RemoteTemplate,
+                    window,
+                    cx,
+                ));
         }
         card
     }

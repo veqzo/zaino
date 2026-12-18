@@ -45,7 +45,8 @@ pub(super) struct CommandPalette {
     open: bool,
     query: String,
     selected: usize,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
+    return_focus: Option<FocusHandle>,
     focus_pending: bool,
     rise: Tween,
     scrim: Tween,
@@ -58,6 +59,7 @@ impl CommandPalette {
             query: String::new(),
             selected: 0,
             focus: cx.focus_handle().tab_stop(true),
+            return_focus: None,
             focus_pending: false,
             rise: Tween::settled(1.0, RISE_DURATION, reduce_motion),
             scrim: Tween::settled(1.0, SCRIM_DURATION, reduce_motion),
@@ -78,6 +80,7 @@ impl CommandPalette {
         self.open = true;
         self.query.clear();
         self.selected = 0;
+        self.return_focus = window.focused(cx);
         self.focus_pending = true;
         self.rise = Tween::settled(0.0, RISE_DURATION, reduce_motion);
         self.rise.retarget_at(1.0, now);
@@ -100,7 +103,14 @@ impl CommandPalette {
         self.focus_pending = false;
         self.query.clear();
         self.selected = 0;
-        window.focus(root_focus, cx);
+        if let Some(prev) = self.return_focus.take() {
+            window.focus(&prev, cx);
+            if window.focused(cx).is_none() {
+                window.focus(root_focus, cx);
+            }
+        } else {
+            window.focus(root_focus, cx);
+        }
         cx.notify();
     }
 }
@@ -158,7 +168,7 @@ impl ZainoShell {
                 }
                 true
             }
-            _ => false,
+            _ => true,
         }
     }
 

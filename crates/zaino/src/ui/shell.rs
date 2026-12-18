@@ -1143,14 +1143,18 @@ impl Render for ZainoShell {
             .flex()
             .flex_row()
             .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
-                if shell.packages_focus.footer_last.is_focused(window) {
+                if shell.palette.is_open() {
+                    window.focus(&shell.palette.focus, cx);
+                } else if shell.packages_focus.footer_last.is_focused(window) {
                     window.focus(&shell.packages_focus.dialog_repo, cx);
                 } else {
                     window.focus_next(cx);
                 }
             }))
             .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
-                if shell.packages_focus.dialog_repo.is_focused(window) {
+                if shell.palette.is_open() {
+                    window.focus(&shell.palette.focus, cx);
+                } else if shell.packages_focus.dialog_repo.is_focused(window) {
                     window.focus(&shell.packages_focus.footer_last, cx);
                 } else {
                     window.focus_prev(cx);

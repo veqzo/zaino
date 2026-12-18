@@ -281,3 +281,84 @@ async fn context_menu_actions_open_copy_branch_and_archive_with_toast(app: &mut 
     }
     wait_for(&runtime, view, "ui-toast");
 }
+
+#[gpui::test]
+async fn palette_restores_previous_focus_on_close(app: &mut TestAppContext) {
+    let (runtime, _client, shell, view, s1, _s2) = two_workspace_fixture(app).await.unwrap();
+    let row_sel: &'static str = format!("session-{s1}").leak();
+    wait_for(&runtime, view, row_sel);
+
+    // Focus the session row explicitly, then open and close the palette with Esc.
+    let session_focus = shell.read_with(view, |shell, _| {
+        shell
+            .workspace_shell
+            .session_focus
+            .get(&s1)
+            .cloned()
+            .unwrap()
+    });
+    view.update(|window, cx| {
+        window.focus(&session_focus, cx);
+    });
+    view.run_until_parked();
+    assert!(view.update(|window, _| session_focus.is_focused(window)));
+
+    view.simulate_keystrokes(palette_shortcut());
+    wait_for(&runtime, view, "palette-input");
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+
+    assert!(view.debug_bounds("palette-overlay").is_none());
+    assert!(
+        view.update(|window, _| session_focus.is_focused(window)),
+        "expected focus to return to the previously focused session row"
+    );
+}
+
+#[gpui::test]
+async fn palette_blocks_shell_shortcuts_and_tab_escape(app: &mut TestAppContext) {
+    let (runtime, _client, shell, view, _s1, _s2) = two_workspace_fixture(app).await.unwrap();
+    let new_session_shortcut = if cfg!(target_os = "macos") {
+        "cmd-n"
+    } else {
+        "ctrl-n"
+    };
+
+    view.simulate_keystrokes(palette_shortcut());
+    wait_for(&runtime, view, "palette-input");
+
+    // Ctrl/Cmd+N must not open a NewSession tab while the palette is open.
+    view.simulate_keystrokes(new_session_shortcut);
+    view.run_until_parked();
+    shell.read_with(view, |shell, _| {
+        assert!(
+            !shell
+                .workspace_shell
+                .model
+                .tabs()
+                .contains(&Tab::NewSession),
+            "Ctrl/Cmd+N must not open NewSession tab behind open palette"
+        );
+    });
+
+    // Tab and Shift+Tab must keep focus inside the palette.
+    let palette_focus = shell.read_with(view, |shell, _| shell.palette.focus.clone());
+    assert!(view.update(|window, _| palette_focus.is_focused(window)));
+    view.simulate_keystrokes("tab");
+    view.run_until_parked();
+    assert!(
+        view.update(|window, _| palette_focus.is_focused(window)),
+        "Tab must not move focus out of the open palette"
+    );
+    view.simulate_keystrokes("shift-tab");
+    view.run_until_parked();
+    assert!(
+        view.update(|window, _| palette_focus.is_focused(window)),
+        "Shift+Tab must not move focus out of the open palette"
+    );
+
+    // Ctrl/Cmd+K still closes the palette.
+    view.simulate_keystrokes(palette_shortcut());
+    view.run_until_parked();
+    assert!(view.debug_bounds("palette-overlay").is_none());
+}

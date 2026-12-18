@@ -3,6 +3,7 @@
 pub(crate) mod daemons;
 mod lineups;
 mod packages;
+mod palette;
 mod quit;
 mod usage;
 mod workspaces;
@@ -78,6 +79,7 @@ pub struct ZainoShell {
     ui_toast: Option<SyncToast>,
     ui_toast_seq: u64,
     restart_pending: bool,
+    palette: palette::CommandPalette,
 }
 
 impl ZainoShell {
@@ -173,6 +175,7 @@ impl ZainoShell {
             ui_toast: None,
             ui_toast_seq: 0,
             restart_pending: false,
+            palette: palette::CommandPalette::new(reduce_motion, cx),
         };
         let subscription = cx.subscribe(
             &shell.settings_page,
@@ -724,11 +727,26 @@ impl ZainoShell {
         }
 
         let modifiers = event.keystroke.modifiers;
-        if (if cfg!(target_os = "macos") {
+        let primary_modifier = if cfg!(target_os = "macos") {
             modifiers.platform
         } else {
             modifiers.control
-        }) && !modifiers.shift
+        };
+        if event.keystroke.key == "k"
+            && primary_modifier
+            && !modifiers.shift
+            && !modifiers.alt
+        {
+            self.toggle_palette(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.handle_palette_key(&event.keystroke.key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if primary_modifier
+            && !modifiers.shift
             && !modifiers.alt
             && self.diff_key(&event.keystroke.key, cx)
         {
@@ -736,11 +754,7 @@ impl ZainoShell {
             return;
         }
         if event.keystroke.key == "n"
-            && if cfg!(target_os = "macos") {
-                modifiers.platform
-            } else {
-                modifiers.control
-            }
+            && primary_modifier
             && !modifiers.shift
             && !modifiers.alt
         {
@@ -1099,6 +1113,7 @@ impl Render for ZainoShell {
                     colors::SUCCESS
                 };
                 div()
+                    .debug_selector(|| "ui-toast".into())
                     .absolute()
                     .bottom(px(16.0))
                     .right(px(16.0))
@@ -1114,6 +1129,7 @@ impl Render for ZainoShell {
                     .child(div().min_w(px(0.0)).flex_1().child(toast.text.clone()))
             });
 
+        let palette = self.render_palette(window, cx, now);
         let toast = toast.map(|toast| self.suggestion_toast(toast, now, window, cx));
         div()
             .id("zaino-shell-root")
@@ -1144,6 +1160,7 @@ impl Render for ZainoShell {
             .child(sidebar)
             .child(main_panel)
             .when_some(popover, gpui::ParentElement::child)
+            .when_some(palette, gpui::ParentElement::child)
             .when_some(toast, gpui::ParentElement::child)
             .into_any_element()
     }

@@ -30,7 +30,7 @@ const WORKSPACE_REFRESH: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct WorkspaceShell {
-    model: Workspaces,
+    pub(super) model: Workspaces,
     new_session: new_session::Draft,
     drawer: diff::Drawer,
     collapsed: BTreeSet<String>,
@@ -148,7 +148,7 @@ impl ZainoShell {
         }));
     }
 
-    fn change_workspace_tabs(
+    pub(super) fn change_workspace_tabs(
         &mut self,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Workspaces) -> bool,
@@ -779,6 +779,7 @@ fn session_status(state: SessionStateKind) -> (crate::theme::ColorToken, Option<
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
+    mod palette_and_context_menu;
     mod session_view;
     use gpui::{Modifiers, TestAppContext};
     use tokio::runtime::Builder;

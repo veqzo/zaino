@@ -193,7 +193,11 @@ executable stem `rtk` and subcommand `gain`. A program that runs but fails
 these identity checks is a namesake (`other_tool`). Wiring refuses it.
 A missing executable shows as missing. A failed version probe reports an
 error, including after installation. The error includes the program, exit
-status and bounded last nonempty stderr line when available.
+status or failure reason, and bounded last nonempty `stderr` line when
+available (falling back to `stdout` on install failures, timeouts, or
+cancellations when `stderr` is empty). Lines matching credential patterns,
+URL userinfo, or `password=` assignments are replaced with `[redacted]`
+before truncation.
 
 After confirmation the Daemon runs `brew install rtk-ai/tap/rtk` on macOS and Linux
 or `winget install rtk-ai.rtk --accept-source-agreements --accept-package-agreements`

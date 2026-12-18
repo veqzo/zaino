@@ -150,7 +150,8 @@ async fn run(
         result => result.map_err(|e| JsonRpcError::domain_error(format!("{name}: {e}")))?,
     };
     let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
+    let mut stdout_tail = TailBuffer::default();
+    let mut stderr = TailBuffer::default();
     let out = child.stdout.take();
     let err = child.stderr.take();
     // kill_on_drop also covers a disconnected WebSocket dropping the request.
@@ -163,7 +164,19 @@ async fn run(
                     .map_err(|_| io::Error::other("timed out"))?
             };
             tokio::pin!(wait);
-            let pipes = async { tokio::try_join!(drain(out, &mut stdout, !install), drain(err, &mut stderr, false)) };
+            let pipes = async {
+                if install {
+                    tokio::try_join!(
+                        drain_tail(out, &mut stdout_tail),
+                        drain_tail(err, &mut stderr),
+                    )
+                } else {
+                    tokio::try_join!(
+                        drain_start(out, &mut stdout),
+                        drain_tail(err, &mut stderr),
+                    )
+                }
+            };
             tokio::pin!(pipes);
             tokio::select! {
                 drained = &mut pipes => {
@@ -182,11 +195,19 @@ async fn run(
             }
         } => result,
     };
+    let diagnostic = || {
+        let err_line = stderr.last_line();
+        if install && err_line.is_empty() {
+            stdout_tail.last_line()
+        } else {
+            err_line
+        }
+    };
     let status = match result {
         Ok(output) => output,
         Err(e) => {
             drop(child.kill().await);
-            return Err(process_error(&name, &e, &stderr));
+            return Err(process_error(&name, &e, diagnostic()));
         }
     };
     if !status.success() && args == ["gain", "--help"] {
@@ -194,20 +215,35 @@ async fn run(
         return Ok(Some(String::new()));
     }
     if !status.success() {
-        return Err(process_error(
-            &name,
-            &status,
-            if install && stderr.is_empty() {
-                &stdout
-            } else {
-                &stderr
-            },
-        ));
+        return Err(process_error(&name, &status, diagnostic()));
     }
     if install {
         return Ok(None);
     }
     Ok(Some(String::from_utf8_lossy(&stdout).trim().to_owned()))
+}
+
+fn contains_secret(line: &str) -> bool {
+    if zaino_config::is_secret_value_pattern(line) {
+        return true;
+    }
+    line.split_whitespace().any(|token| {
+        let trimmed = token.trim_matches(|ch: char| matches!(ch, ',' | ';' | ')' | '('));
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(trimmed);
+        let Some((key, value)) = unquoted.split_once('=') else {
+            return false;
+        };
+        let key = key.trim_start_matches('-');
+        zaino_config::secret_key_value(key, value, false, false)
+    })
 }
 
 fn process_error(name: &str, status: &dyn std::fmt::Display, bytes: &[u8]) -> JsonRpcError {
@@ -217,7 +253,7 @@ fn process_error(name: &str, status: &dyn std::fmt::Display, bytes: &[u8]) -> Js
         .rev()
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default();
-    let reason = if zaino_config::is_secret_value_pattern(line) {
+    let reason = if contains_secret(line) {
         "[redacted]".to_owned()
     } else {
         line.chars().take(240).collect::<String>()
@@ -234,12 +270,123 @@ fn process_error_hides_credentials_before_truncation() {
     assert!(safe.message.ends_with("version unavailable"));
 }
 
+#[test]
+fn process_error_redacts_url_credentials_and_password_assignments() {
+    for secret in [
+        "proxy error via https://user:syntheticpass@proxy.example/rtk",
+        "login failed: password=syntheticpass",
+        "curl --password=syntheticpass https://example.test",
+    ] {
+        let error = process_error("rtk", &"exit status: 1", secret.as_bytes());
+        assert_eq!(
+            error.message, "rtk failed (exit status: 1): [redacted]",
+            "{secret}"
+        );
+    }
+    for safe in [
+        "proxy error via https://user@proxy.example/rtk",
+        "login failed: password=redacted",
+        "formula=rtk-ai/tap/rtk",
+    ] {
+        let error = process_error("rtk", &"exit status: 1", safe.as_bytes());
+        assert!(error.message.ends_with(safe), "{}: {safe}", error.message);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn long_last_line_redacts_before_truncating_tail() -> anyhow::Result<()> {
+    let line = format!(
+        "{} Bearer syntheticcredential1234567890{}",
+        "a".repeat(90),
+        "z".repeat(4080)
+    );
+    let spec = ProgramSpec::new(
+        "sh",
+        ["-c", &format!("printf '%s\\n' '{line}' >&2; exit 1")],
+    );
+    let err = run(&spec, &[], &CancellationToken::new())
+        .await
+        .expect_err("non-zero exit should fail");
+    assert_eq!(err.message, "sh failed (exit status: 1): [redacted]");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn install_cancel_falls_back_to_stdout_when_stderr_is_empty() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ready = dir.path().join("ready");
+    let spec = ProgramSpec::new(
+        "sh",
+        [
+            "-c",
+            "printf 'stdout cancel reason\\n'; touch \"$1\"; sleep 5",
+            "sh",
+            &ready.to_string_lossy(),
+        ],
+    );
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let watcher = tokio::spawn(async move {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Allow the pipe read task a moment to drain the flushed line before cancelling.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        trigger.cancel();
+    });
+    let err = run(&spec, &[], &cancel)
+        .await
+        .expect_err("cancelled install should fail");
+    watcher.await?;
+    assert_eq!(
+        err.message,
+        "sh failed (request cancelled): stdout cancel reason"
+    );
+    Ok(())
+}
+
+const TAIL_LINE_LIMIT: usize = 4096;
+
+#[derive(Default)]
+struct TailBuffer {
+    last_nonempty: Vec<u8>,
+    current: Vec<u8>,
+    current_has_non_ws: bool,
+}
+
+impl TailBuffer {
+    fn push(&mut self, chunk: &[u8]) {
+        for &byte in chunk {
+            if byte == b'\n' {
+                if self.current_has_non_ws {
+                    std::mem::swap(&mut self.last_nonempty, &mut self.current);
+                }
+                self.current.clear();
+                self.current_has_non_ws = false;
+                continue;
+            }
+            if !byte.is_ascii_whitespace() {
+                self.current_has_non_ws = true;
+            }
+            if self.current.len() < TAIL_LINE_LIMIT {
+                self.current.push(byte);
+            }
+        }
+    }
+
+    fn last_line(&self) -> &[u8] {
+        if self.current_has_non_ws {
+            &self.current
+        } else {
+            &self.last_nonempty
+        }
+    }
+}
+
 // Drain both pipes concurrently. Package managers can emit long progress logs.
-async fn drain(
-    pipe: Option<impl AsyncRead + Unpin>,
-    bytes: &mut Vec<u8>,
-    keep_start: bool,
-) -> io::Result<()> {
+async fn drain_start(pipe: Option<impl AsyncRead + Unpin>, bytes: &mut Vec<u8>) -> io::Result<()> {
     let mut pipe = pipe.ok_or_else(|| io::Error::other("missing process pipe"))?;
     let mut buffer = [0; 4096];
     loop {
@@ -247,13 +394,20 @@ async fn drain(
         if n == 0 {
             return Ok(());
         }
-        if keep_start {
-            let count = n.min(65536 - bytes.len());
-            bytes.extend_from_slice(&buffer[..count]);
-            continue;
+        let count = n.min(65536 - bytes.len());
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+}
+
+async fn drain_tail(pipe: Option<impl AsyncRead + Unpin>, tail: &mut TailBuffer) -> io::Result<()> {
+    let mut pipe = pipe.ok_or_else(|| io::Error::other("missing process pipe"))?;
+    let mut buffer = [0; 4096];
+    loop {
+        let n = pipe.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok(());
         }
-        bytes.extend_from_slice(&buffer[..n]);
-        bytes.drain(..bytes.len().saturating_sub(buffer.len()));
+        tail.push(&buffer[..n]);
     }
 }
 

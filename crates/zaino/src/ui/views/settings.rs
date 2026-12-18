@@ -1625,4 +1625,49 @@ mod tests {
             "nearest non-path command (`cargo test`) should not show a warning"
         );
     }
+
+    #[gpui::test]
+    fn render_scripts_escapes_pending_command_bidi_and_keeps_ascii(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+
+        page.update(view, |page, cx| {
+            page.scripts = Some(vec![
+                // Must catch: synthetic bidi-override (U+202E) in pending command.
+                zaino_protocol::PendingApproval {
+                    id: "script-bidi".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "echo \u{202e}evil".to_owned(),
+                },
+                // Nearest safe value: plain ASCII command must stay unchanged.
+                zaino_protocol::PendingApproval {
+                    id: "script-ascii".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "cargo test".to_owned(),
+                },
+            ]);
+            cx.notify();
+        });
+        view.run_until_parked();
+
+        assert!(
+            view.debug_bounds("settings-script-command-echo \\u{202e}evil")
+                .is_some(),
+            "bidi-override pending command should render escaped"
+        );
+        assert!(
+            view.debug_bounds("settings-script-command-cargo test")
+                .is_some(),
+            "ASCII pending command should render unchanged"
+        );
+    }
 }

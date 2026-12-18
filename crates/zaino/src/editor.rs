@@ -165,10 +165,7 @@ impl Editor {
         if self.host.is_some() && self.template.trim().is_empty() {
             return Err("Set a remote editor template in Settings");
         }
-        if (self.host.is_some() || self.paths.is_some())
-            && !path.starts_with('/')
-            && !drive_path(path)
-        {
+        if path.starts_with('-') || !is_absolute_path(path) {
             return Err("Invalid file path");
         }
         // Container paths use POSIX separators even on a Windows Client.
@@ -206,8 +203,16 @@ impl Editor {
     }
 }
 
+fn is_absolute_path(path: &str) -> bool {
+    path.starts_with('/') || drive_path(path) || unc_path(path)
+}
+
 fn drive_path(path: &str) -> bool {
     matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn unc_path(path: &str) -> bool {
+    path.starts_with("\\\\") && path.len() > 2 && !path[2..].starts_with('\\')
 }
 
 /// Spawns the editor and reaps the child in the background.
@@ -450,6 +455,23 @@ mod tests {
     fn remote_paths_cannot_be_editor_flags() {
         let editor = Editor::new(&ClientSettings::default(), Some("dev".into()), None);
         assert!(editor.path("--install-extension").is_err());
+    }
+
+    #[test]
+    fn local_paths_cannot_be_editor_flags_and_must_be_absolute() {
+        let editor = Editor::new(&ClientSettings::default(), None, None);
+        assert!(editor.path("--install-extension").is_err());
+        assert!(editor.path("-n").is_err());
+        assert!(editor.path("relative/path.txt").is_err());
+        assert_eq!(editor.path("/tmp/a.txt").as_deref(), Ok("/tmp/a.txt"));
+        assert_eq!(
+            editor.path(r"C:\work\a.txt").as_deref(),
+            Ok(r"C:\work\a.txt")
+        );
+        assert_eq!(
+            editor.path(r"\\server\share\a.txt").as_deref(),
+            Ok(r"\\server\share\a.txt")
+        );
     }
 
     #[test]

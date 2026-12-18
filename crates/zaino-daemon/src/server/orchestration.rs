@@ -71,6 +71,7 @@ pub(super) async fn serve(listener: TcpListener, endpoint: SocketAddr, state: Se
 }
 
 const MAX_SCRIPTS: usize = 4;
+const MAX_MCP_WORKSPACES: usize = 16;
 impl Default for Tools {
     fn default() -> Self {
         Self {
@@ -394,6 +395,13 @@ async fn execute(
             let workspace = if let Some(id) = retry {
                 workspaces.get(&id).map_err(|_| "Unknown Workspace")?
             } else {
+                if workspaces
+                    .managed_count()
+                    .map_err(|_| "Cannot create worktree")?
+                    >= MAX_MCP_WORKSPACES
+                {
+                    return Err("Managed Workspace limit reached. Archive a worktree first.");
+                }
                 tokio::task::spawn_blocking(move || {
                     workspaces.create_worktree(
                         paths.workspace_root()?,

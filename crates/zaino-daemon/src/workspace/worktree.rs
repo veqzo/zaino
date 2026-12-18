@@ -274,6 +274,14 @@ impl WorkspaceManager {
         Ok(())
     }
 
+    pub(crate) fn managed_count(&self) -> Result<usize> {
+        let registry = self
+            .inner
+            .lock()
+            .map_err(|_| super::WorkspaceError::LockPoisoned)?;
+        Ok(registry.managed_worktrees.len())
+    }
+
     fn pinned_common_dir(&self, id: &str) -> Result<Option<PathBuf>> {
         let registry = self
             .inner

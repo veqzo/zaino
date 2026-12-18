@@ -140,6 +140,26 @@ pub(crate) fn workspace_script(
     Ok(false)
 }
 
+/// Remove pending script approvals for an archived Workspace checkout.
+pub(crate) fn remove_workspace_pending(
+    paths: &DaemonPaths,
+    cwd: &str,
+) -> Result<(), GenerateError> {
+    let prefix = format!("{cwd}/zaino.toml [scripts].");
+    let _lock = lock_record(paths)?;
+    let Some(mut record) = load(paths)? else {
+        return Ok(());
+    };
+    let before = record.pending.len();
+    record
+        .pending
+        .retain(|p| p.harness != WORKSPACE || !p.store_path.starts_with(&prefix));
+    if record.pending.len() != before {
+        save(paths, &record)?;
+    }
+    Ok(())
+}
+
 pub(crate) struct ApproveOutcome {
     pub(crate) result: ConfigApproveResult,
     pub(crate) approved_entries: Vec<PendingApproval>,

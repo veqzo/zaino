@@ -248,6 +248,8 @@ pub(super) async fn archive(
             }
             let workspaces = owned.workspaces.clone();
             let programs = owned.paths.programs().clone();
+            let paths = owned.paths.clone();
+            let archived_path = workspace.path.clone();
             run_blocking(move || {
                 workspaces
                     .remove_worktree(&programs, &parsed.workspace_id, parsed.force)
@@ -255,7 +257,13 @@ pub(super) async fn archive(
                         JsonRpcError::domain_error(format!(
                             "Sessions archived, worktree archive incomplete: {error:#}"
                         ))
-                    })
+                    })?;
+                if let Err(error) =
+                    crate::generate::approval::remove_workspace_pending(&paths, &archived_path)
+                {
+                    tracing::warn!(?error, "could not remove pending Workspace script approvals");
+                }
+                Ok(())
             })
             .await?;
             emit(

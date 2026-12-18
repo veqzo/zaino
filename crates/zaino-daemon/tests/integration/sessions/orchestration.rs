@@ -1027,3 +1027,126 @@ async fn archiving_session_stops_running_script() -> anyhow::Result<()> {
     assert_eq!(body["result"]["isError"], true, "{body}");
     Ok(())
 }
+
+#[tokio::test]
+async fn create_workspace_enforces_managed_limit() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(repo.join("README.md"), "init\n")?;
+    for args in [
+        vec!["add", "README.md"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()?
+                .status
+                .success()
+        );
+    }
+    let mut created_ids = Vec::new();
+    for i in 0..16 {
+        let created = call(&server, "create_workspace", json!({"branch": format!("wt-{i}")})).await?;
+        let id = created["workspace"]["id"]
+            .as_str()
+            .context("workspace id")?
+            .to_owned();
+        created_ids.push(id);
+    }
+    let error = refused(&server, "create_workspace", json!({"branch": "wt-16"})).await?;
+    assert!(error.contains("limit"), "{error}");
+
+    let archived = send_rpc(
+        &mut ws,
+        31,
+        "workspace.archive",
+        Some(json!({"workspace_id": created_ids[0], "force": true})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+
+    let after_archive = call(&server, "create_workspace", json!({"branch": "wt-16"})).await?;
+    assert!(after_archive["workspace"]["id"].is_string(), "{after_archive}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn archiving_worktree_removes_pending_script_approvals() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(repo.join("zaino.toml"), "[scripts]\nsetup = 'echo setup-ok'\n")?;
+    for args in [
+        vec!["add", "zaino.toml"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "add zaino.toml",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()?
+                .status
+                .success()
+        );
+    }
+
+    let err = refused(&server, "create_workspace", json!({"branch": "pending-cleanup"})).await?;
+    assert!(err.contains("Approve"), "{err}");
+
+    let pending = send_rpc(&mut ws, 32, "config.approve", Some(json!({"ids": []}))).await?;
+    let entries = pending["result"]["pending_approvals"]
+        .as_array()
+        .context("pending_approvals")?;
+    assert_eq!(entries.len(), 1, "{pending}");
+    let store_path = entries[0]["store_path"]
+        .as_str()
+        .context("store_path")?
+        .to_owned();
+
+    let listed = send_rpc(&mut ws, 33, METHOD_WORKSPACE_LIST, None).await?;
+    let worktree_id = listed["result"]["workspaces"]
+        .as_array()
+        .context("workspaces")?
+        .iter()
+        .find(|w| {
+            w["path"]
+                .as_str()
+                .is_some_and(|p| store_path.starts_with(p))
+        })
+        .and_then(|w| w["id"].as_str())
+        .context("worktree id")?
+        .to_owned();
+
+    let archived = send_rpc(
+        &mut ws,
+        34,
+        "workspace.archive",
+        Some(json!({"workspace_id": worktree_id, "force": true})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+
+    let after = send_rpc(&mut ws, 35, "config.approve", Some(json!({"ids": []}))).await?;
+    let after_entries = after["result"]["pending_approvals"]
+        .as_array()
+        .context("pending_approvals after archive")?;
+    assert!(after_entries.is_empty(), "{after}");
+    Ok(())
+}

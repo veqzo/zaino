@@ -273,6 +273,9 @@ fn linked_cancellation(
     session_cancel: &tokio_util::sync::CancellationToken,
 ) -> (tokio_util::sync::CancellationToken, AbortOnDrop) {
     let cancel = shutdown.child_token();
+    if session_cancel.is_cancelled() {
+        cancel.cancel();
+    }
     let watched = cancel.clone();
     let session = session_cancel.clone();
     let link = AbortOnDrop(tokio::spawn(async move {
@@ -282,6 +285,32 @@ fn linked_cancellation(
         }
     }));
     (cancel, link)
+}
+
+#[tokio::test]
+async fn linked_cancellation_prevents_script_start_when_session_cancelled() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("zaino.toml"),
+        "[scripts]\ncheck = 'echo ok > marker'\n",
+    )
+    .expect("write zaino.toml");
+
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let session = tokio_util::sync::CancellationToken::new();
+    session.cancel();
+    let (cancel, _link) = linked_cancellation(&shutdown, &session);
+    assert!(cancel.is_cancelled());
+
+    let result = crate::workspace::script::run_script(
+        None,
+        dir.path(),
+        zaino_protocol::WorkspaceScript::Check,
+        &cancel,
+        |_| {},
+    );
+    assert!(result.is_err());
+    assert!(!dir.path().join("marker").exists());
 }
 
 async fn execute(

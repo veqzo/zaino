@@ -136,6 +136,15 @@ sequence numbers. Delivery waits for a busy parent and resumes on startup.
 The parent event log records each submitted result with its child ID and
 turn number. Client prompts do not request forwarding.
 
+## Threat Model Assumptions
+
+Agents and Harnesses run as the same OS user as the Daemon. Git smudge and
+clean filters in agent-controlled checkouts therefore cross no privilege
+boundary when the Daemon runs `git` commands in those checkouts. Revisit this
+assumption and isolate or strip `filter.*` config in
+[#191](https://github.com/veqzo/zaino/issues/191) if agents are sandboxed with
+fewer rights than the Daemon.
+
 ## Domain References
 
 - Terminology: [GLOSSARY.md](GLOSSARY.md)

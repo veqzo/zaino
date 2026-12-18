@@ -136,7 +136,11 @@ async fn palette_opens_filters_navigates_and_runs_or_closes(app: &mut TestAppCon
     assert!(view.debug_bounds("palette-overlay").is_none());
     shell.read_with(view, |shell, _| {
         assert_eq!(
-            shell.workspace_shell.model.active().and_then(Tab::session_id),
+            shell
+                .workspace_shell
+                .model
+                .active()
+                .and_then(Tab::session_id),
             Some(s2.as_str())
         );
     });
@@ -184,9 +188,16 @@ async fn ctrl_or_cmd_click_opens_session_in_new_tab(app: &mut TestAppContext) {
     view.run_until_parked();
 
     shell.read_with(view, |shell, _| {
-        assert_eq!(shell.workspace_shell.model.current(), Some(first_ws.as_str()));
         assert_eq!(
-            shell.workspace_shell.model.active().and_then(Tab::session_id),
+            shell.workspace_shell.model.current(),
+            Some(first_ws.as_str())
+        );
+        assert_eq!(
+            shell
+                .workspace_shell
+                .model
+                .active()
+                .and_then(Tab::session_id),
             Some(s2.as_str())
         );
     });
@@ -208,9 +219,16 @@ async fn context_menu_actions_open_copy_branch_and_archive_with_toast(app: &mut 
     view.simulate_click(item.center(), Modifiers::default());
     view.run_until_parked();
     shell.read_with(view, |shell, _| {
-        assert_eq!(shell.workspace_shell.model.current(), Some(first_ws.as_str()));
         assert_eq!(
-            shell.workspace_shell.model.active().and_then(Tab::session_id),
+            shell.workspace_shell.model.current(),
+            Some(first_ws.as_str())
+        );
+        assert_eq!(
+            shell
+                .workspace_shell
+                .model
+                .active()
+                .and_then(Tab::session_id),
             Some(s2.as_str())
         );
     });
@@ -222,9 +240,16 @@ async fn context_menu_actions_open_copy_branch_and_archive_with_toast(app: &mut 
     view.simulate_click(open_item.center(), Modifiers::default());
     view.run_until_parked();
     shell.read_with(view, |shell, _| {
-        assert_ne!(shell.workspace_shell.model.current(), Some(first_ws.as_str()));
+        assert_ne!(
+            shell.workspace_shell.model.current(),
+            Some(first_ws.as_str())
+        );
         assert_eq!(
-            shell.workspace_shell.model.active().and_then(Tab::session_id),
+            shell
+                .workspace_shell
+                .model
+                .active()
+                .and_then(Tab::session_id),
             Some(s2.as_str())
         );
     });

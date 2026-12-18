@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, InteractiveElement as _, IntoElement as _,
-    KeyDownEvent, MouseButton, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px, svg,
+    AnyElement, Context, Div, FocusHandle, InteractiveElement as _, IntoElement as _, KeyDownEvent,
+    MouseButton, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px, svg,
 };
 use zaino_protocol::{
     SessionSelection, SessionSetModeParams, SessionSetModelParams, SessionStateKind,
@@ -376,15 +376,17 @@ impl ZainoShell {
                             )
                             .on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                                    shell.open_context_menu(
-                                        &right_id,
-                                        Some(event.position),
-                                        window,
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                }),
+                                cx.listener(
+                                    move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                                        shell.open_context_menu(
+                                            &right_id,
+                                            Some(event.position),
+                                            window,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    },
+                                ),
                             )
                             .on_key_down(cx.listener(
                                 move |shell, event: &KeyDownEvent, window, cx| {

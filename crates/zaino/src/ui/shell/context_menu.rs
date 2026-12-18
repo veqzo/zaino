@@ -296,12 +296,14 @@ impl ZainoShell {
                 .child(
                     div()
                         .text_size(px(12.5))
-                        .text_color(if action == ContextAction::Archive {
-                            colors::DANGER
-                        } else {
-                            colors::TEXT
-                        }
-                        .to_hsla())
+                        .text_color(
+                            if action == ContextAction::Archive {
+                                colors::DANGER
+                            } else {
+                                colors::TEXT
+                            }
+                            .to_hsla(),
+                        )
                         .child(action.label()),
                 );
             if let Some(hint) = action.hint() {

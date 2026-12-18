@@ -735,11 +735,7 @@ impl ZainoShell {
         } else {
             modifiers.control
         };
-        if event.keystroke.key == "k"
-            && primary_modifier
-            && !modifiers.shift
-            && !modifiers.alt
-        {
+        if event.keystroke.key == "k" && primary_modifier && !modifiers.shift && !modifiers.alt {
             self.toggle_palette(window, cx);
             cx.stop_propagation();
             return;
@@ -760,11 +756,7 @@ impl ZainoShell {
             cx.stop_propagation();
             return;
         }
-        if event.keystroke.key == "n"
-            && primary_modifier
-            && !modifiers.shift
-            && !modifiers.alt
-        {
+        if event.keystroke.key == "n" && primary_modifier && !modifiers.shift && !modifiers.alt {
             self.open_new_session_tab(cx);
             cx.stop_propagation();
             return;

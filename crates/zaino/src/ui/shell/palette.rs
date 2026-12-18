@@ -3,8 +3,9 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    BoxShadow, Context, FocusHandle, Hsla, InteractiveElement as _, MouseButton, ParentElement as _,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
+    BoxShadow, Context, FocusHandle, Hsla, InteractiveElement as _, MouseButton,
+    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, point,
+    px,
 };
 
 use super::ZainoShell;
@@ -86,7 +87,12 @@ impl CommandPalette {
         cx.notify();
     }
 
-    pub(super) fn close(&mut self, window: &mut Window, root_focus: &FocusHandle, cx: &mut Context<ZainoShell>) {
+    pub(super) fn close(
+        &mut self,
+        window: &mut Window,
+        root_focus: &FocusHandle,
+        cx: &mut Context<ZainoShell>,
+    ) {
         if !self.open {
             return;
         }
@@ -301,7 +307,7 @@ impl ZainoShell {
             window,
             cx,
             cx.listener(|shell, text: &str, _, cx| {
-                shell.palette.query = text.to_owned();
+                text.clone_into(&mut shell.palette.query);
                 shell.palette.selected = 0;
                 cx.notify();
             }),
@@ -353,12 +359,14 @@ impl ZainoShell {
                                 .min_w(px(0.0))
                                 .truncate()
                                 .text_size(px(13.0))
-                                .text_color(if is_selected {
-                                    colors::TEXT
-                                } else {
-                                    colors::TEXT_2
-                                }
-                                .to_hsla())
+                                .text_color(
+                                    if is_selected {
+                                        colors::TEXT
+                                    } else {
+                                        colors::TEXT_2
+                                    }
+                                    .to_hsla(),
+                                )
                                 .child(entry.title),
                         )
                         .child(

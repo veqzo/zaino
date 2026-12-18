@@ -335,13 +335,8 @@ impl Index {
                 entries.insert(&path[..end], PathKind::Directory);
             }
         }
-        let desired_dirs = Self::collect_watch_dirs(
-            programs,
-            root,
-            &entries,
-            self.max_watched_dirs,
-            cancel,
-        )?;
+        let desired_dirs =
+            Self::collect_watch_dirs(programs, root, &entries, self.max_watched_dirs, cancel)?;
         self.sync_watches(root, &desired_dirs, cancel)?;
         self.keys.clear();
         self.entries = entries

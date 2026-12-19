@@ -386,7 +386,8 @@ async fn workspace_diff_dash_is_a_file() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+// APFS on macOS rejects non-UTF-8 filenames at the VFS layer (EILSEQ).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn workspace_diff_odd_paths_stay_visible() -> anyhow::Result<()> {
     use std::os::unix::ffi::OsStrExt as _;
@@ -902,12 +903,15 @@ async fn add_accepts_plain_repo_linked_worktree_submodule_and_separate_git_dir()
             separate_work.to_str().context("separate_work path")?,
         ],
     )?;
+    let canonical_separate_work = dunce::canonicalize(&separate_work)?;
     git(
         &separate_git,
         &[
             "config",
             "core.worktree",
-            separate_work.to_str().context("separate_work path")?,
+            canonical_separate_work
+                .to_str()
+                .context("canonical_separate_work path")?,
         ],
     )?;
 
@@ -2018,7 +2022,8 @@ async fn add_refuses_separate_git_dir_core_worktree_with_symlink_or_parent_trave
     Ok(())
 }
 
-#[cfg(unix)]
+// APFS on macOS rejects non-UTF-8 filenames at the VFS layer (EILSEQ).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn add_refuses_non_utf8_common_dir_on_unix() -> anyhow::Result<()> {
     use std::ffi::OsStr;

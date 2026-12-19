@@ -479,7 +479,9 @@ async fn completion_rewatches_deleted_and_recreated_directory() -> anyhow::Resul
     Ok(())
 }
 
-#[cfg(unix)]
+// Only Linux inotify opens each subdirectory and fails watch() on 0o000;
+// macOS FSEvents watches the root stream without opening subdirectories.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn completion_fails_on_unreadable_directory_and_recovers_when_readable() -> anyhow::Result<()>
 {

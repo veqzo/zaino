@@ -443,7 +443,7 @@ pub(super) async fn assert_project_probe_opt_in(
     let opted_in = send_rpc(&mut ws, 3, METHOD_EFFECTIVE_COMPUTE, Some(params)).await?;
     assert!(opted_in.get("result").is_some(), "{opted_in}");
     assert_eq!(
-        std::fs::read_to_string(marker)?,
+        std::fs::read_to_string(marker)?.replace("\r\n", "\n"),
         "ran\n",
         "RPC launch count"
     );

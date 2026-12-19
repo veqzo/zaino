@@ -740,8 +740,7 @@ impl ZainoShell {
             cx.stop_propagation();
             return;
         }
-        if self.handle_palette_key(&event.keystroke.key, window, cx) {
-            cx.stop_propagation();
+        if self.handle_palette_key(&event.keystroke, window, cx) {
             return;
         }
         if self.handle_context_menu_key(&event.keystroke.key, window, cx) {

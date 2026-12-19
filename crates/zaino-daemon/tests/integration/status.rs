@@ -1235,7 +1235,7 @@ fn mcp_probe_child_does_not_inherit_unrelated_parent_env() {
     let dump = tmp.path().join("child-env.txt");
     let (command, args) = probe_fixture_command(
         r#"if [ -n "${PATH:-}" ] && [ -z "${ZAINO_TEST_UNRELATED_SECRET+x}" ]; then printf isolated; else printf unexpected; fi > "$ZAINO_TEST_MCP_OUTPUT""#,
-        "if ($env:PATH -and -not (Test-Path Env:ZAINO_TEST_UNRELATED_SECRET)) { $result = 'isolated' } else { $result = 'unexpected' }; [IO.File]::WriteAllText($env:ZAINO_TEST_MCP_OUTPUT, $result)",
+        r#"if defined PATH (if not defined ZAINO_TEST_UNRELATED_SECRET (echo isolated>"%ZAINO_TEST_MCP_OUTPUT%") else (echo unexpected>"%ZAINO_TEST_MCP_OUTPUT%")) else (echo unexpected>"%ZAINO_TEST_MCP_OUTPUT%")"#,
     );
     let args = serde_json::json!(args);
     let dump_path = serde_json::json!(dump);
@@ -1266,17 +1266,15 @@ fn mcp_probe_child_does_not_inherit_unrelated_parent_env() {
 
     let dumped = fs::read_to_string(&dump).expect("read child env dump");
     assert_eq!(
-        dumped, "isolated",
+        dumped.trim(),
+        "isolated",
         "child must inherit PATH only from the test variables allowed by the probe"
     );
 }
 
 fn probe_fixture_command<'a>(unix: &'a str, windows: &'a str) -> (&'static str, Vec<&'a str>) {
     if cfg!(windows) {
-        (
-            "powershell.exe",
-            vec!["-NoProfile", "-NonInteractive", "-Command", windows],
-        )
+        ("cmd.exe", vec!["/D", "/C", windows])
     } else {
         ("sh", vec!["-c", unix])
     }

@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    BoxShadow, Context, FocusHandle, Hsla, InteractiveElement as _, MouseButton,
+    BoxShadow, Context, FocusHandle, Hsla, InteractiveElement as _, Keystroke, MouseButton,
     ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, point,
     px,
 };
@@ -12,7 +12,7 @@ use super::ZainoShell;
 use crate::model::{AgentConfigMode, SidebarItem};
 use crate::motion::Tween;
 use crate::theme::colors;
-use crate::ui::text_input::text_field;
+use crate::ui::text_input::{is_text_keystroke, text_field};
 
 const MAX_RESULTS: usize = 7;
 const PALETTE_WIDTH: f32 = 540.0;
@@ -128,7 +128,7 @@ impl ZainoShell {
 
     pub(super) fn handle_palette_key(
         &mut self,
-        key: &str,
+        keystroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -136,10 +136,11 @@ impl ZainoShell {
             return false;
         }
         let entries = self.palette_entries();
-        match key {
+        match keystroke.key.as_str() {
             "escape" => {
                 let root = self.root_focus.clone();
                 self.palette.close(window, &root, cx);
+                cx.stop_propagation();
                 true
             }
             "up" => {
@@ -151,6 +152,7 @@ impl ZainoShell {
                     };
                     cx.notify();
                 }
+                cx.stop_propagation();
                 true
             }
             "down" => {
@@ -158,6 +160,7 @@ impl ZainoShell {
                     self.palette.selected = (self.palette.selected + 1) % entries.len();
                     cx.notify();
                 }
+                cx.stop_propagation();
                 true
             }
             "enter" => {
@@ -166,9 +169,17 @@ impl ZainoShell {
                     self.palette.close(window, &root, cx);
                     self.run_palette_action(entry.action, window, cx);
                 }
+                cx.stop_propagation();
                 true
             }
-            _ => true,
+            _ => {
+                // On Windows, text_from_key_down returns None so WM_CHAR / InputHandler
+                // delivers printable text; stopping propagation here would drop it.
+                if !is_text_keystroke(keystroke) {
+                    cx.stop_propagation();
+                }
+                true
+            }
         }
     }
 

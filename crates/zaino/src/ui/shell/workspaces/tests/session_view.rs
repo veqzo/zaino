@@ -1,0 +1,1456 @@
+use super::*;
+use gpui::{Bounds, Pixels, VisualTestContext};
+use zaino_protocol::{
+    HarnessKind, PermissionOptionDto, SessionEventEnvelope, SessionEventKind, SessionGetParams,
+};
+
+const PRIMARY: HarnessKind = HarnessKind::ALL[0];
+const ALTERNATE: HarnessKind = HarnessKind::ALL[1];
+
+fn model_selector(harness: HarnessKind, model: &str) -> &'static str {
+    format!("new-model-{}-{model}", harness.as_str()).leak()
+}
+
+async fn new_session_fixture(app: &mut TestAppContext) -> anyhow::Result<Fixture<'_>> {
+    let mut fixture = Fixture::new(app).await?;
+    fixture.client.set_lineups(
+        serde_json::from_value(serde_json::json!({
+            "active_id":"one", "lineups":[
+                {"id":"one","name":"One","description":"","roles":{
+                    "planner":{"harness":PRIMARY.as_str(),"model":"large"},
+                    "reviewer":{"harness":ALTERNATE.as_str(),"model":"fast"}
+                }},
+                {"id":"two","name":"Two","description":"","roles":{
+                    "reviewer":{"harness":PRIMARY.as_str(),"model":"small"}
+                }}
+            ]
+        }))?,
+        None,
+    );
+    fixture.wait("session-sess-1");
+    fixture.click("new-session-tab");
+    fixture.wait(model_selector(PRIMARY, "large"));
+    Ok(fixture)
+}
+
+#[gpui::test]
+async fn new_session_resets_model_on_role_and_lineup_changes(app: &mut TestAppContext) {
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    fixture.click(model_selector(PRIMARY, "large"));
+    fixture.click("model-override");
+    fixture.view.simulate_input("custom");
+    fixture.wait(model_selector(PRIMARY, "custom"));
+    fixture.click("role-reviewer");
+    fixture.click(model_selector(ALTERNATE, "fast"));
+    fixture.click("model-override");
+    fixture.view.simulate_input("other");
+    fixture.wait(model_selector(ALTERNATE, "other"));
+    fixture.click("new-lineup");
+    fixture.click("activate-two");
+    fixture.wait(model_selector(PRIMARY, "small"));
+}
+
+#[gpui::test]
+async fn new_session_previews_workspace_pack(app: &mut TestAppContext) {
+    use zaino_protocol::{
+        ConfigCategoryKind, EffectiveComputeResult, EffectiveConfigRowDto, ItemSourceDto,
+        LoadTimingKind, TokenEstimateDto,
+    };
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    fixture.client.set_effective_result(EffectiveComputeResult {
+        dir: "/work/project".into(),
+        harness: ALTERNATE,
+        machine: "test".into(),
+        role_id: Some("reviewer".into()),
+        role_name: None,
+        harness_installed: true,
+        directory_issue: None,
+        total_at_start_tokens: 73,
+        warnings: vec![],
+        rows: vec![EffectiveConfigRowDto {
+            name: "rules.md".into(),
+            path: "rules.md".into(),
+            category: ConfigCategoryKind::Rules,
+            timing: LoadTimingKind::AtStart,
+            source: ItemSourceDto::Project,
+            tokens: TokenEstimateDto::Exact { tokens: 73 },
+        }],
+    });
+    fixture.click("role-reviewer");
+    fixture.click("Loads 0 of 0 skills, 1 rules, 0 MCP · ≈73 tok");
+    fixture.wait("pack-item-rules.md");
+    let calls = fixture.client.effective_calls();
+    let last = calls.last().unwrap();
+    assert_eq!(last.dir, "/work/project");
+    assert_eq!(last.harness, ALTERNATE);
+    assert_eq!(last.role.as_deref(), Some("reviewer"));
+    assert!(!last.probe_project_mcp);
+}
+
+#[gpui::test]
+async fn new_session_starts_in_selected_workspace_without_opening_tabs(app: &mut TestAppContext) {
+    let executor = app.executor();
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    let second = fixture
+        .client
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/other".into(),
+            confirmed_common_dir: None,
+        })
+        .await
+        .unwrap()
+        .workspace;
+    executor.advance_clock(Duration::from_secs(3));
+    fixture.click("new-workspace");
+    fixture.click("choose-ws-2");
+    fixture.click(model_selector(PRIMARY, "large"));
+    fixture.click("model-override");
+    fixture.view.simulate_input("custom");
+    fixture.click("new-prompt");
+    fixture.view.simulate_input("Plan changes");
+    fixture.click("start-session");
+    fixture.wait("session-started");
+    let session = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: "sess-2".into(),
+        })
+        .await
+        .unwrap()
+        .session;
+    assert_eq!(session.workspace_id, second.id);
+    assert_eq!(session.role.as_deref(), Some("planner"));
+    assert_eq!(session.harness, PRIMARY.as_str());
+    assert_eq!(session.model.unwrap().current_id, "custom");
+    let history = fixture
+        .client
+        .session_subscribe(zaino_protocol::SessionSubscribeParams {
+            session_id: session.id,
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        history.events[0].event,
+        SessionEventKind::PromptSubmitted {
+            text: "Plan changes".into()
+        }
+    );
+    executor.advance_clock(Duration::from_secs(3));
+    fixture.wait("session-sess-2");
+    assert!(fixture.view.debug_bounds("tab-label-1").is_none());
+}
+
+#[gpui::test]
+async fn new_session_shows_lineup_refusal_and_keeps_selection(app: &mut TestAppContext) {
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    fixture.client.set_lineups(
+        fixture.client.lineup_list().await.unwrap(),
+        Some("Login needed".into()),
+    );
+    fixture.click("new-lineup");
+    fixture.click("activate-two");
+    fixture.wait("new-lineup-error-Login needed");
+    fixture.wait(model_selector(PRIMARY, "large"));
+}
+
+#[gpui::test]
+async fn effective_drawer_shows_context_from_first_usage_update(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.record_session_config(
+        fixture.session_id.clone(),
+        zaino_protocol::SessionEffectiveConfig {
+            total_at_start_tokens: 0,
+            rows: Vec::new(),
+        },
+    );
+    fixture.open_session();
+    fixture.click("panel-toggle");
+    fixture.wait("session-estimate-0");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-context-323-200000")
+            .is_none()
+    );
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({"sessionUpdate":"usage_update","used":323,"size":200_000}),
+        },
+    );
+    fixture.wait("session-context-323-200000");
+    assert!(fixture.view.debug_bounds("session-estimate-0").is_some());
+}
+
+#[gpui::test]
+async fn effective_drawer_shows_recorded_session_rows(app: &mut TestAppContext) {
+    use zaino_protocol::{
+        ConfigCategoryKind, EffectiveConfigRowDto, ItemSourceDto, LoadTimingKind,
+        SessionEffectiveConfig, TokenEstimateDto,
+    };
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.record_session_config(
+        fixture.session_id.clone(),
+        SessionEffectiveConfig {
+            total_at_start_tokens: 73,
+            rows: vec![EffectiveConfigRowDto {
+                name: "AGENTS.md".into(),
+                path: "/work/project/AGENTS.md".into(),
+                category: ConfigCategoryKind::Rules,
+                timing: LoadTimingKind::AtStart,
+                source: ItemSourceDto::Project,
+                tokens: TokenEstimateDto::Exact { tokens: 73 },
+            }],
+        },
+    );
+    fixture.open_session();
+    fixture.click("panel-toggle");
+    fixture.wait("session-estimate-73");
+    assert_eq!(
+        fixture.wait("session-config-AGENTS.md").size.height,
+        px(40.)
+    );
+}
+
+#[gpui::test]
+async fn diff_drawer_opens_one_virtualized_tab_and_returns_to_session(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: format!("{}lib.rs", "directory/".repeat(80)),
+            old_path: None,
+            revision: None,
+            unavailable: None,
+            status: zaino_protocol::DiffStatus::Modified,
+            added: Some(10000),
+            removed: Some(1),
+        },
+        patch: format!("@@ -1 +1,10000 @@\n-before\n{}", "+after\n".repeat(10000)),
+        sizes: None,
+    });
+    fixture.open_session();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    assert!(fixture.view.debug_bounds("diff-editor").is_some());
+    let name = fixture.view.debug_bounds("diff-basename").unwrap();
+    let directory = fixture.view.debug_bounds("diff-directory").unwrap();
+    assert!(name.size.width > px(30.) && directory.right() <= name.left());
+    assert!(name.right() <= fixture.wait("diff-editor").left());
+    assert!(fixture.view.debug_bounds("diff-line-9999").is_none());
+    assert!(fixture.view.debug_bounds("session-send").is_none());
+    fixture.click("diff-file-0");
+    assert!(fixture.view.debug_bounds("tab-label-2").is_none());
+    fixture.click("panel-toggle");
+    assert!(fixture.view.debug_bounds("diff-file-0").is_none());
+    fixture.click("panel-toggle");
+    fixture.wait("diff-file-0");
+    fixture.click("close-tab-1");
+    fixture.wait("session-send");
+    assert!(fixture.view.debug_bounds("tab-label-1").is_none());
+}
+
+#[gpui::test]
+async fn diff_drawer_skips_unavailable_patch(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(
+        serde_json::from_value(serde_json::json!({
+            "file":{"path":"big","status":"added","unavailable":"File too large"},
+            "patch":""
+        }))
+        .unwrap(),
+    );
+    fixture.open_session();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-unavailable");
+    assert_eq!(
+        fixture
+            .client
+            .patch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[gpui::test]
+async fn diff_drawer_reuses_patch_revision(app: &mut TestAppContext) {
+    let executor = app.executor();
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(
+        serde_json::from_value(serde_json::json!({
+            "file":{"path":"small","status":"added","revision":42,"added":1,"removed":0},
+            "patch":"@@ -0,0 +1 @@\n+hello\n"
+        }))
+        .unwrap(),
+    );
+    fixture.open_session();
+    fixture.click("diff-pill");
+    assert_eq!(
+        fixture
+            .client
+            .patch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    for round in 0..10 {
+        if round == 5 {
+            fixture.click("nav-lineups");
+            fixture.client.set_diff(
+                serde_json::from_value(serde_json::json!({
+                    "file":{"path":"small","status":"added","revision":43,"added":1,"removed":0},
+                    "patch":"@@ -0,0 +1 @@\n+edited\n"
+                }))
+                .unwrap(),
+            );
+        }
+        executor.advance_clock(Duration::from_secs(3));
+        fixture.view.run_until_parked();
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+    }
+    assert_eq!(
+        fixture
+            .client
+            .patch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[gpui::test]
+async fn diff_drawer_unmapped_container_file_disables_editor(app: &mut TestAppContext) {
+    let mut fixture = Fixture::with_container(app, true).await.unwrap();
+    fixture.client.set_diff(zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: "changed.rs".into(),
+            old_path: None,
+            revision: None,
+            unavailable: None,
+            status: zaino_protocol::DiffStatus::Modified,
+            added: Some(1),
+            removed: Some(1),
+        },
+        patch: "@@ -1 +1 @@\n-before\n+after\n".into(),
+        sizes: None,
+    });
+    fixture.open_session();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    assert!(fixture.view.debug_bounds("diff-editor-disabled").is_some());
+    assert!(fixture.view.debug_bounds("diff-editor").is_none());
+}
+
+#[gpui::test]
+async fn diff_drawer_deleted_file_disables_editor(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: "gone.rs".into(),
+            old_path: None,
+            revision: None,
+            unavailable: None,
+            status: zaino_protocol::DiffStatus::Deleted,
+            added: Some(0),
+            removed: Some(1),
+        },
+        patch: "@@ -1 +0,0 @@\n-removed\n".into(),
+        sizes: None,
+    });
+    fixture.open_session();
+    fixture.click("panel-toggle");
+    fixture.click("diff-panel");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    assert!(fixture.view.debug_bounds("diff-editor-disabled").is_some());
+    assert!(fixture.view.debug_bounds("diff-editor").is_none());
+}
+
+#[gpui::test]
+async fn open_diff_refreshes_equal_counts_in_place_and_clears_stale_selection(
+    app: &mut TestAppContext,
+) {
+    let executor = app.executor();
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let changed = |path: &str, text: &str| zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: path.into(),
+            old_path: None,
+            revision: None,
+            unavailable: None,
+            status: zaino_protocol::DiffStatus::Added,
+            added: Some(200),
+            removed: Some(0),
+        },
+        patch: format!("@@ -0,0 +1,200 @@\n{}", format!("+{text}\n").repeat(200)),
+        sizes: None,
+    };
+    fixture.client.set_diff(changed("new.txt", "before"));
+    fixture.open_session();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    let row = fixture.wait("diff-line-5");
+    fixture.view.simulate_event(gpui::ScrollEvent {
+        position: row.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
+        ..Default::default()
+    });
+    let y = fixture.wait("diff-line-35").origin.y;
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let clipboard =
+        |view: &VisualTestContext| view.read_from_clipboard().and_then(|item| item.text());
+    fixture.click("diff-line-35");
+    fixture.view.simulate_keystrokes(copy);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("before"));
+
+    fixture.client.set_diff(changed("new.txt", "after"));
+    executor.advance_clock(Duration::from_secs(3));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        assert_eq!(
+            fixture
+                .view
+                .debug_bounds("diff-line-35")
+                .map(|b| b.origin.y),
+            Some(y)
+        );
+        fixture
+            .view
+            .write_to_clipboard(gpui::ClipboardItem::new_string("no selection".into()));
+        fixture.view.simulate_keystrokes(copy);
+        if clipboard(fixture.view).as_deref() == Some("no selection") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "stale selection after refresh");
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+    fixture.click("diff-line-35");
+    fixture.view.simulate_keystrokes(copy);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("after"));
+    fixture.client.set_diff(changed("other.txt", "another"));
+    executor.advance_clock(Duration::from_secs(3));
+    fixture.wait("diff-unchanged");
+    assert!(fixture.view.debug_bounds("diff-line-35").is_none());
+}
+
+async fn seeded_session() -> anyhow::Result<(Arc<MockDaemonClient>, String)> {
+    let client = Arc::new(MockDaemonClient::new());
+    let workspace = client
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/project".into(),
+            confirmed_common_dir: None,
+        })
+        .await?
+        .workspace;
+    let session = client
+        .session_create(SessionCreateParams {
+            workspace_id: workspace.id,
+            title: Some("Review changes".into()),
+            harness: zaino_protocol::HarnessKind::DEFAULT.as_str().into(),
+            role: None,
+            model: None,
+        })
+        .await?
+        .session;
+    Ok((client, session.id))
+}
+
+#[gpui::test]
+async fn effective_drawer_uses_remote_session_with_same_local_id(app: &mut TestAppContext) {
+    use crate::ui::shell::SettingsPage;
+    use gpui::AppContext as _;
+    let runtime = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
+    let (local, local_id) = seeded_session().await.unwrap();
+    let (remote, session_id) = seeded_session().await.unwrap();
+    assert_eq!(local_id, session_id);
+    for (client, tokens) in [(&local, 11), (&remote, 42)] {
+        client.record_session_config(
+            session_id.clone(),
+            zaino_protocol::SessionEffectiveConfig {
+                total_at_start_tokens: tokens,
+                rows: Vec::new(),
+            },
+        );
+    }
+    let init = local.initialize().await.unwrap();
+    let other = remote.initialize().await.unwrap();
+    let (_, view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let mut shell =
+            ZainoShell::new_with_client(runtime.clone(), fonts.clone(), local, init, cx);
+        let peer = cx.new(|cx| {
+            let page = cx.new(|cx| {
+                SettingsPage::for_remote(
+                    &shell.settings_page,
+                    crate::model::workspaces::DaemonId::default(),
+                    cx,
+                )
+            });
+            let mut peer = ZainoShell::build(runtime.clone(), fonts, page, cx);
+            peer.daemon = crate::model::workspaces::DaemonId(Some("build".into()));
+            peer.state.navigate(NavRoute::Workspace);
+            peer.attach_daemon(remote.clone(), other, None, cx);
+            peer
+        });
+        shell.set_remotes(vec![("Build".into(), peer.clone())], cx);
+        shell.selected_remote = Some(peer);
+        shell
+    });
+    let mut fixture = Fixture {
+        runtime,
+        client: remote,
+        view,
+        session_id,
+    };
+    fixture.open_session();
+    fixture.click("panel-toggle");
+    fixture.wait("session-estimate-42");
+    assert!(fixture.view.debug_bounds("session-estimate-11").is_none());
+}
+
+struct Fixture<'a> {
+    runtime: Arc<tokio::runtime::Runtime>,
+    client: Arc<MockDaemonClient>,
+    view: &'a mut VisualTestContext,
+    session_id: String,
+}
+
+impl<'a> Fixture<'a> {
+    async fn new(app: &'a mut TestAppContext) -> anyhow::Result<Self> {
+        Self::with_container(app, false).await
+    }
+
+    async fn with_container(app: &'a mut TestAppContext, container: bool) -> anyhow::Result<Self> {
+        let runtime = Arc::new(Builder::new_current_thread().enable_all().build()?);
+        let (client, session_id) = seeded_session().await?;
+        let mut init = client.initialize().await?;
+        init.container = container;
+        let (_, view) = app.add_window_view(|_, cx| {
+            let fonts = FontFamilies {
+                ui: ".SystemUIFont".into(),
+                mono: ".SystemUIFont".into(),
+            };
+            ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+        });
+        Ok(Self {
+            runtime,
+            client,
+            view,
+            session_id,
+        })
+    }
+
+    fn wait(&mut self, selector: &'static str) -> Bounds<Pixels> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.view.run_until_parked();
+            if let Some(bounds) = self.view.debug_bounds(selector) {
+                return bounds;
+            }
+            assert!(Instant::now() < deadline, "Missing {selector}");
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        let bounds = self.wait(selector);
+        self.view
+            .simulate_click(bounds.center(), Modifiers::default());
+    }
+
+    fn open_session(&mut self) {
+        self.click(format!("session-{}", self.session_id).leak());
+    }
+
+    fn emit(&self, seq: u64, event: SessionEventKind) {
+        self.client
+            .emit_notification(crate::daemon_client::DaemonNotification::SessionEvent(
+                SessionEventEnvelope {
+                    session_id: self.session_id.clone(),
+                    seq,
+                    timestamp_ms: 0,
+                    event,
+                },
+            ));
+    }
+
+    fn permission(&self, seq: u64) {
+        self.permission_for_tool(seq, None);
+    }
+
+    fn permission_for_tool(&self, seq: u64, tool_call_id: Option<&str>) {
+        self.permission_with_policies(seq, tool_call_id, Vec::new());
+    }
+
+    fn permission_with_policies(
+        &self,
+        seq: u64,
+        tool_call_id: Option<&str>,
+        policy_files: Vec<String>,
+    ) {
+        self.emit(
+            seq,
+            SessionEventKind::PermissionRequested {
+                request_id: format!("request-{seq}"),
+                tool_call_id: tool_call_id.map(str::to_owned),
+                title: "Run cargo test".into(),
+                policy_files,
+                options: [
+                    ("once", "Allow once", "allow_once"),
+                    ("reject", "Deny", "reject_once"),
+                ]
+                .into_iter()
+                .map(|(id, name, kind)| PermissionOptionDto {
+                    option_id: id.into(),
+                    name: name.into(),
+                    kind: kind.into(),
+                })
+                .collect(),
+            },
+        );
+    }
+}
+
+#[gpui::test]
+async fn live_permission_can_be_answered_from_the_timeline(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission(1);
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-answered-1");
+    assert!(fixture.view.debug_bounds("session-allow-1").is_none());
+    let current = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: fixture.session_id,
+        })
+        .await
+        .unwrap()
+        .session;
+    assert_eq!(current.state, SessionStateKind::Running);
+}
+
+#[gpui::test]
+async fn allowed_permission_title_shows_tool_progress_and_result(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-answered-1");
+    fixture.wait("session-permission-title-1-Allowed");
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "in_progress",
+                "title": "Running tests…",
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Running tests…");
+    fixture.emit(
+        3,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "completed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "1 passed"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Allowed · 1 passed");
+}
+
+#[gpui::test]
+async fn every_permission_for_one_tool_call_receives_tool_updates(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.permission_for_tool(2, Some("tool-1"));
+    fixture.click("session-allow-1");
+    fixture.click("session-allow-2");
+    fixture.wait("session-permission-answered-1");
+    fixture.wait("session-permission-answered-2");
+    fixture.wait("session-permission-title-1-Allowed");
+    fixture.wait("session-permission-title-2-Allowed");
+    fixture.emit(
+        3,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "in_progress",
+                "title": "Running tests…",
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Running tests…");
+    fixture.wait("session-permission-title-2-Running tests…");
+    fixture.emit(
+        4,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "completed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "1 passed"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Allowed · 1 passed");
+    fixture.wait("session-permission-title-2-Allowed · 1 passed");
+}
+
+#[gpui::test]
+async fn failed_allowed_permission_title_says_it_failed(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-answered-1");
+    fixture.wait("session-permission-title-1-Allowed");
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "failed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "test failed: exit 1"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Allowed · failed: test failed: exit 1");
+}
+
+#[gpui::test]
+async fn history_joins_the_live_timeline_and_renders_acp_updates(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    for (seq, event) in [
+        (
+            1,
+            SessionEventKind::PromptSubmitted {
+                text: "Review this patch".into(),
+            },
+        ),
+        (
+            2,
+            SessionEventKind::AgentMessageChunk {
+                text: "I will ".into(),
+            },
+        ),
+    ] {
+        fixture.client.record_session_event(SessionEventEnvelope {
+            session_id: fixture.session_id.clone(),
+            seq,
+            timestamp_ms: 0,
+            event,
+        });
+    }
+    fixture.open_session();
+    fixture.emit(
+        3,
+        SessionEventKind::AgentMessageChunk {
+            text: "review it.".into(),
+        },
+    );
+    fixture.emit(
+        3,
+        SessionEventKind::AgentMessageChunk {
+            text: "duplicate".into(),
+        },
+    );
+    fixture.wait("session-user-1");
+    fixture.wait("session-agent-2");
+    assert!(fixture.view.debug_bounds("session-agent-3").is_none());
+    fixture.emit(
+        4,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "plan",
+                "entries": [{"content": "Review changes", "status": "in_progress"}],
+            }),
+        },
+    );
+    fixture.emit(
+        5,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "edit", "title": "Edit test.txt",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "Updated fixture"}},
+                    {"type": "diff", "path": "test.txt", "oldText": "old\n", "newText": "new\n"}
+                ],
+            }),
+        },
+    );
+    fixture.emit(
+        6,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "delegate", "title": "Review helper",
+                "kind": "other", "_meta": {"subagent": true}, "status": "in_progress",
+            }),
+        },
+    );
+    fixture.emit(
+        7,
+        SessionEventKind::StateChanged {
+            state: SessionStateKind::Running,
+            reason: None,
+            error: None,
+        },
+    );
+    fixture.wait("session-plan-4");
+    fixture.click("session-tool-5");
+    fixture.wait("session-tool-output-5");
+    fixture.wait("session-diff-5");
+    fixture.click("session-deck-6");
+    fixture.wait("session-sub-agent-6");
+    fixture.wait("session-thinking");
+    fixture.emit(
+        8,
+        SessionEventKind::StateChanged {
+            state: SessionStateKind::Idle,
+            reason: None,
+            error: None,
+        },
+    );
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds("session-thinking").is_none());
+}
+
+#[gpui::test]
+async fn composer_sends_a_multiline_message_and_cancels_the_turn(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.click("session-composer");
+    fixture.view.simulate_input("first");
+    fixture.view.simulate_keystrokes("shift-enter");
+    assert!(fixture.view.debug_bounds("session-cancel").is_none());
+    fixture.view.simulate_input("second");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.wait("session-user-1");
+    let history = fixture
+        .client
+        .session_subscribe(zaino_protocol::SessionSubscribeParams {
+            session_id: fixture.session_id.clone(),
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        history.events[0].event,
+        SessionEventKind::PromptSubmitted {
+            text: "first\nsecond".into(),
+        }
+    );
+    fixture.click("session-cancel");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        if fixture.view.debug_bounds("session-cancel").is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Turn did not stop");
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+    let reply = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: fixture.session_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply.session.state, SessionStateKind::Idle);
+}
+
+#[gpui::test]
+async fn island_collapses_on_navigation_and_hides_when_session_is_open(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    fixture.permission(1);
+    fixture.click("session-island");
+    fixture.wait("session-island-expanded");
+    fixture.click("nav-lineups");
+    fixture.wait("session-island");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-island-expanded")
+            .is_none()
+    );
+    fixture.open_session();
+    fixture.wait("session-deny-1");
+    assert!(fixture.view.debug_bounds("session-island").is_none());
+    fixture.click("close-tab-0");
+    fixture.click("session-island");
+    fixture.click("session-island-deny");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        if fixture.view.debug_bounds("session-island").is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Island did not clear");
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+    let reply = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: fixture.session_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply.session.state, SessionStateKind::Running);
+}
+
+#[gpui::test]
+async fn composer_switches_live_advertised_model_and_mode(app: &mut TestAppContext) {
+    use zaino_protocol::{SessionSelection, SessionSelectionOption};
+
+    fn choices(current: &str, other: &str) -> SessionSelection {
+        SessionSelection {
+            current_id: current.into(),
+            available: [current, other]
+                .into_iter()
+                .map(|id| SessionSelectionOption {
+                    id: id.into(),
+                    name: id.into(),
+                    description: None,
+                })
+                .collect(),
+        }
+    }
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    assert!(fixture.view.debug_bounds("session-select-Model").is_none());
+    assert!(fixture.view.debug_bounds("session-select-Mode").is_none());
+    let event = SessionEventKind::ModelModeChanged {
+        model: Some(choices("fast", "balanced")),
+        mode: Some(choices("plan", "build")),
+    };
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: event.clone(),
+    });
+    fixture.emit(1, event);
+    fixture.click("session-select-Model");
+    fixture.click("session-option-Model-balanced");
+    fixture.wait("session-current-Model-balanced");
+    fixture.click("session-select-Mode");
+    fixture.click("session-option-Mode-build");
+    fixture.wait("session-current-Mode-build");
+    let current = fixture
+        .client
+        .session_get(SessionGetParams {
+            session_id: fixture.session_id,
+        })
+        .await
+        .unwrap()
+        .session;
+    assert_eq!(current.model.unwrap().current_id, "balanced");
+    assert_eq!(current.mode.unwrap().current_id, "build");
+}
+
+#[gpui::test]
+async fn archiving_closes_the_session_tab_and_preserves_history(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: SessionEventKind::PromptSubmitted {
+            text: "Keep this message".into(),
+        },
+    });
+    fixture.open_session();
+    fixture.wait("session-user-1");
+    fixture.click("session-archive");
+    fixture.wait("workspace-no-tabs");
+    assert!(fixture.view.debug_bounds("tab-label-0").is_none());
+    let history = fixture
+        .client
+        .session_subscribe(zaino_protocol::SessionSubscribeParams {
+            session_id: fixture.session_id,
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    assert!(history.session.archived);
+    assert_eq!(history.events.len(), 1);
+}
+
+#[gpui::test]
+async fn long_session_recovers_missed_events_without_moving_the_scrolled_view(
+    app: &mut TestAppContext,
+) {
+    let executor = app.executor();
+    let mut fixture = Fixture::new(app).await.unwrap();
+    for seq in 1..=1200 {
+        fixture.client.record_session_event(SessionEventEnvelope {
+            session_id: fixture.session_id.clone(),
+            seq,
+            timestamp_ms: 0,
+            event: SessionEventKind::PromptSubmitted {
+                text: format!("Message {seq}"),
+            },
+        });
+    }
+    fixture.open_session();
+    fixture.wait("session-user-1200");
+    let viewport = fixture.wait("session-timeline");
+    let before_scroll = fixture.wait("session-user-1190");
+    assert!(fixture.view.debug_bounds("session-user-1").is_none());
+    let scroll = |delta| gpui::ScrollEvent {
+        position: viewport.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(delta))),
+        ..Default::default()
+    };
+    fixture.view.simulate_event(scroll(240.0));
+    let scrolled = fixture.wait("session-user-1190");
+    assert!(scrolled.origin.y > before_scroll.origin.y);
+
+    // The Daemon has a new event but the broadcast did not reach this Client.
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1201,
+        timestamp_ms: 0,
+        event: SessionEventKind::PromptSubmitted {
+            text: "Recovered message".into(),
+        },
+    });
+    executor.advance_clock(Duration::from_secs(3));
+    fixture.view.run_until_parked();
+    fixture
+        .runtime
+        .block_on(async { tokio::task::yield_now().await });
+    fixture.view.run_until_parked();
+    assert_eq!(
+        fixture.wait("session-user-1190").origin.y,
+        scrolled.origin.y
+    );
+
+    fixture.view.simulate_event(scroll(-500.0));
+    fixture.wait("session-user-1201");
+}
+
+#[gpui::test]
+async fn reduce_motion_expands_the_island_immediately_in_an_active_window(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.view.update(|window, _| window.activate_window());
+    fixture.view.run_until_parked();
+    assert!(fixture.view.update(|window, _| window.is_window_active()));
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    fixture.permission(1);
+    let compact = fixture.wait("session-island");
+    assert_eq!(compact.size.width, px(262.0));
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.click("session-island");
+    fixture.wait("session-island-expanded");
+    assert!(fixture.view.update(|_, cx| cx.reduce_motion()));
+    let expanded = fixture.wait("session-island");
+    assert_eq!(expanded.size.width, px(392.0));
+}
+
+#[gpui::test]
+async fn permission_is_no_longer_actionable_when_the_harness_exits(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait(format!("session-{}", fixture.session_id).leak());
+    fixture.permission(1);
+    fixture.wait("session-island");
+    fixture.emit(
+        2,
+        SessionEventKind::StateChanged {
+            state: SessionStateKind::Error,
+            reason: Some("agent_exited".into()),
+            error: Some("Harness exited".into()),
+        },
+    );
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds("session-island").is_none());
+    fixture.open_session();
+    fixture.wait("session-permission-expired-1");
+    assert!(fixture.view.debug_bounds("session-allow-1").is_none());
+}
+
+#[gpui::test]
+async fn notification_lag_replays_the_open_timeline(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: SessionEventKind::PromptSubmitted {
+            text: "First prompt".into(),
+        },
+    });
+    fixture.open_session();
+    fixture.wait("session-user-1");
+
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 2,
+        timestamp_ms: 0,
+        event: SessionEventKind::AgentMessageChunk {
+            text: "Missed reply".into(),
+        },
+    });
+    // Overflow the mock's 32-entry broadcast without yielding to GPUI.
+    for _ in 0..64 {
+        fixture
+            .client
+            .emit_notification(crate::daemon_client::DaemonNotification::UsageChanged);
+    }
+    fixture.wait("session-agent-2");
+}
+
+#[gpui::test]
+async fn permission_card_shows_applied_policy_files_when_present(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_with_policies(1, None, vec!["review.toml".into()]);
+    fixture.wait("session-permission-policy-1");
+}
+
+#[gpui::test]
+async fn permission_card_hides_policy_label_when_none_applied(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission(1);
+    fixture.wait("session-allow-1");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-policy-1")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn composer_keeps_the_draft_but_hides_paths_offline(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture
+        .client
+        .set_workspace_paths(vec!["src/lib.rs".into()]);
+    fixture.open_session();
+    fixture.click("session-composer");
+    let empty_height = fixture.wait("session-composer").size.height;
+    fixture.view.simulate_input("first");
+    fixture.view.simulate_keystrokes("shift-enter shift-enter");
+    fixture.view.simulate_input("read @lib");
+    fixture.wait("completion-src/lib.rs");
+    let draft_height = fixture.wait("session-composer").size.height;
+    assert!(draft_height > empty_height);
+    fixture
+        .client
+        .emit_notification(crate::daemon_client::DaemonNotification::ConnectionClosed {
+            reason: "offline".into(),
+        });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        if fixture.view.debug_bounds("completion-src/lib.rs").is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "paths still visible");
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+    assert_eq!(fixture.wait("session-composer").size.height, draft_height);
+}
+
+#[gpui::test]
+async fn composer_accepts_a_workspace_path(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture
+        .client
+        .set_workspace_paths(vec!["src/lib.rs".into()]);
+    fixture.open_session();
+    fixture.click("session-composer");
+    fixture.view.simulate_input("read @lib");
+    fixture.wait("completion-src/lib.rs");
+    fixture.click("completion-src/lib.rs");
+    fixture.click("session-send");
+    fixture.wait("session-user-1");
+    let history = fixture
+        .client
+        .session_subscribe(zaino_protocol::SessionSubscribeParams {
+            session_id: fixture.session_id.clone(),
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        history.events[0].event,
+        SessionEventKind::PromptSubmitted {
+            text: "read src/lib.rs".into()
+        }
+    );
+}
+
+#[gpui::test]
+async fn composer_replaces_harness_commands_on_update_and_clears_on_session_change(
+    app: &mut TestAppContext,
+) {
+    let executor = app.executor();
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "compact", "description": "Compact context" },
+                    { "name": "review", "description": "Review diff" }
+                ]
+            }),
+        },
+    );
+    fixture.click("session-composer");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/compact");
+    fixture.wait("completion-/review");
+
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "plan", "description": "Plan work" }
+                ]
+            }),
+        },
+    );
+    fixture.view.simulate_keystrokes("backspace");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/plan");
+    assert!(fixture.view.debug_bounds("completion-/compact").is_none());
+    assert!(fixture.view.debug_bounds("completion-/review").is_none());
+
+    let second = fixture
+        .client
+        .session_create(zaino_protocol::SessionCreateParams {
+            workspace_id: "ws-1".into(),
+            harness: PRIMARY.as_str().into(),
+            model: None,
+            role: None,
+            title: Some("Second".into()),
+        })
+        .await
+        .unwrap()
+        .session;
+    executor.advance_clock(Duration::from_secs(3));
+    fixture.wait(format!("session-{}", second.id).leak());
+    fixture.click(format!("session-{}", second.id).leak());
+    fixture.click("session-composer");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/clear");
+    assert!(fixture.view.debug_bounds("completion-/plan").is_none());
+}
+
+#[gpui::test]
+async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "clear", "description": "Harness clear" },
+                    { "name": "compact", "description": "Compact context" }
+                ]
+            }),
+        },
+    );
+    fixture.click("session-composer");
+    fixture.view.simulate_input("/cl");
+    fixture.wait("completion-/clear");
+    fixture.wait(format!("completion-source-/clear-{}", PRIMARY.display_name()).leak());
+    fixture.wait("completion-/zaino:clear");
+    fixture.wait("completion-source-/zaino:clear-Zaino");
+    assert!(fixture.view.debug_bounds("completion-/compact").is_none());
+    assert!(fixture.view.debug_bounds("completion-/help").is_none());
+
+    fixture.click("completion-/zaino:clear");
+    fixture.view.run_until_parked();
+    assert!(
+        fixture
+            .view
+            .debug_bounds("completion-/zaino:clear")
+            .is_none()
+    );
+    fixture.click("session-send");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        let history = fixture
+            .client
+            .session_subscribe(zaino_protocol::SessionSubscribeParams {
+                session_id: fixture.session_id.clone(),
+                after_seq: None,
+            })
+            .await
+            .unwrap();
+        if let Some(first) = history.events.first() {
+            assert_eq!(
+                first.event,
+                SessionEventKind::PromptSubmitted {
+                    text: "/zaino:clear".into()
+                }
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "prompt was not submitted");
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+}
+
+#[gpui::test]
+async fn composer_shows_only_zaino_commands_when_disconnected(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "compact", "description": "Compact context" },
+                    { "name": "clear", "description": "Harness clear" }
+                ]
+            }),
+        },
+    );
+    fixture.click("session-composer");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/compact");
+    fixture.wait("completion-/zaino:clear");
+
+    fixture
+        .client
+        .emit_notification(crate::daemon_client::DaemonNotification::ConnectionClosed {
+            reason: "offline".into(),
+        });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        if fixture.view.debug_bounds("completion-/compact").is_none()
+            && fixture.view.debug_bounds("session-send").is_none()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still connected or showing Harness commands"
+        );
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+
+    fixture.view.simulate_keystrokes("backspace");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/clear");
+    fixture.wait("completion-source-/clear-Zaino");
+    assert!(fixture.view.debug_bounds("completion-/compact").is_none());
+    assert!(
+        fixture
+            .view
+            .debug_bounds("completion-/zaino:clear")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn session_view_and_permission_card_show_notice_when_policy_rules_unenforced(
+    app: &mut TestAppContext,
+) {
+    let runtime = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
+    let (client, session_id) = seeded_session().await.unwrap();
+    client.set_session_policy_rules_unenforced(&session_id, true);
+    let init = client.initialize().await.unwrap();
+    let (_, view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+    });
+    let mut fixture = Fixture {
+        runtime,
+        client,
+        view,
+        session_id,
+    };
+    fixture.open_session();
+    fixture.wait("session-policy-rules-notice");
+    fixture.permission(1);
+    fixture.wait("session-permission-policy-notice-1");
+}
+
+#[gpui::test]
+async fn session_view_and_permission_card_hide_notice_when_policy_rules_enforced(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission(1);
+    fixture.wait("session-allow-1");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-policy-rules-notice")
+            .is_none()
+    );
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-policy-notice-1")
+            .is_none()
+    );
+}

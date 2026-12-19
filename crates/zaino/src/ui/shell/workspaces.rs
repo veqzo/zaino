@@ -1,0 +1,957 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, Context, Div, FocusHandle, InteractiveElement as _, IntoElement as _, KeyDownEvent,
+    MouseButton, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px, svg,
+};
+use zaino_protocol::{
+    SessionSelection, SessionSetModeParams, SessionSetModelParams, SessionStateKind,
+};
+
+use super::ZainoShell;
+use crate::daemon_client::DaemonClient;
+use crate::model::NavRoute;
+use crate::model::workspaces::{Tab, TabLayout, WorkspaceSnapshot, Workspaces};
+use crate::motion::Tween;
+use crate::theme::{colors, layout};
+use crate::ui::KeyboardControl as _;
+use crate::ui::sync_row::sync_tooltip;
+
+mod diff;
+mod new_session;
+mod session;
+
+const TAB_WIDTH: f32 = 160.0;
+const TAB_INSET: f32 = 16.0;
+const WORKSPACE_REFRESH: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub(super) struct WorkspaceShell {
+    pub(super) model: Workspaces,
+    new_session: new_session::Draft,
+    drawer: diff::Drawer,
+    collapsed: BTreeSet<String>,
+    tab_scroll: ScrollHandle,
+    scroll_target: Option<(String, usize)>,
+    underline: Option<Tween>,
+    underline_position: Option<Tween>,
+    pub(super) path: Option<PathBuf>,
+    loaded: bool,
+    pub(super) watch: Option<gpui::Task<()>>,
+    pub(super) save: Option<tokio::task::JoinHandle<()>>,
+    selection_menu: Option<(String, SelectionControl)>,
+    pub(super) session_focus: BTreeMap<String, FocusHandle>,
+    sessions: session::Sessions,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionControl {
+    Model,
+    Mode,
+}
+
+impl SelectionControl {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Model => "Model",
+            Self::Mode => "Mode",
+        }
+    }
+}
+
+impl ZainoShell {
+    pub(super) fn watch_workspaces(
+        &mut self,
+        client: Arc<dyn DaemonClient>,
+        cx: &mut Context<Self>,
+    ) {
+        let daemon = self.daemon.clone();
+        let path = self.workspace_shell.path.clone();
+        let load = !self.workspace_shell.loaded;
+        let runtime = self.tokio_rt.clone();
+        let executor = cx.background_executor().clone();
+        self.workspace_shell.watch = Some(cx.spawn(async move |this, cx| {
+            if load {
+                let restored = match path {
+                    Some(path) => runtime.spawn_blocking(move || TabLayout::load(&path)).await,
+                    None => Ok(Ok(TabLayout::default())),
+                };
+                if this
+                    .update(cx, |shell, _| {
+                        let workspace = &mut shell.workspace_shell;
+                        match restored {
+                            Ok(Ok(layout)) => workspace.model = Workspaces::with_layout(layout),
+                            Ok(Err(err)) => {
+                                tracing::warn!(%err, "could not restore Workspace tabs");
+                                workspace.path = None;
+                            }
+                            Err(err) => tracing::warn!(%err, "Workspace tab reader stopped"),
+                        }
+                        workspace.loaded = true;
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+
+            // List RPCs are authoritative for new and archived Sessions even when no
+            // Client subscribed to that Session's stream.
+            loop {
+                let daemon = daemon.clone();
+                let client = client.clone();
+                let result = runtime
+                    .spawn(async move { WorkspaceSnapshot::fetch(client.as_ref(), &daemon).await })
+                    .await;
+                let update = this.update(cx, |shell, cx| match result {
+                    Ok(Ok(snapshot)) => {
+                        let previous = shell.workspace_shell.model.layout.clone();
+                        if shell.workspace_shell.model.apply(snapshot) {
+                            let ids: BTreeSet<String> = shell
+                                .workspace_shell
+                                .model
+                                .workspaces()
+                                .iter()
+                                .flat_map(|ws| {
+                                    shell
+                                        .workspace_shell
+                                        .model
+                                        .sessions_in(&ws.id)
+                                        .map(|session| session.id.clone())
+                                })
+                                .collect();
+                            shell
+                                .workspace_shell
+                                .session_focus
+                                .retain(|id, _| ids.contains(id));
+                            for id in ids {
+                                shell
+                                    .workspace_shell
+                                    .session_focus
+                                    .entry(id)
+                                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                            }
+                            if previous != shell.workspace_shell.model.layout {
+                                shell.save_workspace_tabs();
+                            }
+                            cx.notify();
+                        }
+                        shell.watch_selected_session(cx);
+                    }
+                    Ok(Err(err)) => tracing::warn!(%err, "could not list Workspaces and Sessions"),
+                    Err(err) => tracing::warn!(%err, "Workspace refresh worker stopped"),
+                });
+                if update.is_err() {
+                    break;
+                }
+                executor.timer(WORKSPACE_REFRESH).await;
+            }
+        }));
+    }
+
+    fn save_workspace_tabs(&mut self) {
+        let workspace = &mut self.workspace_shell;
+        let Some(path) = workspace.path.clone() else {
+            return;
+        };
+        let layout = workspace.model.layout.clone();
+        let previous = workspace.save.take();
+        workspace.save = Some(self.tokio_rt.spawn(async move {
+            if let Some(previous) = previous
+                && let Err(err) = previous.await
+            {
+                tracing::warn!(%err, "Workspace tab writer stopped");
+            }
+            match tokio::task::spawn_blocking(move || layout.save(&path)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!(%err, "could not save Workspace tabs"),
+                Err(err) => tracing::warn!(%err, "Workspace tab writer stopped"),
+            }
+        }));
+    }
+
+    pub(super) fn change_workspace_tabs(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Workspaces) -> bool,
+    ) {
+        let previous = self.workspace_shell.model.layout.clone();
+        if change(&mut self.workspace_shell.model) {
+            self.state.navigate(NavRoute::Workspace);
+            self.watch_selected_session(cx);
+            if previous != self.workspace_shell.model.layout {
+                self.save_workspace_tabs();
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn open_new_session_tab(&mut self, cx: &mut Context<Self>) {
+        if self.connection.is_connected() {
+            self.change_workspace_tabs(cx, |model| model.open(Tab::NewSession));
+            self.update_lineups(None, cx);
+        }
+    }
+
+    pub(super) fn render_workspace_rows(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (Option<AnyElement>, Div) {
+        let model = &self.workspace_shell.model;
+        let content = div().flex_1().min_h(px(0.0)).flex().flex_col();
+        if !self.connection.is_connected() {
+            return (None, content);
+        }
+
+        let new_session = model.current().map(|_| {
+            div()
+                .id("new-session-tab")
+                .debug_selector(|| "new-session-tab".into())
+                .h(px(32.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .rounded(px(layout::ROW_RADIUS))
+                .cursor_pointer()
+                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .on_click(cx.listener(|shell, _, _, cx| shell.open_new_session_tab(cx)))
+                .keyboard_control()
+                .child("New session")
+                .into_any_element()
+        });
+
+        let mut tree = div()
+            .id("workspace-tree")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll();
+        for workspace in model.workspaces() {
+            let id = workspace.id.clone();
+            let collapsed = self.workspace_shell.collapsed.contains(&id);
+            let current = model.current() == Some(id.as_str());
+            let identity = workspace_color(&id);
+            let mut group = div().mb(px(8.0));
+            let header = div()
+                .id(gpui::SharedString::from(format!("workspace-{id}")))
+                .keyboard_control()
+                .h(px(36.0))
+                .px(px(6.0))
+                .flex()
+                .gap(px(7.0))
+                .items_center()
+                .rounded(px(layout::ROW_RADIUS))
+                .cursor_pointer()
+                .bg(if current {
+                    colors::WORKSPACE_CURRENT
+                } else {
+                    colors::TRANSPARENT
+                }
+                .to_hsla())
+                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    if !shell.workspace_shell.collapsed.remove(&id) && current {
+                        shell.workspace_shell.collapsed.insert(id.clone());
+                    }
+                    shell.change_workspace_tabs(cx, |model| model.select_workspace(&id));
+                }))
+                .child(
+                    div()
+                        .size(px(22.0))
+                        .rounded(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .bg(gpui::Hsla {
+                            a: 0.15,
+                            ..identity
+                        })
+                        .text_color(identity)
+                        .child(
+                            workspace
+                                .name
+                                .chars()
+                                .next()
+                                .map_or_else(String::new, |ch| ch.to_uppercase().collect()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(workspace.name.clone()),
+                        )
+                        .children(workspace.branch.as_ref().map(|branch| {
+                            div()
+                                .truncate()
+                                .text_size(px(10.0))
+                                .font_family(self.fonts.mono.clone())
+                                .text_color(colors::TEXT_3.to_hsla())
+                                .child(branch.clone())
+                        })),
+                )
+                .children(collapsed.then(|| {
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(colors::TEXT_3.to_hsla())
+                        .child(model.sessions_in(&workspace.id).count().to_string())
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(colors::TEXT_3.to_hsla())
+                        .child(if collapsed { "▸" } else { "▾" }),
+                );
+            group = group.child(header);
+            if !collapsed {
+                let mut sessions = div()
+                    .ml(px(18.0))
+                    .pl(px(7.0))
+                    .border_l_1()
+                    .border_color(colors::TREE_LINE.to_hsla());
+                for session in model.sessions_in(&workspace.id) {
+                    let id = session.id.clone();
+                    let click_id = id.clone();
+                    let middle_id = id.clone();
+                    let right_id = id.clone();
+                    let key_id = id.clone();
+                    let selected = self.state.route == NavRoute::Workspace
+                        && model.active().and_then(Tab::session_id) == Some(id.as_str());
+                    let menu_open = self.context_menu.target() == Some(id.as_str());
+                    let (dot, tag) = session_status(session.state);
+                    let mut row = div()
+                        .id(gpui::SharedString::from(format!("session-{id}")))
+                        .debug_selector(|| format!("session-{id}"))
+                        .keyboard_control();
+                    if let Some(focus) = self.workspace_shell.session_focus.get(&id) {
+                        row = row.track_focus(focus);
+                    }
+                    sessions = sessions.child(
+                        row.h(px(28.0))
+                            .px(px(5.0))
+                            .flex()
+                            .gap(px(6.0))
+                            .items_center()
+                            .rounded(px(layout::ROW_RADIUS))
+                            .cursor_pointer()
+                            .bg(if menu_open {
+                                colors::BG_HOVER
+                            } else if selected {
+                                colors::BG_SELECTED
+                            } else {
+                                colors::TRANSPARENT
+                            }
+                            .to_hsla())
+                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                            .on_click(cx.listener(move |shell, event: &gpui::ClickEvent, _, cx| {
+                                let modifiers = event.modifiers();
+                                let in_new_tab = if cfg!(target_os = "macos") {
+                                    modifiers.platform
+                                } else {
+                                    modifiers.control
+                                };
+                                shell.change_workspace_tabs(cx, |model| {
+                                    model.open_session(&click_id, in_new_tab)
+                                });
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |shell, _, _, cx| {
+                                    shell.change_workspace_tabs(cx, |model| {
+                                        model.open_session(&middle_id, true)
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(
+                                    move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                                        shell.open_context_menu(
+                                            &right_id,
+                                            Some(event.position),
+                                            window,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    },
+                                ),
+                            )
+                            .on_key_down(cx.listener(
+                                move |shell, event: &KeyDownEvent, window, cx| {
+                                    let modifiers = event.keystroke.modifiers;
+                                    let shift_f10 = event.keystroke.key == "f10"
+                                        && modifiers.shift
+                                        && !modifiers.control
+                                        && !modifiers.platform
+                                        && !modifiers.alt;
+                                    let menu_key = event.keystroke.key == "menu"
+                                        && !modifiers.shift
+                                        && !modifiers.control
+                                        && !modifiers.platform
+                                        && !modifiers.alt;
+                                    if shift_f10 || menu_key {
+                                        shell.open_context_menu(&key_id, None, window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(dot.to_hsla()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(colors::TEXT_2.to_hsla())
+                                    .child(session_title(session)),
+                            )
+                            .children(tag.map(|tag| {
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(colors::TEXT_3.to_hsla())
+                                    .child(tag)
+                            })),
+                    );
+                }
+                group = group.child(sessions);
+            }
+            tree = tree.child(group);
+        }
+        (
+            new_session,
+            content
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(6.0))
+                        .mt(px(6.0))
+                        .border_t_1()
+                        .border_color(colors::BORDER_FAINT.to_hsla())
+                        .text_size(px(10.0))
+                        .text_color(colors::TEXT_MUTED.to_hsla())
+                        .child("WORKSPACES"),
+                )
+                .child(tree),
+        )
+    }
+
+    pub(super) fn render_tabs(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        now: Instant,
+    ) -> Div {
+        let workspace = &mut self.workspace_shell;
+        let model = &workspace.model;
+        let remembered = model.active();
+        let active = remembered.filter(|_| self.state.route == NavRoute::Workspace);
+        let underline = workspace.underline.get_or_insert_with(|| {
+            Tween::settled(0.0, Duration::from_millis(120), self.state.reduce_motion)
+        });
+        underline.set_reduce_motion(self.state.reduce_motion);
+        underline.retarget_at(f32::from(active.is_some()), now);
+        let opacity = underline.value_at(now);
+        if underline.active_at(now) {
+            window.request_animation_frame();
+        }
+        let target = active.and_then(|tab| {
+            let idx = model.tabs().iter().position(|item| item == tab)?;
+            Some((model.current()?.to_owned(), idx))
+        });
+        let remembered_left = remembered.map_or(0.0, |tab| {
+            model
+                .tabs()
+                .iter()
+                .take_while(|item| *item != tab)
+                .fold(0.0, |left, _| left + TAB_WIDTH)
+        });
+        let workspace_changed = target.as_ref().is_some_and(|(id, _)| {
+            workspace
+                .scroll_target
+                .as_ref()
+                .is_none_or(|(previous, _)| id != previous)
+        });
+        if workspace_changed {
+            workspace.underline_position = None;
+        }
+        let position = workspace.underline_position.get_or_insert_with(|| {
+            Tween::settled(
+                remembered_left,
+                Duration::from_millis(200),
+                self.state.reduce_motion,
+            )
+        });
+        position.set_reduce_motion(self.state.reduce_motion);
+        position.retarget_at(remembered_left, now);
+        let underline_left = TAB_INSET + position.value_at(now) - remembered_left;
+        if opacity > 0.0 && position.active_at(now) {
+            window.request_animation_frame();
+        }
+        if target != workspace.scroll_target {
+            if let Some((_, idx)) = &target {
+                workspace.tab_scroll.scroll_to_item(*idx);
+            }
+            workspace.scroll_target = target;
+        }
+
+        let mut strip = div()
+            .id("workspace-tabs")
+            .h(px(46.0))
+            .flex_shrink_0()
+            .flex()
+            .overflow_x_scroll()
+            .track_scroll(&workspace.tab_scroll)
+            .border_b_1()
+            .border_color(colors::BORDER_FAINT.to_hsla());
+        for (index, tab) in model.tabs().iter().enumerate() {
+            let is_active = Some(tab) == active;
+            let focus_tab = tab.clone();
+            let close_tab = tab.clone();
+            let session = tab.session_id().and_then(|id| model.session(id));
+            let foreign = session.and_then(|session| {
+                (Some(session.workspace_id.as_str()) != model.current())
+                    .then(|| model.workspace(&session.workspace_id))
+                    .flatten()
+            });
+            let title = match tab {
+                Tab::Session(_) => {
+                    session.map_or_else(|| "Session".into(), |session| session_title(session))
+                }
+                Tab::Diff { path, .. } => {
+                    path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
+                }
+                Tab::NewSession => "New session".into(),
+            };
+            let mut label = div()
+                .id(("tab-label", index))
+                .debug_selector(|| format!("tab-label-{index}"))
+                .keyboard_control()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.change_workspace_tabs(cx, |model| model.open(focus_tab.clone()));
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .children(matches!(tab, Tab::Diff { .. }).then(|| {
+                            svg()
+                                .path("icons/file-diff.svg")
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                        }))
+                        .child(div().min_w(px(0.0)).truncate().child(title)),
+                )
+                .children(foreign.map(|ws| {
+                    div()
+                        .truncate()
+                        .text_size(px(10.0))
+                        .line_height(px(13.0))
+                        .font_family(self.fonts.mono.clone())
+                        .text_color(workspace_color(&ws.id))
+                        .child(ws.name.clone())
+                }));
+            if let Tab::Diff { path, .. } = tab {
+                label = label
+                    .font_family(self.fonts.mono.clone())
+                    .text_size(px(12.0))
+                    .tooltip(sync_tooltip(path.clone().into()));
+            }
+            strip = strip.child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .w(px(TAB_WIDTH))
+                    .flex_shrink_0()
+                    .px(px(TAB_INSET))
+                    .text_size(px(13.0))
+                    .text_color(
+                        if is_active {
+                            colors::TEXT
+                        } else {
+                            colors::TEXT_3
+                        }
+                        .to_hsla(),
+                    )
+                    .child(label)
+                    .child(
+                        div()
+                            .id(("close-tab", index))
+                            .debug_selector(|| format!("close-tab-{index}"))
+                            .keyboard_control()
+                            .cursor_pointer()
+                            .px(px(2.0))
+                            .hover(|style| style.text_color(colors::TEXT.to_hsla()))
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                if shell.workspace_shell.model.close(&close_tab) {
+                                    shell.watch_selected_session(cx);
+                                    shell.save_workspace_tabs();
+                                    cx.notify();
+                                }
+                            }))
+                            .child("×"),
+                    )
+                    .children((Some(tab) == remembered && opacity > 0.0).then(|| {
+                        div()
+                            .absolute()
+                            .bottom(px(0.0))
+                            .left(px(underline_left))
+                            .w(px(128.0))
+                            .opacity(opacity)
+                            .h(px(2.0))
+                            .bg(colors::TEXT.to_hsla())
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .items_center()
+            .child(strip.flex_1().min_w_0())
+            .children(self.panel_button(cx))
+    }
+
+    fn switch_selection(
+        &mut self,
+        session_id: String,
+        control: SelectionControl,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.workspace_shell.selection_menu = None;
+        cx.notify();
+        let request = self.tokio_rt.spawn(async move {
+            match control {
+                SelectionControl::Model => client
+                    .session_set_model(SessionSetModelParams {
+                        session_id,
+                        model_id: id,
+                    })
+                    .await
+                    .map(|reply| reply.session),
+                SelectionControl::Mode => client
+                    .session_set_mode(SessionSetModeParams {
+                        session_id,
+                        mode_id: id,
+                    })
+                    .await
+                    .map(|reply| reply.session),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            drop(this.update(cx, |shell, cx| {
+                match result {
+                    Ok(Ok(session)) => shell.workspace_shell.model.refresh_session(session),
+                    Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
+                    Err(err) => shell.show_toast(err.to_string(), true, cx),
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn render_selection_control(
+        &self,
+        session_id: &str,
+        control: SelectionControl,
+        selection: &SessionSelection,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let menu = (session_id.to_owned(), control);
+        let open = self.workspace_shell.selection_menu.as_ref() == Some(&menu);
+        let label = control.label();
+        let current = selection
+            .available
+            .iter()
+            .find(|option| option.id == selection.current_id)
+            .map_or(selection.current_id.as_str(), |option| option.name.as_str());
+        let current_selector = format!("session-current-{label}-{}", selection.current_id);
+        div()
+            .child(
+                div()
+                    .id(label)
+                    .debug_selector(move || format!("session-select-{label}"))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(layout::ROW_RADIUS))
+                    .bg(colors::BG_HOVER.to_hsla())
+                    .cursor_pointer()
+                    .keyboard_control()
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.workspace_shell.selection_menu = (!open).then(|| menu.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .id("current-choice")
+                            .debug_selector(move || current_selector)
+                            .child(format!("{label} · {current}")),
+                    ),
+            )
+            .children(open.then(|| {
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "session-selection-{label}"
+                    )))
+                    .max_h(px(180.0))
+                    .overflow_y_scroll()
+                    .children(selection.available.iter().map(|option| {
+                        let session_id = session_id.to_owned();
+                        let id = option.id.clone();
+                        let current = option.id == selection.current_id;
+                        let selector = format!("session-option-{label}-{id}");
+                        div()
+                            .id(gpui::SharedString::from(id.clone()))
+                            .debug_selector(move || selector)
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(layout::ROW_RADIUS))
+                            .cursor_pointer()
+                            .keyboard_control()
+                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.switch_selection(session_id.clone(), control, id.clone(), cx);
+                            }))
+                            .child(if current {
+                                format!("✓ {}", option.name)
+                            } else {
+                                option.name.clone()
+                            })
+                    }))
+            }))
+    }
+
+    pub(super) fn render_workspace_content(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.workspace_body(window, cx)),
+            )
+            .children(self.drawer(cx))
+    }
+
+    fn workspace_body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let model = &self.workspace_shell.model;
+        if matches!(model.active(), Some(Tab::Diff { .. })) {
+            return self.render_diff(cx);
+        }
+        if let Some(Tab::Session(id)) = model.active()
+            && let Some(session) = model.session(id)
+        {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(self.render_session_metadata(session, cx))
+                .children(session.policy_rules_unenforced.then(|| {
+                    div()
+                        .debug_selector(|| "session-policy-rules-notice".into())
+                        .w_full()
+                        .max_w(px(660.0))
+                        .px(px(20.0))
+                        .py(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(colors::WARNING.to_hsla())
+                        .child(
+                            "Policy allow, ask, and deny rules are not enforced by this Harness. Only the policy mode and Store hooks apply.",
+                        )
+                }))
+                .child(self.render_session_timeline(
+                    session,
+                    cx,
+                    session::motion_enabled(window, cx),
+                ))
+                .children(session.error.as_ref().map(|error| {
+                    div()
+                        .w_full()
+                        .max_w(px(660.0))
+                        .px(px(20.0))
+                        .pb(px(10.0))
+                        .text_color(colors::DANGER.to_hsla())
+                        .child(error.clone())
+                }))
+                .child(self.render_composer(session, window, cx));
+        }
+        let text = match model.active() {
+            Some(Tab::Session(id)) => model
+                .session(id)
+                .map_or_else(|| "Session".into(), |session| session_title(session)),
+            Some(Tab::Diff { path, .. }) => path.clone(),
+            Some(Tab::NewSession) => return self.render_new_session(window, cx),
+            None => "No open tabs. Pick a session on the left.".into(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_col()
+            .gap(px(12.0))
+            .text_color(colors::TEXT_2.to_hsla())
+            .child(
+                div()
+                    .id("workspace-placeholder")
+                    .debug_selector(|| "workspace-no-tabs".to_owned())
+                    .child(text),
+            )
+    }
+
+    fn render_session_selections(
+        &self,
+        session: &zaino_protocol::SessionDto,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div().flex().gap(px(8.0)).children(
+            [
+                (SelectionControl::Model, &session.model),
+                (SelectionControl::Mode, &session.mode),
+            ]
+            .into_iter()
+            .filter_map(|(control, selection)| {
+                let selection = selection.as_ref().filter(|s| !s.available.is_empty())?;
+                Some(self.render_selection_control(&session.id, control, selection, cx))
+            }),
+        )
+    }
+}
+
+fn workspace_color(id: &str) -> gpui::Hsla {
+    let palette = colors::WORKSPACE_PALETTE;
+    let hash = id.bytes().fold(0usize, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(usize::from(byte))
+    });
+    palette[hash % palette.len()].to_hsla()
+}
+
+fn session_title(session: &zaino_protocol::SessionDto) -> String {
+    session.title.clone().unwrap_or_else(|| session.id.clone())
+}
+
+fn session_status(state: SessionStateKind) -> (crate::theme::ColorToken, Option<&'static str>) {
+    match state {
+        SessionStateKind::NeedsYou => (colors::ACCENT, Some("Allow?")),
+        SessionStateKind::Running => (colors::SUCCESS, Some("now")),
+        SessionStateKind::WaitingForReply => (colors::INFO, Some("Reply")),
+        SessionStateKind::Error => (colors::DANGER, Some("Error")),
+        SessionStateKind::Idle => (colors::IDLE, None),
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    mod palette_and_context_menu;
+    mod session_view;
+    use gpui::{Modifiers, TestAppContext};
+    use tokio::runtime::Builder;
+    use zaino_protocol::{SessionCreateParams, WorkspaceAddParams};
+
+    use super::*;
+    use crate::assets::FontFamilies;
+    use crate::daemon_client::MockDaemonClient;
+
+    #[gpui::test]
+    async fn session_tabs_stay_visible_on_pages_and_return_to_workspace(app: &mut TestAppContext) {
+        let runtime = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
+        let client = Arc::new(MockDaemonClient::new());
+        let workspace = client
+            .workspace_add(WorkspaceAddParams {
+                path: "/work/project".into(),
+                confirmed_common_dir: None,
+            })
+            .await
+            .unwrap()
+            .workspace;
+        let session = client
+            .session_create(SessionCreateParams {
+                workspace_id: workspace.id,
+                title: Some("Review changes".into()),
+                harness: zaino_protocol::HarnessKind::DEFAULT.as_str().to_owned(),
+                role: None,
+                model: None,
+            })
+            .await
+            .unwrap()
+            .session;
+        let init = client.initialize().await.unwrap();
+
+        let (shell, view) = app.add_window_view(|_, cx| {
+            let fonts = FontFamilies {
+                ui: ".SystemUIFont".into(),
+                mono: ".SystemUIFont".into(),
+            };
+            ZainoShell::new_with_client(runtime.clone(), fonts, client, init, cx)
+        });
+        let selector: &'static str = format!("session-{}", session.id).leak();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let row = loop {
+            view.run_until_parked();
+            if let Some(bounds) = view.debug_bounds(selector) {
+                break bounds;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Workspace and Session lists did not render"
+            );
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        };
+        assert!(view.debug_bounds("tab-label-0").is_none());
+        view.simulate_click(row.center(), Modifiers::default());
+        let tab = view.debug_bounds("tab-label-0").expect("Session tab");
+        shell.read_with(view, |shell, _| {
+            assert_eq!(shell.state.route, NavRoute::Workspace);
+        });
+
+        let lineups = view.debug_bounds("nav-lineups").expect("Lineups row");
+        view.simulate_click(lineups.center(), Modifiers::default());
+        shell.read_with(view, |shell, _| {
+            assert_eq!(shell.state.route, NavRoute::Lineups);
+        });
+        assert!(view.debug_bounds("tab-label-0").is_some());
+        assert!(view.debug_bounds("tab-label-1").is_none());
+
+        view.simulate_click(tab.center(), Modifiers::default());
+        shell.read_with(view, |shell, _| {
+            assert_eq!(shell.state.route, NavRoute::Workspace);
+        });
+        let close = view.debug_bounds("close-tab-0").expect("Close button");
+        view.simulate_click(close.center(), Modifiers::default());
+        assert!(view.debug_bounds("tab-label-0").is_none());
+    }
+}

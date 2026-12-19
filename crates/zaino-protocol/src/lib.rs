@@ -2,21 +2,36 @@
 
 mod auth;
 mod bind;
+mod completion;
+mod diff;
 mod harness_kind;
 mod jsonrpc;
+mod lineup;
 mod methods;
+mod rtk;
+mod text;
+mod usage;
+pub use rtk::{
+    METHOD_RTK_INSTALL, METHOD_RTK_STATUS, METHOD_RTK_WIRE, RtkInstallParams, RtkStatus,
+};
 
 use serde::{Deserialize, Serialize};
 
 pub use auth::DaemonAuth;
 pub use bind::{BindAddrError, DEFAULT_DAEMON_PORT, ENV_BIND, resolve_bind_addr};
+pub use completion::*;
+pub use diff::*;
 pub use harness_kind::HarnessKind;
 pub use jsonrpc::{
     DOMAIN_ERROR, INCOMPATIBLE_VERSION, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
     ImportFileErrorData, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, NOT_INITIALIZED, PARSE_ERROR,
-    RequestId, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
-    SyncRemoteUnreachableErrorData,
+    JsonRpcResponse, MAX_FRAME_SIZE_BYTES, METHOD_NOT_FOUND, MatchingWorkspaceRef, NOT_INITIALIZED,
+    PARSE_ERROR, RequestId, SYNC_CONFLICT, SYNC_REMOTE_UNREACHABLE, SyncConflictErrorData,
+    SyncRemoteUnreachableErrorData, WorkspaceAddErrorData,
+};
+pub use lineup::{
+    LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult, METHOD_LINEUP_ACTIVATE,
+    METHOD_LINEUP_LIST, NOTIFY_LINEUP_CHANGED,
 };
 pub use methods::{
     ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams,
@@ -33,24 +48,27 @@ pub use methods::{
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
     METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
-    METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
-    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SESSION_EVENT,
-    NOTIFY_SYNC_STATUS_CHANGED, PACKAGE_UPDATE_MERGE_CONFLICT_KIND, PackageListItemDto,
-    PackageSkillPatchDto, PackageUpdateCheckDto, PackageUpdateConflictData,
-    PackageUpdateOutcomeDto, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
-    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
-    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    PendingApproval, PermissionDecision, PermissionOptionDto, SessionArchiveParams,
-    SessionArchiveResult, SessionCancelParams, SessionCancelResult, SessionCreateParams,
-    SessionCreateResult, SessionDto, SessionEventEnvelope, SessionEventKind, SessionGetParams,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL,
+    METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN,
+    METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_CONFIG_CHANGED,
+    NOTIFY_PACKAGES_CHANGED, NOTIFY_SESSION_EVENT, NOTIFY_SYNC_STATUS_CHANGED,
+    PACKAGE_UPDATE_MERGE_CONFLICT_KIND, PackageListItemDto, PackageSkillPatchDto,
+    PackageUpdateCheckDto, PackageUpdateConflictData, PackageUpdateOutcomeDto, PackagesAddParams,
+    PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
+    PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams,
+    PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, PendingApproval,
+    PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionArchiveResult,
+    SessionCancelParams, SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionDto,
+    SessionEffectiveConfig, SessionEventEnvelope, SessionEventKind, SessionGetParams,
     SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
-    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionStateKind,
-    SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
-    StoreEntrySummary, SuggestedDirectory, SyncRunResult, SyncStatusChangedNotification,
-    SyncStatusResult, TokenEstimateDto, UpstreamStatusDto, WorkspaceAddParams, WorkspaceAddResult,
-    WorkspaceDto, WorkspaceListResult,
+    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionSelection,
+    SessionSelectionOption, SessionSetModeParams, SessionSetModeResult, SessionSetModelParams,
+    SessionSetModelResult, SessionStateKind, SessionSubscribeParams, SessionSubscribeResult,
+    SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SuggestedDirectory, SyncRunResult,
+    SyncStatusChangedNotification, SyncStatusResult, TokenEstimateDto, UpstreamStatusDto,
+    WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
+pub use text::escape_terminal_text;
 
 /// Current integer wire protocol version negotiated during `initialize`.
 pub const PROTOCOL_VERSION: u32 = 3;
@@ -168,3 +186,16 @@ impl Default for ProtocolVersion {
         Self::CURRENT
     }
 }
+
+mod worktree;
+
+pub use usage::{
+    METHOD_USAGE_GET, METHOD_USAGE_REFRESH, NOTIFY_USAGE_CHANGED, UsageGetResult,
+    UsageRefreshParams, UsageSnapshot, UsageStatus, UsageWindowDto,
+};
+pub use worktree::{
+    METHOD_WORKSPACE_ARCHIVE, METHOD_WORKSPACE_CANCEL_OPERATION, METHOD_WORKSPACE_CREATE_WORKTREE,
+    METHOD_WORKSPACE_RUN_SCRIPT, NOTIFY_SCRIPT_OUTPUT, NOTIFY_WORKSPACE_CHANGED, ScriptOutputEvent,
+    ScriptOutputNotification, WorkspaceArchiveParams, WorkspaceChangedNotification,
+    WorkspaceCreateWorktreeParams, WorkspaceOperation, WorkspaceRunScriptParams, WorkspaceScript,
+};

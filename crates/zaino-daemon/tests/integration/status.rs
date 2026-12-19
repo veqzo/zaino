@@ -1113,7 +1113,7 @@ async fn project_mcp_servers_are_not_spawned_without_probe_flag() -> anyhow::Res
     let marker = tmp.path().join("project-mcp-ran");
     let (command, args) = probe_fixture_command(
         r#"printf 'ran\n' >> "$ZAINO_TEST_MCP_OUTPUT""#,
-        "[IO.File]::AppendAllText($env:ZAINO_TEST_MCP_OUTPUT, \"ran`n\")",
+        "echo ran>>%ZAINO_TEST_MCP_OUTPUT%",
     );
     let mcp = serde_json::json!({
         "mcpServers": {
@@ -1150,7 +1150,11 @@ async fn project_mcp_servers_are_not_spawned_without_probe_flag() -> anyhow::Res
         .output()
         .expect("run status with flag");
     assert!(with_flag.status.success());
-    assert_eq!(fs::read_to_string(&marker)?, "ran\n", "CLI launch count");
+    assert_eq!(
+        fs::read_to_string(&marker)?.replace("\r\n", "\n"),
+        "ran\n",
+        "CLI launch count"
+    );
     fs::remove_file(&marker)?;
 
     let store = tmp.path().join(".zaino");
@@ -1177,7 +1181,7 @@ fn effective_store_mcp_requires_machine_approval_before_spawn() -> anyhow::Resul
     let marker = tmp.path().join("store-mcp-ran");
     let (command, args) = probe_fixture_command(
         r#"printf ran > "$ZAINO_TEST_MCP_OUTPUT""#,
-        "[IO.File]::WriteAllText($env:ZAINO_TEST_MCP_OUTPUT, 'ran')",
+        "echo ran>%ZAINO_TEST_MCP_OUTPUT%",
     );
     fs::write(
         paths.store_root().as_path().join("mcp/marker.toml"),
@@ -1207,7 +1211,7 @@ fn effective_store_mcp_requires_machine_approval_before_spawn() -> anyhow::Resul
         let approved = effective(harness)?;
         assert!(approved.status.success());
         assert!(!stdout_text(&approved).contains("pending approval"));
-        assert_eq!(fs::read_to_string(&marker)?, "ran");
+        assert_eq!(fs::read_to_string(&marker)?.trim(), "ran");
         fs::remove_file(&marker)?;
     }
     let mcp_path = paths.store_root().as_path().join("mcp/marker.toml");
@@ -1235,7 +1239,7 @@ fn mcp_probe_child_does_not_inherit_unrelated_parent_env() {
     let dump = tmp.path().join("child-env.txt");
     let (command, args) = probe_fixture_command(
         r#"if [ -n "${PATH:-}" ] && [ -z "${ZAINO_TEST_UNRELATED_SECRET+x}" ]; then printf isolated; else printf unexpected; fi > "$ZAINO_TEST_MCP_OUTPUT""#,
-        "if ($env:PATH -and -not (Test-Path Env:ZAINO_TEST_UNRELATED_SECRET)) { $result = 'isolated' } else { $result = 'unexpected' }; [IO.File]::WriteAllText($env:ZAINO_TEST_MCP_OUTPUT, $result)",
+        "if defined PATH (if not defined ZAINO_TEST_UNRELATED_SECRET (echo isolated>%ZAINO_TEST_MCP_OUTPUT%) else (echo unexpected>%ZAINO_TEST_MCP_OUTPUT%)) else (echo unexpected>%ZAINO_TEST_MCP_OUTPUT%)",
     );
     let args = serde_json::json!(args);
     let dump_path = serde_json::json!(dump);
@@ -1266,17 +1270,15 @@ fn mcp_probe_child_does_not_inherit_unrelated_parent_env() {
 
     let dumped = fs::read_to_string(&dump).expect("read child env dump");
     assert_eq!(
-        dumped, "isolated",
+        dumped.trim(),
+        "isolated",
         "child must inherit PATH only from the test variables allowed by the probe"
     );
 }
 
 fn probe_fixture_command<'a>(unix: &'a str, windows: &'a str) -> (&'static str, Vec<&'a str>) {
     if cfg!(windows) {
-        (
-            "powershell.exe",
-            vec!["-NoProfile", "-NonInteractive", "-Command", windows],
-        )
+        ("cmd.exe", vec!["/D", "/C", windows])
     } else {
         ("sh", vec!["-c", unix])
     }

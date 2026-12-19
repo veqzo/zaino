@@ -99,6 +99,8 @@ mod tests {
         assert!(!state.begin_retry());
 
         state.mark_connected(InitializeResult {
+            container: false,
+            host_paths: std::collections::BTreeMap::new(),
             daemon_proof: None,
             protocol_version: ProtocolVersion::CURRENT,
             daemon_version: "0.1.0".to_owned(),
@@ -109,6 +111,8 @@ mod tests {
                 skill_packages: true,
                 store_sync: true,
                 sessions: false,
+                lineups: false,
+                usage: false,
                 supported_harnesses: Vec::new(),
             },
         });

@@ -3,10 +3,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
-use zaino_daemon::{
-    ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, ENV_MACHINE, ENV_NATIVE_CONFIG_DIR, ENV_ROLE,
-    ENV_STORE_DIR,
-};
+use zaino_daemon::{ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME};
 
 mod approval;
 mod atomic_write;
@@ -16,16 +13,25 @@ mod links;
 pub(super) mod permissions;
 mod targets;
 
-fn daemon_cmd(tmp: &TempDir) -> Command {
+pub(super) fn daemon_cmd(tmp: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
-    cmd.env_remove(ENV_HOME)
-        .env_remove(ENV_STORE_DIR)
-        .env_remove(ENV_CONFIG_DIR)
-        .env_remove(ENV_DATA_DIR)
-        .env_remove(ENV_MACHINE)
-        .env_remove(ENV_ROLE)
-        .env_remove(ENV_NATIVE_CONFIG_DIR)
-        .env(ENV_HOME, tmp.path())
+    cmd.env_clear();
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "SystemDrive",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "LANG",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env(ENV_HOME, tmp.path())
         .env(ENV_CONFIG_DIR, tmp.path().join("config"))
         .env(ENV_DATA_DIR, tmp.path().join("data"));
     cmd
@@ -48,7 +54,7 @@ fn write_file(root: &Path, rel: &str, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn decode_ps_encoded_command(wrapped: &str) -> Result<String, String> {
+pub(crate) fn decode_ps_encoded_command(wrapped: &str) -> Result<String, String> {
     use base64::Engine as _;
 
     let b64 = wrapped

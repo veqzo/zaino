@@ -3,8 +3,11 @@
 //! Tokens are split before placeholders are substituted so a path with spaces stays one
 //! argument. File opens pass a line; directory opens pass `None`.
 
+use crate::model::ClientSettings;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
 use thiserror::Error;
 use tokio::process::Command;
@@ -110,6 +113,108 @@ fn substitute_once(
     None
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Editor {
+    template: String,
+    host: Option<String>,
+    paths: Option<Arc<BTreeMap<String, String>>>,
+}
+
+impl Editor {
+    pub(crate) fn new(
+        settings: &ClientSettings,
+        host: Option<String>,
+        paths: Option<Arc<BTreeMap<String, String>>>,
+    ) -> Self {
+        let template = if host.is_some() {
+            settings.remote_template()
+        } else {
+            settings.local_template()
+        };
+        Self {
+            template: template.to_owned(),
+            host,
+            paths,
+        }
+    }
+
+    pub(crate) fn file(&self, root: &str, relative: &str) -> Result<String, &'static str> {
+        if relative
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err("Invalid file path");
+        }
+        if self.host.is_none() && self.paths.is_none() {
+            let file = std::path::Path::new(relative);
+            if !file
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err("Invalid file path");
+            }
+            return Ok(std::path::Path::new(root)
+                .join(file)
+                .to_string_lossy()
+                .into_owned());
+        }
+        self.path(&format!("{}/{relative}", root.trim_end_matches('/')))
+    }
+
+    pub(crate) fn path(&self, path: &str) -> Result<String, &'static str> {
+        if self.host.is_some() && self.template.trim().is_empty() {
+            return Err("Set a remote editor template in Settings");
+        }
+        if path.starts_with('-') || !is_absolute_path(path) {
+            return Err("Invalid file path");
+        }
+        // Container paths use POSIX separators even on a Windows Client.
+        let Some(paths) = &self.paths else {
+            return Ok(path.to_owned());
+        };
+        if path.split('/').any(|part| matches!(part, "." | "..")) {
+            return Err("Invalid file path");
+        }
+        let (host, suffix) = paths
+            .iter()
+            .filter_map(|(prefix, host)| {
+                let suffix = path.strip_prefix(prefix.trim_end_matches('/'))?;
+                (suffix.is_empty() || suffix.starts_with('/')).then_some((host, suffix))
+            })
+            .min_by_key(|(_, suffix)| suffix.len())
+            .ok_or("Not mapped to a host path")?;
+        if !host.starts_with('/') && !drive_path(host) {
+            return Err("Not mapped to a host path");
+        }
+        if suffix.is_empty() {
+            return Ok(host.clone());
+        }
+        if drive_path(host) {
+            if suffix.contains(['\\', ':']) {
+                return Err("Invalid file path");
+            }
+            return Ok(format!(
+                "{}{}",
+                host.trim_end_matches(['/', '\\']),
+                suffix.replace('/', "\\")
+            ));
+        }
+        Ok(format!("{}{suffix}", host.trim_end_matches('/')))
+    }
+}
+
+fn is_absolute_path(path: &str) -> bool {
+    path.starts_with('/') || drive_path(path) || unc_path(path)
+}
+
+fn drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn unc_path(path: &str) -> bool {
+    path.starts_with("\\\\") && path.len() > 2 && !path[2..].starts_with('\\')
+}
+
 /// Spawns the editor and reaps the child in the background.
 ///
 /// Templates use whitespace-separated tokens. A quoted executable path is rejected
@@ -152,6 +257,26 @@ pub(crate) fn launch(
     });
 
     Ok(())
+}
+
+impl Editor {
+    pub(crate) fn open(&self, resolved: &str, line: Option<u32>) -> Result<(), String> {
+        launch(&self.template, resolved, line, self.host.as_deref()).map_err(|err| err.to_string())
+    }
+
+    pub(crate) async fn open_store_file(
+        &self,
+        store: PathBuf,
+        relative: String,
+    ) -> Result<(), String> {
+        // Only a native local Store can be checked against the Client filesystem.
+        if self.host.is_none() && self.paths.is_none() {
+            return launch_store_file(&self.template, store, relative).await;
+        }
+        let relative = StoreRelativePath::parse(&relative).ok_or("Invalid Store file path")?;
+        let path = self.file(&store.to_string_lossy(), relative.as_str())?;
+        self.open(&path, None)
+    }
 }
 
 /// Resolves a Store file on a blocking worker, then passes its absolute path to the editor.
@@ -200,7 +325,154 @@ fn is_editor_path_link(metadata: &std::fs::Metadata) -> bool {
 mod tests {
     use std::path::Path;
 
-    use super::{EditorError, build_argv, launch, launch_store_file, store_file_path};
+    use super::{
+        Arc, BTreeMap, ClientSettings, Editor, EditorError, build_argv, launch, launch_store_file,
+        store_file_path,
+    };
+
+    #[test]
+    fn presets_use_first_change_and_bridge_destination_on_remote() {
+        use crate::model::EditorPreset;
+        for (editor_preset, expected) in [
+            (
+                EditorPreset::VsCode,
+                vec![
+                    if cfg!(windows) { "code.cmd" } else { "code" },
+                    "--remote",
+                    "ssh-remote+me@dev",
+                    "--goto",
+                    "/repo/a b:42",
+                ],
+            ),
+            (
+                EditorPreset::Cursor,
+                vec![
+                    if cfg!(windows) {
+                        "cursor.cmd"
+                    } else {
+                        "cursor"
+                    },
+                    "--remote",
+                    "ssh-remote+me@dev",
+                    "--goto",
+                    "/repo/a b:42",
+                ],
+            ),
+            (EditorPreset::Zed, vec!["zed", "ssh://me@dev/repo/a b"]),
+            (
+                EditorPreset::Custom,
+                vec!["edit", "me@dev", "/repo/a b", "42"],
+            ),
+        ] {
+            let settings = ClientSettings {
+                editor_preset,
+                custom_local_template: "edit {path} {line}".into(),
+                custom_remote_template: "edit {host} {path} {line}".into(),
+                ..Default::default()
+            };
+            let remote = Editor::new(&settings, Some("me@dev".into()), None);
+            assert_eq!(
+                build_argv(
+                    &remote.template,
+                    "/repo/a b",
+                    Some(42),
+                    remote.host.as_deref()
+                ),
+                expected
+            );
+            let local = Editor::new(&settings, None, None);
+            let local_args = match editor_preset {
+                EditorPreset::VsCode | EditorPreset::Cursor => {
+                    vec![expected[0], "--goto", "/repo/a b:42"]
+                }
+                EditorPreset::Zed => vec!["zed", "/repo/a b:42"],
+                EditorPreset::Custom => vec!["edit", "/repo/a b", "42"],
+            };
+            assert_eq!(
+                build_argv(
+                    &local.template,
+                    "/repo/a b",
+                    Some(42),
+                    local.host.as_deref()
+                ),
+                local_args
+            );
+        }
+    }
+
+    #[test]
+    fn docker_maps_the_longest_complete_prefix_before_ssh() {
+        let paths = BTreeMap::from([
+            ("/work".into(), "/srv".into()),
+            ("/work/sub/".into(), "/other/".into()),
+        ]);
+        let editor = Editor::new(
+            &ClientSettings::default(),
+            Some("dev".into()),
+            Some(Arc::new(paths)),
+        );
+        assert_eq!(editor.path("/work/sub/a b").as_deref(), Ok("/other/a b"));
+        assert_eq!(
+            editor.path("/work/subdir/a").as_deref(),
+            Ok("/srv/subdir/a")
+        );
+        assert_eq!(editor.path("/work2/a"), Err("Not mapped to a host path"));
+        assert!(editor.path("/work/../bad").is_err());
+    }
+
+    #[test]
+    fn local_docker_desktop_uses_drive_path_without_ssh() {
+        let paths = BTreeMap::from([("/work".into(), r"C:\My Files\".into())]);
+        let editor = Editor::new(&ClientSettings::default(), None, Some(Arc::new(paths)));
+        assert_eq!(editor.path("/work/a/b").as_deref(), Ok(r"C:\My Files\a\b"));
+        assert!(editor.path(r"/work/a\..\..\bad").is_err());
+    }
+
+    #[test]
+    fn empty_custom_remote_template_disables_only_remote_files() {
+        let settings = ClientSettings {
+            editor_preset: crate::model::EditorPreset::Custom,
+            custom_remote_template: "  ".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            Editor::new(&settings, Some("dev".into()), None).path("/a"),
+            Err("Set a remote editor template in Settings")
+        );
+        assert!(Editor::new(&settings, None, None).path("/a").is_ok());
+    }
+
+    #[test]
+    fn remote_file_uses_daemon_separators_and_rejects_traversal() {
+        let editor = Editor::new(&ClientSettings::default(), Some("dev".into()), None);
+        assert_eq!(editor.file("/repo/", "dir/a").as_deref(), Ok("/repo/dir/a"));
+        for invalid in ["/absolute", "../other", "x/../y", ""] {
+            assert!(editor.file("/repo", invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn remote_paths_cannot_be_editor_flags() {
+        let editor = Editor::new(&ClientSettings::default(), Some("dev".into()), None);
+        assert!(editor.path("--install-extension").is_err());
+    }
+
+    #[test]
+    fn local_paths_cannot_be_editor_flags_and_must_be_absolute() {
+        let editor = Editor::new(&ClientSettings::default(), None, None);
+        assert!(editor.path("--install-extension").is_err());
+        assert!(editor.path("-n").is_err());
+        assert!(editor.path("relative/path.txt").is_err());
+        assert_eq!(editor.path("/tmp/a.txt").as_deref(), Ok("/tmp/a.txt"));
+        assert_eq!(
+            editor.path(r"C:\work\a.txt").as_deref(),
+            Ok(r"C:\work\a.txt")
+        );
+        assert_eq!(
+            editor.path(r"\\server\share\a.txt").as_deref(),
+            Ok(r"\\server\share\a.txt")
+        );
+    }
 
     #[test]
     fn tokenizes_first_and_keeps_a_path_with_spaces_as_one_argument() {

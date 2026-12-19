@@ -21,10 +21,24 @@ use zaino_protocol::{
     SessionCancelParams, SessionCancelResult, SessionCreateParams, SessionCreateResult,
     SessionEventEnvelope, SessionGetParams, SessionGetResult, SessionListParams, SessionListResult,
     SessionPermissionParams, SessionPermissionResult, SessionPromptParams, SessionPromptResult,
+    SessionSetModeParams, SessionSetModeResult, SessionSetModelParams, SessionSetModelResult,
     SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
     SyncRunResult, SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams,
     WorkspaceAddResult, WorkspaceListResult,
 };
+/// Settings actions for the optional RTK executable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtkAction {
+    /// Read the version and Store state.
+    Status,
+    /// The user confirmed the install.
+    InstallConfirmed,
+    /// Add Store hooks.
+    Wire,
+}
+use zaino_protocol::{UsageGetResult, UsageRefreshParams};
+
+use zaino_protocol::{LineupActivateParams, LineupListResult};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use mock::MockDaemonClient;
@@ -43,6 +57,10 @@ pub enum DaemonNotification {
     SyncStatusChanged(SyncStatusChangedNotification),
     /// Installed Skill packages changed (`packages.changed`).
     PackagesChanged(PackagesChangedNotification),
+    /// A Daemon committed an active Lineup change.
+    LineupChanged,
+    /// A Daemon updated its account Usage limits.
+    UsageChanged,
     /// A Session produced a live sequenced event (`session.event`).
     SessionEvent(SessionEventEnvelope),
     /// The WebSocket transport closed; the Client must enter the offline state.
@@ -102,7 +120,7 @@ pub enum DaemonClientError {
     #[error("Daemon authentication failed: missing or invalid proof")]
     InvalidDaemonProof,
     /// The Daemon returned an unsupported protocol version.
-    #[error("incompatible Daemon protocol version: received {received}, expected {expected}")]
+    #[error("incompatible protocol versions: Client {expected}, Daemon {received}")]
     IncompatibleProtocolVersion {
         /// Protocol version in the Daemon response.
         received: u32,
@@ -237,6 +255,35 @@ pub trait DaemonClient: Send + Sync {
     /// Adds an existing git repository as a Workspace via `workspace.add`.
     fn workspace_add(&self, params: WorkspaceAddParams) -> ClientFuture<'_, WorkspaceAddResult>;
 
+    /// Lists Lineups and the active selection.
+    fn lineup_list(&self) -> ClientFuture<'_, LineupListResult>;
+
+    /// Activates a Lineup on this Daemon.
+    fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult>;
+
+    /// Review Machine commands or approve the selected IDs.
+    fn approve(&self, ids: Vec<String>) -> ClientFuture<'_, zaino_protocol::ConfigApproveResult>;
+
+    /// Probe, install or wire RTK on this Machine.
+    fn rtk(&self, action: RtkAction) -> ClientFuture<'_, zaino_protocol::RtkStatus>;
+
+    /// Gets the Daemon's most recent account Usage observations.
+    fn usage_get(&self) -> ClientFuture<'_, UsageGetResult>;
+
+    /// Requests a manual Usage refresh.
+    fn usage_refresh(&self, params: UsageRefreshParams) -> ClientFuture<'_, UsageGetResult>;
+
+    /// Lists changes against the merge base.
+    fn workspace_diff(
+        &self,
+        params: zaino_protocol::WorkspaceDiffParams,
+    ) -> ClientFuture<'_, Vec<zaino_protocol::DiffFile>>;
+    /// Loads a unified patch.
+    fn file_diff(
+        &self,
+        params: zaino_protocol::FileDiffParams,
+    ) -> ClientFuture<'_, zaino_protocol::FileDiff>;
+
     /// Lists registered Workspaces via `workspace.list`.
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult>;
 
@@ -249,11 +296,29 @@ pub trait DaemonClient: Send + Sync {
     /// Fetches a single Session via `session.get`.
     fn session_get(&self, params: SessionGetParams) -> ClientFuture<'_, SessionGetResult>;
 
+    /// Search Workspace entries for the Message composer.
+    fn complete_paths(
+        &self,
+        params: zaino_protocol::CompletePathsParams,
+    ) -> ClientFuture<'_, zaino_protocol::CompletePathsResult>;
+
     /// Submits a prompt to a Session via `session.prompt`.
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult>;
 
     /// Cancels an active turn in a Session via `session.cancel`.
     fn session_cancel(&self, params: SessionCancelParams) -> ClientFuture<'_, SessionCancelResult>;
+
+    /// Switches the Session to an advertised model.
+    fn session_set_model(
+        &self,
+        params: SessionSetModelParams,
+    ) -> ClientFuture<'_, SessionSetModelResult>;
+
+    /// Switches the Session to an advertised mode.
+    fn session_set_mode(
+        &self,
+        params: SessionSetModeParams,
+    ) -> ClientFuture<'_, SessionSetModeResult>;
 
     /// Answers a pending permission request via `session.permission`.
     fn session_permission(

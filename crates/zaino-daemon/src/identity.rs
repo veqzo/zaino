@@ -90,20 +90,18 @@ pub fn save_local_settings(
     })?;
 
     let path = paths.local_settings_path();
-    let serialized = serialize_settings_preserving_programs(&path, settings)?;
+    let serialized = serialize_daemon_settings(&path, settings)?;
     write_bytes_atomic_nofollow(&path, serialized.as_bytes(), FilePermissions::UserOnly)
         .map_err(|err| MachineIdentityError::WriteSettings { path, source: err })
 }
 
-/// Serializes local settings while keeping any existing `[programs]` table from `daemon.toml`.
-fn serialize_settings_preserving_programs(
+/// Serializes Machine settings while preserving independent Daemon settings.
+fn serialize_daemon_settings(
     path: &std::path::Path,
     settings: &LocalSettings,
 ) -> Result<String, MachineIdentityError> {
-    let existing_programs = match std::fs::read_to_string(path) {
-        Ok(raw) => toml::from_str::<toml::Value>(&raw)
-            .ok()
-            .and_then(|value| value.get("programs").cloned()),
+    let existing = match std::fs::read_to_string(path) {
+        Ok(raw) => toml::from_str::<toml::Table>(&raw).ok(),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(source) => {
             return Err(MachineIdentityError::ReadSettings {
@@ -112,12 +110,16 @@ fn serialize_settings_preserving_programs(
             });
         }
     };
-    let Some(programs) = existing_programs else {
+    let Some(mut existing) = existing else {
         return Ok(settings.to_toml_string()?);
     };
     let mut root = toml::Value::try_from(settings).map_err(LocalSettingsError::Serialize)?;
     if let Some(table) = root.as_table_mut() {
-        table.insert("programs".to_owned(), programs);
+        for key in ["programs", "usage"] {
+            if let Some(value) = existing.remove(key) {
+                table.insert(key.to_owned(), value);
+            }
+        }
     }
     Ok(toml::to_string_pretty(&root).map_err(LocalSettingsError::Serialize)?)
 }

@@ -34,6 +34,55 @@ fn read_manifest(dir: &Path) -> anyhow::Result<Value> {
 }
 
 #[test]
+fn docker_base_runs_as_zaino_without_login_material() -> anyhow::Result<()> {
+    let recipe = fs::read_to_string(workspace_root().join("Dockerfile"))?;
+    assert_eq!(
+        recipe.lines().rfind(|line| line.starts_with("USER ")),
+        Some("USER zaino")
+    );
+    assert!(recipe.contains("ZAINO_CONTAINER=1"));
+    assert!(!recipe.contains("OAUTH_TOKEN"));
+    assert!(!recipe.contains("auth-token"));
+    let context = fs::read_to_string(workspace_root().join(".dockerignore"))?;
+    assert_eq!(context.lines().next(), Some("**"));
+    assert!(context.lines().any(|line| line == "**/.env*"));
+    Ok(())
+}
+
+#[test]
+fn docker_compose_publishes_only_loopback_and_persists_native_paths() -> anyhow::Result<()> {
+    let example = fs::read_to_string(workspace_root().join("compose.example.yaml"))?;
+    let compose: serde_json::Value = serde_yaml_ng::from_str(&example)?;
+    let daemon = &compose["services"]["daemon"];
+    assert_eq!(daemon["ports"], serde_json::json!(["127.0.0.1:7432:7432"]));
+    assert_eq!(daemon["environment"]["ZAINO_BIND"], "0.0.0.0:7432");
+    assert!(daemon["environment"]["CLAUDE_CODE_OAUTH_TOKEN"].is_null());
+    assert!(daemon["user"].is_null());
+    assert_eq!(daemon["cap_drop"], serde_json::json!(["ALL"]));
+    for mount in [
+        "claude:/home/zaino/.claude",
+        "agy:/home/zaino/.gemini",
+        "store:/home/zaino/.zaino",
+        "workspaces:/workspaces",
+        "state:/var/lib/zaino",
+    ] {
+        assert!(
+            daemon["volumes"]
+                .as_array()
+                .context("missing volumes")?
+                .iter()
+                .any(|entry| entry == mount)
+        );
+        assert!(
+            compose["volumes"]
+                .get(mount.split(':').next().unwrap())
+                .is_some()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn workspace_manifests_respect_architecture() -> anyhow::Result<()> {
     let root = workspace_root();
     let workspace_manifest = read_manifest(root)?;
@@ -520,6 +569,7 @@ fn shared_source_adds_no_harness_names() {
                 | "zaino-harness/src/harness.rs"
                 | "zaino-harness/src/lib.rs"
         ) || relative.starts_with("zaino-harness/src/claude/")
+            || relative.starts_with("zaino-harness/src/agy/")
         {
             continue;
         }
@@ -608,4 +658,16 @@ fn tidy_checker_flags_violations_and_accepts_clean_code() {
     let mut clean_found = Vec::new();
     check_source(dummy, &clean, &mut clean_found);
     assert_eq!(clean_found, Vec::<String>::new());
+}
+
+#[test]
+fn orchestration_caller_uses_constant_time_comparison() -> anyhow::Result<()> {
+    // Successful and failed requests alone cannot detect an early-exit comparison.
+    let source = include_str!("../../src/session.rs");
+    let (_, body) = source
+        .split_once("async fn caller(")
+        .context("Session caller")?;
+    let (caller, _) = body.split_once("\n    }").context("caller body")?;
+    assert!(caller.contains(".ct_eq("));
+    Ok(())
 }

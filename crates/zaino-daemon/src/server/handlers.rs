@@ -1,10 +1,13 @@
 //! JSON-RPC 2.0 method dispatch and Phase 1 Daemon RPC handlers.
 
+pub(super) mod completion;
 mod config;
+mod lineup;
 mod packages;
+mod rtk;
 mod session;
 mod status;
-mod workspace;
+pub(super) mod workspace;
 
 use std::sync::Arc;
 
@@ -23,11 +26,13 @@ use zaino_protocol::{
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
     METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
-    METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
-    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED,
-    PackagesChangedNotification, SyncStatusChangedNotification,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL,
+    METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN,
+    METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_CONFIG_CHANGED,
+    NOTIFY_PACKAGES_CHANGED, NOTIFY_SYNC_STATUS_CHANGED, PackagesChangedNotification,
+    SyncStatusChangedNotification,
 };
+use zaino_protocol::{METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST};
 
 use crate::git::with_git_cancellation;
 use crate::identity::{read_env_machine, resolve_machine_identity};
@@ -45,8 +50,8 @@ use packages::{
 };
 use session::{
     handle_session_archive, handle_session_cancel, handle_session_create, handle_session_get,
-    handle_session_list, handle_session_permission, handle_session_prompt,
-    handle_session_subscribe,
+    handle_session_list, handle_session_permission, handle_session_prompt, handle_session_set_mode,
+    handle_session_set_model, handle_session_subscribe,
 };
 use status::{
     handle_daemon_restart, handle_daemon_status, handle_directories_suggest,
@@ -57,12 +62,18 @@ use workspace::{handle_workspace_add, handle_workspace_list};
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
+    pub(super) completions: completion::Completions,
+    pub(super) orchestration: Arc<super::orchestration::Tools>,
+    pub(crate) container_paths: Option<Arc<std::collections::BTreeMap<String, String>>>,
+    pub(crate) usage: Arc<crate::usage::UsageManager>,
     pub(crate) auth: DaemonAuth,
     pub(crate) paths: DaemonPaths,
     pub(crate) env_role: Option<String>,
     pub(crate) notifications: broadcast::Sender<JsonRpcNotification>,
     pub(crate) shutdown: CancellationToken,
+    pub(crate) rtk_probes: Arc<tokio::sync::RwLock<()>>,
     pub(crate) mutation_lock: Arc<Mutex<()>>,
+    pub(crate) workspace_jobs: Arc<workspace::WorkspaceJobs>,
     pub(crate) workspaces: Arc<WorkspaceManager>,
     pub(crate) sessions: Arc<SessionManager>,
 }
@@ -123,12 +134,52 @@ pub(crate) async fn dispatch_request(
         METHOD_SETTINGS_GET => handle_settings_get(state, req.params).await,
         METHOD_SETTINGS_UPDATE => handle_settings_update(state, req.params).await,
         METHOD_WORKSPACE_ADD => handle_workspace_add(state, req.params).await,
+        zaino_protocol::METHOD_COMPLETE_PATHS => {
+            completion::complete(state, req.params, cancellation).await
+        }
+        zaino_protocol::METHOD_WORKSPACE_DIFF | zaino_protocol::METHOD_WORKSPACE_FILE_DIFF => {
+            workspace::diff(
+                state,
+                req.params,
+                req.method == zaino_protocol::METHOD_WORKSPACE_FILE_DIFF,
+                cancellation,
+            )
+            .await
+        }
+        zaino_protocol::METHOD_WORKSPACE_CREATE_WORKTREE => {
+            workspace::create_worktree(state, req.params).await
+        }
+        zaino_protocol::METHOD_WORKSPACE_ARCHIVE => {
+            workspace::archive(state, req.params, cancellation).await
+        }
+        zaino_protocol::METHOD_WORKSPACE_RUN_SCRIPT => {
+            workspace::check_script(state, req.params, cancellation).await
+        }
+        zaino_protocol::METHOD_WORKSPACE_CANCEL_OPERATION => {
+            workspace::cancel_operation(state, req.params).await
+        }
         METHOD_WORKSPACE_LIST => handle_workspace_list(state, req.params).await,
+        METHOD_LINEUP_LIST => lineup::list(state, req.params).await,
+        METHOD_LINEUP_ACTIVATE => lineup::activate(state, req.params).await,
+        zaino_protocol::METHOD_USAGE_GET => match reject_unexpected_params(req.params) {
+            Ok(()) => to_json(&state.usage.get().await),
+            Err(error) => Err(error),
+        },
+        zaino_protocol::METHOD_USAGE_REFRESH => {
+            handle_usage_refresh(state, req.params, &cancellation).await
+        }
+        zaino_protocol::METHOD_RTK_STATUS
+        | zaino_protocol::METHOD_RTK_INSTALL
+        | zaino_protocol::METHOD_RTK_WIRE => {
+            rtk::handle(state, &req.method, req.params, cancellation).await
+        }
         METHOD_SESSION_CREATE => handle_session_create(state, req.params).await,
         METHOD_SESSION_LIST => handle_session_list(state, req.params).await,
         METHOD_SESSION_GET => handle_session_get(state, req.params).await,
         METHOD_SESSION_PROMPT => handle_session_prompt(state, req.params).await,
         METHOD_SESSION_CANCEL => handle_session_cancel(state, req.params).await,
+        METHOD_SESSION_SET_MODEL => handle_session_set_model(state, req.params).await,
+        METHOD_SESSION_SET_MODE => handle_session_set_mode(state, req.params).await,
         METHOD_SESSION_PERMISSION => handle_session_permission(state, req.params).await,
         METHOD_SESSION_ARCHIVE => handle_session_archive(state, req.params).await,
         METHOD_SESSION_SUBSCRIBE => handle_session_subscribe(state, req.params).await,
@@ -146,6 +197,15 @@ pub(crate) async fn dispatch_request(
 fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, JsonRpcError> {
     let val = params.unwrap_or(Value::Object(serde_json::Map::new()));
     serde_json::from_value(val).map_err(|err| JsonRpcError::invalid_params(err.to_string()))
+}
+
+async fn handle_usage_refresh(
+    state: &ServerState,
+    params: Option<Value>,
+    cancellation: &CancellationToken,
+) -> Result<Value, JsonRpcError> {
+    let params: zaino_protocol::UsageRefreshParams = parse_required_params(params)?;
+    to_json(&state.usage.refresh(params.harness, cancellation).await?)
 }
 
 fn parse_required_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, JsonRpcError> {

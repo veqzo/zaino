@@ -3,8 +3,10 @@
 mod auth;
 mod handlers;
 mod handshake;
+mod orchestration;
 mod watcher;
 
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,6 +47,9 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 /// Errors produced when starting or running the Daemon WebSocket server.
 #[derive(Debug, Error)]
 pub enum ServerError {
+    /// The container path map cannot identify a host directory.
+    #[error("invalid ZAINO_HOST_PATHS: expected comma-separated /container=/host pairs")]
+    InvalidHostPaths,
     /// Failed to parse `ZAINO_BIND` or `--bind` address.
     #[error("invalid bind address `{raw}`: expected `<ip>` or `<ip>:<port>`")]
     InvalidBindAddress {
@@ -57,6 +62,9 @@ pub enum ServerError {
         /// Underlying RNG error description.
         detail: String,
     },
+    /// Another process still owns the token.
+    #[error("token lock busy")]
+    TokenLockBusy,
     /// Failed to write the Daemon auth token file.
     #[error("failed to write auth token file `{path}`: {source}")]
     WriteToken {
@@ -129,6 +137,8 @@ pub struct ServeHandle {
     pub shutdown: CancellationToken,
     #[cfg(feature = "test-support")]
     harnesses: Arc<HarnessRegistry>,
+    #[cfg(test)]
+    agent_task: tokio::task::AbortHandle,
     task: tokio::task::JoinHandle<Result<(), ServerError>>,
 }
 
@@ -180,10 +190,37 @@ pub async fn start_server(config: ServeConfig) -> Result<ServeHandle, ServerErro
     start_server_with_read_timeout(config, READ_TIMEOUT).await
 }
 
+fn container_paths() -> Result<Option<BTreeMap<String, String>>, ServerError> {
+    if std::env::var("ZAINO_CONTAINER").as_deref() != Ok("1") {
+        return Ok(None);
+    }
+    let raw = std::env::var_os("ZAINO_HOST_PATHS").unwrap_or_default();
+    let raw = raw.to_str().ok_or(ServerError::InvalidHostPaths)?;
+    let mut paths = BTreeMap::new();
+    if !raw.is_empty() {
+        for pair in raw.split(',') {
+            let (container, host) = pair.split_once('=').ok_or(ServerError::InvalidHostPaths)?;
+            // Docker Desktop can map a Linux directory to a Windows drive.
+            let windows_drive = matches!(host.as_bytes(),
+                [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+            if !container.starts_with('/')
+                || !(host.starts_with('/') || windows_drive)
+                || paths
+                    .insert(container.to_owned(), host.to_owned())
+                    .is_some()
+            {
+                return Err(ServerError::InvalidHostPaths);
+            }
+        }
+    }
+    Ok(Some(paths))
+}
+
 pub(crate) async fn start_server_with_read_timeout(
     config: ServeConfig,
     read_timeout: Duration,
 ) -> Result<ServeHandle, ServerError> {
+    let container_paths = container_paths()?.map(Arc::new);
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|source| ServerError::Bind {
@@ -195,7 +232,14 @@ pub(crate) async fn start_server_with_read_timeout(
         source,
     })?;
 
-    let (auth, token_lock) = publish_token(&config.paths)?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mcp = TcpListener::bind(addr)
+        .await
+        .map_err(|source| ServerError::Bind { addr, source })?;
+    let endpoint = mcp
+        .local_addr()
+        .map_err(|source| ServerError::Bind { addr, source })?;
+    let (auth, token_lock) = publish_token(&config.paths).await?;
     let token_path = config.paths.auth_token_path();
     let cleanup_path = token_path.clone();
 
@@ -205,31 +249,50 @@ pub(crate) async fn start_server_with_read_timeout(
         WorkspaceManager::load_or_new(config.paths.data_dir())
             .map_err(|err| ServerError::StateLoad(err.to_string()))?,
     );
+    let usage = Arc::new(crate::usage::UsageManager::new(
+        config.paths.clone(),
+        notif_tx.clone(),
+    ));
     let sessions = Arc::new(
         SessionManager::load_or_new(
-            config.paths.data_dir(),
+            endpoint,
+            config.paths.clone(),
+            config.env_role.clone(),
             notif_tx.clone(),
             Arc::clone(&harnesses),
             Arc::clone(&workspaces),
+            Arc::clone(&usage),
         )
         .map_err(|err| ServerError::StateLoad(err.to_string()))?,
     );
+    let workspace_jobs = Arc::new(handlers::workspace::WorkspaceJobs::default());
+    let mut usage_tasks = usage.start_pollers(&config.shutdown);
     let state = ServerState {
+        completions: handlers::completion::Completions::default(),
+        orchestration: Arc::default(),
+        container_paths,
+        workspace_jobs: Arc::clone(&workspace_jobs),
         auth,
         paths: config.paths.clone(),
         env_role: config.env_role.clone(),
         notifications: notif_tx.clone(),
         shutdown: config.shutdown.clone(),
+        rtk_probes: Arc::default(),
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         workspaces,
         sessions: Arc::clone(&sessions),
+        usage,
     };
 
     let watcher_task = spawn_watcher(config.paths, notif_tx, config.shutdown.clone()).await;
     let shutdown = config.shutdown.clone();
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
+    let agent_server = tokio::spawn(orchestration::serve(mcp, endpoint, state.clone()));
+    #[cfg(test)]
+    let agent_task = agent_server.abort_handle();
     let task = tokio::spawn(async move {
+        let delivery = tokio::spawn(sessions.clone().forward_results());
         let mut conn_tasks = tokio::task::JoinSet::new();
         loop {
             while let Some(res) = conn_tasks.try_join_next() {
@@ -254,7 +317,10 @@ pub(crate) async fn start_server_with_read_timeout(
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
-                            let conn_state = state.clone();
+                            let conn_state = ServerState {
+                                completions: state.completions.connection(),
+                                ..state.clone()
+                            };
                             let conn_shutdown = shutdown.child_token();
                             conn_tasks.spawn(async move {
                                 let _permit = permit;
@@ -279,7 +345,14 @@ pub(crate) async fn start_server_with_read_timeout(
 
         // Wait for connection tasks, active ACP sessions, and watcher to finish cleanly.
         while conn_tasks.join_next().await.is_some() {}
+        workspace_jobs.shutdown().await;
+        let agent_result = agent_server
+            .await
+            .inspect_err(|err| tracing::error!(task = %err.id(), "MCP server task failed"));
+        delivery.abort();
+        drop(delivery.await);
         sessions.shutdown_all().await;
+        while usage_tasks.join_next().await.is_some() {}
         if let Err(err) = watcher_task.await {
             tracing::debug!(?err, "watcher task ended with join error");
         }
@@ -296,7 +369,8 @@ pub(crate) async fn start_server_with_read_timeout(
             result
         })
         .await
-        .map_err(ServerError::Task)?
+        .map_err(ServerError::Task)??;
+        agent_result.map_err(ServerError::Task)
     });
 
     Ok(ServeHandle {
@@ -305,8 +379,45 @@ pub(crate) async fn start_server_with_read_timeout(
         shutdown: config.shutdown,
         #[cfg(feature = "test-support")]
         harnesses,
+        #[cfg(test)]
+        agent_task,
         task,
     })
+}
+
+#[tokio::test]
+async fn transient_token_lock_and_failed_mcp_task_still_allow_restart() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = DaemonPaths::resolve(&crate::PathOverrides {
+        home_dir: Some(dir.path().to_owned()),
+        store_dir: Some(dir.path().join(".zaino")),
+        config_dir: Some(dir.path().join("config")),
+        data_dir: Some(dir.path().join("data")),
+        ..crate::PathOverrides::default()
+    })?;
+    zaino_config::init_store(paths.store_root())?;
+    let start = || {
+        start_server(ServeConfig {
+            paths: paths.clone(),
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            env_role: None,
+            shutdown: CancellationToken::new(),
+        })
+    };
+    let lock = crate::lock_file::open_lock_file(&paths.data_dir().join("auth-token.lock"))?;
+    lock.try_lock()?;
+    let release = async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(lock);
+    };
+    let (server, ()) = tokio::join!(start(), release);
+    let server = server?;
+    server.agent_task.abort();
+    server.shutdown.cancel();
+    assert!(matches!(server.wait().await,Err(ServerError::Task(err)) if err.is_cancelled()));
+    assert!(!paths.auth_token_path().exists());
+    start().await?.shutdown().await;
+    Ok(())
 }
 
 /// Runs `zaino-daemon serve` synchronously until a shutdown signal or lifecycle RPC.
@@ -390,12 +501,18 @@ async fn handle_connection(
     ws_config.max_frame_size = Some(MAX_FRAME_SIZE_BYTES);
 
     let expected_port = local_addr.port();
-    let bind_ip = local_addr.ip();
+    // Docker forwards the published loopback port without rewriting HTTP Host.
+    let expected_host =
+        if state.container_paths.is_some() && local_addr.ip() == std::net::Ipv4Addr::UNSPECIFIED {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            local_addr.ip()
+        };
 
     let handshake_fut = accept_hdr_async_with_config(
         stream,
         |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
-            validate_upgrade_request(req, expected_port, bind_ip, &state.auth)?;
+            validate_upgrade_request(req, expected_port, expected_host, &state.auth)?;
             Ok(res)
         },
         Some(ws_config),
@@ -419,7 +536,7 @@ async fn handle_connection(
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut notif_rx = state.notifications.subscribe();
     let mut initialized = false;
-    let mut pending = None;
+    let mut pending = VecDeque::new();
     let read_deadline = tokio::time::sleep(read_timeout);
     tokio::pin!(read_deadline);
     // A healthy Client can stay connected without sending RPC requests.
@@ -428,7 +545,7 @@ async fn handle_connection(
         tokio::time::interval_at(Instant::now() + heartbeat_period, heartbeat_period);
 
     loop {
-        let reading_socket = pending.is_none();
+        let reading_socket = pending.is_empty();
         tokio::select! {
             () = shutdown.cancelled() => break,
             () = &mut read_deadline => break,
@@ -438,7 +555,7 @@ async fn handle_connection(
                 }
             }
             maybe_msg = async {
-                match pending.take() {
+                match pending.pop_front() {
                     Some(msg) => Some(Ok(msg)),
                     None => ws_rx.next().await,
                 }
@@ -458,6 +575,12 @@ async fn handle_connection(
                 match msg {
                     Message::Text(text) => {
                         let cancellation = shutdown.child_token();
+                        let completing = is_completion(&text);
+                        if completing && pending.iter().any(|frame| {
+                            matches!(frame, Message::Text(next) if is_completion(next))
+                        }) {
+                            cancellation.cancel();
+                        }
                         let request = process_text_frame(&state, &mut initialized, text.as_ref(), cancellation.clone());
                         tokio::pin!(request);
                         let outcome = loop {
@@ -483,14 +606,19 @@ async fn handle_connection(
                                         }
                                         Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
                                         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
-                                            // Keep the response order and keep reading for close or EOF.
-                                            if pending.is_none() {
-                                                pending = Some(msg);
-                                            } else {
-                                                tracing::debug!(
-                                                    "dropping pipelined frame beyond the one-frame buffer"
-                                                );
+                                            // Startup RPCs can arrive together over SSH. Keep reading
+                                            // for EOF, but close on overload instead of losing requests.
+                                            if pending.len() >= 64
+                                                || pending.iter().map(Message::len).sum::<usize>()
+                                                    + msg.len() > MAX_FRAME_SIZE_BYTES
+                                            {
+                                                tracing::debug!("WebSocket request queue full");
+                                                break None;
                                             }
+                                            if completing && matches!(&msg, Message::Text(next) if is_completion(next)) {
+                                                cancellation.cancel();
+                                            }
+                                            pending.push_back(msg);
                                         }
                                         Some(Err(err)) => {
                                             tracing::debug!(?err, "WebSocket read error");
@@ -571,6 +699,12 @@ async fn send_frame<S: Sink<Message> + Unpin>(socket: &mut S, message: Message) 
 async fn close_socket<S: Sink<Message> + Unpin>(socket: &mut S) {
     // Closing the sink also flushes any Close response queued by the reader.
     drop(tokio::time::timeout(WRITE_TIMEOUT, socket.close()).await);
+}
+
+fn is_completion(text: &str) -> bool {
+    text.contains(zaino_protocol::METHOD_COMPLETE_PATHS)
+        && serde_json::from_str::<JsonRpcRequest>(text)
+            .is_ok_and(|r| r.method == zaino_protocol::METHOD_COMPLETE_PATHS && r.id.is_some())
 }
 
 async fn process_text_frame(

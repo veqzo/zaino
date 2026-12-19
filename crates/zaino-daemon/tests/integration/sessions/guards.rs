@@ -1,0 +1,492 @@
+use anyhow::Context as _;
+use serde_json::{Value, json};
+
+use super::{agy_fixture, agy_test_login, rerun_without_claude_login, send_rpc};
+use crate::structured_generate::daemon_cmd;
+use zaino_protocol::METHOD_SESSION_CREATE;
+
+#[tokio::test]
+async fn sessions_render_the_same_store_guards_for_each_harness() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::guards::sessions_render_the_same_store_guards_for_each_harness",
+    )? {
+        return Ok(());
+    }
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, params) = agy_fixture(program).await?;
+    drop(ws);
+    let (harness, mut ws) = super::rtk::configure(harness, false).await?;
+    let wired = send_rpc(&mut ws, 10, zaino_protocol::METHOD_RTK_WIRE, None).await?;
+    assert_eq!(wired["result"]["wired"], true, "{wired}");
+    drop(ws);
+    let home = harness.tmp.path();
+    let store = home.join(".zaino");
+    agy_test_login(home)?;
+    std::fs::write(
+        home.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n", // secret-scan:allow
+    )?;
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    let program = toml::Value::String(program.to_owned());
+    std::fs::write(
+        settings,
+        format!("{existing}\n[programs.claude-agent-acp]\ncommand = {program}\n"),
+    )?;
+    std::fs::write(
+        store.join("settings.toml"),
+        "default_policy = 'readonly-audit'\n[machines.sessions-test]\ndefault_policy = 'review'\n",
+    )?;
+    std::fs::write(
+        store.join("policies/review.toml"),
+        "mode = 'accept_edits'\n",
+    )?;
+    let hook_path = store.join("hooks/check-shell.toml");
+    let hook = "event = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo fixture'\n";
+    std::fs::write(&hook_path, hook)?;
+    std::fs::write(
+        store.join("hooks/check-edit.toml"),
+        "event = 'PostToolUse'\ntool = 'edit'\ncommand = 'echo fixture'\n",
+    )?;
+    let generated = daemon_cmd(&harness.tmp).arg("generate").output()?;
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let approved = daemon_cmd(&harness.tmp)
+        .args(["approve", "--all"])
+        .output()?;
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let harness = harness.restart().await?;
+    let home = harness.tmp.path();
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+    let main_claude = home.join(".claude/settings.json");
+    let main_settings = std::fs::read(&main_claude)?;
+
+    let agy = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+    assert!(agy["error"].is_null(), "{agy}");
+    let mut params = params;
+    params["harness"] = json!("claude");
+    let claude = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(claude["error"].is_null(), "{claude}");
+
+    let agy = private_dir(home, &agy)?;
+    let claude = private_dir(home, &claude)?;
+    let agy_hooks: Value = serde_json::from_slice(&std::fs::read(agy.join("config/hooks.json"))?)?;
+    let claude_settings: Value =
+        serde_json::from_slice(&std::fs::read(claude.join("settings.json"))?)?;
+    assert_eq!(
+        agy_hooks["check-shell"]["PreToolUse"][0]["matcher"],
+        "run_command"
+    );
+    assert_eq!(
+        claude_settings["hooks"]["PreToolUse"][0]["matcher"],
+        "Bash|PowerShell"
+    );
+    assert_eq!(
+        claude_settings["hooks"]["PostToolUse"][0]["matcher"],
+        "Edit|Write"
+    );
+    assert_eq!(
+        agy_hooks["check-edit"]["PostToolUse"][0]["matcher"],
+        "write_to_file|replace_file_content|multi_replace_file_content|write_file|edit_file"
+    );
+    let processor = agy_hooks["rtk-agy"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .context("missing RTK processor")?;
+    #[cfg(windows)]
+    let processor = crate::structured_generate::decode_ps_encoded_command(processor)
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(processor, "rtk hook antigravity");
+    assert!(
+        claude_settings["hooks"]["PreToolUse"]
+            .to_string()
+            .contains("rtk hook claude"),
+        "{claude_settings}"
+    );
+    assert_eq!(claude_settings["permissions"]["defaultMode"], "acceptEdits");
+    let agy_settings: Value =
+        serde_json::from_slice(&std::fs::read(agy.join("antigravity-cli/settings.json"))?)?;
+    assert_eq!(agy_settings["agentMode"], "accept-edits");
+    assert_eq!(std::fs::read_to_string(hook_path)?, hook);
+    assert_eq!(std::fs::read(main_claude)?, main_settings);
+    assert!(!home.join(".gemini/config/hooks.json").exists());
+    assert!(!home.join(".gemini/antigravity-cli/settings.json").exists());
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_session_uses_the_default_policy_and_mode() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    std::fs::write(
+        home.join(".zaino/policies/interactive.toml"),
+        "mode = 'default'\n",
+    )?;
+    let settings = home.join(".zaino/settings.toml");
+    for (id, policy, mode) in [(3, "", "auto"), (4, "default_policy = 'interactive'", "")] {
+        std::fs::write(&settings, policy)?;
+        let reply = send_rpc(&mut ws, id, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+        assert!(reply["error"].is_null(), "{reply}");
+        let file = private_dir(home, &reply)?.join("antigravity-cli/settings.json");
+        let native: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+        assert_eq!(native["agentMode"], mode);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+        }
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_session_refuses_an_unknown_policy_before_launch() -> anyhow::Result<()> {
+    let (harness, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    let role = home.join(".zaino/roles/reviewer.toml");
+    let contents = "policy = 'missing-policy'\n";
+    std::fs::write(&role, contents)?;
+    params["role"] = json!("reviewer");
+    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let error = reply["error"]["message"]
+        .as_str()
+        .context("expected a policy error")?;
+    assert!(error.contains("missing-policy"), "{error}");
+    assert!(error.contains("roles/reviewer.toml"), "{error}");
+    assert!(!home.join("repo/launch-record.json").exists());
+    assert!(!home.join("data/sessions/sess-1/config").exists());
+    assert_eq!(std::fs::read_to_string(role)?, contents);
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+fn private_dir(home: &std::path::Path, reply: &Value) -> anyhow::Result<std::path::PathBuf> {
+    let id = reply["result"]["session"]["id"]
+        .as_str()
+        .context("Session ID")?;
+    Ok(home.join("data/sessions").join(id).join("config"))
+}
+
+#[tokio::test]
+async fn permission_request_carries_applied_policy_file_names() -> anyhow::Result<()> {
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, params) = agy_fixture(program).await?;
+    drop(ws);
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    std::fs::write(
+        &settings,
+        existing.replace(
+            "[\"--record-launch\", \"launch-record.json\"]",
+            "[\"--scenario\", \"permission_allow_deny\"]",
+        ),
+    )?;
+    std::fs::write(
+        home.join(".zaino/policies/review.toml"),
+        "mode = 'accept_edits'\n",
+    )?;
+    std::fs::write(
+        home.join(".zaino/settings.toml"),
+        "default_policy = 'review'\n",
+    )?;
+
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+
+    // 1. Session with a Store policy file applied carries `review.toml`.
+    let created = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+    assert!(created["error"].is_null(), "{created}");
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .context("session id")?
+        .to_owned();
+
+    let prompt = send_rpc(
+        &mut ws,
+        3,
+        zaino_protocol::METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": session_id, "text": "check" })),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+
+    let (perm_event, _) = super::wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    assert_eq!(perm_event["event"]["policy_files"], json!(["review.toml"]));
+    let request_id = perm_event["event"]["request_id"]
+        .as_str()
+        .context("request_id")?
+        .to_owned();
+    let allow = send_rpc(
+        &mut ws,
+        4,
+        zaino_protocol::METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": session_id,
+            "request_id": request_id,
+            "decision": "allow"
+        })),
+    )
+    .await?;
+    assert!(allow["error"].is_null(), "{allow}");
+
+    // 2. After restart, persisted session.events replay still carries `review.toml`.
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 5).await?;
+    let events_reply = send_rpc(
+        &mut ws,
+        6,
+        zaino_protocol::METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": session_id })),
+    )
+    .await?;
+    let replayed = events_reply["result"]["events"]
+        .as_array()
+        .context("events array")?
+        .iter()
+        .find(|ev| ev["event"]["kind"] == "permission_requested")
+        .context("replayed permission_requested")?;
+    assert_eq!(replayed["event"]["policy_files"], json!(["review.toml"]));
+
+    // 3. Session with built-in default (no Store policy file) omits `policy_files`.
+    std::fs::write(harness.tmp.path().join(".zaino/settings.toml"), "")?;
+    let created_builtin = send_rpc(&mut ws, 7, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created_builtin["error"].is_null(), "{created_builtin}");
+    let builtin_id = created_builtin["result"]["session"]["id"]
+        .as_str()
+        .context("builtin session id")?
+        .to_owned();
+    let prompt_builtin = send_rpc(
+        &mut ws,
+        8,
+        zaino_protocol::METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": builtin_id, "text": "check" })),
+    )
+    .await?;
+    assert!(prompt_builtin["error"].is_null(), "{prompt_builtin}");
+    let (builtin_perm, _) = super::wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == builtin_id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    assert!(
+        builtin_perm["event"]["policy_files"].is_null(),
+        "expected no policy_files when built-in default applied: {builtin_perm}"
+    );
+    let builtin_req_id = builtin_perm["event"]["request_id"]
+        .as_str()
+        .context("builtin request_id")?
+        .to_owned();
+    let _ = send_rpc(
+        &mut ws,
+        9,
+        zaino_protocol::METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": builtin_id,
+            "request_id": builtin_req_id,
+            "decision": "deny"
+        })),
+    )
+    .await?;
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_session_updates_policy_files_only_when_config_rebuilt() -> anyhow::Result<()> {
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, params) = agy_fixture(program).await?;
+    drop(ws);
+    let home = harness.tmp.path().to_path_buf();
+    agy_test_login(&home)?;
+    let existing = std::fs::read_to_string(home.join("config/daemon.toml"))?;
+    std::fs::write(
+        home.join("config/daemon.toml"),
+        existing.replace(
+            "[\"--record-launch\", \"launch-record.json\"]",
+            "[\"--scenario\", \"permission_allow_deny\"]",
+        ),
+    )?;
+    std::fs::write(
+        home.join(".zaino/policies/review.toml"),
+        "mode = 'accept_edits'\n",
+    )?;
+    std::fs::write(
+        home.join(".zaino/policies/strict.toml"),
+        "mode = 'default'\n",
+    )?;
+    std::fs::write(
+        home.join(".zaino/settings.toml"),
+        "default_policy = 'review'\n",
+    )?;
+
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+
+    let created = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created["error"].is_null(), "{created}");
+    let session_id = created["result"]["session"]["id"]
+        .as_str()
+        .context("session id")?
+        .to_owned();
+    let config_dir = private_dir(&home, &created)?;
+
+    // Change policy while session is stopped, but keep its config dir intact.
+    let harness = harness.restart().await?;
+    std::fs::write(
+        harness.tmp.path().join(".zaino/settings.toml"),
+        "default_policy = 'strict'\n",
+    )?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 3).await?;
+    let prompt_kept = send_rpc(
+        &mut ws,
+        4,
+        zaino_protocol::METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": session_id, "text": "check-kept" })),
+    )
+    .await?;
+    assert!(prompt_kept["error"].is_null(), "{prompt_kept}");
+    let (perm_kept, _) = super::wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    assert_eq!(perm_kept["event"]["policy_files"], json!(["review.toml"]));
+    let req_kept = perm_kept["event"]["request_id"]
+        .as_str()
+        .context("request_id")?
+        .to_owned();
+    let _ = send_rpc(
+        &mut ws,
+        5,
+        zaino_protocol::METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": session_id,
+            "request_id": req_kept,
+            "decision": "allow"
+        })),
+    )
+    .await?;
+    let _ = super::wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+
+    // Now delete the config dir so resume rebuilds it from the current Store.
+    let harness = harness.restart().await?;
+    std::fs::remove_dir_all(&config_dir)?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 6).await?;
+    let prompt_rebuilt = send_rpc(
+        &mut ws,
+        7,
+        zaino_protocol::METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": session_id, "text": "check-rebuilt" })),
+    )
+    .await?;
+    assert!(prompt_rebuilt["error"].is_null(), "{prompt_rebuilt}");
+    let (perm_rebuilt, _) = super::wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == session_id && ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    assert_eq!(
+        perm_rebuilt["event"]["policy_files"],
+        json!(["strict.toml"])
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn policy_rules_unenforced_wire_flag_reflects_harness_and_rules() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::guards::policy_rules_unenforced_wire_flag_reflects_harness_and_rules",
+    )? {
+        return Ok(());
+    }
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, params) = agy_fixture(program).await?;
+    drop(ws);
+    let home = harness.tmp.path();
+    let store = home.join(".zaino");
+    agy_test_login(home)?;
+    std::fs::write(
+        home.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n", // secret-scan:allow
+    )?;
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    let program = toml::Value::String(program.to_owned());
+    std::fs::write(
+        settings,
+        format!("{existing}\n[programs.claude-agent-acp]\ncommand = {program}\n"),
+    )?;
+    std::fs::write(
+        store.join("settings.toml"),
+        "default_policy = 'review'\n[machines.sessions-test]\ndefault_policy = 'review'\n",
+    )?;
+    std::fs::write(
+        store.join("policies/review.toml"),
+        "mode = 'accept_edits'\ndeny = ['shell:rm -rf']\n",
+    )?;
+    let generated = daemon_cmd(&harness.tmp).arg("generate").output()?;
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let approved = daemon_cmd(&harness.tmp)
+        .args(["approve", "--all"])
+        .output()?;
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+
+    let agy = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+    assert!(agy["error"].is_null(), "{agy}");
+    assert_eq!(
+        agy["result"]["session"]["policy_rules_unenforced"],
+        json!(true),
+        "{agy}"
+    );
+
+    let mut claude_params = params;
+    claude_params["harness"] = json!("claude");
+    let claude = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(claude_params)).await?;
+    assert!(claude["error"].is_null(), "{claude}");
+    assert!(
+        claude["result"]["session"]
+            .get("policy_rules_unenforced")
+            .is_none(),
+        "false policy_rules_unenforced should be omitted from SessionDto JSON: {claude}"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}

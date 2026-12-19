@@ -28,6 +28,7 @@ pub(super) fn plan_settings_json(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
     allow: &mut CommandFilter<'_>,
+    fallback_policy: Option<&str>,
 ) -> Result<(), HarnessGenerationError> {
     let target = ctx.native_paths.settings_path();
     let resolved_settings = ctx
@@ -53,22 +54,23 @@ pub(super) fn plan_settings_json(
         .role
         .and_then(|role| {
             role.policy
-                .as_ref()
+                .as_deref()
                 .map(|policy| (policy, role.store_path.clone()))
         })
         .or_else(|| {
             resolved_settings
                 .as_ref()
-                .and_then(|s| s.default_policy.as_ref())
+                .and_then(|s| s.default_policy.as_deref())
                 .map(|policy| (policy, "settings.toml".to_owned()))
-        });
+        })
+        .or_else(|| fallback_policy.map(|policy| (policy, "settings.toml".to_owned())));
     if let Some((policy_id, source_store_path)) = policy_selection {
         let policy = ctx
             .store
             .structured
             .resolve_policy(policy_id)
             .ok_or_else(|| HarnessGenerationError::UnknownDefaultPolicy {
-                policy: policy_id.clone(),
+                policy: policy_id.to_owned(),
                 store_path: source_store_path.clone(),
             })?;
         let mut policy_sources = vec![source_store_path];
@@ -80,6 +82,9 @@ pub(super) fn plan_settings_json(
                 settings.any_substituted |= sub;
                 settings.sources.extend(policy_sources);
                 settings.sections.insert("permissions".to_owned(), perm_val);
+                if let Some(file_name) = crate::plan::policy_file_name(&policy) {
+                    plan.applied_policies.push(file_name);
+                }
             }
             Err(err) => {
                 plan.entry_errors.push(err);

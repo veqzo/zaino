@@ -269,7 +269,9 @@ fn canonical_existing_targets<'a>(
     Ok(out)
 }
 
-fn load_secrets(paths: &DaemonPaths) -> Result<(SecretMap, Vec<GenerateWarning>), GenerateError> {
+pub(crate) fn load_secrets(
+    paths: &DaemonPaths,
+) -> Result<(SecretMap, Vec<GenerateWarning>), GenerateError> {
     use std::io::Read as _;
 
     let mut secrets = SecretMap::new();

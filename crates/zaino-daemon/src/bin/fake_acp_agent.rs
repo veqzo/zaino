@@ -18,7 +18,11 @@ struct LaunchRecord {
 }
 
 fn record_launch() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(record_path) = std::env::var_os("ZAINO_FAKE_ACP_RECORD_PATH") else {
+    let record_arg = std::env::args_os()
+        .skip_while(|arg| arg != "--record-launch")
+        .nth(1);
+    let Some(record_path) = record_arg.or_else(|| std::env::var_os("ZAINO_FAKE_ACP_RECORD_PATH"))
+    else {
         return Ok(());
     };
     let path = PathBuf::from(record_path);
@@ -82,10 +86,98 @@ fn extract_prompt_text(params: Option<&Value>) -> String {
         .to_owned()
 }
 
+fn config_options(current: &str) -> Value {
+    json!([{
+        "id": "agent-model", "category": "model", "type": "select",
+        "name": "Model", "currentValue": current,
+        "options": [
+            {"value": "fast", "name": "Fast"},
+            {"value": "deep", "name": "Deep"}
+        ]
+    }])
+}
+
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     record_launch()?;
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--broken-rtk")
+    {
+        use std::io::Write as _;
+        writeln!(std::io::stderr(), "private detail\nversion unavailable")?;
+        return Ok(ExitCode::from(7));
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--fake-rtk" || arg == "--path-rtk" || arg == "--namesake")
+    {
+        use std::io::Write as _;
+        if std::env::args_os()
+            .nth(2)
+            .is_some_and(|arg| arg == "--version")
+        {
+            writeln!(std::io::stdout(), "rtk 1.3.0")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--fake-rtk" || arg == "--path-rtk")
+            && std::env::args_os().nth(2).is_some_and(|arg| arg == "gain")
+            && std::env::args_os()
+                .nth(3)
+                .is_some_and(|arg| arg == "--help")
+        {
+            writeln!(
+                std::io::stdout(),
+                "Show token savings summary and history\nUsage: {} gain [OPTIONS]\n{}",
+                if std::env::args_os()
+                    .nth(1)
+                    .is_some_and(|arg| arg == "--path-rtk")
+                {
+                    r"C:\Program Files\rtk.exe"
+                } else {
+                    "rtk"
+                },
+                "x".repeat(8192)
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let Some(record) = std::env::args_os().nth(3) {
+            let hold = PathBuf::from(record).with_extension("hold");
+            let start = Instant::now();
+            while hold.exists() && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        writeln!(std::io::stderr(), "package unavailable")?;
+        return Ok(ExitCode::FAILURE);
+    }
 
-    let scenario = std::env::var("ZAINO_FAKE_ACP_SCENARIO").unwrap_or_else(|_| "echo".to_owned());
+    let args: Vec<_> = std::env::args_os().collect();
+    if let Some(output) = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--usage-response").then_some(&pair[1]))
+    {
+        return fake_usage_command(&args, output);
+    }
+    if let Some(output) = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--account-response").then_some(&pair[1]))
+    {
+        return fake_account_command(&args, output);
+    }
+    let turn_error = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--turn-error").then_some(&pair[1]));
+
+    let turn_updates = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--turn-updates").then_some(&pair[1]));
+    let scenario = std::env::args()
+        .skip_while(|arg| arg != "--scenario")
+        .nth(1)
+        .or_else(|| std::env::var("ZAINO_FAKE_ACP_SCENARIO").ok())
+        .unwrap_or_else(|| "echo".to_owned());
     let (tx, rx) = mpsc::channel::<Option<Value>>();
 
     std::thread::spawn(move || {
@@ -139,16 +231,70 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             "session/new" => {
                 if let Some(req_id) = id {
+                    let mut result = json!({"sessionId": session_id});
+                    if scenario == "config_options" {
+                        result["configOptions"] = config_options("fast");
+                    }
+                    if scenario == "model_mode" {
+                        result["models"] = json!({
+                            "currentModelId": "fast",
+                            "availableModels": [
+                                {"modelId": "fast", "name": "Fast"},
+                                {"modelId": "deep", "name": "Deep"},
+                                {"modelId": "unavailable", "name": "Unavailable"}
+                            ]
+                        });
+                        result["modes"] = json!({
+                            "currentModeId": "default",
+                            "availableModes": [
+                                {"id": "default", "name": "Default"},
+                                {"id": "plan", "name": "Plan"}
+                            ]
+                        });
+                    }
                     send_json(
                         &mut stdout,
                         &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "sessionId": session_id
-                            }
+                            "jsonrpc": "2.0", "id": req_id, "result": result
                         }),
                     )?;
+                }
+            }
+            "session/set_model" | "session/set_mode" if scenario == "model_mode" => {
+                if let Some(req_id) = id {
+                    let accepted = params.is_some_and(|params| {
+                        params["sessionId"] == session_id
+                            && match method {
+                                "session/set_model" => {
+                                    matches!(params["modelId"].as_str(), Some("fast" | "deep"))
+                                }
+                                _ => matches!(params["modeId"].as_str(), Some("default" | "plan")),
+                            }
+                    });
+                    let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
+                    if accepted {
+                        reply["result"] = json!({});
+                    } else {
+                        reply["error"] =
+                            json!({"code": -32602, "message": "selection rejected by fake agent"});
+                    }
+                    send_json(&mut stdout, &reply)?;
+                }
+            }
+            "session/set_config_option" if scenario == "config_options" => {
+                if let Some(req_id) = id {
+                    let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
+                    if params.is_some_and(|p| {
+                        p["sessionId"] == session_id
+                            && p["configId"] == "agent-model"
+                            && p["value"] == "deep"
+                    }) {
+                        reply["result"] = json!({"configOptions": config_options("deep")});
+                    } else {
+                        reply["error"] =
+                            json!({"code": -32602, "message": "invalid config option"});
+                    }
+                    send_json(&mut stdout, &reply)?;
                 }
             }
             "session/load" => {
@@ -178,10 +324,47 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             "session/prompt" => {
+                if scenario == "text_only"
+                    && params
+                        .and_then(|p| p["prompt"].as_array())
+                        .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "resource_link"))
+                {
+                    send_json(
+                        &mut stdout,
+                        &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported content"}}),
+                    )?;
+                    continue;
+                }
+                if let Some([_, output]) = args.windows(2).find(|pair| pair[0] == "--record-prompt")
+                {
+                    std::fs::write(output, serde_json::to_vec(&params)?)?;
+                }
                 let prompt_text = extract_prompt_text(params);
                 let Some(req_id) = id else {
                     continue;
                 };
+                if let Some(path) = turn_error {
+                    let error: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                    send_json(
+                        &mut stdout,
+                        &json!({"jsonrpc":"2.0", "id":req_id, "error":error}),
+                    )?;
+                    continue;
+                }
+
+                if let Some(path) = turn_updates {
+                    let updates: Vec<Value> = serde_json::from_slice(&std::fs::read(path)?)?;
+                    for update in updates {
+                        send_json(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {"sessionId": session_id, "update": update}
+                            }),
+                        )?;
+                    }
+                }
 
                 let stop_reason = match scenario.as_str() {
                     "crash" => {
@@ -201,7 +384,13 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    "hold_open" => {
+                    "hold_open" | "orchestration"
+                        if scenario == "hold_open"
+                            || matches!(
+                                prompt_text.as_str(),
+                                "wait for child" | "fail after child"
+                            ) =>
+                    {
                         send_update(&mut stdout, &session_id, "holding open")?;
                         while let Ok(Some(next_msg)) = rx.recv() {
                             if next_msg.get("method").and_then(Value::as_str)
@@ -209,6 +398,13 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             {
                                 break;
                             }
+                        }
+                        if prompt_text == "fail after child" {
+                            send_json(
+                                &mut stdout,
+                                &json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32603,"message":"turn failed"}}),
+                            )?;
+                            continue;
                         }
                         "cancelled"
                     }
@@ -300,6 +496,41 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
     }
 
+    Ok(ExitCode::SUCCESS)
+}
+
+fn fake_usage_command(
+    args: &[std::ffi::OsString],
+    path: &std::ffi::OsStr,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use std::io::Write as _;
+
+    if !args.ends_with(&["-p", "/usage", "--output-format", "json"].map(std::ffi::OsString::from)) {
+        return Ok(ExitCode::FAILURE);
+    }
+    let payload = std::fs::read(path)?;
+    std::io::stdout().write_all(&payload)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn fake_account_command(
+    args: &[std::ffi::OsString],
+    path: &std::ffi::OsStr,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use std::io::Write as _;
+
+    if !args.ends_with(&["auth", "status", "--json"].map(std::ffi::OsString::from)) {
+        return Ok(ExitCode::FAILURE);
+    }
+    if let Some(var) = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--forbid-env").then_some(&pair[1]))
+        && std::env::var_os(var).is_some()
+    {
+        return Ok(ExitCode::FAILURE);
+    }
+    let payload = std::fs::read(path)?;
+    std::io::stdout().write_all(&payload)?;
     Ok(ExitCode::SUCCESS)
 }
 

@@ -24,11 +24,15 @@ const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTAL_PROBE_BUDGET: Duration = Duration::from_secs(10);
 const CACHE_MAX_AGE: Duration = Duration::from_hours(24 * 30);
 const CACHE_MAX_ENTRIES: usize = 512;
-const ENV_ALLOWLIST: [&str; 7] = [
+const ENV_ALLOWLIST: [&str; 11] = [
     "PATH",
     "HOME",
     "USERPROFILE",
     "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "COMSPEC",
+    "PATHEXT",
     "TEMP",
     "TMP",
     "LANG",

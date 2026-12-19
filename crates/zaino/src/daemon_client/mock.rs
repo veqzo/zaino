@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::sync::{broadcast, oneshot};
 use zaino_protocol::{
@@ -17,10 +17,13 @@ use zaino_protocol::{
     SessionArchiveResult, SessionCancelParams, SessionCancelResult, SessionCreateParams,
     SessionCreateResult, SessionDto, SessionGetParams, SessionGetResult, SessionListParams,
     SessionListResult, SessionPermissionParams, SessionPermissionResult, SessionPromptParams,
-    SessionPromptResult, SessionStateKind, SessionSubscribeParams, SessionSubscribeResult,
+    SessionPromptResult, SessionSetModeParams, SessionSetModeResult, SessionSetModelParams,
+    SessionSetModelResult, SessionStateKind, SessionSubscribeParams, SessionSubscribeResult,
     SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SyncRunResult, SyncStatusResult,
     WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
+
+use zaino_protocol::{LineupActivateParams, LineupListResult, UsageGetResult, UsageRefreshParams};
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
 
@@ -68,6 +71,13 @@ impl<T> ControlledResponses<T> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct MockWorkspaceConfirmation {
+    common_dir: String,
+    git_dir: String,
+    matches_workspace: Option<zaino_protocol::MatchingWorkspaceRef>,
+}
+
 /// Deterministic in-memory mock implementing [`DaemonClient`].
 #[derive(Debug)]
 pub struct MockDaemonClient {
@@ -84,6 +94,7 @@ pub struct MockDaemonClient {
     effective_result: Mutex<EffectiveComputeResult>,
     effective_calls: Mutex<Vec<EffectiveComputeParams>>,
     suggestions: Mutex<DirectoriesSuggestResult>,
+    workspace_paths: Mutex<Vec<String>>,
     suggest_calls: AtomicUsize,
     sync_status: Mutex<SyncStatusResult>,
     sync_run: Mutex<MockSyncRun>,
@@ -105,7 +116,21 @@ pub struct MockDaemonClient {
     restart_accepted: Mutex<bool>,
     sync_status_calls: AtomicUsize,
     workspaces: Mutex<Vec<WorkspaceDto>>,
+    workspace_add_calls: Mutex<Vec<WorkspaceAddParams>>,
+    workspace_confirmations: Mutex<HashMap<String, MockWorkspaceConfirmation>>,
+    workspace_add_responses: ControlledResponses<WorkspaceAddResult>,
+    diff: Mutex<Option<zaino_protocol::FileDiff>>,
+    pub(crate) install_calls: AtomicUsize,
+    pub(crate) patch_calls: AtomicUsize,
     sessions: Mutex<Vec<SessionDto>>,
+    session_configs: Mutex<HashMap<String, zaino_protocol::SessionEffectiveConfig>>,
+    session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
+    lineups: Mutex<LineupListResult>,
+    lineup_refusal: Mutex<Option<String>>,
+    fail_usage: AtomicBool,
+    rtk: Mutex<zaino_protocol::RtkStatus>,
+    usage: Mutex<UsageGetResult>,
+    usage_after_refresh: Mutex<UsageGetResult>,
     sync_run_calls: AtomicUsize,
     settings_update_calls: AtomicUsize,
     restart_calls: AtomicUsize,
@@ -169,6 +194,7 @@ impl MockDaemonClient {
                 warnings: Vec::new(),
             }),
             effective_calls: Mutex::new(Vec::new()),
+            workspace_paths: Mutex::default(),
             suggestions: Mutex::new(DirectoriesSuggestResult {
                 directories: Vec::new(),
             }),
@@ -234,7 +260,25 @@ impl MockDaemonClient {
             settings_update_calls: AtomicUsize::new(0),
             restart_calls: AtomicUsize::new(0),
             workspaces: Mutex::new(Vec::new()),
+            workspace_add_calls: Mutex::new(Vec::new()),
+            workspace_confirmations: Mutex::new(HashMap::new()),
+            workspace_add_responses: ControlledResponses::new(),
+            diff: Mutex::new(None),
+            install_calls: AtomicUsize::new(0),
+            patch_calls: AtomicUsize::new(0),
             sessions: Mutex::new(Vec::new()),
+            session_configs: Mutex::default(),
+            session_events: Mutex::new(Vec::new()),
+            lineups: Mutex::new(LineupListResult::default()),
+            lineup_refusal: Mutex::new(None),
+            fail_usage: AtomicBool::new(false),
+            rtk: Mutex::new(zaino_protocol::RtkStatus {
+                other_tool: false,
+                version: None,
+                wired: false,
+            }),
+            usage: Mutex::new(UsageGetResult::default()),
+            usage_after_refresh: Mutex::new(UsageGetResult::default()),
             shutdown_calls: AtomicUsize::new(0),
         }
     }
@@ -243,6 +287,18 @@ impl MockDaemonClient {
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_offline(&self, reason: Option<String>) {
         *self.fail_initialize.lock().expect("mock lock") = reason;
+    }
+
+    /// Supplies files for Workspace path completion.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_workspace_paths(&self, paths: Vec<String>) {
+        *self.workspace_paths.lock().expect("mock lock") = paths;
+    }
+
+    /// Supplies a single changed file and its patch.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_diff(&self, diff: zaino_protocol::FileDiff) {
+        *self.diff.lock().expect("mock lock") = Some(diff);
     }
 
     /// Replaces the entries returned by `config.list`.
@@ -438,9 +494,73 @@ impl MockDaemonClient {
         self.shutdown_calls.load(Ordering::SeqCst)
     }
 
+    /// Supplies Store Lineups and optional login refusal for a headless test.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_lineups(&self, result: LineupListResult, refusal: Option<String>) {
+        *self.lineups.lock().expect("mock lock") = result;
+        *self.lineup_refusal.lock().expect("mock lock") = refusal;
+    }
+
+    /// Publishes a new snapshot for the Usage RPC and sends the update notification.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_usage(&self, usage: UsageGetResult) {
+        *self.usage.lock().expect("mock lock") = usage;
+        self.emit_notification(DaemonNotification::UsageChanged);
+    }
+
+    /// Makes both Usage RPCs fail until the flag is cleared.
+    pub fn set_usage_failure(&self, fail: bool) {
+        self.fail_usage.store(fail, Ordering::SeqCst);
+    }
+
+    /// Sets the result returned by the mock Usage refresh.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_usage_after_refresh(&self, usage: UsageGetResult) {
+        *self.usage_after_refresh.lock().expect("mock lock") = usage;
+    }
+
     /// Emits a notification to all subscribers.
     pub fn emit_notification(&self, notification: DaemonNotification) {
         drop(self.notifications.send(notification));
+    }
+
+    /// Supplies the recorded launch config for a Session.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn record_session_config(
+        &self,
+        id: String,
+        config: zaino_protocol::SessionEffectiveConfig,
+    ) {
+        self.session_configs
+            .lock()
+            .expect("mock lock")
+            .insert(id, config);
+    }
+
+    /// Supplies persisted Session history without sending a live notification.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn record_session_event(&self, event: zaino_protocol::SessionEventEnvelope) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("mock lock")
+            .iter_mut()
+            .find(|session| session.id == event.session_id && session.latest_seq <= event.seq)
+        {
+            session.latest_seq = event.seq;
+            match &event.event {
+                zaino_protocol::SessionEventKind::ModelModeChanged { model, mode } => {
+                    session.model.clone_from(model);
+                    session.mode.clone_from(mode);
+                }
+                zaino_protocol::SessionEventKind::StateChanged { state, error, .. } => {
+                    session.state = *state;
+                    session.error.clone_from(error);
+                }
+                _ => {}
+            }
+        }
+        self.session_events.lock().expect("mock lock").push(event);
     }
 
     /// Replaces the `packages.list` result.
@@ -563,6 +683,123 @@ impl MockDaemonClient {
     }
 }
 
+fn selection_not_advertised(kind: &str) -> DaemonClientError {
+    DaemonClientError::Rpc {
+        code: DOMAIN_ERROR,
+        message: format!("Harness did not advertise the requested {kind}"),
+        data: None,
+    }
+}
+
+impl MockDaemonClient {
+    fn check_usage_failure(&self) -> MockResponse<()> {
+        if self.fail_usage.load(Ordering::SeqCst) {
+            return Err(DaemonClientError::Transport {
+                detail: "mock Usage request failed".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn select_session_choice(
+        &self,
+        session_id: &str,
+        choice: &str,
+        model: bool,
+    ) -> MockResponse<SessionDto> {
+        let lock_error = |_| DaemonClientError::Transport {
+            detail: "mock lock poisoned".into(),
+        };
+        let mut sessions = self.sessions.lock().map_err(lock_error)?;
+        let kind = if model { "model" } else { "mode" };
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.id == session_id)
+            .ok_or_else(|| selection_not_advertised(kind))?;
+        let selection = if model {
+            &mut session.model
+        } else {
+            &mut session.mode
+        };
+        let selected = selection
+            .as_mut()
+            .filter(|selection| selection.available.iter().any(|option| option.id == choice))
+            .ok_or_else(|| selection_not_advertised(kind))?;
+        selected.current_id = choice.into();
+        session.latest_seq += 1;
+        Ok(session.clone())
+    }
+
+    /// Configures `path` to require linked-worktree confirmation for `(common_dir, git_dir)`.
+    #[cfg(test)]
+    pub fn require_workspace_confirmation(
+        &self,
+        path: impl Into<String>,
+        common_dir: impl Into<String>,
+        git_dir: impl Into<String>,
+    ) {
+        self.workspace_confirmations
+            .lock()
+            .expect("mock lock")
+            .insert(
+                path.into(),
+                MockWorkspaceConfirmation {
+                    common_dir: common_dir.into(),
+                    git_dir: git_dir.into(),
+                    matches_workspace: None,
+                },
+            );
+    }
+
+    /// Configures `path` to require linked-worktree confirmation with a matching registered Workspace.
+    #[cfg(test)]
+    pub fn require_workspace_confirmation_with_match(
+        &self,
+        path: impl Into<String>,
+        common_dir: impl Into<String>,
+        git_dir: impl Into<String>,
+        matches_workspace: zaino_protocol::MatchingWorkspaceRef,
+    ) {
+        self.workspace_confirmations
+            .lock()
+            .expect("mock lock")
+            .insert(
+                path.into(),
+                MockWorkspaceConfirmation {
+                    common_dir: common_dir.into(),
+                    git_dir: git_dir.into(),
+                    matches_workspace: Some(matches_workspace),
+                },
+            );
+    }
+
+    /// Holds the next `workspace.add` response until the returned sender resolves.
+    #[cfg(test)]
+    pub fn hold_workspace_add(&self) -> oneshot::Sender<MockResponse<WorkspaceAddResult>> {
+        self.workspace_add_responses.hold()
+    }
+
+    /// Returns all recorded `workspace.add` parameter payloads.
+    #[cfg(test)]
+    pub fn workspace_add_calls(&self) -> Vec<WorkspaceAddParams> {
+        self.workspace_add_calls.lock().expect("mock lock").clone()
+    }
+
+    /// Sets `policy_rules_unenforced` on a mock Session DTO.
+    #[cfg(test)]
+    pub fn set_session_policy_rules_unenforced(&self, session_id: &str, unenforced: bool) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("mock lock")
+            .iter_mut()
+            .find(|session| session.id == session_id)
+        {
+            session.policy_rules_unenforced = unenforced;
+        }
+    }
+}
+
 impl DaemonClient for MockDaemonClient {
     fn initialize(&self) -> ClientFuture<'_, InitializeResult> {
         Box::pin(async move {
@@ -575,6 +812,8 @@ impl DaemonClient for MockDaemonClient {
                 });
             }
             Ok(InitializeResult {
+                container: false,
+                host_paths: std::collections::BTreeMap::new(),
                 protocol_version: ProtocolVersion::CURRENT,
                 daemon_proof: None,
                 daemon_version: "0.1.0-mock".to_owned(),
@@ -585,6 +824,8 @@ impl DaemonClient for MockDaemonClient {
                     skill_packages: true,
                     store_sync: true,
                     sessions: true,
+                    lineups: true,
+                    usage: false,
                     supported_harnesses: Vec::new(),
                 },
             })
@@ -979,6 +1220,42 @@ impl DaemonClient for MockDaemonClient {
 
     fn workspace_add(&self, params: WorkspaceAddParams) -> ClientFuture<'_, WorkspaceAddResult> {
         Box::pin(async move {
+            self.workspace_add_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params.clone());
+            if let Some(controlled) = self.workspace_add_responses.next().await {
+                return controlled;
+            }
+            let confirmation = self
+                .workspace_confirmations
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .get(&params.path)
+                .cloned();
+            if let Some(confirm) = confirmation
+                && params.confirmed_common_dir.as_deref() != Some(confirm.common_dir.as_str())
+            {
+                let reason = "This checkout is a linked worktree of another repository. Confirm its Git common directory to add it.".to_owned();
+                let data =
+                    serde_json::to_value(zaino_protocol::WorkspaceAddErrorData::ConfirmCommonDir {
+                        common_dir: confirm.common_dir,
+                        git_dir: confirm.git_dir,
+                        path: params.path,
+                        reason: reason.clone(),
+                        matches_workspace: confirm.matches_workspace,
+                    })
+                    .ok();
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: reason,
+                    data,
+                });
+            }
             let mut guard = self
                 .workspaces
                 .lock()
@@ -1006,6 +1283,122 @@ impl DaemonClient for MockDaemonClient {
         })
     }
 
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn lineup_list(&self) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move { Ok(self.lineups.lock().expect("mock lock").clone()) })
+    }
+
+    fn approve(&self, ids: Vec<String>) -> ClientFuture<'_, zaino_protocol::ConfigApproveResult> {
+        Box::pin(async move {
+            Ok(zaino_protocol::ConfigApproveResult {
+                approved: ids.len(),
+                pending_approvals: Vec::new(),
+            })
+        })
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn rtk(&self, action: super::RtkAction) -> ClientFuture<'_, zaino_protocol::RtkStatus> {
+        Box::pin(async move {
+            let mut status = self.rtk.lock().expect("mock lock");
+            match action {
+                super::RtkAction::Status => {}
+                super::RtkAction::InstallConfirmed => {
+                    self.install_calls.fetch_add(1, Ordering::SeqCst);
+                    status.version = Some("rtk fixture".to_owned());
+                }
+                super::RtkAction::Wire => status.wired = true,
+            }
+            Ok(status.clone())
+        })
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn usage_get(&self) -> ClientFuture<'_, UsageGetResult> {
+        Box::pin(async move {
+            self.check_usage_failure()?;
+            Ok(self.usage.lock().expect("mock lock").clone())
+        })
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn usage_refresh(&self, params: UsageRefreshParams) -> ClientFuture<'_, UsageGetResult> {
+        Box::pin(async move {
+            self.check_usage_failure()?;
+            let mut observed = self.usage.lock().expect("mock lock");
+            let after = self.usage_after_refresh.lock().expect("mock lock");
+            let id = params.harness.as_str();
+            if let Some(snapshot) = after.harnesses.get(id) {
+                observed.harnesses.insert(id.into(), snapshot.clone());
+            }
+            Ok(observed.clone())
+        })
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move {
+            let mut lineups = self.lineups.lock().expect("mock lock");
+            let refusal = self.lineup_refusal.lock().expect("mock lock");
+            if let Some(message) = refusal.as_deref() {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: message.to_owned(),
+                    data: None,
+                });
+            }
+            if !lineups.lineups.iter().any(|lineup| lineup.id == params.id) {
+                return Err(DaemonClientError::Rpc {
+                    code: DOMAIN_ERROR,
+                    message: "unknown Lineup".to_owned(),
+                    data: None,
+                });
+            }
+            lineups.active_id = Some(params.id);
+            self.emit_notification(DaemonNotification::LineupChanged);
+            Ok(lineups.clone())
+        })
+    }
+
+    fn workspace_diff(
+        &self,
+        _params: zaino_protocol::WorkspaceDiffParams,
+    ) -> ClientFuture<'_, Vec<zaino_protocol::DiffFile>> {
+        Box::pin(async move {
+            Ok(self
+                .diff
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".into(),
+                })?
+                .iter()
+                .map(|d| d.file.clone())
+                .collect())
+        })
+    }
+    fn file_diff(
+        &self,
+        params: zaino_protocol::FileDiffParams,
+    ) -> ClientFuture<'_, zaino_protocol::FileDiff> {
+        self.patch_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            self.diff
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".into(),
+                })?
+                .as_ref()
+                .filter(|d| d.file.path == params.path)
+                .map(|d| zaino_protocol::FileDiff {
+                    file: d.file.clone(),
+                    patch: d.patch.clone(),
+                    sizes: d.sizes,
+                })
+                .ok_or_else(|| DaemonClientError::Transport {
+                    detail: "missing patch".into(),
+                })
+        })
+    }
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
         Box::pin(async move {
             let guard = self
@@ -1030,9 +1423,17 @@ impl DaemonClient for MockDaemonClient {
                 })?;
             let id = format!("sess-{}", guard.len() + 1);
             let session = SessionDto {
+                mode: None,
                 id,
                 workspace_id: params.workspace_id,
                 harness: params.harness,
+                lineup_id: None,
+                model: params
+                    .model
+                    .map(|current_id| zaino_protocol::SessionSelection {
+                        current_id,
+                        available: Vec::new(),
+                    }),
                 role: params.role,
                 title: params.title,
                 state: SessionStateKind::Idle,
@@ -1040,6 +1441,7 @@ impl DaemonClient for MockDaemonClient {
                 read_only: false,
                 read_only_reason: None,
                 archived: false,
+                policy_rules_unenforced: false,
                 latest_seq: 0,
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -1093,6 +1495,33 @@ impl DaemonClient for MockDaemonClient {
         })
     }
 
+    fn complete_paths(
+        &self,
+        params: zaino_protocol::CompletePathsParams,
+    ) -> ClientFuture<'_, zaino_protocol::CompletePathsResult> {
+        Box::pin(async move {
+            let paths = self
+                .workspace_paths
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".into(),
+                })?
+                .iter()
+                .filter(|path| {
+                    params
+                        .query
+                        .as_ref()
+                        .is_some_and(|query| path.contains(query))
+                })
+                .map(|path| zaino_protocol::PathCompletion {
+                    path: path.clone(),
+                    kind: zaino_protocol::PathKind::File,
+                })
+                .collect();
+            Ok(zaino_protocol::CompletePathsResult { paths })
+        })
+    }
+
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult> {
         Box::pin(async move {
             let mut guard = self
@@ -1110,9 +1539,18 @@ impl DaemonClient for MockDaemonClient {
                     data: None,
                 })?;
             session.state = SessionStateKind::WaitingForReply;
-            Ok(SessionPromptResult {
-                session: session.clone(),
-            })
+            session.latest_seq += 1;
+            let event = zaino_protocol::SessionEventEnvelope {
+                session_id: session.id.clone(),
+                seq: session.latest_seq,
+                timestamp_ms: 0,
+                event: zaino_protocol::SessionEventKind::PromptSubmitted { text: params.text },
+            };
+            let session = session.clone();
+            drop(guard);
+            self.record_session_event(event.clone());
+            self.emit_notification(DaemonNotification::SessionEvent(event));
+            Ok(SessionPromptResult { session })
         })
     }
 
@@ -1136,6 +1574,26 @@ impl DaemonClient for MockDaemonClient {
             Ok(SessionCancelResult {
                 session: session.clone(),
             })
+        })
+    }
+
+    fn session_set_model(
+        &self,
+        params: SessionSetModelParams,
+    ) -> ClientFuture<'_, SessionSetModelResult> {
+        Box::pin(async move {
+            self.select_session_choice(&params.session_id, &params.model_id, true)
+                .map(|session| SessionSetModelResult { session })
+        })
+    }
+
+    fn session_set_mode(
+        &self,
+        params: SessionSetModeParams,
+    ) -> ClientFuture<'_, SessionSetModeResult> {
+        Box::pin(async move {
+            self.select_session_choice(&params.session_id, &params.mode_id, false)
+                .map(|session| SessionSetModeResult { session })
         })
     }
 
@@ -1212,10 +1670,31 @@ impl DaemonClient for MockDaemonClient {
                     message: format!("session `{}` not found", params.session_id),
                     data: None,
                 })?;
-            let latest_seq = session.latest_seq;
+            let events: Vec<_> = self
+                .session_events
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".into(),
+                })?
+                .iter()
+                .filter(|event| {
+                    event.session_id == params.session_id
+                        && event.seq > params.after_seq.unwrap_or(0)
+                })
+                .cloned()
+                .collect();
+            let latest_seq = events.last().map_or(session.latest_seq, |event| event.seq);
             Ok(SessionSubscribeResult {
+                effective_config: self
+                    .session_configs
+                    .lock()
+                    .map_err(|_| DaemonClientError::Transport {
+                        detail: "mock lock poisoned".into(),
+                    })?
+                    .get(&params.session_id)
+                    .cloned(),
                 session,
-                events: Vec::new(),
+                events,
                 latest_seq,
             })
         })

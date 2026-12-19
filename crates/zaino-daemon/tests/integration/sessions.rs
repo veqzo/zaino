@@ -1,3 +1,11 @@
+mod completion;
+mod guards;
+mod lineups;
+mod orchestration;
+mod rtk;
+mod subagents;
+mod usage;
+
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -22,8 +30,9 @@ use zaino_daemon::{
 use zaino_protocol::{
     DOMAIN_ERROR, DaemonAuth, INCOMPATIBLE_VERSION, METHOD_INITIALIZE, METHOD_SESSION_ARCHIVE,
     METHOD_SESSION_CANCEL, METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST,
-    METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE,
-    METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_SESSION_EVENT, PROTOCOL_VERSION,
+    METHOD_SESSION_PERMISSION, METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE,
+    METHOD_SESSION_SET_MODEL, METHOD_SESSION_SUBSCRIBE, METHOD_WORKSPACE_ADD,
+    METHOD_WORKSPACE_LIST, NOTIFY_SESSION_EVENT, PROTOCOL_VERSION,
 };
 
 type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -299,10 +308,12 @@ fn fake_acp_agent_records_argv_cwd_and_env_names_without_values() -> anyhow::Res
     let argv = recorded["argv"].as_array().expect("argv array");
     assert!(argv.iter().any(|v| v == "--fake-flag"));
     assert!(argv.iter().any(|v| v == "alpha"));
-    assert_eq!(
-        recorded["cwd"].as_str().map(Path::new),
-        Some(work_dir.as_path())
-    );
+    let expected_cwd = dunce::canonicalize(&work_dir)?;
+    let recorded_cwd = recorded["cwd"]
+        .as_str()
+        .map(dunce::canonicalize)
+        .transpose()?;
+    assert_eq!(recorded_cwd, Some(expected_cwd));
     let env_names = recorded["env_names"].as_array().expect("env_names array");
     assert!(env_names.iter().any(|v| v == "ZAINO_FAKE_TEST_SECRET"));
 
@@ -360,6 +371,463 @@ where
             return Ok((ev, seen));
         }
     }
+}
+
+async fn agy_fixture(program: &str) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
+    let harness = SessionTestHarness::start().await?;
+    let home = harness.tmp.path();
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    let program = toml::Value::String(program.to_owned());
+    std::fs::write(
+        settings,
+        format!(
+            "{existing}\n[programs.agy]\ncommand = {program}\nargs = [\"--record-launch\", \"launch-record.json\"]\n"
+        ),
+    )?;
+    let harness = harness.restart().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    let params = json!({
+        "workspace_id": added["result"]["workspace"]["id"],
+        "harness": "agy",
+        "title": "Build"
+    });
+    Ok((harness, ws, params))
+}
+
+fn agy_test_login(home: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let token = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(token.parent().context("token parent")?)?;
+    std::fs::write(&token, b"synthetic fixture")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(token)
+}
+
+#[tokio::test]
+async fn subscription_replays_launch_config_after_files_change() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    let rules = home.join(".zaino/rules");
+    std::fs::create_dir_all(&rules)?;
+    std::fs::write(
+        rules.join("launch.md"),
+        "---\nroot: true\n---\nShared instructions.\n",
+    )?;
+    let project = home.join("repo/AGENTS.md");
+    std::fs::write(&project, "Project instructions.")?;
+    let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let id = created["result"]["session"]["id"]
+        .as_str()
+        .context("created Session")?;
+    std::fs::remove_file(rules.join("launch.md"))?;
+    let canonical_project = project.canonicalize()?;
+    std::fs::remove_file(&project)?;
+    drop(ws);
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let response = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": 0})),
+    )
+    .await?;
+    let config = &response["result"]["effective_config"];
+    let rows = config["rows"].as_array().context("recorded config")?;
+    assert!(
+        rows.iter()
+            .any(|row| row["source"]["store_path"] == "rules/launch.md"),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["path"] == canonical_project.to_string_lossy().as_ref()),
+        "{rows:?}"
+    );
+    assert!(config["total_at_start_tokens"].as_u64().unwrap_or_default() > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_session_isolates_role_config_and_removes_it_on_archive() -> anyhow::Result<()> {
+    let (harness, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    let store = home.join(".zaino");
+    std::fs::create_dir_all(store.join("roles"))?;
+    std::fs::create_dir_all(store.join("rules"))?;
+    std::fs::write(
+        store.join("roles/build.toml"),
+        "name = 'Build'\ninstructions = 'Build instructions.'\npolicy = 'readonly-audit'\n",
+    )?;
+    std::fs::write(
+        store.join("settings.toml"),
+        "default_policy = 'standard-dev'\n",
+    )?;
+    std::fs::write(
+        store.join("rules/base.md"),
+        "---\nroot: true\nroles: [build]\n---\nShared rule.\n",
+    )?;
+    std::fs::write(
+        store.join("rules/other.md"),
+        "---\nroles: [review]\n---\nReview rule.\n",
+    )?;
+    let token = agy_test_login(home)?;
+    params["role"] = json!("build");
+    let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created["error"].is_null(), "create failed: {created}");
+    let launch: Value =
+        serde_json::from_slice(&std::fs::read(home.join("repo/launch-record.json"))?)?;
+    let argv = launch["argv"].as_array().context("recorded arguments")?;
+    assert_eq!(argv.len(), 6);
+    assert_eq!(
+        &argv[1..5],
+        &[
+            json!("--record-launch"),
+            json!("launch-record.json"),
+            json!("acp"),
+            json!("--gemini-dir")
+        ]
+    );
+    let dir = Path::new(argv[5].as_str().context("Session config dir")?);
+    let policy_file = dir.join("antigravity-cli/settings.json");
+    let policy: Value = serde_json::from_slice(
+        &std::fs::read(&policy_file).context("private agy policy settings")?,
+    )?;
+    assert_eq!(policy["agentMode"], "plan");
+    let rule = dir.join("config/AGENTS.md");
+    let instructions = std::fs::read_to_string(&rule)?;
+    assert!(instructions.contains("Shared rule."));
+    assert!(instructions.contains("Build instructions."));
+    assert!(!dir.join("config/rules/other.md").exists());
+    let link = dir.join("antigravity-cli/antigravity-oauth-token");
+    #[cfg(target_os = "linux")]
+    assert_eq!(std::fs::read_link(link)?, token);
+    #[cfg(not(target_os = "linux"))]
+    assert!(!link.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(dir)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(rule)?.permissions().mode() & 0o777, 0o600);
+    }
+
+    let id = &created["result"]["session"]["id"];
+    // Model an existing Session from before both Harnesses shared a config layout.
+    let old_root = home.join("data").join("session-configs");
+    std::fs::create_dir(&old_root)?;
+    let legacy_dir = old_root.join(id.as_str().context("Session ID")?);
+    std::fs::rename(dir, &legacy_dir)?;
+    std::fs::remove_file(store.join("roles/build.toml"))?;
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "resumed"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "resume failed: {prompt}");
+    wait_for_event(&mut ws, |event| {
+        event["event"]["kind"] == "agent_message_chunk" && event["event"]["text"] == "echo:resumed"
+    })
+    .await?;
+    let resumed: Value = serde_json::from_slice(&std::fs::read(
+        harness.tmp.path().join("repo/launch-record.json"),
+    )?)?;
+    let resumed = resumed["argv"].as_array().context("resumed arguments")?;
+    assert_eq!(&resumed[..5], &argv[..5]);
+    assert_eq!(resumed[5], json!(legacy_dir));
+    let resumed_policy: Value = serde_json::from_slice(&std::fs::read(
+        legacy_dir.join("antigravity-cli/settings.json"),
+    )?)?;
+    assert_eq!(resumed_policy["agentMode"], "plan");
+    let archived = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(archived["result"]["session"]["archived"], true);
+    assert!(!legacy_dir.exists());
+    assert_eq!(std::fs::read(token)?, b"synthetic fixture");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn agy_session_refuses_missing_linux_login_without_leaving_config() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let error = reply["error"]["message"]
+        .as_str()
+        .context("expected a launch error")?;
+    assert!(error.contains("antigravity-oauth-token"), "{error}");
+    assert!(!harness.tmp.path().join("repo/launch-record.json").exists());
+    assert!(
+        !harness
+            .tmp
+            .path()
+            .join("data/sessions/sess-1/config")
+            .exists()
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_session_spawn_failure_removes_config_and_preserves_login() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture("./nonexistent-acp-program").await?;
+    let token = agy_test_login(harness.tmp.path())?;
+    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let error = reply["error"]["message"]
+        .as_str()
+        .context("expected a spawn error")?;
+    assert!(error.contains("nonexistent-acp-program"), "{error}");
+    assert!(
+        !harness
+            .tmp
+            .path()
+            .join("data/sessions/sess-1/config")
+            .exists()
+    );
+    assert_eq!(std::fs::read(token)?, b"synthetic fixture");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_session_refuses_unapproved_commands_before_launch() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    let _token = agy_test_login(home)?;
+    let mcp_path = home.join(".zaino/mcp/example.toml");
+    std::fs::create_dir_all(mcp_path.parent().context("MCP parent")?)?;
+    let original = "command = 'fixture-command'\nharnesses = ['agy']\n";
+    std::fs::write(&mcp_path, original)?;
+
+    let reply = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    let error = reply["error"]["message"]
+        .as_str()
+        .context("expected an approval error")?;
+    assert!(error.contains("Machine approval"), "{error}");
+    assert!(error.contains("mcp/example.toml"), "{error}");
+    assert!(!home.join("repo/launch-record.json").exists());
+    assert_eq!(std::fs::read_to_string(mcp_path)?, original);
+    assert!(!home.join("data/sessions/sess-1/config").exists());
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_session_reports_missing_login_before_launch() -> anyhow::Result<()> {
+    if rerun_without_claude_login("sessions::claude_session_reports_missing_login_before_launch")? {
+        return Ok(());
+    }
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(&mut ws, 2, METHOD_WORKSPACE_ADD, Some(json!({"path":repo}))).await?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id": added["result"]["workspace"]["id"],
+            "harness": "claude",
+        })),
+    )
+    .await?;
+    assert!(
+        created["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("CLAUDE_CODE_OAUTH_TOKEN"),
+        "{created}"
+    );
+    assert!(
+        !harness
+            .tmp
+            .path()
+            .join("data/sessions/sess-1/config")
+            .exists()
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_session_uses_private_role_config_and_removes_it_on_archive() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::claude_session_uses_private_role_config_and_removes_it_on_archive",
+    )? {
+        return Ok(());
+    }
+    let harness = SessionTestHarness::start().await?;
+    let root = harness.tmp.path();
+    let store = root.join(".zaino");
+    let main_memory = root.join(".claude/CLAUDE.md");
+    std::fs::create_dir(root.join(".claude"))?;
+    std::fs::write(&main_memory, b"Main config memory")?;
+    std::fs::write(
+        store.join("roles/reviewer.toml"),
+        "instructions = 'Review the change.'\npolicy = 'review'\n",
+    )?;
+    std::fs::write(
+        store.join("policies/review.toml"),
+        "mode = 'default'\ndeny = ['${SESSION_TEST_TOOL}']\n",
+    )?;
+    std::fs::write(
+        store.join("rules/selected.md"),
+        "---\nroles: [reviewer]\nmachines: [sessions-test]\n---\nSelected rule.\n",
+    )?;
+    std::fs::write(
+        store.join("rules/other.md"),
+        "---\nroles: [implementer]\n---\nOther rule.\n",
+    )?;
+    let record_path = root.join("launch.json");
+    let local_settings = root.join("config/daemon.toml");
+    let mut settings: toml::Value = toml::from_str(&format!(
+        "{}\n[usage.claude]\nbase_url = 'http://127.0.0.1:0'\n",
+        std::fs::read_to_string(&local_settings)?
+    ))?;
+    let programs = toml::from_str(&format!(
+        "[claude-agent-acp]\ncommand = {}\nargs = ['--record-launch', {}]\n",
+        json!(env!("CARGO_BIN_EXE_fake-acp-agent")),
+        json!(record_path),
+    ))?;
+    settings
+        .as_table_mut()
+        .context("settings table")?
+        .insert("programs".to_owned(), programs);
+    std::fs::write(&local_settings, toml::to_string(&settings)?)?;
+    std::fs::write(
+        root.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\nSESSION_TEST_TOOL=Bash\n", // secret-scan:allow
+    )?;
+    let harness = harness.restart().await?;
+    let workspace = harness.tmp.path().join("repo");
+    init_git_repo(&workspace)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path":workspace})),
+    )
+    .await?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id": added["result"]["workspace"]["id"],
+            "harness": "claude",
+            "role": "reviewer",
+        })),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    let record: Value = serde_json::from_slice(&std::fs::read(record_path)?)?;
+    let argv = record["argv"].as_array().context("argv")?;
+    let flag = argv
+        .iter()
+        .position(|arg| arg == "--settings")
+        .context("--settings")?;
+    let settings_file = Path::new(argv[flag + 1].as_str().context("settings path")?);
+    let config_dir = settings_file.parent().context("Session config dir")?;
+    assert!(config_dir.starts_with(harness.tmp.path().join("data")));
+    let env_names = record["env_names"].as_array().context("env names")?;
+    assert!(env_names.contains(&json!("CLAUDE_CONFIG_DIR")));
+    assert!(env_names.contains(&json!("CLAUDE_CODE_OAUTH_TOKEN")));
+    let settings: Value = serde_json::from_slice(&std::fs::read(settings_file)?)?;
+    assert_eq!(settings["permissions"]["deny"], json!(["Bash"]));
+    assert_eq!(
+        settings["claudeMdExcludes"],
+        json!([format!("{}/.claude/**", harness.tmp.path().display()).replace('\\', "/")])
+    );
+    assert!(std::fs::read_to_string(config_dir.join("CLAUDE.md"))?.contains("Review the change."));
+    assert!(config_dir.join("rules/selected.md").is_file());
+    assert!(!config_dir.join("rules/other.md").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            settings_file.metadata()?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let session_id = &created["result"]["session"]["id"];
+    std::fs::remove_file(harness.tmp.path().join(".zaino/roles/reviewer.toml"))?;
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let resumed = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": session_id, "text": "Resume the review."})),
+    )
+    .await?;
+    assert!(resumed["error"].is_null(), "{resumed}");
+    assert!(std::fs::read_to_string(config_dir.join("CLAUDE.md"))?.contains("Review the change."));
+
+    let archived = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_ARCHIVE,
+        Some(json!({
+            "session_id": session_id,
+        })),
+    )
+    .await?;
+    assert_eq!(archived["result"]["session"]["archived"], true);
+    assert!(!config_dir.exists());
+    assert!(
+        config_dir
+            .parent()
+            .context("Session directory")?
+            .join("events.jsonl")
+            .is_file()
+    );
+    assert_eq!(std::fs::read(main_memory)?, b"Main config memory");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+fn rerun_without_claude_login(test: &str) -> anyhow::Result<bool> {
+    if std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_none() {
+        return Ok(false);
+    }
+    let status = Command::new(std::env::current_exe()?)
+        .args(["--exact", test])
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .status()?;
+    anyhow::ensure!(status.success(), "isolated Session test failed");
+    Ok(true)
 }
 
 #[tokio::test]
@@ -1203,3 +1671,188 @@ async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow:
     harness.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn session_switches_model_advertised_as_config_option() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("config_options").await?;
+    assert_eq!(session["model"]["current_id"], "fast");
+    assert!(session["mode"].is_null());
+    let reply = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": session["id"], "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        reply["result"]["session"]["model"]["current_id"], "deep",
+        "{reply}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+async fn start_switch_session(
+    scenario: &str,
+) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
+    let harness = SessionTestHarness::start().await?;
+    register_fake_harness(&harness.handle, scenario, None, Vec::new());
+    let repo_dir = harness.tmp.path().join("repo");
+    init_git_repo(&repo_dir)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_dir})),
+    )
+    .await?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id": added["result"]["workspace"]["id"], "harness": "fake"})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    Ok((harness, ws, created["result"]["session"].clone()))
+}
+
+#[tokio::test]
+async fn session_switches_advertised_model_and_mode() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("model_mode").await?;
+    let id = &session["id"];
+    assert_eq!(session["model"]["current_id"], "fast");
+    assert_eq!(session["mode"]["current_id"], "default");
+    assert_eq!(session["model"]["available"][1]["id"], "deep");
+    assert_eq!(session["mode"]["available"][1]["id"], "plan");
+    let mut listener = harness.connect().await?;
+    initialize_v3(&mut listener, 1).await?;
+    let subscribed = send_rpc(
+        &mut listener,
+        2,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": session["latest_seq"]})),
+    )
+    .await?;
+    assert!(subscribed["error"].is_null(), "{subscribed}");
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        model["result"]["session"]["model"]["current_id"], "deep",
+        "{model}"
+    );
+    let mode = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_SET_MODE,
+        Some(json!({"session_id": id, "mode_id": "plan"})),
+    )
+    .await?;
+    assert_eq!(
+        mode["result"]["session"]["mode"]["current_id"], "plan",
+        "{mode}"
+    );
+    let (model, _) = wait_for_event(&mut listener, |event| {
+        event["event"]["kind"] == "model_mode_changed"
+    })
+    .await?;
+    let (mode, _) = wait_for_event(&mut listener, |event| {
+        event["event"]["kind"] == "model_mode_changed"
+    })
+    .await?;
+    assert_eq!(model["event"]["model"]["current_id"], "deep");
+    assert_eq!(mode["event"]["mode"]["current_id"], "plan");
+    assert_eq!(
+        mode["seq"].as_u64(),
+        model["seq"].as_u64().map(|seq| seq + 1)
+    );
+    for (request, requested, reason) in [
+        (6, "unknown", "did not advertise"),
+        (7, "unavailable", "selection rejected by fake agent"),
+    ] {
+        let reply = send_rpc(
+            &mut ws,
+            request,
+            METHOD_SESSION_SET_MODEL,
+            Some(json!({"session_id": id, "model_id": requested})),
+        )
+        .await?;
+        assert_eq!(reply["error"]["code"], DOMAIN_ERROR);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(reason),
+            "{reply}"
+        );
+    }
+    let persisted = harness.restart().await?;
+    let mut ws = persisted.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let reply = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    let stored = &reply["result"]["session"];
+    assert_eq!(stored["latest_seq"], mode["seq"]);
+    assert_eq!(
+        stored["model"],
+        json!({"current_id": "deep", "available": []})
+    );
+    assert_eq!(
+        stored["mode"],
+        json!({"current_id": "plan", "available": []})
+    );
+    let subscription = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": model["seq"]})),
+    )
+    .await?;
+    assert_eq!(subscription["result"]["events"], json!([mode]));
+    persisted.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_switches_only_when_harness_advertises_choices() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("basic").await?;
+    assert!(session["model"].is_null());
+    assert!(session["mode"].is_null());
+    for (request, method, params, kind) in [
+        (
+            4,
+            METHOD_SESSION_SET_MODEL,
+            json!({"session_id": session["id"], "model_id": "deep"}),
+            "model",
+        ),
+        (
+            5,
+            METHOD_SESSION_SET_MODE,
+            json!({"session_id": session["id"], "mode_id": "plan"}),
+            "mode",
+        ),
+    ] {
+        let reply = send_rpc(&mut ws, request, method, Some(params)).await?;
+        assert_eq!(reply["error"]["code"], DOMAIN_ERROR);
+        assert_eq!(
+            reply["error"]["message"],
+            format!("Harness did not advertise the requested {kind}")
+        );
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+#[path = "worktrees.rs"]
+mod worktrees;

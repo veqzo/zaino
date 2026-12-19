@@ -5,15 +5,25 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionStateKind};
+use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind};
 
 /// Persisted metadata for a single Session stored under `<data_dir>/sessions/<id>/meta.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PersistedSessionMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
     pub(crate) dto: SessionDto,
+    #[serde(default)]
+    pub(crate) orchestration: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
+    pub(crate) pending_results: std::collections::VecDeque<u64>,
     pub(crate) cwd: PathBuf,
     pub(crate) agent_session_id: Option<String>,
     pub(crate) supports_load_session: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) applied_policies: Vec<String>,
 }
 
 /// Manages Session directories, `meta.json`, and `events.jsonl` in the Daemon data directory.
@@ -32,6 +42,16 @@ impl SessionDiskStore {
 
     fn session_dir(&self, session_id: &str) -> PathBuf {
         self.sessions_root.join(session_id)
+    }
+
+    pub(crate) fn config_dir(&self, session_id: &str) -> std::io::Result<PathBuf> {
+        let valid = session_id
+            .strip_prefix("sess-")
+            .is_some_and(|seq| !seq.is_empty() && seq.bytes().all(|byte| byte.is_ascii_digit()));
+        if !valid {
+            return Err(std::io::Error::other("invalid persisted Session ID"));
+        }
+        Ok(self.session_dir(session_id).join("config"))
     }
 
     /// Atomically writes `meta.json` for a Session.
@@ -96,6 +116,26 @@ impl SessionDiskStore {
                 Vec::new()
             };
 
+            // Recover a selection event written before its metadata snapshot.
+            for event in events
+                .iter()
+                .rev()
+                .take_while(|event| event.seq > meta.dto.latest_seq)
+            {
+                if let SessionEventKind::ModelModeChanged { model, mode } = &event.event {
+                    meta.dto.model.clone_from(model);
+                    meta.dto.mode.clone_from(mode);
+                    break;
+                }
+            }
+            // The current selection is historical until a live Harness advertises choices.
+            for selection in [&mut meta.dto.model, &mut meta.dto.mode]
+                .into_iter()
+                .flatten()
+            {
+                selection.available.clear();
+            }
+
             if let Some(last) = events.last() {
                 meta.dto.latest_seq = last.seq;
             } else {
@@ -146,4 +186,63 @@ fn load_events_jsonl(path: &Path) -> std::io::Result<Vec<SessionEventEnvelope>> 
     }
 
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_dto_omits_false_policy_rules_unenforced_and_meta_parses_without_it()
+    -> std::io::Result<()> {
+        let dto = SessionDto {
+            id: "sess-1".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            harness: "fake".to_owned(),
+            lineup_id: None,
+            role: Some("Default".to_owned()),
+            title: None,
+            model: None,
+            mode: None,
+            state: SessionStateKind::Idle,
+            error: None,
+            read_only: false,
+            read_only_reason: None,
+            archived: false,
+            policy_rules_unenforced: false,
+            latest_seq: 0,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let dto_json = serde_json::to_value(&dto).map_err(std::io::Error::other)?;
+        assert!(
+            dto_json.get("policy_rules_unenforced").is_none(),
+            "false policy_rules_unenforced must be omitted: {dto_json}"
+        );
+
+        let dir = tempfile::tempdir()?;
+        let store = SessionDiskStore::new(dir.path());
+        let meta = PersistedSessionMeta {
+            effective_config: None,
+            dto,
+            orchestration: false,
+            parent_id: None,
+            pending_results: std::collections::VecDeque::new(),
+            cwd: dir.path().to_path_buf(),
+            agent_session_id: None,
+            supports_load_session: false,
+            applied_policies: Vec::new(),
+        };
+        store.save_meta(&meta)?;
+        let raw_meta = fs::read_to_string(dir.path().join("sessions/sess-1/meta.json"))?;
+        assert!(
+            !raw_meta.contains("policy_rules_unenforced"),
+            "stored meta.json should omit false policy_rules_unenforced: {raw_meta}"
+        );
+
+        let loaded = store.load_all()?;
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].0.dto.policy_rules_unenforced);
+        Ok(())
+    }
 }

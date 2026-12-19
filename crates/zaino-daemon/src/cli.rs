@@ -11,8 +11,9 @@ use zaino_config::{
     validate_remote_url,
 };
 use zaino_harness::Harness;
+use zaino_protocol::escape_terminal_text;
 
-use crate::generate::approval::approve;
+use crate::generate::approval::approve_with_details;
 use crate::generate::{
     GenerateError, GenerateOptions, GenerateReport, run_generate_with_options,
     run_generate_with_prompt,
@@ -46,6 +47,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Forward WebSocket frames over SSH stdio to the loopback Daemon.
+    Bridge,
     /// Initialize the Store and Machine-local Daemon configuration.
     Init {
         /// Unique name for this Machine.
@@ -224,6 +227,9 @@ pub enum DaemonError {
     /// Evaluating Effective config failed.
     #[error(transparent)]
     Status(#[from] StatusError),
+    /// The SSH Bridge failed.
+    #[error("bridge failed: {0}")]
+    Bridge(anyhow::Error),
     /// WebSocket server failed to start or run.
     #[error(transparent)]
     Serve(#[from] ServerError),
@@ -265,14 +271,24 @@ where
         } => run_init(&machine, remote.as_deref(), role.as_deref(), out),
         Command::Generate { overwrite } => run_generate_command(overwrite, out, err),
         Command::Approve { all, ids } => {
-            let result = approve(&DaemonPaths::resolve_from_env()?, &ids, all)?;
+            let outcome = approve_with_details(&DaemonPaths::resolve_from_env()?, &ids, all)?;
             if all || !ids.is_empty() {
-                writeln!(out, "Approved {} command(s).", result.approved)?;
+                writeln!(out, "Approved {} command(s).", outcome.result.approved)?;
+                for entry in &outcome.approved_entries {
+                    writeln!(out, "  {} {}", entry.id, escape_terminal_text(&entry.new))?;
+                }
+                if all && outcome.skipped_workspace > 0 {
+                    writeln!(
+                        out,
+                        "Left {} workspace script(s) pending; pass explicit IDs to approve them.",
+                        outcome.skipped_workspace
+                    )?;
+                }
             }
-            if result.pending_approvals.is_empty() {
+            if outcome.result.pending_approvals.is_empty() {
                 writeln!(out, "No pending command approvals.")?;
             }
-            for entry in &result.pending_approvals {
+            for entry in &outcome.result.pending_approvals {
                 write_pending_approval(out, entry)?;
             }
             Ok(())
@@ -289,7 +305,7 @@ where
             writeln!(
                 out,
                 "Adopted into {} ({bytes} bytes)",
-                escape_output_path(&store_path)
+                escape_terminal_text(&store_path)
             )?;
             Ok(())
         }
@@ -306,6 +322,11 @@ where
             role,
             probe_project_mcp,
         } => run_status_command(&dir, harness.0, role.as_deref(), probe_project_mcp, out),
+        Command::Bridge => {
+            let paths = DaemonPaths::resolve_from_env()?;
+            crate::bridge::run(resolve_bind_addr(None, false)?, &paths.auth_token_path())
+                .map_err(DaemonError::Bridge)
+        }
         Command::Serve {
             bind,
             allow_remote_bind,
@@ -406,12 +427,12 @@ fn write_pending_approval(
         "Pending approval {} for {} {:?}",
         entry.id, entry.harness, entry.store_path,
     )?;
-    writeln!(
-        out,
-        "  Old: {}",
-        entry.old.as_deref().unwrap_or("(none identified)")
-    )?;
-    writeln!(out, "  New: {}", entry.new)
+    let old_text = entry
+        .old
+        .as_deref()
+        .map_or_else(|| "(none identified)".to_owned(), escape_terminal_text);
+    writeln!(out, "  Old: {old_text}")?;
+    writeln!(out, "  New: {}", escape_terminal_text(&entry.new))
 }
 
 fn run_sync_command(out: &mut dyn Write, err: &mut dyn Write) -> Result<(), DaemonError> {
@@ -545,7 +566,7 @@ fn run_import_command(
         writeln!(
             err,
             "conflict: skipped existing Store file {} (pass --force to overwrite)",
-            escape_output_path(&conflict.display().to_string())
+            escape_terminal_text(&conflict.display().to_string())
         )?;
     }
     let mut seen_skipped_files = std::collections::HashSet::new();
@@ -625,7 +646,7 @@ fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(
                 report.manifest.skills.len()
             )?;
             for path in &report.skipped_symlinks {
-                writeln!(out, "Skipped symlink: {}", escape_output_path(path))?;
+                writeln!(out, "Skipped symlink: {}", escape_terminal_text(path))?;
             }
             Ok(())
         }
@@ -711,11 +732,11 @@ fn run_package_command(command: PackageCommand, out: &mut dyn Write) -> Result<(
                         outcome.conflicts.len()
                     )?;
                     for conflict in outcome.conflicts {
-                        writeln!(out, "  conflict: {}", escape_output_path(&conflict))?;
+                        writeln!(out, "  conflict: {}", escape_terminal_text(&conflict))?;
                     }
                 }
                 for path in &outcome.skipped_symlinks {
-                    writeln!(out, "Skipped symlink: {}", escape_output_path(path))?;
+                    writeln!(out, "Skipped symlink: {}", escape_terminal_text(path))?;
                 }
             }
             Ok(())
@@ -766,29 +787,5 @@ fn short_commit(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
 }
 
-/// Escapes control characters in repository-controlled paths so they cannot move the cursor.
-fn escape_output_path(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for character in value.chars() {
-        if character.is_control() {
-            out.extend(character.escape_debug());
-        } else {
-            out.push(character);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
-mod tests {
-    use super::escape_output_path;
-
-    #[test]
-    fn escape_output_path_neutralizes_terminal_control_characters() {
-        assert_eq!(
-            escape_output_path("alpha/\u{1b}[2Jleak\n.txt"),
-            "alpha/\\u{1b}[2Jleak\\n.txt"
-        );
-        assert_eq!(escape_output_path("alpha/leak.txt"), "alpha/leak.txt");
-    }
-}
+mod tests {}

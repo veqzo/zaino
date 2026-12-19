@@ -35,10 +35,12 @@ pub struct AgentConfigFiles {
     pixel_bar: Entity<PixelBar>,
     notify_client: Option<Arc<dyn DaemonClient>>,
     editor_busy: bool,
-    editor_template: String,
+    editor: editor::Editor,
     load_seq: u64,
     pending_select: Option<String>,
 }
+
+impl gpui::EventEmitter<crate::ui::EditorFailure> for AgentConfigFiles {}
 
 impl AgentConfigFiles {
     /// Creates the Files mode view.
@@ -58,7 +60,7 @@ impl AgentConfigFiles {
             pixel_bar: cx.new(|_| PixelBar::new(reduce_motion)),
             notify_client: None,
             editor_busy: false,
-            editor_template: String::new(),
+            editor: editor::Editor::default(),
             load_seq: 0,
             pending_select: None,
         }
@@ -84,11 +86,8 @@ impl AgentConfigFiles {
         self.reduce_motion = reduce_motion;
     }
 
-    /// Updates the external editor command template from Settings.
-    pub fn set_editor_template(&mut self, template: String) {
-        if template != self.editor_template {
-            self.editor_template = template;
-        }
+    pub(crate) fn set_editor(&mut self, editor: editor::Editor) {
+        self.editor = editor;
     }
 
     /// Number of drifted files for the sidebar hint slot.
@@ -408,10 +407,10 @@ impl AgentConfigFiles {
             return;
         };
         self.editor_busy = true;
-        let template = self.editor_template.clone();
+        let editor = self.editor.clone();
         let task = self
             .runtime
-            .spawn(async move { editor::launch_store_file(&template, store_root, row.path).await });
+            .spawn(async move { editor.open_store_file(store_root, row.path).await });
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
@@ -419,8 +418,15 @@ impl AgentConfigFiles {
                 view.editor_busy = false;
                 match outcome {
                     Ok(Ok(())) => view.model.set_message("Opened in external editor"),
-                    Ok(Err(err)) => view.model.set_error(err),
-                    Err(err) => view.model.set_error(format!("Editor task failed: {err}")),
+                    Ok(Err(err)) => {
+                        cx.emit(crate::ui::EditorFailure(err.clone()));
+                        view.model.set_error(err);
+                    }
+                    Err(err) => {
+                        let message = format!("Editor task failed: {err}");
+                        cx.emit(crate::ui::EditorFailure(message.clone()));
+                        view.model.set_error(message);
+                    }
                 }
                 cx.notify();
             }));
@@ -493,7 +499,7 @@ impl AgentConfigFiles {
         let subtitle = format!("{} · {tokens}", category_label(row.category));
 
         let open_button = (row.category != ConfigCategoryKind::Mcp).then(|| {
-            div()
+            let button = div()
                 .id("open-in-editor")
                 .h(px(28.0))
                 .px(px(12.0))
@@ -511,12 +517,24 @@ impl AgentConfigFiles {
                 })
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                 .keyboard_control()
-                .on_click(cx.listener(|view, _, _, cx| view.open_selected_in_editor(cx)))
                 .child(if self.editor_busy {
                     "Opening…"
                 } else {
                     "Open in editor"
-                })
+                });
+            match self
+                .store_root
+                .as_ref()
+                .ok_or("Store path unavailable")
+                .and_then(|root| self.editor.file(&root.to_string_lossy(), &row.path))
+            {
+                Err(reason) => button
+                    .opacity(0.45)
+                    .tooltip(crate::ui::sync_row::sync_tooltip(reason.into())),
+                Ok(_) => {
+                    button.on_click(cx.listener(|view, _, _, cx| view.open_selected_in_editor(cx)))
+                }
+            }
         });
 
         let mut header = div()

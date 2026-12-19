@@ -300,17 +300,14 @@ impl ZainoShell {
         if !self.skill_packages.begin_editor_launch() {
             return;
         }
-        let template = self.settings_page.read(cx).editor_template();
+        let editor = self.settings_page.read(cx).editor();
         let fetch_file = file.clone();
         let future = async move {
             match client.daemon_status().await {
                 Ok(status) => {
-                    crate::editor::launch_store_file(
-                        &template,
-                        status.store_root.into(),
-                        fetch_file,
-                    )
-                    .await
+                    editor
+                        .open_store_file(status.store_root.into(), fetch_file)
+                        .await
                 }
                 Err(err) => Err(err.to_string()),
             }
@@ -369,8 +366,9 @@ mod tests {
         app.run_until_parked();
         press(app, "tab", Some(SidebarItem::AgentConfig));
         press(app, "tab", Some(SidebarItem::SkillPackages));
+        press(app, "tab", Some(SidebarItem::Lineups));
         press(app, "tab", Some(SidebarItem::SyncRow));
-        press(app, "shift-tab", Some(SidebarItem::SkillPackages));
+        press(app, "shift-tab", Some(SidebarItem::Lineups));
         press(app, "tab tab", Some(SidebarItem::Settings));
         press(app, "tab", None);
         app.simulate_keystrokes(window.into(), "enter");

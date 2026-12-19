@@ -36,6 +36,11 @@ impl Harness {
         }
     }
 
+    /// Parses the lowercase identifier used in Session DTOs and Store routing keys.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|harness| harness.as_str() == id)
+    }
+
     /// Returns the human-facing Harness name.
     pub const fn display_name(self) -> &'static str {
         match self {
@@ -57,6 +62,13 @@ impl Harness {
             Self::Claude => &claude::ADAPTER,
             Self::Agy => &agy::ADAPTER,
         }
+    }
+
+    /// Portable Store hook when RTK supports this Harness's native input.
+    pub fn rtk_hook(self) -> Option<String> {
+        self.adapter()
+            .rtk_processor
+            .map(|processor| zaino_config::rtk_hook(self.as_str(), processor))
     }
 
     /// Returns whether a routed skill is supported by this native format.
@@ -111,14 +123,151 @@ impl Harness {
         self.adapter().phase2
     }
 
+    /// Supplies the sessionless Usage limit reader and its refresh rule.
+    pub const fn usage_reader(self) -> &'static crate::UsageReader {
+        &self.adapter().usage_reader
+    }
+
+    /// Supplies the sessionless command that reports the active account, if supported.
+    pub const fn account_reader(self) -> Option<&'static crate::AccountReader> {
+        self.adapter().account_reader.as_ref()
+    }
+
+    /// Normalizes a Harness ACP turn error if it reports an account Usage limit.
+    pub fn limit_signal(self, code: i64, data: &serde_json::Value) -> Option<crate::LimitSignal> {
+        (self.adapter().limit_signal)(code, data)
+    }
+
+    /// Adds standard Client markers for Harness-specific ACP update metadata.
+    pub fn normalize_acp_update(self, update: &mut serde_json::Value) {
+        (self.adapter().normalize_acp_update)(update);
+    }
+
     /// Returns the ACP subprocess launch specification for this Harness.
     pub fn acp_launch_spec(self) -> AcpLaunchSpec {
         (self.adapter().acp_launch_spec)()
     }
+
+    /// Returns launch overrides for a private Session directory, when supported.
+    pub fn session_config_launch(
+        self,
+        root: &Path,
+    ) -> std::io::Result<Option<SessionConfigLaunch>> {
+        self.adapter()
+            .session_config
+            .as_ref()
+            .map(|slot| (slot.launch)(root))
+            .transpose()
+    }
+
+    /// Returns the required login variable, if any.
+    pub fn session_login_var(self) -> Option<&'static str> {
+        self.adapter()
+            .session_config
+            .as_ref()
+            .and_then(|slot| slot.login_var)
+    }
+
+    /// Whether the login check also requires the native executable.
+    pub fn session_login_requires_program(self) -> bool {
+        self.adapter().session_login_requires_program
+    }
+
+    /// Returns the shared native login file, if the adapter uses one on this OS.
+    pub fn session_login_file(self, home: &Path) -> Option<PathBuf> {
+        (self.adapter().session_login_file)(home)
+    }
+
+    /// Plans the native files for a private Session directory.
+    pub fn plan_session_config(
+        self,
+        ctx: &GenerationContext<'_>,
+        root: &Path,
+        allow: &mut dyn FnMut(crate::PlannedCommand<'_>) -> bool,
+    ) -> Result<Option<SessionConfigFiles>, SessionConfigError> {
+        self.adapter()
+            .session_config
+            .as_ref()
+            .map(|slot| (slot.plan)(ctx, root, allow))
+            .transpose()
+    }
+}
+
+/// Native launch overrides for a Session with an isolated config directory.
+pub struct SessionConfigLaunch {
+    /// Relative native MCP file under the private Session root.
+    pub mcp_path: &'static str,
+    /// Native HTTP server entry with the Session authorization header.
+    pub http_server: fn(String, String) -> serde_json::Value,
+    /// Launch program, arguments and environment for this Session.
+    pub launch: AcpLaunchSpec,
+    /// Adapter-specific ACP request metadata for new and resumed Sessions.
+    pub metadata: serde_json::Value,
+}
+
+/// One private file in the Session config directory.
+pub struct SessionConfigFile {
+    /// Destination under the Session config directory.
+    pub path: PathBuf,
+    /// Exact bytes to write.
+    pub contents: Vec<u8>,
+}
+
+/// Native files and approved hook dependencies needed by a Session.
+pub struct SessionConfigFiles {
+    /// Files owned by the Session.
+    pub files: Vec<SessionConfigFile>,
+    /// Native credential files shared by link with the main installation.
+    pub credential_links: Vec<CredentialLink>,
+    /// Content-addressed hook scripts shared with Machine generation.
+    pub hook_scripts: Option<crate::HookScriptSnapshot>,
+    /// Store policy file names applied to this Session, if any.
+    pub applied_policies: Vec<String>,
+    /// True when the effective policy defines allow, ask, or deny rules that the Harness cannot enforce.
+    pub policy_rules_unenforced: bool,
+}
+
+/// A credential link to install without copying or changing the native login file.
+pub struct CredentialLink {
+    /// Existing file used by the main installation.
+    pub source: PathBuf,
+    /// Link destination inside the Session directory.
+    pub destination: PathBuf,
+}
+
+/// Failure to plan native files for a Session.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionConfigError {
+    /// The selected Agent config could not be rendered.
+    #[error(transparent)]
+    Generation(#[from] HarnessGenerationError),
+    /// A selected entry references an unavailable secret.
+    #[error(transparent)]
+    Entry(#[from] crate::EntryGenerationError),
+    /// The selected Agent config includes an unapproved command.
+    #[error(
+        "Session config needs Machine approval for {0}. Run generate to review these commands."
+    )]
+    Unapproved(String),
+    /// The selected native JSON sections could not be rendered.
+    #[error(transparent)]
+    Json(#[from] crate::JsonMergeError),
+}
+
+type PlanSession = fn(
+    &GenerationContext<'_>,
+    &Path,
+    &mut crate::plan::CommandFilter<'_>,
+) -> Result<SessionConfigFiles, SessionConfigError>;
+
+pub(crate) struct SessionConfigSlot {
+    pub(crate) login_var: Option<&'static str>,
+    pub(crate) launch: fn(&Path) -> std::io::Result<SessionConfigLaunch>,
+    pub(crate) plan: PlanSession,
 }
 
 /// Pure ACP subprocess launch specification produced by a Harness adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AcpLaunchSpec {
     /// Executable program name or path.
     pub program: PathBuf,
@@ -128,35 +277,31 @@ pub struct AcpLaunchSpec {
     pub env: BTreeMap<String, String>,
 }
 
+impl fmt::Debug for AcpLaunchSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AcpLaunchSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env_names", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 /// A Phase 2 slot whose implementation is pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("not supported yet")]
 pub struct NotSupportedYet;
 
-/// Phase 2 adapter slots. Each slot reports its support explicitly.
+/// Phase 2 adapter slots that are pending implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Phase2Slots {
-    /// ACP executable and leading arguments.
-    pub launch: NotSupportedYet,
-    /// Native files, environment, and overrides for a Session.
-    pub session_config_plan: NotSupportedYet,
-    /// Login prerequisite check.
-    pub login_check: NotSupportedYet,
-    /// Sessionless usage reader and refresh rule.
-    pub usage_reader: NotSupportedYet,
-    /// Interpretation of a native limit signal.
-    pub limit_signal: NotSupportedYet,
     /// Native Session permission policies and hooks.
     pub guards: NotSupportedYet,
 }
 
 impl Phase2Slots {
     pub(crate) const NOT_SUPPORTED_YET: Self = Self {
-        launch: NotSupportedYet,
-        session_config_plan: NotSupportedYet,
-        login_check: NotSupportedYet,
-        usage_reader: NotSupportedYet,
-        limit_signal: NotSupportedYet,
         guards: NotSupportedYet,
     };
 }
@@ -186,8 +331,16 @@ pub(crate) struct Adapter {
     pub(crate) supports_mcp: fn(&zaino_config::McpServerConfig) -> bool,
     pub(crate) supports_skill: fn(&zaino_config::SkillEntry) -> bool,
     pub(crate) import_frontmatter: fn(Frontmatter, bool) -> Frontmatter,
+    pub(crate) rtk_processor: Option<&'static str>,
     pub(crate) hook_matcher: fn(HookTool) -> Option<&'static str>,
     pub(crate) carry_over_hooks: Option<crate::json_merge::CarryOverHooks>,
     pub(crate) phase2: Phase2Slots,
+    pub(crate) usage_reader: crate::UsageReader,
+    pub(crate) account_reader: Option<crate::AccountReader>,
+    pub(crate) limit_signal: crate::usage::ParseLimitSignal,
+    pub(crate) normalize_acp_update: fn(&mut serde_json::Value),
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
+    pub(crate) session_login_requires_program: bool,
+    pub(crate) session_login_file: fn(&Path) -> Option<PathBuf>,
+    pub(crate) session_config: Option<SessionConfigSlot>,
 }

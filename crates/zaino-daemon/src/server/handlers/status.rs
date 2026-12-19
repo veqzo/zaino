@@ -8,11 +8,10 @@ use tokio_util::sync::CancellationToken;
 use zaino_config::{LocalSettings, MachineName, validate_remote_url};
 use zaino_harness::Harness;
 use zaino_protocol::{
-    ConfigCategoryKind, DaemonCapabilities, DaemonRestartResult, DaemonStatusResult,
-    DirectoriesSuggestParams, DirectoriesSuggestResult, DirectoryOrigin, EffectiveComputeParams,
-    EffectiveComputeResult, EffectiveConfigRowDto, HarnessKind, InitializeParams, InitializeResult,
-    ItemSourceDto, JsonRpcError, LoadTimingKind, ProtocolVersion, SettingsGetResult,
-    SettingsUpdateParams, SuggestedDirectory, TokenEstimateDto,
+    DaemonCapabilities, DaemonRestartResult, DaemonStatusResult, DirectoriesSuggestParams,
+    DirectoriesSuggestResult, DirectoryOrigin, EffectiveComputeParams, EffectiveComputeResult,
+    EffectiveConfigRowDto, HarnessKind, InitializeParams, InitializeResult, JsonRpcError,
+    ProtocolVersion, SettingsGetResult, SettingsUpdateParams, SuggestedDirectory,
 };
 
 use crate::identity::{
@@ -20,8 +19,7 @@ use crate::identity::{
     save_preferences,
 };
 use crate::status::{
-    ConfigCategory, EffectiveConfigReport, EffectiveConfigRequest, ItemSource, LoadTiming,
-    RequestMcpProber, TokenEstimate, evaluate_effective_config,
+    EffectiveConfigReport, EffectiveConfigRequest, RequestMcpProber, evaluate_effective_config,
 };
 use crate::sync::{SyncError, run_sync_rpc, sync_status};
 
@@ -52,6 +50,12 @@ pub(super) async fn handle_initialize(
     *initialized = true;
 
     to_json(&InitializeResult {
+        container: state.container_paths.is_some(),
+        host_paths: state
+            .container_paths
+            .as_deref()
+            .cloned()
+            .unwrap_or_default(),
         protocol_version: ProtocolVersion::CURRENT,
         daemon_proof: Some(state.auth.daemon_proof(&nonce)),
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -62,6 +66,8 @@ pub(super) async fn handle_initialize(
             skill_packages: true,
             store_sync: true,
             sessions: true,
+            lineups: true,
+            usage: true,
             supported_harnesses: HarnessKind::ALL.to_vec(),
         },
     })
@@ -159,38 +165,7 @@ fn convert_effective_report(
         .at_start_rows
         .into_iter()
         .chain(report.on_demand_rows)
-        .map(|row| EffectiveConfigRowDto {
-            name: row.name,
-            path: row.path,
-            category: match row.category {
-                ConfigCategory::Rules => ConfigCategoryKind::Rules,
-                ConfigCategory::Skills => ConfigCategoryKind::Skills,
-                ConfigCategory::Mcp => ConfigCategoryKind::Mcp,
-                ConfigCategory::Policy => ConfigCategoryKind::Policy,
-            },
-            timing: match row.timing {
-                LoadTiming::AtStart => LoadTimingKind::AtStart,
-                LoadTiming::OnDemand => LoadTimingKind::OnDemand,
-            },
-            source: match row.source {
-                ItemSource::Zaino {
-                    store_path,
-                    drifted,
-                    overridden_by_project,
-                } => ItemSourceDto::Zaino {
-                    store_path,
-                    drifted,
-                    overridden_by_project,
-                },
-                ItemSource::Project => ItemSourceDto::Project,
-                ItemSource::Unmanaged => ItemSourceDto::Unmanaged,
-                ItemSource::Leak { reason, hint } => ItemSourceDto::Leak { reason, hint },
-            },
-            tokens: match row.tokens {
-                TokenEstimate::Exact(tokens) => TokenEstimateDto::Exact { tokens },
-                TokenEstimate::Unknown { hint } => TokenEstimateDto::Unknown { hint },
-            },
-        })
+        .map(EffectiveConfigRowDto::from)
         .collect();
 
     let warnings = [report.harness_notice, report.role_notice]

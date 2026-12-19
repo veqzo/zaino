@@ -6,6 +6,9 @@ use std::sync::{Arc, RwLock};
 
 use zaino_harness::{AcpLaunchSpec, Harness};
 
+use crate::generate::load_secrets;
+use crate::paths::DaemonPaths;
+
 /// Adapter boundary supplying Harness-specific launch details behind the generic Session path.
 pub trait SessionHarnessAdapter: Send + Sync {
     /// Stable Harness identifier (matching `Harness::as_str`, or `"fake"` in tests).
@@ -13,6 +16,16 @@ pub trait SessionHarnessAdapter: Send + Sync {
 
     /// Returns the subprocess command, arguments, and environment for a Session in `cwd`.
     fn launch_spec(&self, cwd: &Path) -> AcpLaunchSpec;
+
+    /// Checks the local prerequisites without starting a Session.
+    fn check_login(&self, _paths: &DaemonPaths) -> anyhow::Result<()> {
+        anyhow::bail!("login check unavailable")
+    }
+
+    /// Returns the built-in Harness that supplies this adapter's config plan.
+    fn config_harness(&self) -> Option<Harness> {
+        None
+    }
 }
 
 /// Adapter backed by a built-in [`Harness`] variant.
@@ -27,6 +40,61 @@ impl SessionHarnessAdapter for BuiltInHarnessAdapter {
     fn launch_spec(&self, _cwd: &Path) -> AcpLaunchSpec {
         self.0.acp_launch_spec()
     }
+
+    fn check_login(&self, paths: &DaemonPaths) -> anyhow::Result<()> {
+        if let Some(name) = self.0.session_login_var() {
+            let (secrets, _) = load_secrets(paths)?;
+            anyhow::ensure!(
+                secrets
+                    .get(name)
+                    .is_some_and(|token| !token.trim().is_empty()),
+                "{name} is required to start this Session"
+            );
+        }
+        if self.0.session_login_requires_program() {
+            let launch = self.0.acp_launch_spec();
+            let executable = paths
+                .programs()
+                .session_override(&launch.program)
+                .map_or(launch.program.as_path(), |spec| Path::new(spec.command()));
+            anyhow::ensure!(
+                program_exists(executable),
+                "program `{}` is unavailable",
+                executable.display()
+            );
+        }
+        if let Some(file) = self.0.session_login_file(paths.home_dir()) {
+            super::config::validate_login_file(&file)?;
+        }
+        Ok(())
+    }
+
+    fn config_harness(&self) -> Option<Harness> {
+        Some(self.0)
+    }
+}
+
+fn program_exists(program: &Path) -> bool {
+    fn executable(path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(windows)]
+        {
+            path.is_file() || (path.extension().is_none() && path.with_extension("exe").is_file())
+        }
+        #[cfg(not(any(unix, windows)))]
+        path.is_file()
+    }
+
+    if program.is_absolute() || program.components().count() > 1 {
+        return executable(program);
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(program))))
 }
 
 /// Test-only Harness adapter driving the scripted `fake-acp-agent` binary.

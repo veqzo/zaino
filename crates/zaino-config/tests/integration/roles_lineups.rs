@@ -3,8 +3,59 @@ use std::fs;
 use tempfile::TempDir;
 use zaino_config::{
     MachineName, SkillsMode, StoreLoadError, StoreRoot, StructuredStoreError, init_store,
-    load_store, load_structured_store,
+    load_lineups, load_store, load_structured_store,
 };
+
+#[test]
+fn lineup_suggestions_round_trip_without_rewriting_sources() {
+    let tmp = TempDir::new().unwrap();
+    let root = StoreRoot::new(tmp.path().join(".zaino"));
+    init_store(&root).unwrap();
+    let dir = root.as_path().join("lineups");
+    let path = dir.join("day.toml");
+    let original = "# keep\r\nfallback = 'night'\r\n[thresholds.claude]\r\nfive_hour = 70\r\nseven_day = 90\r\n";
+    fs::write(&path, original).unwrap();
+    fs::write(dir.join("night.toml"), "").unwrap();
+    let entries = load_lineups(&root).unwrap();
+    let day = &entries[0];
+    assert_eq!(day.fallback.as_deref(), Some("night"));
+    assert_eq!(day.thresholds["claude"]["five_hour"], 70);
+    assert_eq!(day.thresholds["claude"]["seven_day"], 90);
+    let copy = StoreRoot::new(tmp.path().join("copy"));
+    init_store(&copy).unwrap();
+    for entry in &entries {
+        fs::write(
+            copy.as_path().join(&entry.store_path),
+            toml::to_string(entry).unwrap(),
+        )
+        .unwrap();
+    }
+    assert_eq!(load_structured_store(&copy).unwrap().lineups, entries);
+    assert_eq!(fs::read(path).unwrap(), original.as_bytes());
+}
+
+#[test]
+fn invalid_fallback_identifies_both_lineups_and_preserves_input() {
+    let tmp = TempDir::new().unwrap();
+    let root = StoreRoot::new(tmp.path().join(".zaino"));
+    init_store(&root).unwrap();
+    let path = root.as_path().join("lineups/day.toml");
+    for target in ["missing", "day", ""] {
+        let raw = format!("fallback = '{target}'\n");
+        fs::write(&path, &raw).unwrap();
+        for error in [
+            load_lineups(&root).unwrap_err(),
+            load_store(&root).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(
+                message.contains("day") && message.contains(&format!("{target:?}")),
+                "{message}"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+    }
+}
 
 #[test]
 fn loads_roles_and_lineups_with_expected_defaults() {

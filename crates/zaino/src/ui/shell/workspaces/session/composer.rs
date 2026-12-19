@@ -1,0 +1,551 @@
+use std::collections::HashSet;
+
+use gpui::{
+    Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, Window, div, px,
+};
+use zaino_protocol::{SessionCancelParams, SessionDto, SessionPromptParams, SessionStateKind};
+
+use super::timeline::HarnessCommand;
+use super::{ZainoShell, harness_display_name};
+use crate::theme::{colors, layout};
+use crate::ui::{KeyboardControl as _, text_input::composer_field};
+
+const ZAINO_COMMANDS: &[(&str, &str)] = &[
+    ("clear", "Clear the composer draft"),
+    ("help", "Show available commands"),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CommandCompletion {
+    name: String,
+    source: String,
+    description: Option<String>,
+}
+
+enum CompletionItem {
+    Path(zaino_protocol::PathCompletion),
+    Command(CommandCompletion),
+}
+
+#[derive(Default)]
+pub(super) struct Draft {
+    pub(super) focus: Option<gpui::FocusHandle>,
+    text: String,
+    sending: bool,
+    cancelling: bool,
+    paths: Vec<zaino_protocol::PromptPath>,
+    suggestions: Vec<CompletionItem>,
+    fragment: std::ops::Range<usize>,
+    query: Option<tokio::task::AbortHandle>,
+}
+
+impl Draft {
+    pub(super) fn stop_completion(&mut self) {
+        if let Some(task) = self.query.take() {
+            task.abort();
+        }
+        self.suggestions.clear();
+    }
+
+    fn edit(&mut self, text: &str, caret: usize) {
+        self.stop_completion();
+        // Keep links outside the edit, adjusting byte offsets after insertions.
+        let prefix = self
+            .text
+            .bytes()
+            .zip(text.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = self
+            .text
+            .bytes()
+            .rev()
+            .zip(text.bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(self.text.len().min(text.len()) - prefix);
+        self.paths.retain_mut(|p| {
+            if p.start + p.path.len() <= prefix {
+                return true;
+            }
+            if p.start < self.text.len() - suffix {
+                return false;
+            }
+            p.start = text.len() - (self.text.len() - p.start);
+            true
+        });
+        text.clone_into(&mut self.text);
+        let before = &text[..caret];
+        let start = before.trim_end_matches(|c: char| !c.is_whitespace()).len();
+        self.fragment = start..caret;
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        self.stop_completion();
+    }
+}
+
+impl ZainoShell {
+    pub(in crate::ui::shell) fn offline_draft(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if self.state.route != crate::model::NavRoute::Workspace {
+            return None;
+        }
+        let model = &self.workspace_shell.model;
+        let super::Tab::Session(id) = model.active()? else {
+            return None;
+        };
+        let session = model.session(id)?;
+        if session.read_only || session.archived {
+            return None;
+        }
+        Some(self.render_composer(session, window, cx))
+    }
+
+    pub(in crate::ui::shell::workspaces) fn render_composer(
+        &self,
+        session: &SessionDto,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let dock = div().w_full().max_w(px(620.0)).px(px(20.0)).pb(px(14.0));
+        if session.read_only || session.archived {
+            return dock.text_color(colors::TEXT_MUTED.to_hsla()).child(
+                session
+                    .read_only_reason
+                    .as_deref()
+                    .unwrap_or("This Session is read-only.")
+                    .to_owned(),
+            );
+        }
+        let Some(draft) = self.workspace_shell.sessions.drafts.get(&session.id) else {
+            return dock;
+        };
+        let Some(focus) = &draft.focus else {
+            return dock;
+        };
+        let active = turn_active(session.state);
+        let id = session.id.clone();
+        let change_shell = cx.weak_entity();
+        let change_id = id.clone();
+        let submit_shell = cx.weak_entity();
+        let submit_id = id.clone();
+        let field = composer_field(
+            div()
+                .id("session-composer")
+                .debug_selector(|| "session-composer".into())
+                .track_focus(focus)
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(13.0)),
+            &draft.text,
+            focus,
+            window,
+            cx,
+            move |text, caret, _, cx| {
+                drop(change_shell.update(cx, |shell, cx| {
+                    shell.edit_prompt(&change_id, text, caret, cx);
+                }));
+            },
+            move |_, cx| {
+                drop(submit_shell.update(cx, |shell, cx| shell.send_prompt(&submit_id, cx)));
+            },
+        );
+        if self.client.is_none() {
+            return dock
+                .children(self.completion_menu(session, draft, cx))
+                .child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(16.))
+                        .bg(colors::BG_INPUT.to_hsla())
+                        .child(field),
+                );
+        }
+        let send = if active {
+            let cancelling = draft.cancelling;
+            div()
+                .id("session-cancel")
+                .debug_selector(|| "session-cancel".into())
+                .child(if cancelling { "Stopping…" } else { "Stop" })
+                .on_click(cx.listener(move |shell, _, _, cx| shell.cancel_turn(&id, cx)))
+        } else {
+            let enabled = !draft.sending && !draft.text.trim().is_empty();
+            div()
+                .id("session-send")
+                .debug_selector(|| "session-send".into())
+                .bg(if enabled {
+                    colors::PRIMARY_BG
+                } else {
+                    colors::BG_HOVER
+                }
+                .to_hsla())
+                .text_color(
+                    if enabled {
+                        colors::PRIMARY_FG
+                    } else {
+                        colors::TEXT_MUTED
+                    }
+                    .to_hsla(),
+                )
+                .child(if draft.sending { "Sending…" } else { "Send" })
+                .on_click(cx.listener(move |shell, _, _, cx| shell.send_prompt(&id, cx)))
+        };
+        dock.children(self.completion_menu(session, draft, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(16.0))
+                    .border_1()
+                    .border_color(colors::BORDER_STRONG.to_hsla())
+                    .bg(colors::BG_INPUT.to_hsla())
+                    .child(field)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(self.render_session_selections(session, cx))
+                            .children(self.diff_pill(cx))
+                            .child(
+                                send.keyboard_control()
+                                    .cursor_pointer()
+                                    .rounded(px(layout::BUTTON_RADIUS))
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .text_size(px(12.0)),
+                            ),
+                    ),
+            )
+    }
+
+    fn edit_prompt(&mut self, id: &str, text: &str, caret: usize, cx: &mut Context<Self>) {
+        let fragment = {
+            let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
+                return;
+            };
+            draft.edit(text, caret);
+            draft.fragment.clone()
+        };
+        cx.notify();
+        if let Some(query) = text[fragment.clone()].strip_prefix('/') {
+            let Some(session) = self.workspace_shell.model.session(id) else {
+                return;
+            };
+            let harness_commands = if self.client.is_some() {
+                self.workspace_shell
+                    .sessions
+                    .timelines
+                    .get(id)
+                    .map_or([].as_slice(), |timeline| timeline.commands.as_slice())
+            } else {
+                &[]
+            };
+            let harness_label = harness_display_name(&session.harness);
+            let suggestions = merge_commands(query, harness_commands, harness_label)
+                .into_iter()
+                .map(CompletionItem::Command)
+                .collect();
+            if let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) {
+                draft.suggestions = suggestions;
+                cx.notify();
+            }
+            return;
+        }
+        let Some(query) = text[fragment].strip_prefix('@') else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(session) = self.workspace_shell.model.session(id) else {
+            return;
+        };
+        self.workspace_shell.sessions.completion_workspace = Some(session.workspace_id.clone());
+        let params = zaino_protocol::CompletePathsParams {
+            workspace_id: session.workspace_id.clone(),
+            query: Some(query.into()),
+        };
+        let task = self.tokio_rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            client.complete_paths(params).await
+        });
+        let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
+            return;
+        };
+        draft.query = Some(task.abort_handle());
+        let id = id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let task_id = task.id();
+            let Ok(Ok(reply)) = task.await else { return };
+            drop(this.update(cx, |shell, cx| {
+                if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id)
+                    && draft
+                        .query
+                        .as_ref()
+                        .is_some_and(|handle| handle.id() == task_id)
+                {
+                    draft.suggestions = reply.paths.into_iter().map(CompletionItem::Path).collect();
+                    cx.notify();
+                }
+            }));
+        })
+        .detach();
+    }
+
+    fn completion_menu(
+        &self,
+        session: &SessionDto,
+        draft: &Draft,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        if draft.suggestions.is_empty() {
+            return None;
+        }
+        let is_path_menu = matches!(draft.suggestions.first(), Some(CompletionItem::Path(_)));
+        if is_path_menu && self.client.is_none() {
+            return None;
+        }
+        let mut menu = div()
+            .id("path-menu")
+            .overflow_y_scroll()
+            .max_h(px(180.))
+            .rounded(px(12.))
+            .bg(colors::BG_POPOVER.to_hsla())
+            .p(px(4.));
+        for (i, item) in draft.suggestions.iter().enumerate() {
+            let id = session.id.clone();
+            match item {
+                CompletionItem::Path(item) => {
+                    let path = item.path.clone();
+                    let label = match item.kind {
+                        zaino_protocol::PathKind::File => path.clone(),
+                        zaino_protocol::PathKind::Directory => format!("{path}/"),
+                    };
+                    menu = menu.child(
+                        div()
+                            .id(("path", i))
+                            .debug_selector(|| format!("completion-{path}"))
+                            .keyboard_control()
+                            .cursor_pointer()
+                            .rounded(px(8.))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .text_size(px(12.))
+                            .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                            .child(label)
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                if let Some(draft) =
+                                    shell.workspace_shell.sessions.drafts.get_mut(&id)
+                                {
+                                    let start = draft.fragment.start;
+                                    let mut text = draft.text.clone();
+                                    text.replace_range(draft.fragment.clone(), &path);
+                                    draft.edit(&text, start + path.len());
+                                    draft.paths.push(zaino_protocol::PromptPath {
+                                        start,
+                                        path: path.clone(),
+                                    });
+                                    draft.paths.sort_by_key(|p| p.start);
+                                    if let Some(focus) = &draft.focus {
+                                        window.focus(focus, cx);
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                CompletionItem::Command(cmd) => {
+                    let name = cmd.name.clone();
+                    let source = cmd.source.clone();
+                    let insert = format!("/{name}");
+                    let selector_name = insert.clone();
+                    let selector_source = format!("completion-source-/{name}-{source}");
+                    menu = menu.child(
+                        div()
+                            .id(("command", i))
+                            .debug_selector(move || format!("completion-{selector_name}"))
+                            .keyboard_control()
+                            .cursor_pointer()
+                            .rounded(px(8.))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .text_size(px(12.))
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(12.))
+                            .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                            .child(insert.clone())
+                            .child(
+                                div()
+                                    .debug_selector(move || selector_source.clone())
+                                    .text_size(px(11.))
+                                    .text_color(colors::TEXT_MUTED.to_hsla())
+                                    .child(source),
+                            )
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                if let Some(draft) =
+                                    shell.workspace_shell.sessions.drafts.get_mut(&id)
+                                {
+                                    let start = draft.fragment.start;
+                                    let mut text = draft.text.clone();
+                                    text.replace_range(draft.fragment.clone(), &insert);
+                                    draft.edit(&text, start + insert.len());
+                                    if let Some(focus) = &draft.focus {
+                                        window.focus(focus, cx);
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+            }
+        }
+        Some(menu)
+    }
+
+    fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(session) = self.workspace_shell.model.session(id) else {
+            return;
+        };
+        let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
+            return;
+        };
+        if session.archived
+            || session.read_only
+            || turn_active(session.state)
+            || draft.sending
+            || draft.text.trim().is_empty()
+        {
+            return;
+        }
+        draft.stop_completion();
+        draft.sending = true;
+        let id = id.to_owned();
+        let sent = draft.text.clone();
+        let params = SessionPromptParams {
+            session_id: id.clone(),
+            text: sent.clone(),
+            paths: draft.paths.clone(),
+        };
+        let request = self
+            .tokio_rt
+            .spawn(async move { client.session_prompt(params).await });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            drop(this.update(cx, |shell, cx| {
+                if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id) {
+                    draft.sending = false;
+                    if matches!(&result, Ok(Ok(_))) && draft.text == sent {
+                        draft.stop_completion();
+                        draft.paths.clear();
+                        draft.text.clear();
+                    }
+                }
+                match result {
+                    Ok(Ok(reply)) => shell.workspace_shell.model.refresh_session(reply.session),
+                    Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
+                    Err(err) => shell.show_toast(err.to_string(), true, cx),
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn cancel_turn(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(session) = self.workspace_shell.model.session(id) else {
+            return;
+        };
+        let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
+            return;
+        };
+        if !turn_active(session.state) || draft.cancelling {
+            return;
+        }
+        draft.cancelling = true;
+        let id = id.to_owned();
+        let params = SessionCancelParams {
+            session_id: id.clone(),
+        };
+        let request = self
+            .tokio_rt
+            .spawn(async move { client.session_cancel(params).await });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            drop(this.update(cx, |shell, cx| {
+                match result {
+                    Ok(Ok(reply)) => shell.workspace_shell.model.refresh_session(reply.session),
+                    Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
+                    Err(err) => shell.show_toast(err.to_string(), true, cx),
+                }
+                if let Some(draft) = shell.workspace_shell.sessions.drafts.get_mut(&id) {
+                    draft.cancelling = false;
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+}
+
+fn turn_active(state: SessionStateKind) -> bool {
+    matches!(
+        state,
+        SessionStateKind::Running | SessionStateKind::WaitingForReply | SessionStateKind::NeedsYou
+    )
+}
+
+fn merge_commands(
+    query: &str,
+    harness_commands: &[HarnessCommand],
+    harness_label: &str,
+) -> Vec<CommandCompletion> {
+    let filter = query.to_lowercase();
+    let harness_names: HashSet<&str> = harness_commands
+        .iter()
+        .map(|cmd| cmd.name.as_str())
+        .collect();
+    let mut merged: Vec<CommandCompletion> = harness_commands
+        .iter()
+        .map(|cmd| CommandCompletion {
+            name: cmd.name.clone(),
+            source: harness_label.to_owned(),
+            description: cmd.description.clone(),
+        })
+        .collect();
+    for &(name, description) in ZAINO_COMMANDS {
+        let resolved = if harness_names.contains(name) {
+            format!("zaino:{name}")
+        } else {
+            name.to_owned()
+        };
+        merged.push(CommandCompletion {
+            name: resolved,
+            source: "Zaino".to_owned(),
+            description: Some(description.to_owned()),
+        });
+    }
+    if !filter.is_empty() {
+        merged.retain(|cmd| cmd.name.to_lowercase().contains(&filter));
+    }
+    merged
+}

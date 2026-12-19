@@ -1,6 +1,16 @@
 # Zaino Architecture
 
-Zaino is an agentic development environment (ADE) built around a headless **Daemon** (`zaino-daemon`) that owns the plain-text **Store** (`~/.zaino`) and native **Harness** integrations, and a native GPUI **Client** (`zaino`) that talks to the local Daemon over JSON-RPC 2.0 on a localhost WebSocket.
+Zaino is an agentic development environment (ADE) built around a headless **Daemon** (`zaino-daemon`) that owns the plain-text **Store** (`~/.zaino`) and native **Harness** integrations, and a native GPUI **Client** (`zaino`) that talks to local and remote Daemons over JSON-RPC 2.0.
+
+Each Daemon has its own Client shell, RPC connection and tab layout.
+The local shell owns the remote shells. The SSH destination identifies
+a remote Daemon on this device. The display label can change.
+
+The Client runs `ssh <destination> zaino-daemon bridge`. SSH carries
+WebSocket frames over stdio. The Bridge reads the remote token, upgrades
+a loopback WebSocket and checks the Daemon proof before forwarding results.
+The Client never needs the remote token. Reconnect and quit stop and wait
+for the SSH child. Neither operation shuts down the remote Daemon.
 
 ## Crate Map and Dependency Direction
 
@@ -31,6 +41,109 @@ The two traits serve crate-level boundaries. Local traits can isolate a concrete
 3. **Secret and transport safety:** Never commit `.env` files or log secret values. Substituted native files and Daemon auth tokens use user-only permissions (`0600` on Unix). `zaino-daemon serve` binds to `127.0.0.1` by default and validates `Host`, `Origin`, and auth tokens on every upgrade.
 4. **Subprocess and UI-thread discipline:** External commands (`git`, probes, hooks) use explicit argument lists with timeouts and cleanup on drop. An auto-started Daemon dies with the Client: a kill-on-close Windows Job Object, or on Unix a standard-input pipe that the Daemon watches for EOF. GPUI UI threads never run blocking I/O, filesystem walks, subprocess calls, or Markdown/YAML parsing.
 5. **Headless Linux builds:** While the Linux GPUI Client is deferred, GPUI dependencies require desktop XCB/XKB system libraries on Linux; headless VPS builds target the Daemon crates via `cargo lint-daemon`.
+
+## Usage limits
+
+The Daemon keeps each Harness's latest Usage observation in memory.
+`usage.get` returns the observations and `usage.changed` tells Clients to read
+them again. A failed read clears the affected windows and reports unknown.
+An ACP turn error can add a limit hit before the next read. A read that was
+already in flight keeps the newer turn error. A cancelled manual refresh
+reaps the usage process and keeps the previous observation.
+
+Claude Code polls every five minutes with `CLAUDE_CODE_OAUTH_TOKEN` from the
+Daemon environment or its local secret configuration. `[usage.claude]` in the
+Daemon's `daemon.toml` can set `base_url` and `poll_interval_seconds`. The
+Daemon adds `/api/oauth/usage` to the base URL. Custom URLs require HTTPS or a
+literal loopback HTTP address. The reader does not follow redirects or use a
+proxy.
+
+Each Claude Code poll also reads the account email from
+`/api/oauth/profile`, with the same token, base URL and URL guard as the usage
+read. The read runs on its own task, so it does not delay the usage windows.
+A failed account read keeps the last account for that token. A changed or
+missing token clears it. agy has no account read.
+
+agy uses its existing native login when a Client requests
+`usage.refresh`. The Daemon sends that request through the external-program
+table and does not schedule agy reads.
+
+## Managed Workspaces
+
+The Daemon registers Workspaces in its data directory in `workspaces.json`.
+Each registered Workspace pins its canonical `--git-common-dir` at registration.
+Every linked-worktree `workspace.add` (including legacy unpinned re-registration)
+requires an explicit `confirmed_common_dir` confirmation from the Client,
+because Git cannot distinguish a reclaimed stale worktree path from a real
+linked worktree. Residual risk: any local process holding the Daemon auth token
+can send `confirmed_common_dir` itself.
+It creates managed Git worktrees under `ZAINO_WORKSPACE_ROOT`, which defaults
+to `workspaces` in the data directory. Creating a worktree runs its optional
+`[scripts].setup` from the repository root's `zaino.toml`.
+`workspace.run_script` runs `[scripts].check`. Both values are shell command
+strings and run in the checkout via `/bin/sh` on Unix or `cmd.exe` on Windows.
+Use these methods with repositories whose code you trust. Script runs time out
+after ten minutes. `script.output` reports output and the terminal result.
+`workspace.cancel_operation` stops a running script and leaves its checkout
+and any files it already wrote in place.
+
+Worktree archive checks for uncommitted changes before stopping Sessions. A
+refusal or cancellation before Session archival leaves the checkout, registry,
+and Sessions unchanged. Once Session archival begins, the Daemon finishes the
+operation even if the caller disconnects. It keeps Session history and the Git
+branch. A Git removal error leaves the registry entry for a retry, with the
+Sessions already archived. If Git removal succeeds and the registry write
+fails, a retry completes registry cleanup without the checkout.
+
+## Orchestration MCP
+
+Add `include_mcp = ["orchestration"]` to a Role to enable the built-in
+server. An explicit exclusion wins. No Store MCP definition is needed.
+The Daemon records the selection at Session creation. It writes a fresh
+bearer credential to the private native MCP file on launch and resume.
+The server accepts POST requests on a separate IPv4 loopback listener.
+Only live Sessions can call it. Harnesses run as the same OS user.
+An agent with file or shell access can read another Session's MCP
+credential file. Session scoping protects the protocol only.
+
+Each Session can have two concurrent calls. Four calls across the Daemon
+can run script tools at once. A parent can have four children. The Daemon
+allows three levels below a root and 16 unarchived MCP Sessions, including
+resumable Sessions. Archiving a parent stops and archives its descendants.
+
+MCP runs setup and check only after Machine approval in Client Settings
+under Workspace scripts. Review the command and its checkout. Scripts
+inherit only search paths, home, system and temporary directory variables.
+A refusal leaves the checkout registered. Retry setup with the same Session
+and branch before restarting the Daemon. The retry mapping is in memory.
+
+- `create_workspace` takes a new branch name and runs setup in a managed
+  worktree of the caller's Workspace. A setup failure leaves the worktree
+  registered and returns its details with the setup outcome.
+- `run_check` runs the Workspace check and returns the exit code and up to
+  64 KiB of output. Script events also stream to Clients.
+- `create_session` takes a Role and prompt. The active Lineup selects the
+  Harness and model. This tool and `run_check` default to the caller's
+  Workspace and accept another registered checkout of the same Git repository.
+  This includes worktrees created by the Session tree.
+- `send_prompt`, `get_session` and `archive_session` take a direct child's
+  `session_id`. The snapshot includes the last completed result.
+
+After an MCP prompt finishes, the Daemon submits the child's text to the
+parent in an untrusted block with quoted content. Both the block and the
+snapshot result have a 64 KiB limit and mark truncation. Session metadata keeps the parent ID and pending turn
+sequence numbers. Delivery waits for a busy parent and resumes on startup.
+The parent event log records each submitted result with its child ID and
+turn number. Client prompts do not request forwarding.
+
+## Threat Model Assumptions
+
+Agents and Harnesses run as the same OS user as the Daemon. Git smudge and
+clean filters in agent-controlled checkouts therefore cross no privilege
+boundary when the Daemon runs `git` commands in those checkouts. Revisit this
+assumption and isolate or strip `filter.*` config in
+[#191](https://github.com/veqzo/zaino/issues/191) if agents are sandboxed with
+fewer rights than the Daemon.
 
 ## Domain References
 

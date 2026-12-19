@@ -1,5 +1,6 @@
-//! Shared editing and rendering for the Client's single-line text fields.
+//! Shared editing and native input for the Client's text fields.
 
+mod multiline;
 mod native;
 
 use std::{
@@ -54,6 +55,7 @@ struct Editor {
     composition: Option<Composition>,
     dragging: bool,
     scroll: Pixels,
+    scroll_y: Pixels,
 }
 
 struct Composition {
@@ -70,6 +72,7 @@ impl Editor {
             composition: None,
             dragging: false,
             scroll: px(0.0),
+            scroll_y: px(0.0),
         }
     }
 
@@ -108,13 +111,20 @@ impl Editor {
     }
 }
 
-type Change = dyn Fn(&str, &mut Window, &mut App);
+type Change = dyn Fn(&str, usize, &mut Window, &mut App);
+type Submit = dyn Fn(&mut Window, &mut App);
+
+#[derive(Clone)]
+struct FieldBehavior {
+    change: Rc<Change>,
+    submit: Option<Rc<Submit>>,
+}
 
 #[derive(Clone)]
 struct Field {
     focus: FocusHandle,
     editor: Rc<RefCell<Editor>>,
-    change: Rc<Change>,
+    behavior: FieldBehavior,
 }
 
 impl Field {
@@ -162,13 +172,14 @@ impl Field {
             })
         };
         if let Some(text) = change {
-            (self.change)(&text, window, cx);
+            let caret = self.editor.borrow().selection.head;
+            (self.behavior.change)(&text, caret, window, cx);
         }
         window.notify_text_input_changed(&self.focus);
         window.refresh();
     }
 
-    /// Replaces `range` (UTF-8), or the active selection/composition, with one-line `text`.
+    /// Replaces `range` (UTF-8), or the active selection/composition, with filtered text.
     /// `allow_empty` replaces an explicit range with nothing or cancels composition.
     fn replace_text(
         &self,
@@ -178,7 +189,7 @@ impl Field {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let text = single_line(raw);
+        let text = self.clean_text(raw);
         if text.is_empty() && (!raw.is_empty() || !allow_empty) {
             return;
         }
@@ -201,7 +212,25 @@ impl Field {
         self.replace_text(None, text, false, window, cx);
     }
 
-    fn key_down(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    fn clean_text(&self, text: &str) -> String {
+        if self.behavior.submit.is_some() {
+            text.replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .chars()
+                .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
+                .collect()
+        } else {
+            single_line(text)
+        }
+    }
+
+    fn key_down(
+        &self,
+        event: &KeyDownEvent,
+        layout: Option<&FieldLayout>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let key = &event.keystroke;
         let modifiers = key.modifiers;
         let mut editor = self.editor.borrow_mut();
@@ -234,6 +263,23 @@ impl Field {
                 return;
             }
             let head = match key.key.as_str() {
+                "enter" if let Some(submit) = &self.behavior.submit => {
+                    drop(editor);
+                    if modifiers.shift {
+                        self.insert("\n", window, cx);
+                    } else {
+                        submit(window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" | "down" if self.behavior.submit.is_some() => {
+                    let Some(layout) = layout else { return };
+                    let caret = layout.range_bounds(selection.head..selection.head);
+                    let delta = if key.key == "up" { -1.0 } else { 1.0 };
+                    layout
+                        .index_at(caret.origin + point(px(0.0), caret.size.height * (delta + 0.5)))
+                }
                 "left" => {
                     if modifiers.shift || range.is_empty() {
                         editor.previous(selection.head)
@@ -299,7 +345,7 @@ fn text_from_key_down(keystroke: &Keystroke) -> Option<&str> {
 }
 
 /// `AltGr` and Option can produce printable text with shortcut modifiers held.
-fn is_text_keystroke(keystroke: &Keystroke) -> bool {
+pub(crate) fn is_text_keystroke(keystroke: &Keystroke) -> bool {
     keystroke
         .key_char
         .as_ref()
@@ -317,6 +363,52 @@ pub(crate) fn text_field(
     cx: &App,
     change: impl Fn(&str, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    render_field(
+        element,
+        value,
+        placeholder,
+        focus,
+        window,
+        cx,
+        FieldBehavior {
+            change: Rc::new(move |text, _, window, cx| change(text, window, cx)),
+            submit: None,
+        },
+    )
+}
+
+pub(crate) fn composer_field(
+    element: Stateful<Div>,
+    value: &str,
+    focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+    change: impl Fn(&str, usize, &mut Window, &mut App) + 'static,
+    submit: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    render_field(
+        element,
+        value,
+        "Ask the agent…",
+        focus,
+        window,
+        cx,
+        FieldBehavior {
+            change: Rc::new(change),
+            submit: Some(Rc::new(submit)),
+        },
+    )
+}
+
+fn render_field(
+    element: Stateful<Div>,
+    value: &str,
+    placeholder: &str,
+    focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+    behavior: FieldBehavior,
+) -> Stateful<Div> {
     let focused = focus.is_focused(window);
     let editor = cx
         .try_global::<FocusedField>()
@@ -332,12 +424,14 @@ pub(crate) fn text_field(
     let field = Field {
         focus: focus.clone(),
         editor,
-        change: Rc::new(change),
+        behavior,
     };
+    let multiline = field.behavior.submit.is_some();
     let layout = Rc::new(OnceCell::<Rc<FieldLayout>>::new());
     let click_field = field.clone();
     let click_layout = layout.clone();
     let key_field = field.clone();
+    let key_layout = layout.clone();
     let paint_editor = field.editor.clone();
     let placeholder = placeholder.to_owned();
     let caret = (focused && window.is_window_active()).then(|| {
@@ -375,6 +469,7 @@ pub(crate) fn text_field(
                         focused,
                         bounds,
                         window,
+                        multiline,
                     ))
                 })
                 .clone()
@@ -412,25 +507,102 @@ pub(crate) fn text_field(
                     head: editor.text.len(),
                 };
             } else {
-                editor.selection = Selection::caret(layout.index_at(event.position.x));
+                editor.selection = Selection::caret(layout.index_at(event.position));
             }
             editor.dragging = event.click_count == 1;
             drop(editor);
             click_field.selection_changed(window);
         })
-        .on_key_down(move |event, window, cx| key_field.key_down(event, window, cx))
+        .on_key_down(move |event, window, cx| {
+            key_field.key_down(event, key_layout.get().map(Rc::as_ref), window, cx);
+        })
         .child(
             div()
                 .relative()
                 .w_full()
-                .h(px(16.0))
+                .h(if multiline {
+                    multiline::height(value)
+                } else {
+                    px(16.0)
+                })
                 .overflow_hidden()
                 .child(text)
                 .children(caret),
         )
 }
 
-struct FieldLayout {
+enum FieldLayout {
+    Single(Box<SingleLine>),
+    Multiple(multiline::Multiline),
+}
+
+impl FieldLayout {
+    fn shape(
+        editor: &mut Editor,
+        placeholder: String,
+        focused: bool,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        multiline: bool,
+    ) -> Self {
+        if multiline
+            && let Some(layout) = multiline::Multiline::shape(editor, &placeholder, bounds, window)
+        {
+            return Self::Multiple(layout);
+        }
+        Self::Single(Box::new(SingleLine::shape(
+            editor,
+            placeholder,
+            focused,
+            bounds,
+            window,
+        )))
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        match self {
+            Self::Single(line) => line.bounds,
+            Self::Multiple(lines) => lines.bounds,
+        }
+    }
+
+    fn index_at(&self, point: Point<Pixels>) -> usize {
+        match self {
+            Self::Single(line) => line.index_at(point.x),
+            Self::Multiple(lines) => lines.index_at(point),
+        }
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        match self {
+            Self::Single(line) => line.shows(text),
+            Self::Multiple(lines) => lines.shows(text),
+        }
+    }
+
+    fn range_bounds(&self, range: Range<usize>) -> Bounds<Pixels> {
+        match self {
+            Self::Single(line) => line.range_bounds(range),
+            Self::Multiple(lines) => lines.range_bounds(range),
+        }
+    }
+
+    fn paint(&self, editor: &Editor, focused: bool, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Single(line) => line.paint(editor, focused, window, cx),
+            Self::Multiple(lines) => lines.paint(editor, focused, window, cx),
+        }
+    }
+
+    fn paint_caret(&self, selection: Selection, window: &mut Window) {
+        match self {
+            Self::Single(line) => line.paint_caret(selection, window),
+            Self::Multiple(lines) => lines.paint_caret(selection, window),
+        }
+    }
+}
+
+struct SingleLine {
     line: ShapedLine,
     origin: Point<Pixels>,
     bounds: Bounds<Pixels>,
@@ -438,7 +610,7 @@ struct FieldLayout {
     truncated_prefix: Option<usize>,
 }
 
-impl FieldLayout {
+impl SingleLine {
     fn shape(
         editor: &mut Editor,
         placeholder: String,
@@ -588,12 +760,12 @@ fn track_drag(field: Field, layout: Rc<FieldLayout>, window: &mut Window) {
         if event.pressed_button != Some(MouseButton::Left) {
             editor.dragging = false;
         } else if editor.dragging {
-            let head = if event.position.x < layout.bounds.left() {
-                0
-            } else if event.position.x > layout.bounds.right() {
-                editor.text.len()
-            } else {
-                layout.index_at(event.position.x)
+            let head = match layout.as_ref() {
+                FieldLayout::Single(line) if event.position.x < line.bounds.left() => 0,
+                FieldLayout::Single(line) if event.position.x > line.bounds.right() => {
+                    editor.text.len()
+                }
+                _ => layout.index_at(event.position),
             };
             if head != editor.selection.head {
                 editor.selection.head = head;

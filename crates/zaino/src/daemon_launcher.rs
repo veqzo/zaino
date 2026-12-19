@@ -200,36 +200,39 @@ impl ManagedDaemonProcess {
     /// If a connected client is available, the Daemon is asked to shut down gracefully first and
     /// gets a grace period to finish work such as a git sync before it is killed.
     pub fn stop_in_background(
-        mut self,
+        self,
         client: Option<Arc<dyn DaemonClient>>,
         runtime: Arc<tokio::runtime::Runtime>,
     ) -> tokio::sync::oneshot::Receiver<()> {
         let (done, completion) = tokio::sync::oneshot::channel();
-        let Some(child) = self.child.take() else {
+        if self.child.is_none() {
             done.send(()).ok();
             return completion;
-        };
-        #[cfg(windows)]
-        let job = self.job.take();
-        #[cfg(unix)]
-        let parent_pipe = self.parent_pipe.take();
-
+        }
+        // Only a multi-thread runtime can drive the client independently here.
+        // Dropping a current-thread runtime on this worker would cancel pending
+        // requests and wake their GPUI tasks off the owning thread.
+        let runtime = matches!(
+            runtime.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        )
+        .then_some(runtime);
         std::thread::spawn(move || {
-            let grace = match client {
-                Some(client) => try_graceful_shutdown(&client),
-                None => Duration::ZERO,
-            };
-            wait_or_kill(child, grace);
-            // Keep the parent-death guard alive until the child has exited.
-            #[cfg(windows)]
-            drop(job);
-            #[cfg(unix)]
-            drop(parent_pipe);
-            // Keep the application runtime alive until the graceful attempt has finished.
+            self.stop_gracefully(client);
+            // The Drop path keeps the RPC transport alive for the shutdown request.
             drop(runtime);
             done.send(()).ok();
         });
         completion
+    }
+
+    /// Requests shutdown and reaps the child, retaining its parent-death guard until it exits.
+    /// This blocks and must run off the UI thread.
+    pub(crate) fn stop_gracefully(mut self, client: Option<Arc<dyn DaemonClient>>) {
+        if let Some(child) = self.child.take() {
+            let grace = client.map_or(Duration::ZERO, |client| try_graceful_shutdown(&client));
+            wait_or_kill(child, grace);
+        }
     }
 }
 

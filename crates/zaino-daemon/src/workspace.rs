@@ -1,19 +1,90 @@
 //! Workspace registration and git repository validation for Zaino Daemon.
 
+pub(crate) mod diff;
+pub(crate) mod script;
+mod worktree;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zaino_harness::FilePermissions;
 use zaino_protocol::WorkspaceDto;
 
-use crate::git::{GitError, run_git_raw};
+use crate::generate::atomic_write::write_bytes_atomic_nofollow;
+use crate::git::{GitError, WorkspaceGitAccess, run_workspace_git_raw};
 use crate::programs::ProgramTable;
 
 const WORKSPACE_GIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Registration pins the canonical root. Reject a replacement symlink before
+/// installing a watch or resolving references for an existing Session.
+pub(crate) fn reference_root(path: &str) -> std::io::Result<PathBuf> {
+    let root = dunce::canonicalize(path)?;
+    if root != Path::new(path) {
+        return Err(std::io::Error::other("Workspace root changed"));
+    }
+    Ok(root)
+}
+
+/// Returns `true` if a path component names `.git` or a Windows lexical alias
+/// (case-insensitive `.git` after trimming trailing spaces/dots, or 8.3 `GIT~<digit>`).
+pub(crate) fn is_git_component(part: &str) -> bool {
+    let trimmed = part.trim_end_matches([' ', '.']);
+    if trimmed.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    let Some(suffix) = trimmed
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("GIT~"))
+        .and_then(|_| trimmed.get(4..))
+    else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Check each component without following links. Git can still list tracked
+/// children of a directory replaced by a symlink after checkout.
+pub(crate) fn resolve_reference(
+    root: &Path,
+    relative: &str,
+) -> std::io::Result<Option<(PathBuf, fs::FileType)>> {
+    let mut path = root.to_owned();
+    let mut kind = None;
+    for component in Path::new(relative).components() {
+        let std::path::Component::Normal(name) = component else {
+            return Ok(None);
+        };
+        if name.to_str().is_some_and(is_git_component) {
+            return Ok(None);
+        }
+        path.push(name);
+        let ty = path.symlink_metadata()?.file_type();
+        if !ty.is_file() && !ty.is_dir() {
+            return Ok(None);
+        }
+        kind = Some(ty);
+    }
+    let resolved = dunce::canonicalize(path)?;
+    let Ok(rel) = resolved.strip_prefix(root) else {
+        return Ok(None);
+    };
+    if rel.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(name)
+                if name.to_str().is_some_and(is_git_component)
+        )
+    }) {
+        return Ok(None);
+    }
+    Ok(kind.map(|ty| (resolved, ty)))
+}
 
 /// Errors produced when adding or looking up a Workspace.
 #[derive(Debug, Error)]
@@ -41,6 +112,15 @@ pub enum WorkspaceError {
         /// Reason reported by git.
         reason: String,
     },
+    /// The registered path now resolves to a different repository.
+    #[error("The Git common directory for this Workspace has changed since registration.")]
+    CommonDirChanged,
+    /// Adding a linked worktree requires confirming its resolved Git common directory.
+    #[error("{}", .0.reason)]
+    ConfirmCommonDir(Box<ConfirmCommonDirError>),
+    /// Linked worktree resolved to a non-UTF-8 common directory that cannot be confirmed over JSON-RPC.
+    #[error("The repository's Git common directory path is not valid UTF-8.")]
+    NonUtf8CommonDir,
     /// Failed to execute `git` while inspecting the workspace directory.
     #[error("failed to inspect git repository at `{path}`: {source}")]
     Git {
@@ -70,18 +150,50 @@ pub enum WorkspaceError {
     },
 }
 
+/// Details for [`WorkspaceError::ConfirmCommonDir`].
+#[derive(Debug)]
+pub struct ConfirmCommonDirError {
+    /// Canonical `--git-common-dir` resolved for the linked worktree.
+    pub(crate) common_dir: String,
+    /// Canonical `--git-dir` resolved for the linked worktree.
+    pub(crate) git_dir: String,
+    /// Canonicalized directory path.
+    pub(crate) path: String,
+    /// Human-readable reason confirmation is required.
+    pub(crate) reason: String,
+    /// Registered Workspace whose pinned common directory matches, if any.
+    pub(crate) matches_workspace: Option<zaino_protocol::MatchingWorkspaceRef>,
+}
+
 /// Manages registered Workspaces for the Daemon.
 #[derive(Debug, Default)]
 pub(crate) struct WorkspaceManager {
     inner: Mutex<WorkspaceRegistry>,
     persist_path: Option<PathBuf>,
+    pub(crate) lifecycle: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) diff_cache: diff::Cache,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct WorkspaceRegistry {
     by_id: BTreeMap<String, WorkspaceDto>,
     by_path: BTreeMap<PathBuf, String>,
     next_seq: u64,
+    #[serde(default)]
+    managed_worktrees: BTreeMap<String, PathBuf>,
+    /// Canonical `--git-common-dir` recorded when each Workspace was registered.
+    /// Legacy entries without a pin are refused for cross-Workspace MCP scoping
+    /// and worktree creation rather than lazily pinned from a possibly tampered checkout.
+    #[serde(default)]
+    common_dirs: BTreeMap<String, PathBuf>,
+}
+
+impl WorkspaceRegistry {
+    fn pin(&self, id: &str) -> Option<&PathBuf> {
+        self.common_dirs
+            .get(id)
+            .or_else(|| self.managed_worktrees.get(id))
+    }
 }
 
 impl WorkspaceManager {
@@ -112,6 +224,7 @@ impl WorkspaceManager {
         Ok(Self {
             inner: Mutex::new(registry),
             persist_path: Some(persist_path),
+            ..Self::default()
         })
     }
 
@@ -120,6 +233,7 @@ impl WorkspaceManager {
         &self,
         programs: &ProgramTable,
         raw_path: &str,
+        confirmed_common_dir: Option<&str>,
     ) -> Result<WorkspaceDto, WorkspaceError> {
         let trimmed = raw_path.trim();
         let path = Path::new(trimmed);
@@ -136,11 +250,12 @@ impl WorkspaceManager {
             })?;
         let canonical_str = canonical.display().to_string();
 
-        let git_check = run_git_raw(
+        let git_check = run_workspace_git_raw(
             programs,
             Some(&canonical),
             ["rev-parse", "--is-inside-work-tree"],
             WORKSPACE_GIT_TIMEOUT,
+            WorkspaceGitAccess::ReadOnly,
         )
         .map_err(|source| WorkspaceError::Git {
             path: canonical_str.clone(),
@@ -160,6 +275,14 @@ impl WorkspaceManager {
             });
         }
 
+        let verified =
+            worktree::verify_and_resolve_common_dir(programs, &canonical).map_err(|err| {
+                WorkspaceError::NotGitRepository {
+                    path: canonical_str.clone(),
+                    reason: err.to_string(),
+                }
+            })?;
+
         let branch = read_current_branch(programs, &canonical);
         let name = canonical
             .file_name()
@@ -175,11 +298,30 @@ impl WorkspaceManager {
         if let Some(existing_id) = guard.by_path.get(&canonical).cloned()
             && let Some(existing) = guard.by_id.get(&existing_id).cloned()
         {
+            if let Some(pin) = guard.pin(&existing_id) {
+                if pin != &verified.common_dir {
+                    return Err(WorkspaceError::CommonDirChanged);
+                }
+            } else {
+                ensure_linked_worktree_confirmed(
+                    &guard,
+                    &verified,
+                    &canonical_str,
+                    confirmed_common_dir,
+                )?;
+                let mut updated = guard.clone();
+                updated.common_dirs.insert(existing_id, verified.common_dir);
+                self.persist(&updated)?;
+                *guard = updated;
+            }
             return Ok(existing);
         }
 
-        guard.next_seq += 1;
-        let id = format!("ws-{}", guard.next_seq);
+        ensure_linked_worktree_confirmed(&guard, &verified, &canonical_str, confirmed_common_dir)?;
+
+        let mut updated = guard.clone();
+        updated.next_seq += 1;
+        let id = format!("ws-{}", updated.next_seq);
         let dto = WorkspaceDto {
             id: id.clone(),
             path: canonical_str,
@@ -187,32 +329,25 @@ impl WorkspaceManager {
             branch,
             created_at_ms: now_epoch_ms(),
         };
-
-        guard.by_path.insert(canonical, id.clone());
-        guard.by_id.insert(id, dto.clone());
-        if let Some(ref path) = self.persist_path {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|source| WorkspaceError::Persist {
-                    path: path.clone(),
-                    source,
-                })?;
-            }
-            let tmp = path.with_extension("json.tmp");
-            let bytes =
-                serde_json::to_vec_pretty(&*guard).map_err(|err| WorkspaceError::Persist {
-                    path: path.clone(),
-                    source: std::io::Error::other(err),
-                })?;
-            fs::write(&tmp, bytes).map_err(|source| WorkspaceError::Persist {
-                path: path.clone(),
-                source,
-            })?;
-            fs::rename(&tmp, path).map_err(|source| WorkspaceError::Persist {
-                path: path.clone(),
-                source,
-            })?;
-        }
+        updated.by_path.insert(canonical, id.clone());
+        updated.common_dirs.insert(id.clone(), verified.common_dir);
+        updated.by_id.insert(id, dto.clone());
+        self.persist(&updated)?;
+        *guard = updated;
         Ok(dto)
+    }
+
+    fn persist(&self, registry: &WorkspaceRegistry) -> Result<(), WorkspaceError> {
+        if let Some(path) = &self.persist_path {
+            let error = |source| WorkspaceError::Persist {
+                path: path.clone(),
+                source,
+            };
+            let bytes = serde_json::to_vec_pretty(registry)
+                .map_err(|err| error(std::io::Error::other(err)))?;
+            write_bytes_atomic_nofollow(path, &bytes, FilePermissions::UserOnly).map_err(error)?;
+        }
+        Ok(())
     }
 
     /// Lists all registered Workspaces ordered by creation ID.
@@ -238,12 +373,64 @@ impl WorkspaceManager {
     }
 }
 
+fn ensure_linked_worktree_confirmed(
+    registry: &WorkspaceRegistry,
+    verified: &worktree::VerifiedGitCheckout,
+    canonical_str: &str,
+    confirmed_common_dir: Option<&str>,
+) -> Result<(), WorkspaceError> {
+    if !verified.is_linked_worktree {
+        return Ok(());
+    }
+    let common_str = verified
+        .common_dir
+        .to_str()
+        .ok_or(WorkspaceError::NonUtf8CommonDir)?;
+    if confirmed_common_dir == Some(common_str) {
+        return Ok(());
+    }
+    let matches_workspace = matching_workspace_ref(registry, &verified.common_dir);
+    Err(WorkspaceError::ConfirmCommonDir(Box::new(ConfirmCommonDirError {
+        common_dir: common_str.to_owned(),
+        git_dir: verified.git_dir.display().to_string(),
+        path: canonical_str.to_owned(),
+        reason: "This checkout is a linked worktree of another repository. Confirm its Git common directory to add it.".to_owned(),
+        matches_workspace,
+    })))
+}
+
+fn matching_workspace_ref(
+    registry: &WorkspaceRegistry,
+    common_dir: &Path,
+) -> Option<zaino_protocol::MatchingWorkspaceRef> {
+    let ws = registry
+        .by_id
+        .values()
+        .filter(|ws| registry.pin(&ws.id).is_some_and(|pin| pin == common_dir))
+        .min_by_key(|ws| {
+            // IDs encode registration order, but ws-10 sorts before ws-2 as text.
+            let sequence = ws
+                .id
+                .strip_prefix("ws-")
+                .and_then(|n| n.parse::<u64>().ok());
+            (
+                registry.managed_worktrees.contains_key(&ws.id),
+                sequence.unwrap_or(u64::MAX),
+            )
+        })?;
+    Some(zaino_protocol::MatchingWorkspaceRef {
+        id: ws.id.clone(),
+        path: ws.path.clone(),
+    })
+}
+
 fn read_current_branch(programs: &ProgramTable, repo_dir: &Path) -> Option<String> {
-    if let Ok(output) = run_git_raw(
+    if let Ok(output) = run_workspace_git_raw(
         programs,
         Some(repo_dir),
         ["rev-parse", "--abbrev-ref", "HEAD"],
         WORKSPACE_GIT_TIMEOUT,
+        WorkspaceGitAccess::ReadOnly,
     ) && output.status.success()
     {
         let branch = output.stdout_lossy().trim().to_owned();
@@ -252,11 +439,12 @@ fn read_current_branch(programs: &ProgramTable, repo_dir: &Path) -> Option<Strin
         }
     }
 
-    let output = run_git_raw(
+    let output = run_workspace_git_raw(
         programs,
         Some(repo_dir),
         ["symbolic-ref", "--short", "HEAD"],
         WORKSPACE_GIT_TIMEOUT,
+        WorkspaceGitAccess::ReadOnly,
     )
     .ok()?;
     if !output.status.success() {
@@ -270,4 +458,55 @@ fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_reference_rejects_git_lexical_bypasses() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+
+        for bypass in [".git ", ".git.", ".GIT..", "GIT~1", "git~2"] {
+            // Win32 strips trailing spaces/dots when creating directories, so
+            // only create on-disk fixtures when the OS preserves the name.
+            if cfg!(unix) || !bypass.ends_with([' ', '.']) {
+                let sub = root.join(bypass);
+                fs::create_dir_all(&sub)?;
+                fs::write(sub.join("config"), b"secret")?;
+            }
+            let rel = format!("{bypass}/config");
+            assert!(
+                resolve_reference(&root, &rel)?.is_none(),
+                "expected `{rel}` to be rejected"
+            );
+        }
+
+        // Nearest safe values must still resolve.
+        fs::create_dir_all(root.join(".github"))?;
+        fs::write(root.join(".github/ci.yml"), b"ok")?;
+        fs::write(root.join(".gitignore"), b"target")?;
+        assert!(resolve_reference(&root, ".github/ci.yml")?.is_some());
+        assert!(resolve_reference(&root, ".gitignore")?.is_some());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_reference_rejects_windows_short_git_name() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let git_dir = root.join(".git");
+        fs::create_dir_all(&git_dir)?;
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n")?;
+
+        // Even if the filesystem resolves `GIT~1/HEAD` to `.git/HEAD` via 8.3
+        // short names, post-canonicalize prefix inspection must reject `.git`.
+        if root.join("GIT~1").join("HEAD").exists() {
+            assert!(resolve_reference(&root, "GIT~1/HEAD")?.is_none());
+        }
+        Ok(())
+    }
 }

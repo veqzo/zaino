@@ -32,19 +32,27 @@ use zaino_protocol::{
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
     METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
-    METHOD_SESSION_PROMPT, METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE,
-    METHOD_SYNC_RUN, METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
-    NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED, NOTIFY_SESSION_EVENT,
-    NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult, PackagesChangedNotification,
-    PackagesCheckUpdatesResult, PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult,
-    PackagesRemoveParams, PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult,
-    ProtocolVersion, RequestId, SessionArchiveParams, SessionArchiveResult, SessionCancelParams,
-    SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionEventEnvelope,
-    SessionGetParams, SessionGetResult, SessionListParams, SessionListResult,
-    SessionPermissionParams, SessionPermissionResult, SessionPromptParams, SessionPromptResult,
-    SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
-    SyncRunResult, SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams,
-    WorkspaceAddResult, WorkspaceListResult,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL,
+    METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN,
+    METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_CONFIG_CHANGED,
+    NOTIFY_PACKAGES_CHANGED, NOTIFY_SESSION_EVENT, NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams,
+    PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
+    PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams,
+    PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, RequestId,
+    SessionArchiveParams, SessionArchiveResult, SessionCancelParams, SessionCancelResult,
+    SessionCreateParams, SessionCreateResult, SessionEventEnvelope, SessionGetParams,
+    SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
+    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionSetModeParams,
+    SessionSetModeResult, SessionSetModelParams, SessionSetModelResult, SessionSubscribeParams,
+    SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams, SyncRunResult,
+    SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceListResult,
+};
+
+use zaino_protocol::{
+    LineupActivateParams, LineupListResult, METHOD_LINEUP_ACTIVATE, METHOD_LINEUP_LIST,
+    METHOD_USAGE_GET, METHOD_USAGE_REFRESH, NOTIFY_LINEUP_CHANGED, NOTIFY_USAGE_CHANGED,
+    UsageGetResult, UsageRefreshParams,
 };
 
 use super::{ClientFuture, DaemonClient, DaemonClientError, DaemonNotification};
@@ -110,10 +118,26 @@ enum OutboundCommand {
     Shutdown,
 }
 
+pub(crate) struct SshProcess {
+    stop: oneshot::Sender<()>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl SshProcess {
+    pub(crate) async fn stop(self) {
+        drop(self.stop);
+        if let Err(err) = self.worker.await {
+            tracing::warn!(%err,"SSH cleanup task stopped");
+        }
+    }
+}
+
 /// Live WebSocket JSON-RPC 2.0 client connected to `zaino-daemon serve`.
 pub struct WsDaemonClient {
-    addr: SocketAddr,
-    auth: DaemonAuth,
+    endpoint: String,
+    // The remote Bridge checks the proof before it forwards initialize.
+    auth: Option<DaemonAuth>,
+    pub(crate) ssh: Option<SshProcess>,
     next_id: AtomicI64,
     tx: mpsc::Sender<OutboundCommand>,
     notifications: broadcast::Sender<DaemonNotification>,
@@ -122,13 +146,14 @@ pub struct WsDaemonClient {
 impl fmt::Debug for WsDaemonClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WsDaemonClient")
-            .field("addr", &self.addr)
+            .field("endpoint", &self.endpoint)
             .finish_non_exhaustive()
     }
 }
 
 impl Drop for WsDaemonClient {
     fn drop(&mut self) {
+        drop(self.ssh.take());
         // Let the I/O loop send a close frame and release the socket. It exits on Shutdown,
         // or when the channel closes after this sender drops.
         drop(self.tx.try_send(OutboundCommand::Shutdown));
@@ -198,14 +223,91 @@ impl WsDaemonClient {
             },
         })?;
 
+        Self::start(ws_stream, url, Some(auth), None).await
+    }
+
+    /// Starts SSH with a destination and a fixed remote command. The command
+    /// parameter lets tests substitute an executable without changing PATH.
+    pub async fn connect_ssh(
+        mut ssh: tokio::process::Command,
+        destination: &str,
+    ) -> Result<(Self, InitializeResult), DaemonClientError> {
+        use std::process::Stdio;
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let error = |detail: String| DaemonClientError::Transport { detail };
+        if destination.is_empty()
+            || destination.starts_with('-')
+            || !destination
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"@._-:[]".contains(&b))
+        {
+            return Err(error("invalid SSH destination".into()));
+        }
+        let mut child = ssh
+            .args(["-oBatchMode=yes", destination, "zaino-daemon", "bridge"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| error(format!("ssh: {err}")))?;
+        let pipes = tokio::io::join(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| error("missing SSH stdout".into()))?,
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| error("missing SSH stdin".into()))?,
+        );
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_FRAME_SIZE_BYTES))
+            .max_frame_size(Some(MAX_FRAME_SIZE_BYTES));
+        let stream = WebSocketStream::from_raw_socket(pipes, Role::Client, Some(config)).await;
+        Self::start(stream, destination.into(), None, Some(child))
+            .await
+            .map_err(|err| match err {
+                DaemonClientError::Transport { .. } | DaemonClientError::Timeout { .. } => error(
+                    "SSH Bridge failed to initialize. Check SSH authentication and the host key. Interactive prompts are disabled.".into(),
+                ),
+                other => other,
+            })
+    }
+
+    async fn start<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+        ws_stream: tokio_tungstenite::WebSocketStream<S>,
+        endpoint: String,
+        auth: Option<DaemonAuth>,
+        child: Option<tokio::process::Child>,
+    ) -> Result<(Self, InitializeResult), DaemonClientError> {
         let (tx, rx) = mpsc::channel::<OutboundCommand>(64);
         let (notif_tx, _) = broadcast::channel::<DaemonNotification>(NOTIFICATION_CAPACITY);
         let notif_tx_bg = notif_tx.clone();
-        drop(tokio::spawn(run_ws_loop(ws_stream, rx, notif_tx_bg)));
+        let io = run_ws_loop(ws_stream, rx, notif_tx_bg);
+        let ssh = if let Some(mut child) = child {
+            let (stop, cancel) = oneshot::channel();
+            let worker = tokio::spawn(async move {
+                tokio::select! { () = io => {}, _ = cancel => {} }
+                // kill waits for exit on Windows and reaps the child on Unix.
+                if let Err(err) = child.kill().await {
+                    tracing::warn!(%err,"failed to stop ssh");
+                    if let Err(err) = child.wait().await {
+                        tracing::warn!(%err,"failed to collect ssh");
+                    }
+                }
+            });
+            Some(SshProcess { stop, worker })
+        } else {
+            drop(tokio::spawn(io));
+            None
+        };
 
         let client = Self {
-            addr,
+            endpoint,
             auth,
+            ssh,
             next_id: AtomicI64::new(1),
             tx,
             notifications: notif_tx,
@@ -245,7 +347,16 @@ impl WsDaemonClient {
                 detail: "WebSocket client loop is closed".to_owned(),
             })?;
 
-        let value = if let Ok(reply) = tokio::time::timeout(RPC_TIMEOUT, reply_rx).await {
+        let value = if let Ok(reply) = tokio::time::timeout(
+            if method == zaino_protocol::METHOD_RTK_INSTALL {
+                Duration::from_secs(620)
+            } else {
+                RPC_TIMEOUT
+            },
+            reply_rx,
+        )
+        .await
+        {
             reply.map_err(|_| DaemonClientError::Transport {
                 detail: "WebSocket connection closed before RPC response".to_owned(),
             })??
@@ -277,9 +388,10 @@ impl DaemonClient for WsDaemonClient {
                 },
             };
             let init: InitializeResult = self.call(METHOD_INITIALIZE, Some(&params)).await?;
-            if !init
-                .daemon_proof
-                .is_some_and(|proof| self.auth.verify_daemon_proof(&nonce, &proof))
+            if let Some(auth) = &self.auth
+                && !init
+                    .daemon_proof
+                    .is_some_and(|proof| auth.verify_daemon_proof(&nonce, &proof))
             {
                 return Err(DaemonClientError::InvalidDaemonProof);
             }
@@ -411,6 +523,73 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call(METHOD_WORKSPACE_ADD, Some(&params)).await })
     }
 
+    fn lineup_list(&self) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move { self.call::<(), _>(METHOD_LINEUP_LIST, None).await })
+    }
+
+    fn approve(&self, ids: Vec<String>) -> ClientFuture<'_, zaino_protocol::ConfigApproveResult> {
+        Box::pin(async move {
+            self.call(
+                zaino_protocol::METHOD_CONFIG_APPROVE,
+                Some(&zaino_protocol::ConfigApproveParams { ids }),
+            )
+            .await
+        })
+    }
+
+    fn rtk(&self, action: super::RtkAction) -> ClientFuture<'_, zaino_protocol::RtkStatus> {
+        use super::RtkAction;
+        Box::pin(async move {
+            match action {
+                RtkAction::Status => {
+                    self.call::<(), _>(zaino_protocol::METHOD_RTK_STATUS, None)
+                        .await
+                }
+                RtkAction::InstallConfirmed => {
+                    self.call(
+                        zaino_protocol::METHOD_RTK_INSTALL,
+                        Some(&zaino_protocol::RtkInstallParams { confirmed: true }),
+                    )
+                    .await
+                }
+                RtkAction::Wire => {
+                    self.call::<(), _>(zaino_protocol::METHOD_RTK_WIRE, None)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn usage_get(&self) -> ClientFuture<'_, UsageGetResult> {
+        Box::pin(async move { self.call::<(), _>(METHOD_USAGE_GET, None).await })
+    }
+
+    fn usage_refresh(&self, params: UsageRefreshParams) -> ClientFuture<'_, UsageGetResult> {
+        Box::pin(async move { self.call(METHOD_USAGE_REFRESH, Some(&params)).await })
+    }
+
+    fn lineup_activate(&self, params: LineupActivateParams) -> ClientFuture<'_, LineupListResult> {
+        Box::pin(async move { self.call(METHOD_LINEUP_ACTIVATE, Some(&params)).await })
+    }
+
+    fn workspace_diff(
+        &self,
+        params: zaino_protocol::WorkspaceDiffParams,
+    ) -> ClientFuture<'_, Vec<zaino_protocol::DiffFile>> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_WORKSPACE_DIFF, Some(&params))
+                .await
+        })
+    }
+    fn file_diff(
+        &self,
+        params: zaino_protocol::FileDiffParams,
+    ) -> ClientFuture<'_, zaino_protocol::FileDiff> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_WORKSPACE_FILE_DIFF, Some(&params))
+                .await
+        })
+    }
     fn workspace_list(&self) -> ClientFuture<'_, WorkspaceListResult> {
         Box::pin(async move { self.call::<(), _>(METHOD_WORKSPACE_LIST, None).await })
     }
@@ -427,12 +606,36 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call(METHOD_SESSION_GET, Some(&params)).await })
     }
 
+    fn complete_paths(
+        &self,
+        params: zaino_protocol::CompletePathsParams,
+    ) -> ClientFuture<'_, zaino_protocol::CompletePathsResult> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_COMPLETE_PATHS, Some(&params))
+                .await
+        })
+    }
+
     fn session_prompt(&self, params: SessionPromptParams) -> ClientFuture<'_, SessionPromptResult> {
         Box::pin(async move { self.call(METHOD_SESSION_PROMPT, Some(&params)).await })
     }
 
     fn session_cancel(&self, params: SessionCancelParams) -> ClientFuture<'_, SessionCancelResult> {
         Box::pin(async move { self.call(METHOD_SESSION_CANCEL, Some(&params)).await })
+    }
+
+    fn session_set_model(
+        &self,
+        params: SessionSetModelParams,
+    ) -> ClientFuture<'_, SessionSetModelResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_SET_MODEL, Some(&params)).await })
+    }
+
+    fn session_set_mode(
+        &self,
+        params: SessionSetModeParams,
+    ) -> ClientFuture<'_, SessionSetModeResult> {
+        Box::pin(async move { self.call(METHOD_SESSION_SET_MODE, Some(&params)).await })
     }
 
     fn session_permission(
@@ -461,11 +664,8 @@ impl DaemonClient for WsDaemonClient {
     }
 }
 
-type WsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn run_ws_loop(
-    ws_stream: WsStream,
+async fn run_ws_loop<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws_stream: tokio_tungstenite::WebSocketStream<S>,
     mut rx: mpsc::Receiver<OutboundCommand>,
     notif_tx: broadcast::Sender<DaemonNotification>,
 ) {
@@ -632,6 +832,8 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
                 }
             }
         }
+        NOTIFY_LINEUP_CHANGED => Some(DaemonNotification::LineupChanged),
+        NOTIFY_USAGE_CHANGED => Some(DaemonNotification::UsageChanged),
         NOTIFY_SESSION_EVENT => match serde_json::from_value::<SessionEventEnvelope>(params) {
             Ok(event) => Some(DaemonNotification::SessionEvent(event)),
             Err(err) => {

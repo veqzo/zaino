@@ -1,0 +1,318 @@
+//! Workspace navigation and Client-local tab sets.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use zaino_protocol::{SessionDto, SessionListParams, WorkspaceDto};
+
+use super::settings::{ClientSettingsError, load_client_json, save_client_json};
+use crate::daemon_client::{DaemonClient, DaemonClientError};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DaemonId(pub(crate) Option<String>);
+
+impl DaemonId {
+    pub(crate) fn tabs_file(&self) -> String {
+        use sha2::{Digest as _, Sha256};
+        match &self.0 {
+            None => "workspace-tabs.json".into(),
+            Some(destination) => format!(
+                "workspace-tabs-{:x}.json",
+                Sha256::digest(destination.as_bytes())
+            ),
+        }
+    }
+}
+
+/// Wire IDs are unique only within their originating Daemon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedByDaemon<T> {
+    pub(crate) daemon: DaemonId,
+    value: T,
+}
+impl<T> std::ops::Deref for OwnedByDaemon<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub(crate) enum Tab {
+    Session(String),
+    Diff { session: String, path: String },
+    NewSession,
+}
+
+impl Tab {
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Session(id) | Self::Diff { session: id, .. } => Some(id),
+            Self::NewSession => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+struct TabSet {
+    tabs: Vec<Tab>,
+    active: Option<Tab>,
+}
+
+impl TabSet {
+    fn remove_missing_sessions(&mut self, sessions: &BTreeMap<String, OwnedByDaemon<SessionDto>>) {
+        // Drop the active tab last so fallback only considers tabs that will survive.
+        let mut closed: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.session_id()
+                    .is_some_and(|id| !sessions.contains_key(id))
+            })
+            .cloned()
+            .collect();
+        closed.sort_by_key(|tab| Some(tab) == self.active.as_ref());
+        for tab in closed {
+            self.close(&tab);
+        }
+    }
+
+    fn close(&mut self, tab: &Tab) -> bool {
+        let Some(index) = self.tabs.iter().position(|item| item == tab) else {
+            return false;
+        };
+        self.tabs.remove(index);
+        if self.active.as_ref() == Some(tab) {
+            let session = match tab {
+                Tab::Diff { session, .. } => self
+                    .tabs
+                    .iter()
+                    .find(|item| matches!(item, Tab::Session(id) if id == session)),
+                _ => None,
+            };
+            self.active = session
+                .or_else(|| self.tabs.get(index.saturating_sub(1)))
+                .cloned();
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub(crate) struct TabLayout {
+    current: Option<String>,
+    sets: BTreeMap<String, TabSet>,
+}
+
+impl TabLayout {
+    pub(crate) fn load(path: &Path) -> Result<Self, ClientSettingsError> {
+        load_client_json(path)
+    }
+
+    pub(crate) fn save(&self, path: &Path) -> Result<(), ClientSettingsError> {
+        save_client_json(self, path)
+    }
+}
+
+#[derive(Default, Eq, PartialEq)]
+pub(crate) struct WorkspaceSnapshot {
+    workspaces: Vec<OwnedByDaemon<WorkspaceDto>>,
+    sessions: BTreeMap<String, OwnedByDaemon<SessionDto>>,
+}
+
+impl WorkspaceSnapshot {
+    pub(crate) async fn fetch(
+        client: &dyn DaemonClient,
+        daemon: &DaemonId,
+    ) -> Result<Self, DaemonClientError> {
+        let (workspaces, sessions) = tokio::try_join!(
+            client.workspace_list(),
+            client.session_list(SessionListParams::default()),
+        )?;
+        let sessions = sessions
+            .sessions
+            .into_iter()
+            .filter(|session| {
+                !session.archived
+                    && workspaces
+                        .workspaces
+                        .iter()
+                        .any(|ws| ws.id == session.workspace_id)
+            })
+            .map(|session| {
+                (
+                    session.id.clone(),
+                    OwnedByDaemon {
+                        daemon: daemon.clone(),
+                        value: session,
+                    },
+                )
+            })
+            .collect();
+        Ok(Self {
+            workspaces: workspaces
+                .workspaces
+                .into_iter()
+                .map(|value| OwnedByDaemon {
+                    daemon: daemon.clone(),
+                    value,
+                })
+                .collect(),
+            sessions,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Workspaces {
+    pub(crate) layout: TabLayout,
+    snapshot: WorkspaceSnapshot,
+    loaded: bool,
+}
+
+impl Workspaces {
+    pub(crate) fn with_layout(layout: TabLayout) -> Self {
+        Self {
+            layout,
+            ..Self::default()
+        }
+    }
+
+    /// Reconcile persisted tabs only after both Daemon lists succeed.
+    pub(crate) fn apply(&mut self, snapshot: WorkspaceSnapshot) -> bool {
+        if self.loaded && self.snapshot == snapshot {
+            return false;
+        }
+        self.loaded = true;
+        self.snapshot = snapshot;
+        let workspaces = &self.snapshot.workspaces;
+        let sessions = &self.snapshot.sessions;
+        self.layout.sets.retain(|id, set| {
+            if !workspaces.iter().any(|ws| &ws.id == id) {
+                return false;
+            }
+            set.remove_missing_sessions(sessions);
+            if !set
+                .active
+                .as_ref()
+                .is_some_and(|tab| set.tabs.contains(tab))
+            {
+                set.active = set.tabs.first().cloned();
+            }
+            true
+        });
+        if !self
+            .layout
+            .current
+            .as_ref()
+            .is_some_and(|id| workspaces.iter().any(|ws| &ws.id == id))
+        {
+            self.layout.current = workspaces.first().map(|ws| ws.id.clone());
+        }
+        true
+    }
+
+    pub(crate) fn workspaces(&self) -> &[OwnedByDaemon<WorkspaceDto>] {
+        &self.snapshot.workspaces
+    }
+
+    pub(crate) fn workspace(&self, id: &str) -> Option<&OwnedByDaemon<WorkspaceDto>> {
+        self.workspaces().iter().find(|ws| ws.id == id)
+    }
+
+    pub(crate) fn sessions_in<'a>(
+        &'a self,
+        workspace: &'a str,
+    ) -> impl Iterator<Item = &'a OwnedByDaemon<SessionDto>> {
+        self.snapshot
+            .sessions
+            .values()
+            .filter(move |session| session.workspace_id == workspace)
+    }
+
+    pub(crate) fn session(&self, id: &str) -> Option<&OwnedByDaemon<SessionDto>> {
+        self.snapshot.sessions.get(id)
+    }
+
+    pub(crate) fn refresh_session(&mut self, session: SessionDto) {
+        if let Some(current) = self.snapshot.sessions.get_mut(&session.id)
+            && current.latest_seq <= session.latest_seq
+        {
+            current.value = session;
+        }
+    }
+
+    pub(crate) fn remove_archived_session(&mut self, id: &str) {
+        self.snapshot.sessions.remove(id);
+        for set in self.layout.sets.values_mut() {
+            set.remove_missing_sessions(&self.snapshot.sessions);
+        }
+    }
+
+    pub(crate) fn current(&self) -> Option<&str> {
+        self.layout.current.as_deref()
+    }
+
+    pub(crate) fn select_workspace(&mut self, id: &str) -> bool {
+        if self.workspace(id).is_none() {
+            return false;
+        }
+        self.layout.current = Some(id.to_owned());
+        true
+    }
+
+    fn set(&self) -> Option<&TabSet> {
+        self.layout.sets.get(self.current()?)
+    }
+
+    pub(crate) fn tabs(&self) -> &[Tab] {
+        self.set().map_or(&[], |set| set.tabs.as_slice())
+    }
+
+    pub(crate) fn active(&self) -> Option<&Tab> {
+        self.set()?.active.as_ref()
+    }
+
+    pub(crate) fn open_session(&mut self, id: &str, in_current_set: bool) -> bool {
+        let Some(session) = self.session(id) else {
+            return false;
+        };
+        if !in_current_set {
+            self.layout.current = Some(session.workspace_id.clone());
+        }
+        self.open(Tab::Session(id.to_owned()))
+    }
+
+    pub(crate) fn open(&mut self, tab: Tab) -> bool {
+        let Some(workspace) = self.current() else {
+            return false;
+        };
+        if tab
+            .session_id()
+            .is_some_and(|id| self.session(id).is_none())
+        {
+            return false;
+        }
+        let set = self.layout.sets.entry(workspace.to_owned()).or_default();
+        if !set.tabs.contains(&tab) {
+            set.tabs.push(tab.clone());
+        }
+        set.active = Some(tab);
+        true
+    }
+
+    pub(crate) fn close(&mut self, tab: &Tab) -> bool {
+        self.layout
+            .current
+            .as_ref()
+            .and_then(|id| self.layout.sets.get_mut(id))
+            .is_some_and(|set| set.close(tab))
+    }
+}

@@ -9,11 +9,19 @@ mod json_merge;
 mod markdown;
 mod mcp;
 mod plan;
+mod usage;
+
+pub use usage::{
+    AccountReader, CommandUsageReader, HttpUsageReader, LimitSignal, UsageReader, UsageWindow,
+};
 
 pub use agy::{AGY_ALWAYS_ON_TOKEN_BUDGET, AGY_ALWAYS_ON_WARN_THRESHOLD, AGY_RULE_MAX_BYTES};
 pub use claude::{ClaudePaths as NativeOverridePaths, ENV_NATIVE_CONFIG_DIR};
 pub use claude::{ClaudePaths, parse_claude_policy_mode};
-pub use harness::{AcpLaunchSpec, Harness, NotSupportedYet, Phase2Slots};
+pub use harness::{
+    AcpLaunchSpec, CredentialLink, Harness, NotSupportedYet, Phase2Slots, SessionConfigError,
+    SessionConfigFile, SessionConfigFiles, SessionConfigLaunch,
+};
 pub use hooks::HookScriptSnapshot;
 pub use import::{
     AncestorProjectLayout, ImportLayout, MarkdownImportOptions, NativeTarget, NativeTargetKind,

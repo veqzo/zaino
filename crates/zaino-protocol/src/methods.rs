@@ -63,6 +63,10 @@ pub const METHOD_SESSION_GET: &str = "session.get";
 pub const METHOD_SESSION_PROMPT: &str = "session.prompt";
 /// Method name for cancelling an active Session turn.
 pub const METHOD_SESSION_CANCEL: &str = "session.cancel";
+/// Method name for switching the model of a running Session.
+pub const METHOD_SESSION_SET_MODEL: &str = "session.set_model";
+/// Method name for switching the mode of a running Session.
+pub const METHOD_SESSION_SET_MODE: &str = "session.set_mode";
 /// Method name for answering a pending Session permission request.
 pub const METHOD_SESSION_PERMISSION: &str = "session.permission";
 /// Method name for archiving a Session and terminating its agent process.
@@ -129,6 +133,12 @@ pub struct DaemonCapabilities {
     /// Daemon supports Workspace and ACP Session RPCs.
     #[serde(default)]
     pub sessions: bool,
+    /// Daemon can list and activate Lineups.
+    #[serde(default)]
+    pub lineups: bool,
+    /// Daemon can report account Usage limits.
+    #[serde(default)]
+    pub usage: bool,
     /// Harnesses supported by this Daemon build.
     pub supported_harnesses: Vec<HarnessKind>,
 }
@@ -152,6 +162,12 @@ pub struct InitializeParams {
 /// Result returned by `initialize`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitializeResult {
+    /// True when paths belong to a container filesystem.
+    #[serde(default)]
+    pub container: bool,
+    /// Container directory prefixes mapped to their host directories.
+    #[serde(default)]
+    pub host_paths: std::collections::BTreeMap<String, String>,
     /// Negotiated integer protocol version.
     pub protocol_version: ProtocolVersion,
     /// Daemon proof of possession, checked before the Client trusts the result.
@@ -892,6 +908,10 @@ pub struct WorkspaceDto {
 pub struct WorkspaceAddParams {
     /// Filesystem path to an existing git repository.
     pub path: String,
+    /// Canonical `--git-common-dir` confirmed by the user when adding a
+    /// linked worktree of a repository that Zaino has not yet registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_common_dir: Option<String>,
 }
 
 /// Result returned by `workspace.add`.
@@ -945,6 +965,27 @@ pub struct PermissionOptionDto {
     pub kind: String,
 }
 
+/// A choice advertised by the Harness for the Session's model or mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSelectionOption {
+    /// Harness-assigned choice identifier.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Optional explanation supplied by the Harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// The current model or mode and the choices available in the live Session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSelection {
+    /// Current Harness-assigned choice identifier.
+    pub current_id: String,
+    /// An empty list means the Client should hide the switch control.
+    pub available: Vec<SessionSelectionOption>,
+}
+
 /// Wire representation of a Daemon Session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDto {
@@ -954,12 +995,21 @@ pub struct SessionDto {
     pub workspace_id: String,
     /// Harness identifier used by this Session.
     pub harness: String,
+    /// Lineup selected when this Session started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineup_id: Option<String>,
     /// Optional Role name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     /// Optional Session title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Current model, if reported by the Harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<SessionSelection>,
+    /// Current mode, if reported by the Harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SessionSelection>,
     /// Current Daemon-reported Session state.
     pub state: SessionStateKind,
     /// Error summary when `state` is `Error`.
@@ -974,6 +1024,9 @@ pub struct SessionDto {
     /// True when the Session has been archived.
     #[serde(default)]
     pub archived: bool,
+    /// True when the effective policy defines allow, ask, or deny rules that the Harness cannot enforce.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub policy_rules_unenforced: bool,
     /// Latest per-Session event sequence number.
     pub latest_seq: u64,
     /// Unix epoch milliseconds when the Session was created.
@@ -1015,6 +1068,15 @@ pub enum SessionEventKind {
         /// Prompt text.
         text: String,
     },
+    /// Untrusted child output submitted to the parent Harness.
+    ChildResultSubmitted {
+        /// Child Session ID.
+        session_id: String,
+        /// Sequence of the completed child turn.
+        turn: u64,
+        /// Bounded and escaped prompt sent to the parent.
+        text: String,
+    },
     /// Agent streamed a text chunk.
     AgentMessageChunk {
         /// Text chunk content.
@@ -1029,6 +1091,9 @@ pub enum SessionEventKind {
         tool_call_id: Option<String>,
         /// Human-readable description of the requested action.
         title: String,
+        /// Store policy file names applied to this Session by the Daemon, if any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        policy_files: Vec<String>,
         /// Available decision options.
         options: Vec<PermissionOptionDto>,
     },
@@ -1044,6 +1109,15 @@ pub enum SessionEventKind {
         /// ACP stop reason (e.g. `"end_turn"`, `"cancelled"`).
         stop_reason: String,
     },
+    /// The Harness reported a model or mode, or acknowledged a switch.
+    ModelModeChanged {
+        /// Current model and live choices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<SessionSelection>,
+        /// Current mode and live choices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<SessionSelection>,
+    },
     /// Generic ACP `session/update` payload.
     AgentUpdate {
         /// Raw ACP update object.
@@ -1056,8 +1130,12 @@ pub enum SessionEventKind {
 pub struct SessionCreateParams {
     /// Target Workspace identifier.
     pub workspace_id: String,
-    /// Harness identifier (matching `HarnessKind`).
+    /// Harness identifier used when the Daemon has no active Lineup.
+    #[serde(default)]
     pub harness: String,
+    /// Optional model override for this Session.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Optional Role name.
     #[serde(default)]
     pub role: Option<String>,
@@ -1112,6 +1190,9 @@ pub struct SessionPromptParams {
     pub session_id: String,
     /// Prompt text to send to the agent.
     pub text: String,
+    /// Selected Workspace references. Plain prompts omit this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<crate::PromptPath>,
 }
 
 /// Result returned by `session.prompt`.
@@ -1131,6 +1212,38 @@ pub struct SessionCancelParams {
 /// Result returned by `session.cancel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCancelResult {
+    /// Updated Session metadata.
+    pub session: SessionDto,
+}
+
+/// Parameters for `session.set_model`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetModelParams {
+    /// Target Session identifier.
+    pub session_id: String,
+    /// Advertised Harness model identifier.
+    pub model_id: String,
+}
+
+/// Result returned by `session.set_model`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetModelResult {
+    /// Updated Session metadata.
+    pub session: SessionDto,
+}
+
+/// Parameters for `session.set_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetModeParams {
+    /// Target Session identifier.
+    pub session_id: String,
+    /// Advertised Harness mode identifier.
+    pub mode_id: String,
+}
+
+/// Result returned by `session.set_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetModeResult {
     /// Updated Session metadata.
     pub session: SessionDto,
 }
@@ -1180,9 +1293,21 @@ pub struct SessionSubscribeParams {
     pub after_seq: Option<u64>,
 }
 
+/// Effective config recorded when the private Session directory was assembled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEffectiveConfig {
+    /// At-start rows followed by on-demand rows.
+    pub rows: Vec<EffectiveConfigRowDto>,
+    /// Approximate token count at launch.
+    pub total_at_start_tokens: usize,
+}
+
 /// Result returned by `session.subscribe`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSubscribeResult {
+    /// Absent for older Sessions and Harnesses without a private config plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_config: Option<SessionEffectiveConfig>,
     /// Current Session metadata.
     pub session: SessionDto,
     /// Replayed events after `after_seq`.

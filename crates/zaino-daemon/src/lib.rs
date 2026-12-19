@@ -1,11 +1,13 @@
 //! Zaino Daemon library and CLI orchestration.
 
+mod bridge;
 mod cli;
 mod drift;
 mod generate;
 mod git;
 mod identity;
 mod import;
+mod lineup;
 mod lock_file;
 mod package;
 mod paths;
@@ -14,6 +16,7 @@ mod server;
 mod session;
 mod status;
 mod sync;
+mod usage;
 mod workspace;
 
 use zaino_harness::Harness;
@@ -42,7 +45,8 @@ pub use package::{
 };
 pub use paths::{
     DEFAULT_DAEMON_PORT, DaemonPathError, DaemonPaths, ENV_BIND, ENV_CONFIG_DIR, ENV_DATA_DIR,
-    ENV_HOME, ENV_MACHINE, ENV_NATIVE_CONFIG_DIR, ENV_ROLE, ENV_STORE_DIR, PathOverrides,
+    ENV_HOME, ENV_MACHINE, ENV_NATIVE_CONFIG_DIR, ENV_ROLE, ENV_STORE_DIR, ENV_WORKSPACE_ROOT,
+    PathOverrides,
 };
 pub use server::{
     ServeConfig, ServeHandle, ServerError, resolve_bind_addr, run_serve, start_server,

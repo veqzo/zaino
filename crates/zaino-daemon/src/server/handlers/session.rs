@@ -5,8 +5,11 @@ use zaino_protocol::{
     JsonRpcError, SessionArchiveParams, SessionArchiveResult, SessionCancelParams,
     SessionCancelResult, SessionCreateParams, SessionCreateResult, SessionGetParams,
     SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
-    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionSubscribeParams,
+    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionSetModeParams,
+    SessionSetModeResult, SessionSetModelParams, SessionSetModelResult, SessionSubscribeParams,
 };
+
+use crate::session::acp::SelectionKind;
 
 use super::{ServerState, parse_params, parse_required_params, to_json};
 
@@ -54,9 +57,58 @@ pub(super) async fn handle_session_prompt(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionPromptParams = parse_required_params(params)?;
+    let mut end = 0;
+    for selected in &parsed.paths {
+        if selected.start < end
+            || !parsed
+                .text
+                .get(selected.start..)
+                .is_some_and(|tail| tail.starts_with(&selected.path))
+            || selected.path.contains(['\\', '\0', ':'])
+            || selected.path.split('/').any(|part| {
+                matches!(part, "" | "." | "..") || crate::workspace::is_git_component(part)
+            })
+        {
+            return Err(JsonRpcError::invalid_params(
+                "invalid Workspace path reference",
+            ));
+        }
+        end = selected.start + selected.path.len();
+    }
+    let resources = if parsed.paths.is_empty() {
+        Vec::new()
+    } else {
+        let session = state
+            .sessions
+            .get(&parsed.session_id)
+            .await
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        let workspace = state
+            .workspaces
+            .get(&session.workspace_id)
+            .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+        // A completion can be stale or supplied by another Client. Resolve
+        // again before recording the turn and pass only checked URIs to ACP.
+        super::run_blocking(move || {
+            let invalid = || JsonRpcError::invalid_params("invalid Workspace path reference");
+            let root = crate::workspace::reference_root(&workspace.path).map_err(|_| invalid())?;
+            parsed
+                .paths
+                .into_iter()
+                .map(|selected| {
+                    let (path, _) = crate::workspace::resolve_reference(&root, &selected.path)
+                        .map_err(|_| invalid())?
+                        .ok_or_else(invalid)?;
+                    let uri = reqwest::Url::from_file_path(path).map_err(|()| invalid())?;
+                    Ok(crate::session::PromptResource { selected, uri })
+                })
+                .collect()
+        })
+        .await?
+    };
     let session = state
         .sessions
-        .prompt(&parsed.session_id, parsed.text)
+        .prompt(&parsed.session_id, parsed.text, resources)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     to_json(&SessionPromptResult { session })
@@ -73,6 +125,32 @@ pub(super) async fn handle_session_cancel(
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     to_json(&SessionCancelResult { session })
+}
+
+pub(super) async fn handle_session_set_model(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionSetModelParams = parse_required_params(params)?;
+    let session = state
+        .sessions
+        .switch_selection(&parsed.session_id, SelectionKind::Model, parsed.model_id)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&SessionSetModelResult { session })
+}
+
+pub(super) async fn handle_session_set_mode(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let parsed: SessionSetModeParams = parse_required_params(params)?;
+    let session = state
+        .sessions
+        .switch_selection(&parsed.session_id, SelectionKind::Mode, parsed.mode_id)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&SessionSetModeResult { session })
 }
 
 pub(super) async fn handle_session_permission(
@@ -93,10 +171,11 @@ pub(super) async fn handle_session_archive(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionArchiveParams = parse_required_params(params)?;
-    let session = state
-        .sessions
-        .archive(&parsed.session_id)
+    let sessions = state.sessions.clone();
+    // Archive owns the stopped process and config cleanup once the request starts.
+    let session = tokio::spawn(async move { sessions.archive(&parsed.session_id).await })
         .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
     to_json(&SessionArchiveResult { session })
 }

@@ -1,0 +1,33 @@
+services:
+  daemon:
+    build:
+      context: .
+      args:
+        ZAINO_UID: "${ZAINO_UID:-1000}"
+        ZAINO_GID: "${ZAINO_GID:-1000}"
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 2
+    mem_limit: 4g
+    ports:
+      # Keep the host port at 7432. The Daemon checks the WebSocket Host header.
+      - "127.0.0.1:7432:7432"
+    environment:
+      ZAINO_BIND: "0.0.0.0:7432"
+      ZAINO_HOST_PATHS: "${ZAINO_HOST_PATHS:-}"
+      CLAUDE_CODE_OAUTH_TOKEN:
+    volumes:
+      - claude:/home/zaino/.claude
+      - agy:/home/zaino/.gemini
+      - store:/home/zaino/.zaino
+      - workspaces:/workspaces
+      - state:/var/lib/zaino
+
+volumes:
+  claude:
+  agy:
+  store:
+  workspaces:
+  state:

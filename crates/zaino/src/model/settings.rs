@@ -66,10 +66,17 @@ impl EditorPreset {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RemoteDaemon {
+    pub(crate) destination: String,
+    pub(crate) label: String,
+}
+
 /// Per-device Client settings that never sync to `~/.zaino`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ClientSettings {
+    pub(crate) daemons: Vec<RemoteDaemon>,
     /// External editor preset.
     pub editor_preset: EditorPreset,
     /// Local command template used when `editor_preset` is [`EditorPreset::Custom`].
@@ -83,6 +90,7 @@ pub(crate) struct ClientSettings {
 impl Default for ClientSettings {
     fn default() -> Self {
         Self {
+            daemons: Vec::new(),
             editor_preset: EditorPreset::VsCode,
             custom_local_template: "code --goto {path}:{line}".to_owned(),
             custom_remote_template: String::new(),
@@ -100,97 +108,120 @@ impl ClientSettings {
         }
     }
 
-    /// Loads settings from `path`, returning defaults when the file does not exist.
-    pub fn load_from_path(path: &Path) -> Result<Self, ClientSettingsError> {
-        match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).map_err(ClientSettingsError::Parse),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(source) => Err(ClientSettingsError::Read {
-                path: path.to_path_buf(),
-                source,
-            }),
+    pub(crate) fn remote_template(&self) -> &str {
+        match self.editor_preset {
+            EditorPreset::VsCode if cfg!(windows) => {
+                "code.cmd --remote ssh-remote+{host} --goto {path}:{line}"
+            }
+            EditorPreset::Cursor if cfg!(windows) => {
+                "cursor.cmd --remote ssh-remote+{host} --goto {path}:{line}"
+            }
+            EditorPreset::VsCode => "code --remote ssh-remote+{host} --goto {path}:{line}",
+            EditorPreset::Cursor => "cursor --remote ssh-remote+{host} --goto {path}:{line}",
+            EditorPreset::Zed => "zed ssh://{host}{path}",
+            EditorPreset::Custom => &self.custom_remote_template,
         }
     }
 
-    /// Writes settings to `path`, creating the parent directory when needed.
-    ///
-    /// The new content is written to a temporary file in the same directory and renamed
-    /// into place so a crash cannot leave a truncated settings file.
+    /// Loads settings from `path`, returning defaults when the file does not exist.
+    pub fn load_from_path(path: &Path) -> Result<Self, ClientSettingsError> {
+        load_client_json(path)
+    }
+
+    /// Writes settings atomically, creating the parent directory when needed.
     pub fn save_to_path(&self, path: &Path) -> Result<(), ClientSettingsError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| ClientSettingsError::Write {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        save_client_json(self, path)
+    }
+}
+
+pub(crate) fn load_client_json<T: Default + serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<T, ClientSettingsError> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(ClientSettingsError::Parse),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(source) => Err(ClientSettingsError::Read {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+pub(crate) fn save_client_json<T: Serialize>(
+    value: &T,
+    path: &Path,
+) -> Result<(), ClientSettingsError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| ClientSettingsError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    let raw = serde_json::to_string_pretty(value).map_err(ClientSettingsError::Serialize)?;
+    let temporary = path.with_extension("json.tmp");
+    match std::fs::symlink_metadata(&temporary) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ClientSettingsError::Write {
+                path: temporary,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "refusing symlink at settings temp path",
+                ),
+            });
         }
-        let raw = serde_json::to_string_pretty(self).map_err(ClientSettingsError::Serialize)?;
-        let temporary = path.with_extension("json.tmp");
-        match std::fs::symlink_metadata(&temporary) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(ClientSettingsError::Write {
-                    path: temporary,
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        "refusing symlink at settings temp path",
-                    ),
-                });
-            }
-            Ok(_) => {
-                std::fs::remove_file(&temporary).map_err(|source| ClientSettingsError::Write {
-                    path: temporary.clone(),
-                    source,
-                })?;
-            }
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(ClientSettingsError::Write {
-                    path: temporary,
-                    source,
-                });
-            }
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temporary)
-            .map_err(|source| ClientSettingsError::Write {
+        Ok(_) => {
+            std::fs::remove_file(&temporary).map_err(|source| ClientSettingsError::Write {
                 path: temporary.clone(),
                 source,
             })?;
-        if let Err(source) = file
-            .write_all(raw.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            drop(file);
-            drop(std::fs::remove_file(&temporary));
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
             return Err(ClientSettingsError::Write {
                 path: temporary,
                 source,
             });
         }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|source| ClientSettingsError::Write {
+            path: temporary.clone(),
+            source,
+        })?;
+    if let Err(source) = file
+        .write_all(raw.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
         drop(file);
-        let mut attempt = 0;
-        loop {
-            match std::fs::rename(&temporary, path) {
-                Ok(()) => return Ok(()),
-                Err(source)
-                    if source.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 =>
-                {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(source) => {
-                    drop(std::fs::remove_file(&temporary));
-                    return Err(ClientSettingsError::Write {
-                        path: path.to_path_buf(),
-                        source,
-                    });
-                }
+        drop(std::fs::remove_file(&temporary));
+        return Err(ClientSettingsError::Write {
+            path: temporary,
+            source,
+        });
+    }
+    drop(file);
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(&temporary, path) {
+            Ok(()) => return Ok(()),
+            Err(source) if source.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(source) => {
+                drop(std::fs::remove_file(&temporary));
+                return Err(ClientSettingsError::Write {
+                    path: path.to_path_buf(),
+                    source,
+                });
             }
         }
     }
@@ -254,8 +285,11 @@ pub(crate) enum SettingsField {
     Remote,
     /// New directory search root.
     SearchRoot,
+    /// Repository path to register as a Workspace.
+    WorkspacePath,
     /// Custom editor command template.
     CustomTemplate,
+    RemoteTemplate,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -382,6 +416,7 @@ pub(crate) struct SettingsViewModel {
     remote: String,
     search_roots: Vec<String>,
     new_root: String,
+    workspace_path: String,
     saved: DaemonDraft,
     error: Option<String>,
     notice: Option<String>,
@@ -643,7 +678,9 @@ impl SettingsViewModel {
             SettingsField::Machine => &mut self.machine,
             SettingsField::Remote => &mut self.remote,
             SettingsField::SearchRoot => &mut self.new_root,
+            SettingsField::WorkspacePath => &mut self.workspace_path,
             SettingsField::CustomTemplate => &mut self.client.custom_local_template,
+            SettingsField::RemoteTemplate => &mut self.client.custom_remote_template,
         };
         *draft = text;
     }
@@ -661,6 +698,21 @@ impl SettingsViewModel {
     /// Returns the new directory search-root draft.
     pub fn new_root(&self) -> &str {
         &self.new_root
+    }
+
+    /// Returns the new Workspace repository path draft.
+    pub fn workspace_path(&self) -> &str {
+        &self.workspace_path
+    }
+
+    /// Clears the Workspace repository path draft.
+    pub fn clear_workspace_path(&mut self) {
+        self.workspace_path.clear();
+    }
+
+    /// Clears any displayed error message.
+    pub fn clear_error(&mut self) {
+        self.error = None;
     }
 
     /// Returns the directory search roots draft.
@@ -842,6 +894,23 @@ mod tests {
             update.search_roots,
             Some(vec!["/home/me/code".to_owned(), "/tmp/code".to_owned()])
         );
+    }
+
+    #[test]
+    fn daemon_scope_device_settings_survive_preference_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("client-settings.json");
+        std::fs::write(
+            &path,
+            r#"{"daemons":[{"destination":"a@host","label":"Build"}]}"#,
+        )
+        .unwrap();
+        let mut settings = ClientSettings::load_from_path(&path).unwrap();
+        settings.reduce_motion = true;
+        settings.save_to_path(&path).unwrap();
+        let loaded = ClientSettings::load_from_path(&path).unwrap();
+        assert_eq!(loaded.daemons[0].label, "Build");
+        assert_eq!(loaded.daemons[0].destination, "a@host");
     }
 
     #[tokio::test]

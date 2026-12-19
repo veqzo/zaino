@@ -1058,6 +1058,7 @@ fn agy_variant_import_sets_native_name_and_generate_overwrites_without_unmanaged
 
     let paths = DaemonPaths::resolve(&PathOverrides {
         home_dir: Some(home.clone()),
+        workspace_root: None,
         native_config_dir: Some(cc.clone()),
         store_dir: Some(store.clone()),
         config_dir: Some(config_dir),
@@ -1337,6 +1338,7 @@ fn single_file_import_prefers_the_manifest_store_source_for_a_variant() {
 
     let paths = DaemonPaths::resolve(&PathOverrides {
         home_dir: Some(home.clone()),
+        workspace_root: None,
         native_config_dir: Some(cc.clone()),
         store_dir: Some(store.clone()),
         config_dir: Some(tmp.path().join("config")),
@@ -1420,6 +1422,7 @@ fn reimporting_a_generated_skill_support_file_updates_the_existing_store_file() 
 
     let paths = DaemonPaths::resolve(&PathOverrides {
         home_dir: Some(home.clone()),
+        workspace_root: None,
         native_config_dir: Some(cc.clone()),
         store_dir: Some(store.clone()),
         config_dir: Some(config_dir),
@@ -1468,6 +1471,7 @@ fn stale_manifest_does_not_override_the_store_variant_on_single_file_import() {
 
     let paths = DaemonPaths::resolve(&PathOverrides {
         home_dir: Some(home.clone()),
+        workspace_root: None,
         native_config_dir: Some(cc.clone()),
         store_dir: Some(store.clone()),
         config_dir: Some(tmp.path().join("config")),

@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::StructuredStoreError;
 
 /// One Role assignment inside a [`LineupEntry`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LineupRoleAssignment {
     /// Target Harness identifier.
     pub harness: String,
@@ -16,18 +16,25 @@ pub struct LineupRoleAssignment {
 }
 
 /// Parsed Lineup definition from `~/.zaino/lineups/<name>.toml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LineupEntry {
     /// File name including `.toml` extension.
+    #[serde(skip)]
     pub file_name: String,
     /// Lineup identifier derived from filename stem.
+    #[serde(skip)]
     pub id: String,
     /// Store-relative POSIX path (`"lineups/<name>.toml"`).
+    #[serde(skip)]
     pub store_path: String,
     /// Human-readable display name.
     pub name: String,
     /// Optional Lineup description.
     pub description: String,
+    /// Optional fallback Lineup ID used in Usage limit suggestions.
+    pub fallback: Option<String>,
+    /// Usage warning thresholds by Harness and window ID.
+    pub thresholds: BTreeMap<String, BTreeMap<String, u8>>,
     /// Per-Role Harness and model assignments keyed by Role identifier.
     pub roles: BTreeMap<String, LineupRoleAssignment>,
 }
@@ -38,6 +45,9 @@ struct RawLineup {
     name: Option<String>,
     #[serde(default)]
     description: String,
+    fallback: Option<String>,
+    #[serde(default)]
+    thresholds: BTreeMap<String, BTreeMap<String, u8>>,
     #[serde(default)]
     roles: BTreeMap<String, RawLineupRoleAssignment>,
 }
@@ -56,6 +66,15 @@ pub(super) fn parse_lineup_entry(
     raw: &str,
 ) -> Result<LineupEntry, StructuredStoreError> {
     let parsed: RawLineup = toml::from_str(raw)?;
+    if parsed
+        .thresholds
+        .values()
+        .flatten()
+        .any(|(_, &percent)| percent > 100)
+    {
+        return Err(StructuredStoreError::InvalidUsageThreshold);
+    }
+    let fallback = parsed.fallback.as_deref().map(str::trim).map(str::to_owned);
     let name = parsed
         .name
         .as_deref()
@@ -103,6 +122,8 @@ pub(super) fn parse_lineup_entry(
         store_path: store_path.to_owned(),
         name,
         description: parsed.description,
+        fallback,
+        thresholds: parsed.thresholds,
         roles,
     })
 }

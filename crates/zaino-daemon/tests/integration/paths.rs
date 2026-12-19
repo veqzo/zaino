@@ -306,6 +306,7 @@ fn relative_claude_config_dir_fails_naming_variable() {
         store_dir: Some(tmp.path().join("store")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        workspace_root: None,
         native_config_dir: Some(std::path::PathBuf::from("relative/cc")),
     })
     .expect_err("relative CLAUDE_CONFIG_DIR must fail");
@@ -342,6 +343,7 @@ fn empty_claude_config_dir_falls_back_to_home_dot_claude() {
         store_dir: Some(tmp.path().join("store")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        workspace_root: None,
         native_config_dir: Some(std::path::PathBuf::from("")),
     })
     .expect("empty CLAUDE_CONFIG_DIR must fall back");
@@ -404,6 +406,7 @@ fn too_wide_claude_config_dir_is_rejected() {
             store_dir: Some(tmp.path().join("store")),
             config_dir: Some(tmp.path().join("config")),
             data_dir: Some(tmp.path().join("data")),
+            workspace_root: None,
             native_config_dir: Some(bad_dir.clone()),
         })
         .expect_err("too-wide CLAUDE_CONFIG_DIR must fail");

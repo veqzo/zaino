@@ -351,6 +351,7 @@ fn preview_preserves_claude_config_dir_when_equal_to_home_dot_claude() -> anyhow
         store_dir: Some(tmp.path().join("store")),
         config_dir: Some(tmp.path().join("config")),
         data_dir: Some(tmp.path().join("data")),
+        workspace_root: None,
         native_config_dir: Some(cc.clone()),
     })?;
     zaino_config::init_store(paths.store_root())?;

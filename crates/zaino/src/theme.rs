@@ -73,6 +73,15 @@ pub mod colors {
     pub const BG_RAISED: ColorToken = ColorToken::opaque(0x16_16_18);
     /// Popover and menu background (`#19191c`).
     pub const BG_POPOVER: ColorToken = ColorToken::opaque(0x19_19_1c);
+    /// Identity colors assigned to Workspaces by their stable IDs.
+    pub const WORKSPACE_PALETTE: [ColorToken; 4] = [
+        ColorToken::opaque(0xff_7a_b8),
+        ColorToken::opaque(0xb3_a8_ff),
+        INFO,
+        SUCCESS,
+    ];
+    /// Selected Workspace header.
+    pub const WORKSPACE_CURRENT: ColorToken = ColorToken::opaque(0x17_17_1a);
     /// Hover and active nav background (`#1d1d20`).
     pub const BG_HOVER: ColorToken = ColorToken::opaque(0x1d_1d_20);
     /// Selected session row background (`#222226`).
@@ -94,6 +103,8 @@ pub mod colors {
     pub const BORDER_STRONG: ColorToken = ColorToken::opaque(0x2b_2b_30);
     /// Popover border (`#303036`).
     pub const BORDER_POPOVER: ColorToken = ColorToken::opaque(0x30_30_36);
+    /// Session island border.
+    pub const ISLAND_BORDER: ColorToken = ColorToken::opaque(0x34_34_3c);
     /// Sidebar tree line (`#2c2c31`).
     pub const TREE_LINE: ColorToken = ColorToken::opaque(0x2c_2c_31);
 
@@ -132,6 +143,10 @@ pub mod colors {
     pub const DANGER: ColorToken = ColorToken::opaque(0xff_8a_8f);
     /// Danger hold fill (`#d9434b`).
     pub const DANGER_HOLD: ColorToken = ColorToken::opaque(0xd9_43_4b);
+    /// Session diff addition background.
+    pub const DIFF_ADDED: ColorToken = ColorToken::alpha(0x5f_e0_a8_14);
+    /// Session diff removal background.
+    pub const DIFF_REMOVED: ColorToken = ColorToken::alpha(0xff_8a_8f_14);
     /// Info / waiting for reply (`#6fb0ff`).
     pub const INFO: ColorToken = ColorToken::opaque(0x6f_b0_ff);
     /// Idle status dot (`#6d6d74`).

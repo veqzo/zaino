@@ -28,6 +28,16 @@ pub(crate) fn plan(
     plan: &mut GenerationPlan,
     allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
+    plan_config(ctx, plan, allow, ExpansionMode::PassThrough, None)
+}
+
+pub(super) fn plan_config(
+    ctx: &GenerationContext<'_>,
+    plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
+    mcp_expansion: ExpansionMode,
+    fallback_policy: Option<&str>,
+) -> Result<(), HarnessGenerationError> {
     let root = &ctx.native_paths.root_dir;
     let md_store = &ctx.store.markdown;
     let cond_ctx = ConditionContext {
@@ -112,8 +122,8 @@ pub(crate) fn plan(
         )?);
     }
 
-    plan_mcp(ctx, plan, allow)?;
-    plan_settings_json(ctx, plan, allow)?;
+    plan_mcp(ctx, plan, allow, mcp_expansion)?;
+    plan_settings_json(ctx, plan, allow, fallback_policy)?;
 
     Ok(())
 }
@@ -122,6 +132,7 @@ fn plan_mcp(
     ctx: &GenerationContext<'_>,
     plan: &mut GenerationPlan,
     allow: &mut CommandFilter<'_>,
+    expansion: ExpansionMode,
 ) -> Result<(), HarnessGenerationError> {
     let mut servers = Map::new();
     let mut sources = Vec::new();
@@ -132,14 +143,12 @@ fn plan_mcp(
         if !selects_mcp(ctx, Harness::Claude, server) {
             continue;
         }
-        match expand_mcp_entry(
-            server,
-            ctx.secrets,
-            ExpansionMode::PassThrough,
-            Harness::Claude,
-        ) {
+        match expand_mcp_entry(server, ctx.secrets, expansion, Harness::Claude) {
             Ok((expanded, _)) => {
-                for var_name in collect_mcp_dotenv_only_vars(server, ctx.secrets) {
+                for var_name in collect_mcp_dotenv_only_vars(server, ctx.secrets)
+                    .into_iter()
+                    .filter(|_| expansion == ExpansionMode::PassThrough)
+                {
                     plan.warnings.push(GenerationWarning::McpDotenvOnlyVar {
                         harness: Harness::Claude,
                         store_path: server.store_path.clone(),

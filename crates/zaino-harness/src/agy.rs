@@ -1,12 +1,14 @@
 //! Pure native Agent config planning for `agy` (`~/.gemini/config`).
 
+mod usage;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 use zaino_config::{
     ConditionContext, ExpansionMode, Frontmatter, HookEvent, HookMatcher, HookTool,
-    McpServerConfig, McpTransport, SecretMap, expand_json_value, extract_first_h1,
+    McpServerConfig, McpTransport, PolicyMode, SecretMap, expand_json_value, extract_first_h1,
 };
 
 use crate::hooks::{
@@ -35,6 +37,8 @@ pub const AGY_ALWAYS_ON_TOKEN_BUDGET: usize = 20_000;
 /// Threshold (80% of `AGY_ALWAYS_ON_TOKEN_BUDGET`) at which `generate` warns.
 pub const AGY_ALWAYS_ON_WARN_THRESHOLD: usize = 16_000;
 
+const LEGACY_EDIT_MATCHER: &str = "write_to_file|replace_file_content|multi_replace_file_content";
+
 pub(crate) fn root_dir(home_dir: &Path) -> PathBuf {
     home_dir.join(".gemini").join("config")
 }
@@ -61,7 +65,16 @@ pub(crate) fn plan(
     plan: &mut GenerationPlan,
     allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
-    let root = root_dir(ctx.home_dir);
+    plan_at(ctx, &root_dir(ctx.home_dir), false, plan, allow)
+}
+
+fn plan_at(
+    ctx: &GenerationContext<'_>,
+    root: &Path,
+    session: bool,
+    plan: &mut GenerationPlan,
+    allow: &mut CommandFilter<'_>,
+) -> Result<(), HarnessGenerationError> {
     let md_store = &ctx.store.markdown;
     let cond_ctx = ConditionContext {
         harness: Some(Harness::Agy.as_str()),
@@ -71,13 +84,38 @@ pub(crate) fn plan(
 
     let mut always_on_tokens = 0usize;
 
-    if let Some(root_file) = plan_root_rules(
+    let root_target = root.join(ROOT_INSTRUCTION_NAME);
+    let mut root_file = plan_root_rules(
         Harness::Agy,
         &md_store.rules,
         &cond_ctx,
-        root.join(ROOT_INSTRUCTION_NAME),
+        root_target.clone(),
         |rule| selects_rule(ctx, Harness::Agy, rule),
-    )? {
+    )?;
+    if let Some(role) = ctx.role.filter(|_| session)
+        && let Some(instructions) = &role.instructions
+    {
+        let body = evaluate_body(&role.store_path, instructions, &cond_ctx)?;
+        if !body.trim().is_empty() {
+            let file = root_file.get_or_insert_with(|| PlannedFile {
+                target_path: root_target,
+                harness: Harness::Agy,
+                sources: Vec::new(),
+                contents: Vec::new(),
+                approx_tokens: None,
+                permissions: FilePermissions::Default,
+            });
+            if !file.contents.is_empty() {
+                file.contents.push(b'\n');
+            }
+            file.contents.extend_from_slice(body.trim_end().as_bytes());
+            file.contents.push(b'\n');
+            file.sources.push(role.store_path.clone());
+            file.approx_tokens =
+                Some(file.approx_tokens.unwrap_or_default() + zaino_config::estimate_tokens(&body));
+        }
+    }
+    if let Some(root_file) = root_file {
         enforce_agy_rule_limit(&root_file.sources.join(", "), &root_file)?;
         always_on_tokens += root_file.approx_tokens.unwrap_or(0);
         plan.files.push(root_file);
@@ -133,9 +171,9 @@ pub(crate) fn plan(
 
     // Phase 1 `agy` skips Store `commands/`, `agents/`, and global `policies/` without error.
 
-    plan_mcp(ctx, plan, allow)?;
-    plan_hooks(ctx, plan, allow)?;
-    plan_config_json(ctx, plan);
+    plan_mcp(ctx, root, plan, allow)?;
+    plan_hooks(ctx, root, session, plan, allow)?;
+    plan_config_json(ctx, root, plan);
 
     Ok(())
 }
@@ -146,6 +184,7 @@ fn supports_mcp(config: &McpServerConfig) -> bool {
 
 fn plan_mcp(
     ctx: &GenerationContext<'_>,
+    root: &Path,
     plan: &mut GenerationPlan,
     allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
@@ -193,7 +232,7 @@ fn plan_mcp(
         }
     }
 
-    let target = mcp_config_path(ctx.home_dir);
+    let target = root.join("mcp_config.json");
     if !servers.is_empty() {
         let mut root_obj = Map::new();
         root_obj.insert("mcpServers".to_owned(), Value::Object(servers));
@@ -229,6 +268,8 @@ fn plan_mcp(
 
 fn plan_hooks(
     ctx: &GenerationContext<'_>,
+    root: &Path,
+    session: bool,
     plan: &mut GenerationPlan,
     allow: &mut CommandFilter<'_>,
 ) -> Result<(), HarnessGenerationError> {
@@ -253,6 +294,7 @@ fn plan_hooks(
         let Some(agy_matcher) = translate_agy_matcher(
             hook.event,
             hook.matcher.as_ref(),
+            session,
             ctx.secrets,
             &mut missing,
             &mut hook_sub,
@@ -329,7 +371,7 @@ fn plan_hooks(
         hooks_root.insert(hook.name.clone(), Value::Object(hook_spec));
     }
 
-    let target = hooks_path(ctx.home_dir);
+    let target = root.join("hooks.json");
     if !hooks_root.is_empty() {
         let contents = serialize_json_pretty(&target, &Value::Object(hooks_root))?;
         plan.files.push(PlannedFile {
@@ -401,6 +443,7 @@ fn agy_hook_handler(
 fn translate_agy_matcher(
     event: HookEvent,
     matcher: Option<&HookMatcher>,
+    session: bool,
     secrets: &SecretMap,
     missing: &mut Vec<String>,
     substituted: &mut bool,
@@ -413,6 +456,10 @@ fn translate_agy_matcher(
     }
     match matcher {
         None => Some("*".to_owned()),
+        // The Session matcher also covers the current ACP file tools.
+        Some(HookMatcher::Tool(HookTool::Edit)) if session => {
+            Some(format!("{LEGACY_EDIT_MATCHER}|write_file|edit_file"))
+        }
         Some(HookMatcher::Tool(tool)) => hook_matcher(*tool).map(str::to_owned),
         Some(HookMatcher::Raw(raw)) => Some(
             expand_raw_matcher(raw, secrets, missing, substituted)
@@ -421,7 +468,7 @@ fn translate_agy_matcher(
     }
 }
 
-fn plan_config_json(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
+fn plan_config_json(ctx: &GenerationContext<'_>, root: &Path, plan: &mut GenerationPlan) {
     let Some(settings) = &ctx.store.structured.settings else {
         return;
     };
@@ -430,7 +477,7 @@ fn plan_config_json(ctx: &GenerationContext<'_>, plan: &mut GenerationPlan) {
         return;
     }
 
-    let target = config_path(ctx.home_dir);
+    let target = root.join("config.json");
     let mut sections = BTreeMap::new();
     let mut errored_keys = BTreeSet::new();
     let mut any_substituted = false;
@@ -551,6 +598,146 @@ pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
     }
 }
 
+fn session_launch(dir: &Path) -> std::io::Result<crate::SessionConfigLaunch> {
+    let path = dir.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Session path must be UTF-8",
+        )
+    })?;
+    let mut launch = acp_launch_spec();
+    launch
+        .args
+        .extend(["--gemini-dir".to_owned(), path.to_owned()]);
+    Ok(crate::SessionConfigLaunch {
+        mcp_path: "config/mcp_config.json",
+        http_server: |url, auth| serde_json::json!({"url":url,"headers":{"Authorization":auth}}),
+        launch,
+        metadata: Value::Null,
+    })
+}
+
+fn session_login_file(home: &Path) -> Option<PathBuf> {
+    cfg!(target_os = "linux").then(|| home.join(".gemini").join(SESSION_LOGIN_FILE))
+}
+
+const SESSION_LOGIN_FILE: &str = "antigravity-cli/antigravity-oauth-token";
+
+fn session_plan(
+    ctx: &GenerationContext<'_>,
+    dir: &Path,
+    allow: &mut CommandFilter<'_>,
+) -> Result<crate::SessionConfigFiles, crate::SessionConfigError> {
+    let mut generation = GenerationPlan::default();
+    let mut pending = BTreeSet::new();
+    plan_at(
+        ctx,
+        &dir.join("config"),
+        true,
+        &mut generation,
+        &mut |command| {
+            let path = command.store_path.to_owned();
+            if allow(command) {
+                true
+            } else {
+                pending.insert(path);
+                false
+            }
+        },
+    )?;
+    if !pending.is_empty() {
+        return Err(crate::SessionConfigError::Unapproved(
+            pending.into_iter().collect::<Vec<_>>().join(", "),
+        ));
+    }
+    if let Some(error) = generation.entry_errors.into_iter().next() {
+        return Err(error.into());
+    }
+    let mut files: Vec<_> = generation
+        .files
+        .into_iter()
+        .map(|file| crate::SessionConfigFile {
+            path: file.target_path,
+            contents: file.contents,
+        })
+        .collect();
+    let (agent_mode, policy_file, policy_rules_unenforced) = session_policy_mode(ctx)?;
+    files.push(crate::SessionConfigFile {
+        path: dir.join("antigravity-cli/settings.json"),
+        contents: serde_json::json!({"agentMode": agent_mode})
+            .to_string()
+            .into_bytes(),
+    });
+    for patch in generation.json_patches {
+        let merged = crate::apply_json_patch(None, &patch, None, &BTreeSet::new())?;
+        files.push(crate::SessionConfigFile {
+            path: patch.target_path,
+            contents: merged.bytes,
+        });
+    }
+
+    // Linux uses a file login. Windows and macOS use the native keyring.
+    let credential_links = session_login_file(ctx.home_dir)
+        .map(|source| crate::CredentialLink {
+            source,
+            destination: dir.join(SESSION_LOGIN_FILE),
+        })
+        .into_iter()
+        .collect();
+    Ok(crate::SessionConfigFiles {
+        files,
+        hook_scripts: generation.hook_scripts,
+        credential_links,
+        applied_policies: policy_file.into_iter().collect(),
+        policy_rules_unenforced,
+    })
+}
+
+fn session_policy_mode(
+    ctx: &GenerationContext<'_>,
+) -> Result<(&'static str, Option<String>, bool), HarnessGenerationError> {
+    let settings = ctx
+        .store
+        .structured
+        .settings
+        .as_ref()
+        .map(|settings| settings.resolve_for_machine(ctx.machine));
+    let (policy, store_path) = ctx
+        .role
+        .and_then(|role| {
+            role.policy
+                .as_deref()
+                .map(|id| (id, role.store_path.as_str()))
+        })
+        .or_else(|| {
+            settings
+                .as_ref()
+                .and_then(|settings| settings.default_policy.as_deref())
+                .map(|id| (id, "settings.toml"))
+        })
+        .unwrap_or(("standard-dev", "settings.toml"));
+    let policy = ctx.store.structured.resolve_policy(policy).ok_or_else(|| {
+        HarnessGenerationError::UnknownDefaultPolicy {
+            policy: policy.to_owned(),
+            store_path: store_path.to_owned(),
+        }
+    })?;
+    // The ACP subcommand does not accept the interactive CLI's --mode flag.
+    let mode = match policy.mode {
+        PolicyMode::Default => "",
+        PolicyMode::AcceptEdits => "accept-edits",
+        PolicyMode::Auto => "auto",
+        PolicyMode::Plan => "plan",
+    };
+    let has_unenforced_rules =
+        !policy.allow.is_empty() || !policy.ask.is_empty() || !policy.deny.is_empty();
+    Ok((
+        mode,
+        crate::plan::policy_file_name(&policy),
+        has_unenforced_rules,
+    ))
+}
+
 use crate::NativeTargetKind;
 use crate::harness::{Adapter, Phase2Slots};
 use crate::import::{PathClassification, canonical_or_raw, single_md_filename, skill_rel_parts};
@@ -617,12 +804,13 @@ fn native_rule_frontmatter(
 fn hook_matcher(tool: HookTool) -> Option<&'static str> {
     match tool {
         HookTool::Shell => Some("run_command"),
-        HookTool::Edit => Some("write_to_file|replace_file_content|multi_replace_file_content"),
+        HookTool::Edit => Some(LEGACY_EDIT_MATCHER),
         HookTool::Subagent => None,
     }
 }
 
 pub(crate) const ADAPTER: Adapter = Adapter {
+    rtk_processor: Some("antigravity"),
     plan,
     classify,
     scan_files,
@@ -631,6 +819,10 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     rule_frontmatter: native_rule_frontmatter,
     hook_matcher,
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
+    usage_reader: crate::UsageReader::Command(usage::READER),
+    account_reader: None,
+    limit_signal: usage::limit_signal,
+    normalize_acp_update: |_| {},
     cleanup_boundaries: |home, _| cleanup_boundaries(home),
     project_layout: crate::ProjectLayout::Repository {
         instructions: &["AGENTS.md", "GEMINI.md"],
@@ -674,6 +866,13 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     },
     carry_over_hooks: None,
     acp_launch_spec,
+    session_login_requires_program: true,
+    session_login_file,
+    session_config: Some(crate::harness::SessionConfigSlot {
+        login_var: None,
+        launch: session_launch,
+        plan: session_plan,
+    }),
 };
 
 fn import_layout(home: &Path, _: &crate::ClaudePaths) -> crate::import::ImportLayout {

@@ -63,6 +63,40 @@ exclude_mcp = []
 - **Machine Role:** `zaino-daemon init --role <name>` stores an optional Machine-local Role in `daemon.toml` next to the Machine name. `ZAINO_ROLE` overrides it; an empty value means unset. `init --role ""` or `init --role Default` clears the stored Role. When a Role is set, `generate` and `sync` assemble the global native files for that Role: `roles` filters and `<!-- role: ... -->` blocks apply, and the Role `policy` overrides `default_policy`. `status` without `--role` uses the same Machine Role; `status --role Default` previews the shared Default config. An unknown Role name fails with an error that names it and its source. `zaino-daemon serve` reads `ZAINO_ROLE` only at startup, so restart it after a change.
 - **Phase 1 `Default`:** without a Machine Role, `generate` writes one shared global config (`Default`) to native locations, so it ignores `roles` filters and includes all items matching the current `Machine` and `Harness`. `roles` filters apply in `Effective config` Role preview (`DESIGN.md` §14) and Phase 2 per-session config directories.
 
+### Lineup definition files (`lineups/<id>.toml`)
+
+A Lineup maps Role IDs to Harness IDs and optional model IDs. The filename stem is the Lineup ID. Use `Default` for Sessions that use Default config. With a configured Machine Role, a Session that omits its Role uses that Machine Role.
+
+```toml
+name = "agy only"
+
+[roles.Default]
+harness = "agy"
+
+[roles.implementer]
+harness = "agy"
+model = "agy-fast-2"
+```
+
+The Daemon writes its active Lineup ID to `active-lineup.toml` in the Daemon config directory. `lineup.activate` checks each assigned Harness's local login prerequisites before it replaces that file. A refusal keeps the prior selection. `lineup.list` reports the selected ID and the definitions in the Store. New Sessions take a snapshot of the active Lineup's Role assignment. A missing definition or Role assignment produces an error before a Harness starts.
+
+An optional top-level `fallback` names another Lineup by filename stem in
+the same Store. Empty, missing and self-referencing targets fail validation.
+Optional `thresholds` map
+Harness IDs and Usage window IDs to whole percentages from 0 through 100.
+The Client suggests the fallback when an assigned Harness reaches its threshold
+or reports a Usage limit hit. After a confirmed switch, a fresh observation
+after the reset can suggest a return to the original Lineup. Both directions
+require **Switch**. **Not now** dismisses the suggestion.
+
+```toml
+fallback = "agy-only"
+
+[thresholds.claude]
+five_hour = 80
+seven_day = 90
+```
+
 ## 4. MCP Server Files (`mcp/<name>.toml`)
 
 Each MCP server is one TOML file:
@@ -128,7 +162,8 @@ deny = ["Bash(rm -rf /)", "Read(~/.claude.json)"]
 ```
 
 - **Built-in defaults:** `standard-dev` (`mode = "auto"`) and `readonly-audit` (`mode = "plan"`).
-- **Native mapping:** Claude Code writes `permissions` (`defaultMode`, `allow`, `ask`, `deny`) in `~/.claude/settings.json`. `agy` has no native global `permissions` list in Phase 1 and skips it on `generate` (Phase 2 passes `--mode` and Guards per session).
+- **Native mapping:** Claude Code writes `permissions` (`defaultMode`, `allow`, `ask`, `deny`) in `~/.claude/settings.json` on `generate` and in the private settings for a Session. Global `agy` generation skips the policy.
+- **agy Sessions:** The Role policy takes precedence over the Machine's resolved `default_policy`, then falls back to `standard-dev`. The adapter writes the policy mode as `agentMode` in the Session's `antigravity-cli/settings.json` because `agy acp` rejects the interactive CLI's `--mode` flag. Hooks in the Session's `config/hooks.json` carry the shared action checks. The `allow`, `ask`, and `deny` patterns in this format are Claude-native.
 - **Machine Role and preview:** with a Machine Role, `generate` uses its `policy` instead of `default_policy`; `Effective config` loads the selected Role's `policy` under the `policy` category (`At start`).
 
 ## 9. Hooks (`hooks/<name>.toml` and `hooks/scripts/`)
@@ -146,9 +181,59 @@ script = "bash-guard.js"       # Resolved from ~/.zaino/hooks/scripts/
 args = ["--agent={harness}"]
 ```
 
-- **Abstract `tool` mapping:** `shell` -> `Bash|PowerShell` (Claude) / `run_command` (`agy`); `edit` -> `Edit|Write` (Claude) / `write_to_file|replace_file_content|multi_replace_file_content` (`agy`); `subagent` -> `Agent|Task` (Claude only).
+- **Abstract `tool` mapping:** `shell` -> `Bash|PowerShell` (Claude) / `run_command` (`agy`); `edit` -> `Edit|Write` (Claude) / `write_to_file|replace_file_content|multi_replace_file_content` (`agy`); `subagent` -> `Agent|Task` (Claude only). The `agy` Session edit matcher also includes `write_file` and `edit_file` for current versions.
 - **Scripts and wrapping:** shared scripts and libs live in `~/.zaino/hooks/scripts/`. Generation points script hooks at a Machine-local copy of the approved tree. Changes to its bytes require new approval. On Windows for `agy`, `generate` wraps the command in PowerShell `-EncodedCommand`. Legacy git-sync hooks (`sync.sh`, `push.sh`) are not imported or emitted (`zaino-daemon sync` replaces them, #49).
 - **Native targets:** Claude writes `hooks` inside `~/.claude/settings.json`; `agy` writes `~/.gemini/config/hooks.json`. `${VAR}` expansion and validation follow Section 5.
+
+### Optional RTK hooks
+
+Settings runs `rtk --version` on the Daemon. For an `rtk ` version prefix,
+it checks `rtk gain --help` for token savings and a usage line with the
+executable stem `rtk` and subcommand `gain`. A program that runs but fails
+these identity checks is a namesake (`other_tool`). Wiring refuses it.
+A missing executable shows as missing. A failed version probe reports an
+error, including after installation. The error includes the program, exit
+status or failure reason, and bounded last nonempty `stderr` line when
+available (falling back to `stdout` on install failures, timeouts, or
+cancellations when `stderr` is empty). Lines matching credential patterns,
+URL userinfo, or `password=` assignments are replaced with `[redacted]`
+before truncation.
+
+After confirmation the Daemon runs `brew install rtk-ai/tap/rtk` on macOS and Linux
+or `winget install rtk-ai.rtk --accept-source-agreements --accept-package-agreements`
+on Windows. See the [RTK installation guide](https://github.com/rtk-ai/rtk/blob/master/docs/guide/getting-started/installation.md).
+The Daemon-local entries `programs.rtk` and `programs.rtk-installer` can
+override the probe and installer. Sessions need `rtk` on PATH.
+
+**Wire RTK** adds two `PreToolUse` hooks with the abstract `shell` matcher.
+`hooks/rtk-claude.toml` runs `rtk hook claude` and `hooks/rtk-agy.toml` runs
+`rtk hook antigravity`. These [RTK processors](https://github.com/rtk-ai/rtk/blob/master/src/hooks/hook_cmd.rs)
+read different native JSON formats. Zaino skips identical files and refuses
+conflicting files. If only one write succeeds, retry to add the other file.
+The usual Machine approval and Role selection rules apply. Wiring does not
+edit native files or run `rtk init`.
+
+### Workspace script approvals
+
+MCP attempts add pending entries to the existing Machine-local
+`command-approvals.json`. The `workspace` entry shows the checkout path,
+script name and quoted command. Its ID hashes a JSON array containing
+`workspace-script-v1`, the canonical checkout path, the script name and
+the exact parsed command. Review individual entries in Client Settings
+through `config.approve`. The existing CLI approval commands also use this
+record, except `zaino-daemon approve --all` skips `workspace` entries so each
+workspace script requires an explicit ID. If MCP creates the record before the first generation, the optional
+`awaiting_first_generate` flag keeps native approval initialization with
+that generation. No approval comes from the Store or the checkout. The hash does
+not cover programs or files that the command uses.
+
+### Machine-local Session events
+
+The Daemon appends `child_result_submitted` to the parent Session's
+`events.jsonl` when it submits a child result. The event carries the child
+`session_id`, completed turn sequence `turn` and the bounded, quoted
+`text` sent to the Harness. Replay uses the child ID and turn for delivery
+receipts. Existing `prompt_submitted` entries stay readable and unchanged.
 
 ## 10. Settings (`settings.toml`)
 

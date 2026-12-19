@@ -57,11 +57,13 @@ pub(crate) struct EffectiveConfigView {
     notify_client: Option<Arc<dyn DaemonClient>>,
     dir_focus: FocusHandle,
     role_open: bool,
-    editor_template: String,
+    editor: editor::Editor,
     count_tween: Tween,
     harness_highlight: SlidingHighlight,
     category_bar: StackedBar<BAR_SEGMENTS>,
 }
+
+impl gpui::EventEmitter<crate::ui::EditorFailure> for EffectiveConfigView {}
 
 impl EffectiveConfigView {
     /// Creates the Effective mode view.
@@ -80,7 +82,7 @@ impl EffectiveConfigView {
             notify_client: None,
             dir_focus: cx.focus_handle().tab_stop(true),
             role_open: false,
-            editor_template: String::new(),
+            editor: editor::Editor::default(),
             count_tween: Tween::settled(0.0, Duration::from_millis(260), reduce_motion),
             harness_highlight: SlidingHighlight::new(&HARNESS_WIDTHS, 0, reduce_motion),
             category_bar: StackedBar::new(reduce_motion),
@@ -111,9 +113,8 @@ impl EffectiveConfigView {
         self.category_bar.set_reduce_motion(reduce_motion);
     }
 
-    /// Updates the external editor command template from Settings.
-    pub fn set_editor_template(&mut self, template: String) {
-        self.editor_template = template;
+    pub(crate) fn set_editor(&mut self, editor: editor::Editor) {
+        self.editor = editor;
     }
 
     /// Refreshes Effective config for the current directory, Harness, and Role.
@@ -308,10 +309,11 @@ impl EffectiveConfigView {
         if self.model.action().busy {
             return;
         }
-        let template = self.editor_template.clone();
+        let editor = self.editor.clone();
         self.model.begin_action();
         let task = self.runtime.spawn(async move {
-            editor::launch(&template, &path, None, None).map_err(|err| err.to_string())
+            let resolved = editor.path(&path)?;
+            editor.open(&resolved, None)
         });
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -319,8 +321,15 @@ impl EffectiveConfigView {
             drop(this.update(cx, |view, cx| {
                 match outcome {
                     Ok(Ok(())) => view.model.finish_action("Opened in external editor"),
-                    Ok(Err(err)) => view.model.fail_action(err),
-                    Err(err) => view.model.fail_action(format!("Editor task failed: {err}")),
+                    Ok(Err(err)) => {
+                        cx.emit(crate::ui::EditorFailure(err.clone()));
+                        view.model.fail_action(err);
+                    }
+                    Err(err) => {
+                        let message = format!("Editor task failed: {err}");
+                        cx.emit(crate::ui::EditorFailure(message.clone()));
+                        view.model.fail_action(message);
+                    }
                 }
                 cx.notify();
             }));
@@ -1057,7 +1066,7 @@ impl EffectiveConfigView {
             .into_any_element()
     }
 
-    fn render_category_bar(
+    pub(crate) fn render_category_bar(
         totals: &[crate::model::effective::CategoryTotal; BAR_SEGMENTS],
         values: &[f32; BAR_SEGMENTS],
     ) -> AnyElement {
@@ -1202,7 +1211,13 @@ impl EffectiveConfigView {
                     .text_size(px(10.5))
                     .text_color(color.to_hsla())
                     .child(label);
-                if !busy {
+                if let RowAction::OpenInEditor { path } = &action
+                    && let Err(reason) = self.editor.path(path)
+                {
+                    action_button = action_button
+                        .opacity(0.45)
+                        .tooltip(crate::ui::sync_row::sync_tooltip(reason.into()));
+                } else if !busy {
                     action_button = action_button
                         .group_hover(group_name.clone(), |style| style.opacity(1.0))
                         .cursor_pointer()
@@ -1383,7 +1398,7 @@ fn role_item(
     item
 }
 
-fn render_source_pill(source: &SourceKind) -> AnyElement {
+pub(crate) fn render_source_pill(source: &SourceKind) -> AnyElement {
     let (label, text, background) = match source {
         SourceKind::Zaino { .. } => ("Zaino", colors::TEXT_2, colors::BG_HOVER),
         SourceKind::Project => ("Project", colors::INFO, colors::PILL_PROJECT_BG),

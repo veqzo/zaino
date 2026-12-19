@@ -592,6 +592,7 @@ fn preview_import(
         store_dir: Some(dir.path().join("store")),
         config_dir: Some(dir.path().join("config")),
         data_dir: Some(dir.path().join("data")),
+        workspace_root: None,
         native_config_dir: paths.native_config_dir_override().map(Path::to_path_buf),
     })
     .map_err(|err| {

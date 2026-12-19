@@ -22,6 +22,9 @@ use super::{GenerateError, read_optional_bytes};
 #[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Record {
+    // An MCP refusal may create this file before the first generate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awaiting_first_generate: bool,
     approved: BTreeSet<String>,
     pending: Vec<PendingApproval>,
 }
@@ -72,6 +75,10 @@ fn load(paths: &DaemonPaths) -> Result<Option<Record>, GenerateError> {
 pub(crate) struct ApprovedCommands(BTreeSet<String>);
 
 impl ApprovedCommands {
+    pub(crate) fn contains(&self, command: &PlannedCommand<'_>) -> bool {
+        self.0.contains(&NormalizedEntry::from(command).id())
+    }
+
     pub(crate) fn read(paths: &DaemonPaths) -> Result<Self, GenerateError> {
         Ok(Self(load(paths)?.unwrap_or_default().approved))
     }
@@ -84,7 +91,7 @@ impl ApprovedCommands {
             kind: CommandKind::McpServer,
             value: &mcp_approval_template(&server.config),
         };
-        self.0.contains(&NormalizedEntry::from(&candidate).id())
+        self.contains(&candidate)
     }
 }
 
@@ -96,11 +103,82 @@ fn save(paths: &DaemonPaths, record: &Record) -> Result<(), GenerateError> {
         .map_err(|source| GenerateError::ApprovalIo { path, source })
 }
 
+const WORKSPACE: &str = "workspace";
+
+/// Propose the exact command without initializing any native approvals.
+pub(crate) fn workspace_script(
+    paths: &DaemonPaths,
+    cwd: &str,
+    name: &str,
+    text: &str,
+) -> Result<bool, GenerateError> {
+    let id = sha256_hex(
+        json!(["workspace-script-v1", cwd, name, text])
+            .to_string()
+            .as_bytes(),
+    );
+    let _lock = lock_record(paths)?;
+    let mut record = load(paths)?.unwrap_or_else(|| Record {
+        awaiting_first_generate: true,
+        ..Record::default()
+    });
+    if record.approved.contains(&id) {
+        return Ok(true);
+    }
+    let store_path = format!("{cwd}/zaino.toml [scripts].{name}");
+    record
+        .pending
+        .retain(|p| p.harness != WORKSPACE || p.store_path != store_path);
+    record.pending.push(PendingApproval {
+        id,
+        harness: WORKSPACE.to_owned(),
+        store_path,
+        old: None,
+        new: format!("{text:?}"),
+    });
+    save(paths, &record)?;
+    Ok(false)
+}
+
+/// Remove pending script approvals for an archived Workspace checkout.
+pub(crate) fn remove_workspace_pending(
+    paths: &DaemonPaths,
+    cwd: &str,
+) -> Result<(), GenerateError> {
+    let prefix = format!("{cwd}/zaino.toml [scripts].");
+    let _lock = lock_record(paths)?;
+    let Some(mut record) = load(paths)? else {
+        return Ok(());
+    };
+    let before = record.pending.len();
+    record
+        .pending
+        .retain(|p| p.harness != WORKSPACE || !p.store_path.starts_with(&prefix));
+    if record.pending.len() != before {
+        save(paths, &record)?;
+    }
+    Ok(())
+}
+
+pub(crate) struct ApproveOutcome {
+    pub(crate) result: ConfigApproveResult,
+    pub(crate) approved_entries: Vec<PendingApproval>,
+    pub(crate) skipped_workspace: usize,
+}
+
 pub(crate) fn approve(
     paths: &DaemonPaths,
     ids: &[String],
     all: bool,
 ) -> Result<ConfigApproveResult, GenerateError> {
+    approve_with_details(paths, ids, all).map(|outcome| outcome.result)
+}
+
+pub(crate) fn approve_with_details(
+    paths: &DaemonPaths,
+    ids: &[String],
+    all: bool,
+) -> Result<ApproveOutcome, GenerateError> {
     let _lock = lock_record(paths)?;
     let mut record = load(paths)?.unwrap_or_default();
     if ids
@@ -109,22 +187,39 @@ pub(crate) fn approve(
     {
         return Err(GenerateError::UnknownApproval);
     }
-    let before = record.pending.len();
-    record.pending.retain(|entry| {
-        if all || ids.contains(&entry.id) {
+    let mut approved_entries = Vec::new();
+    let mut retained = Vec::with_capacity(record.pending.len());
+    for entry in record.pending.drain(..) {
+        // `--all` approves only native entries; agent-triggered workspace scripts
+        // require explicit IDs after reviewing the checkout and command text.
+        if (all && entry.harness != WORKSPACE) || ids.contains(&entry.id) {
             record.approved.insert(entry.id.clone());
-            false
+            approved_entries.push(entry);
         } else {
-            true
+            retained.push(entry);
         }
-    });
-    let approved = before - record.pending.len();
+    }
+    record.pending = retained;
+    let approved = approved_entries.len();
     if approved > 0 {
         save(paths, &record)?;
     }
-    Ok(ConfigApproveResult {
-        approved,
-        pending_approvals: record.pending,
+    let skipped_workspace = if all {
+        record
+            .pending
+            .iter()
+            .filter(|entry| entry.harness == WORKSPACE)
+            .count()
+    } else {
+        0
+    };
+    Ok(ApproveOutcome {
+        result: ConfigApproveResult {
+            approved,
+            pending_approvals: record.pending,
+        },
+        approved_entries,
+        skipped_workspace,
     })
 }
 
@@ -137,22 +232,37 @@ pub(super) struct Approvals {
 
 impl Approvals {
     pub(super) fn has_pending(&self) -> bool {
-        !self.record.pending.is_empty()
+        self.record
+            .pending
+            .iter()
+            .any(|entry| entry.harness != WORKSPACE)
     }
 
     pub(super) fn open(paths: &DaemonPaths) -> Result<Self, GenerateError> {
         let lock = lock_record(paths)?;
         let original = load(paths)?;
         let native = read_native_commands(paths)?;
-        let approved = original.as_ref().map_or_else(
-            || native.iter().map(|entry| entry.command().id()).collect(),
-            |record| record.approved.clone(),
-        );
+        let mut approved = original
+            .as_ref()
+            .map_or_else(BTreeSet::new, |r| r.approved.clone());
+        if original
+            .as_ref()
+            .is_none_or(|record| record.awaiting_first_generate)
+        {
+            approved.extend(native.iter().map(|entry| entry.command().id()));
+        }
+        let pending = original
+            .iter()
+            .flat_map(|r| &r.pending)
+            .filter(|p| p.harness == WORKSPACE)
+            .cloned()
+            .collect();
         Ok(Self {
             original,
             record: Record {
                 approved,
-                pending: Vec::new(),
+                pending,
+                awaiting_first_generate: false,
             },
             native,
             _lock: lock,
@@ -217,7 +327,13 @@ impl Approvals {
         if self.original.as_ref() != Some(&self.record) {
             save(paths, &self.record)?;
         }
-        Ok(self.record.pending.clone())
+        Ok(self
+            .record
+            .pending
+            .iter()
+            .filter(|p| p.harness != WORKSPACE)
+            .cloned()
+            .collect())
     }
 }
 

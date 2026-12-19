@@ -1,0 +1,7 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/*/Cargo.toml
+!crates/*/src/**/*.rs
+!crates/zaino-daemon/src/git/transfer-wrapper.sh
+**/.env*

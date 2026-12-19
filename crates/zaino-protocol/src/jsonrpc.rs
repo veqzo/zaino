@@ -67,6 +67,35 @@ pub enum ImportFileErrorData {
     },
 }
 
+/// Registered Workspace whose pinned `--git-common-dir` matches a linked worktree being added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchingWorkspaceRef {
+    /// Registered Workspace ID.
+    pub id: String,
+    /// Registered Workspace path.
+    pub path: String,
+}
+
+/// Structured error data returned by `workspace.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceAddErrorData {
+    /// Adding a linked worktree requires confirming its resolved Git common directory.
+    ConfirmCommonDir {
+        /// Canonical `--git-common-dir` resolved for the linked worktree.
+        common_dir: String,
+        /// Canonical `--git-dir` resolved for the linked worktree.
+        git_dir: String,
+        /// Canonical workspace checkout path.
+        path: String,
+        /// Human-readable reason confirmation is required.
+        reason: String,
+        /// Registered Workspace whose pinned common directory matches, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matches_workspace: Option<MatchingWorkspaceRef>,
+    },
+}
+
 /// JSON-RPC 2.0 request identifier (string or integer).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -258,6 +287,31 @@ impl JsonRpcError {
         Self {
             code: INVALID_PARAMS,
             message: "Import changes need confirmation".to_owned(),
+            data: Some(data),
+        }
+    }
+
+    /// Creates a `DOMAIN_ERROR` when `workspace.add` requires confirmation of
+    /// the resolved Git common directory for a linked worktree.
+    #[expect(clippy::expect_used, reason = "serializing a plain enum cannot fail")]
+    pub fn workspace_confirm_common_dir(
+        common_dir: String,
+        git_dir: String,
+        path: String,
+        reason: String,
+        matches_workspace: Option<MatchingWorkspaceRef>,
+    ) -> Self {
+        let data = serde_json::to_value(WorkspaceAddErrorData::ConfirmCommonDir {
+            common_dir,
+            git_dir,
+            path,
+            reason: reason.clone(),
+            matches_workspace,
+        })
+        .expect("workspace add error data: plain enum serialization cannot fail");
+        Self {
+            code: DOMAIN_ERROR,
+            message: reason,
             data: Some(data),
         }
     }

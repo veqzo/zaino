@@ -17,12 +17,16 @@ use thiserror::Error;
 pub(crate) enum ExternalProgram {
     /// System `git` used by Store sync and Skill packages.
     Git,
+    Rtk,
+    RtkInstaller,
 }
 
 impl ExternalProgram {
     fn from_settings_key(key: &str) -> Option<Self> {
         match key {
             "git" => Some(Self::Git),
+            "rtk" => Some(Self::Rtk),
+            "rtk-installer" => Some(Self::RtkInstaller),
             _ => None,
         }
     }
@@ -61,27 +65,61 @@ impl ProgramSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProgramTable {
     git: ProgramSpec,
+    rtk: ProgramSpec,
+    rtk_installer: ProgramSpec,
+    session: BTreeMap<String, ProgramSpec>,
+    usage: BTreeMap<String, UsagePollSettings>,
 }
 
 impl Default for ProgramTable {
     fn default() -> Self {
         Self {
             git: ProgramSpec::new("git", Vec::<OsString>::new()),
+            rtk: ProgramSpec::new("rtk", Vec::<OsString>::new()),
+            // https://github.com/rtk-ai/rtk/blob/master/docs/guide/getting-started/installation.md
+            rtk_installer: if cfg!(windows) {
+                // https://learn.microsoft.com/en-us/windows/package-manager/winget/install
+                ProgramSpec::new(
+                    "winget",
+                    [
+                        "install",
+                        "rtk-ai.rtk",
+                        "--accept-source-agreements",
+                        "--accept-package-agreements",
+                    ],
+                )
+            } else {
+                ProgramSpec::new("brew", ["install", "rtk-ai/tap/rtk"])
+            },
+            session: BTreeMap::new(),
+            usage: BTreeMap::new(),
         }
     }
 }
 
 impl ProgramTable {
+    pub(crate) fn usage(&self, id: &str) -> Option<&UsagePollSettings> {
+        self.usage.get(id)
+    }
+
+    pub(crate) fn session_override(&self, program: &Path) -> Option<&ProgramSpec> {
+        self.session.get(program.to_str()?)
+    }
+
     /// Returns the command specification for `program`.
     pub(crate) fn get(&self, program: ExternalProgram) -> &ProgramSpec {
         match program {
             ExternalProgram::Git => &self.git,
+            ExternalProgram::Rtk => &self.rtk,
+            ExternalProgram::RtkInstaller => &self.rtk_installer,
         }
     }
 
     fn set(&mut self, program: ExternalProgram, spec: ProgramSpec) {
         match program {
             ExternalProgram::Git => self.git = spec,
+            ExternalProgram::Rtk => self.rtk = spec,
+            ExternalProgram::RtkInstaller => self.rtk_installer = spec,
         }
     }
 
@@ -101,11 +139,19 @@ impl ProgramTable {
             }
         };
         let settings: ProgramSettingsFile = toml::from_str(&raw)?;
-        let mut table = Self::default();
+        let mut table = Self {
+            usage: settings.usage,
+            ..Self::default()
+        };
         for (key, entry) in settings.programs {
-            let Some(program) = ExternalProgram::from_settings_key(&key) else {
+            let program = ExternalProgram::from_settings_key(&key);
+            if program.is_none()
+                && !zaino_harness::Harness::ALL
+                    .into_iter()
+                    .any(|harness| harness.acp_launch_spec().program == Path::new(&key))
+            {
                 return Err(ProgramFileError::UnknownProgram { program: key });
-            };
+            }
             if entry.command.trim().is_empty() {
                 return Err(ProgramFileError::EmptyCommand { program: key });
             }
@@ -121,7 +167,12 @@ impl ProgramTable {
                     field: "args",
                 });
             }
-            table.set(program, ProgramSpec::new(entry.command, entry.args));
+            let spec = ProgramSpec::new(entry.command, entry.args);
+            if let Some(program) = program {
+                table.set(program, spec);
+            } else {
+                table.session.insert(key, spec);
+            }
         }
         Ok(table)
     }
@@ -168,6 +219,15 @@ pub(crate) enum ProgramFileError {
 struct ProgramSettingsFile {
     #[serde(default)]
     programs: BTreeMap<String, ProgramSettingsEntry>,
+    #[serde(default)]
+    usage: BTreeMap<String, UsagePollSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UsagePollSettings {
+    pub(crate) base_url: Option<String>,
+    pub(crate) poll_interval_seconds: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Debug, Deserialize)]

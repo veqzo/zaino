@@ -1,9 +1,10 @@
-//! Phase 1 fixed 244px sidebar (`DESIGN.md` §4.1, §15.1, §15.3).
+//! Fixed 244px sidebar (`DESIGN.md` §4.1, §15.1, §15.3).
 
 use crate::ui::KeyboardControl as _;
 use gpui::{
-    Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
+    AnyElement, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px, svg,
 };
 
 use crate::assets::IconName;
@@ -19,17 +20,19 @@ pub(crate) struct SidebarFocus {
     pub skill_packages: FocusHandle,
     /// Sync row focus handle.
     pub sync_row: FocusHandle,
+    lineups: FocusHandle,
     /// Settings row focus handle.
     pub settings: FocusHandle,
 }
 
 impl SidebarFocus {
-    /// Allocates focus handles for all four Phase 1 sidebar items.
+    /// Allocates focus handles for page and footer navigation.
     pub fn new(cx: &mut Context<crate::ui::ZainoShell>) -> Self {
         Self {
             agent_config: cx.focus_handle().tab_stop(true),
             skill_packages: cx.focus_handle().tab_stop(true),
             sync_row: cx.focus_handle().tab_stop(true),
+            lineups: cx.focus_handle().tab_stop(true),
             settings: cx.focus_handle().tab_stop(true),
         }
     }
@@ -39,6 +42,7 @@ impl SidebarFocus {
         match item {
             SidebarItem::AgentConfig => &self.agent_config,
             SidebarItem::SkillPackages => &self.skill_packages,
+            SidebarItem::Lineups => &self.lineups,
             SidebarItem::SyncRow => &self.sync_row,
             SidebarItem::Settings => &self.settings,
         }
@@ -52,12 +56,13 @@ impl SidebarFocus {
     }
 }
 
-/// Renders the fixed 244px Phase 1 sidebar (`DESIGN.md` §15.1).
+/// Renders the fixed 244px sidebar (`DESIGN.md` §4.1 and §15.1).
 pub(crate) fn render_sidebar<V: 'static>(
     state: &ShellState,
     focus: &SidebarFocus,
     daemon_connected: bool,
     pulse: &Entity<SyncPulseRing>,
+    (new_session, workspace_rows, usage): (Option<AnyElement>, Div, Option<Div>),
     cx: &mut Context<V>,
     on_activate: impl Fn(&mut V, SidebarItem, &mut Window, &mut Context<V>) + Copy + 'static,
 ) -> Div {
@@ -94,6 +99,18 @@ pub(crate) fn render_sidebar<V: 'static>(
         focus.handle(SidebarItem::SkillPackages),
         cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::SkillPackages, window, cx);
+        }),
+    );
+
+    let lineups_row = render_nav_row(
+        "nav-lineups",
+        "Lineups",
+        None,
+        IconName::Reviewer,
+        state.route == NavRoute::Lineups,
+        focus.handle(SidebarItem::Lineups),
+        cx.listener(move |this, _, window, cx| {
+            on_activate(this, SidebarItem::Lineups, window, cx);
         }),
     );
 
@@ -140,7 +157,7 @@ pub(crate) fn render_sidebar<V: 'static>(
         .on_click(cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::Settings, window, cx);
         }))
-        .child("Settings")
+        .child("Settings & Daemons")
         .child(div().size(px(6.0)).rounded_full().bg(daemon_dot_color));
 
     div()
@@ -154,9 +171,12 @@ pub(crate) fn render_sidebar<V: 'static>(
         .flex_col()
         .gap(px(2.0))
         .child(brand)
+        .children(new_session)
         .child(agent_row)
         .child(packages_row)
-        .child(div().flex_1())
+        .child(lineups_row)
+        .child(workspace_rows)
+        .children(usage)
         .child(sync_row)
         .child(settings_row)
 }
@@ -172,6 +192,7 @@ fn render_nav_row(
 ) -> impl IntoElement {
     let mut row = div()
         .id(id)
+        .debug_selector(|| id.to_owned())
         .track_focus(focus_handle)
         .h(px(layout::NAV_ROW_HEIGHT))
         .px(px(10.0))

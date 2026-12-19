@@ -12,6 +12,9 @@ impl Render for SettingsPage {
             .flex_col()
             .gap(px(12.0))
             .child(self.render_daemon_card(cx))
+            .child(self.render_workspaces_card(window, cx))
+            .child(self.render_rtk_card(cx))
+            .child(self.render_scripts(cx))
             .child(self.render_machine_card(window, cx))
             .child(self.render_sync_card(window, cx))
             .child(self.render_directories_card(window, cx))
@@ -99,7 +102,7 @@ impl SettingsPage {
                 "Daemon status unavailable".to_owned(),
             ),
         };
-        card("Daemon").child(
+        card("Daemon").children(self.connections.clone()).child(
             div()
                 .flex()
                 .items_center()
@@ -134,6 +137,262 @@ impl SettingsPage {
                         .child("Restart"),
                 ),
         )
+    }
+
+    fn render_workspaces_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let mut view = card("Workspaces").child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(text_field(
+                    "settings-new-workspace",
+                    self.model.workspace_path(),
+                    "Add a git repository…",
+                    SettingsField::WorkspacePath,
+                    &self.focus,
+                    window,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .id("settings-add-workspace")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(colors::BORDER.to_hsla())
+                        .text_size(px(11.0))
+                        .text_color(colors::TEXT_2.to_hsla())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .keyboard_control()
+                        .on_click(cx.listener(|this, _, _, cx| this.add_workspace(cx)))
+                        .child("Add workspace"),
+                ),
+        );
+        if let Some(pending) = &self.workspace_confirm {
+            let lines = super::workspace_confirm_display_lines(pending);
+            let mut details = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .font_family(layout::FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(colors::TEXT_2.to_hsla());
+            if let Some(matched) = lines.matches_workspace {
+                details = details.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_color(colors::TEXT.to_hsla())
+                        .child(matched),
+                );
+            }
+            details = details
+                .child(div().w_full().min_w_0().child(lines.path))
+                .child(div().w_full().min_w_0().child(lines.common_dir));
+            view = view.child(
+                div()
+                    .id("workspace-confirm-card")
+                    .w_full()
+                    .min_w_0()
+                    .p(px(12.0))
+                    .rounded(px(11.0))
+                    .border_1()
+                    .border_color(colors::NOTICE_BORDER.to_hsla())
+                    .bg(colors::NOTICE_BG.to_hsla())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors::TEXT.to_hsla())
+                            .child("Confirm repository"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(colors::TEXT_3.to_hsla())
+                            .child("This checkout belongs to another repository. Add it only if you chose this path."),
+                    )
+                    .child(details)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("workspace-confirm-add")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(colors::PRIMARY_BG.to_hsla())
+                                    .text_size(px(11.0))
+                                    .text_color(colors::PRIMARY_FG.to_hsla())
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
+                                    .keyboard_control()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_workspace_add(cx);
+                                    }))
+                                    .child("Add"),
+                            )
+                            .child(
+                                div()
+                                    .id("workspace-confirm-cancel")
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .text_size(px(11.0))
+                                    .text_color(colors::TEXT_3.to_hsla())
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                                    .keyboard_control()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_workspace_confirm(cx);
+                                    }))
+                                    .child("Cancel"),
+                            ),
+                    ),
+            );
+        }
+        view
+    }
+
+    fn render_scripts(&self, cx: &mut Context<Self>) -> Div {
+        let button = |label: &'static str, index: usize, ids: Vec<String>| {
+            div()
+                .id((label, index))
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(colors::BORDER.to_hsla())
+                .cursor_pointer()
+                .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                .keyboard_control()
+                .on_click(cx.listener(move |page, _, _, cx| page.review_scripts(ids.clone(), cx)))
+                .child(label)
+        };
+        let mut view = card("Workspace scripts")
+            .text_size(px(13.))
+            .text_color(colors::TEXT_2.to_hsla())
+            .child(button("Review pending scripts", 0, Vec::new()));
+        if let Some(scripts) = &self.scripts {
+            if scripts.is_empty() {
+                return view.child("No scripts pending.");
+            }
+            view = view.child(
+                "Approve only trusted checkouts. Commands can run other files in the checkout.",
+            );
+            for (index, script) in scripts.iter().enumerate() {
+                let escaped_path = zaino_protocol::escape_terminal_text(&script.store_path);
+                let selector_path = escaped_path.clone();
+                let escaped_command = zaino_protocol::escape_terminal_text(&script.new);
+                let selector_command = escaped_command.clone();
+                view = view
+                    .child(
+                        div()
+                            .debug_selector(move || format!("settings-script-path-{selector_path}"))
+                            .child(escaped_path),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || {
+                                format!("settings-script-command-{selector_command}")
+                            })
+                            .child(escaped_command),
+                    );
+                if let Some(warning) = script_checkout_path_warning(&script.new) {
+                    view = view.child(
+                        div()
+                            .debug_selector(move || format!("settings-script-path-warning-{index}"))
+                            .text_size(px(12.))
+                            .text_color(colors::WARNING.to_hsla())
+                            .child(warning),
+                    );
+                }
+                view = view.child(button("Approve script", index, vec![script.id.clone()]));
+            }
+        }
+        view
+    }
+
+    fn render_rtk_card(&self, cx: &mut Context<Self>) -> Div {
+        let button = |label: &'static str| {
+            div()
+                .id(label)
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(colors::BORDER.to_hsla())
+                .cursor_pointer()
+                .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                .keyboard_control()
+                .child(label)
+        };
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(13.))
+            .text_color(colors::TEXT_2.to_hsla());
+        let refresh = button("Refresh RTK")
+            .on_click(cx.listener(|page, _, _, cx| page.run_rtk(RtkAction::Status, cx)));
+        row = match &self.rtk {
+            RtkView::Pending(text) => row.child(*text),
+            RtkView::Failed(reason) => row
+                .child(
+                    div()
+                        .text_color(colors::DANGER.to_hsla())
+                        .child(reason.clone()),
+                )
+                .child(refresh),
+            RtkView::Confirm => {
+                row.child("Run the RTK installer on this Daemon?")
+                    .child(
+                        button("Confirm install").on_click(cx.listener(|page, _, _, cx| {
+                            page.confirm_rtk_install(cx);
+                        })),
+                    )
+                    .child(button("Cancel install").on_click(
+                        cx.listener(|page, _, _, cx| page.run_rtk(RtkAction::Status, cx)),
+                    ))
+            }
+            RtkView::Ready(status) if status.other_tool => row
+                .child("Other tool named rtk on the Daemon PATH")
+                .child(refresh),
+            RtkView::Ready(status) => match &status.version {
+                None => row
+                    .child("Missing")
+                    .child(
+                        button("Install RTK").on_click(cx.listener(|page, _, _, cx| {
+                            page.request_rtk_install(cx);
+                        })),
+                    )
+                    .child(refresh),
+                Some(version) => row
+                    .child(version.clone())
+                    .when_else(
+                        status.wired,
+                        |row| row.child("Store hooks added. Check Machine approvals before use."),
+                        |row| {
+                            row.child(button("Wire RTK").on_click(
+                                cx.listener(|page, _, _, cx| page.run_rtk(RtkAction::Wire, cx)),
+                            ))
+                        },
+                    )
+                    .child(refresh),
+            },
+        };
+        card("Rust Token Killer").child(row)
     }
 
     fn render_machine_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -182,13 +441,19 @@ impl SettingsPage {
                             .border_color(colors::BORDER.to_hsla())
                             .text_size(px(11.0))
                             .text_color(colors::TEXT_2.to_hsla())
-                            .cursor_pointer()
-                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                            .keyboard_control()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_store_in_editor(cx);
-                                cx.notify();
-                            }))
+                            .map(|button| match self.store_editor_disabled() {
+                                Some(reason) => button
+                                    .opacity(0.45)
+                                    .tooltip(crate::ui::sync_row::sync_tooltip(reason.into())),
+                                None => button
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                                    .keyboard_control()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_store_in_editor(cx);
+                                        cx.notify();
+                                    })),
+                            })
                             .child("Open in editor"),
                     ),
             )
@@ -306,15 +571,25 @@ impl SettingsPage {
             ),
         );
         if self.model.editor_preset() == EditorPreset::Custom {
-            card = card.child(self.edit_row(
-                "settings-custom-template",
-                "Template",
-                self.model.custom_template(),
-                "{path}:{line}",
-                SettingsField::CustomTemplate,
-                window,
-                cx,
-            ));
+            card = card
+                .child(self.edit_row(
+                    "settings-custom-template",
+                    "Local template",
+                    self.model.custom_template(),
+                    "{path}:{line}",
+                    SettingsField::CustomTemplate,
+                    window,
+                    cx,
+                ))
+                .child(self.edit_row(
+                    "settings-remote-template",
+                    "Remote template",
+                    &self.model.client_settings().custom_remote_template,
+                    "editor {host} {path}:{line}",
+                    SettingsField::RemoteTemplate,
+                    window,
+                    cx,
+                ));
         }
         card
     }
@@ -435,6 +710,26 @@ fn read_only_row(label: &'static str, value: &str) -> Div {
                 .text_color(colors::TEXT_2.to_hsla())
                 .child(value.to_owned()),
         )
+}
+
+/// Returns a short warning when `command` names a relative path inside the checkout.
+///
+/// Heuristic: splits `command` on whitespace, strips surrounding quotes, and flags any
+/// non-flag token that is not an absolute path or URL (`/` or `://`) and contains a
+/// path separator (`/` or `\`), such as `./scripts/check.sh` or `scripts/check.sh`.
+/// Bare tool invocations like `cargo test` do not match.
+fn script_checkout_path_warning(command: &str) -> Option<&'static str> {
+    let names_checkout_path = command.split_whitespace().any(|raw| {
+        let token = raw.trim_matches(|ch| ch == '"' || ch == '\'');
+        !token.is_empty()
+            && !token.starts_with('-')
+            && !token.starts_with('/')
+            && !token.contains("://")
+            && (token.contains('/') || token.contains('\\'))
+    });
+    names_checkout_path.then_some(
+        "Warning: the file behind this command can be edited by an agent after approval.",
+    )
 }
 
 fn text_field(

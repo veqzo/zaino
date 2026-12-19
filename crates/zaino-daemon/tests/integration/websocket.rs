@@ -35,6 +35,47 @@ use zaino_protocol::{
 
 type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+#[tokio::test]
+async fn bridge_authenticates_on_the_daemon_machine() -> anyhow::Result<()> {
+    use std::process::Stdio;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let harness = TestHarness::start().await?;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"))
+        .arg("bridge")
+        .env("ZAINO_DATA_DIR", harness.tmp.path().join("data"))
+        .env("ZAINO_BIND", harness.handle.local_addr.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pipes = tokio::io::join(
+        child.stdout.take().context("stdout")?,
+        child.stdin.take().context("stdin")?,
+    );
+    let mut client = WebSocketStream::from_raw_socket(pipes, Role::Client, None).await;
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocol_version": PROTOCOL_VERSION,"nonce": ([42_u8;32]),"client_name":"test",
+        "client_version":"1","capabilities":{"live_notifications":true}
+    }});
+    client.send(Message::text(request.to_string())).await?;
+    let response = tokio::time::timeout(Duration::from_secs(5), client.next())
+        .await?
+        .context("initialize")??;
+    let text = response.to_text()?;
+    assert!(!text.contains(harness.token.trim()));
+    assert_eq!(
+        serde_json::from_str::<Value>(text)?["result"]["protocol_version"],
+        PROTOCOL_VERSION
+    );
+    client.close(None).await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await??
+            .success()
+    );
+    Ok(())
+}
+
 struct TestHarness {
     tmp: TempDir,
     paths: DaemonPaths,
@@ -402,7 +443,7 @@ pub(super) async fn assert_project_probe_opt_in(
     let opted_in = send_rpc(&mut ws, 3, METHOD_EFFECTIVE_COMPUTE, Some(params)).await?;
     assert!(opted_in.get("result").is_some(), "{opted_in}");
     assert_eq!(
-        std::fs::read_to_string(marker)?,
+        std::fs::read_to_string(marker)?.replace("\r\n", "\n"),
         "ran\n",
         "RPC launch count"
     );
@@ -597,7 +638,7 @@ async fn cli_serve_reads_zaino_bind_and_cli_flag_overrides_it() -> anyhow::Resul
         let home = TempDir::new()?;
         let logs = tempfile::NamedTempFile::new()?;
         let (mut child, addr) =
-            start_cli_daemon_with_bind(home.path(), &logs, args, bind_env).await?;
+            start_cli_daemon_with_bind(home.path(), &logs, args, bind_env, None).await?;
         assert!(addr.ip().is_loopback(), "bind env/flag was ignored: {addr}");
         assert_ne!(addr.port(), 0, "an ephemeral port must be reported");
 
@@ -605,6 +646,8 @@ async fn cli_serve_reads_zaino_bind_and_cli_flag_overrides_it() -> anyhow::Resul
         let mut ws = connect_with_token(&format!("ws://{addr}"), token.trim()).await?;
         let init = initialize_client(&mut ws, 1).await?;
         assert_eq!(init["result"]["machine"], "audit");
+        assert_eq!(init["result"]["container"], false);
+        assert_eq!(init["result"]["host_paths"], json!({}));
         let shutdown = send_rpc(&mut ws, 2, METHOD_DAEMON_RESTART, None).await?;
         assert_eq!(shutdown["result"]["accepted"], true);
         let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
@@ -2514,7 +2557,7 @@ async fn stalled_handshake_does_not_block_shutdown_and_bind_failure_preserves_to
         shutdown: CancellationToken::new(),
     })
     .await;
-    assert!(matches!(conflicting, Err(ServerError::WriteToken { .. })));
+    assert!(matches!(conflicting, Err(ServerError::TokenLockBusy)));
     let unchanged =
         std::fs::read_to_string(&harness.handle.token_path).expect("read token") == harness.token;
     assert!(unchanged, "a lock conflict must preserve the token");
@@ -4206,7 +4249,67 @@ async fn start_cli_daemon(
     logs: &tempfile::NamedTempFile,
     args: &[&str],
 ) -> anyhow::Result<(tokio::process::Child, SocketAddr)> {
-    start_cli_daemon_with_bind(home, logs, args, None).await
+    start_cli_daemon_with_bind(home, logs, args, None, None).await
+}
+
+#[tokio::test]
+async fn cli_serve_container_refuses_ambiguous_paths_before_publishing_token() -> anyhow::Result<()>
+{
+    for paths in [
+        "relative=/srv",
+        "/work=relative",
+        "/work=/a,/work=/b",
+        "/work=",
+    ] {
+        let home = TempDir::new()?;
+        let logs = tempfile::NamedTempFile::new()?;
+        if let Ok((mut child, _)) =
+            start_cli_daemon_with_bind(home.path(), &logs, &[], Some("127.0.0.1:0"), Some(paths))
+                .await
+        {
+            child.kill().await?;
+            anyhow::bail!("accepted invalid path map");
+        }
+        assert!(std::fs::read_to_string(logs.path())?.contains("ZAINO_HOST_PATHS"));
+        assert!(!home.path().join("data/auth-token").try_exists()?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_serve_container_reports_host_paths() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let logs = tempfile::NamedTempFile::new()?;
+    let (mut child, addr) = start_cli_daemon_with_bind(
+        home.path(),
+        &logs,
+        &["--allow-remote-bind"],
+        Some("0.0.0.0:0"),
+        Some("/workspaces=/srv/repos,/other=/srv/team files"),
+    )
+    .await?;
+    let token = std::fs::read_to_string(home.path().join("data/auth-token"))?;
+    let url = format!("ws://127.0.0.1:{}", addr.port());
+    let err = connect_async(&url)
+        .await
+        .expect_err("missing token accepted");
+    assert_http_status(err, StatusCode::UNAUTHORIZED);
+    let mut ws = connect_with_token(&url, token.trim()).await?;
+    let init = initialize_client(&mut ws, 1).await?;
+    assert_eq!(init["result"]["container"], true);
+    assert_eq!(
+        init["result"]["host_paths"],
+        json!({
+            "/workspaces": "/srv/repos", "/other": "/srv/team files"
+        })
+    );
+    send_rpc(&mut ws, 2, METHOD_DAEMON_SHUTDOWN, None).await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await??
+            .success()
+    );
+    Ok(())
 }
 
 async fn start_cli_daemon_with_bind(
@@ -4214,6 +4317,7 @@ async fn start_cli_daemon_with_bind(
     logs: &tempfile::NamedTempFile,
     args: &[&str],
     bind_env: Option<&str>,
+    container_paths: Option<&str>,
 ) -> anyhow::Result<(tokio::process::Child, SocketAddr)> {
     let data = home.join("data");
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zaino-daemon"));
@@ -4225,12 +4329,19 @@ async fn start_cli_daemon_with_bind(
         .env(zaino_daemon::ENV_CONFIG_DIR, home.join("config"))
         .env(zaino_daemon::ENV_DATA_DIR, &data)
         .env(zaino_daemon::ENV_MACHINE, "audit")
+        .env_remove("ZAINO_CONTAINER")
+        .env_remove("ZAINO_HOST_PATHS")
         .env_remove(zaino_daemon::ENV_ROLE)
         .env_remove(zaino_daemon::ENV_NATIVE_CONFIG_DIR)
         .env("RUST_LOG", "zaino_daemon=debug")
         .env("NO_COLOR", "1")
         .stderr(logs.reopen()?)
         .kill_on_drop(true);
+    if let Some(paths) = container_paths {
+        command
+            .env("ZAINO_CONTAINER", "1")
+            .env("ZAINO_HOST_PATHS", paths);
+    }
     match bind_env {
         Some(bind) => {
             command.env("ZAINO_BIND", bind);

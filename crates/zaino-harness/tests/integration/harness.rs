@@ -17,6 +17,15 @@ fn harness_identifiers_and_serde_round_trip() {
 }
 
 #[test]
+fn harness_lookup_parses_known_and_rejects_unknown_ids() {
+    for harness in Harness::ALL {
+        assert_eq!(Harness::from_id(harness.as_str()), Some(harness));
+    }
+    assert_eq!(Harness::from_id("unknown"), None);
+    assert_eq!(Harness::from_id("Claude"), None);
+}
+
+#[test]
 fn harness_acp_launch_specs_are_defined_per_adapter() {
     let claude = Harness::Claude.acp_launch_spec();
     assert_eq!(claude.program.to_string_lossy(), "claude-agent-acp");
@@ -28,18 +37,13 @@ fn harness_acp_launch_specs_are_defined_per_adapter() {
 }
 
 #[test]
-fn phase_one_adapters_report_each_pending_session_slot() {
+fn adapters_report_pending_guards_slot() {
     use zaino_harness::{NotSupportedYet, Phase2Slots};
 
     for harness in Harness::ALL {
         assert_eq!(
             harness.phase2(),
             Phase2Slots {
-                launch: NotSupportedYet,
-                session_config_plan: NotSupportedYet,
-                login_check: NotSupportedYet,
-                usage_reader: NotSupportedYet,
-                limit_signal: NotSupportedYet,
                 guards: NotSupportedYet,
             },
         );

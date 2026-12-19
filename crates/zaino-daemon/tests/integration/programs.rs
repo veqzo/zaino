@@ -28,6 +28,10 @@ fn run_git_ok(cwd: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(cwd)
         .args(args)
+        .env("GIT_AUTHOR_NAME", "Zaino Test")
+        .env("GIT_AUTHOR_EMAIL", "test@zaino.local")
+        .env("GIT_COMMITTER_NAME", "Zaino Test")
+        .env("GIT_COMMITTER_EMAIL", "test@zaino.local")
         .output()
         .expect("spawn git");
     assert!(

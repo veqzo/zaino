@@ -309,10 +309,11 @@ fn fake_acp_agent_records_argv_cwd_and_env_names_without_values() -> anyhow::Res
     assert!(argv.iter().any(|v| v == "--fake-flag"));
     assert!(argv.iter().any(|v| v == "alpha"));
     let expected_cwd = dunce::canonicalize(&work_dir)?;
-    assert_eq!(
-        recorded["cwd"].as_str().map(Path::new),
-        Some(expected_cwd.as_path())
-    );
+    let recorded_cwd = recorded["cwd"]
+        .as_str()
+        .map(dunce::canonicalize)
+        .transpose()?;
+    assert_eq!(recorded_cwd, Some(expected_cwd));
     let env_names = recorded["env_names"].as_array().expect("env_names array");
     assert!(env_names.iter().any(|v| v == "ZAINO_FAKE_TEST_SECRET"));
 

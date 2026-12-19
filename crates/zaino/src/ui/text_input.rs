@@ -345,7 +345,7 @@ fn text_from_key_down(keystroke: &Keystroke) -> Option<&str> {
 }
 
 /// `AltGr` and Option can produce printable text with shortcut modifiers held.
-fn is_text_keystroke(keystroke: &Keystroke) -> bool {
+pub(crate) fn is_text_keystroke(keystroke: &Keystroke) -> bool {
     keystroke
         .key_char
         .as_ref()

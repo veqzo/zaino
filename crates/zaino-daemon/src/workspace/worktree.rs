@@ -442,8 +442,17 @@ pub(super) fn verify_and_resolve_common_dir(
                 "Configured core.worktree must not contain parent traversal or symlink components."
             )
         })?;
+    let canonical_worktree = match dunce::canonicalize(&resolved_without_symlinks) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            bail!("Configured core.worktree does not match the workspace directory.");
+        }
+        Err(err) => {
+            return Err(err).context("resolve configured core.worktree");
+        }
+    };
     ensure!(
-        resolved_without_symlinks == repo_dir,
+        canonical_worktree == repo_dir,
         "Configured core.worktree does not match the workspace directory."
     );
 

@@ -2,13 +2,10 @@ import { spawnSync } from "node:child_process";
 
 function cargo(...args) {
   const result = spawnSync("cargo", args, {
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
+    stdio: "inherit",
   });
   if (result.status !== 0) {
     console.error(`cargo ${args.join(" ")} failed`);
-    process.stderr.write(result.stdout ?? "");
-    process.stderr.write(result.stderr ?? "");
     if (result.error) console.error(result.error.message);
     process.exit(result.status ?? 1);
   }

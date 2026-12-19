@@ -475,7 +475,14 @@ async fn workspace_diff_bounds_work_and_reuses_counts() -> anyhow::Result<()> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let output = Command::new("git").current_dir(dir).args(args).output()?;
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Zaino Test")
+        .env("GIT_AUTHOR_EMAIL", "test@zaino.local")
+        .env("GIT_COMMITTER_NAME", "Zaino Test")
+        .env("GIT_COMMITTER_EMAIL", "test@zaino.local")
+        .output()?;
     anyhow::ensure!(
         output.status.success(),
         "git {args:?}: {}",
@@ -547,7 +554,8 @@ async fn creates_and_lists_a_branch_from_a_clone() -> anyhow::Result<()> {
     let workspace = &changed["workspace"];
     assert_eq!(workspace["branch"], "feature/one");
     let path = Path::new(workspace["path"].as_str().context("worktree path")?);
-    assert!(path.starts_with(root.join("data/workspaces")));
+    let expected_root = dunce::canonicalize(root.join("data/workspaces"))?;
+    assert!(path.starts_with(expected_root));
     assert!(path.join(".git").is_file());
     let listed = send_rpc(&mut ws, 4, METHOD_WORKSPACE_LIST, None).await?;
     assert_eq!(listed["result"]["workspaces"][1], *workspace);
@@ -1103,8 +1111,7 @@ async fn add_refuses_tampered_commondir_fake_admin_dir_and_symlink() -> anyhow::
         format!("{}\n", other_repo.join(".git").display()),
     )?;
 
-    let mut next_id = 3;
-    for path in [&dir_commondir, &fake_admin_checkout, &readd_tampered] {
+    for (next_id, path) in (3..).zip([&dir_commondir, &fake_admin_checkout, &readd_tampered]) {
         let resp = send_rpc(
             &mut ws,
             next_id,
@@ -1112,7 +1119,6 @@ async fn add_refuses_tampered_commondir_fake_admin_dir_and_symlink() -> anyhow::
             Some(json!({"path": path})),
         )
         .await?;
-        next_id += 1;
         assert!(
             resp["error"].is_object(),
             "expected tampered checkout at {} to be refused: {resp}",
@@ -1127,7 +1133,7 @@ async fn add_refuses_tampered_commondir_fake_admin_dir_and_symlink() -> anyhow::
         std::os::unix::fs::symlink(other_repo.join(".git"), symlink_checkout.join(".git"))?;
         let resp = send_rpc(
             &mut ws,
-            next_id,
+            6,
             METHOD_WORKSPACE_ADD,
             Some(json!({"path": symlink_checkout})),
         )

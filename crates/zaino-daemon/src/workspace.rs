@@ -470,9 +470,13 @@ mod tests {
         let root = dunce::canonicalize(dir.path())?;
 
         for bypass in [".git ", ".git.", ".GIT..", "GIT~1", "git~2"] {
-            let sub = root.join(bypass);
-            fs::create_dir_all(&sub)?;
-            fs::write(sub.join("config"), b"secret")?;
+            // Win32 strips trailing spaces/dots when creating directories, so
+            // only create on-disk fixtures when the OS preserves the name.
+            if cfg!(unix) || !bypass.ends_with([' ', '.']) {
+                let sub = root.join(bypass);
+                fs::create_dir_all(&sub)?;
+                fs::write(sub.join("config"), b"secret")?;
+            }
             let rel = format!("{bypass}/config");
             assert!(
                 resolve_reference(&root, &rel)?.is_none(),

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, Weak,
@@ -14,7 +14,13 @@ use zaino_protocol::{
 };
 
 use super::{ServerState, parse_required_params, run_git_blocking, to_json};
-use crate::{git::run_workspace_git_bounded, programs::ProgramTable};
+use crate::{
+    git::{
+        GitError, run_workspace_git_bounded, run_workspace_git_raw_bounded,
+        run_workspace_git_stdin_bounded,
+    },
+    programs::ProgramTable,
+};
 
 type Slot = Mutex<Option<Index>>;
 
@@ -50,12 +56,94 @@ fn dir_identity(metadata: &std::fs::Metadata) -> DirIdentity {
     }
 }
 
+fn collect_gitignored_dirs(
+    programs: &ProgramTable,
+    root: &Path,
+    cancel: &CancellationToken,
+) -> anyhow::Result<HashSet<PathBuf>> {
+    anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
+    let output = match run_workspace_git_raw_bounded(
+        programs,
+        Some(root),
+        [
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+            "--",
+        ],
+        64 * 1024 * 1024,
+    ) {
+        Ok(output) if output.status.success() => output,
+        Ok(_) => return Ok(HashSet::new()),
+        Err(GitError::Cancelled { .. }) => anyhow::bail!("request cancelled"),
+        Err(err) => {
+            anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
+            tracing::debug!(root = %root.display(), error = %err, "skipping gitignore scan");
+            return Ok(HashSet::new());
+        }
+    };
+
+    let mut stdin = Vec::new();
+    for raw in output.stdout.split(|b| *b == 0) {
+        if let Some(dir) = raw.strip_suffix(b"/")
+            && !dir.is_empty()
+        {
+            stdin.extend_from_slice(dir);
+            stdin.push(0);
+        }
+    }
+    if stdin.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
+    let check = match run_workspace_git_stdin_bounded(
+        programs,
+        Some(root),
+        ["check-ignore", "--stdin", "-z"],
+        stdin,
+        64 * 1024 * 1024,
+    ) {
+        Ok(output) if output.status.success() || output.status.code() == Some(1) => output,
+        Ok(_) => return Ok(HashSet::new()),
+        Err(GitError::Cancelled { .. }) => anyhow::bail!("request cancelled"),
+        Err(err) => {
+            anyhow::ensure!(!cancel.is_cancelled(), "request cancelled");
+            tracing::debug!(root = %root.display(), error = %err, "skipping git check-ignore");
+            return Ok(HashSet::new());
+        }
+    };
+
+    let mut ignored = HashSet::new();
+    for raw in check.stdout.split(|b| *b == 0) {
+        let Ok(rel) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        let mut full = root.to_path_buf();
+        for component in rel.split('/') {
+            if !component.is_empty() {
+                full.push(component);
+            }
+        }
+        ignored.insert(full);
+    }
+    Ok(ignored)
+}
+
 fn collect_watch_dirs(
+    programs: &ProgramTable,
     root: &Path,
     max_watched_dirs: usize,
     fail_on_permission_denied: bool,
     cancel: &CancellationToken,
 ) -> anyhow::Result<BTreeMap<PathBuf, DirIdentity>> {
+    let ignored_dirs = collect_gitignored_dirs(programs, root, cancel)?;
     let mut dirs = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -134,7 +222,10 @@ fn collect_watch_dirs(
                 continue;
             };
             if file_type.is_dir() && !file_type.is_symlink() {
-                stack.push(entry.path());
+                let path = entry.path();
+                if !ignored_dirs.contains(&path) {
+                    stack.push(path);
+                }
             }
         }
     }
@@ -295,11 +386,16 @@ struct Index {
 }
 
 impl Index {
-    fn new(root: &Path, cancel: &CancellationToken) -> anyhow::Result<Self> {
-        Self::new_with_limit(root, cancel, MAX_WATCHED_DIRS)
+    fn new(
+        programs: &ProgramTable,
+        root: &Path,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_limit(programs, root, cancel, MAX_WATCHED_DIRS)
     }
 
     fn new_with_limit(
+        programs: &ProgramTable,
         root: &Path,
         cancel: &CancellationToken,
         max_watched_dirs: usize,
@@ -327,17 +423,19 @@ impl Index {
             entries: Vec::new(),
             keys: String::new(),
         };
-        index.sync_watches(root, true, cancel)?;
+        index.sync_watches(programs, root, true, cancel)?;
         Ok(index)
     }
 
     fn sync_watches(
         &mut self,
+        programs: &ProgramTable,
         root: &Path,
         fail_on_permission_denied: bool,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
         let needed_dirs = collect_watch_dirs(
+            programs,
             root,
             self.max_watched_dirs,
             fail_on_permission_denied,
@@ -435,7 +533,7 @@ impl Index {
                 entries.insert(&path[..end], PathKind::Directory);
             }
         }
-        self.sync_watches(root, false, cancel)?;
+        self.sync_watches(programs, root, false, cancel)?;
         self.keys.clear();
         self.entries = entries
             .into_iter()
@@ -539,7 +637,9 @@ pub(super) async fn complete(
         let search = || -> anyhow::Result<_> {
             let root = &crate::workspace::reference_root(&workspace.path)?;
             let slot = indexes.acquire(workspace.id)?;
-            let mut guard = ensure_index(&slot, root, &cancel, Index::new)?;
+            let mut guard = ensure_index(&slot, root, &cancel, |root, cancel| {
+                Index::new(&programs, root, cancel)
+            })?;
             let index = guard
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("missing index"))?;
@@ -590,7 +690,7 @@ mod tests {
 
         let programs = ProgramTable::default();
         let cancel = CancellationToken::new();
-        let mut index = Index::new_with_limit(&root, &cancel, 16)?;
+        let mut index = Index::new_with_limit(&programs, &root, &cancel, 16)?;
         index.rebuild(&programs, &root, &cancel)?;
 
         assert!(index.watched_dirs.contains_key(&root));
@@ -600,7 +700,7 @@ mod tests {
         assert!(!index.watched_dirs.contains_key(&root.join("target")));
         assert!(!index.watched_dirs.contains_key(&root.join("node_modules")));
 
-        let Err(err) = Index::new_with_limit(&root, &cancel, 2) else {
+        let Err(err) = Index::new_with_limit(&programs, &root, &cancel, 2) else {
             anyhow::bail!("expected watch limit error");
         };
         assert!(err.to_string().contains("too many files"), "{err}");
@@ -611,9 +711,10 @@ mod tests {
     fn index_new_checks_cancellation() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dunce::canonicalize(dir.path())?;
+        let programs = ProgramTable::default();
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let Err(err) = Index::new(&root, &cancel) else {
+        let Err(err) = Index::new(&programs, &root, &cancel) else {
             anyhow::bail!("expected cancelled Index::new to fail");
         };
         assert!(err.to_string().contains("cancelled"), "{err}");
@@ -689,7 +790,10 @@ mod tests {
                 .is_none()
         );
 
-        let guard = ensure_index(&slot, &root, &cancel, Index::new)?;
+        let programs = ProgramTable::default();
+        let guard = ensure_index(&slot, &root, &cancel, |root, cancel| {
+            Index::new(&programs, root, cancel)
+        })?;
         assert!(guard.is_some());
         Ok(())
     }
@@ -705,21 +809,32 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(6)).await;
         tokio::task::yield_now().await;
-        {
+        let first_reaper = {
             let guard = completions
                 .current
                 .lock()
                 .map_err(|_| anyhow::anyhow!("poisoned"))?;
-            anyhow::ensure!(
-                guard
-                    .as_ref()
-                    .is_some_and(|lease| lease.workspace_id == "ws-1")
-            );
-        }
+            let lease = guard
+                .as_ref()
+                .filter(|lease| lease.workspace_id == "ws-1")
+                .ok_or_else(|| anyhow::anyhow!("missing ws-1 lease"))?;
+            lease
+                .idle_reap
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing idle reaper handle"))?
+        };
+        anyhow::ensure!(
+            !first_reaper.is_finished(),
+            "first reaper should still be pending before timeout"
+        );
 
         // Re-acquiring replaces the lease and aborts the previous reaper.
         let _slot2 = completions.acquire("ws-2".to_owned())?;
         tokio::task::yield_now().await;
+        anyhow::ensure!(
+            first_reaper.is_finished(),
+            "Lease::drop must abort the previous idle reaper"
+        );
         tokio::time::advance(Duration::from_secs(5)).await;
         tokio::task::yield_now().await;
         {
@@ -766,7 +881,7 @@ mod tests {
 
         let programs = ProgramTable::default();
         let cancel = CancellationToken::new();
-        let mut index = Index::new_with_limit(&root, &cancel, 16)?;
+        let mut index = Index::new_with_limit(&programs, &root, &cancel, 16)?;
         index.rebuild(&programs, &root, &cancel)?;
 
         assert!(index.watched_dirs.contains_key(&root.join("docs")));
@@ -792,6 +907,33 @@ mod tests {
                 .iter()
                 .any(|entry| entry.path == "docs/target/new-guide.md"),
             "expected docs/target/new-guide.md in completions, got {matches:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_gitignored_node_modules_with_many_subdirs_is_not_watched_and_does_not_fail()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        init_git(&root)?;
+        std::fs::write(root.join(".gitignore"), "node_modules/\n")?;
+        std::fs::create_dir_all(root.join("src"))?;
+        std::fs::write(root.join("src/lib.rs"), "")?;
+        let nm = root.join("packages/a/node_modules");
+        for i in 0..25 {
+            std::fs::create_dir_all(nm.join(format!("pkg-{i:02}")))?;
+        }
+
+        let programs = ProgramTable::default();
+        let cancel = CancellationToken::new();
+        let index = Index::new_with_limit(&programs, &root, &cancel, 16)?;
+
+        assert!(index.watched_dirs.contains_key(&root));
+        assert!(index.watched_dirs.contains_key(&root.join("src")));
+        assert!(
+            !index.watched_dirs.keys().any(|path| path.starts_with(&nm)),
+            "gitignored node_modules must not be watched"
         );
         Ok(())
     }

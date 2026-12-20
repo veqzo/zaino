@@ -10,10 +10,11 @@ use std::pin::Pin;
 use thiserror::Error;
 use tokio::sync::broadcast;
 use zaino_protocol::{
-    ConfigAdoptParams, ConfigAdoptResult, ConfigChangedNotification, ConfigImportFileParams,
-    ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
-    ConfigRegenerateParams, ConfigRegenerateResult, DaemonRestartResult, DaemonShutdownResult,
-    DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
+    CompletePathsDegradedNotification, ConfigAdoptParams, ConfigAdoptResult,
+    ConfigChangedNotification, ConfigImportFileParams, ConfigImportFileResult, ConfigListParams,
+    ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
+    ConfigRegenerateResult, DaemonRestartResult, DaemonShutdownResult, DaemonStatusResult,
+    DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
     EffectiveComputeResult, InitializeResult, PackagesAddParams, PackagesAddResult,
     PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
     PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
@@ -63,6 +64,8 @@ pub enum DaemonNotification {
     UsageChanged,
     /// A Session produced a live sequenced event (`session.event`).
     SessionEvent(SessionEventEnvelope),
+    /// A Workspace's file-completion watch entered degraded mode (`complete.paths.degraded`).
+    CompletePathsDegraded(CompletePathsDegradedNotification),
     /// The WebSocket transport closed; the Client must enter the offline state.
     ConnectionClosed {
         /// Reason for the close (never contains auth tokens).

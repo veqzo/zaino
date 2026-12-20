@@ -322,6 +322,22 @@ impl ZainoShell {
             .rounded(px(12.))
             .bg(colors::BG_POPOVER.to_hsla())
             .p(px(4.));
+        if is_path_menu
+            && self
+                .workspace_shell
+                .sessions
+                .is_completion_degraded(&session.workspace_id)
+        {
+            menu = menu.child(
+                div()
+                    .debug_selector(|| "completion-degraded-notice".into())
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_size(px(11.))
+                    .text_color(colors::TEXT_MUTED.to_hsla())
+                    .child("File watch degraded; results refresh every 2 s."),
+            );
+        }
         for (i, item) in draft.suggestions.iter().enumerate() {
             let id = session.id.clone();
             match item {

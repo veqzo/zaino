@@ -1454,3 +1454,58 @@ async fn session_view_and_permission_card_hide_notice_when_policy_rules_enforced
             .is_none()
     );
 }
+
+#[gpui::test]
+async fn composer_shows_degraded_completion_notice_and_clears_offline(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture
+        .client
+        .set_workspace_paths(vec!["src/lib.rs".into()]);
+    fixture.open_session();
+    fixture.click("session-composer");
+    fixture.view.simulate_input("read @lib");
+    fixture.wait("completion-src/lib.rs");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("completion-degraded-notice")
+            .is_none()
+    );
+
+    let workspace_id = fixture
+        .client
+        .session_get(zaino_protocol::SessionGetParams {
+            session_id: fixture.session_id.clone(),
+        })
+        .await
+        .unwrap()
+        .session
+        .workspace_id;
+    fixture.client.emit_notification(
+        crate::daemon_client::DaemonNotification::CompletePathsDegraded(
+            zaino_protocol::CompletePathsDegradedNotification { workspace_id },
+        ),
+    );
+    fixture.wait("completion-degraded-notice");
+
+    fixture
+        .client
+        .emit_notification(crate::daemon_client::DaemonNotification::ConnectionClosed {
+            reason: "offline".into(),
+        });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        if fixture
+            .view
+            .debug_bounds("completion-degraded-notice")
+            .is_none()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "degraded notice still visible");
+        fixture
+            .runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+}

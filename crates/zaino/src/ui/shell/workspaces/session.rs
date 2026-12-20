@@ -75,8 +75,19 @@ pub(super) struct Sessions {
     answering: HashSet<(String, String)>,
     drafts: HashMap<String, composer::Draft>,
     completion_workspace: Option<String>,
+    degraded_completion_workspaces: HashSet<String>,
     island: island::Island,
     archiving: HashSet<String>,
+}
+
+impl Sessions {
+    pub(in crate::ui::shell) fn mark_completion_degraded(&mut self, workspace_id: String) {
+        self.degraded_completion_workspaces.insert(workspace_id);
+    }
+
+    pub(super) fn is_completion_degraded(&self, workspace_id: &str) -> bool {
+        self.degraded_completion_workspaces.contains(workspace_id)
+    }
 }
 
 pub(super) fn harness_display_name(harness: &str) -> &str {
@@ -230,8 +241,18 @@ impl ZainoShell {
         }
     }
 
+    pub(in crate::ui::shell) fn mark_completion_degraded(&mut self, workspace_id: String) {
+        self.workspace_shell
+            .sessions
+            .mark_completion_degraded(workspace_id);
+    }
+
     pub(in crate::ui::shell) fn reset_session_streams(&mut self) {
         self.workspace_shell.sessions.completion_workspace = None;
+        self.workspace_shell
+            .sessions
+            .degraded_completion_workspaces
+            .clear();
         for draft in self.workspace_shell.sessions.drafts.values_mut() {
             draft.stop_completion();
         }
@@ -259,6 +280,9 @@ impl ZainoShell {
             && let Some(workspace_id) = sessions.completion_workspace.take()
             && let Some(client) = self.client.clone()
         {
+            sessions
+                .degraded_completion_workspaces
+                .remove(&workspace_id);
             self.tokio_rt.spawn(async move {
                 let params = zaino_protocol::CompletePathsParams {
                     workspace_id,

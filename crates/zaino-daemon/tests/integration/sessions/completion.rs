@@ -483,12 +483,16 @@ async fn completion_rewatches_deleted_and_recreated_directory() -> anyhow::Resul
 // macOS FSEvents watches the root stream without opening subdirectories.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn completion_fails_on_unreadable_directory_and_recovers_when_readable() -> anyhow::Result<()>
-{
+async fn completion_degrades_on_unreadable_directory_notifies_and_refreshes_after_ttl()
+-> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let (harness, mut ws, mut params) = repository(0).await?;
     let root = harness.tmp.path().join("repo");
+    let workspace_id = params["workspace_id"]
+        .as_str()
+        .context("missing workspace_id")?
+        .to_owned();
     let locked = root.join("locked");
     let later = root.join("zzz_later");
     std::fs::create_dir(&locked)?;
@@ -502,43 +506,99 @@ async fn completion_fails_on_unreadable_directory_and_recovers_when_readable() -
     }
 
     params["query"] = json!("");
-    let failed = send_rpc(&mut ws, 3, "complete.paths", Some(params.clone())).await;
-    let restore = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
-    let failed = failed?;
-    restore?;
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "complete.paths",
+        "params": params,
+    });
+    ws.send(Message::Text(request.to_string().into())).await?;
 
-    let msg = failed["error"]["message"]
-        .as_str()
-        .context("expected error message for unreadable directory")?;
-    assert!(msg.contains("unreadable directory"), "{failed}");
-    assert!(msg.contains("locked"), "{failed}");
-    assert!(
-        !msg.contains(&root.display().to_string()),
-        "error must not leak absolute path: {failed}"
-    );
-    assert!(
-        !msg.contains("os error"),
-        "error must not leak raw OS text: {failed}"
-    );
-    assert!(failed["result"].is_null(), "{failed}");
+    let mut reply = None;
+    let mut degraded_notif = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while reply.is_none() || degraded_notif.is_none() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            drop(std::fs::set_permissions(
+                &locked,
+                std::fs::Permissions::from_mode(0o755),
+            ));
+            anyhow::bail!(
+                "timed out waiting for degraded reply/notification: reply={reply:?} notif={degraded_notif:?}"
+            );
+        }
+        let msg = tokio::time::timeout(remaining, ws.next())
+            .await?
+            .context("ws stream closed")??;
+        if let Message::Text(text) = msg {
+            let val: Value = serde_json::from_str(&text)?;
+            if val.get("id").and_then(Value::as_i64) == Some(3) {
+                reply = Some(val);
+            } else if val.get("method").and_then(Value::as_str)
+                == Some(zaino_protocol::NOTIFY_COMPLETE_PATHS_DEGRADED)
+            {
+                degraded_notif = Some(val);
+            }
+        }
+    }
 
-    // Now that the directory is readable again, the next request must retry
-    // Index::new, succeed, and watch `zzz_later` for new files.
-    let recovered = send_rpc(&mut ws, 4, "complete.paths", Some(params.clone())).await?;
-    assert!(recovered["error"].is_null(), "{recovered}");
+    let reply = reply.context("missing reply")?;
+    let degraded_notif = degraded_notif.context("missing degraded notification")?;
+    assert!(reply["error"].is_null(), "{reply}");
+    assert!(
+        reply["result"].get("degraded").is_none(),
+        "CompletePathsResult must not include a degraded wire flag: {reply}"
+    );
+    let paths = reply["result"]["paths"]
+        .as_array()
+        .context("missing paths")?;
+    assert!(
+        paths.iter().any(|p| p["path"] == "zzz_later/initial.rs"),
+        "readable directory must still complete: {reply}"
+    );
+    assert_eq!(
+        degraded_notif["params"]["workspace_id"],
+        json!(workspace_id),
+        "{degraded_notif}"
+    );
+
+    // A file written into a readable watched directory appears normally.
     std::fs::write(later.join("added.rs"), "")?;
-
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let reply = send_rpc(&mut ws, 5, "complete.paths", Some(params.clone())).await?;
+        let reply = send_rpc(&mut ws, 4, "complete.paths", Some(params.clone())).await?;
         let paths = reply["result"]["paths"]
             .as_array()
             .context("missing paths")?;
         if paths.iter().any(|p| p["path"] == "zzz_later/added.rs") {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "{reply}");
+        if std::time::Instant::now() >= deadline {
+            drop(std::fs::set_permissions(
+                &locked,
+                std::fs::Permissions::from_mode(0o755),
+            ));
+            anyhow::bail!("timed out waiting for zzz_later/added.rs: {reply}");
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Restore permissions so a file created inside the previously unwatched
+    // directory is picked up by the degraded TTL rebuild.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::write(locked.join("recovered.rs"), "")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = send_rpc(&mut ws, 5, "complete.paths", Some(params.clone())).await?;
+        let paths = reply["result"]["paths"]
+            .as_array()
+            .context("missing paths")?;
+        if paths.iter().any(|p| p["path"] == "locked/recovered.rs") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{reply}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Ok(())
 }

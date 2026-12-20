@@ -385,6 +385,11 @@ impl ZainoShell {
                                     .settings_page
                                     .update(cx, |page, _cx| page.apply_sync_status(status));
                             }
+                            if let DaemonNotification::CompletePathsDegraded(degraded) =
+                                &notification
+                            {
+                                shell.mark_completion_degraded(degraded.workspace_id.clone());
+                            }
                             shell.refresh_sync_state(cx);
                             if was_connected && shell.connection.is_offline() {
                                 shell.client = None;

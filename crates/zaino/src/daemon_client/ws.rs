@@ -19,34 +19,35 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_KEY};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use zaino_protocol::{
-    ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigChangedNotification,
-    ConfigImportFileParams, ConfigImportFileResult, ConfigListParams, ConfigListResult,
-    ConfigReadParams, ConfigReadResult, ConfigRegenerateParams, ConfigRegenerateResult, DaemonAuth,
-    DaemonRestartResult, DaemonShutdownResult, DaemonStatusResult, DirectoriesSuggestParams,
-    DirectoriesSuggestResult, EffectiveComputeParams, EffectiveComputeResult, InitializeParams,
-    InitializeResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    MAX_FRAME_SIZE_BYTES, METHOD_CONFIG_ADOPT, METHOD_CONFIG_ADOPT_INTO_SOURCE,
-    METHOD_CONFIG_IMPORT_FILE, METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE,
-    METHOD_DAEMON_RESTART, METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS,
-    METHOD_DIRECTORIES_SUGGEST, METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
+    ClientCapabilities, CompletePathsDegradedNotification, ConfigAdoptParams, ConfigAdoptResult,
+    ConfigChangedNotification, ConfigImportFileParams, ConfigImportFileResult, ConfigListParams,
+    ConfigListResult, ConfigReadParams, ConfigReadResult, ConfigRegenerateParams,
+    ConfigRegenerateResult, DaemonAuth, DaemonRestartResult, DaemonShutdownResult,
+    DaemonStatusResult, DirectoriesSuggestParams, DirectoriesSuggestResult, EffectiveComputeParams,
+    EffectiveComputeResult, InitializeParams, InitializeResult, JSONRPC_VERSION,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_FRAME_SIZE_BYTES,
+    METHOD_CONFIG_ADOPT, METHOD_CONFIG_ADOPT_INTO_SOURCE, METHOD_CONFIG_IMPORT_FILE,
+    METHOD_CONFIG_LIST, METHOD_CONFIG_READ, METHOD_CONFIG_REGENERATE, METHOD_DAEMON_RESTART,
+    METHOD_DAEMON_SHUTDOWN, METHOD_DAEMON_STATUS, METHOD_DIRECTORIES_SUGGEST,
+    METHOD_EFFECTIVE_COMPUTE, METHOD_INITIALIZE, METHOD_PACKAGES_ADD,
     METHOD_PACKAGES_CHECK_UPDATES, METHOD_PACKAGES_DISCOVER, METHOD_PACKAGES_LIST,
     METHOD_PACKAGES_REMOVE, METHOD_PACKAGES_UPDATE, METHOD_SESSION_ARCHIVE, METHOD_SESSION_CANCEL,
     METHOD_SESSION_CREATE, METHOD_SESSION_GET, METHOD_SESSION_LIST, METHOD_SESSION_PERMISSION,
     METHOD_SESSION_PROMPT, METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL,
     METHOD_SESSION_SUBSCRIBE, METHOD_SETTINGS_GET, METHOD_SETTINGS_UPDATE, METHOD_SYNC_RUN,
-    METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST, NOTIFY_CONFIG_CHANGED,
-    NOTIFY_PACKAGES_CHANGED, NOTIFY_SESSION_EVENT, NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams,
-    PackagesAddResult, PackagesChangedNotification, PackagesCheckUpdatesResult,
-    PackagesDiscoverParams, PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams,
-    PackagesRemoveResult, PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, RequestId,
-    SessionArchiveParams, SessionArchiveResult, SessionCancelParams, SessionCancelResult,
-    SessionCreateParams, SessionCreateResult, SessionEventEnvelope, SessionGetParams,
-    SessionGetResult, SessionListParams, SessionListResult, SessionPermissionParams,
-    SessionPermissionResult, SessionPromptParams, SessionPromptResult, SessionSetModeParams,
-    SessionSetModeResult, SessionSetModelParams, SessionSetModelResult, SessionSubscribeParams,
-    SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams, SyncRunResult,
-    SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult,
-    WorkspaceListResult,
+    METHOD_SYNC_STATUS, METHOD_WORKSPACE_ADD, METHOD_WORKSPACE_LIST,
+    NOTIFY_COMPLETE_PATHS_DEGRADED, NOTIFY_CONFIG_CHANGED, NOTIFY_PACKAGES_CHANGED,
+    NOTIFY_SESSION_EVENT, NOTIFY_SYNC_STATUS_CHANGED, PackagesAddParams, PackagesAddResult,
+    PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
+    PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
+    PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, RequestId, SessionArchiveParams,
+    SessionArchiveResult, SessionCancelParams, SessionCancelResult, SessionCreateParams,
+    SessionCreateResult, SessionEventEnvelope, SessionGetParams, SessionGetResult,
+    SessionListParams, SessionListResult, SessionPermissionParams, SessionPermissionResult,
+    SessionPromptParams, SessionPromptResult, SessionSetModeParams, SessionSetModeResult,
+    SessionSetModelParams, SessionSetModelResult, SessionSubscribeParams, SessionSubscribeResult,
+    SettingsGetResult, SettingsUpdateParams, SyncRunResult, SyncStatusChangedNotification,
+    SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult, WorkspaceListResult,
 };
 
 use zaino_protocol::{
@@ -841,6 +842,15 @@ fn parse_notification(notif: JsonRpcNotification) -> Option<DaemonNotification> 
                 None
             }
         },
+        NOTIFY_COMPLETE_PATHS_DEGRADED => {
+            match serde_json::from_value::<CompletePathsDegradedNotification>(params) {
+                Ok(notification) => Some(DaemonNotification::CompletePathsDegraded(notification)),
+                Err(err) => {
+                    tracing::warn!(method = %notif.method, error = %err, "failed to parse Daemon notification");
+                    None
+                }
+            }
+        }
         other => {
             tracing::debug!(method = other, "ignoring unknown Daemon notification");
             None

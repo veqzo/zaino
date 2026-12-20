@@ -2,6 +2,15 @@ use serde::{Deserialize, Serialize};
 
 /// Search a registered Workspace for composer suggestions.
 pub const METHOD_COMPLETE_PATHS: &str = "complete.paths";
+/// Completion watch switched to degraded mode (partial watch or watch limit).
+pub const NOTIFY_COMPLETE_PATHS_DEGRADED: &str = "complete.paths.degraded";
+
+/// Payload for [`NOTIFY_COMPLETE_PATHS_DEGRADED`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletePathsDegradedNotification {
+    /// Registered Workspace ID whose completion index is degraded.
+    pub workspace_id: String,
+}
 
 /// Only the fragment after the at sign leaves the Client.
 #[derive(Debug, Serialize, Deserialize)]

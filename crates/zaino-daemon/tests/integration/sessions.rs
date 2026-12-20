@@ -1857,6 +1857,7 @@ async fn session_switches_only_when_harness_advertises_choices() -> anyhow::Resu
 #[path = "worktrees.rs"]
 mod worktrees;
 
+#[cfg(target_os = "linux")]
 fn recorded_session_dir(home: &Path) -> anyhow::Result<std::path::PathBuf> {
     let launch: Value =
         serde_json::from_slice(&std::fs::read(home.join("repo/launch-record.json"))?)?;
@@ -1864,6 +1865,7 @@ fn recorded_session_dir(home: &Path) -> anyhow::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(dir))
 }
 
+#[cfg(target_os = "linux")]
 async fn wait_until(mut done: impl FnMut() -> bool) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while !done() {

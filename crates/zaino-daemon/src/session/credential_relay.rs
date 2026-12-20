@@ -41,6 +41,7 @@ struct FileIdentity {
 
 /// Result of one repair pass over a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), expect(dead_code, reason = "links are Unix-only"))]
 pub(super) enum Repair {
     /// The link still points at the shared login.
     Intact,
@@ -53,6 +54,7 @@ pub(super) enum Repair {
 }
 
 /// One credential link and the shared file identity it was last aligned with.
+#[cfg_attr(not(unix), expect(dead_code, reason = "links are Unix-only"))]
 pub(super) struct RelayedLink {
     root: PathBuf,
     link: CredentialLink,
@@ -164,7 +166,7 @@ fn install_link(mut relayed: RelayedLink) -> anyhow::Result<RelayedLink> {
 
 #[cfg(not(unix))]
 fn install_link(relayed: RelayedLink) -> anyhow::Result<RelayedLink> {
-    let _ = relayed;
+    drop(relayed);
     anyhow::bail!("native credential links are unsupported on this platform")
 }
 
@@ -360,7 +362,9 @@ mod imp {
     use super::{RelayedLink, Repair};
 
     pub(super) fn ensure_real_dirs(_: &Path, _: &Path, _: bool) -> std::io::Result<()> {
-        Ok(())
+        Err(std::io::Error::other(
+            "native credential links are unsupported on this platform",
+        ))
     }
 
     pub(super) fn repair(_: &mut RelayedLink) -> std::io::Result<Repair> {

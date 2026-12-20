@@ -3,6 +3,7 @@
 pub(crate) mod acp;
 pub(crate) mod adapter;
 mod config;
+mod credential_relay;
 pub(crate) mod store;
 
 use std::collections::{BTreeMap, HashMap};
@@ -27,6 +28,7 @@ use crate::workspace::{WorkspaceError, WorkspaceManager};
 use acp::{AcpClient, AcpError, AcpIncoming, SelectionKind, SelectionUpdate};
 use adapter::{HarnessRegistry, SessionHarnessAdapter};
 use config::PreparedLaunch;
+use credential_relay::{CredentialRelay, RELAY_INTERVAL};
 use store::{PersistedSessionMeta, SessionDiskStore};
 
 /// Errors produced by Session lifecycle operations.
@@ -122,6 +124,8 @@ struct SessionRecord {
     events: Vec<SessionEventEnvelope>,
     pending_permissions: HashMap<String, PendingPermission>,
     acp: Option<Arc<AcpClient>>,
+    /// Relays shared login links while `acp` runs.
+    relay: Option<CredentialRelay>,
     config_options: HashMap<SelectionKind, String>,
     archiving: bool,
     store: SessionDiskStore,
@@ -259,6 +263,14 @@ impl SessionManager {
                 max_seq_num = max_seq_num.max(num);
             }
             let id = meta.dto.id.clone();
+            if !meta.dto.archived
+                && let Some(harness) = zaino_harness::Harness::from_id(&meta.dto.harness)
+                && let Err(error) = store
+                    .config_dir(&id)
+                    .and_then(|root| config::sweep_credential_links(&paths, harness, &root))
+            {
+                tracing::warn!(%error, session_id = %id, "failed to align Session login links");
+            }
             let entry = Arc::new(SessionEntry {
                 calls: Arc::new(tokio::sync::Semaphore::new(MAX_CALLS)),
                 cancel: tokio_util::sync::CancellationToken::new(),
@@ -277,6 +289,7 @@ impl SessionManager {
                     events,
                     pending_permissions: HashMap::new(),
                     acp: None,
+                    relay: None,
                     config_options: HashMap::new(),
                     archiving: false,
                     store: store.clone(),
@@ -440,6 +453,9 @@ impl SessionManager {
         let mut launch = self
             .prepare_launch(Arc::clone(&adapter), &cwd, &session_id, params.role, None)
             .await?;
+        // Start before the process: a refresh can happen during the handshake.
+        let relay =
+            CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_INTERVAL);
         let (acp, in_rx) = AcpClient::spawn(
             &launch.spec,
             &cwd,
@@ -501,6 +517,7 @@ impl SessionManager {
             events: Vec::new(),
             pending_permissions: HashMap::new(),
             acp: Some(Arc::clone(&acp)),
+            relay,
             config_options: HashMap::new(),
             archiving: false,
             store: self.store.clone(),
@@ -801,6 +818,8 @@ impl SessionManager {
         let mut launch = self
             .prepare_launch(adapter, &cwd, session_id, role, Some(enabled))
             .await?;
+        let relay =
+            CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_INTERVAL);
         let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take(), harness)?;
         let acp = Arc::new(acp);
 
@@ -845,6 +864,7 @@ impl SessionManager {
             let mut guard = entry.record.lock().await;
             guard.authorization = launch.authorization.take();
             guard.acp = Some(Arc::clone(&acp));
+            guard.relay = relay;
             guard.supports_load_session = true;
             guard.archiving = false;
             guard.dto.error = None;
@@ -1062,11 +1082,15 @@ impl SessionManager {
             guard.dto.archived = true;
             guard.pending_permissions.clear();
             clear_live_selections(&mut guard, &self.notifications);
-            guard.acp.take()
+            (guard.acp.take(), guard.relay.take())
         };
 
-        if let Some(acp) = acp_to_kill {
+        if let Some(acp) = acp_to_kill.0 {
             acp.kill_and_reap().await;
+        }
+        // Finish relaying before the config directory is removed.
+        if let Some(relay) = acp_to_kill.1 {
+            relay.stop().await;
         }
 
         let paths = self.paths.clone();
@@ -1130,13 +1154,16 @@ impl SessionManager {
             self.sessions.read().await.values().cloned().collect();
         for entry in entries {
             let _lifecycle = entry.lifecycle.lock().await;
-            let acp = {
+            let (acp, relay) = {
                 let mut guard = entry.record.lock().await;
                 guard.archiving = true;
-                guard.acp.take()
+                (guard.acp.take(), guard.relay.take())
             };
             if let Some(acp) = acp {
                 acp.kill_and_reap().await;
+            }
+            if let Some(relay) = relay {
+                relay.stop().await;
             }
         }
     }
@@ -1371,6 +1398,7 @@ impl SessionManager {
                             break;
                         }
                         guard.acp = None;
+                        let relay = guard.relay.take();
                         guard.pending_permissions.clear();
                         clear_live_selections(&mut guard, &manager.notifications);
                         let exit_detail = match status {
@@ -1384,6 +1412,10 @@ impl SessionManager {
                             Some("agent_exited".to_owned()),
                             Some(exit_detail),
                         );
+                        drop(guard);
+                        if let Some(relay) = relay {
+                            relay.stop().await;
+                        }
                         // Closed can resolve before this pump clears the busy state.
                         manager.result_ready.notify_one();
                         break;

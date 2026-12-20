@@ -1856,3 +1856,79 @@ async fn session_switches_only_when_harness_advertises_choices() -> anyhow::Resu
 }
 #[path = "worktrees.rs"]
 mod worktrees;
+
+fn recorded_session_dir(home: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let launch: Value =
+        serde_json::from_slice(&std::fs::read(home.join("repo/launch-record.json"))?)?;
+    let dir = launch["argv"][5].as_str().context("Session config dir")?;
+    Ok(std::path::PathBuf::from(dir))
+}
+
+async fn wait_until(mut done: impl FnMut() -> bool) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "condition not reached"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// #172: the native CLI replaces the linked login file when it saves a refresh.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn agy_session_relays_a_replaced_login_and_restores_its_link() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path().to_owned();
+    let token = agy_test_login(&home)?;
+    let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+    let first = created["result"]["session"]["id"].clone();
+    let first_dir = recorded_session_dir(&home)?;
+    let created = send_rpc(&mut ws, 4, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created["error"].is_null(), "create failed: {created}");
+    let second_dir = recorded_session_dir(&home)?;
+    let link = |dir: &Path| dir.join("antigravity-cli/antigravity-oauth-token");
+    let is_link = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+            && std::fs::read_link(path).is_ok_and(|target| target == token)
+    };
+
+    let prompt = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": first, "text": "replace_login"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "prompt failed: {prompt}");
+    wait_until(|| {
+        std::fs::read(&token).is_ok_and(|bytes| bytes == br#"{"token":"synthetic-refreshed"}"#)
+            && is_link(&link(&first_dir))
+    })
+    .await?;
+    assert!(is_link(&link(&second_dir)));
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&token)?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // A crash can leave a private copy in an idle Session. Startup drops it.
+    drop(ws);
+    let tmp = harness.tmp;
+    harness.handle.shutdown().await;
+    std::fs::remove_file(link(&second_dir))?;
+    std::fs::write(link(&second_dir), br#"{"token":"synthetic-stale"}"#)?;
+    let harness = SessionTestHarness::start_in(tmp, false).await?;
+    assert!(is_link(&link(&second_dir)));
+    assert_eq!(
+        std::fs::read(&token)?,
+        br#"{"token":"synthetic-refreshed"}"#
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}

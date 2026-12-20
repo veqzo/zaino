@@ -68,6 +68,10 @@ agy uses its existing native login when a Client requests
 `usage.refresh`. The Daemon sends that request through the external-program
 table and does not schedule agy reads.
 
+## Shared Harness logins
+
+A Session config dir shares the main Harness login and never owns a copy (ADR 0003). When an adapter plans a credential link, the Daemon installs a symlink to the main login file and runs a credential relay while the Session process runs (`session/credential_relay.rs`). If the Harness replaces the link with a private file on refresh, the relay publishes it to the main file only when the main file is unchanged since the link was aligned, then restores the link. A changed main file, an invalid copy or an unknown baseline after restart drops the copy. The relay stops with one final pass on process exit, archive and shutdown. Daemon start aligns the links of idle Sessions. The adapter supplies only the link paths and a format check, so the Daemon names no Harness. Today only agy on Linux plans a link; Windows and macOS share the OS keyring.
+
 ## Managed Workspaces
 
 The Daemon registers Workspaces in its data directory in `workspaces.json`.

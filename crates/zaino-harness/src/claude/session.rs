@@ -21,6 +21,7 @@ pub(super) const CONFIG_SLOT: SessionConfigSlot = SessionConfigSlot {
     login_var: Some(LOGIN_VAR),
     launch: |root| Ok(launch_session(root)),
     plan: plan_session,
+    credential_links: |_, _| Vec::new(),
 };
 
 fn plan_session(
@@ -106,7 +107,6 @@ fn plan_session(
             .map(|(path, contents)| SessionConfigFile { path, contents })
             .collect(),
         hook_scripts: plan.hook_scripts,
-        credential_links: Vec::new(),
         applied_policies: plan.applied_policies,
         policy_rules_unenforced: false,
     })

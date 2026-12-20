@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use zaino_harness::Harness;
 
 #[test]
@@ -91,4 +93,33 @@ fn agy_usage_labels_describe_the_consumed_share() -> Result<(), &'static str> {
         ]
     );
     Ok(())
+}
+
+#[test]
+fn agy_links_the_linux_file_login_and_accepts_only_json_objects() {
+    let home = Path::new("/home/user");
+    let root = Path::new("/data/sessions/sess-1/config");
+    let links = Harness::Agy.session_credential_links(home, root);
+    assert!(
+        Harness::Claude
+            .session_credential_links(home, root)
+            .is_empty()
+    );
+    if !cfg!(target_os = "linux") {
+        assert!(links.is_empty());
+        return;
+    }
+    assert_eq!(links.len(), 1, "{links:?}");
+    let link = links.first().expect("one link");
+    assert_eq!(
+        link.source,
+        home.join(".gemini/antigravity-cli/antigravity-oauth-token")
+    );
+    assert_eq!(
+        link.destination,
+        root.join("antigravity-cli/antigravity-oauth-token")
+    );
+    assert!((link.accepts)(br#"{"token":"synthetic"}"#));
+    assert!(!(link.accepts)(b"synthetic fixture"));
+    assert!(!(link.accepts)(b"[]"));
 }

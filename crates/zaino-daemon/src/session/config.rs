@@ -17,6 +17,7 @@ use crate::paths::{
 };
 
 use super::adapter::SessionHarnessAdapter;
+use super::credential_relay::{self, RelayedLink, Repair};
 
 pub(super) struct PreparedLaunch {
     pub(super) authorization: Option<String>,
@@ -27,6 +28,8 @@ pub(super) struct PreparedLaunch {
     pub(super) applied_policies: Option<Vec<String>>,
     pub(super) policy_rules_unenforced: Option<bool>,
     pub(super) secrets: Option<SecretMap>,
+    /// Shared login links to relay while the Session process runs.
+    pub(super) credential_links: Vec<RelayedLink>,
     new_dir: Option<NewConfigDir>,
 }
 
@@ -69,6 +72,7 @@ pub(super) fn prepare(
         applied_policies: None,
         policy_rules_unenforced: None,
         secrets: None,
+        credential_links: Vec::new(),
         new_dir: None,
     };
     let root = existing_config_dir(paths, root, resume)?;
@@ -158,8 +162,10 @@ pub(super) fn prepare(
             launch.policy_rules_unenforced = Some(files.policy_rules_unenforced);
             create_config_dir(root)?;
             launch.new_dir = Some(NewConfigDir(Some(root.to_owned())));
-            for link in files.credential_links {
-                install_link(root, &link)?;
+            for link in harness.session_credential_links(paths.home_dir(), root) {
+                launch
+                    .credential_links
+                    .push(RelayedLink::install(root, link)?);
             }
             if let Some(scripts) = files.hook_scripts {
                 for (path, contents) in scripts.into_approved_files() {
@@ -185,6 +191,15 @@ pub(super) fn prepare(
                     .with_context(|| {
                         format!("failed to write Session file `{}`", file.path.display())
                     })?;
+            }
+        }
+        if config_exists {
+            for link in harness.session_credential_links(paths.home_dir(), root) {
+                let (link, repair) = RelayedLink::resume(root, link)?;
+                if repair == Repair::Discarded {
+                    tracing::info!("dropped Session login copy left by a stopped Session");
+                }
+                launch.credential_links.push(link);
             }
         }
         if enabled {
@@ -261,6 +276,22 @@ fn configure_server(
     Ok(Some(auth))
 }
 
+/// Aligns the login links of an idle Session directory at Daemon start.
+pub(super) fn sweep_credential_links(
+    paths: &DaemonPaths,
+    harness: zaino_harness::Harness,
+    root: &Path,
+) -> std::io::Result<()> {
+    let root = existing_config_dir(paths, root, true)?;
+    if std::fs::symlink_metadata(root.as_ref()).is_ok_and(|meta| meta.is_dir()) {
+        credential_relay::sweep(
+            root.as_ref(),
+            harness.session_credential_links(paths.home_dir(), root.as_ref()),
+        );
+    }
+    Ok(())
+}
+
 // Sessions created before the shared layout keep their original native data directory.
 fn existing_config_dir<'a>(
     paths: &DaemonPaths,
@@ -300,35 +331,6 @@ pub(super) fn validate_login_file(source: &Path) -> anyhow::Result<()> {
         source.display()
     );
     Ok(())
-}
-
-fn install_link(root: &Path, link: &zaino_harness::CredentialLink) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-
-        let source = &link.source;
-        validate_login_file(source)?;
-        let relative = link.destination.strip_prefix(root)?;
-        ensure!(
-            relative
-                .components()
-                .all(|part| matches!(part, Component::Normal(_))),
-            "invalid Session credential link path"
-        );
-        create_private_dir_all(
-            link.destination
-                .parent()
-                .context("missing credential link parent")?,
-        )?;
-        symlink(std::path::absolute(source)?, &link.destination)?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (root, link);
-        anyhow::bail!("native credential links are unsupported on this platform")
-    }
 }
 
 fn validate_location(paths: &DaemonPaths, root: &Path) -> anyhow::Result<()> {

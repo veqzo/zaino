@@ -208,6 +208,7 @@ async fn refused(server: &Value, name: &str, arguments: Value) -> anyhow::Result
 
 async fn approve(ws: &mut WsClient, kind: &str) -> anyhow::Result<()> {
     let list = send_rpc(ws, 20, "config.approve", Some(json!({"ids":[]}))).await?;
+    assert!(list["error"].is_null(), "{list}");
     let item = &list["result"]["pending_approvals"][0];
     assert!(
         item["store_path"]
@@ -1166,6 +1167,7 @@ async fn archiving_worktree_removes_pending_script_approvals() -> anyhow::Result
     assert!(err.contains("Approve"), "{err}");
 
     let pending = send_rpc(&mut ws, 32, "config.approve", Some(json!({"ids": []}))).await?;
+    assert!(pending["error"].is_null(), "{pending}");
     let entries = pending["result"]["pending_approvals"]
         .as_array()
         .context("pending_approvals")?;
@@ -1199,6 +1201,7 @@ async fn archiving_worktree_removes_pending_script_approvals() -> anyhow::Result
     assert!(archived["error"].is_null(), "{archived}");
 
     let after = send_rpc(&mut ws, 35, "config.approve", Some(json!({"ids": []}))).await?;
+    assert!(after["error"].is_null(), "{after}");
     let after_entries = after["result"]["pending_approvals"]
         .as_array()
         .context("pending_approvals after archive")?;

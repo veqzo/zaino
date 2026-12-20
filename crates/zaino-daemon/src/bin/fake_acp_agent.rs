@@ -45,6 +45,24 @@ fn record_launch() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Saves a synthetic refreshed login like the native CLI does: it writes a new
+/// file and renames it over the path, which replaces a symlink at that path.
+fn replace_login() -> std::io::Result<()> {
+    let dir = std::env::args_os()
+        .skip_while(|arg| arg != "--gemini-dir")
+        .nth(1)
+        .ok_or_else(|| std::io::Error::other("missing --gemini-dir"))?;
+    let path = PathBuf::from(dir).join("antigravity-cli/antigravity-oauth-token");
+    let temp = path.with_file_name(".login-save.tmp");
+    std::fs::write(&temp, br#"{"token":"synthetic-refreshed"}"#)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(temp, path)
+}
+
 fn send_json(stdout: &mut impl std::io::Write, value: &Value) -> std::io::Result<()> {
     let line = serde_json::to_string(value).map_err(std::io::Error::other)?;
     writeln!(stdout, "{line}")?;
@@ -377,6 +395,11 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
 
                 let stop_reason = match scenario.as_str() {
+                    _ if prompt_text == "replace_login" => {
+                        replace_login()?;
+                        send_update(&mut stdout, &session_id, "login replaced")?;
+                        "end_turn"
+                    }
                     "crash" => {
                         send_update(&mut stdout, &session_id, "about to crash")?;
                         return Ok(ExitCode::from(42));

@@ -2,14 +2,13 @@ use super::*;
 use crate::model::effective::{bar_category, category_color, category_totals, token_label};
 use crate::ui::{segmented::segment_fractions, views::effective_config::EffectiveConfigView};
 use zaino_protocol::{
-    ConfigCategoryKind as Category, ConfigListParams, EffectiveComputeParams,
-    EffectiveComputeResult, LoadTimingKind,
+    ConfigCategoryKind as Category, EffectiveComputeParams, EffectiveComputeResult, LoadTimingKind,
 };
 
 #[derive(Default)]
 pub(super) struct Preview {
     params: Option<EffectiveComputeParams>,
-    result: Option<Result<(EffectiveComputeResult, usize), String>>,
+    result: Option<Result<EffectiveComputeResult, String>>,
     expanded: bool,
     task: Option<gpui::Task<()>>,
 }
@@ -45,15 +44,9 @@ impl ZainoShell {
         let pack = &mut self.workspace_shell.new_session.pack;
         pack.params = Some(params.clone());
         pack.result = None;
-        let request = self.tokio_rt.spawn(async move {
-            let result = client.effective_compute(params).await?;
-            let skills = client
-                .config_list(ConfigListParams {
-                    category: Some(Category::Skills),
-                })
-                .await?;
-            Ok::<_, crate::daemon_client::DaemonClientError>((result, skills.entries.len()))
-        });
+        let request = self
+            .tokio_rt
+            .spawn(async move { client.effective_compute(params).await });
         // Replacing the GPUI task drops the previous receiver before it can publish stale rows.
         pack.task = Some(cx.spawn(async move |this, cx| {
             let result = request
@@ -75,7 +68,7 @@ impl ZainoShell {
             .gap(px(7.))
             .text_size(px(12.))
             .text_color(colors::TEXT_2.to_hsla());
-        let (config, total) = match &pack.result {
+        let config = match &pack.result {
             None if pack.params.is_none() => return panel,
             None => return panel.child("Computing Effective config…"),
             Some(Err(message)) => return panel.child(message.clone()),
@@ -88,6 +81,11 @@ impl ZainoShell {
                 .filter(|r| r.timing == LoadTimingKind::AtStart)
         };
         let count = |kind| start().filter(|r| r.category == kind).count();
+        let total = config
+            .rows
+            .iter()
+            .filter(|r| r.category == Category::Skills)
+            .count();
         let summary = format!(
             "Loads {} of {total} skills, {} rules, {} MCP · ≈{} tok",
             count(Category::Skills),

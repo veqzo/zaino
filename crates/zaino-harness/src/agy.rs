@@ -623,6 +623,27 @@ fn session_login_file(home: &Path) -> Option<PathBuf> {
 
 const SESSION_LOGIN_FILE: &str = "antigravity-cli/antigravity-oauth-token";
 
+/// Linux uses a file login. Windows and macOS use the native keyring, which all
+/// Session dirs share, so they need no link.
+///
+/// agy 1.6.1 saves a refreshed login by replacing the file path, not by writing
+/// through it (#172). The Daemon relays that private copy back to the shared file.
+fn session_credential_links(home: &Path, dir: &Path) -> Vec<crate::CredentialLink> {
+    session_login_file(home)
+        .map(|source| crate::CredentialLink {
+            source,
+            destination: dir.join(SESSION_LOGIN_FILE),
+            accepts: is_login_document,
+        })
+        .into_iter()
+        .collect()
+}
+
+/// agy stores its file login as one JSON object.
+fn is_login_document(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Map<String, Value>>(bytes).is_ok()
+}
+
 fn session_plan(
     ctx: &GenerationContext<'_>,
     dir: &Path,
@@ -674,18 +695,9 @@ fn session_plan(
         });
     }
 
-    // Linux uses a file login. Windows and macOS use the native keyring.
-    let credential_links = session_login_file(ctx.home_dir)
-        .map(|source| crate::CredentialLink {
-            source,
-            destination: dir.join(SESSION_LOGIN_FILE),
-        })
-        .into_iter()
-        .collect();
     Ok(crate::SessionConfigFiles {
         files,
         hook_scripts: generation.hook_scripts,
-        credential_links,
         applied_policies: policy_file.into_iter().collect(),
         policy_rules_unenforced,
     })
@@ -943,6 +955,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
         login_var: None,
         launch: session_launch,
         plan: session_plan,
+        credential_links: session_credential_links,
     }),
 };
 

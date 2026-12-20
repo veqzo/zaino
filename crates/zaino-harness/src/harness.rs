@@ -178,6 +178,14 @@ impl Harness {
         (self.adapter().session_login_file)(home)
     }
 
+    /// Returns the shared login links for a private Session directory.
+    pub fn session_credential_links(self, home: &Path, root: &Path) -> Vec<CredentialLink> {
+        self.adapter()
+            .session_config
+            .as_ref()
+            .map_or_else(Vec::new, |slot| (slot.credential_links)(home, root))
+    }
+
     /// Plans the native files for a private Session directory.
     pub fn plan_session_config(
         self,
@@ -217,8 +225,6 @@ pub struct SessionConfigFile {
 pub struct SessionConfigFiles {
     /// Files owned by the Session.
     pub files: Vec<SessionConfigFile>,
-    /// Native credential files shared by link with the main installation.
-    pub credential_links: Vec<CredentialLink>,
     /// Content-addressed hook scripts shared with Machine generation.
     pub hook_scripts: Option<crate::HookScriptSnapshot>,
     /// Store policy file names applied to this Session, if any.
@@ -227,12 +233,19 @@ pub struct SessionConfigFiles {
     pub policy_rules_unenforced: bool,
 }
 
-/// A credential link to install without copying or changing the native login file.
+/// A native login file shared by symlink from a Session directory.
+///
+/// The Harness may replace the link with a private regular file when it saves a
+/// refreshed login. The Daemon then publishes that file to `source` only if no
+/// other writer changed `source` since the link was installed, and restores the link.
+#[derive(Debug, Clone)]
 pub struct CredentialLink {
     /// Existing file used by the main installation.
     pub source: PathBuf,
     /// Link destination inside the Session directory.
     pub destination: PathBuf,
+    /// Returns whether a saved private copy has the native login format.
+    pub accepts: fn(&[u8]) -> bool,
 }
 
 /// Failure to plan native files for a Session.
@@ -264,6 +277,7 @@ pub(crate) struct SessionConfigSlot {
     pub(crate) login_var: Option<&'static str>,
     pub(crate) launch: fn(&Path) -> std::io::Result<SessionConfigLaunch>,
     pub(crate) plan: PlanSession,
+    pub(crate) credential_links: fn(&Path, &Path) -> Vec<CredentialLink>,
 }
 
 /// Pure ACP subprocess launch specification produced by a Harness adapter.

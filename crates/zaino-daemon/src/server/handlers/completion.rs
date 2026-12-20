@@ -37,8 +37,13 @@ fn is_skipped_watch_dir(name: &std::ffi::OsStr, is_root: bool) -> bool {
 #[cfg(unix)]
 type DirIdentity = (u64, u64, i64, i64);
 #[cfg(not(unix))]
-type DirIdentity = ();
+type DirIdentity = (Option<std::time::SystemTime>, Option<std::time::SystemTime>);
 
+/// Identifies one incarnation of a directory, so a deleted and recreated
+/// directory is watched again. Unix uses device, inode and change time. Other
+/// platforms use creation and modification time: NTFS can keep the creation
+/// time of a name recreated within seconds, and the modification time still
+/// changes then. A changed identity only costs one extra watch call.
 fn dir_identity(metadata: &std::fs::Metadata) -> DirIdentity {
     #[cfg(unix)]
     {
@@ -52,7 +57,7 @@ fn dir_identity(metadata: &std::fs::Metadata) -> DirIdentity {
     }
     #[cfg(not(unix))]
     {
-        let _ = metadata;
+        (metadata.created().ok(), metadata.modified().ok())
     }
 }
 

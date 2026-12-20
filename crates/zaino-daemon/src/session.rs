@@ -192,10 +192,33 @@ pub(crate) struct SessionEntry {
     lifecycle: Mutex<()>,
 }
 
+pub(crate) struct ChildSlotGuard {
+    sessions: Arc<SessionManager>,
+    id: u64,
+    released: bool,
+}
+
+impl ChildSlotGuard {
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.sessions.release_child_slot(self.id);
+        }
+    }
+}
+
+impl Drop for ChildSlotGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// Manages active and persisted Sessions across Workspaces.
 pub(crate) struct SessionManager {
     // Acquire after Workspace lifecycle and before any Session lifecycle.
     pub(crate) tree: Mutex<()>,
+    reserved_children: std::sync::Mutex<HashMap<u64, String>>,
+    next_reservation_seq: AtomicU64,
     endpoint: std::net::SocketAddr,
     sessions: RwLock<BTreeMap<String, Arc<SessionEntry>>>,
     result_ready: Arc<tokio::sync::Notify>,
@@ -266,6 +289,8 @@ impl SessionManager {
             endpoint,
             sessions: RwLock::new(sessions),
             tree: Mutex::new(()),
+            reserved_children: std::sync::Mutex::new(HashMap::new()),
+            next_reservation_seq: AtomicU64::new(1),
             result_ready: Arc::default(),
             next_session_seq: AtomicU64::new(max_seq_num + 1),
             next_perm_seq: AtomicU64::new(1),
@@ -324,12 +349,23 @@ impl SessionManager {
         params: SessionCreateParams,
     ) -> Result<SessionDto, SessionError> {
         let _workspace_lifecycle = self.workspaces.lifecycle.read().await;
-        self.create_with_parent(params, None).await
+        self.create_with_parent(params, None, None).await
     }
 
-    /// Called under the tree lock. Count resumable Sessions too, so restart
-    /// and `send_prompt` cannot bypass admission.
-    pub(crate) async fn check_child_limit(&self, parent: &str) -> Result<(), &'static str> {
+    fn release_child_slot(&self, id: u64) {
+        self.reserved_children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    /// Reserves a child slot under the tree lock so concurrent `create_session`
+    /// calls cannot exceed limits without holding the tree lock during Harness spawn.
+    pub(crate) async fn reserve_child_slot(
+        self: &Arc<Self>,
+        parent: &str,
+    ) -> Result<ChildSlotGuard, &'static str> {
+        let _tree = self.tree.lock().await;
         let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
         let mut parents = HashMap::new();
         for entry in entries {
@@ -340,7 +376,6 @@ impl SessionManager {
                 parents.insert(record.dto.id.clone(), id.clone());
             }
         }
-        let children = parents.values().filter(|id| *id == parent).count();
         let mut depth = 0;
         let mut current = parent;
         while let Some(next) = parents.get(current) {
@@ -350,13 +385,32 @@ impl SessionManager {
             }
             current = next;
         }
-        check_limits(children, parents.len(), depth)
+        let id = {
+            let mut reserved = self
+                .reserved_children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let reserved_for_parent = reserved.values().filter(|id| *id == parent).count();
+            let children =
+                parents.values().filter(|id| *id == parent).count() + reserved_for_parent;
+            let total = parents.len() + reserved.len();
+            check_limits(children, total, depth)?;
+            let id = self.next_reservation_seq.fetch_add(1, Ordering::Relaxed);
+            reserved.insert(id, parent.to_owned());
+            id
+        };
+        Ok(ChildSlotGuard {
+            sessions: Arc::clone(self),
+            id,
+            released: false,
+        })
     }
 
     pub(crate) async fn create_with_parent(
         self: &Arc<Self>,
         mut params: SessionCreateParams,
         parent_id: Option<String>,
+        slot: Option<ChildSlotGuard>,
     ) -> Result<SessionDto, SessionError> {
         let workspace = self.workspaces.get(&params.workspace_id)?;
         let paths = self.paths.clone();
@@ -452,7 +506,26 @@ impl SessionManager {
             store: self.store.clone(),
         };
         apply_advertisement(&mut record, &advertised);
+        let tree = if record.parent_id.is_some() {
+            Some(self.tree.lock().await)
+        } else {
+            None
+        };
         let mut sessions = self.sessions.write().await;
+        if let Some(pid) = record.parent_id.as_ref() {
+            let parent_live = if let Some(parent_entry) = sessions.get(pid) {
+                let parent_record = parent_entry.record.lock().await;
+                !parent_record.dto.archived && !parent_record.archiving
+            } else {
+                false
+            };
+            if !parent_live {
+                drop(sessions);
+                drop(tree);
+                acp.kill_and_reap().await;
+                return Err(SessionError::Archived { id: pid.clone() });
+            }
+        }
         record_and_emit(
             &mut record,
             &self.notifications,
@@ -474,7 +547,11 @@ impl SessionManager {
             lifecycle: Mutex::new(()),
         });
         sessions.insert(session_id.clone(), Arc::clone(&entry));
+        if let Some(mut guard) = slot {
+            guard.release();
+        }
         drop(sessions);
+        drop(tree);
 
         self.spawn_incoming_pump(session_id, entry, acp, in_rx);
         launch.keep_config();

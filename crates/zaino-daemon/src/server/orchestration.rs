@@ -77,6 +77,7 @@ impl Default for Tools {
         Self {
             scripts: tokio::sync::Semaphore::new(MAX_SCRIPTS),
             pending: tokio::sync::Mutex::default(),
+            reserved_workspaces: std::sync::Arc::default(),
         }
     }
 }
@@ -85,6 +86,21 @@ pub(super) struct Tools {
     scripts: tokio::sync::Semaphore,
     // A refused setup must be retried in exactly the checkout shown for review.
     pending: tokio::sync::Mutex<std::collections::BTreeMap<(String, String), String>>,
+    reserved_workspaces: std::sync::Arc<std::sync::Mutex<usize>>,
+}
+
+struct WorkspaceSlotGuard {
+    reserved: std::sync::Arc<std::sync::Mutex<usize>>,
+}
+
+impl Drop for WorkspaceSlotGuard {
+    fn drop(&mut self) {
+        let mut count = self
+            .reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+    }
 }
 
 const SETUP_APPROVAL: &str = "Workspace registered. Approve the setup script in the Client, then retry with the same branch.";
@@ -349,8 +365,7 @@ async fn execute(
                 .ok_or("Missing Role")?;
             let _guard = state.workspaces.lifecycle.read().await;
             let workspace = scoped_workspace(state, caller, args).await?;
-            let tree = state.sessions.tree.lock().await;
-            state.sessions.check_child_limit(&caller.id).await?;
+            let slot = state.sessions.reserve_child_slot(&caller.id).await?;
             live().await?;
             let created = state
                 .sessions
@@ -363,12 +378,12 @@ async fn execute(
                         title: None,
                     },
                     Some(caller.id.clone()),
+                    Some(slot),
                 )
                 .await
                 .map_err(
                     |_| "Cannot start Session. Check the active Lineup, Role and Workspace.",
                 )?;
-            drop(tree);
             let session = state
                 .sessions
                 .agent_prompt(&created.id, text.to_owned())
@@ -418,20 +433,30 @@ async fn execute(
             let _stop = cancel.clone().drop_guard();
             let _guard = workspaces.lifecycle.clone().read_owned().await;
             let key = (caller.id.clone(), branch.clone());
-            let tree = state.sessions.tree.lock().await;
             live().await?;
             let retry = state.orchestration.pending.lock().await.remove(&key);
             let workspace = if let Some(id) = retry {
                 workspaces.get(&id).map_err(|_| "Unknown Workspace")?
             } else {
-                if workspaces
-                    .managed_count()
-                    .map_err(|_| "Cannot create worktree")?
-                    >= MAX_MCP_WORKSPACES
-                {
-                    return Err("Managed Workspace limit reached. Archive a worktree first.");
-                }
+                let slot = {
+                    let mut reserved = state
+                        .orchestration
+                        .reserved_workspaces
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let current = workspaces
+                        .managed_count()
+                        .map_err(|_| "Cannot create worktree")?;
+                    if current + *reserved >= MAX_MCP_WORKSPACES {
+                        return Err("Managed Workspace limit reached. Archive a worktree first.");
+                    }
+                    *reserved += 1;
+                    WorkspaceSlotGuard {
+                        reserved: std::sync::Arc::clone(&state.orchestration.reserved_workspaces),
+                    }
+                };
                 tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
                     workspaces.create_worktree(
                         paths.workspace_root()?,
                         paths.programs(),
@@ -445,7 +470,6 @@ async fn execute(
                 .map_err(|_| "Workspace task failed")?
                 .map_err(|_| "Cannot create worktree")?
             };
-            drop(tree);
             let changed = WorkspaceChangedNotification {
                 operation_id: None,
                 workspace_id: workspace.id.clone(),

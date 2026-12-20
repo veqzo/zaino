@@ -62,11 +62,14 @@ pub(crate) fn build_argv(
 
 /// Substitutes every placeholder in one pass so replacement values are never re-scanned.
 fn render_token(token: &str, path: &str, line: Option<u32>, host: Option<&str>) -> String {
+    let encode_url_path = is_url_token(token);
     let mut output = String::with_capacity(token.len());
     let mut index = 0;
     while index < token.len() {
         let rest = &token[index..];
-        if let Some(consumed) = substitute_once(rest, path, line, host, &mut output) {
+        if let Some(consumed) =
+            substitute_once(rest, path, line, host, encode_url_path, &mut output)
+        {
             index += consumed;
             continue;
         }
@@ -80,11 +83,40 @@ fn render_token(token: &str, path: &str, line: Option<u32>, host: Option<&str>) 
     output
 }
 
+fn is_url_token(token: &str) -> bool {
+    token.find("://").is_some_and(|pos| {
+        pos > 0
+            && token[..pos]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    })
+}
+
+fn push_percent_encoded_url_path(path: &str, output: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            output.push('/');
+        }
+        for byte in segment.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                output.push(char::from(*byte));
+            } else {
+                output.push('%');
+                output.push(char::from(HEX[usize::from(byte >> 4)]));
+                output.push(char::from(HEX[usize::from(byte & 0x0F)]));
+            }
+        }
+    }
+}
+
 fn substitute_once(
     rest: &str,
     path: &str,
     line: Option<u32>,
     host: Option<&str>,
+    encode_url_path: bool,
     output: &mut String,
 ) -> Option<usize> {
     match line {
@@ -101,7 +133,11 @@ fn substitute_once(
         _ => {}
     }
     if rest.starts_with("{path}") {
-        output.push_str(path);
+        if encode_url_path {
+            push_percent_encoded_url_path(path, output);
+        } else {
+            output.push_str(path);
+        }
         return Some("{path}".len());
     }
     if let Some(host) = host
@@ -331,6 +367,32 @@ mod tests {
     };
 
     #[test]
+    fn zed_remote_url_percent_encodes_path_segments_and_keeps_ascii_safe_unchanged() {
+        let settings = ClientSettings {
+            editor_preset: crate::model::EditorPreset::Zed,
+            ..Default::default()
+        };
+        let remote = Editor::new(&settings, Some("me@dev".into()), None);
+        for (input, expected) in [
+            (
+                "/repo/%2e%2e/file.rs",
+                "ssh://me@dev/repo/%252e%252e/file.rs",
+            ),
+            ("/repo/a#b/file.rs", "ssh://me@dev/repo/a%23b/file.rs"),
+            ("/repo/a?b=1/file.rs", "ssh://me@dev/repo/a%3Fb%3D1/file.rs"),
+            (
+                "/repo/plain_ascii-dir.1~2/file.rs",
+                "ssh://me@dev/repo/plain_ascii-dir.1~2/file.rs",
+            ),
+        ] {
+            assert_eq!(
+                build_argv(&remote.template, input, Some(42), remote.host.as_deref()),
+                vec!["zed", expected]
+            );
+        }
+    }
+
+    #[test]
     fn presets_use_first_change_and_bridge_destination_on_remote() {
         use crate::model::EditorPreset;
         for (editor_preset, expected) in [
@@ -358,7 +420,7 @@ mod tests {
                     "/repo/a b:42",
                 ],
             ),
-            (EditorPreset::Zed, vec!["zed", "ssh://me@dev/repo/a b"]),
+            (EditorPreset::Zed, vec!["zed", "ssh://me@dev/repo/a%20b"]),
             (
                 EditorPreset::Custom,
                 vec!["edit", "me@dev", "/repo/a b", "42"],

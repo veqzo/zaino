@@ -52,6 +52,7 @@ zaino-protocol.workspace = true
 [dev-dependencies]
 serde_yaml_ng.workspace = true
 syn = { version = "2", features = ["full", "visit"] }
+tokio = { workspace = true, features = ["test-util"] }
 zaino-daemon = { path = ".", features = ["test-support"] }
 
 [target.'cfg(unix)'.dependencies]

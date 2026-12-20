@@ -230,6 +230,16 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             "session/new" => {
+                let hold = PathBuf::from(".fake-acp-hold-new-session");
+                if hold.exists() {
+                    let waiting = PathBuf::from(".fake-acp-waiting-new-session");
+                    std::fs::write(&waiting, b"waiting")?;
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    while hold.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    drop(std::fs::remove_file(&waiting));
+                }
                 if let Some(req_id) = id {
                     let mut result = json!({"sessionId": session_id});
                     if scenario == "config_options" {

@@ -790,7 +790,7 @@ impl ZainoShell {
                         .text_size(px(12.0))
                         .text_color(colors::WARNING.to_hsla())
                         .child(
-                            "Policy allow, ask, and deny rules are not enforced by this Harness. Only the policy mode and Store hooks apply.",
+                            "This Harness may skip some policy rules. Use Store hooks for required checks.",
                         )
                 }))
                 .child(self.render_session_timeline(

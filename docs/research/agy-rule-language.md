@@ -3,7 +3,7 @@
 - **Issue:** #192 (refs #183, #163, #53, spec #146)
 - **Date:** 2026-12-20
 - **Local CLI checked:** `agy 1.6.1` (`/opt/agy/bin/agy`) on Linux
-- **Scope:** Public documentation and local CLI output only. No authenticated `agy` session was available, so live runtime enforcement is marked as **not verified**.
+- **Scope** — The initial comparison used documentation and local CLI output. The Linux Session checks below cover a subset of the proposed translations.
 
 ## Summary
 
@@ -127,3 +127,19 @@ Status legend:
      5. Test `mcp(server/tool)` and `mcp(server/*)` against a test MCP server.
      6. Test `read_url(example.com)` against a subdomain.
      7. Test precedence when both `config.json` and `antigravity-cli/settings.json` specify `permissions`.
+
+## Linux Session checks
+
+On Linux with agy 1.6.1, a fresh ACP Session required authentication. Linking the Linux login as in the adapter let the Session start. Each probe used a temporary home, a separate Session directory and a synthetic Git repository. The test client cancelled approval requests.
+
+| Rule in antigravity-cli/settings.json | Outcome |
+| --- | --- |
+| Deny `command(git status)` | Blocked the bare command, `--short` and a chain starting with that command. The unrelated `git branch` prompted under `ask command(*)`. |
+| Deny `command(*)` | Blocked a simple echo command. |
+| Deny absolute `read_file` | Blocked the named file. A sibling remained readable. A recursive glob did not block a top-level file. The home-relative test prompted. |
+| Deny absolute `write_file` | Blocked both editing and creating targeted files. |
+| Local MCP fixtures | Exact allow completed, ask prompted, and exact and server-wide deny blocked execution. |
+| Opposite MCP rules in `config/config.json` | Session settings won in both directions. An allow overrode a native deny. Skip translation when native permissions exist. |
+| Deny `read_url(example.com)` | No subdomain tool call was observed. Coverage remains unknown. |
+
+These observations do not establish file path equivalence across Harnesses or command grant safety. Keep file, URL and command grants untranslated. Older ACP versions may ignore the entire Session permissions object.

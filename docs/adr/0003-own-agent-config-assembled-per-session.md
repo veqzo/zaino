@@ -23,9 +23,9 @@ agy 1.6.1 saves a refreshed login by replacing the file path (a new file each ti
 
 - At Session start the Daemon records the shared file's identity (device, inode, size, modification time) and links the file.
 - While the Session process runs, the Daemon checks the link every second. When the path is a regular file, the Daemon publishes it to the shared file only if the shared identity still equals the recorded one and the copy is user-owned, `0600`, at most 64 KiB and a JSON object. Then it restores the link atomically and records the new identity.
-- If the shared file changed (the main install, another Session or a new sign-in wrote it), the copy is dropped. Concurrent refreshes publish once; the other Sessions keep their tokens in memory.
+- If the shared file changed (the main install, another Session or a new sign-in wrote it), the copy is dropped. That Session then never publishes again, because its process may still hold the old account in memory. Concurrent refreshes publish once; the other Sessions keep working with their tokens in memory.
 - On process exit, archive and Daemon shutdown the Daemon runs one final pass. On resume and at Daemon start the baseline is unknown, so a copy is dropped, never published.
-- The Daemon never writes the shared file when it is itself a symlink.
+- The Daemon never writes the shared file when it is itself a symlink. It refuses to act when a directory between the Session root and the link is a symlink, and never publishes a hard link to the shared file.
 
 Rejected for this problem:
 
@@ -36,7 +36,13 @@ Rejected for this problem:
 - **Copy at start and sync back**: keeps a persistent credential copy per Session.
 - **Relink without publishing**: simplest and safe, but the shared file gets no Session refresh.
 
-Residual risk: an external write between the identity check and the rename can be overwritten by an equally valid token. agy has the same race between its own processes. After a Daemon crash a copy can stay on disk until the next Daemon start or resume.
+Residual risk:
+
+- An external write between the identity check and the rename can be overwritten by an equally valid token. agy has the same race between its own processes.
+- After a Daemon crash a copy can stay on disk until the next Daemon start or resume. A killed Daemon can also leave a `.zaino-link-*` temp link in the Session dir or a `.zaino-tmp-*` file next to the shared login. The temp link holds no token. The temp file can hold the copy being published, user-only, next to the shared login; no process reads it.
+- Archive can stop a Session while its exit handler runs the final pass; the pass then may run after the archive pass. Both only relink or drop.
+- While a link is intact the recorded identity is not refreshed. A later external write therefore marks the Session as diverged at its next save, which is the intended safe side.
+- The directory check and the relink are separate path operations. A Harness that swaps a Session directory for a symlink between them is out of scope; agy does not do this.
 
 ## Consequences
 

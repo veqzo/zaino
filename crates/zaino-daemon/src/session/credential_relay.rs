@@ -5,7 +5,10 @@
 //! file. The relay then publishes the private copy to the shared login only if no
 //! other writer changed the shared file since the link was last aligned, and
 //! restores the symlink in every case. A changed shared file means that the main
-//! installation, another Session or a new sign-in wrote it, so the copy is dropped.
+//! installation, another Session or a new sign-in wrote it, so the copy is dropped
+//! and that Session never publishes again: its process may still hold the old
+//! account in memory. The relay refuses to act through a symlinked directory
+//! inside the Session.
 //!
 //! Only Unix plans links today (Linux file login). Windows and macOS share the OS
 //! keyring and get no links.
@@ -51,36 +54,58 @@ pub(super) enum Repair {
 
 /// One credential link and the shared file identity it was last aligned with.
 pub(super) struct RelayedLink {
+    root: PathBuf,
     link: CredentialLink,
     /// `None` after a restart: an unknown baseline never publishes.
     baseline: Option<FileIdentity>,
+    /// Set when another writer changed the shared login during this process's
+    /// lifetime. The process may still hold the old login in memory, for example
+    /// an account the user signed out of, so it never publishes again.
+    diverged: bool,
     failing: bool,
+    discard_logged: bool,
 }
 
 impl RelayedLink {
+    fn new(root: &Path, link: CredentialLink) -> Self {
+        Self {
+            root: root.to_owned(),
+            link,
+            baseline: None,
+            diverged: false,
+            failing: false,
+            discard_logged: false,
+        }
+    }
+
     /// Installs a new link in a fresh Session directory.
     pub(super) fn install(root: &Path, link: CredentialLink) -> anyhow::Result<Self> {
         ensure_inside(root, &link.destination)?;
         super::config::validate_login_file(&link.source)?;
-        install_link(link)
+        install_link(Self::new(root, link))
     }
 
     /// Aligns an existing Session directory before reuse. A private copy left by a
     /// stopped process has an unknown baseline, so it is discarded, never published.
     pub(super) fn resume(root: &Path, link: CredentialLink) -> anyhow::Result<(Self, Repair)> {
         ensure_inside(root, &link.destination)?;
+        let mut relayed = Self::new(root, link);
+        relayed.create_parent()?;
+        let repair = relayed.repair()?;
+        Ok((relayed, repair))
+    }
+
+    /// Creates the link's parent without following a symlinked directory.
+    fn create_parent(&self) -> anyhow::Result<()> {
+        imp::ensure_real_dirs(&self.root, &self.link.destination, true)?;
         crate::paths::create_private_dir_all(
-            link.destination
+            self.link
+                .destination
                 .parent()
                 .context("missing credential link parent")?,
         )?;
-        let mut relayed = Self {
-            link,
-            baseline: None,
-            failing: false,
-        };
-        let repair = relayed.repair()?;
-        Ok((relayed, repair))
+        imp::ensure_real_dirs(&self.root, &self.link.destination, false)?;
+        Ok(())
     }
 
     /// Restores the link and publishes a private copy when the compare-and-swap allows it.
@@ -96,10 +121,12 @@ impl RelayedLink {
             Ok(Repair::Published) => {
                 tracing::info!(%path, "published refreshed Session login to the shared login");
             }
-            Ok(Repair::Discarded) => tracing::info!(
+            // Inform once per Session; a Harness that keeps saving logs at debug.
+            Ok(Repair::Discarded) if !self.discard_logged => tracing::info!(
                 %path,
                 "dropped Session login copy because the shared login changed or the copy was invalid"
             ),
+            Ok(Repair::Discarded) => tracing::debug!(%path, "dropped Session login copy"),
             // Warn once per failure streak; the next pass retries.
             Err(error) if !self.failing => {
                 tracing::warn!(%error, %path, "failed to relay Session login link");
@@ -107,6 +134,7 @@ impl RelayedLink {
             Ok(Repair::Intact) | Err(_) => {}
         }
         self.failing = result.is_err();
+        self.discard_logged |= matches!(result, Ok(Repair::Discarded));
     }
 }
 
@@ -122,17 +150,8 @@ fn ensure_inside(root: &Path, destination: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn install_link(link: CredentialLink) -> anyhow::Result<RelayedLink> {
-    crate::paths::create_private_dir_all(
-        link.destination
-            .parent()
-            .context("missing credential link parent")?,
-    )?;
-    let mut relayed = RelayedLink {
-        link,
-        baseline: None,
-        failing: false,
-    };
+fn install_link(mut relayed: RelayedLink) -> anyhow::Result<RelayedLink> {
+    relayed.create_parent()?;
     // Take the baseline before the link exists, so a refresh racing the install
     // compares against the file this Session first saw.
     relayed.baseline = imp::shared_identity(&relayed.link.source)?;
@@ -144,15 +163,15 @@ fn install_link(link: CredentialLink) -> anyhow::Result<RelayedLink> {
 }
 
 #[cfg(not(unix))]
-fn install_link(link: CredentialLink) -> anyhow::Result<RelayedLink> {
-    let _ = link;
+fn install_link(relayed: RelayedLink) -> anyhow::Result<RelayedLink> {
+    let _ = relayed;
     anyhow::bail!("native credential links are unsupported on this platform")
 }
 
 #[cfg(unix)]
 mod imp {
     use std::io::{ErrorKind, Read as _};
-    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::path::Path;
 
     use zaino_harness::FilePermissions;
@@ -160,7 +179,41 @@ mod imp {
     use super::{FileIdentity, MAX_COPY_BYTES, RelayedLink, Repair};
     use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 
+    /// Fails unless every directory between the Session root and the link's
+    /// parent is a real directory. A symlinked directory would point the link
+    /// path, and so the relink, at the shared login itself.
+    pub(super) fn ensure_real_dirs(
+        root: &Path,
+        destination: &Path,
+        allow_missing: bool,
+    ) -> std::io::Result<()> {
+        let parent = destination
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing credential link parent"))?;
+        let relative = parent
+            .strip_prefix(root)
+            .map_err(|_| std::io::Error::other("credential link outside the Session"))?;
+        let mut current = root.to_path_buf();
+        for part in relative.components() {
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(std::io::Error::other(
+                        "Session login directory is not a real directory; leaving it unchanged",
+                    ));
+                }
+                Err(error) if allow_missing && error.kind() == ErrorKind::NotFound => {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn repair(relayed: &mut RelayedLink) -> std::io::Result<Repair> {
+        ensure_real_dirs(&relayed.root, &relayed.link.destination, false)?;
         let destination = &relayed.link.destination;
         let source = std::path::absolute(&relayed.link.source)?;
         let meta = match std::fs::symlink_metadata(destination) {
@@ -204,14 +257,18 @@ mod imp {
 
     /// Returns the copy's bytes only if publishing it cannot overwrite another writer.
     fn publishable(
-        relayed: &RelayedLink,
+        relayed: &mut RelayedLink,
         source: &Path,
         meta: &std::fs::Metadata,
     ) -> std::io::Result<Option<Vec<u8>>> {
         let Some(baseline) = relayed.baseline else {
             return Ok(None);
         };
-        if shared_identity(source)? != Some(baseline) {
+        if relayed.diverged || !unchanged(relayed, source, baseline)? {
+            return Ok(None);
+        }
+        // A hard link to the shared login is not a private copy.
+        if (meta.dev(), meta.ino()) == (baseline.dev, baseline.ino) {
             return Ok(None);
         }
         let destination = &relayed.link.destination;
@@ -228,7 +285,11 @@ mod imp {
         {
             return Ok(None);
         }
-        let file = std::fs::File::open(destination)?;
+        // O_NONBLOCK keeps a FIFO swapped in after the lstat from blocking the open.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(destination)?;
         let opened = file.metadata()?;
         // The path may have changed between lstat and open.
         if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) || !opened.is_file() {
@@ -240,10 +301,21 @@ mod imp {
             return Ok(None);
         }
         // Re-check right before the write to keep the race window minimal.
-        if shared_identity(source)? != Some(baseline) {
+        if !unchanged(relayed, source, baseline)? {
             return Ok(None);
         }
         Ok(Some(bytes))
+    }
+
+    /// Compares the shared login with the baseline and remembers a divergence.
+    fn unchanged(
+        relayed: &mut RelayedLink,
+        source: &Path,
+        baseline: FileIdentity,
+    ) -> std::io::Result<bool> {
+        let unchanged = shared_identity(source)? == Some(baseline);
+        relayed.diverged |= !unchanged;
+        Ok(unchanged)
     }
 
     /// Atomically replaces the destination with a link and adopts the current baseline.
@@ -283,7 +355,13 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
+    use std::path::Path;
+
     use super::{RelayedLink, Repair};
+
+    pub(super) fn ensure_real_dirs(_: &Path, _: &Path, _: bool) -> std::io::Result<()> {
+        Ok(())
+    }
 
     pub(super) fn repair(_: &mut RelayedLink) -> std::io::Result<Repair> {
         Err(std::io::Error::other(
@@ -521,6 +599,45 @@ mod tests {
         assert_eq!(link.repair().expect("repair"), Repair::Discarded);
         assert_eq!(fixture.shared_bytes(), br#"{"token":"synthetic-main"}"#);
         fixture.assert_linked(&root);
+
+        // The process may still hold the old account, so a later refresh is dropped too.
+        replace_path(&root.join(LOGIN), br#"{"token":"synthetic-old-account"}"#);
+        assert_eq!(link.repair().expect("repair"), Repair::Discarded);
+        assert_eq!(fixture.shared_bytes(), br#"{"token":"synthetic-main"}"#);
+        fixture.assert_linked(&root);
+    }
+
+    #[test]
+    fn refuses_a_symlinked_directory_inside_the_session() {
+        let fixture = Fixture::new();
+        let (root, mut link) = fixture.install("a");
+        std::fs::remove_dir_all(root.join("app")).expect("remove app dir");
+        std::os::unix::fs::symlink(
+            fixture.shared.parent().expect("shared dir"),
+            root.join("app"),
+        )
+        .expect("dir link");
+
+        assert!(link.repair().is_err());
+        assert!(
+            RelayedLink::resume(&root, fixture.link(&root)).is_err(),
+            "resume must refuse too"
+        );
+        let meta = std::fs::symlink_metadata(&fixture.shared).expect("shared login");
+        assert!(meta.is_file(), "shared login must stay a regular file");
+        assert_eq!(fixture.shared_bytes(), br#"{"token":"synthetic-initial"}"#);
+    }
+
+    #[test]
+    fn never_publishes_a_hard_link_to_the_shared_login() {
+        let fixture = Fixture::new();
+        let (root, mut link) = fixture.install("a");
+        std::fs::remove_file(root.join(LOGIN)).expect("remove link");
+        std::fs::hard_link(&fixture.shared, root.join(LOGIN)).expect("hard link");
+
+        assert_eq!(link.repair().expect("repair"), Repair::Discarded);
+        assert_eq!(fixture.shared_bytes(), br#"{"token":"synthetic-initial"}"#);
+        fixture.assert_linked(&root);
     }
 
     #[test]
@@ -537,10 +654,14 @@ mod tests {
         fixture.assert_linked(&root_a);
         fixture.assert_linked(&root_b);
 
-        // Session B adopted the new baseline and can publish its next refresh.
+        // Session B diverged and never publishes again; Session A still can.
         replace_path(&root_b.join(LOGIN), br#"{"token":"synthetic-b2"}"#);
-        assert_eq!(link_b.repair().expect("repair b"), Repair::Published);
-        assert_eq!(fixture.shared_bytes(), br#"{"token":"synthetic-b2"}"#);
+        assert_eq!(link_b.repair().expect("repair b"), Repair::Discarded);
+        assert_eq!(fixture.shared_bytes(), br#"{"token":"synthetic-a"}"#);
+        fixture.assert_linked(&root_b);
+        replace_path(&root_a.join(LOGIN), br#"{"token":"synthetic-a2"}"#);
+        assert_eq!(link_a.repair().expect("repair a"), Repair::Published);
+        assert_eq!(fixture.shared_bytes(), br#"{"token":"synthetic-a2"}"#);
     }
 
     #[test]

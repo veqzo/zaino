@@ -197,7 +197,7 @@ pub(super) fn prepare(
             for link in harness.session_credential_links(paths.home_dir(), root) {
                 let (link, repair) = RelayedLink::resume(root, link)?;
                 if repair == Repair::Discarded {
-                    tracing::info!("dropped Session login copy left by a stopped Session");
+                    tracing::info!(root = %root.display(), "dropped Session login copy left by a stopped Session");
                 }
                 launch.credential_links.push(link);
             }

@@ -251,12 +251,11 @@ impl UsageManager {
                 command.env_remove(http.token_var);
             }
         }
-        let home = self.paths.home_dir();
+        // HOME and USERPROFILE stay inherited. Usage is account-level, and the login lives under the
+        // OS home. A sandboxed ZAINO_HOME would hide it and stall the read.
         let mut child = command
             .args(args)
-            .current_dir(home)
-            .env("HOME", home)
-            .env("USERPROFILE", home)
+            .current_dir(self.paths.home_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

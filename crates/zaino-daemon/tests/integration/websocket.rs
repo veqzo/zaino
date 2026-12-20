@@ -5605,3 +5605,53 @@ async fn config_import_file_reports_store_load_errors_and_leaves_the_store_untou
 
     harness.handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn settings_import_preserves_machine_overrides() -> anyhow::Result<()> {
+    let foreign = "[machines.vps]\ndefault_policy = 'remote' # keep\n[machines.vps.claude]\nmodel = 'remote'\n[future]\nflag = true\n";
+    for mode in ["bulk", "single", "rpc", "phase1"] {
+        let foreign = if mode == "phase1" { "" } else { foreign };
+        let harness = TestHarness::start().await?;
+        let home = harness.tmp.path();
+        let store = harness.paths.store_root().as_path();
+        std::fs::create_dir_all(store)?;
+        let target = store.join("settings.toml");
+        std::fs::write(
+            &target,
+            format!("default_policy = 'local'\n[agy]\nmodel = 'other'\n{foreign}"),
+        )?;
+        std::fs::create_dir_all(home.join(".claude"))?;
+        let source = home.join(".claude/settings.json");
+        std::fs::write(&source, r#"{"model":"new"}"#)?;
+        match mode {
+            "bulk" | "phase1" => run_parity_cli(home, &["import", "--force", "--non-interactive"])?,
+            "single" => run_parity_cli(
+                home,
+                &[
+                    "import",
+                    "--non-interactive",
+                    source.to_str().context("path")?,
+                ],
+            )?,
+            _ => {
+                let mut ws = harness.connect().await?;
+                initialize_client(&mut ws, 1).await?;
+                let result = confirm_import(&mut ws, 2, &source, "settings.toml").await?;
+                assert!(result.get("result").is_some(), "{result}");
+            }
+        }
+        let raw = std::fs::read_to_string(target)?;
+        assert!(raw.contains(foreign), "{mode}: {raw}");
+        if mode == "phase1" {
+            assert_eq!(
+                raw,
+                "default_policy = \"local\"\n\n[claude]\nmodel = \"new\"\n\n[agy]\nmodel = \"other\"\n"
+            );
+        }
+        let parsed: toml::Table = toml::from_str(&raw)?;
+        assert_eq!(parsed["claude"]["model"].as_str(), Some("new"));
+        assert_eq!(parsed["agy"]["model"].as_str(), Some("other"));
+        assert_eq!(parsed["default_policy"].as_str(), Some("local"));
+    }
+    Ok(())
+}

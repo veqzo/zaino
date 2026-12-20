@@ -29,6 +29,8 @@ struct PolicyTomlFile {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct SettingsTomlFile {
+    #[serde(skip)]
+    original: Option<toml_edit::DocumentMut>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_policy: Option<String>,
     #[serde(default, rename = "claude", skip_serializing_if = "BTreeMap::is_empty")]
@@ -265,10 +267,31 @@ pub(super) fn load_existing_settings(store_root: &Path) -> Result<SettingsTomlFi
     let Some(raw) = read_optional_utf8(&target)? else {
         return Ok(SettingsTomlFile::default());
     };
-    toml::from_str(&raw).map_err(|source| ImportError::ParseToml {
-        path: target,
-        source,
-    })
+    let mut settings: SettingsTomlFile =
+        toml::from_str(&raw).map_err(|source| ImportError::ParseToml {
+            path: target.clone(),
+            source,
+        })?;
+    let document = parse_document(&target, &raw)?;
+    if document
+        .iter()
+        .any(|(key, _)| !import_keys().any(|owned| owned == key))
+    {
+        settings.original = Some(document);
+    }
+    Ok(settings)
+}
+
+fn import_keys() -> impl Iterator<Item = &'static str> {
+    std::iter::once("default_policy").chain(Harness::ALL.map(Harness::as_str))
+}
+
+fn parse_document(target: &Path, raw: &str) -> Result<toml_edit::DocumentMut, ImportError> {
+    raw.parse()
+        .map_err(|error: toml_edit::TomlError| ImportError::ParseToml {
+            path: target.to_owned(),
+            source: serde::de::Error::custom(error),
+        })
 }
 
 pub(super) fn write_settings_if_nonempty(
@@ -283,11 +306,23 @@ pub(super) fn write_settings_if_nonempty(
         return Ok(());
     }
     let target = store_root.join("settings.toml");
-    let rendered =
+    let mut rendered =
         toml::to_string_pretty(settings_file).map_err(|source| ImportError::SerializeToml {
             path: target.clone(),
             source,
         })?;
+    // Keep Phase 1 output identical unless the file contains foreign keys.
+    if let Some(mut document) = settings_file.original.clone() {
+        let mut imported = parse_document(&target, &rendered)?;
+        for key in import_keys() {
+            if let Some(item) = imported.remove(key) {
+                document.insert(key, item);
+            } else {
+                document.remove(key);
+            }
+        }
+        rendered = document.to_string();
+    }
     write_store_file(
         store_root,
         &target,

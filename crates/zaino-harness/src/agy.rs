@@ -661,12 +661,10 @@ fn session_plan(
             contents: file.contents,
         })
         .collect();
-    let (agent_mode, policy_file, policy_rules_unenforced) = session_policy_mode(ctx)?;
+    let (settings, policy_file, policy_rules_unenforced) = session_settings(ctx)?;
     files.push(crate::SessionConfigFile {
         path: dir.join("antigravity-cli/settings.json"),
-        contents: serde_json::json!({"agentMode": agent_mode})
-            .to_string()
-            .into_bytes(),
+        contents: settings.to_string().into_bytes(),
     });
     for patch in generation.json_patches {
         let merged = crate::apply_json_patch(None, &patch, None, &BTreeSet::new())?;
@@ -693,9 +691,70 @@ fn session_plan(
     })
 }
 
-fn session_policy_mode(
+fn mcp_rule(rule: &str) -> Option<String> {
+    if rule.contains("___") {
+        return None;
+    }
+    let (server, tool) = rule.strip_prefix("mcp__")?.split_once("__")?;
+    let literal = |name: &str| {
+        !name.is_empty()
+            && !name.contains("__")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    (literal(server) && (tool == "*" || literal(tool))).then(|| format!("mcp({server}/{tool})"))
+}
+
+fn restriction(rule: &str) -> Option<String> {
+    if matches!(rule, "Bash" | "Bash(*)") {
+        return Some("command(*)".to_owned());
+    }
+    if let Some(prefix) = rule
+        .strip_prefix("Bash(")
+        .and_then(|s| s.strip_suffix(" *)"))
+    {
+        // agy matches whole tokens. Never reinterpret shell syntax or character globs.
+        if prefix.split(' ').all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return Some(format!("command({prefix})"));
+        }
+    }
+    mcp_rule(rule)
+}
+
+fn session_permissions(policy: &zaino_config::ResolvedPolicy) -> Value {
+    let deny: Vec<_> = policy.deny.iter().filter_map(|s| restriction(s)).collect();
+    let ask: Vec<_> = policy.ask.iter().filter_map(|s| restriction(s)).collect();
+    let mut permissions = serde_json::json!({});
+    // A missing restriction could turn an overlapping grant into an approval.
+    if deny.len() == policy.deny.len() && ask.len() == policy.ask.len() {
+        let allow: Vec<_> = policy
+            .allow
+            .iter()
+            .filter(|s| !s.contains('*'))
+            .filter_map(|s| mcp_rule(s))
+            .collect();
+        if !allow.is_empty() {
+            permissions["allow"] = Value::from(allow);
+        }
+    }
+    if !ask.is_empty() {
+        permissions["ask"] = Value::from(ask);
+    }
+    if !deny.is_empty() {
+        permissions["deny"] = Value::from(deny);
+    }
+    permissions
+}
+
+fn session_settings(
     ctx: &GenerationContext<'_>,
-) -> Result<(&'static str, Option<String>, bool), HarnessGenerationError> {
+) -> Result<(Value, Option<String>, bool), HarnessGenerationError> {
     let settings = ctx
         .store
         .structured
@@ -729,10 +788,22 @@ fn session_policy_mode(
         PolicyMode::Auto => "auto",
         PolicyMode::Plan => "plan",
     };
+    let mut native = serde_json::json!({"agentMode":mode});
+    // Session settings take precedence over config/config.json, even over native denies.
+    if !settings
+        .as_ref()
+        .is_some_and(|s| s.standalone_settings.contains_key("permissions"))
+    {
+        let permissions = session_permissions(&policy);
+        if permissions.as_object().is_some_and(|p| !p.is_empty()) {
+            native["permissions"] = permissions;
+        }
+    }
+    // The planner cannot verify the executable version. ACP before 1.5.30 ignores these rules.
     let has_unenforced_rules =
         !policy.allow.is_empty() || !policy.ask.is_empty() || !policy.deny.is_empty();
     Ok((
-        mode,
+        native,
         crate::plan::policy_file_name(&policy),
         has_unenforced_rules,
     ))

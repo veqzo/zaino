@@ -613,7 +613,7 @@ fn agy_session_config_flags_unenforced_policy_rules_without_failing() {
     init_store(&store_root).expect("init store");
     fs::write(
         store_root.as_path().join("policies").join("guarded.toml"),
-        "mode = \"default\"\ndeny = [\"Bash(rm -rf:*)\"]\n",
+        "mode = \"default\"\ndeny = [\"Bash(rm -rf:*)\", \"Bash(git status *)\", \"mcp__other__*\"]\nask = [\"mcp__fixture__pong\"]\nallow = [\"mcp__fixture__ping\"]\n",
     )
     .expect("write guarded policy");
     fs::write(
@@ -627,60 +627,83 @@ fn agy_session_config_flags_unenforced_policy_rules_without_failing() {
     )
     .expect("write settings");
 
-    let store = load_store(&store_root).expect("load store");
-    let machine = MachineName::new("workstation").expect("valid machine");
-    let secrets = SecretMap::new();
-    let agy_dir = home.join("agy-session");
+    let plan = || {
+        let store = load_store(&store_root).expect("load store");
+        let machine = MachineName::new("workstation").expect("valid machine");
+        let secrets = SecretMap::new();
+        let agy_dir = home.join("agy-session");
 
-    let guarded = Harness::Agy
-        .plan_session_config(
-            &GenerationContext {
-                store: &store,
-                store_root: &store_root,
-                hook_script_dir: None,
-                machine: &machine,
-                role: None,
-                home_dir: home,
-                native_paths: &zaino_harness::ClaudePaths::from_home(home),
-                secrets: &secrets,
-                platform: TargetPlatform::Unix,
-            },
-            &agy_dir,
-            &mut |_| true,
-        )
-        .expect("plan session config")
-        .expect("agy has session config");
+        let guarded = Harness::Agy
+            .plan_session_config(
+                &GenerationContext {
+                    store: &store,
+                    store_root: &store_root,
+                    hook_script_dir: None,
+                    machine: &machine,
+                    role: None,
+                    home_dir: home,
+                    native_paths: &zaino_harness::ClaudePaths::from_home(home),
+                    secrets: &secrets,
+                    platform: TargetPlatform::Unix,
+                },
+                &agy_dir,
+                &mut |_| true,
+            )
+            .expect("plan session config")
+            .expect("agy has session config");
+        let settings = guarded
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("antigravity-cli/settings.json"))
+            .expect("session settings");
+        let actual: Value = serde_json::from_slice(&settings.contents).expect("json");
+        (guarded.policy_rules_unenforced, actual)
+    };
+    let (warning, actual) = plan();
+    assert_eq!(
+        actual,
+        json!({"agentMode":"","permissions":{"deny":["command(git status)", "mcp(other/*)"],"ask":["mcp(fixture/pong)"]}})
+    );
     assert!(
-        guarded.policy_rules_unenforced,
+        warning,
         "agy session with deny rule must flag policy_rules_unenforced"
     );
 
+    fs::write(
+        store_root.as_path().join("policies/guarded.toml"),
+        r#"mode = "default"
+allow = ["mcp__fixture__ping", "mcp__other__*", "mcp__bad___tool", "Bash(git *)"]
+ask = ["Bash(*)"]
+deny = ["mcp__fixture__pong"]
+"#,
+    )
+    .expect("write supported restrictions");
+    let (warning, actual) = plan();
+    assert!(warning);
+    assert_eq!(
+        actual["permissions"],
+        json!({"allow":["mcp(fixture/ping)"],"ask":["command(*)"],"deny":["mcp(fixture/pong)"]})
+    );
+    fs::write(
+        store_root.as_path().join("settings.toml"),
+        r#"default_policy = "guarded"
+[agy.permissions]
+deny = ["mcp(fixture/ping)"]
+"#,
+    )
+    .expect("write native deny");
+    let (warning, actual) = plan();
+    assert!(warning);
+    assert_eq!(actual, json!({"agentMode":""}));
     fs::write(
         store_root.as_path().join("settings.toml"),
         "default_policy = \"mode-only\"\n",
     )
     .expect("write mode-only settings");
-    let clean_store = load_store(&store_root).expect("load clean store");
-    let mode_only = Harness::Agy
-        .plan_session_config(
-            &GenerationContext {
-                store: &clean_store,
-                store_root: &store_root,
-                hook_script_dir: None,
-                machine: &machine,
-                role: None,
-                home_dir: home,
-                native_paths: &zaino_harness::ClaudePaths::from_home(home),
-                secrets: &secrets,
-                platform: TargetPlatform::Unix,
-            },
-            &agy_dir,
-            &mut |_| true,
-        )
-        .expect("plan clean session config")
-        .expect("agy has session config");
+    let (warning, actual) = plan();
+    assert_eq!(actual, json!({"agentMode":"plan"}));
     assert!(
-        !mode_only.policy_rules_unenforced,
+        !warning,
         "agy session without allow/ask/deny rules must not flag policy_rules_unenforced"
     );
 }

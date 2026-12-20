@@ -785,7 +785,7 @@ impl ZainoShell {
                     .debug_selector(move || format!("session-permission-policy-notice-{seq}"))
                     .text_size(px(12.0))
                     .text_color(colors::WARNING.to_hsla())
-                    .child("Policy allow, ask, and deny rules are not enforced by this Harness."),
+                    .child("This Harness may skip some policy rules."),
             );
         }
         card = card.child(

@@ -774,17 +774,16 @@ fn interpreter_script_argument<'a>(tokens: &[&'a str]) -> Option<&'a str> {
     {
         return None;
     }
-    let mut args = tokens.iter().skip(1);
-    while let Some(token) = args.next() {
+    for token in tokens.iter().skip(1) {
         if token.starts_with('-') {
-            // These options consume the next argument: inline code, a module name or an
-            // encoded command. The next token is not a script file.
+            // Inline code, module selection or encoded commands end the script-file search:
+            // the body after these options is not a checkout script path.
             let flag = token.to_ascii_lowercase();
             if matches!(
                 flag.as_str(),
                 "-c" | "-e" | "-m" | "--eval" | "--command" | "-command" | "-encodedcommand"
             ) {
-                args.next();
+                return None;
             }
             continue;
         }

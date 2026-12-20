@@ -1742,6 +1742,79 @@ mod tests {
     }
 
     #[gpui::test]
+    fn render_scripts_ignores_inline_code_flags(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+
+        page.update(view, |page, cx| {
+            page.scripts = Some(vec![
+                // Must not trigger: inline code body is not a script path.
+                zaino_protocol::PendingApproval {
+                    id: "script-bash-inline".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: r#"bash -c "echo hi""#.to_owned(),
+                },
+                // Must not trigger: node eval body is not a script path.
+                zaino_protocol::PendingApproval {
+                    id: "script-node-inline".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: r#"node -e "console.log(1 + 2)""#.to_owned(),
+                },
+                // Must not trigger: `-m` selects a module, and its trailing argument is not a script.
+                zaino_protocol::PendingApproval {
+                    id: "script-python-module".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "python -m http.server 8000".to_owned(),
+                },
+                // Must still trigger: an interpreter runs a checkout-relative script.
+                zaino_protocol::PendingApproval {
+                    id: "script-bash-file".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "bash check.sh".to_owned(),
+                },
+            ]);
+            cx.notify();
+        });
+        view.run_until_parked();
+
+        for (selector, command) in [
+            ("settings-script-path-warning-0", r#"bash -c "echo hi""#),
+            (
+                "settings-script-path-warning-1",
+                r#"node -e "console.log(1 + 2)""#,
+            ),
+        ] {
+            assert!(
+                view.debug_bounds(selector).is_none(),
+                "`{command}` uses inline code and should not show a warning"
+            );
+        }
+        assert!(
+            view.debug_bounds("settings-script-path-warning-2")
+                .is_none(),
+            "`python -m http.server 8000` selects a module and should not show a warning"
+        );
+        assert!(
+            view.debug_bounds("settings-script-path-warning-3")
+                .is_some(),
+            "`bash check.sh` runs a checkout-relative script and should show a warning"
+        );
+    }
+
+    #[gpui::test]
     fn render_scripts_escapes_pending_command_bidi_and_keeps_ascii(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()

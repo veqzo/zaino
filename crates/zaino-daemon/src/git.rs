@@ -394,6 +394,7 @@ fn spawn_and_capture(
     timeout: Duration,
     cancellation: Option<&CancellationToken>,
     limits: CaptureLimits<'_>,
+    stdin: Option<Vec<u8>>,
 ) -> Result<GitOutput, GitError> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return Err(GitError::Cancelled { args: args_display });
@@ -403,6 +404,17 @@ fn spawn_and_capture(
         args: args_display.clone(),
         source,
     })?;
+
+    let stdin_handle = stdin.and_then(|bytes| {
+        guard.child_mut().stdin.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                if let Err(err) = pipe.write_all(&bytes) {
+                    tracing::debug!(error = %err, "git stdin write ended early");
+                }
+            })
+        })
+    });
 
     let (stdout_handle, stdout_exceeded) =
         capture_pipe(guard.child_mut().stdout.take(), limits.stdout);
@@ -452,6 +464,11 @@ fn spawn_and_capture(
         std::thread::sleep(remaining.min(Duration::from_millis(10)));
     };
 
+    if let Some(handle) = stdin_handle
+        && handle.join().is_err()
+    {
+        tracing::debug!("git stdin writer thread panicked");
+    }
     let stdout = join_reader(stdout_handle, "stdout", &args_display)?;
     let stderr = join_reader(stderr_handle, "stderr", &args_display)?;
     check_output()?;
@@ -546,6 +563,26 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_git_raw_full_with_stdin(
+        programs, cwd, args, timeout, allow_file, ceiling, limits, None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal git runner helper")]
+fn run_git_raw_full_with_stdin<I, S>(
+    programs: &ProgramTable,
+    cwd: Option<&Path>,
+    args: I,
+    timeout: Duration,
+    allow_file: bool,
+    ceiling: Option<&Path>,
+    limits: CaptureLimits<'_>,
+    stdin: Option<Vec<u8>>,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let arg_list: Vec<std::ffi::OsString> = args
         .into_iter()
         .map(|arg| arg.as_ref().to_os_string())
@@ -575,7 +612,11 @@ where
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
         .env("GIT_HTTP_LOW_SPEED_TIME", "30")
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(dir) = cwd {
@@ -586,7 +627,14 @@ where
     }
 
     let cancellation = GIT_CANCELLATION.with(|current| current.borrow().clone());
-    spawn_and_capture(cmd, args_display, timeout, cancellation.as_ref(), limits)
+    spawn_and_capture(
+        cmd,
+        args_display,
+        timeout,
+        cancellation.as_ref(),
+        limits,
+        stdin,
+    )
 }
 
 /// Runs `git` with [`DEFAULT_GIT_TIMEOUT`] and requires a zero exit status.
@@ -768,6 +816,34 @@ where
     )
 }
 
+/// Runs a hardened read-only Git command in a workspace checkout with stdin and a stdout limit.
+pub(crate) fn run_workspace_git_stdin_bounded<I, S>(
+    programs: &ProgramTable,
+    cwd: Option<&Path>,
+    args: I,
+    stdin: Vec<u8>,
+    limit: u64,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let prefixed = workspace_git_args(WorkspaceGitAccess::ReadOnly, args);
+    run_git_raw_full_with_stdin(
+        programs,
+        cwd,
+        &prefixed,
+        DEFAULT_GIT_TIMEOUT,
+        false,
+        None,
+        CaptureLimits {
+            stdout: limit,
+            ..CaptureLimits::default()
+        },
+        Some(stdin),
+    )
+}
+
 /// Requires a zero exit status and redacts Git diagnostics.
 pub(crate) fn require_git_success<S: AsRef<OsStr>>(
     output: GitOutput,
@@ -931,6 +1007,7 @@ mod tests {
             Duration::from_millis(200),
             None,
             CaptureLimits::default(),
+            None,
         );
 
         assert!(

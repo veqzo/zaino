@@ -369,6 +369,20 @@ fn is_max_files_watch(err: &notify::Error) -> bool {
         )
 }
 
+fn record_max_files_watch(
+    err: &notify::Error,
+    degraded: &AtomicBool,
+    warned_max_files: &AtomicBool,
+) {
+    degraded.store(true, Ordering::Release);
+    if !warned_max_files.swap(true, Ordering::AcqRel) {
+        tracing::warn!(
+            error = %err,
+            "completion watcher hit file watch limit; entering degraded mode"
+        );
+    }
+}
+
 fn handle_watch_event(
     event: notify::Result<Event>,
     dirty: &AtomicBool,
@@ -378,14 +392,8 @@ fn handle_watch_event(
     match event {
         Ok(event) if event.kind.is_access() => {}
         Err(err) if is_max_files_watch(&err) => {
-            degraded.store(true, Ordering::Release);
+            record_max_files_watch(&err, degraded, warned_max_files);
             dirty.store(true, Ordering::Release);
-            if !warned_max_files.swap(true, Ordering::AcqRel) {
-                tracing::warn!(
-                    error = %err,
-                    "completion watcher hit file watch limit; entering degraded mode"
-                );
-            }
         }
         Ok(_) | Err(_) => {
             dirty.store(true, Ordering::Release);
@@ -425,7 +433,9 @@ struct Index {
     watched_dirs: HashMap<PathBuf, DirIdentity>,
     max_watched_dirs: usize,
     dirty: Arc<AtomicBool>,
-    degraded: Arc<AtomicBool>,
+    unreadable_degraded: bool,
+    watch_limit_degraded: Arc<AtomicBool>,
+    warned_max_files: Arc<AtomicBool>,
     warned_unreadable: HashSet<PathBuf>,
     last_rebuild: Option<std::time::Instant>,
     degraded_ttl: Duration,
@@ -453,13 +463,14 @@ impl Index {
             anyhow::bail!("too many files to watch in workspace (limit {max_watched_dirs})");
         }
         let dirty = Arc::new(AtomicBool::new(true));
-        let degraded = Arc::new(AtomicBool::new(false));
-        let warned_max_files = AtomicBool::new(false);
+        let watch_limit_degraded = Arc::new(AtomicBool::new(false));
+        let warned_max_files = Arc::new(AtomicBool::new(false));
         let flag = dirty.clone();
-        let degraded_flag = degraded.clone();
+        let degraded_flag = watch_limit_degraded.clone();
+        let warned_flag = warned_max_files.clone();
         let watch = RecommendedWatcher::new(
             move |event: notify::Result<Event>| {
-                handle_watch_event(event, &flag, &degraded_flag, &warned_max_files);
+                handle_watch_event(event, &flag, &degraded_flag, &warned_flag);
             },
             notify::Config::default().with_follow_symlinks(false),
         )?;
@@ -469,7 +480,9 @@ impl Index {
             watched_dirs: HashMap::new(),
             max_watched_dirs,
             dirty,
-            degraded,
+            unreadable_degraded: false,
+            watch_limit_degraded,
+            warned_max_files,
             warned_unreadable: HashSet::new(),
             last_rebuild: None,
             degraded_ttl: DEGRADED_REBUILD_TTL,
@@ -481,7 +494,7 @@ impl Index {
     }
 
     fn is_degraded(&self) -> bool {
-        self.degraded.load(Ordering::Acquire)
+        self.unreadable_degraded || self.watch_limit_degraded.load(Ordering::Acquire)
     }
 
     fn should_rebuild(&self) -> bool {
@@ -494,10 +507,10 @@ impl Index {
     }
 
     fn record_unreadable(&mut self, root: &Path, unreadable: Vec<PathBuf>) {
+        self.unreadable_degraded = !unreadable.is_empty();
         if unreadable.is_empty() {
             return;
         }
-        self.degraded.store(true, Ordering::Release);
         let mut newly_unreadable = Vec::new();
         for path in unreadable {
             if self.warned_unreadable.insert(path.clone()) {
@@ -529,6 +542,18 @@ impl Index {
         root: &Path,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
+        self.sync_watches_with(programs, root, cancel, |watch, dir| {
+            watch.watch(dir, RecursiveMode::NonRecursive)
+        })
+    }
+
+    fn sync_watches_with(
+        &mut self,
+        programs: &ProgramTable,
+        root: &Path,
+        cancel: &CancellationToken,
+        mut watch_dir: impl FnMut(&mut RecommendedWatcher, &Path) -> notify::Result<()>,
+    ) -> anyhow::Result<()> {
         let (needed_dirs, mut unreadable) =
             collect_watch_dirs(programs, root, self.max_watched_dirs, cancel)?;
         self.watched_dirs.retain(|dir, identity| {
@@ -550,9 +575,17 @@ impl Index {
             if self.watched_dirs.get(&dir) == Some(&identity) {
                 continue;
             }
-            match self.watch.watch(&dir, RecursiveMode::NonRecursive) {
+            match watch_dir(&mut self.watch, &dir) {
                 Ok(()) => {
                     self.watched_dirs.insert(dir, identity);
+                }
+                Err(err) if is_max_files_watch(&err) => {
+                    record_max_files_watch(
+                        &err,
+                        &self.watch_limit_degraded,
+                        &self.warned_max_files,
+                    );
+                    break;
                 }
                 Err(err)
                     if dir != root
@@ -1128,7 +1161,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let mut index = Index::new_with_limit(&programs, &root, &cancel, 16)?;
         index.degraded_ttl = Duration::from_millis(80);
-        index.degraded.store(true, Ordering::Release);
+        index.watch_limit_degraded.store(true, Ordering::Release);
         index.dirty.store(false, Ordering::Release);
         index.last_rebuild = Some(std::time::Instant::now());
 
@@ -1167,20 +1200,108 @@ mod tests {
         let programs = ProgramTable::default();
         let cancel = CancellationToken::new();
         let result = Index::new_with_limit(&programs, &root, &cancel, 16);
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
-        let mut index = result?;
-        index.rebuild(&programs, &root, &cancel)?;
-
+        let mut index = match result {
+            Ok(index) => index,
+            Err(err) => {
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+                return Err(err);
+            }
+        };
         assert!(index.is_degraded());
         assert!(index.watched_dirs.contains_key(&root));
         assert!(index.watched_dirs.contains_key(&readable));
         assert!(index.warned_unreadable.contains(&locked));
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+        index.rebuild(&programs, &root, &cancel)?;
+        assert!(!index.is_degraded());
         assert!(
             index
                 .search("main", &cancel)
                 .iter()
                 .any(|entry| entry.path == "src/main.rs")
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn index_clears_degraded_after_unreadable_dir_recovers() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        init_git(&root)?;
+        let locked = root.join("locked");
+        let readable = root.join("src");
+        std::fs::create_dir(&locked)?;
+        std::fs::create_dir(&readable)?;
+        std::fs::write(readable.join("main.rs"), "")?;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+            return Ok(());
+        }
+
+        let programs = ProgramTable::default();
+        let cancel = CancellationToken::new();
+        let mut index = match Index::new_with_limit(&programs, &root, &cancel, 16) {
+            Ok(index) => index,
+            Err(err) => {
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+                return Err(err);
+            }
+        };
+        assert!(index.is_degraded());
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+        index.sync_watches(&programs, &root, &cancel)?;
+        index.dirty.store(false, Ordering::Release);
+        index.degraded_ttl = Duration::ZERO;
+
+        assert!(
+            !index.is_degraded(),
+            "degraded mode must clear after unreadable dir is watched again"
+        );
+        assert!(index.watched_dirs.contains_key(&locked));
+        assert!(
+            !index.should_rebuild(),
+            "recovered index must stop TTL-driven rebuilds"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sync_watches_degrades_on_max_files_watch_and_keeps_partial_watch() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        init_git(&root)?;
+        let src = root.join("src");
+        let extra = root.join("extra");
+        std::fs::create_dir(&src)?;
+        std::fs::create_dir(&extra)?;
+
+        let programs = ProgramTable::default();
+        let cancel = CancellationToken::new();
+        let mut index = Index::new_with_limit(&programs, &root, &cancel, 16)?;
+        index.watched_dirs.clear();
+        let mut calls = 0usize;
+        index.sync_watches_with(&programs, &root, &cancel, |watch, path| {
+            calls += 1;
+            if calls == 2 {
+                return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+            }
+            watch.watch(path, RecursiveMode::NonRecursive)
+        })?;
+
+        assert!(index.is_degraded());
+        assert!(index.watch_limit_degraded.load(Ordering::Acquire));
+        assert!(index.watched_dirs.contains_key(&root));
+
+        // A clean follow-up sync with no unreadable dirs must not clear degraded
+        // while watch_limit_degraded is active.
+        index.sync_watches(&programs, &root, &cancel)?;
+        assert!(index.is_degraded());
         Ok(())
     }
 }

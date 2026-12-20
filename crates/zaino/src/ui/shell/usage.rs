@@ -433,6 +433,13 @@ impl ZainoShell {
                         |bar| {
                             bar.child(
                                 div()
+                                    .debug_selector(|| {
+                                        format!(
+                                            "usage-label-{}-{}",
+                                            window.label,
+                                            percent_label(window.used_percent, "unknown")
+                                        )
+                                    })
                                     .truncate()
                                     .text_color(colors::TEXT_2.to_hsla())
                                     .child(window.label.clone()),

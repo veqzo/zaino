@@ -139,10 +139,25 @@ async fn lineups_manual_refresh_displays_agy_windows(app: &mut TestAppContext) {
             },
         )]),
     });
-    client.set_usage_after_refresh(fixture(HarnessKind::Agy, 25.0, 35.0, RESET - 100));
+    let mut refreshed = fixture(HarnessKind::Agy, 18.0, 5.0, RESET - 100);
+    let windows = &mut refreshed.harnesses.get_mut("agy").expect("agy").windows;
+    let mut other_group = Vec::new();
+    for (window, period) in windows.iter_mut().zip(["5h", "Week"]) {
+        window.label = format!("Gemini Models · {period} used");
+        other_group.push(UsageWindowDto {
+            id: format!("other-{}", window.id),
+            label: format!("Claude and GPT models · {period} used"),
+            used_percent: Some(0.0),
+            ..window.clone()
+        });
+    }
+    windows.extend(other_group);
+    client.set_usage_after_refresh(refreshed);
     let view = start(app, &rt, &client).await;
     click(view, "nav-lineups");
+    assert!(view.debug_bounds("usage-sidebar-agy-unknown").is_some());
     assert!(view.debug_bounds("usage-table-agy-5h-unknown").is_some());
+    assert!(view.debug_bounds("usage-table-agy-week-unknown").is_some());
     wait_for(
         view,
         &rt,
@@ -155,10 +170,21 @@ async fn lineups_manual_refresh_displays_agy_windows(app: &mut TestAppContext) {
         &rt,
         "agy refresh did not display the snapshot",
         |view| {
-            view.debug_bounds("usage-table-agy-5h-25%").is_some()
-                && view.debug_bounds("usage-table-agy-week-35%").is_some()
+            view.debug_bounds("usage-table-agy-5h-18%").is_some()
+                && view.debug_bounds("usage-table-agy-week-5%").is_some()
         },
     );
+    for selector in [
+        "usage-label-Gemini Models · 5h used-18%",
+        "usage-label-Gemini Models · Week used-5%",
+        "usage-label-Claude and GPT models · 5h used-0%",
+        "usage-label-Claude and GPT models · Week used-0%",
+    ] {
+        assert!(view.debug_bounds(selector).is_some(), "{selector}");
+    }
+    assert!(view.debug_bounds("usage-sidebar-agy-18%").is_some());
+    click(view, "week");
+    assert!(view.debug_bounds("usage-sidebar-agy-5%").is_some());
 }
 
 fn lineup(id: &str, harness: HarnessKind) -> LineupDto {

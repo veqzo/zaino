@@ -29,16 +29,12 @@ fn parse(body: &Value) -> Vec<UsageWindow> {
 
 fn window(group: &str, bucket: &Value) -> Option<UsageWindow> {
     let id = bucket["id"].as_str().filter(|id| !id.is_empty())?;
-    let name = bucket["name"].as_str()?;
-    let duration_seconds = match bucket["window"]
-        .as_str()?
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "5h" => Some(5 * 3600),
-        "weekly" => Some(7 * 86400),
-        _ => None,
+    // The native bucket name describes remaining quota. Zaino displays usage.
+    let period = bucket["window"].as_str()?.trim();
+    let (label, duration_seconds) = match period.to_ascii_lowercase().as_str() {
+        "5h" => ("5h", Some(5 * 3600)),
+        "weekly" => ("Week", Some(7 * 86400)),
+        _ => (period, None),
     };
     let disabled = bucket["disabled"].as_bool().unwrap_or(false);
     let (used_percent, reset) = if disabled {
@@ -54,7 +50,7 @@ fn window(group: &str, bucket: &Value) -> Option<UsageWindow> {
     };
     Some(UsageWindow {
         id: id.into(),
-        label: format!("{group} · {name}"),
+        label: format!("{group} · {label} used"),
         duration_seconds,
         used_percent,
         resets_at_epoch_seconds: reset,

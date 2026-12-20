@@ -49,3 +49,46 @@ fn adapters_report_pending_guards_slot() {
         );
     }
 }
+
+#[test]
+fn agy_usage_labels_describe_the_consumed_share() -> Result<(), &'static str> {
+    use serde_json::json;
+    use zaino_harness::UsageReader;
+
+    let UsageReader::Command(reader) = Harness::Agy.usage_reader() else {
+        return Err("agy usage requires a manual command");
+    };
+    let group = |name: &str, short: f64, week: f64| {
+        json!({
+            "name": name,
+            "buckets": [
+                {"id": "short", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": short},
+                {"id": "week", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": week}
+            ]
+        })
+    };
+    let windows = (reader.parse)(&json!({
+        "status": "SUCCESS",
+        "command": {"name": "usage", "data": {"groups": [
+            group("Gemini Models", 0.82, 0.95),
+            group("Claude and GPT models", 1.0, 0.0)
+        ]}}
+    }));
+    let displayed: Vec<_> = windows
+        .iter()
+        .map(|window| {
+            let used = window.used_percent.expect("available window");
+            format!("{} {used:.0}%", window.label)
+        })
+        .collect();
+    assert_eq!(
+        displayed,
+        [
+            "Gemini Models · 5h used 18%",
+            "Gemini Models · Week used 5%",
+            "Claude and GPT models · 5h used 0%",
+            "Claude and GPT models · Week used 100%",
+        ]
+    );
+    Ok(())
+}

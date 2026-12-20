@@ -1627,6 +1627,121 @@ mod tests {
     }
 
     #[gpui::test]
+    fn render_scripts_warns_when_interpreter_runs_checkout_script(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+
+        page.update(view, |page, cx| {
+            page.scripts = Some(vec![
+                // Must trigger: an interpreter runs a checkout-relative script without a separator.
+                zaino_protocol::PendingApproval {
+                    id: "script-bash".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "bash check.sh".to_owned(),
+                },
+                zaino_protocol::PendingApproval {
+                    id: "script-python".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "python check.py".to_owned(),
+                },
+                // Nearest non-script subcommand: must not trigger.
+                zaino_protocol::PendingApproval {
+                    id: "script-cargo".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "cargo test".to_owned(),
+                },
+            ]);
+            cx.notify();
+        });
+        view.run_until_parked();
+
+        assert!(
+            view.debug_bounds("settings-script-path-warning-0")
+                .is_some(),
+            "`bash check.sh` runs a checkout-relative script and should show a warning"
+        );
+        assert!(
+            view.debug_bounds("settings-script-path-warning-1")
+                .is_some(),
+            "`python check.py` runs a checkout-relative script and should show a warning"
+        );
+        assert!(
+            view.debug_bounds("settings-script-path-warning-2")
+                .is_none(),
+            "`cargo test` names no script and should not show a warning"
+        );
+    }
+
+    #[gpui::test]
+    fn render_scripts_ignores_paths_outside_checkout(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+
+        page.update(view, |page, cx| {
+            page.scripts = Some(vec![
+                // Must not trigger: Windows absolute path outside the checkout.
+                zaino_protocol::PendingApproval {
+                    id: "script-drive".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: r"C:\tools\lint.exe".to_owned(),
+                },
+                // Must not trigger: home-relative path outside the checkout.
+                zaino_protocol::PendingApproval {
+                    id: "script-home".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "~/bin/x".to_owned(),
+                },
+                // Must not trigger: interpreter runs an absolute script outside the checkout.
+                zaino_protocol::PendingApproval {
+                    id: "script-interpreter-outside".to_owned(),
+                    harness: "workspace".to_owned(),
+                    store_path: "/tmp/repo".to_owned(),
+                    old: None,
+                    new: "bash /tmp/check.sh".to_owned(),
+                },
+            ]);
+            cx.notify();
+        });
+        view.run_until_parked();
+
+        assert!(
+            view.debug_bounds("settings-script-path-warning-0")
+                .is_none(),
+            r"`C:\tools\lint.exe` is outside the checkout and should not show a warning"
+        );
+        assert!(
+            view.debug_bounds("settings-script-path-warning-1")
+                .is_none(),
+            "`~/bin/x` is outside the checkout and should not show a warning"
+        );
+        assert!(
+            view.debug_bounds("settings-script-path-warning-2")
+                .is_none(),
+            "`bash /tmp/check.sh` runs a file outside the checkout and should not show a warning"
+        );
+    }
+
+    #[gpui::test]
     fn render_scripts_escapes_pending_command_bidi_and_keeps_ascii(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()

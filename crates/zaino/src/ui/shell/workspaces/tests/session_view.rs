@@ -65,19 +65,29 @@ async fn new_session_previews_workspace_pack(app: &mut TestAppContext) {
         role_name: None,
         harness_installed: true,
         directory_issue: None,
-        total_at_start_tokens: 73,
+        total_at_start_tokens: 78,
         warnings: vec![],
-        rows: vec![EffectiveConfigRowDto {
-            name: "rules.md".into(),
-            path: "rules.md".into(),
-            category: ConfigCategoryKind::Rules,
-            timing: LoadTimingKind::AtStart,
-            source: ItemSourceDto::Project,
-            tokens: TokenEstimateDto::Exact { tokens: 73 },
-        }],
+        rows: vec![
+            EffectiveConfigRowDto {
+                name: "rules.md".into(),
+                path: "rules.md".into(),
+                category: ConfigCategoryKind::Rules,
+                timing: LoadTimingKind::AtStart,
+                source: ItemSourceDto::Project,
+                tokens: TokenEstimateDto::Exact { tokens: 73 },
+            },
+            EffectiveConfigRowDto {
+                name: "native-skill".into(),
+                path: "native-skill/SKILL.md".into(),
+                category: ConfigCategoryKind::Skills,
+                timing: LoadTimingKind::AtStart,
+                source: ItemSourceDto::Project,
+                tokens: TokenEstimateDto::Exact { tokens: 5 },
+            },
+        ],
     });
     fixture.click("role-reviewer");
-    fixture.click("Loads 0 of 0 skills, 1 rules, 0 MCP · ≈73 tok");
+    fixture.click("Loads 1 of 1 skills, 1 rules, 0 MCP · ≈78 tok");
     fixture.wait("pack-item-rules.md");
     let calls = fixture.client.effective_calls();
     let last = calls.last().unwrap();

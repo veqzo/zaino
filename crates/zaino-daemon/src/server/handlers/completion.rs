@@ -21,11 +21,11 @@ type Slot = Mutex<Option<Index>>;
 const MAX_WATCHED_DIRS: usize = 4096;
 const IDLE_WATCH_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn is_skipped_watch_dir(name: &std::ffi::OsStr) -> bool {
+fn is_skipped_watch_dir(name: &std::ffi::OsStr, is_root: bool) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    name.eq_ignore_ascii_case(".git") || matches!(name, "target" | "node_modules")
+    name.eq_ignore_ascii_case(".git") || (is_root && matches!(name, "target" | "node_modules"))
 }
 
 #[cfg(unix)]
@@ -109,6 +109,7 @@ fn collect_watch_dirs(
                 ));
             }
         };
+        let is_root = dir == root;
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -126,7 +127,7 @@ fn collect_watch_dirs(
                     ));
                 }
             };
-            if is_skipped_watch_dir(&entry.file_name()) {
+            if is_skipped_watch_dir(&entry.file_name(), is_root) {
                 continue;
             }
             let Ok(file_type) = entry.file_type() else {
@@ -142,11 +143,23 @@ fn collect_watch_dirs(
 
 /// Only sockets hold strong references. Switching Workspace or disconnecting
 /// releases the previous watch when the last user leaves.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Completions {
     shared: Arc<Mutex<HashMap<String, Weak<Slot>>>>,
     current: Arc<Mutex<Option<Lease>>>,
     next_generation: Arc<AtomicU64>,
+    idle_timeout: Duration,
+}
+
+impl Default for Completions {
+    fn default() -> Self {
+        Self {
+            shared: Arc::default(),
+            current: Arc::default(),
+            next_generation: Arc::default(),
+            idle_timeout: IDLE_WATCH_TIMEOUT,
+        }
+    }
 }
 
 struct Lease {
@@ -179,11 +192,20 @@ impl Completions {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn with_idle_timeout(idle_timeout: Duration) -> Self {
+        Self {
+            idle_timeout,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn connection(&self) -> Self {
         Self {
             shared: self.shared.clone(),
             current: Arc::default(),
             next_generation: Arc::default(),
+            idle_timeout: self.idle_timeout,
         }
     }
 
@@ -202,11 +224,12 @@ impl Completions {
             })
         };
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let idle_timeout = self.idle_timeout;
         let idle_reap = tokio::runtime::Handle::try_current().ok().map(|handle| {
             let current = self.current.clone();
             handle
                 .spawn(async move {
-                    tokio::time::sleep(IDLE_WATCH_TIMEOUT).await;
+                    tokio::time::sleep(idle_timeout).await;
                     if let Ok(mut guard) = current.lock()
                         && guard
                             .as_ref()
@@ -668,6 +691,108 @@ mod tests {
 
         let guard = ensure_index(&slot, &root, &cancel, Index::new)?;
         assert!(guard.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_clears_lease_after_timeout_and_new_acquire_aborts_old_reaper()
+    -> anyhow::Result<()> {
+        tokio::time::pause();
+        let timeout = Duration::from_secs(10);
+        let completions = Completions::with_idle_timeout(timeout);
+
+        let _slot1 = completions.acquire("ws-1".to_owned())?;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        {
+            let guard = completions
+                .current
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned"))?;
+            anyhow::ensure!(
+                guard
+                    .as_ref()
+                    .is_some_and(|lease| lease.workspace_id == "ws-1")
+            );
+        }
+
+        // Re-acquiring replaces the lease and aborts the previous reaper.
+        let _slot2 = completions.acquire("ws-2".to_owned())?;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        {
+            let guard = completions
+                .current
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned"))?;
+            anyhow::ensure!(
+                guard
+                    .as_ref()
+                    .is_some_and(|lease| lease.workspace_id == "ws-2"),
+                "old reaper must not clear the new lease"
+            );
+        }
+
+        // Advancing past the second lease's idle timeout reaps it.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        {
+            let guard = completions
+                .current
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned"))?;
+            anyhow::ensure!(guard.is_none(), "idle reaper must clear lease");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_tracked_target_dir_is_watched_while_root_target_is_skipped() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        init_git(&root)?;
+        std::fs::create_dir_all(root.join("target/debug"))?;
+        std::fs::write(root.join("target/debug/bin"), "")?;
+        std::fs::create_dir_all(root.join("docs/target"))?;
+        std::fs::write(root.join("docs/target/initial.md"), "")?;
+
+        let add = std::process::Command::new("git")
+            .args(["add", "docs/target/initial.md"])
+            .current_dir(&root)
+            .status()?;
+        anyhow::ensure!(add.success(), "git add failed");
+
+        let programs = ProgramTable::default();
+        let cancel = CancellationToken::new();
+        let mut index = Index::new_with_limit(&root, &cancel, 16)?;
+        index.rebuild(&programs, &root, &cancel)?;
+
+        assert!(index.watched_dirs.contains_key(&root.join("docs")));
+        assert!(index.watched_dirs.contains_key(&root.join("docs/target")));
+        assert!(!index.watched_dirs.contains_key(&root.join("target")));
+
+        index.dirty.store(false, Ordering::Release);
+        std::fs::write(root.join("docs/target/new-guide.md"), "")?;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !index.dirty.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        anyhow::ensure!(
+            index.dirty.load(Ordering::Acquire),
+            "watcher did not mark index dirty on new file in docs/target"
+        );
+
+        index.rebuild(&programs, &root, &cancel)?;
+        let matches = index.search("new-guide", &cancel);
+        assert!(
+            matches
+                .iter()
+                .any(|entry| entry.path == "docs/target/new-guide.md"),
+            "expected docs/target/new-guide.md in completions, got {matches:?}"
+        );
         Ok(())
     }
 }

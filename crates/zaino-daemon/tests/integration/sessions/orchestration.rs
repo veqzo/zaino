@@ -1374,3 +1374,235 @@ async fn parent_reply_to_child_result_is_not_forwarded_to_grandparent() -> anyho
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn slow_child_creation_does_not_delay_archive_in_another_tree() -> anyhow::Result<()> {
+    let (daemon, mut ws, parent, server) = lead().await?;
+    let other = send_rpc(
+        &mut ws,
+        40,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id": parent["workspace_id"],
+            "harness": "agy",
+            "role": "lead"
+        })),
+    )
+    .await?;
+    assert!(other["error"].is_null(), "{other}");
+    let other_id = other["result"]["session"]["id"]
+        .as_str()
+        .context("other session id")?
+        .to_owned();
+
+    let home = daemon.tmp.path();
+    std::fs::write(home.join(".zaino/roles/build.toml"), "name = 'Build'\n")?;
+    std::fs::write(
+        home.join(".zaino/lineups/team.toml"),
+        "[roles.build]\nharness = 'agy'\n",
+    )?;
+    let activated = send_rpc(&mut ws, 39, "lineup.activate", Some(json!({"id":"team"}))).await?;
+    assert_eq!(activated["result"]["active_id"], "team");
+    let repo = home.join("repo");
+
+    let hold = repo.join(".fake-acp-hold-new-session");
+    let waiting = repo.join(".fake-acp-waiting-new-session");
+    std::fs::write(&hold, b"hold")?;
+
+    let server_for_child = server.clone();
+    let create_task = tokio::spawn(async move {
+        call(
+            &server_for_child,
+            "create_session",
+            json!({"role":"build","prompt":"slow child"}),
+        )
+        .await
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !waiting.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child Harness did not reach session/new"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let archive = tokio::time::timeout(
+        Duration::from_secs(1),
+        send_rpc(
+            &mut ws,
+            41,
+            METHOD_SESSION_ARCHIVE,
+            Some(json!({"session_id": other_id})),
+        ),
+    )
+    .await
+    .context("session.archive in another tree was delayed by slow child creation")??;
+    assert!(archive["error"].is_null(), "{archive}");
+
+    std::fs::remove_file(&hold)?;
+    let created = create_task.await??;
+    assert!(created["id"].is_string(), "{created}");
+    Ok(())
+}
+
+fn commit_readme(repo: &Path) -> anyhow::Result<()> {
+    std::fs::write(repo.join("README.md"), "init\n")?;
+    for args in [
+        vec!["add", "README.md"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output()?
+                .status
+                .success()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_create_workspace_calls_cannot_exceed_limit() -> anyhow::Result<()> {
+    let (daemon, _, _, server) = lead().await?;
+    commit_readme(&daemon.tmp.path().join("repo"))?;
+
+    for i in 0..15 {
+        let created = call(
+            &server,
+            "create_workspace",
+            json!({"branch": format!("wt-{i}")}),
+        )
+        .await?;
+        assert!(created["workspace"]["id"].is_string(), "{created}");
+    }
+
+    let (a, b) = tokio::join!(
+        post(
+            &server,
+            "tools/call",
+            json!({"name": "create_workspace", "arguments": {"branch": "wt-15a"}}),
+        ),
+        post(
+            &server,
+            "tools/call",
+            json!({"name": "create_workspace", "arguments": {"branch": "wt-15b"}}),
+        ),
+    );
+    let body_a: Value = serde_json::from_slice(&a?.bytes().await?)?;
+    let body_b: Value = serde_json::from_slice(&b?.bytes().await?)?;
+    let a_ok = body_a["result"]["isError"] != true;
+    let b_ok = body_b["result"]["isError"] != true;
+    assert_ne!(
+        a_ok, b_ok,
+        "expected exactly one to succeed: {body_a} | {body_b}"
+    );
+
+    let err_body = if a_ok { &body_b } else { &body_a };
+    let err_msg = err_body["result"]["content"][0]["text"]
+        .as_str()
+        .context("error text")?;
+    assert!(err_msg.contains("limit"), "{err_msg}");
+
+    let next_err = refused(&server, "create_workspace", json!({"branch": "wt-16"})).await?;
+    assert!(next_err.contains("limit"), "{next_err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_create_workspace_frees_reserved_slot() -> anyhow::Result<()> {
+    let (daemon, _, _, server) = lead().await?;
+    commit_readme(&daemon.tmp.path().join("repo"))?;
+
+    for i in 0..15 {
+        let created = call(
+            &server,
+            "create_workspace",
+            json!({"branch": format!("wt-{i}")}),
+        )
+        .await?;
+        assert!(created["workspace"]["id"].is_string(), "{created}");
+    }
+
+    let err = refused(
+        &server,
+        "create_workspace",
+        json!({"branch": "-bad-branch"}),
+    )
+    .await?;
+    assert!(err.contains("Cannot create worktree"), "{err}");
+
+    let created = call(&server, "create_workspace", json!({"branch": "wt-15"})).await?;
+    assert!(created["workspace"]["id"].is_string(), "{created}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_create_session_frees_reserved_slot() -> anyhow::Result<()> {
+    let (daemon, mut ws, _, server) = lead().await?;
+    let home = daemon.tmp.path();
+    std::fs::write(home.join(".zaino/roles/build.toml"), "name = 'Build'\n")?;
+    std::fs::write(
+        home.join(".zaino/lineups/team.toml"),
+        "[roles.build]\nharness = 'agy'\n",
+    )?;
+    let activated = send_rpc(&mut ws, 39, "lineup.activate", Some(json!({"id":"team"}))).await?;
+    assert_eq!(activated["result"]["active_id"], "team");
+
+    for i in 0..3 {
+        let created = call(
+            &server,
+            "create_session",
+            json!({"role": "build", "prompt": format!("child-{i}")}),
+        )
+        .await?;
+        assert!(created["id"].is_string(), "{created}");
+    }
+
+    let repo = home.join("repo");
+    let hold = repo.join(".fake-acp-hold-new-session");
+    let waiting = repo.join(".fake-acp-waiting-new-session");
+    std::fs::write(&hold, b"hold")?;
+
+    let server_clone = server.clone();
+    let slow_task = tokio::spawn(async move {
+        call(
+            &server_clone,
+            "create_session",
+            json!({"role": "build", "prompt": "cancelled-child"}),
+        )
+        .await
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !waiting.exists() {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Abort the in-flight request task and release the hold file; the slot must be freed.
+    slow_task.abort();
+    drop(slow_task.await);
+    std::fs::remove_file(&hold)?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let fourth = call(
+        &server,
+        "create_session",
+        json!({"role": "build", "prompt": "fourth-child"}),
+    )
+    .await?;
+    assert!(fourth["id"].is_string(), "{fourth}");
+    Ok(())
+}

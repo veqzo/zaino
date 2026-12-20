@@ -33,6 +33,10 @@ fn record_path(paths: &DaemonPaths) -> std::path::PathBuf {
     paths.data_dir().join("command-approvals.json")
 }
 
+/// Longest wait for the approval record lock. Callers run on blocking threads.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
 fn lock_record(paths: &DaemonPaths) -> Result<File, GenerateError> {
     let path = paths.data_dir().join("command-approvals.lock");
     let file = open_lock_file(&path).map_err(|source| GenerateError::ApprovalIo {
@@ -40,14 +44,27 @@ fn lock_record(paths: &DaemonPaths) -> Result<File, GenerateError> {
         source,
     })?;
     // Keep the lock file in place so every process locks the same file.
-    file.try_lock().map_err(|error| GenerateError::ApprovalIo {
-        path,
-        source: match error {
-            std::fs::TryLockError::WouldBlock => io::Error::other("command approval is in use"),
-            std::fs::TryLockError::Error(source) => source,
-        },
-    })?;
-    Ok(file)
+    // Holders are short, so wait briefly instead of failing a concurrent caller at once.
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(LOCK_POLL);
+            }
+            Err(error) => {
+                return Err(GenerateError::ApprovalIo {
+                    path,
+                    source: match error {
+                        std::fs::TryLockError::WouldBlock => {
+                            io::Error::other("command approval is in use")
+                        }
+                        std::fs::TryLockError::Error(source) => source,
+                    },
+                });
+            }
+        }
+    }
 }
 
 fn load(paths: &DaemonPaths) -> Result<Option<Record>, GenerateError> {

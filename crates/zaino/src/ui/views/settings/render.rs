@@ -712,24 +712,120 @@ fn read_only_row(label: &'static str, value: &str) -> Div {
         )
 }
 
-/// Returns a short warning when `command` names a relative path inside the checkout.
+/// Script interpreters whose argument is a file inside the checkout.
+const SCRIPT_INTERPRETERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "pwsh",
+    "powershell",
+    "python",
+    "python3",
+    "py",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+];
+
+/// Returns a short warning when `command` runs a file inside the checkout.
 ///
-/// Heuristic: splits `command` on whitespace, strips surrounding quotes, and flags any
-/// non-flag token that is not an absolute path or URL (`/` or `://`) and contains a
-/// path separator (`/` or `\`), such as `./scripts/check.sh` or `scripts/check.sh`.
-/// Bare tool invocations like `cargo test` do not match.
+/// Heuristic: splits `command` on whitespace and strips surrounding quotes. It flags a
+/// relative checkout path token with a path separator (`/` or `\`), such as
+/// `./scripts/check.sh` or `scripts/check.sh`, and an interpreter command whose script
+/// argument is a checkout-relative file without a separator, such as `bash check.sh` or
+/// `python check.py`. Absolute paths (`/`, `\`, drive prefixes), home paths (`~`) and URLs
+/// point outside the checkout and do not match. Bare tool invocations like `cargo test` do
+/// not match.
 fn script_checkout_path_warning(command: &str) -> Option<&'static str> {
-    let names_checkout_path = command.split_whitespace().any(|raw| {
-        let token = raw.trim_matches(|ch| ch == '"' || ch == '\'');
-        !token.is_empty()
-            && !token.starts_with('-')
-            && !token.starts_with('/')
-            && !token.contains("://")
+    let tokens: Vec<&str> = command
+        .split_whitespace()
+        .map(|raw| raw.trim_matches(|ch| ch == '"' || ch == '\''))
+        .filter(|token| !token.is_empty())
+        .collect();
+    let names_checkout_path = tokens.iter().any(|token| {
+        !token.starts_with('-')
             && (token.contains('/') || token.contains('\\'))
+            && is_checkout_relative(token)
     });
-    names_checkout_path.then_some(
+    let runs_checkout_script =
+        interpreter_script_argument(&tokens).is_some_and(is_checkout_relative);
+    (names_checkout_path || runs_checkout_script).then_some(
         "Warning: the file behind this command can be edited by an agent after approval.",
     )
+}
+
+/// Returns the script argument when `tokens` starts with an interpreter command.
+fn interpreter_script_argument<'a>(tokens: &[&'a str]) -> Option<&'a str> {
+    let program = program_name(tokens.first()?);
+    let program = program
+        .strip_suffix(".exe")
+        .or_else(|| program.strip_suffix(".EXE"))
+        .unwrap_or(program);
+    if !SCRIPT_INTERPRETERS
+        .iter()
+        .any(|interpreter| program.eq_ignore_ascii_case(interpreter))
+    {
+        return None;
+    }
+    for token in tokens.iter().skip(1) {
+        if token.starts_with('-') {
+            // Inline code, module selection or encoded commands end the script-file search:
+            // the body after these options is not a checkout script path.
+            let flag = token.to_ascii_lowercase();
+            if matches!(
+                flag.as_str(),
+                "-c" | "-e" | "-m" | "--eval" | "--command" | "-command" | "-encodedcommand"
+            ) {
+                return None;
+            }
+            continue;
+        }
+        return Some(token);
+    }
+    None
+}
+
+fn program_name(program: &str) -> &str {
+    program.rsplit(['/', '\\']).next().unwrap_or(program)
+}
+
+/// Returns false for tokens that name a path outside the checkout or a URL.
+fn is_checkout_relative(token: &str) -> bool {
+    if token.starts_with('/')
+        || token.starts_with('\\')
+        || token.starts_with('~')
+        || token.contains("://")
+    {
+        return false;
+    }
+    let mut chars = token.chars();
+    if let (Some(first), Some(':')) = (chars.next(), chars.next())
+        && first.is_ascii_alphabetic()
+    {
+        return false;
+    }
+    // A path that walks above its starting directory leaves the checkout.
+    let mut depth = 0usize;
+    for segment in token.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    true
 }
 
 fn text_field(

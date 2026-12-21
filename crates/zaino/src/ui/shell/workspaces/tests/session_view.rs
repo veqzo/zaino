@@ -1519,3 +1519,20 @@ async fn composer_shows_degraded_completion_notice_and_clears_offline(app: &mut 
             .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
     }
 }
+
+#[gpui::test]
+async fn timeline_renders_keyed_main_plan(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate":"plan_update","plan":{"type":"items","planId":"plan","entries":[
+                    {"content":"Review changes","status":"in_progress"}
+                ]}
+            }),
+        },
+    );
+    fixture.wait("session-plan-1");
+}

@@ -5,6 +5,7 @@ pub(crate) mod adapter;
 mod config;
 mod credential_relay;
 mod discovery;
+mod progress;
 pub(crate) mod store;
 
 use std::collections::{BTreeMap, HashMap};
@@ -147,7 +148,10 @@ struct SessionRecord {
 impl SessionRecord {
     fn metadata(&self) -> PersistedSessionMeta {
         PersistedSessionMeta {
-            dto: self.dto.clone(),
+            dto: SessionDto {
+                progress: None,
+                ..self.dto.clone()
+            },
             effective_config: self.effective_config.clone(),
             pending_results: self.pending_results.clone(),
             cwd: self.cwd.clone(),
@@ -502,6 +506,7 @@ impl SessionManager {
         let missing = discovery::missing(discovery.as_ref()).await;
         let now = now_epoch_ms();
         let dto = SessionDto {
+            progress: None,
             id: session_id.clone(),
             workspace_id: workspace.id,
             harness: adapter.id().to_owned(),
@@ -1390,7 +1395,16 @@ impl SessionManager {
                         {
                             notice = Some(failure);
                         }
+                        let changed = progress::reduce(&mut guard.dto.progress, &event);
                         record_and_emit(&mut guard, &manager.notifications, event);
+                        if changed {
+                            let progress = guard.dto.progress.clone().unwrap_or_default();
+                            record_and_emit(
+                                &mut guard,
+                                &manager.notifications,
+                                SessionEventKind::ProgressChanged { progress },
+                            );
+                        }
                     }
                     AcpIncoming::SelectionChanged(change) => {
                         let mut guard = entry.record.lock().await;

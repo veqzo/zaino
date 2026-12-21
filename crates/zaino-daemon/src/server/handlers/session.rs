@@ -183,6 +183,7 @@ pub(super) async fn handle_session_archive(
 pub(super) async fn handle_session_subscribe(
     state: &ServerState,
     params: Option<Value>,
+    session_progress: bool,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionSubscribeParams = parse_required_params(params)?;
     let result = state
@@ -190,5 +191,25 @@ pub(super) async fn handle_session_subscribe(
         .subscribe(&parsed.session_id, parsed.after_seq)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-    to_json(&result)
+    let mut wire = to_json(&result)?;
+    if !session_progress && let Some(events) = wire["events"].as_array_mut() {
+        for event in events {
+            adapt_legacy_event(event);
+        }
+    }
+    Ok(wire)
+}
+
+/// Older Clients require contiguous sequence numbers and decode a closed event enum.
+/// Keep each envelope and use their generic ACP event for the new event kind.
+pub(in crate::server) fn adapt_legacy_event(envelope: &mut Value) {
+    let event = &mut envelope["event"];
+    if event["kind"] == "progress_changed" {
+        *event = serde_json::json!({"kind":"agent_update","update":{"sessionUpdate":"progress_changed"}});
+    } else if event["kind"] == "agent_update"
+        && event["update"]["sessionUpdate"] != "plan"
+        && let Some(entries) = zaino_protocol::main_plan_entries(&event["update"])
+    {
+        event["update"] = serde_json::json!({"sessionUpdate":"plan","entries":entries});
+    }
 }

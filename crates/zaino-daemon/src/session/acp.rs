@@ -524,7 +524,7 @@ impl AcpClient {
                 "initialize",
                 json!({
                     "protocolVersion": 1,
-                    "clientCapabilities": {},
+                    "clientCapabilities": {"plan": {}},
                     "clientInfo": {
                         "name": "zaino-daemon",
                         "version": env!("CARGO_PKG_VERSION")

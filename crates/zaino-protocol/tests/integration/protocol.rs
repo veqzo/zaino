@@ -99,6 +99,7 @@ fn jsonrpc_envelopes_and_phase1_schemas_round_trip() {
         client_name: "zaino".to_owned(),
         client_version: "0.1.0".to_owned(),
         capabilities: ClientCapabilities {
+            session_progress: true,
             live_notifications: true,
         },
     };

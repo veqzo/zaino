@@ -116,6 +116,12 @@ impl SessionDiskStore {
                 Vec::new()
             };
 
+            // Old logs can contain only raw ACP updates. Replay them without emitting new events.
+            meta.dto.progress = None;
+            for envelope in &events {
+                super::progress::reduce(&mut meta.dto.progress, &envelope.event);
+            }
+
             // Recover a selection event written before its metadata snapshot.
             for event in events
                 .iter()
@@ -196,6 +202,7 @@ mod tests {
     fn session_dto_omits_false_policy_rules_unenforced_and_meta_parses_without_it()
     -> std::io::Result<()> {
         let dto = SessionDto {
+            progress: None,
             id: "sess-1".to_owned(),
             workspace_id: "ws-1".to_owned(),
             harness: "fake".to_owned(),

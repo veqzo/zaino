@@ -110,6 +110,9 @@ pub enum ConfigCategoryKind {
 /// Client capability flags sent during `initialize`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientCapabilities {
+    /// Client understands the `progress_changed` Session event.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_progress: bool,
     /// Client supports receiving live `config.changed` / `sync.status_changed` / `packages.changed` pushes.
     #[serde(default)]
     pub live_notifications: bool,
@@ -989,6 +992,9 @@ pub struct SessionSelection {
 /// Wire representation of a Daemon Session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDto {
+    /// Progress derived from the Session event log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<crate::SessionProgress>,
     /// Daemon-assigned Session identifier.
     pub id: String,
     /// Parent Workspace identifier.
@@ -1052,6 +1058,11 @@ pub struct SessionEventEnvelope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionEventKind {
+    /// The main plan changed the Session Progress.
+    ProgressChanged {
+        /// New progress, including an absent Step when the plan clears.
+        progress: crate::SessionProgress,
+    },
     /// Session state transitioned.
     StateChanged {
         /// New Session state.

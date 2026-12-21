@@ -5,7 +5,7 @@ mod config;
 mod lineup;
 mod packages;
 mod rtk;
-mod session;
+pub(super) mod session;
 mod status;
 pub(super) mod workspace;
 
@@ -80,7 +80,7 @@ pub(crate) struct ServerState {
 
 pub(crate) async fn dispatch_request(
     state: &ServerState,
-    initialized: &mut bool,
+    client: &mut Option<zaino_protocol::ClientCapabilities>,
     req: JsonRpcRequest,
     cancellation: CancellationToken,
 ) -> Option<(JsonRpcResponse, bool)> {
@@ -97,7 +97,7 @@ pub(crate) async fn dispatch_request(
     // Notifications from client without `id` do not expect a response, except invalid requests.
     let id = req.id?;
 
-    if req.method != METHOD_INITIALIZE && !*initialized {
+    if req.method != METHOD_INITIALIZE && client.is_none() {
         return Some((
             JsonRpcResponse::err(Some(id), JsonRpcError::not_initialized()),
             false,
@@ -105,7 +105,7 @@ pub(crate) async fn dispatch_request(
     }
 
     let result = match req.method.as_str() {
-        METHOD_INITIALIZE => handle_initialize(state, initialized, req.params).await,
+        METHOD_INITIALIZE => handle_initialize(state, client, req.params).await,
         METHOD_DAEMON_STATUS => handle_daemon_status(state, req.params).await,
         METHOD_DAEMON_RESTART => handle_daemon_restart(state, req.params),
         METHOD_DAEMON_SHUTDOWN => reject_unexpected_params(req.params)
@@ -182,7 +182,14 @@ pub(crate) async fn dispatch_request(
         METHOD_SESSION_SET_MODE => handle_session_set_mode(state, req.params).await,
         METHOD_SESSION_PERMISSION => handle_session_permission(state, req.params).await,
         METHOD_SESSION_ARCHIVE => handle_session_archive(state, req.params).await,
-        METHOD_SESSION_SUBSCRIBE => handle_session_subscribe(state, req.params).await,
+        METHOD_SESSION_SUBSCRIBE => {
+            handle_session_subscribe(
+                state,
+                req.params,
+                client.as_ref().is_some_and(|c| c.session_progress),
+            )
+            .await
+        }
         other => Err(JsonRpcError::method_not_found(other)),
     };
 

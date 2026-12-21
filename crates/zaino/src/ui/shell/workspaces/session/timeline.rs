@@ -323,7 +323,9 @@ impl Timeline {
                 self.thinking = false;
                 self.expire_permissions();
             }
-            SessionEventKind::AgentUpdate { .. } | SessionEventKind::ModelModeChanged { .. } => {}
+            SessionEventKind::ProgressChanged { .. }
+            | SessionEventKind::AgentUpdate { .. }
+            | SessionEventKind::ModelModeChanged { .. } => {}
         }
     }
 
@@ -526,14 +528,10 @@ impl Tool {
 
 impl Update {
     fn parse(update: &Value) -> Self {
-        match field(update, "sessionUpdate") {
-            Some("usage_update") => match (update["used"].as_u64(), update["size"].as_u64()) {
-                (Some(used), Some(size)) => Self::Usage(ContextUsage { used, size }),
-                _ => Self::Ignored,
-            },
-            Some("agent_thought_chunk") => Self::Thought,
-            Some("plan") => Self::Plan(
-                items(update, "entries")
+        if let Some(entries) = zaino_protocol::main_plan_entries(update) {
+            return Self::Plan(
+                entries
+                    .iter()
                     .filter_map(|entry| {
                         Some(Step {
                             text: field(entry, "content")?.into(),
@@ -545,7 +543,14 @@ impl Update {
                         })
                     })
                     .collect(),
-            ),
+            );
+        }
+        match field(update, "sessionUpdate") {
+            Some("usage_update") => match (update["used"].as_u64(), update["size"].as_u64()) {
+                (Some(used), Some(size)) => Self::Usage(ContextUsage { used, size }),
+                _ => Self::Ignored,
+            },
+            Some("agent_thought_chunk") => Self::Thought,
             Some("tool_call" | "tool_call_update") => {
                 ToolUpdate::parse(update).map_or(Self::Ignored, Self::Tool)
             }

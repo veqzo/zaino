@@ -1423,6 +1423,7 @@ impl DaemonClient for MockDaemonClient {
                 })?;
             let id = format!("sess-{}", guard.len() + 1);
             let session = SessionDto {
+                progress: None,
                 mode: None,
                 id,
                 workspace_id: params.workspace_id,

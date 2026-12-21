@@ -535,7 +535,7 @@ async fn handle_connection(
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut notif_rx = state.notifications.subscribe();
-    let mut initialized = false;
+    let mut client = None;
     let mut pending = VecDeque::new();
     let read_deadline = tokio::time::sleep(read_timeout);
     tokio::pin!(read_deadline);
@@ -581,7 +581,7 @@ async fn handle_connection(
                         }) {
                             cancellation.cancel();
                         }
-                        let request = process_text_frame(&state, &mut initialized, text.as_ref(), cancellation.clone());
+                        let request = process_text_frame(&state, &mut client, text.as_ref(), cancellation.clone());
                         tokio::pin!(request);
                         let outcome = loop {
                             tokio::select! {
@@ -671,7 +671,13 @@ async fn handle_connection(
             }
             notif_res = notif_rx.recv() => {
                 match notif_res {
-                    Ok(notif) if initialized => {
+                    Ok(mut notif) if client.is_some() => {
+                        if client.as_ref().is_some_and(|c| !c.session_progress)
+                            && notif.method == zaino_protocol::NOTIFY_SESSION_EVENT
+                            && let Some(envelope) = notif.params.as_mut()
+                        {
+                            handlers::session::adapt_legacy_event(envelope);
+                        }
                         if let Ok(encoded) = serde_json::to_string(&notif)
                             && !send_frame(&mut ws_tx, Message::Text(encoded.into())).await
                         {
@@ -709,7 +715,7 @@ fn is_completion(text: &str) -> bool {
 
 async fn process_text_frame(
     state: &ServerState,
-    initialized: &mut bool,
+    client: &mut Option<zaino_protocol::ClientCapabilities>,
     raw: &str,
     cancellation: CancellationToken,
 ) -> Option<(JsonRpcResponse, bool)> {
@@ -773,5 +779,5 @@ async fn process_text_frame(
         }
     };
 
-    dispatch_request(state, initialized, req, cancellation).await
+    dispatch_request(state, client, req, cancellation).await
 }

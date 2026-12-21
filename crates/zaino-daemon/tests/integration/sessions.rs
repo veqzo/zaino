@@ -2,6 +2,7 @@ mod completion;
 mod guards;
 mod lineups;
 mod orchestration;
+mod progress;
 mod rtk;
 mod subagents;
 mod usage;
@@ -144,7 +145,7 @@ async fn initialize_v3(ws: &mut WsClient, id: i64) -> anyhow::Result<Value> {
             "nonce": ([42_u8; 32]),
             "client_name": "zaino-sessions-test",
             "client_version": "0.1.0",
-            "capabilities": { "live_notifications": true }
+            "capabilities": { "live_notifications": true, "session_progress": true }
         })),
     )
     .await

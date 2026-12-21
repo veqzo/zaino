@@ -236,6 +236,13 @@ The Daemon appends `child_result_submitted` to the parent Session's
 `text` sent to the Harness. Replay uses the child ID and turn for delivery
 receipts. Existing `prompt_submitted` entries stay readable and unchanged.
 
+The Daemon records each raw ACP plan update. When the main Step changes, it
+appends a sequenced `progress_changed` event with the new Session Progress.
+On startup it reads the raw updates to rebuild the Step, including for older
+logs. Recovery preserves the log bytes and sequence numbers. Clients request
+the new event kind with `initialize.capabilities.session_progress`. Older
+Clients receive a generic `agent_update` at the same sequence number.
+
 ## 10. Settings (`settings.toml`)
 
 ```toml

@@ -126,6 +126,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     usage_reader: crate::UsageReader::Http(usage::READER),
     account_reader: Some(usage::ACCOUNT_READER),
     limit_signal: usage::limit_signal,
+    turn_failure: |_| None,
     normalize_acp_update,
     cleanup_boundaries: |_, paths| cleanup_boundaries(paths),
     project_layout: crate::ProjectLayout::Ancestors(crate::AncestorProjectLayout {

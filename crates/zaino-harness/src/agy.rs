@@ -1,5 +1,6 @@
 //! Pure native Agent config planning for `agy` (`~/.gemini/config`).
 
+mod failures;
 mod usage;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -904,7 +905,8 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     phase2: Phase2Slots::NOT_SUPPORTED_YET,
     usage_reader: crate::UsageReader::Command(usage::READER),
     account_reader: None,
-    limit_signal: usage::limit_signal,
+    limit_signal: failures::limit_signal,
+    turn_failure: failures::turn_failure,
     normalize_acp_update: |_| {},
     cleanup_boundaries: |home, _| cleanup_boundaries(home),
     project_layout: crate::ProjectLayout::Repository {

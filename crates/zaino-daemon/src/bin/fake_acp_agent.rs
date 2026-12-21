@@ -340,6 +340,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             }),
                         )?;
                     } else {
+                        if scenario == "replay_on_load" {
+                            send_update(&mut stdout, &session_id, "echo:original")?;
+                        }
                         send_json(
                             &mut stdout,
                             &json!({
@@ -473,8 +476,16 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         )?;
 
                         let decision = wait_for_permission_reply(&rx, perm_id);
-                        send_update(&mut stdout, &session_id, &format!("permission:{decision}"))?;
-                        "end_turn"
+                        if decision == "cancelled" {
+                            "cancelled"
+                        } else {
+                            send_update(
+                                &mut stdout,
+                                &session_id,
+                                &format!("permission:{decision}"),
+                            )?;
+                            "end_turn"
+                        }
                     }
                     "multi_chunk" => {
                         for idx in 1..=5 {
@@ -509,6 +520,19 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         }
                     }),
                 )?;
+                if scenario == "permission_after_turn" {
+                    send_json(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0", "id": 9002, "method": "session/request_permission",
+                            "params": {"sessionId":session_id, "options":[
+                                {"optionId":"allow_once","name":"Allow once","kind":"allow_once"}
+                            ]}
+                        }),
+                    )?;
+                    let decision = wait_for_permission_reply(&rx, 9002);
+                    send_update(&mut stdout, &session_id, &format!("permission:{decision}"))?;
+                }
             }
             "session/cancel" => {}
             _ => {

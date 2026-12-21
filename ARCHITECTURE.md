@@ -76,6 +76,10 @@ A Session config dir shares the main Harness login and never owns a copy (ADR 00
 
 The Daemon registers Workspaces in its data directory in `workspaces.json`.
 Each registered Workspace pins its canonical `--git-common-dir` at registration.
+Registration also reads the Workspace Git remote through the hardened Git runner
+and records its GitHub host and `owner/repo` when the remote is GitHub. Remotes
+on other hosts record no GitHub repository and cause no error. Legacy registry
+files load without this field, and unknown registry fields survive rewrites.
 Every linked-worktree `workspace.add` (including legacy unpinned re-registration)
 requires an explicit `confirmed_common_dir` confirmation from the Client,
 because Git cannot distinguish a reclaimed stale worktree path from a real

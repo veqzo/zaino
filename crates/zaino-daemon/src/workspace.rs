@@ -1,8 +1,11 @@
 //! Workspace registration and git repository validation for Zaino Daemon.
 
 pub(crate) mod diff;
+mod remote;
 pub(crate) mod script;
 mod worktree;
+
+pub(crate) use remote::GitHubRemote;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -174,18 +177,118 @@ pub(crate) struct WorkspaceManager {
     pub(crate) diff_cache: diff::Cache,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+const WORKSPACE_DTO_KEYS: &[&str] = &["id", "path", "name", "branch", "created_at_ms"];
+const REGISTRY_KEYS: &[&str] = &[
+    "by_id",
+    "by_path",
+    "next_seq",
+    "managed_worktrees",
+    "common_dirs",
+    "github_remotes",
+];
+
+#[derive(Debug, Clone, Default)]
 struct WorkspaceRegistry {
     by_id: BTreeMap<String, WorkspaceDto>,
     by_path: BTreeMap<PathBuf, String>,
     next_seq: u64,
-    #[serde(default)]
     managed_worktrees: BTreeMap<String, PathBuf>,
     /// Canonical `--git-common-dir` recorded when each Workspace was registered.
     /// Legacy entries without a pin are refused for cross-Workspace MCP scoping
     /// and worktree creation rather than lazily pinned from a possibly tampered checkout.
+    common_dirs: BTreeMap<String, PathBuf>,
+    /// GitHub host and repository read from each Workspace's Git remote at registration.
+    github_remotes: BTreeMap<String, GitHubRemote>,
+    /// Unknown top-level fields from `workspaces.json`, preserved across rewrites.
+    foreign: BTreeMap<String, serde_json::Value>,
+    /// Unknown fields inside Workspace entries, keyed by Workspace ID.
+    workspace_foreign: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceRegistryWire {
+    by_id: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    by_path: BTreeMap<PathBuf, String>,
+    next_seq: u64,
+    #[serde(default)]
+    managed_worktrees: BTreeMap<String, PathBuf>,
     #[serde(default)]
     common_dirs: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    github_remotes: BTreeMap<String, GitHubRemote>,
+    #[serde(flatten)]
+    foreign: BTreeMap<String, serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for WorkspaceRegistry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = WorkspaceRegistryWire::deserialize(deserializer)?;
+        let mut by_id = BTreeMap::new();
+        let mut workspace_foreign = BTreeMap::new();
+        for (id, mut entry) in wire.by_id {
+            let value = serde_json::Value::Object(entry.clone());
+            let dto: WorkspaceDto =
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            for key in WORKSPACE_DTO_KEYS {
+                entry.remove(*key);
+            }
+            if !entry.is_empty() {
+                workspace_foreign.insert(id.clone(), entry);
+            }
+            by_id.insert(id, dto);
+        }
+        Ok(Self {
+            by_id,
+            by_path: wire.by_path,
+            next_seq: wire.next_seq,
+            managed_worktrees: wire.managed_worktrees,
+            common_dirs: wire.common_dirs,
+            github_remotes: wire.github_remotes,
+            foreign: wire.foreign,
+            workspace_foreign,
+        })
+    }
+}
+
+impl Serialize for WorkspaceRegistry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeMap as _};
+
+        let mut by_id = serde_json::Map::new();
+        for (id, dto) in &self.by_id {
+            let serde_json::Value::Object(mut entry) =
+                serde_json::to_value(dto).map_err(S::Error::custom)?
+            else {
+                return Err(S::Error::custom(
+                    "Workspace DTO did not serialize to an object",
+                ));
+            };
+            if let Some(foreign) = self.workspace_foreign.get(id) {
+                for (key, value) in foreign {
+                    if !WORKSPACE_DTO_KEYS.contains(&key.as_str()) {
+                        entry.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+            }
+            by_id.insert(id.clone(), serde_json::Value::Object(entry));
+        }
+
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("by_id", &serde_json::Value::Object(by_id))?;
+        map.serialize_entry("by_path", &self.by_path)?;
+        map.serialize_entry("next_seq", &self.next_seq)?;
+        map.serialize_entry("managed_worktrees", &self.managed_worktrees)?;
+        map.serialize_entry("common_dirs", &self.common_dirs)?;
+        if !self.github_remotes.is_empty() {
+            map.serialize_entry("github_remotes", &self.github_remotes)?;
+        }
+        for (key, value) in &self.foreign {
+            if !REGISTRY_KEYS.contains(&key.as_str()) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
 }
 
 impl WorkspaceRegistry {
@@ -284,6 +387,7 @@ impl WorkspaceManager {
             })?;
 
         let branch = read_current_branch(programs, &canonical);
+        let github_remote = remote::read_github_remote(programs, &canonical);
         let name = canonical
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -298,6 +402,8 @@ impl WorkspaceManager {
         if let Some(existing_id) = guard.by_path.get(&canonical).cloned()
             && let Some(existing) = guard.by_id.get(&existing_id).cloned()
         {
+            let mut updated = guard.clone();
+            let mut changed = false;
             if let Some(pin) = guard.pin(&existing_id) {
                 if pin != &verified.common_dir {
                     return Err(WorkspaceError::CommonDirChanged);
@@ -309,8 +415,18 @@ impl WorkspaceManager {
                     &canonical_str,
                     confirmed_common_dir,
                 )?;
-                let mut updated = guard.clone();
-                updated.common_dirs.insert(existing_id, verified.common_dir);
+                updated
+                    .common_dirs
+                    .insert(existing_id.clone(), verified.common_dir);
+                changed = true;
+            }
+            if let Some(remote) = github_remote
+                && !guard.github_remotes.contains_key(&existing_id)
+            {
+                updated.github_remotes.insert(existing_id, remote);
+                changed = true;
+            }
+            if changed {
                 self.persist(&updated)?;
                 *guard = updated;
             }
@@ -331,6 +447,9 @@ impl WorkspaceManager {
         };
         updated.by_path.insert(canonical, id.clone());
         updated.common_dirs.insert(id.clone(), verified.common_dir);
+        if let Some(remote) = github_remote {
+            updated.github_remotes.insert(id.clone(), remote);
+        }
         updated.by_id.insert(id, dto.clone());
         self.persist(&updated)?;
         *guard = updated;
@@ -370,6 +489,16 @@ impl WorkspaceManager {
             .get(id)
             .cloned()
             .ok_or_else(|| WorkspaceError::NotFound { id: id.to_owned() })
+    }
+
+    /// Returns the GitHub remote recorded when the Workspace was registered.
+    #[expect(dead_code, reason = "used by later Session Progress tickets")]
+    pub(crate) fn github_remote(&self, id: &str) -> Result<Option<GitHubRemote>, WorkspaceError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| WorkspaceError::LockPoisoned)?;
+        Ok(guard.github_remotes.get(id).cloned())
     }
 }
 

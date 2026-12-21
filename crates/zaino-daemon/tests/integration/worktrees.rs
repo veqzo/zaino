@@ -2098,3 +2098,367 @@ async fn add_refuses_non_utf8_common_dir_on_unix() -> anyhow::Result<()> {
     harness.handle.shutdown().await;
     Ok(())
 }
+
+fn read_workspace_registry(harness: &SessionTestHarness) -> anyhow::Result<Value> {
+    let raw = std::fs::read(harness.tmp.path().join("data/workspaces.json"))?;
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+fn shell_path(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .replace('\\', "/")
+        .replace('\'', "'\\''")
+}
+
+#[tokio::test]
+async fn workspace_add_records_github_remote_for_https_and_ssh() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+
+    let https_repo = harness.tmp.path().join("https-repo");
+    init_git_repo(&https_repo)?;
+    std::fs::write(https_repo.join("plain"), "fixture\n")?;
+    std::fs::write(
+        https_repo.join(".gitattributes"),
+        "plain filter=Hostile -text\n",
+    )?;
+    commit(&https_repo)?;
+    git(
+        &https_repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widget.git",
+        ],
+    )?;
+
+    // Hostile Git configuration must not run during remote reading or worktree creation.
+    let filter_marker = harness.tmp.path().join("filter-ran");
+    let filter_command = format!("echo ran > '{}'; cat", shell_path(&filter_marker));
+    for key in [
+        "filter.Hostile.clean",
+        "filter.Hostile.smudge",
+        "filter.Hostile.process",
+    ] {
+        git(&https_repo, &["config", key, &filter_command])?;
+    }
+    git(&https_repo, &["config", "filter.Hostile.required", "true"])?;
+    let askpass_marker = harness.tmp.path().join("askpass-ran");
+    let askpass_script = harness.tmp.path().join("askpass.sh");
+    std::fs::write(
+        &askpass_script,
+        format!("#!/bin/sh\necho ran > '{}'\n", shell_path(&askpass_marker)),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&askpass_script)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&askpass_script, perms)?;
+    }
+    git(
+        &https_repo,
+        &[
+            "config",
+            "core.askPass",
+            askpass_script.to_str().context("askpass path")?,
+        ],
+    )?;
+    let helper_marker = harness.tmp.path().join("helper-ran");
+    git(
+        &https_repo,
+        &[
+            "config",
+            "credential.helper",
+            &format!("!echo helper-ran > '{}'", shell_path(&helper_marker)),
+        ],
+    )?;
+
+    let ssh_repo = harness.tmp.path().join("ssh-repo");
+    init_git_repo(&ssh_repo)?;
+    git(
+        &ssh_repo,
+        &["remote", "add", "origin", "git@github.com:acme/widget.git"],
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let https_added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": https_repo})),
+    )
+    .await?;
+    assert!(https_added["error"].is_null(), "{https_added}");
+    let https_id = https_added["result"]["workspace"]["id"]
+        .as_str()
+        .context("https workspace id")?;
+    let ssh_added = send_rpc(
+        &mut ws,
+        3,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": ssh_repo})),
+    )
+    .await?;
+    assert!(ssh_added["error"].is_null(), "{ssh_added}");
+    let ssh_id = ssh_added["result"]["workspace"]["id"]
+        .as_str()
+        .context("ssh workspace id")?;
+
+    let registry = read_workspace_registry(&harness)?;
+    for id in [https_id, ssh_id] {
+        assert_eq!(
+            registry["github_remotes"][id]["host"], "github.com",
+            "{registry}"
+        );
+        assert_eq!(
+            registry["github_remotes"][id]["repository"], "acme/widget",
+            "{registry}"
+        );
+    }
+
+    // Managed worktrees record the same GitHub repository.
+    let created = send_rpc(
+        &mut ws,
+        4,
+        "workspace.create_worktree",
+        Some(json!({"workspace_id": https_id, "branch": "github-remote", "new_branch": true})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    let changed = notification(&mut ws, "workspace.changed").await?;
+    let worktree_id = changed["workspace"]["id"]
+        .as_str()
+        .context("worktree workspace id")?;
+    let registry = read_workspace_registry(&harness)?;
+    assert_eq!(
+        registry["github_remotes"][worktree_id]["host"], "github.com",
+        "{registry}"
+    );
+    assert_eq!(
+        registry["github_remotes"][worktree_id]["repository"], "acme/widget",
+        "{registry}"
+    );
+
+    assert!(
+        !filter_marker.exists(),
+        "Git filter ran during registration"
+    );
+    assert!(
+        !askpass_marker.exists(),
+        "Git askpass ran during registration"
+    );
+    assert!(
+        !helper_marker.exists(),
+        "Git credential helper ran during registration"
+    );
+
+    let archived = send_rpc(
+        &mut ws,
+        5,
+        "workspace.archive",
+        Some(json!({"workspace_id": worktree_id, "force": true})),
+    )
+    .await?;
+    assert!(archived["error"].is_null(), "{archived}");
+    let registry = read_workspace_registry(&harness)?;
+    assert!(
+        registry
+            .get("github_remotes")
+            .and_then(|remotes| remotes.get(worktree_id))
+            .is_none(),
+        "archived Worktree kept GitHub remote: {registry}"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_add_records_github_enterprise_host() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("enterprise-repo");
+    init_git_repo(&repo)?;
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.example.com/acme/widget.git",
+        ],
+    )?;
+    let ssh_repo = harness.tmp.path().join("enterprise-ssh-repo");
+    init_git_repo(&ssh_repo)?;
+    git(
+        &ssh_repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "ssh://git@github.example.com:2222/acme/widget.git",
+        ],
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let https = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    assert!(https["error"].is_null(), "{https}");
+    let ssh = send_rpc(
+        &mut ws,
+        3,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": ssh_repo})),
+    )
+    .await?;
+    assert!(ssh["error"].is_null(), "{ssh}");
+
+    let registry = read_workspace_registry(&harness)?;
+    for response in [&https, &ssh] {
+        let id = response["result"]["workspace"]["id"]
+            .as_str()
+            .context("workspace id")?;
+        assert_eq!(
+            registry["github_remotes"][id]["host"], "github.example.com",
+            "{registry}"
+        );
+        assert_eq!(
+            registry["github_remotes"][id]["repository"], "acme/widget",
+            "{registry}"
+        );
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_add_without_github_remote_records_no_repository() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let no_remote = harness.tmp.path().join("no-remote");
+    init_git_repo(&no_remote)?;
+    let non_github = harness.tmp.path().join("non-github");
+    init_git_repo(&non_github)?;
+    git(
+        &non_github,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab.com/acme/widget.git",
+        ],
+    )?;
+
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    for (id, path) in [(2, &no_remote), (3, &non_github)] {
+        let added = send_rpc(
+            &mut ws,
+            id,
+            METHOD_WORKSPACE_ADD,
+            Some(json!({"path": path})),
+        )
+        .await?;
+        assert!(added["error"].is_null(), "{added}");
+        let ws_id = added["result"]["workspace"]["id"]
+            .as_str()
+            .context("workspace id")?;
+        let registry = read_workspace_registry(&harness)?;
+        assert!(
+            registry
+                .get("github_remotes")
+                .and_then(|remotes| remotes.get(ws_id))
+                .is_none(),
+            "expected no GitHub repository for {ws_id}: {registry}"
+        );
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_registry_loads_legacy_and_preserves_foreign_fields() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let repo = harness.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widget.git",
+        ],
+    )?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    assert!(added["error"].is_null(), "{added}");
+    let id = added["result"]["workspace"]["id"]
+        .as_str()
+        .context("workspace id")?
+        .to_owned();
+    drop(ws);
+
+    // Simulate a legacy file without the GitHub field and with foreign fields.
+    let registry_path = harness.tmp.path().join("data/workspaces.json");
+    let mut registry: Value = serde_json::from_slice(&std::fs::read(&registry_path)?)?;
+    registry
+        .as_object_mut()
+        .context("registry object")?
+        .remove("github_remotes");
+    let root = registry.as_object_mut().context("registry object")?;
+    root.insert("foreign_top".to_owned(), json!({"keep": true}));
+    registry["by_id"][&id]["foreign_workspace"] = json!({"keep": [1, 2, 3]});
+    std::fs::write(&registry_path, serde_json::to_vec_pretty(&registry)?)?;
+
+    let harness = harness.restart().await?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let listed = send_rpc(&mut ws, 2, METHOD_WORKSPACE_LIST, None).await?;
+    assert_eq!(listed["result"]["workspaces"][0]["id"], id, "{listed}");
+
+    // Re-adding the legacy Workspace backfills its GitHub remote and rewrites the file.
+    let readded = send_rpc(
+        &mut ws,
+        3,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    assert!(readded["error"].is_null(), "{readded}");
+    assert_eq!(readded["result"]["workspace"]["id"], id, "{readded}");
+
+    let after = read_workspace_registry(&harness)?;
+    assert_eq!(after["foreign_top"], json!({"keep": true}), "{after}");
+    assert_eq!(
+        after["by_id"][&id]["foreign_workspace"],
+        json!({"keep": [1, 2, 3]}),
+        "{after}"
+    );
+    assert_eq!(after["by_id"][&id]["id"], id, "{after}");
+    assert_eq!(
+        after["github_remotes"][&id]["host"], "github.com",
+        "{after}"
+    );
+    assert_eq!(
+        after["github_remotes"][&id]["repository"], "acme/widget",
+        "{after}"
+    );
+
+    harness.handle.shutdown().await;
+    Ok(())
+}

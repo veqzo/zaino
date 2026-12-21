@@ -6,24 +6,24 @@ all targets and features with Clippy, library tests, protocol integration
 tests, tidy and doctests.
 The first build also compiles GPUI. A successful check prints nothing.
 
-Run `node scripts/check.mjs --ci` for the full suite. CI also runs
-`cargo deny --locked check` and `cargo audit`. See the
-[workflow](../../.github/workflows/quality.yml) for tool versions.
+Run `node scripts/check.mjs --ci` for the full suite on this machine. It
+runs the `lint`, `tests` and `policy` suites. `policy` runs
+`cargo deny --locked check`, `cargo audit`, coverage and mutation testing.
+Install cargo-deny 0.22.3, cargo-audit 0.23.0, cargo-llvm-cov 0.9.4 and
+cargo-mutants 27.1.0, and add the `llvm-tools-preview` component.
 Review new license terms before extending the list in `deny.toml`.
 
-## What blocks Rust quality
+## Where checks run
 
-Each OS runs `node scripts/check.mjs --ci lint` and
-`node scripts/check.mjs --ci tests` in parallel. Both suites must pass
-on Linux, Windows and macOS. Dependency checks, coverage and mutation
-testing run on separate Linux runners. Keep `Rust quality` as the single
-required check. A new PR commit cancels the previous run for that PR.
+GitHub Actions is disabled (the Quality workflow costs too much). Run
+`node scripts/check.mjs --ci` on each OS you ship to before you merge:
+Linux, Windows and macOS. Run one suite with
+`node scripts/check.mjs --ci lint|tests|policy`. The disabled
+[workflow](../../.github/workflows/quality.yml) stays as the reference for
+tool versions. Re-enable it with `gh workflow enable Quality`.
 
-Each suite caches Cargo downloads separately. Build jobs also cache
-compiled dependencies per platform and toolchain. They rebuild workspace
-crates and rerun checks on every run. Native jobs omit debug symbols
-to reduce compile time and cache size. Debug assertions stay enabled.
-For a cold build, change the relevant cache key in the workflow.
+Remove `Rust quality` from the main branch ruleset while the workflow is
+disabled. Otherwise no PR can merge.
 
 - Tidy limits GPUI to the Client. Only the Client and Daemon may declare
   Tokio, tokio-util or tokio-tungstenite as normal dependencies.

@@ -1536,3 +1536,188 @@ async fn timeline_renders_keyed_main_plan(app: &mut TestAppContext) {
     );
     fixture.wait("session-plan-1");
 }
+
+fn progress_step(
+    position: usize,
+    entries: &[(&str, zaino_protocol::StepStatus)],
+) -> zaino_protocol::SessionProgress {
+    let text = entries
+        .iter()
+        .find(|(_, status)| *status == zaino_protocol::StepStatus::Current)
+        .map_or_else(String::new, |(text, _)| (*text).to_owned());
+    zaino_protocol::SessionProgress {
+        step: Some(zaino_protocol::SessionStep {
+            position,
+            count: entries.len(),
+            text,
+            entries: entries
+                .iter()
+                .map(|(text, status)| zaino_protocol::StepEntry {
+                    text: (*text).to_owned(),
+                    status: *status,
+                })
+                .collect(),
+        }),
+    }
+}
+
+#[gpui::test]
+async fn composer_pill_renders_step_from_view_model_and_updates_on_progress_changed(
+    app: &mut TestAppContext,
+) {
+    use zaino_protocol::StepStatus;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+    fixture.wait("session-progress-state-Idle");
+    fixture.emit(
+        1,
+        SessionEventKind::ProgressChanged {
+            progress: progress_step(
+                2,
+                &[
+                    ("Read spec", StepStatus::Done),
+                    ("Add a GPUI test", StepStatus::Current),
+                    ("Run checks", StepStatus::Rest),
+                    ("Commit", StepStatus::Rest),
+                ],
+            ),
+        },
+    );
+    fixture.wait("session-progress-step-Add a GPUI test");
+    fixture.wait("session-progress-position-2-4");
+    fixture.wait("session-progress-segment-0-done");
+    fixture.wait("session-progress-segment-1-current");
+    fixture.wait("session-progress-segment-2-rest");
+    fixture.wait("session-progress-segment-3-rest");
+
+    fixture.emit(
+        2,
+        SessionEventKind::ProgressChanged {
+            progress: progress_step(
+                3,
+                &[
+                    ("Read spec", StepStatus::Done),
+                    ("Add a GPUI test", StepStatus::Done),
+                    ("Ship it", StepStatus::Current),
+                    ("Commit", StepStatus::Rest),
+                ],
+            ),
+        },
+    );
+    fixture.wait("session-progress-step-Ship it");
+    fixture.wait("session-progress-position-3-4");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-progress-step-Add a GPUI test")
+            .is_none()
+    );
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-progress-state-Idle")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn composer_pill_renders_one_bar_for_long_plan(app: &mut TestAppContext) {
+    use zaino_protocol::StepStatus;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+    let entries: Vec<(String, StepStatus)> = (0..13)
+        .map(|index| {
+            let status = match index {
+                0 => StepStatus::Done,
+                1 => StepStatus::Current,
+                _ => StepStatus::Rest,
+            };
+            (format!("Step {index}"), status)
+        })
+        .collect();
+    let progress = zaino_protocol::SessionProgress {
+        step: Some(zaino_protocol::SessionStep {
+            position: 2,
+            count: entries.len(),
+            text: "Step 1".to_owned(),
+            entries: entries
+                .into_iter()
+                .map(|(text, status)| zaino_protocol::StepEntry { text, status })
+                .collect(),
+        }),
+    };
+    fixture.emit(1, SessionEventKind::ProgressChanged { progress });
+    fixture.wait("session-progress-bar");
+    fixture.wait("session-progress-position-2-13");
+    fixture.wait("session-progress-step-Step 1");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-progress-segment-0-done")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn composer_pill_shows_no_plan_session_state_from_mock_data(app: &mut TestAppContext) {
+    let executor = app.executor();
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture
+        .client
+        .set_session_progress(&fixture.session_id, None);
+    fixture
+        .client
+        .set_session_state(&fixture.session_id, SessionStateKind::NeedsYou);
+    executor.advance_clock(Duration::from_secs(3));
+    fixture.open_session();
+    fixture.wait("session-progress-state-Needs you");
+    assert!(fixture.view.debug_bounds("session-progress-bar").is_none());
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-progress-step-Idle")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn composer_pill_reduce_motion_skips_step_text_crossfade(app: &mut TestAppContext) {
+    use zaino_protocol::StepStatus;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.view.update(|window, _| window.activate_window());
+    fixture.view.run_until_parked();
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+    fixture.emit(
+        1,
+        SessionEventKind::ProgressChanged {
+            progress: progress_step(1, &[("First step", StepStatus::Current)]),
+        },
+    );
+    fixture.wait("session-progress-step-First step");
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.emit(
+        2,
+        SessionEventKind::ProgressChanged {
+            progress: progress_step(
+                1,
+                &[
+                    ("First step", StepStatus::Done),
+                    ("Second step", StepStatus::Current),
+                ],
+            ),
+        },
+    );
+    fixture.wait("session-progress-step-Second step");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-progress-previous-First step")
+            .is_none()
+    );
+}

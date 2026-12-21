@@ -5,6 +5,7 @@ pub mod agent_config;
 pub mod connection;
 pub(crate) mod effective;
 pub(crate) mod packages;
+pub(crate) mod progress;
 pub mod routing;
 pub(crate) mod settings;
 pub(crate) mod sync;

@@ -752,7 +752,12 @@ impl ZainoShell {
             }))
     }
 
-    pub(super) fn render_workspace_content(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_workspace_content(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        now: Instant,
+    ) -> Div {
         div()
             .size_full()
             .flex()
@@ -761,25 +766,25 @@ impl ZainoShell {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(self.workspace_body(window, cx)),
+                    .child(self.workspace_body(window, cx, now)),
             )
             .children(self.drawer(cx))
     }
 
-    fn workspace_body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let model = &self.workspace_shell.model;
-        if matches!(model.active(), Some(Tab::Diff { .. })) {
+    fn workspace_body(&mut self, window: &Window, cx: &mut Context<Self>, now: Instant) -> Div {
+        let active = self.workspace_shell.model.active().cloned();
+        if matches!(active, Some(Tab::Diff { .. })) {
             return self.render_diff(cx);
         }
-        if let Some(Tab::Session(id)) = model.active()
-            && let Some(session) = model.session(id)
+        if let Some(Tab::Session(id)) = active.as_ref()
+            && let Some(session) = self.workspace_shell.model.session(id).cloned()
         {
             return div()
                 .size_full()
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(self.render_session_metadata(session, cx))
+                .child(self.render_session_metadata(&session, cx))
                 .children(session.policy_rules_unenforced.then(|| {
                     div()
                         .debug_selector(|| "session-policy-rules-notice".into())
@@ -794,7 +799,7 @@ impl ZainoShell {
                         )
                 }))
                 .child(self.render_session_timeline(
-                    session,
+                    &session,
                     cx,
                     session::motion_enabled(window, cx),
                 ))
@@ -807,13 +812,15 @@ impl ZainoShell {
                         .text_color(colors::DANGER.to_hsla())
                         .child(error.clone())
                 }))
-                .child(self.render_composer(session, window, cx));
+                .child(self.render_composer(&session, window, cx, now));
         }
-        let text = match model.active() {
-            Some(Tab::Session(id)) => model
-                .session(id)
+        let text = match active {
+            Some(Tab::Session(id)) => self
+                .workspace_shell
+                .model
+                .session(&id)
                 .map_or_else(|| "Session".into(), |session| session_title(session)),
-            Some(Tab::Diff { path, .. }) => path.clone(),
+            Some(Tab::Diff { path, .. }) => path,
             Some(Tab::NewSession) => return self.render_new_session(window, cx),
             None => "No open tabs. Pick a session on the left.".into(),
         };

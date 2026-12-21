@@ -537,6 +537,38 @@ impl MockDaemonClient {
             .insert(id, config);
     }
 
+    /// Replaces a Session's Session Progress payload.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_session_progress(
+        &self,
+        id: &str,
+        progress: Option<zaino_protocol::SessionProgress>,
+    ) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("mock lock")
+            .iter_mut()
+            .find(|session| session.id == id)
+        {
+            session.progress = progress;
+        }
+    }
+
+    /// Replaces a Session's Daemon-reported state.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_session_state(&self, id: &str, state: SessionStateKind) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("mock lock")
+            .iter_mut()
+            .find(|session| session.id == id)
+        {
+            session.state = state;
+        }
+    }
+
     /// Supplies persisted Session history without sending a live notification.
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn record_session_event(&self, event: zaino_protocol::SessionEventEnvelope) {
@@ -556,6 +588,9 @@ impl MockDaemonClient {
                 zaino_protocol::SessionEventKind::StateChanged { state, error, .. } => {
                     session.state = *state;
                     session.error.clone_from(error);
+                }
+                zaino_protocol::SessionEventKind::ProgressChanged { progress } => {
+                    session.progress = Some(progress.clone());
                 }
                 _ => {}
             }

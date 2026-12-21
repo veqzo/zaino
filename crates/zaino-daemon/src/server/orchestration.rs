@@ -134,9 +134,11 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
         return empty(StatusCode::UNAUTHORIZED);
     };
     let auth = auth.to_owned();
-    let Some((caller, calls, session_cancel)) = state.sessions.caller(&auth).await else {
+    let startup = state.sessions.discovery.lookup(&auth);
+    let live = state.sessions.caller(&auth).await;
+    if live.is_none() && startup.is_none() {
         return empty(StatusCode::UNAUTHORIZED);
-    };
+    }
     let Ok(Ok(body)) = tokio::time::timeout(
         Duration::from_secs(5),
         Limited::new(request.into_body(), 1024 * 1024).collect(),
@@ -165,6 +167,9 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             tool("create_workspace","Create a worktree on a new branch from your Workspace and run setup.",&["branch"], &[]),
         ]}),
         Some("tools/call") if id.is_string() || id.is_number() => {
+            let Some((caller, calls, session_cancel)) = live else {
+                return empty(StatusCode::UNAUTHORIZED);
+            };
             match execute(
                 state,
                 &caller,
@@ -189,7 +194,13 @@ async fn handle(state: &ServerState, endpoint: SocketAddr, request: Request<Inco
             );
         }
     };
-    rpc(&json!({"jsonrpc":"2.0","id":id,"result":result}))
+    let reply = rpc(&json!({"jsonrpc":"2.0","id":id,"result":result}));
+    if input["method"] == "tools/list"
+        && let Some(ready) = startup
+    {
+        ready.notify_one();
+    }
+    reply
 }
 
 fn rpc(body: &Value) -> Reply {

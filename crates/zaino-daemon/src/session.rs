@@ -4,6 +4,7 @@ pub(crate) mod acp;
 pub(crate) mod adapter;
 mod config;
 mod credential_relay;
+mod discovery;
 pub(crate) mod store;
 
 use std::collections::{BTreeMap, HashMap};
@@ -221,6 +222,7 @@ impl Drop for ChildSlotGuard {
 pub(crate) struct SessionManager {
     // Acquire after Workspace lifecycle and before any Session lifecycle.
     pub(crate) tree: Mutex<()>,
+    pub(crate) discovery: discovery::Registry,
     reserved_children: std::sync::Mutex<HashMap<u64, String>>,
     next_reservation_seq: AtomicU64,
     endpoint: std::net::SocketAddr,
@@ -302,6 +304,7 @@ impl SessionManager {
             endpoint,
             sessions: RwLock::new(sessions),
             tree: Mutex::new(()),
+            discovery: discovery::Registry::default(),
             reserved_children: std::sync::Mutex::new(HashMap::new()),
             next_reservation_seq: AtomicU64::new(1),
             result_ready: Arc::default(),
@@ -456,6 +459,7 @@ impl SessionManager {
         // Start before the process: a refresh can happen during the handshake.
         let relay =
             CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_INTERVAL);
+        let discovery = self.discovery.register(launch.authorization.as_deref());
         let (acp, in_rx) = AcpClient::spawn(
             &launch.spec,
             &cwd,
@@ -482,6 +486,7 @@ impl SessionManager {
             }
         };
 
+        let missing = discovery::missing(discovery.as_ref()).await;
         let now = now_epoch_ms();
         let dto = SessionDto {
             id: session_id.clone(),
@@ -552,6 +557,9 @@ impl SessionManager {
                 error: None,
             },
         );
+        if missing {
+            warn_missing_tools(&mut record, &self.notifications);
+        }
         if record.dto.model.is_some() || record.dto.mode.is_some() {
             emit_selections(&mut record, &self.notifications);
         }
@@ -820,6 +828,7 @@ impl SessionManager {
             .await?;
         let relay =
             CredentialRelay::start(std::mem::take(&mut launch.credential_links), RELAY_INTERVAL);
+        let discovery = self.discovery.register(launch.authorization.as_deref());
         let (acp, in_rx) = AcpClient::spawn(&launch.spec, &cwd, launch.secrets.take(), harness)?;
         let acp = Arc::new(acp);
 
@@ -858,10 +867,14 @@ impl SessionManager {
                 return Err(err.into());
             }
         };
+        let missing = discovery::missing(discovery.as_ref()).await;
         launch.keep_config();
 
         {
             let mut guard = entry.record.lock().await;
+            if missing {
+                warn_missing_tools(&mut guard, &self.notifications);
+            }
             guard.authorization = launch.authorization.take();
             guard.acp = Some(Arc::clone(&acp));
             guard.relay = relay;
@@ -1739,4 +1752,19 @@ fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn warn_missing_tools(
+    record: &mut SessionRecord,
+    notifications: &broadcast::Sender<JsonRpcNotification>,
+) {
+    let message = "Harness did not request the orchestration MCP tool list during startup. Orchestration tools may be unavailable.";
+    tracing::warn!(session_id = %record.dto.id, "{message}");
+    record_and_emit(
+        record,
+        notifications,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({"sessionUpdate":"warning","message":message}),
+        },
+    );
 }

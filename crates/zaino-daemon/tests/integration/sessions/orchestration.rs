@@ -1609,3 +1609,26 @@ async fn cancelled_create_session_frees_reserved_slot() -> anyhow::Result<()> {
     assert!(fourth["id"].is_string(), "{fourth}");
     Ok(())
 }
+
+#[tokio::test]
+async fn lead_without_tool_discovery_records_warning() -> anyhow::Result<()> {
+    let (_daemon, mut ws, parent, _) = lead().await?;
+    let replay = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":parent["id"]})),
+    )
+    .await?;
+    let events = replay["result"]["events"].as_array().context("events")?;
+    assert!(events.iter().any(|row| {
+        let update = &row["event"]["update"];
+        update["sessionUpdate"] == "warning"
+            && update["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("orchestration MCP"))
+    }));
+    Ok(())
+}
+
+mod real_agy;

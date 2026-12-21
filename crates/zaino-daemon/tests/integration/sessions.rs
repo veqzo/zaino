@@ -374,6 +374,14 @@ where
 }
 
 async fn agy_fixture(program: &str) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
+    agy_fixture_with_args(program, &["--record-launch", "launch-record.json"]).await
+}
+
+async fn agy_fixture_with_args(
+    program: &str,
+    args: &[&str],
+) -> anyhow::Result<(SessionTestHarness, WsClient, Value)> {
+    let args = toml::Value::try_from(args)?;
     let harness = SessionTestHarness::start().await?;
     let home = harness.tmp.path();
     let settings = home.join("config/daemon.toml");
@@ -381,9 +389,7 @@ async fn agy_fixture(program: &str) -> anyhow::Result<(SessionTestHarness, WsCli
     let program = toml::Value::String(program.to_owned());
     std::fs::write(
         settings,
-        format!(
-            "{existing}\n[programs.agy]\ncommand = {program}\nargs = [\"--record-launch\", \"launch-record.json\"]\n"
-        ),
+        format!("{existing}\n[programs.agy]\ncommand = {program}\nargs = {args}\n"),
     )?;
     let harness = harness.restart().await?;
     let repo = harness.tmp.path().join("repo");

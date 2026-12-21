@@ -152,6 +152,13 @@ async fn lineups_manual_refresh_displays_agy_windows(app: &mut TestAppContext) {
         });
     }
     windows.extend(other_group);
+    windows.push(UsageWindowDto {
+        id: "carbon".into(),
+        label: "All Models · Carbon (High) used".into(),
+        duration_seconds: None,
+        used_percent: Some(75.0),
+        resets_at_epoch_seconds: None,
+    });
     client.set_usage_after_refresh(refreshed);
     let view = start(app, &rt, &client).await;
     click(view, "nav-lineups");
@@ -175,6 +182,7 @@ async fn lineups_manual_refresh_displays_agy_windows(app: &mut TestAppContext) {
         },
     );
     for selector in [
+        "usage-unclassified-All Models · Carbon (High) used-75%",
         "usage-label-Gemini Models · 5h used-18%",
         "usage-label-Gemini Models · Week used-5%",
         "usage-label-Claude and GPT models · 5h used-0%",

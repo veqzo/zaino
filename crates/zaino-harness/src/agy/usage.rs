@@ -29,13 +29,22 @@ fn parse(body: &Value) -> Vec<UsageWindow> {
 
 fn window(group: &str, bucket: &Value) -> Option<UsageWindow> {
     let id = bucket["id"].as_str().filter(|id| !id.is_empty())?;
-    // The native bucket name describes remaining quota. Zaino displays usage.
-    let period = bucket["window"].as_str()?.trim();
-    let (label, duration_seconds) = match period.to_ascii_lowercase().as_str() {
-        "5h" => ("5h", Some(5 * 3600)),
-        "weekly" => ("Week", Some(7 * 86400)),
-        _ => (period, None),
+    // Enterprise reports individual models without a time window. For timed
+    // buckets the native name describes remaining quota, but we display usage.
+    let (label, duration_seconds) = match bucket.get("window") {
+        None => (bucket["name"].as_str()?.trim(), None),
+        Some(value) => {
+            let period = value.as_str()?.trim();
+            match period.to_ascii_lowercase().as_str() {
+                "5h" => ("5h", Some(5 * 3600)),
+                "weekly" => ("Week", Some(7 * 86400)),
+                _ => (period, None),
+            }
+        }
     };
+    if label.is_empty() {
+        return None;
+    }
     let disabled = bucket["disabled"].as_bool().unwrap_or(false);
     let (used_percent, reset) = if disabled {
         (None, None)

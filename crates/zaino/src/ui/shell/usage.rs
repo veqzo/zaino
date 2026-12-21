@@ -449,15 +449,46 @@ impl ZainoShell {
                 }
                 cell
             });
+            let models = usage
+                .windows(harness)
+                .iter()
+                .filter(|window| window.duration_seconds.is_none())
+                .map(|window| {
+                    let percent = percent_label(window.used_percent, "—");
+                    div()
+                        .debug_selector(|| format!("usage-unclassified-{}-{percent}", window.label))
+                        .flex()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w(px(170.0))
+                                .flex_shrink_0()
+                                .text_color(colors::TEXT_2.to_hsla())
+                                .child("Window unknown"),
+                        )
+                        .child(div().flex_1().min_w(px(0.0)).child(window.label.clone()))
+                        .child(
+                            div()
+                                .text_color(bar_color(harness, window.used_percent))
+                                .child(percent),
+                        )
+                });
             div()
                 .flex()
-                .gap(px(10.0))
-                .items_start()
+                .flex_col()
+                .gap(px(5.0))
                 .py(px(8.0))
                 .border_t_1()
                 .border_color(colors::BORDER_FAINT.to_hsla())
-                .child(label)
-                .children(periods)
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(10.0))
+                        .items_start()
+                        .child(label)
+                        .children(periods),
+                )
+                .children(models)
         });
         Some(
             div()

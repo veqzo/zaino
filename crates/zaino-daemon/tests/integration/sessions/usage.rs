@@ -184,6 +184,44 @@ async fn agy_reads_only_on_request_and_converts_remaining_to_used() -> anyhow::R
     Ok(())
 }
 
+#[tokio::test]
+async fn agy_enterprise_preserves_model_usage_without_a_window() -> anyhow::Result<()> {
+    let daemon = SessionTestHarness::start_in(make_agy_usage_home()?, true).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let response = json!({
+        "status": "SUCCESS",
+        "command": {"name": "usage", "data": {"groups": [{
+            "name": "All Models",
+            "buckets": [
+                {"id": "carbon", "name": "Carbon (High)", "remaining_fraction": 0.25,
+                 "reset_time": "1970-01-01T00:00:00Z"},
+                {"id": "invalid", "name": "Invalid", "remaining_fraction": 1.5},
+                {"id": "neon", "name": "Neon (Low)", "remaining_fraction": 1}
+            ]
+        }]}}
+    });
+    std::fs::write(
+        daemon.tmp.path().join("agy-usage.json"),
+        response.to_string(),
+    )?;
+    let reply = refresh_agy(&mut ws).await?;
+    let usage = &reply["result"]["harnesses"]["agy"];
+    assert_eq!(usage["status"], "available");
+    assert_eq!(
+        usage["windows"],
+        json!([
+            {"id": "carbon", "label": "All Models · Carbon (High) used", "used_percent": 75.0,
+             "duration_seconds": null, "resets_at_epoch_seconds": null},
+            {"id": "neon", "label": "All Models · Neon (Low) used", "used_percent": 0.0,
+             "duration_seconds": null, "resets_at_epoch_seconds": null}
+        ])
+    );
+    assert_eq!(get_usage(&mut ws, "agy").await?, *usage);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
 fn make_agy_usage_home() -> anyhow::Result<TempDir> {
     let tmp = usage_home("")?;
     let program = toml::Value::String(env!("CARGO_BIN_EXE_fake-acp-agent").to_owned());

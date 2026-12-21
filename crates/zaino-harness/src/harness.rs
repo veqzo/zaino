@@ -138,6 +138,11 @@ impl Harness {
         (self.adapter().limit_signal)(code, data)
     }
 
+    /// Identifies a standalone failure notice sent as a text chunk during a turn.
+    pub fn turn_failure(self, text: &str) -> Option<crate::TurnFailure> {
+        (self.adapter().turn_failure)(text)
+    }
+
     /// Adds standard Client markers for Harness-specific ACP update metadata.
     pub fn normalize_acp_update(self, update: &mut serde_json::Value) {
         (self.adapter().normalize_acp_update)(update);
@@ -352,6 +357,7 @@ pub(crate) struct Adapter {
     pub(crate) usage_reader: crate::UsageReader,
     pub(crate) account_reader: Option<crate::AccountReader>,
     pub(crate) limit_signal: crate::usage::ParseLimitSignal,
+    pub(crate) turn_failure: fn(&str) -> Option<crate::TurnFailure>,
     pub(crate) normalize_acp_update: fn(&mut serde_json::Value),
     pub(crate) acp_launch_spec: fn() -> AcpLaunchSpec,
     pub(crate) session_login_requires_program: bool,

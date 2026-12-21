@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::usage::{CommandUsageReader, LimitSignal, UsageWindow, reset_timestamp};
+use crate::usage::{CommandUsageReader, UsageWindow, reset_timestamp};
 
 pub(super) const READER: CommandUsageReader = CommandUsageReader {
     program: "agy",
@@ -63,12 +63,5 @@ fn window(group: &str, bucket: &Value) -> Option<UsageWindow> {
         duration_seconds,
         used_percent,
         resets_at_epoch_seconds: reset,
-    })
-}
-
-pub(super) fn limit_signal(code: i64, _: &Value) -> Option<LimitSignal> {
-    (code == 429).then_some(LimitSignal {
-        window: None,
-        resets_at_epoch_seconds: None,
     })
 }

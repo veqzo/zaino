@@ -752,13 +752,19 @@ impl SessionManager {
                 Err(err) => {
                     if guard.dto.state != SessionStateKind::Error {
                         let message = err.to_string();
-                        if let AcpError::Rpc {
-                            limit: Some(limit), ..
-                        } = err
+                        let limit = match err {
+                            AcpError::Rpc { limit, .. } => limit.map(|value| *value),
+                            AcpError::Turn(notice) => match *notice {
+                                zaino_harness::TurnFailure::Limited(limit) => Some(limit),
+                                zaino_harness::TurnFailure::Executor => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(limit) = limit
                             && let Some(harness) =
                                 zaino_harness::Harness::from_id(&guard.dto.harness)
                         {
-                            usage.observe_limit(harness, *limit).await;
+                            usage.observe_limit(harness, limit).await;
                         }
                         set_state(
                             &mut guard,
@@ -1336,9 +1342,10 @@ impl SessionManager {
     ) {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
+            let mut notice = None;
             while let Some(msg) = in_rx.recv().await {
                 match msg {
-                    AcpIncoming::Flush(done) => drop(done.send(())),
+                    AcpIncoming::Flush(done) => drop(done.send(notice.take())),
                     AcpIncoming::Update(params) => {
                         let mut guard = entry.record.lock().await;
                         if guard.dto.archived {
@@ -1373,6 +1380,16 @@ impl SessionManager {
                             );
                         }
                         let event = parse_acp_update(&params);
+                        if guard.dto.state == SessionStateKind::Running
+                            && params["sessionId"].as_str() == guard.agent_session_id.as_deref()
+                            && update["content"]["type"] == "text"
+                            && let SessionEventKind::AgentMessageChunk { text } = &event
+                            && let Some(harness) =
+                                zaino_harness::Harness::from_id(&guard.dto.harness)
+                            && let Some(failure) = harness.turn_failure(text)
+                        {
+                            notice = Some(failure);
+                        }
                         record_and_emit(&mut guard, &manager.notifications, event);
                     }
                     AcpIncoming::SelectionChanged(change) => {

@@ -296,6 +296,65 @@ async fn limit_hit_after_dismissal_offers_a_new_switch(app: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn agy_limit_suggests_once_per_reset_and_waits_for_confirmation(app: &mut TestAppContext) {
+    let rt = runtime();
+    let client = Arc::new(MockDaemonClient::new());
+    let mut day = lineup("day", HarnessKind::Agy);
+    day.fallback = Some("alternate".into());
+    client.set_lineups(
+        LineupListResult {
+            active_id: Some(day.id.clone()),
+            machine: None,
+            lineups: vec![day, lineup("alternate", HarnessKind::Claude)],
+        },
+        None,
+    );
+    let limited = |reset| {
+        let mut usage = fixture(HarnessKind::Agy, 1.0, 1.0, reset - 100);
+        let snapshot = usage.harnesses.get_mut("agy").expect("fake usage");
+        snapshot.status = UsageStatus::Limited;
+        snapshot.windows.clear();
+        snapshot.resets_at_epoch_seconds = Some(reset);
+        usage
+    };
+    client.set_usage(limited(RESET));
+    let view = start(app, &rt, &client).await;
+    wait_for(view, &rt, "missing limit suggestion", |view| {
+        view.debug_bounds("suggestion-dismiss").is_some()
+    });
+    click(view, "suggestion-dismiss");
+    client.set_usage(limited(RESET));
+    view.run_until_parked();
+    assert!(view.debug_bounds("suggestion-switch").is_none());
+    client.set_usage(limited(RESET + 3600));
+    wait_for(view, &rt, "missing new limit suggestion", |view| {
+        view.debug_bounds("suggestion-switch").is_some()
+    });
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("day")
+    );
+    click(view, "suggestion-switch");
+    wait_for(view, &rt, "limit notice stayed open", |view| {
+        view.debug_bounds("usage-notice").is_none()
+    });
+    assert_eq!(
+        client
+            .lineup_list()
+            .await
+            .expect("Lineups")
+            .active_id
+            .as_deref(),
+        Some("alternate")
+    );
+}
+
+#[gpui::test]
 async fn limit_toast_offers_return_only_after_reset(app: &mut TestAppContext) {
     let rt = runtime();
     let client = switching_client();

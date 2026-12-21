@@ -242,6 +242,16 @@ async fn refresh_agy(ws: &mut WsClient) -> anyhow::Result<Value> {
 }
 
 async fn turn_with_error(harness: &str, program_key: &str, error: Value) -> anyhow::Result<Value> {
+    run_turn(harness, program_key, "--turn-error", error, "error").await
+}
+
+async fn run_turn(
+    harness: &str,
+    program_key: &str,
+    flag: &str,
+    error: Value,
+    expected: &str,
+) -> anyhow::Result<Value> {
     let tmp = TempDir::new()?;
     let config = tmp.path().join("config");
     std::fs::create_dir(&config)?;
@@ -254,7 +264,7 @@ async fn turn_with_error(harness: &str, program_key: &str, error: Value) -> anyh
     std::fs::write(
         config.join("daemon.toml"),
         format!(
-            "[usage.claude]\nbase_url = \"http://{}\"\n[programs.{program_key}]\ncommand = {fake}\nargs = [\"--turn-error\", {error_arg}]\n",
+            "[usage.claude]\nbase_url = \"http://{}\"\n[programs.{program_key}]\ncommand = {fake}\nargs = [\"{flag}\", {error_arg}]\n",
             http.local_addr()?
         ),
     )?;
@@ -296,7 +306,10 @@ async fn turn_with_error(harness: &str, program_key: &str, error: Value) -> anyh
                 Some(json!({"session_id":id})),
             )
             .await?;
-            if reply["result"]["session"]["state"] == "error" {
+            let session = &reply["result"]["session"];
+            if matches!(session["state"].as_str(), Some("error" | "idle")) {
+                assert_eq!(session["state"], expected);
+                assert_eq!(session["error"].is_string(), expected == "error");
                 return Ok::<(), anyhow::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -306,6 +319,69 @@ async fn turn_with_error(harness: &str, program_key: &str, error: Value) -> anyh
     let usage = get_usage(&mut ws, harness).await?;
     daemon.handle.shutdown().await;
     Ok(usage)
+}
+
+async fn agy_chunks(chunks: &[&str], expected: &str) -> anyhow::Result<Value> {
+    let updates: Vec<_> = chunks
+        .iter()
+        .map(|text| {
+            json!({
+                "sessionUpdate":"agent_message_chunk", "content":{"type":"text","text":text}
+            })
+        })
+        .collect();
+    run_turn(
+        "agy",
+        "agy",
+        "--turn-updates",
+        Value::Array(updates),
+        expected,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn agy_executor_error_overrides_end_turn_but_quoted_text_is_chat() -> anyhow::Result<()> {
+    let failure = "\n⚠ agent executor error: expected pending tool step at index 67, got status CORTEX_STEP_STATUS_DONE\n";
+    let usage = agy_chunks(&["Checking files.", failure], "error").await?;
+    assert_eq!(usage["status"], "unknown");
+    let quote = format!("I investigated:{failure}Root cause is fixed.");
+    let usage = agy_chunks(&[&quote, "> ⚠ agent executor error: quoted"], "idle").await?;
+    assert_eq!(usage["status"], "unknown");
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_quota_notices_and_nested_errors_report_the_observed_reset() -> anyhow::Result<()> {
+    let nested = json!({
+        "code":-32603, "message":"Internal error",
+        "data":{"details":r#"Cloud Code Assist API error (429): {"error":{"code":429,"message":"Individual quota reached. Resets in 1h.","status":"RESOURCE_EXHAUSTED"}}"#}
+    });
+    let warning = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h30m0s.\n";
+    for (usage, seconds) in [
+        (turn_with_error("agy", "agy", nested).await?, 3600),
+        (agy_chunks(&[warning], "error").await?, 9000),
+    ] {
+        assert_eq!(usage["status"], "limited");
+        assert_eq!(usage["windows"], json!([]));
+        let observed = usage["observed_at_epoch_ms"]
+            .as_u64()
+            .context("missing observation")?
+            / 1000;
+        let reset = usage["resets_at_epoch_seconds"]
+            .as_u64()
+            .context("missing reset")?;
+        assert!(reset.abs_diff(observed + seconds) <= 1);
+    }
+    let unrelated = json!({
+        "code":-32603,"message":"Internal error",
+        "data":{"details":"Error 429 in quoted text, disc quota exceeded"}
+    });
+    assert_eq!(
+        turn_with_error("agy", "agy", unrelated).await?["status"],
+        "unknown"
+    );
+    Ok(())
 }
 
 #[tokio::test]

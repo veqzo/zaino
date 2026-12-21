@@ -152,7 +152,7 @@ pub(crate) enum AcpIncoming {
     /// Agent emitted `session/update`.
     Update(Value),
     /// All ACP updates preceding a prompt response have reached the Session.
-    Flush(oneshot::Sender<()>),
+    Flush(oneshot::Sender<Option<zaino_harness::TurnFailure>>),
     /// Agent sent `session/request_permission`.
     PermissionRequest {
         in_turn: bool,
@@ -211,6 +211,9 @@ pub(crate) enum AcpError {
         /// Normalized account Usage limit information from the Harness, if present.
         limit: Option<Box<LimitSignal>>,
     },
+    /// A native failure notice preceded a normal `end_turn`.
+    #[error("{0}")]
+    Turn(Box<zaino_harness::TurnFailure>),
     /// ACP agent returned an unexpected payload.
     #[error("invalid ACP `{method}` response: {detail}")]
     InvalidResponse {
@@ -693,19 +696,26 @@ impl AcpClient {
         // outcome of a turn unknown.
         let result = match send(blocks).await {
             Err(AcpError::Rpc { code: -32602, .. }) if offset > 0 => {
-                send(vec![json!({"type":"text","text":text})]).await?
+                send(vec![json!({"type":"text","text":text})]).await
             }
-            other => other?,
+            other => other,
         };
         // The reader queues updates before resolving the response. Drain those
         // updates before recording TurnCompleted, even on a multithreaded runtime.
         let (done, flushed) = oneshot::channel();
         if self.incoming.send(AcpIncoming::Flush(done)).is_ok() {
-            flushed.await.map_err(|_| AcpError::Closed {
+            let notice = flushed.await.map_err(|_| AcpError::Closed {
                 method: "session/prompt",
             })?;
+            if let Some(failure) = notice
+                && result
+                    .as_ref()
+                    .is_ok_and(|value| value["stopReason"] == "end_turn")
+            {
+                return Err(AcpError::Turn(Box::new(failure)));
+            }
         }
-        Ok(result
+        Ok(result?
             .get("stopReason")
             .and_then(Value::as_str)
             .unwrap_or("end_turn")

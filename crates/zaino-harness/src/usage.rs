@@ -70,6 +70,17 @@ pub enum UsageReader {
     Command(CommandUsageReader),
 }
 
+/// A Harness can report a failed turn as an ordinary ACP message before `end_turn`.
+#[derive(Debug, thiserror::Error)]
+pub enum TurnFailure {
+    /// The Harness failed to start or run its executor.
+    #[error("Agent executor failed")]
+    Executor,
+    /// The Harness reported a Usage limit.
+    #[error("Usage limit reached")]
+    Limited(LimitSignal),
+}
+
 /// A structured ACP turn failure that identifies a Usage limit hit.
 #[derive(Debug)]
 pub struct LimitSignal {

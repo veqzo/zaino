@@ -185,3 +185,200 @@ async fn old_raw_plan_rebuilds_step_without_rewriting_history() -> anyhow::Resul
     daemon.handle.shutdown().await;
     Ok(())
 }
+
+fn agy_update_steps_fixture() -> anyhow::Result<Vec<Value>> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../zaino-harness/tests/fixtures/agy-update-steps.json");
+    Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+}
+
+fn claude_plan_update() -> Value {
+    json!({
+        "sessionUpdate": "plan_update",
+        "plan": {
+            "type": "items",
+            "planId": "plan",
+            "entries": [
+                {"content": "One", "priority": "medium", "status": "completed"},
+                {"content": "Two", "priority": "medium", "status": "in_progress"},
+                {"content": "Three", "priority": "medium", "status": "pending"}
+            ]
+        }
+    })
+}
+
+fn agy_progress() -> Value {
+    json!({"step":{"position":2,"count":3,"text":"Two","entries":[
+        {"text":"One","status":"done"},{"text":"Two","status":"current"},{"text":"Three","status":"rest"}
+    ]}})
+}
+
+#[tokio::test]
+async fn agy_update_steps_produces_claude_progress_and_unknown_shape_has_no_step()
+-> anyhow::Result<()> {
+    let (daemon, mut ws, params) = agy_fixture_with_args(
+        env!("CARGO_BIN_EXE_fake-acp-agent"),
+        &["--turn-updates", "updates.json"],
+    )
+    .await?;
+    let home = daemon.tmp.path();
+    agy_test_login(home)?;
+    let updates_path = home.join("repo/updates.json");
+    std::fs::write(
+        &updates_path,
+        serde_json::to_vec(&agy_update_steps_fixture()?)?,
+    )?;
+
+    let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+    assert!(created["error"].is_null(), "{created}");
+    let id = created["result"]["session"]["id"]
+        .as_str()
+        .context("missing Session")?
+        .to_owned();
+    let mut watch = daemon.connect().await?;
+    initialize_v3(&mut watch, 1).await?;
+    let prompted = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "fixture"})),
+    )
+    .await?;
+    assert!(prompted["error"].is_null(), "{prompted}");
+    let (_, live) = wait_for_event(&mut watch, |e| {
+        e["session_id"] == id && e["event"]["kind"] == "turn_completed"
+    })
+    .await?;
+    let events = changes(&live);
+    assert_eq!(events.len(), 1, "{live:?}");
+    assert_eq!(events[0]["event"]["progress"], agy_progress());
+    assert!(live.iter().any(|e| {
+        e["session_id"] == id
+            && e["event"]["kind"] == "agent_update"
+            && e["event"]["update"] == claude_plan_update()
+    }));
+    let get = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(get["result"]["session"]["progress"], agy_progress());
+
+    let unknown = json!([{
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call-bad",
+        "name": "update_steps",
+        "title": "Run update_steps",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {"steps": [{"title": "One", "status": "blocked"}]}
+    }]);
+    std::fs::write(&updates_path, serde_json::to_vec(&unknown)?)?;
+    let created_unknown = send_rpc(&mut ws, 6, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created_unknown["error"].is_null(), "{created_unknown}");
+    let unknown_id = created_unknown["result"]["session"]["id"]
+        .as_str()
+        .context("missing unknown Session")?
+        .to_owned();
+    let prompted_unknown = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": unknown_id, "text": "fixture"})),
+    )
+    .await?;
+    assert!(prompted_unknown["error"].is_null(), "{prompted_unknown}");
+    let (_, unknown_live) = wait_for_event(&mut watch, |e| {
+        e["session_id"] == unknown_id && e["event"]["kind"] == "turn_completed"
+    })
+    .await?;
+    assert!(changes(&unknown_live).is_empty(), "{unknown_live:?}");
+    assert!(
+        !unknown_live.iter().any(|e| {
+            e["session_id"] == unknown_id
+                && e["event"]["kind"] == "state_changed"
+                && e["event"]["state"] == "error"
+        }),
+        "{unknown_live:?}"
+    );
+    let get_unknown = send_rpc(
+        &mut ws,
+        8,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": unknown_id})),
+    )
+    .await?;
+    assert_eq!(get_unknown["result"]["session"]["state"], "idle");
+    assert!(
+        get_unknown["result"]["session"].get("progress").is_none(),
+        "{get_unknown}"
+    );
+    drop(watch);
+    drop(ws);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_raw_update_steps_replay_normalizes_without_rewriting_log() -> anyhow::Result<()> {
+    let (daemon, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    agy_test_login(daemon.tmp.path())?;
+    let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created["error"].is_null(), "{created}");
+    let session = created["result"]["session"].clone();
+    let id = session["id"]
+        .as_str()
+        .context("missing Session")?
+        .to_owned();
+    drop(ws);
+    daemon.handle.shutdown().await;
+
+    let path = daemon
+        .tmp
+        .path()
+        .join("data/sessions")
+        .join(&id)
+        .join("events.jsonl");
+    let mut log = std::fs::read_to_string(&path)?;
+    let mut fixture = agy_update_steps_fixture()?;
+    let raw = fixture.remove(0);
+    let legacy = json!({
+        "session_id": id,
+        "seq": session["latest_seq"].as_u64().context("missing sequence")? + 1,
+        "timestamp_ms": 1,
+        "event": {"kind": "agent_update", "update": raw}
+    });
+    log.push_str(&legacy.to_string());
+    log.push('\n');
+    std::fs::write(&path, &log)?;
+
+    let daemon = SessionTestHarness::start_in(daemon.tmp, false).await?;
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let get = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(get["result"]["session"]["progress"], agy_progress());
+    let replay = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": session["latest_seq"]})),
+    )
+    .await?;
+    assert_eq!(replay["result"]["session"]["progress"], agy_progress());
+    let events = replay["result"]["events"].as_array().context("replay")?;
+    assert_eq!(events.len(), 1, "{replay}");
+    assert_eq!(events[0]["seq"], legacy["seq"]);
+    assert_eq!(events[0]["event"]["kind"], "agent_update");
+    assert_eq!(events[0]["event"]["update"], claude_plan_update());
+    assert_eq!(std::fs::read_to_string(&path)?, log);
+    daemon.handle.shutdown().await;
+    Ok(())
+}

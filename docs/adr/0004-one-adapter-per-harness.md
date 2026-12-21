@@ -11,6 +11,7 @@ Zaino must make it easy to add Harnesses (Codex, OpenCode, Gemini CLI and others
 | Usage reader | Sessionless Usage limit read and its refresh rule |
 | Limit signal | How an in-Session Usage limit hit shows up |
 | Guards | Native form of permission policies and hook matchers |
+| ACP update normalization | Maps Harness-specific ACP updates to the standard updates the shared Session path reads (for example, agy `update_steps` as a main plan update) |
 
 A new Harness is one new enum variant plus one adapter module. The exhaustive enum makes the compiler list every slot that is still missing.
 
@@ -39,6 +40,7 @@ Daemon would execute the returned plans and read their results.
 | Usage reader | Return a refresh plan if the selected login exposes a sessionless usage source. Otherwise report unsupported. | Select a reader and refresh rule by provider capability. Report unsupported when the provider has no reader. |
 | Limit signal | Translate limit details surfaced by the adapter, including reset time when present. | Translate provider limit details surfaced over native ACP and keep unknown fields absent. |
 | Guards | Compile the Role policy into native rules and Session overrides. The shared rules contain only the part common to all Roles. | Compile the Role policy into native permission configuration. Route standard ACP permission requests through the generic Session path. |
+| ACP update normalization | Keep standard ACP plan updates unchanged. Map a native Step tool call to a main ACP plan update; leave unknown shapes unchanged. | Keep standard ACP plan updates unchanged. Map any non-standard Step update to a main ACP plan update; leave unknown shapes unchanged. |
 
 A Session config plan needs to express file outputs, optional config
 roots, environment variable names, and launch overrides independently.

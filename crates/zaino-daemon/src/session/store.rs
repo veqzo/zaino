@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use zaino_harness::Harness;
 use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind};
 
 /// Persisted metadata for a single Session stored under `<data_dir>/sessions/<id>/meta.json`.
@@ -87,8 +88,13 @@ impl SessionDiskStore {
     }
 
     /// Loads all persisted Sessions from disk, dropping a torn last log line if present.
+    ///
+    /// `harness_for` resolves the adapter Harness for a persisted Session identifier.
+    /// Progress recovery normalizes old raw ACP updates through that adapter without
+    /// changing the events kept in memory or the bytes on disk.
     pub(crate) fn load_all(
         &self,
+        harness_for: impl Fn(&str) -> Option<Harness>,
     ) -> std::io::Result<Vec<(PersistedSessionMeta, Vec<SessionEventEnvelope>)>> {
         if !self.sessions_root.exists() {
             return Ok(Vec::new());
@@ -118,8 +124,15 @@ impl SessionDiskStore {
 
             // Old logs can contain only raw ACP updates. Replay them without emitting new events.
             meta.dto.progress = None;
+            let harness = harness_for(&meta.dto.harness);
             for envelope in &events {
-                super::progress::reduce(&mut meta.dto.progress, &envelope.event);
+                let mut event = envelope.event.clone();
+                if let (Some(harness), SessionEventKind::AgentUpdate { update }) =
+                    (harness, &mut event)
+                {
+                    harness.normalize_acp_update(update);
+                }
+                super::progress::reduce(&mut meta.dto.progress, &event);
             }
 
             // Recover a selection event written before its metadata snapshot.
@@ -247,7 +260,7 @@ mod tests {
             "stored meta.json should omit false policy_rules_unenforced: {raw_meta}"
         );
 
-        let loaded = store.load_all()?;
+        let loaded = store.load_all(|_| None)?;
         assert_eq!(loaded.len(), 1);
         assert!(!loaded[0].0.dto.policy_rules_unenforced);
         Ok(())

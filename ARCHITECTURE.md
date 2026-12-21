@@ -142,12 +142,34 @@ turn number. Client prompts do not request forwarding.
 
 ## Threat Model Assumptions
 
-Agents and Harnesses run as the same OS user as the Daemon. Git smudge and
-clean filters in agent-controlled checkouts therefore cross no privilege
-boundary when the Daemon runs `git` commands in those checkouts. Revisit this
-assumption and isolate or strip `filter.*` config in
-[#191](https://github.com/veqzo/zaino/issues/191) if agents are sandboxed with
-fewer rights than the Daemon.
+Agents and Harnesses still share the Daemon's OS account. As preventive
+hardening for [#191](https://github.com/veqzo/zaino/issues/191), managed
+worktree creation and archive treat Git filter commands as untrusted.
+This applies to Client workspace requests and MCP `create_workspace`.
+
+Git registers the branch with `worktree add --no-checkout`. For checkout
+and status the Daemon supplies a temporary Git directory with a detached
+HEAD, the real object database and the linked index. It disables system
+and global config and copies only validated platform settings for line
+endings, symlinks, file modes, case, Unicode and long paths. Scanning for
+filter names would miss conditional includes and changes after the scan.
+Directory identity checks cover checkout ancestors across Windows path
+prefixes and follow the volume's case rules on macOS.
+
+The Daemon leaves Git LFS pointers and other externally filtered blobs
+in their committed form. User Git keeps its configuration. In a trusted
+checkout, use `git lfs pull` to hydrate assets. A hydrated or otherwise
+transformed file can require confirmation during archive. Worktrees with
+indexed submodules require confirmation because recursive status could
+load another repository's filters. Check local changes before confirming.
+
+Removal repeats the isolated check unless the caller confirmed removal.
+It then uses one `--force` to skip Git's implicit unisolated status check.
+Locked worktrees remain protected. As with other filesystem operations,
+a concurrent writer can change files between the check and removal.
+This isolation covers file conversion in these operations only. Other
+Git operations, approved scripts and same-account access to Daemon files
+remain part of the trust model.
 
 ## Domain References
 

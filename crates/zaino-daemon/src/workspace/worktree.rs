@@ -7,7 +7,9 @@ use tokio_util::sync::CancellationToken;
 use zaino_protocol::WorkspaceDto;
 
 use super::{WORKSPACE_GIT_TIMEOUT, WorkspaceManager, now_epoch_ms};
-use crate::git::{GitOutput, WorkspaceGitAccess, run_workspace_git_raw, with_git_cancellation};
+use crate::git::{
+    GitOutput, IsolatedCheckout, WorkspaceGitAccess, run_workspace_git_raw, with_git_cancellation,
+};
 use crate::programs::ProgramTable;
 
 impl WorkspaceManager {
@@ -104,7 +106,7 @@ impl WorkspaceManager {
 
         // After the cancellation check, let Git and registry publication finish together.
         ensure!(!cancellation.is_cancelled(), "worktree creation cancelled");
-        let mut args = vec!["worktree", "add", "--no-guess-remote"];
+        let mut args = vec!["worktree", "add", "--no-checkout", "--no-guess-remote"];
         if let Some(start_point) = start_point.as_deref() {
             args.extend(["-b", branch, "--", path_str, start_point]);
         } else {
@@ -123,6 +125,15 @@ impl WorkspaceManager {
             if !dot_git_is_regular_file || actual_common.as_ref() != Some(&common) {
                 bail!("Workspace repository changed");
             }
+
+            with_isolated_checkout(programs, &path, &common, |repo| {
+                repo.run(
+                    programs,
+                    &["read-tree", "-m", "-u", "HEAD"],
+                    WorkspaceGitAccess::Mutating,
+                )?;
+                Ok(())
+            })?;
 
             let mut registry = self
                 .inner
@@ -210,20 +221,36 @@ impl WorkspaceManager {
                 "managed worktree path has changed"
             );
             if !force {
-                let status = git(
-                    programs,
-                    &path,
-                    &[
-                        "status",
-                        "--porcelain=v1",
-                        "--untracked-files=all",
-                        "--ignore-submodules=none",
-                    ],
-                )?;
-                ensure!(
-                    status.stdout_lossy().is_empty(),
-                    "worktree has uncommitted changes; confirmation required"
-                );
+                with_isolated_checkout(programs, &path, &common, |repo| {
+                    // Recursive status loads each submodule's own config.
+                    let entries = repo.run(
+                        programs,
+                        &["ls-files", "--stage", "-z"],
+                        WorkspaceGitAccess::ReadOnly,
+                    )?;
+                    ensure!(
+                        !entries
+                            .stdout
+                            .split(|byte| *byte == 0)
+                            .any(|entry| entry.starts_with(b"160000 ")),
+                        "worktree contains submodules; confirmation required"
+                    );
+                    let status = repo.run(
+                        programs,
+                        &[
+                            "status",
+                            "--porcelain=v1",
+                            "--untracked-files=all",
+                            "--ignore-submodules=dirty",
+                        ],
+                        WorkspaceGitAccess::ReadOnly,
+                    )?;
+                    ensure!(
+                        status.stdout.is_empty(),
+                        "worktree has uncommitted changes; confirmation required"
+                    );
+                    Ok(())
+                })?;
             }
         } else {
             ensure!(
@@ -244,11 +271,10 @@ impl WorkspaceManager {
         self.check_archive(programs, id, force)?;
         let (path, common) = self.managed_worktree(id)?;
         let path_str = path.to_str().context("Workspace path is not UTF-8")?;
-        let mut args = vec!["worktree", "remove"];
-        if force {
-            args.push("--force");
-        }
-        args.extend(["--", path_str]);
+        // check_archive just checked cleanliness unless the caller confirmed
+        // removal. Git's own second status would reload untrusted filters.
+        // A single --force still respects a locked worktree.
+        let args = ["worktree", "remove", "--force", "--", path_str];
         if let Err(error) = git_mutating(programs, &common, &args) {
             // A previous attempt can have removed the worktree before registry publication failed.
             let output = git(
@@ -362,7 +388,7 @@ pub(super) fn verify_and_resolve_common_dir(
         "Workspace .git entry must be a directory or regular file."
     );
     ensure!(
-        !gitdir.starts_with(repo_dir),
+        !inside_checkout(&gitdir, repo_dir)?,
         "Git directory must not reside inside the workspace checkout."
     );
 
@@ -461,6 +487,96 @@ pub(super) fn verify_and_resolve_common_dir(
         git_dir: gitdir,
         is_linked_worktree: false,
     })
+}
+
+// Use filesystem identity for Windows verbatim prefixes and macOS case aliases.
+fn inside_checkout(admin: &Path, checkout: &Path) -> Result<bool> {
+    let root = same_file::Handle::from_path(checkout)?;
+    for ancestor in admin.ancestors() {
+        if same_file::Handle::from_path(ancestor)? == root {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// A config scan followed by overrides misses conditional includes and
+// concurrent edits. Never give the converting process the real common dir.
+fn with_isolated_checkout(
+    programs: &ProgramTable,
+    path: &Path,
+    common: &Path,
+    operation: impl FnOnce(&IsolatedCheckout) -> Result<()>,
+) -> Result<()> {
+    let head = git(programs, path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let oid = head.stdout_lossy();
+    let oid = oid.trim_end_matches(['\r', '\n']);
+    ensure!(
+        matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid Git object ID"
+    );
+    let private = tempfile::tempdir()?;
+    let directory = private.path();
+    fs::create_dir(directory.join("refs"))?;
+    fs::write(directory.join("HEAD"), format!("{oid}\n"))?;
+    let mut config = checkout_settings(programs, path)?;
+    if oid.len() == 64 {
+        config.push_str("repositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n");
+    }
+    fs::write(directory.join("config"), config)?;
+    let repo = IsolatedCheckout {
+        directory: directory.to_owned(),
+        worktree: path.to_owned(),
+        objects: common.join("objects"),
+        index: git_dir(programs, path)?.join("index"),
+    };
+    operation(&repo)
+}
+
+// Retain platform-specific checkout semantics. Both halves of each entry
+// must match a closed set before they can enter the private config.
+fn checkout_settings(programs: &ProgramTable, path: &Path) -> Result<String> {
+    let output = run_workspace_git_raw(
+        programs,
+        Some(path),
+        [
+            "config",
+            "-z",
+            "--get-regexp",
+            r"^core\.(autocrlf|eol|symlinks|filemode|ignorecase|precomposeunicode|longpaths)$",
+        ],
+        WORKSPACE_GIT_TIMEOUT,
+        WorkspaceGitAccess::ReadOnly,
+    )?;
+    let mut config = String::from("[core]\n");
+    if output.status.code() == Some(1) && output.stderr.is_empty() {
+        return Ok(config);
+    }
+    ensure!(
+        output.status.success(),
+        "Cannot inspect Git checkout settings"
+    );
+    for entry in output.stdout_lossy().split_terminator('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        let value = value.to_ascii_lowercase();
+        let name = key.strip_prefix("core.").context("Invalid Git setting")?;
+        let valid = match name {
+            "eol" => matches!(value.as_str(), "native" | "lf" | "crlf"),
+            "autocrlf" if value == "input" => true,
+            "autocrlf" | "symlinks" | "filemode" | "ignorecase" | "precomposeunicode"
+            | "longpaths" => matches!(
+                value.as_str(),
+                "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0" | ""
+            ),
+            _ => false,
+        };
+        ensure!(valid, "Unsupported Git checkout setting");
+        config.push_str(name);
+        config.push_str(" = ");
+        config.push_str(&value);
+        config.push('\n');
+    }
+    Ok(config)
 }
 
 fn git_dir(programs: &ProgramTable, cwd: &Path) -> Result<PathBuf> {
@@ -864,6 +980,163 @@ mod tests {
             .map(|entry| entry.map(|item| item.file_name()))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         assert_eq!(entries, vec![OsStr::new("stale-unmounted")]);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_worktrees_never_run_conversion_filters() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let programs = ProgramTable::default();
+        let repo = tmp.path().join("repo");
+        init_repo(&programs, &repo)?;
+        git(&programs, &repo, &["config", "core.autocrlf", "false"])?;
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 12\n",
+            "a".repeat(64)
+        );
+        fs::write(repo.join("asset.bin"), &pointer)?;
+        fs::write(repo.join("plain"), "original\n")?;
+        git(&programs, &repo, &["add", "asset.bin", "plain"])?;
+        fs::write(
+            repo.join(".gitattributes"),
+            "asset.bin filter=lfs -text\nplain filter=Mixed.name\n",
+        )?;
+        git(&programs, &repo, &["add", ".gitattributes"])?;
+        git(
+            &programs,
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "attributes",
+            ],
+        )?;
+        let marker = tmp.path().join("ran");
+        let command = format!(
+            "echo ran > '{}'; cat",
+            marker
+                .display()
+                .to_string()
+                .replace('\\', "/")
+                .replace('\'', "'\\''")
+        );
+        for key in [
+            "filter.Mixed.name.clean",
+            "filter.Mixed.name.smudge",
+            "filter.lfs.process",
+        ] {
+            git(&programs, &repo, &["config", key, &command])?;
+        }
+        git(&programs, &repo, &["config", "filter.lfs.required", "true"])?;
+        let config = fs::read(repo.join(".git/config"))?;
+        let manager = WorkspaceManager::load_or_new(tmp.path())?;
+        let source = manager.add(&programs, repo.to_str().context("repo utf8")?, None)?;
+        let ws = manager.create_worktree(
+            &tmp.path().join("trees"),
+            &programs,
+            &source.id,
+            "filtered",
+            true,
+            &CancellationToken::new(),
+        )?;
+        let path = Path::new(&ws.path);
+        assert_eq!(fs::read_to_string(path.join("asset.bin"))?, pointer);
+        assert_eq!(fs::read_to_string(path.join("plain"))?, "original\n");
+        assert!(!marker.exists());
+        manager.check_archive(&programs, &ws.id, false)?;
+        fs::write(path.join("plain"), "modified file\n")?;
+        assert!(manager.remove_worktree(&programs, &ws.id, false).is_err());
+        assert_eq!(fs::read_to_string(path.join("plain"))?, "modified file\n");
+        fs::write(path.join("plain"), "original\n")?;
+        manager.remove_worktree(&programs, &ws.id, false)?;
+        assert!(!marker.exists());
+        assert_eq!(fs::read(repo.join(".git/config"))?, config);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_lfs_pointer_can_be_hydrated_by_user_git() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let programs = ProgramTable::default();
+        let repo = tmp.path().join("repo");
+        init_repo(&programs, &repo)?;
+        if !run_git_raw(
+            &programs,
+            Some(&repo),
+            ["lfs", "version"],
+            WORKSPACE_GIT_TIMEOUT,
+        )?
+        .status
+        .success()
+        {
+            return Ok(());
+        }
+        git(
+            &programs,
+            &repo,
+            &["lfs", "install", "--local", "--skip-repo"],
+        )?;
+        fs::write(repo.join(".gitattributes"), "*.bin filter=lfs -text\n")?;
+        fs::write(repo.join("data.bin"), b"sample bytes")?;
+        git(&programs, &repo, &["add", ".gitattributes", "data.bin"])?;
+        git(
+            &programs,
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "LFS",
+            ],
+        )?;
+        let manager = WorkspaceManager::load_or_new(tmp.path())?;
+        let source = manager.add(&programs, repo.to_str().context("repo utf8")?, None)?;
+        let ws = manager.create_worktree(
+            &tmp.path().join("trees"),
+            &programs,
+            &source.id,
+            "assets",
+            true,
+            &CancellationToken::new(),
+        )?;
+        let path = Path::new(&ws.path);
+        let asset = path.join("data.bin");
+        assert!(
+            fs::read_to_string(&asset)?.starts_with("version https://git-lfs.github.com/spec/v1")
+        );
+        manager.check_archive(&programs, &ws.id, false)?;
+        git(&programs, path, &["lfs", "checkout"])?;
+        assert_eq!(fs::read(&asset)?, b"sample bytes");
+        fs::write(&asset, b"modified bytes")?;
+        assert!(manager.check_archive(&programs, &ws.id, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn admin_ancestry_follows_volume_case_and_prefix_rules() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("Repo");
+        let admin = root.join("nested/admin");
+        fs::create_dir_all(&admin)?;
+        let alias = tmp.path().join("repo");
+        let insensitive = alias.try_exists()?;
+        if !insensitive {
+            fs::create_dir(&alias)?;
+        }
+        assert_eq!(inside_checkout(&admin, &alias)?, insensitive);
+        // std canonicalization uses a verbatim prefix on Windows.
+        assert!(inside_checkout(
+            &fs::canonicalize(&admin)?,
+            &dunce::canonicalize(&root)?
+        )?);
+        assert!(!inside_checkout(tmp.path(), &root)?);
         Ok(())
     }
 

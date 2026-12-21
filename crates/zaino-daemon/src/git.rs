@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -349,6 +349,7 @@ fn join_reader(
 
 #[derive(Clone, Copy)]
 struct CaptureLimits<'a> {
+    isolated: Option<&'a IsolatedCheckout>,
     stdout: u64,
     transfer: Option<&'a transfer::TransferBudget>,
 }
@@ -358,6 +359,7 @@ impl Default for CaptureLimits<'_> {
         Self {
             stdout: MAX_GIT_STDOUT_BYTES,
             transfer: None,
+            isolated: None,
         }
     }
 }
@@ -600,6 +602,15 @@ where
     for var in GIT_ENV_OVERRIDES_TO_REMOVE {
         cmd.env_remove(var);
     }
+    if let Some(repo) = limits.isolated {
+        cmd.env("GIT_DIR", &repo.directory)
+            .env("GIT_WORK_TREE", &repo.worktree)
+            .env("GIT_OBJECT_DIRECTORY", &repo.objects)
+            .env("GIT_INDEX_FILE", &repo.index)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_ATTR_NOSYSTEM", "1");
+    }
     if let Some(ceiling) = ceiling {
         cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
     }
@@ -732,6 +743,38 @@ where
     )));
     prefixed.extend(args.into_iter().map(|arg| arg.as_ref().to_os_string()));
     prefixed
+}
+
+/// Only objects and the linked index come from the real repository during conversion.
+pub(crate) struct IsolatedCheckout {
+    pub(crate) directory: PathBuf,
+    pub(crate) worktree: PathBuf,
+    pub(crate) objects: PathBuf,
+    pub(crate) index: PathBuf,
+}
+
+impl IsolatedCheckout {
+    pub(crate) fn run(
+        &self,
+        programs: &ProgramTable,
+        args: &[&str],
+        access: WorkspaceGitAccess,
+    ) -> Result<GitOutput, GitError> {
+        let args = workspace_git_args(access, args);
+        let output = run_git_raw_full(
+            programs,
+            Some(&self.worktree),
+            &args,
+            DEFAULT_GIT_TIMEOUT,
+            false,
+            None,
+            CaptureLimits {
+                isolated: Some(self),
+                ..CaptureLimits::default()
+            },
+        )?;
+        require_git_success(output, &args)
+    }
 }
 
 /// Runs a hardened Git command in a workspace checkout and returns raw output.

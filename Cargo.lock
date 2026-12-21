@@ -7061,6 +7061,7 @@ dependencies = [
  "notify",
  "process-wrap",
  "reqwest",
+ "same-file",
  "serde",
  "serde_json",
  "serde_yaml_ng",

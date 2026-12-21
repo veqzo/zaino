@@ -135,6 +135,7 @@ impl WorkspaceManager {
                 Ok(())
             })?;
 
+            let github_remote = super::remote::read_github_remote(programs, &path);
             let mut registry = self
                 .inner
                 .lock()
@@ -152,6 +153,9 @@ impl WorkspaceManager {
             updated.by_path.insert(path.clone(), id.clone());
             updated.managed_worktrees.insert(id.clone(), common.clone());
             updated.common_dirs.insert(id.clone(), common.clone());
+            if let Some(remote) = github_remote {
+                updated.github_remotes.insert(id.clone(), remote);
+            }
             updated.by_id.insert(id, workspace.clone());
             self.persist(&updated)?;
             *registry = updated;
@@ -299,6 +303,7 @@ impl WorkspaceManager {
         updated.by_path.remove(&path);
         updated.managed_worktrees.remove(id);
         updated.common_dirs.remove(id);
+        updated.github_remotes.remove(id);
         updated.by_id.remove(id);
         self.persist(&updated)?;
         *registry = updated;

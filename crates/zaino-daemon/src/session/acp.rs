@@ -20,6 +20,7 @@ const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 type PendingResponses = Arc<StdMutex<HashMap<i64, PendingResponse>>>;
 
 struct PendingResponse {
+    method: &'static str,
     reply: oneshot::Sender<Result<Value, RejectedRequest>>,
     selection: Option<SelectionChange>,
 }
@@ -154,6 +155,7 @@ pub(crate) enum AcpIncoming {
     Flush(oneshot::Sender<()>),
     /// Agent sent `session/request_permission`.
     PermissionRequest {
+        in_turn: bool,
         /// Raw JSON-RPC request ID to echo in the response.
         id: Value,
         /// Raw JSON-RPC params object.
@@ -309,9 +311,37 @@ impl AcpClient {
                     let mut params = msg.get("params").cloned().unwrap_or(Value::Null);
                     if let Some(req_id) = msg.get("id").cloned() {
                         if method == "session/request_permission" {
-                            drop(in_tx.send(AcpIncoming::PermissionRequest { id: req_id, params }));
+                            let in_turn = reader_pending.lock().is_ok_and(|pending| {
+                                pending
+                                    .values()
+                                    .any(|request| request.method == "session/prompt")
+                            });
+                            drop(in_tx.send(AcpIncoming::PermissionRequest {
+                                id: req_id,
+                                params,
+                                in_turn,
+                            }));
                         }
                     } else if method == "session/update" {
+                        // The Daemon already replays history from its event log. Bound
+                        // ACP replay by the response on this same ordered stdout stream.
+                        if matches!(
+                            params["update"]["sessionUpdate"].as_str(),
+                            Some(
+                                "user_message_chunk"
+                                    | "agent_message_chunk"
+                                    | "agent_thought_chunk"
+                                    | "tool_call"
+                                    | "tool_call_update"
+                                    | "plan"
+                            )
+                        ) && reader_pending.lock().is_ok_and(|pending| {
+                            pending
+                                .values()
+                                .any(|request| request.method == "session/load")
+                        }) {
+                            continue;
+                        }
                         if let Some(harness) = harness
                             && let Some(update) = params.get_mut("update")
                         {
@@ -324,7 +354,9 @@ impl AcpClient {
 
                 if let Some(resp_id) = msg.get("id").and_then(Value::as_i64)
                     && let Ok(mut guard) = reader_pending.lock()
-                    && let Some(PendingResponse { reply, selection }) = guard.remove(&resp_id)
+                    && let Some(PendingResponse {
+                        reply, selection, ..
+                    }) = guard.remove(&resp_id)
                 {
                     if let Some(err_obj) = msg.get("error") {
                         let code = err_obj
@@ -415,6 +447,7 @@ impl AcpClient {
             guard.insert(
                 id,
                 PendingResponse {
+                    method,
                     reply: tx,
                     selection,
                 },

@@ -1040,6 +1040,114 @@ async fn session_create_prompt_cancel_and_archive_over_fake_acp_agent() -> anyho
 }
 
 #[tokio::test]
+async fn permission_after_prompt_response_survives_turn_completion() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("permission_after_turn").await?;
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let id = &session["id"];
+    let prompt = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "run"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    let (request, events) = wait_for_event(&mut observer, |ev| {
+        ev["event"]["kind"] == "permission_requested"
+    })
+    .await?;
+    assert!(events.iter().any(|ev| ev["event"]["state"] == "idle"));
+    let reply = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_PERMISSION,
+        Some(json!({
+            "session_id": id,
+            "request_id": request["event"]["request_id"],
+            "decision": "allow"
+        })),
+    )
+    .await?;
+    assert_eq!(reply["result"]["session"]["state"], "idle", "{reply}");
+    wait_for_event(&mut observer, |ev| {
+        ev["event"]["text"] == "permission:allow_once"
+    })
+    .await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_cancel_expires_only_its_own_permission() -> anyhow::Result<()> {
+    let (harness, mut ws, first) = start_switch_session("permission_allow_deny").await?;
+    let created = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id": first["workspace_id"], "harness": "fake"})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    let second = &created["result"]["session"];
+
+    // Observe independently so an early notification cannot be lost while reading RPC replies.
+    let mut observer = harness.connect().await?;
+    initialize_v3(&mut observer, 1).await?;
+    let mut answers = Vec::new();
+    for (id, session) in [(5, &first), (6, second)] {
+        let prompt = send_rpc(
+            &mut ws,
+            id,
+            METHOD_SESSION_PROMPT,
+            Some(json!({"session_id": session["id"], "text": "run"})),
+        )
+        .await?;
+        assert!(prompt["error"].is_null(), "{prompt}");
+        let (request, _) = wait_for_event(&mut observer, |ev| {
+            ev["session_id"] == session["id"] && ev["event"]["kind"] == "permission_requested"
+        })
+        .await?;
+        answers.push(json!({
+            "session_id": session["id"],
+            "request_id": request["event"]["request_id"],
+            "decision": "allow"
+        }));
+    }
+
+    let cancel = send_rpc(
+        &mut ws,
+        7,
+        METHOD_SESSION_CANCEL,
+        Some(json!({"session_id": first["id"]})),
+    )
+    .await?;
+    assert!(cancel["error"].is_null(), "{cancel}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == first["id"]
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+    let mut answers = answers.into_iter();
+    let late = send_rpc(&mut ws, 8, METHOD_SESSION_PERMISSION, answers.next()).await?;
+    assert!(
+        late["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("not pending")),
+        "{late}"
+    );
+    let other = send_rpc(&mut ws, 9, METHOD_SESSION_PERMISSION, answers.next()).await?;
+    assert!(other["error"].is_null(), "{other}");
+    wait_for_event(&mut observer, |ev| {
+        ev["session_id"] == second["id"] && ev["event"]["text"] == "permission:allow_once"
+    })
+    .await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn session_permission_round_trip_allow_and_deny_covers_needs_you_state() -> anyhow::Result<()>
 {
     let harness = SessionTestHarness::start().await?;
@@ -1601,6 +1709,20 @@ async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow:
         .expect("s1 id")
         .to_owned();
 
+    send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({ "session_id": s1_id, "text": "original" })),
+    )
+    .await?;
+    wait_for_event(&mut ws, |ev| {
+        ev["session_id"] == s1_id
+            && ev["event"]["kind"] == "state_changed"
+            && ev["event"]["state"] == "idle"
+    })
+    .await?;
+
     // Session 2: does not support session/load
     register_fake_harness(&harness.handle, "no_load_session", None, Vec::new());
     let s2 = send_rpc(
@@ -1621,7 +1743,7 @@ async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow:
     initialize_v3(&mut ws2, 10).await?;
 
     // Path 1: agent advertises loadSession: true -> session/load succeeds and prompt runs.
-    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+    register_fake_harness(&harness.handle, "replay_on_load", None, Vec::new());
     let resumed = send_rpc(
         &mut ws2,
         11,
@@ -1642,6 +1764,24 @@ async fn session_after_restart_uses_session_load_or_marks_read_only() -> anyhow:
     assert!(after_resume.iter().any(|ev| {
         ev["event"]["kind"] == "agent_message_chunk" && ev["event"]["text"] == "echo:resumed"
     }));
+
+    let replay = send_rpc(
+        &mut ws2,
+        13,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({ "session_id": s1_id, "after_seq": 0 })),
+    )
+    .await?;
+    let messages: Vec<_> = replay["result"]["events"]
+        .as_array()
+        .expect("replayed events")
+        .iter()
+        .filter_map(|ev| ev["event"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        ["original", "echo:original", "resumed", "echo:resumed"]
+    );
 
     // Path 2: agent advertises loadSession: false -> read-only with reason.
     register_fake_harness(&harness.handle, "no_load_session", None, Vec::new());

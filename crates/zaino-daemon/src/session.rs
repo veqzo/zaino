@@ -106,6 +106,17 @@ pub(crate) enum SessionError {
     Config(#[source] anyhow::Error),
 }
 
+struct PermissionRequest {
+    request_id: String,
+    acp_id: Value,
+    params: Value,
+}
+
+#[derive(Default)]
+struct ActiveTurn {
+    deferred_permissions: Vec<PermissionRequest>,
+}
+
 struct PendingPermission {
     acp_request_id: Value,
     options: Vec<PermissionOptionDto>,
@@ -123,6 +134,7 @@ struct SessionRecord {
     effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
     applied_policies: Vec<String>,
     events: Vec<SessionEventEnvelope>,
+    active_turn: Option<ActiveTurn>,
     pending_permissions: HashMap<String, PendingPermission>,
     acp: Option<Arc<AcpClient>>,
     /// Relays shared login links while `acp` runs.
@@ -289,6 +301,7 @@ impl SessionManager {
                     effective_config: meta.effective_config,
                     applied_policies: meta.applied_policies,
                     events,
+                    active_turn: None,
                     pending_permissions: HashMap::new(),
                     acp: None,
                     relay: None,
@@ -520,6 +533,7 @@ impl SessionManager {
             effective_config: launch.effective_config.take(),
             applied_policies: launch.applied_policies.take().unwrap_or_default(),
             events: Vec::new(),
+            active_turn: None,
             pending_permissions: HashMap::new(),
             acp: Some(Arc::clone(&acp)),
             relay,
@@ -692,6 +706,7 @@ impl SessionManager {
                     }
                 },
             );
+            guard.active_turn = Some(ActiveTurn::default());
             set_state(
                 &mut guard,
                 &self.notifications,
@@ -753,6 +768,11 @@ impl SessionManager {
                             Some(message),
                         );
                     }
+                }
+            }
+            if let Some(turn) = guard.active_turn.take() {
+                for request in turn.deferred_permissions {
+                    request_permission(&mut guard, &notifications, request);
                 }
             }
             result_ready.notify_one();
@@ -1034,10 +1054,15 @@ impl SessionManager {
             },
         );
         if guard.pending_permissions.is_empty() && guard.dto.state == SessionStateKind::NeedsYou {
+            let state = if guard.active_turn.is_some() {
+                SessionStateKind::Running
+            } else {
+                SessionStateKind::Idle
+            };
             set_state(
                 &mut guard,
                 &self.notifications,
-                SessionStateKind::Running,
+                state,
                 Some("permission_resolved".to_owned()),
                 None,
             );
@@ -1093,6 +1118,7 @@ impl SessionManager {
             let mut guard = entry.record.lock().await;
             guard.archiving = true;
             guard.dto.archived = true;
+            guard.active_turn = None;
             guard.pending_permissions.clear();
             clear_live_selections(&mut guard, &self.notifications);
             (guard.acp.take(), guard.relay.take())
@@ -1368,41 +1394,29 @@ impl SessionManager {
                             drop(change.applied.send(guard.dto.clone()));
                         }
                     }
-                    AcpIncoming::PermissionRequest { id, params } => {
+                    AcpIncoming::PermissionRequest {
+                        id,
+                        params,
+                        in_turn,
+                    } => {
                         let perm_seq = manager.next_perm_seq.fetch_add(1, Ordering::Relaxed);
                         let request_id = format!("perm-{session_id}-{perm_seq}");
-                        let (tool_call_id, title, options) = parse_permission_request(&params);
-
                         let mut guard = entry.record.lock().await;
                         if guard.dto.archived {
                             continue;
                         }
-                        guard.pending_permissions.insert(
-                            request_id.clone(),
-                            PendingPermission {
-                                acp_request_id: id,
-                                options: options.clone(),
-                            },
-                        );
-                        let policy_files = guard.applied_policies.clone();
-                        record_and_emit(
-                            &mut guard,
-                            &manager.notifications,
-                            SessionEventKind::PermissionRequested {
-                                request_id,
-                                tool_call_id,
-                                title,
-                                policy_files,
-                                options,
-                            },
-                        );
-                        set_state(
-                            &mut guard,
-                            &manager.notifications,
-                            SessionStateKind::NeedsYou,
-                            Some("permission_requested".to_owned()),
-                            None,
-                        );
+                        // A request sent just after the prompt response can beat the
+                        // task that publishes Idle. Publish it after the turn boundary.
+                        let request = PermissionRequest {
+                            request_id,
+                            acp_id: id,
+                            params,
+                        };
+                        if !in_turn && let Some(turn) = &mut guard.active_turn {
+                            turn.deferred_permissions.push(request);
+                        } else {
+                            request_permission(&mut guard, &manager.notifications, request);
+                        }
                     }
                     AcpIncoming::Exited => {
                         let status = acp.wait_exit().await;
@@ -1411,8 +1425,8 @@ impl SessionManager {
                             break;
                         }
                         guard.acp = None;
+                        guard.active_turn = None;
                         let relay = guard.relay.take();
-                        guard.pending_permissions.clear();
                         clear_live_selections(&mut guard, &manager.notifications);
                         let exit_detail = match status {
                             Some(st) => format!("agent exited with status {st}"),
@@ -1646,6 +1660,45 @@ fn parse_acp_update(params: &Value) -> SessionEventKind {
     SessionEventKind::AgentUpdate { update }
 }
 
+fn request_permission(
+    guard: &mut SessionRecord,
+    notifications: &broadcast::Sender<JsonRpcNotification>,
+    request: PermissionRequest,
+) {
+    let PermissionRequest {
+        request_id,
+        acp_id,
+        params,
+    } = request;
+    let (tool_call_id, title, options) = parse_permission_request(&params);
+    guard.pending_permissions.insert(
+        request_id.clone(),
+        PendingPermission {
+            acp_request_id: acp_id,
+            options: options.clone(),
+        },
+    );
+    let policy_files = guard.applied_policies.clone();
+    record_and_emit(
+        guard,
+        notifications,
+        SessionEventKind::PermissionRequested {
+            request_id,
+            tool_call_id,
+            title,
+            policy_files,
+            options,
+        },
+    );
+    set_state(
+        guard,
+        notifications,
+        SessionStateKind::NeedsYou,
+        Some("permission_requested".to_owned()),
+        None,
+    );
+}
+
 fn parse_permission_request(params: &Value) -> (Option<String>, String, Vec<PermissionOptionDto>) {
     let tool_call = params.get("toolCall");
     let tool_call_id = tool_call
@@ -1708,6 +1761,10 @@ fn set_state(
     reason: Option<String>,
     error: Option<String>,
 ) {
+    // Each Session has one active turn. Its permission IDs expire with that turn.
+    if matches!(state, SessionStateKind::Idle | SessionStateKind::Error) {
+        record.pending_permissions.clear();
+    }
     record.dto.state = state;
     record.dto.error.clone_from(&error);
     record_and_emit(

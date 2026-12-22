@@ -164,6 +164,69 @@ fn token() -> String {
 }
 
 #[tokio::test]
+async fn github_off_keeps_step() -> anyhow::Result<()> {
+    let mut f = Fixture::new(Some(&token()), vec![(200, spec())]).await?;
+    let path = f.daemon.tmp.path().join("updates.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(
+            &json!([{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"plan","entries":[{"content":"Build","status":"in_progress","priority":"medium"}]}}]),
+        )?,
+    )?;
+    register_fake_harness(
+        &f.daemon.handle,
+        "echo",
+        None,
+        vec!["--turn-updates".into(), path.display().to_string()],
+    );
+    let local = f.daemon.tmp.path().join("config/daemon.toml");
+    let original = format!("{}\n[foreign]\nkey = 1\n", std::fs::read_to_string(&local)?);
+    std::fs::write(&local, &original)?;
+    let prefs = f.daemon.tmp.path().join("config/preferences.json");
+    std::fs::write(&prefs, r#"{"foreign":{"key":1}}"#)?;
+    let before = send_rpc(&mut f.ws, 10, "settings.get", None).await?;
+    assert_eq!(before["result"]["show_github_tickets"], true);
+    let update = send_rpc(
+        &mut f.ws,
+        11,
+        "settings.update",
+        Some(json!({"show_github_tickets":false})),
+    )
+    .await?;
+    assert_eq!(update["result"]["show_github_tickets"], false);
+    let after = send_rpc(&mut f.ws, 12, "settings.get", None).await?;
+    assert_eq!(after["result"]["show_github_tickets"], false);
+    assert_eq!(std::fs::read_to_string(local)?, original);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(prefs)?)?["foreign"]["key"],
+        1
+    );
+    let id = f.bind().await?;
+    prompt_writes(&mut f, &id).await?;
+    assert_eq!(f.progress(&id, "step").await?["step"]["text"], "Build");
+    let refresh = send_rpc(
+        &mut f.ws,
+        13,
+        "session.progress.refresh",
+        Some(json!({"session_id":id})),
+    )
+    .await?;
+    assert_eq!(refresh["result"]["progress"]["step"]["text"], "Build");
+    assert!(!f.server.is_finished());
+    let enabled = send_rpc(
+        &mut f.ws,
+        14,
+        "settings.update",
+        Some(json!({"show_github_tickets":true})),
+    )
+    .await?;
+    assert_eq!(enabled["result"]["show_github_tickets"], true);
+    f.progress(&id, "ticket").await?;
+    assert_eq!(f.finish().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn closed_ticket_reports_parent_spec() -> anyhow::Result<()> {
     let issue =
         json!({"title":"Reader","state":"closed","parent_issue_url":"API_BASE/repos/a/b/issues/1"});

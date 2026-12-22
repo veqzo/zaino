@@ -223,6 +223,7 @@ impl MockDaemonClient {
                 machine: Some("mock-machine".to_owned()),
                 remote: None,
                 search_roots: Vec::new(),
+                show_github_tickets: true,
                 recent_directories: Vec::new(),
             }),
             last_settings_update: Mutex::new(None),
@@ -1125,6 +1126,9 @@ impl DaemonClient for MockDaemonClient {
                 .map_err(|_| DaemonClientError::Transport {
                     detail: "mock lock poisoned".to_owned(),
                 })?;
+            if let Some(show) = params.show_github_tickets {
+                guard.show_github_tickets = show;
+            }
             if let Some(machine) = params.machine {
                 guard.machine = Some(machine);
             }

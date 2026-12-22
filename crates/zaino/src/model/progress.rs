@@ -363,9 +363,14 @@ impl SessionProgressView {
         state: SessionStateKind,
         session_title: &str,
         now_ms: u64,
+        show_github_tickets: bool,
     ) -> Self {
         Self {
-            ticket: TicketPartView::from_session(progress, session_title, now_ms),
+            ticket: TicketPartView::from_session(
+                progress.filter(|_| show_github_tickets),
+                session_title,
+                now_ms,
+            ),
             step: ProgressView::from_session(progress, state),
         }
     }
@@ -1232,6 +1237,7 @@ mod tests {
             SessionStateKind::Running,
             "Review changes",
             NOW_MS,
+            true,
         );
         assert_eq!(
             view.sidebar_line(),
@@ -1251,6 +1257,7 @@ mod tests {
             SessionStateKind::Idle,
             "Review changes",
             NOW_MS,
+            true,
         );
         assert_eq!(no_binding.sidebar_line().ticket, SidebarTicket::Hidden);
     }

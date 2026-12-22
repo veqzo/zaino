@@ -20,7 +20,7 @@ pub(super) struct Key {
     pub(super) number: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ReaderConfig {
     // Only the test startup path can set these.
     pub(crate) bin: Option<PathBuf>,

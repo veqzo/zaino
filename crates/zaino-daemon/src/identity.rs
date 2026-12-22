@@ -231,6 +231,11 @@ pub(crate) fn resolve_machine_role(
 /// Machine-local workspace directory preferences persisted outside `~/.zaino`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DaemonPreferences {
+    /// Whether Session Progress reads GitHub. Missing means enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_github_tickets: Option<bool>,
+    #[serde(flatten)]
+    foreign: serde_json::Map<String, serde_json::Value>,
     /// Search roots scanned by `directories.suggest` for git repositories.
     #[serde(default)]
     pub search_roots: Vec<String>,

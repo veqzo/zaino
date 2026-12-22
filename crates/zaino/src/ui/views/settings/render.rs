@@ -637,45 +637,92 @@ impl SettingsPage {
     }
 
     fn render_session_progress_card(&self, cx: &mut Context<Self>) -> Div {
-        let on = self.model.show_session_progress_in_sidebar();
-        card("Session Progress").child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(colors::TEXT_2.to_hsla())
-                        .child("Show Session Progress in the sidebar"),
-                )
-                .child(
-                    div()
-                        .id("settings-session-progress-sidebar")
-                        .debug_selector(|| "settings-session-progress-sidebar".into())
-                        .w(px(28.0))
-                        .h(px(16.0))
-                        .rounded_full()
-                        .bg(if on {
-                            colors::ACCENT.to_hsla()
+        let mut card = card("Session Progress");
+        let pages = self.connections.as_ref().map_or_else(
+            || {
+                self.client
+                    .as_ref()
+                    .map(|_| ("Local".to_owned(), cx.entity()))
+                    .into_iter()
+                    .collect()
+            },
+            |group| group.read(cx).connected_settings(cx),
+        );
+        for (index, (name, page)) in pages.into_iter().enumerate() {
+            let on = if page == cx.entity() {
+                self.show_github_tickets()
+            } else {
+                page.read(cx).show_github_tickets()
+            };
+            card = card.child(Self::progress_switch(
+                format!("settings-github-tickets-{index}"),
+                format!("Show GitHub Tickets · {name}"),
+                on,
+                Some(page),
+                cx,
+            ));
+        }
+        card.child(Self::progress_switch(
+            "settings-session-progress-sidebar".into(),
+            "Show Session Progress in the sidebar".into(),
+            self.model.show_session_progress_in_sidebar(),
+            None,
+            cx,
+        ))
+    }
+    fn progress_switch(
+        id: String,
+        label: String,
+        on: bool,
+        target: Option<gpui::Entity<Self>>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let knob = format!("{id}-knob");
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(colors::TEXT_2.to_hsla())
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id(gpui::SharedString::from(id.clone()))
+                    .debug_selector(move || id)
+                    .w(px(28.0))
+                    .h(px(16.0))
+                    .rounded_full()
+                    .bg(if on {
+                        colors::ACCENT.to_hsla()
+                    } else {
+                        colors::BG_SEGMENT.to_hsla()
+                    })
+                    .cursor_pointer()
+                    .keyboard_control()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(page) = &target {
+                            if page == &cx.entity() {
+                                this.toggle_github_tickets(cx);
+                            } else {
+                                page.update(cx, Self::toggle_github_tickets);
+                            }
                         } else {
-                            colors::BG_SEGMENT.to_hsla()
-                        })
-                        .cursor_pointer()
-                        .keyboard_control()
-                        .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_show_session_progress_in_sidebar(cx);
-                        }))
-                        .child(
-                            div()
-                                .size(px(12.0))
-                                .rounded_full()
-                                .bg(colors::TEXT.to_hsla())
-                                .mt(px(2.0))
-                                .ml(px(if on { 14.0 } else { 2.0 })),
-                        ),
-                ),
-        )
+                        }
+                    }))
+                    .child(
+                        div()
+                            .debug_selector(move || knob)
+                            .size(px(12.0))
+                            .rounded_full()
+                            .bg(colors::TEXT.to_hsla())
+                            .mt(px(2.0))
+                            .ml(px(if on { 14.0 } else { 2.0 })),
+                    ),
+            )
     }
 
     #[expect(

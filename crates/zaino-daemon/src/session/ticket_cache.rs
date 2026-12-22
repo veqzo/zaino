@@ -170,6 +170,9 @@ impl SessionManager {
     pub(super) async fn ticket_writes(&self, host: &str, writes: &[super::gh_write::GhWrite]) {
         {
             let mut requests = self.ticket_requests.lock().await;
+            if !*self.github_enabled.borrow() {
+                return;
+            }
             for write in writes {
                 if let Some(repo) = &write.repo {
                     requests.writes.insert(Key {
@@ -191,7 +194,13 @@ impl SessionManager {
         let dto = self.get(id).await?;
         if let Some(key) = self.ticket_key(&dto) {
             let (tx, rx) = oneshot::channel();
-            self.ticket_requests.lock().await.manual.push((key, tx));
+            {
+                let mut requests = self.ticket_requests.lock().await;
+                if !*self.github_enabled.borrow() {
+                    return Ok(dto.progress);
+                }
+                requests.manual.push((key, tx));
+            }
             self.visibility_changed();
             tokio::select! { _ = rx => {}, () = stop.cancelled() => {} }
             return Ok(self.get(id).await?.progress);
@@ -200,6 +209,33 @@ impl SessionManager {
     }
 
     pub(crate) async fn read_tickets(&self, config: ReaderConfig, shutdown: CancellationToken) {
+        let mut enabled = self.github_enabled.subscribe();
+        loop {
+            let active = *enabled.borrow_and_update();
+            if !active {
+                let mut requests = self.ticket_requests.lock().await;
+                requests.manual.clear();
+                requests.writes.clear();
+            }
+            // Dropping the reader cancels in-flight work and discards scheduled polls.
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled(), if !active => return,
+                _ = enabled.changed() => {},
+                () = self.read_enabled_tickets(config.clone(), shutdown.clone()), if active => return,
+            }
+        }
+    }
+
+    pub(crate) fn set_github_tickets(&self, show: bool) {
+        self.github_enabled.send_if_modified(|enabled| {
+            let changed = *enabled != show;
+            *enabled = show;
+            changed
+        });
+    }
+
+    async fn read_enabled_tickets(&self, config: ReaderConfig, shutdown: CancellationToken) {
         let mut reader = Reader::new(config, shutdown.clone()).ok();
         let mut cache: HashMap<Key, Entry> = HashMap::new();
         let mut waiters = Vec::new();

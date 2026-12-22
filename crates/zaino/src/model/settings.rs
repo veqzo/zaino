@@ -412,6 +412,7 @@ pub(crate) struct SettingsSnapshot {
 /// Pure view model for the Settings page.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SettingsViewModel {
+    pub(crate) show_github_tickets: Option<bool>,
     client: ClientSettings,
     daemon: Option<DaemonStatusResult>,
     sync: Option<SyncStatusResult>,
@@ -456,6 +457,7 @@ impl SettingsViewModel {
     }
 
     fn apply_server_settings(&mut self, settings: &SettingsGetResult, keep_changes: bool) {
+        self.show_github_tickets = Some(settings.show_github_tickets);
         let server_machine = settings.machine.clone().unwrap_or_default();
         let server_remote = settings.remote.clone().unwrap_or_default();
         let machine_changed = keep_changes && self.machine.trim() != self.saved.machine;
@@ -529,6 +531,7 @@ impl SettingsViewModel {
             },
             search_roots: (self.search_roots != self.saved.search_roots)
                 .then(|| self.search_roots.clone()),
+            show_github_tickets: None,
             recent_directories: None,
         }
     }
@@ -544,6 +547,7 @@ impl SettingsViewModel {
 
     /// Applies a `settings.update` result without discarding edits made while it was in flight.
     pub fn apply_saved(&mut self, result: &SettingsGetResult, sent: &SettingsDraft) {
+        self.show_github_tickets = Some(result.show_github_tickets);
         let server_machine = result.machine.clone().unwrap_or_default();
         let server_remote = result.remote.clone().unwrap_or_default();
         if self.machine == sent.machine {
@@ -821,6 +825,7 @@ mod tests {
             machine: Some("laptop".to_owned()),
             remote: Some("git@example.com:zaino.git".to_owned()),
             search_roots: vec!["/home/me/code".to_owned()],
+            show_github_tickets: true,
             recent_directories: Vec::new(),
         }
     }
@@ -1081,6 +1086,7 @@ mod tests {
                 machine: Some("desktop".to_owned()),
                 remote: Some("git@example.com:zaino.git".to_owned()),
                 search_roots: vec!["/home/me/code".to_owned()],
+                show_github_tickets: true,
                 recent_directories: Vec::new(),
             },
             &sent,

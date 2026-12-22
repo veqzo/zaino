@@ -10,16 +10,18 @@ use std::time::{Duration, Instant};
 use futures_util::future::join_all;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px, rgb, svg,
+    AppContext as _, Context, Entity, InteractiveElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, rems, rgb, svg,
 };
 use zaino_protocol::{HarnessKind, LineupActivateParams, LineupDto, LineupListResult};
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 use crate::motion::Tween;
+use crate::motion::orb::BOX_WIDTH;
 use crate::theme::colors;
 use crate::ui::KeyboardControl as _;
+use crate::ui::orb::{Orb, OrbRole};
 
 use super::ZainoShell;
 
@@ -33,7 +35,6 @@ struct DaemonLineups {
     activation_error: Option<String>,
 }
 
-#[derive(Default)]
 pub(super) struct Lineups {
     daemons: Vec<DaemonLineups>,
     task: Option<gpui::Task<()>>,
@@ -41,9 +42,45 @@ pub(super) struct Lineups {
     choice: Option<String>,
     role: Option<String>,
     highlight: Option<Tween>,
+    orb: Entity<Orb>,
 }
 
 impl Lineups {
+    pub(super) fn new(cx: &mut Context<ZainoShell>) -> Self {
+        Self {
+            daemons: Vec::new(),
+            task: None,
+            refresh_pending: false,
+            choice: None,
+            role: None,
+            highlight: None,
+            orb: cx.new(|_| Orb::new()),
+        }
+    }
+
+    pub(super) fn set_page_visible(&mut self, visible: bool, cx: &mut Context<ZainoShell>) {
+        self.orb.update(cx, |orb, _| orb.set_page_visible(visible));
+    }
+
+    pub(super) fn toggle_role(&mut self, role: &str) {
+        self.role = if self.role.as_deref() == Some(role) {
+            None
+        } else {
+            Some(role.to_owned())
+        };
+    }
+
+    #[cfg(test)]
+    pub(super) fn freeze_orb(
+        &mut self,
+        angle: f32,
+        sweep: Option<f32>,
+        cx: &mut Context<ZainoShell>,
+    ) {
+        self.orb
+            .update(cx, |orb, _| orb.freeze_for_screenshot(angle, sweep));
+    }
+
     pub(super) fn first_error(&self) -> Option<&str> {
         let daemon = self.daemons.first()?;
         daemon
@@ -61,19 +98,21 @@ impl Lineups {
     }
 
     pub(super) fn set_daemons(&mut self, daemons: Vec<(String, Arc<dyn DaemonClient>)>) {
-        *self = Self {
-            daemons: daemons
-                .into_iter()
-                .map(|(label, client)| DaemonLineups {
-                    label,
-                    client,
-                    status: None,
-                    load_error: None,
-                    activation_error: None,
-                })
-                .collect(),
-            ..Self::default()
-        };
+        self.daemons = daemons
+            .into_iter()
+            .map(|(label, client)| DaemonLineups {
+                label,
+                client,
+                status: None,
+                load_error: None,
+                activation_error: None,
+            })
+            .collect();
+        self.task = None;
+        self.refresh_pending = false;
+        self.choice = None;
+        self.role = None;
+        self.highlight = None;
     }
 }
 
@@ -283,12 +322,19 @@ impl ZainoShell {
                     .child(switch),
             );
         if let Some(lineup) = preview {
+            let selected_role = lineups
+                .role
+                .as_deref()
+                .filter(|role| lineup.roles.contains_key(*role));
+            lineups.orb.update(cx, |orb, cx| {
+                if orb.sync(orb_roles(lineup), selected_role.map(str::to_owned), now) {
+                    cx.notify();
+                }
+            });
             body = body.child(Self::render_lineup_card(
                 lineup,
-                lineups
-                    .role
-                    .as_deref()
-                    .filter(|role| lineup.roles.contains_key(*role)),
+                selected_role,
+                &lineups.orb,
                 &self.fonts,
                 cx,
             ));
@@ -379,6 +425,7 @@ impl ZainoShell {
     fn render_lineup_card(
         lineup: &LineupDto,
         selected_role: Option<&str>,
+        orb: &Entity<Orb>,
         fonts: &FontFamilies,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -391,16 +438,16 @@ impl ZainoShell {
             );
         }
         let mut counts = BTreeMap::new();
-        let mut role_colors = Vec::new();
         for (role, assignment) in &lineup.roles {
             *counts.entry(assignment.harness.as_str()).or_insert(0_u32) += 1;
             let (name, color, icon) = harness_details(&assignment.harness);
             let selected = selected_role == Some(role.as_str());
-            role_colors.push((color, selected));
             let role = role.clone();
+            let selector_role = role.clone();
             rows = rows.child(
                 div()
                     .id(format!("lineup-role-{role}"))
+                    .debug_selector(move || format!("lineup-role-{selector_role}"))
                     .h(px(52.0))
                     .px(px(8.0))
                     .flex()
@@ -413,7 +460,7 @@ impl ZainoShell {
                     .on_click(cx.listener({
                         let role = role.clone();
                         move |shell, _, _, cx| {
-                            shell.lineups.role = Some(role.clone());
+                            shell.lineups.toggle_role(&role);
                             cx.notify();
                         }
                     }))
@@ -432,25 +479,27 @@ impl ZainoShell {
         }
 
         let total: u32 = counts.values().sum();
-        let legend = counts.into_iter().map(|(harness, count)| {
-            let (name, color, _) = harness_details(harness);
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .text_size(px(11.0))
-                .child(div().size(px(6.0)).rounded_full().bg(color))
-                .child(format!("{name} {}%", 100 * count / total))
-        });
-        let orb = div()
-            .w(px(310.0))
-            .max_w_full()
+        let legend = div()
             .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(10.0))
-            .child(render_orb(&role_colors, selected_role.is_some()))
-            .child(div().flex().flex_wrap().gap(px(8.0)).children(legend));
+            .flex_wrap()
+            .justify_center()
+            .gap(px(8.0))
+            .children(counts.into_iter().map(|(harness, count)| {
+                let (name, color, _) = harness_details(harness);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.0))
+                    .child(div().size(px(6.0)).rounded_full().bg(color))
+                    .child(format!("{name} {}%", 100 * count / total))
+            }));
+        let orb_column = div()
+            .relative()
+            .w(rems(BOX_WIDTH / 16.0))
+            .max_w_full()
+            .child(orb.clone())
+            .child(legend.absolute().bottom(px(2.0)).left_0().right_0());
         div()
             .min_h(px(274.0))
             .flex()
@@ -463,8 +512,22 @@ impl ZainoShell {
             .border_color(colors::BORDER_CARD.to_hsla())
             .bg(colors::BG_CARD.to_hsla())
             .child(rows)
-            .when(total != 0, |card| card.child(orb))
+            .when(total != 0, |card| card.child(orb_column))
     }
+}
+
+fn orb_roles(lineup: &LineupDto) -> Vec<OrbRole> {
+    lineup
+        .roles
+        .iter()
+        .map(|(role, assignment)| {
+            let (_, color, _) = harness_details(&assignment.harness);
+            OrbRole {
+                id: role.clone(),
+                color,
+            }
+        })
+        .collect()
 }
 
 fn harness_details(id: &str) -> (String, gpui::Hsla, Option<&'static str>) {
@@ -481,35 +544,4 @@ fn harness_details(id: &str) -> (String, gpui::Hsla, Option<&'static str>) {
                 )
             },
         )
-}
-
-fn render_orb(roles: &[(gpui::Hsla, bool)], highlight: bool) -> gpui::Div {
-    const RADIUS: i16 = 9;
-    const DIAMETER: usize = 19;
-    let mut orb = div().flex().flex_col().gap(px(3.0));
-    if roles.is_empty() {
-        return orb;
-    }
-    for y in -RADIUS..=RADIUS {
-        let mut row = div().flex().gap(px(3.0)).justify_center();
-        for x in -RADIUS..=RADIUS {
-            if x * x + y * y > RADIUS * RADIUS {
-                continue;
-            }
-            let band = usize::try_from(x + RADIUS).unwrap_or_default();
-            let (color, selected) = roles[band * roles.len() / DIAMETER];
-            row = row.child(
-                div()
-                    .size(px(5.0))
-                    .rounded_full()
-                    .bg(if highlight && !selected {
-                        colors::TRACK_TICK.to_hsla()
-                    } else {
-                        color
-                    }),
-            );
-        }
-        orb = orb.child(row);
-    }
-    orb
 }

@@ -1,6 +1,7 @@
 //! Pure motion primitives for the Zaino Client (`DESIGN.md` §5–§6).
 
 pub mod dither;
+pub mod orb;
 pub mod pixel_bar;
 pub(crate) mod pulse;
 pub mod tween;

@@ -82,6 +82,19 @@ impl ZainoShell {
 }
 
 impl Connections {
+    pub(crate) fn connected_settings(&self, cx: &gpui::App) -> Vec<(String, Entity<SettingsPage>)> {
+        self.rows
+            .iter()
+            .filter_map(|(name, weak)| {
+                let shell = weak.upgrade()?;
+                let shell = shell.read(cx);
+                shell
+                    .connection
+                    .is_connected()
+                    .then(|| (name.clone(), shell.settings_page.clone()))
+            })
+            .collect()
+    }
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(target) = self.rows[index].1.upgrade() else {
             return;
@@ -197,6 +210,7 @@ mod tests {
         });
         rt.block_on(tokio::task::yield_now());
         view.run_until_parked();
+        assert!(view.debug_bounds("settings-github-tickets-1").is_none());
         let button = view.debug_bounds("daemon-reconnect-1").unwrap();
         view.simulate_click(button.center(), Modifiers::default());
         view.update(|_, cx| {
@@ -245,6 +259,12 @@ mod tests {
             shell.state.navigate(NavRoute::Settings);
             shell
         });
+        assert!(view.debug_bounds("settings-github-tickets-0").is_some());
+        assert!(view.debug_bounds("settings-github-tickets-1").is_some());
+        assert!(
+            view.debug_bounds("settings-session-progress-sidebar")
+                .is_some()
+        );
         let button = view.debug_bounds("daemon-select-1").unwrap();
         view.simulate_click(button.center(), Modifiers::default());
         let deadline = Instant::now() + Duration::from_secs(5);

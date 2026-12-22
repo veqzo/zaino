@@ -1835,6 +1835,30 @@ fn ticket_progress(
 }
 
 #[gpui::test]
+async fn github_off_shows_title_and_step(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+    let step = progress_step(1, &[("Build", zaino_protocol::StepStatus::Current)]);
+    fixture.set_progress(1, ticket_progress(42, None, None, false, None, step.step));
+    fixture.wait("session-progress-ticket-number-42");
+    fixture.root_shell.update(fixture.view, |shell, cx| {
+        shell.settings_page.update(
+            cx,
+            crate::ui::views::settings::SettingsPage::toggle_github_tickets,
+        );
+    });
+    fixture.wait("session-progress-ticket-title-Review changes");
+    fixture.wait("session-progress-step-Build");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-progress-ticket-number-42")
+            .is_none()
+    );
+}
+
+#[gpui::test]
 async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_404(
     app: &mut TestAppContext,
 ) {

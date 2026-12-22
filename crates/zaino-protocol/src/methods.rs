@@ -802,6 +802,9 @@ pub struct SyncRunResult {
 /// Result returned by `settings.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsGetResult {
+    /// Whether this Machine reads GitHub Tickets.
+    #[serde(default = "tickets_enabled")]
+    pub show_github_tickets: bool,
     /// Configured Machine name, if any.
     pub machine: Option<String>,
     /// Configured Store git remote URL, if any.
@@ -815,6 +818,9 @@ pub struct SettingsGetResult {
 /// Parameters for `settings.update`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsUpdateParams {
+    /// Change GitHub reads for this Machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_github_tickets: Option<bool>,
     /// Optional new Machine name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
@@ -832,6 +838,10 @@ pub struct SettingsUpdateParams {
     /// Optional replacement list of recent directories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_directories: Option<Vec<String>>,
+}
+
+const fn tickets_enabled() -> bool {
+    true
 }
 
 mod double_option {

@@ -352,6 +352,7 @@ impl ZainoShell {
                         session.state,
                         &title,
                         now_ms,
+                        self.show_github_tickets(cx),
                     );
                     let progress_line = progress_view.sidebar_line();
                     let has_binding = progress_view.ticket.has_binding();

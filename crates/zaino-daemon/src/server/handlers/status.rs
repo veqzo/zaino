@@ -347,6 +347,7 @@ pub(super) async fn handle_settings_get(
         let prefs =
             load_preferences(&paths).map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         Ok(SettingsGetResult {
+            show_github_tickets: prefs.show_github_tickets.unwrap_or(true),
             machine: local.as_ref().map(|s| s.machine.as_str().to_owned()),
             remote: local.and_then(|s| s.remote),
             search_roots: prefs.search_roots,
@@ -362,6 +363,7 @@ pub(super) async fn handle_settings_update(
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SettingsUpdateParams = parse_params(params)?;
+    let sessions = state.sessions.clone();
     let _guard = state.mutation_lock.lock().await;
     let paths = state.paths.clone();
     let result = run_blocking(move || {
@@ -405,6 +407,9 @@ pub(super) async fn handle_settings_update(
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         }
 
+        if let Some(show) = parsed.show_github_tickets {
+            prefs.show_github_tickets = Some(show);
+        }
         if let Some(roots) = parsed.search_roots {
             prefs.search_roots = roots;
         }
@@ -414,9 +419,11 @@ pub(super) async fn handle_settings_update(
         save_preferences(&paths, &prefs)
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
 
+        sessions.set_github_tickets(prefs.show_github_tickets.unwrap_or(true));
         let final_local = load_local_settings(&paths)
             .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
         Ok(SettingsGetResult {
+            show_github_tickets: prefs.show_github_tickets.unwrap_or(true),
             machine: final_local.as_ref().map(|s| s.machine.as_str().to_owned()),
             remote: final_local.and_then(|s| s.remote),
             search_roots: prefs.search_roots,

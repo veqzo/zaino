@@ -1036,6 +1036,10 @@ impl ZainoShell {
 }
 
 impl ZainoShell {
+    fn show_github_tickets(&self, cx: &gpui::App) -> bool {
+        self.settings_page.read(cx).show_github_tickets()
+    }
+
     pub(in crate::ui::shell) fn open_ticket_details(
         &mut self,
         session_id: &str,
@@ -1050,7 +1054,7 @@ impl ZainoShell {
             .and_then(|session| session.progress.as_ref())
             .and_then(|progress| progress.binding.as_ref())
             .is_some();
-        if !has_binding {
+        if !self.show_github_tickets(cx) || !has_binding {
             return;
         }
         self.ticket_details.open(session_id, anchor, position);
@@ -1062,6 +1066,9 @@ impl ZainoShell {
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
+        if !self.show_github_tickets(cx) {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1137,6 +1144,10 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now_ms: u64,
     ) -> Option<gpui::Stateful<gpui::Div>> {
+        if !self.show_github_tickets(cx) {
+            self.ticket_details.close();
+            return None;
+        }
         let (session_id, anchor, raw) = self.ticket_details.target()?;
         let session_id = session_id.to_owned();
         let session = self.workspace_shell.model.session(&session_id)?;

@@ -247,6 +247,7 @@ impl ZainoShell {
             session.state,
             &title,
             crate::model::progress::now_epoch_ms(),
+            self.show_github_tickets(cx),
         );
         let animate = motion_enabled(window, cx);
         self.workspace_shell

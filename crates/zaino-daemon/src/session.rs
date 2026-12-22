@@ -251,6 +251,7 @@ pub(crate) struct SessionManager {
     next_reservation_seq: AtomicU64,
     endpoint: std::net::SocketAddr,
     sessions: RwLock<BTreeMap<String, Arc<SessionEntry>>>,
+    github_enabled: tokio::sync::watch::Sender<bool>,
     ticket_requests: Mutex<ticket_cache::Requests>,
     ticket_bindings_changed: tokio::sync::Notify,
     result_ready: Arc<tokio::sync::Notify>,
@@ -339,6 +340,12 @@ impl SessionManager {
             discovery: discovery::Registry::default(),
             reserved_children: std::sync::Mutex::new(HashMap::new()),
             next_reservation_seq: AtomicU64::new(1),
+            github_enabled: tokio::sync::watch::Sender::new(
+                crate::identity::load_preferences(&paths)
+                    .map_err(std::io::Error::other)?
+                    .show_github_tickets
+                    .unwrap_or(true),
+            ),
             ticket_requests: Mutex::default(),
             ticket_bindings_changed: tokio::sync::Notify::new(),
             result_ready: Arc::default(),

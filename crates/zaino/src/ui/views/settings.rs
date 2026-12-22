@@ -585,7 +585,10 @@ impl SettingsPage {
             drop(this.update(cx, |page, cx| {
                 page.busy = false;
                 match result {
-                    Ok(snapshot) => page.model.apply_snapshot(snapshot),
+                    Ok(snapshot) => {
+                        page.model.apply_snapshot(snapshot);
+                        cx.emit(SettingsEvent::ClientSettingsChanged);
+                    }
                     Err(err) => {
                         tracing::warn!(error = %err, "failed to load Daemon settings");
                         page.model.set_error(err.to_string());
@@ -599,10 +602,10 @@ impl SettingsPage {
     }
 
     fn save_daemon(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
+        if self.client.is_none() {
             self.model.set_error("Daemon is not connected");
             return;
-        };
+        }
         if self.busy {
             return;
         }
@@ -611,8 +614,37 @@ impl SettingsPage {
             cx.notify();
             return;
         }
+        self.send_update(self.model.daemon_update_params(), true, cx);
+    }
+
+    pub(crate) fn show_github_tickets(&self) -> bool {
+        self.model.show_github_tickets.unwrap_or(true)
+    }
+
+    pub(crate) fn toggle_github_tickets(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.send_update(
+            zaino_protocol::SettingsUpdateParams {
+                show_github_tickets: Some(!self.show_github_tickets()),
+                ..Default::default()
+            },
+            false,
+            cx,
+        );
+    }
+
+    fn send_update(
+        &mut self,
+        params: zaino_protocol::SettingsUpdateParams,
+        save_draft: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         self.busy = true;
-        let params = self.model.daemon_update_params();
         let sent = self.model.draft();
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
@@ -633,7 +665,14 @@ impl SettingsPage {
             drop(this.update(cx, |page, cx| {
                 page.busy = false;
                 match result {
-                    Ok(settings) => page.model.apply_saved(&settings, &sent),
+                    Ok(settings) => {
+                        if save_draft {
+                            page.model.apply_saved(&settings, &sent);
+                        } else {
+                            page.model.show_github_tickets = Some(settings.show_github_tickets);
+                        }
+                        cx.emit(SettingsEvent::ClientSettingsChanged);
+                    }
                     Err(err) => {
                         tracing::warn!(error = %err, "settings.update failed");
                         page.model.set_error(err.to_string());

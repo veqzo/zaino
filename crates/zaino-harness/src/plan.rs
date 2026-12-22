@@ -521,8 +521,17 @@ pub fn plan_harness_generation(
     harness: Harness,
     ctx: &GenerationContext<'_>,
 ) -> Result<GenerationPlan, HarnessGenerationError> {
+    plan_harness_generation_with_command_filter(harness, ctx, &mut |_| true)
+}
+
+/// Plans one Harness with the same command filter and carryover rules as generation.
+pub fn plan_harness_generation_with_command_filter(
+    harness: Harness,
+    ctx: &GenerationContext<'_>,
+    allow: &mut dyn FnMut(PlannedCommand<'_>) -> bool,
+) -> Result<GenerationPlan, HarnessGenerationError> {
     let mut plan = GenerationPlan::default();
-    plan_harness_into(harness, ctx, &mut plan, &mut |_| true)?;
+    plan_harness_into(harness, ctx, &mut plan, allow)?;
     Ok(plan)
 }
 

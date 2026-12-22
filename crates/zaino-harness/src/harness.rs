@@ -264,7 +264,7 @@ pub enum SessionConfigError {
     Entry(#[from] crate::EntryGenerationError),
     /// The selected Agent config includes an unapproved command.
     #[error(
-        "Session config needs Machine approval for {0}. Run generate to review these commands."
+        "Session config needs Machine approval for {0}. Run `zaino-daemon approve` to review these commands."
     )]
     Unapproved(String),
     /// The selected native JSON sections could not be rendered.

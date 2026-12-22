@@ -13,7 +13,10 @@ use zaino_config::{
     StateManifest, StoreLoadError, estimate_tokens, evaluate_conditionals, expand_str, load_store,
     parse_dotenv, sha256_hex,
 };
-use zaino_harness::{Harness, NativeTargetKind};
+use zaino_harness::{
+    GenerationContext, Harness, NativeTargetKind, TargetPlatform,
+    plan_harness_generation_with_command_filter,
+};
 
 use crate::generate::approval::ApprovedCommands;
 use crate::identity::{ResolvedMachineRole, RoleSource};
@@ -552,6 +555,40 @@ fn evaluate_snapshot(
         });
     }
 
+    let approvals = ApprovedCommands::read(paths);
+    let mut hook_approvals = BTreeMap::new();
+    if !store.structured.hooks.is_empty() {
+        let hook_script_dir = paths.data_dir().join("approved-hook-scripts");
+        let ctx = GenerationContext {
+            store,
+            store_root: paths.store_root(),
+            hook_script_dir: Some(&hook_script_dir),
+            machine,
+            role: role_entry,
+            home_dir: paths.home_dir(),
+            native_paths: &paths.native_override_paths(),
+            secrets: &secrets,
+            platform: TargetPlatform::current(),
+        };
+        // Keep partial results on planning errors. Unseen hooks remain unchecked.
+        drop(plan_harness_generation_with_command_filter(
+            request.harness,
+            &ctx,
+            &mut |command| {
+                if !matches!(command.kind, zaino_harness::CommandKind::Hook { .. }) {
+                    return true;
+                }
+                let decision = match &approvals {
+                    Ok(approved) if approved.contains(&command) => Ok(()),
+                    Ok(_) => Err("Store hook pending approval on this Machine".to_owned()),
+                    Err(error) => Err(format!("Store hook approvals unavailable: {error}")),
+                };
+                let allowed = decision.is_ok();
+                hook_approvals.insert(command.store_path.to_owned(), decision);
+                allowed
+            },
+        ));
+    }
     for hook in &store.structured.hooks {
         if !hook.enabled {
             continue;
@@ -577,12 +614,18 @@ fn evaluate_snapshot(
                 drifted: false,
                 overridden_by_project: false,
             },
-            tokens: TokenEstimate::Exact(estimate_tokens(&hook_summary)),
+            tokens: match hook_approvals.remove(&hook.store_path) {
+                Some(Ok(())) => TokenEstimate::Exact(estimate_tokens(&hook_summary)),
+                Some(Err(hint)) => TokenEstimate::Unknown { hint },
+                None => TokenEstimate::Unknown {
+                    hint: "Store hook approval not checked: Zaino could not plan this hook"
+                        .to_owned(),
+                },
+            },
         });
     }
 
     // 5. Store MCP servers
-    let approvals = ApprovedCommands::read(paths);
     for mcp in &store.structured.mcp_servers {
         if !mcp.enabled {
             continue;

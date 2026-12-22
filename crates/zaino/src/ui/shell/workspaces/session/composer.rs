@@ -11,8 +11,9 @@ use super::motion_enabled;
 use super::timeline::HarnessCommand;
 use super::{ZainoShell, harness_display_name};
 use crate::model::progress::SessionProgressView;
-use crate::theme::{colors, layout};
-use crate::ui::{KeyboardControl as _, progress_pill, text_input::composer_field};
+use crate::theme::{colors, unit};
+use crate::ui::components::{Button, button as shared_button, context_chip, floating_shadow};
+use crate::ui::{KeyboardControl as _, progress_pill, text_input::session_composer_field};
 
 const ZAINO_COMMANDS: &[(&str, &str)] = &[
     ("clear", "Clear the composer draft"),
@@ -94,7 +95,7 @@ impl Drop for Draft {
 impl ZainoShell {
     pub(in crate::ui::shell) fn offline_draft(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Option<Div> {
@@ -114,11 +115,15 @@ impl ZainoShell {
     pub(in crate::ui::shell::workspaces) fn render_composer(
         &mut self,
         session: &SessionDto,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Div {
-        let dock = div().w_full().max_w(px(620.0)).px(px(20.0)).pb(px(14.0));
+        let dock = div()
+            .w_full()
+            .max_w(unit(620.0))
+            .px(unit(20.0))
+            .pb(unit(14.0));
         if session.read_only || session.archived {
             return dock.text_color(colors::TEXT_MUTED.to_hsla()).child(
                 session
@@ -142,7 +147,7 @@ impl ZainoShell {
         let submit_shell = cx.weak_entity();
         let submit_id = id.clone();
         let dismiss_id = id.clone();
-        let field = composer_field(
+        let field = session_composer_field(
             div()
                 .id("session-composer")
                 .on_key_down(
@@ -156,8 +161,8 @@ impl ZainoShell {
                 .debug_selector(|| "session-composer".into())
                 .track_focus(focus)
                 .w_full()
-                .min_w(px(0.0))
-                .text_size(px(13.0)),
+                .min_w(unit(0.0))
+                .text_size(unit(13.0)),
             &draft.text,
             focus,
             window,
@@ -175,71 +180,78 @@ impl ZainoShell {
             return dock
                 .child(context_row)
                 .children(self.completion_menu(session, draft, cx))
+                .child(composer_surface(window).child(field));
+        }
+        let cancelling = draft.cancelling;
+        let enabled = !draft.sending && !draft.text.trim().is_empty();
+        let action = if active {
+            let mut button = shared_button("session-cancel", Button::Primary, true, window, cx)
+                .debug_selector(|| "session-cancel".into())
+                .size(unit(30.0))
+                .rounded_full()
+                .p(unit(0.0))
                 .child(
                     div()
-                        .p(px(12.))
-                        .rounded(px(16.))
-                        .bg(colors::BG_INPUT.to_hsla())
-                        .child(field),
-                );
-        }
-        let send = if active {
-            let cancelling = draft.cancelling;
-            div()
-                .id("session-cancel")
-                .debug_selector(|| "session-cancel".into())
-                .child(if cancelling { "Stopping…" } else { "Stop" })
-                .on_click(cx.listener(move |shell, _, _, cx| shell.cancel_turn(&id, cx)))
-        } else {
-            let enabled = !draft.sending && !draft.text.trim().is_empty();
-            div()
-                .id("session-send")
-                .debug_selector(|| "session-send".into())
-                .bg(if enabled {
-                    colors::PRIMARY_BG
-                } else {
-                    colors::BG_HOVER
-                }
-                .to_hsla())
-                .text_color(
-                    if enabled {
-                        colors::PRIMARY_FG
-                    } else {
-                        colors::TEXT_MUTED
-                    }
-                    .to_hsla(),
+                        .debug_selector(|| "session-cancel-icon".into())
+                        .size(unit(10.0))
+                        .rounded(unit(2.0))
+                        .bg(colors::PRIMARY_FG.to_hsla()),
                 )
-                .child(if draft.sending { "Sending…" } else { "Send" })
-                .on_click(cx.listener(move |shell, _, _, cx| shell.send_prompt(&id, cx)))
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.cancel_turn(&id, cx);
+                }));
+            if cancelling {
+                button = button.opacity(0.6);
+            }
+            button
+        } else {
+            let mut button = shared_button(
+                "session-send",
+                if enabled {
+                    Button::Primary
+                } else {
+                    Button::Quiet
+                },
+                true,
+                window,
+                cx,
+            )
+            .debug_selector(|| "session-send".into())
+            .size(unit(30.0))
+            .rounded_full()
+            .p(unit(0.0))
+            .child(
+                div().debug_selector(|| "session-send-icon".into()).child(
+                    svg().path("icons/send.svg").size(unit(16.0)).text_color(
+                        if enabled {
+                            colors::PRIMARY_FG
+                        } else {
+                            colors::TEXT_MUTED
+                        }
+                        .to_hsla(),
+                    ),
+                ),
+            )
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                shell.send_prompt(&id, cx);
+            }));
+            if !enabled {
+                button = button.bg(colors::BG_HOVER.to_hsla());
+            }
+            button
         };
         dock.child(context_row)
             .children(self.completion_menu(session, draft, cx))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .p(px(12.0))
-                    .rounded(px(16.0))
-                    .border_1()
-                    .border_color(colors::BORDER_STRONG.to_hsla())
-                    .bg(colors::BG_INPUT.to_hsla())
-                    .child(field)
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .child(self.render_session_selections(session, cx))
-                            .child(
-                                send.keyboard_control()
-                                    .cursor_pointer()
-                                    .rounded(px(layout::BUTTON_RADIUS))
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .text_size(px(12.0)),
-                            ),
-                    ),
+                composer_surface(window).child(field).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(unit(6.0))
+                        .child(self.render_session_selections(session, window, cx))
+                        .child(div().flex_1())
+                        .child(action),
+                ),
             )
     }
 
@@ -289,8 +301,8 @@ impl ZainoShell {
         div()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .mb(px(8.0))
+            .gap(unit(8.0))
+            .mb(unit(8.0))
             .children(self.branch_chip(session))
             .child(pill)
             .children(self.diff_pill(cx))
@@ -309,27 +321,17 @@ impl ZainoShell {
             .next()
             .map_or_else(String::new, |ch| ch.to_uppercase().collect::<String>());
         Some(
-            div()
-                .id("composer-branch-chip")
+            context_chip("composer-branch-chip")
                 .debug_selector(|| "composer-branch-chip".into())
                 .flex_shrink_0()
-                .h(px(30.0))
-                .px(px(8.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .rounded(px(layout::ROW_RADIUS))
-                .bg(colors::BG_INPUT.to_hsla())
-                .border_1()
-                .border_color(colors::BORDER.to_hsla())
                 .child(
                     div()
-                        .size(px(18.0))
-                        .rounded(px(5.0))
+                        .size(unit(18.0))
+                        .rounded(unit(6.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(10.0))
+                        .text_size(unit(10.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .bg(gpui::Hsla { a: 0.15, ..color })
                         .text_color(color)
@@ -338,13 +340,13 @@ impl ZainoShell {
                 .child(
                     svg()
                         .path("icons/branch.svg")
-                        .size(px(12.0))
-                        .text_color(colors::TEXT_3.to_hsla()),
+                        .size(unit(12.0))
+                        .text_color(colors::TEXT_MUTED.to_hsla()),
                 )
                 .child(
                     div()
                         .font_family(self.fonts.mono.clone())
-                        .text_size(px(11.5))
+                        .text_size(unit(11.5))
                         .text_color(colors::TEXT_2.to_hsla())
                         .child(branch.clone()),
                 ),
@@ -672,6 +674,23 @@ fn turn_active(state: SessionStateKind) -> bool {
         state,
         SessionStateKind::Running | SessionStateKind::WaitingForReply | SessionStateKind::NeedsYou
     )
+}
+
+fn composer_surface(window: &Window) -> Div {
+    div()
+        .debug_selector(|| "session-composer-box".into())
+        .flex()
+        .flex_col()
+        .gap(unit(6.0))
+        .pt(unit(12.0))
+        .pr(unit(12.0))
+        .pb(unit(10.0))
+        .pl(unit(15.0))
+        .rounded(unit(16.0))
+        .border_1()
+        .border_color(colors::BORDER_STRONG.to_hsla())
+        .bg(colors::BG_INPUT.to_hsla())
+        .shadow(floating_shadow(14.0, 34.0, 0.4, window))
 }
 
 fn merge_commands(

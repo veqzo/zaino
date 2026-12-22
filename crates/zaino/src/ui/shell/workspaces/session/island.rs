@@ -1,8 +1,9 @@
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    Styled as _, Window, div,
 };
 use zaino_protocol::PermissionDecision;
 
@@ -11,16 +12,40 @@ use super::{
 };
 use crate::model::NavRoute;
 use crate::motion::Tween;
-use crate::theme::{colors, layout};
+use crate::theme::{colors, unit};
 use crate::ui::KeyboardControl as _;
+use crate::ui::components::floating_shadow;
 
 type Request = (String, String);
+
+const ISLAND_MORPH: Duration = Duration::from_millis(280);
+/// Island content fade in and out (`DESIGN.md` §5.2).
+pub(super) const ISLAND_CONTENT_FADE: Duration = Duration::from_millis(160);
 
 #[derive(Default)]
 pub(super) struct Island {
     location: Option<(NavRoute, Option<String>, Option<Tab>)>,
     expanded: Option<Request>,
     size: Option<Tween>,
+    content: Option<Tween>,
+}
+
+impl Island {
+    fn prepare_content(&mut self, expanded: bool, now: Instant, reduce: bool) -> (f32, bool) {
+        let target = f32::from(expanded);
+        let tween = self
+            .content
+            .get_or_insert_with(|| Tween::settled(target, ISLAND_CONTENT_FADE, false));
+        if reduce {
+            *tween = Tween::settled(target, ISLAND_CONTENT_FADE, false);
+        }
+        tween.retarget_at(target, now);
+        let value = tween.value_at(now);
+        (
+            value,
+            tween.active_at(now) && (value - target).abs() > f32::EPSILON,
+        )
+    }
 }
 
 impl ZainoShell {
@@ -30,6 +55,14 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Option<Div> {
+        let diff_tab = matches!(self.workspace_shell.model.active(), Some(Tab::Diff { .. }));
+        let top = if diff_tab {
+            let notice = self.usage.has_notice(&self.lineups);
+            unit(97.0 + if notice { 40.0 } else { 0.0 })
+        } else {
+            unit(56.0)
+        };
+        let animate = motion_enabled(window, cx);
         let workspace = &mut self.workspace_shell;
         let tab = workspace.model.active();
         let location = (
@@ -71,18 +104,22 @@ impl ZainoShell {
         let Some((id, session, permission)) = pending else {
             island.expanded = None;
             island.size = None;
+            island.content = None;
             return None;
         };
         let request = (id.clone(), permission.request_id.clone());
         let expanded = island.expanded.as_ref() == Some(&request);
         let busy = sessions.answering.contains(&request);
-        let size = island
-            .size
-            .get_or_insert_with(|| Tween::settled(0.0, Duration::from_millis(280), false));
-        size.set_reduce_motion(!motion_enabled(window, cx));
-        size.retarget_at(f32::from(expanded), now);
-        let phase = size.value_at(now);
-        if size.active_at(now) {
+        let (phase, size_active) = {
+            let size = island
+                .size
+                .get_or_insert_with(|| Tween::settled(0.0, ISLAND_MORPH, false));
+            size.set_reduce_motion(!animate);
+            size.retarget_at(f32::from(expanded), now);
+            (size.value_at(now), size.active_at(now))
+        };
+        let (content_phase, content_active) = island.prepare_content(expanded, now, !animate);
+        if size_active || content_active {
             window.request_animation_frame();
         }
         let title = session.title.as_deref().unwrap_or(id);
@@ -92,20 +129,23 @@ impl ZainoShell {
             .keyboard_control()
             .cursor_pointer()
             .flex_shrink_0()
-            .h(px(38.0))
-            .px(px(14.0))
+            .w_full()
+            .h(unit(40.0))
+            .px(unit(16.0))
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(unit(10.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
             .child(
                 div()
-                    .size(px(6.0))
+                    .size(unit(7.0))
+                    .flex_shrink_0()
                     .rounded_full()
                     .bg(colors::ACCENT.to_hsla()),
             )
             .child(
                 div()
-                    .min_w(px(0.0))
+                    .min_w(unit(0.0))
                     .truncate()
                     .child(format!("{title} needs you")),
             )
@@ -114,26 +154,27 @@ impl ZainoShell {
                     (!expanded).then(|| request.clone());
                 cx.notify();
             }));
-        let details = expanded.then(|| {
+        let details = (expanded || content_phase > 0.0).then(|| {
             div()
-                .id("session-island-expanded")
                 .debug_selector(|| "session-island-expanded".into())
-                .px(px(14.0))
+                .px(unit(14.0))
+                .pt(unit(2.0))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(unit(10.0))
+                .opacity(content_phase)
                 .child(
                     div()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(7.0))
-                        .bg(colors::BG_INPUT.to_hsla())
-                        .text_size(px(12.0))
+                        .px(unit(12.0))
+                        .py(unit(9.0))
+                        .rounded(unit(10.0))
+                        .bg(colors::BG_CARD.to_hsla())
+                        .text_size(unit(12.0))
                         .font_family(self.fonts.mono.clone())
                         .truncate()
                         .child(permission.title.clone()),
                 )
-                .child(div().flex().gap(px(8.0)).children(
+                .child(div().flex().gap(unit(8.0)).children(
                     PERMISSION_BUTTONS.into_iter().filter_map(|button| {
                         let params = permission_params(
                             id,
@@ -146,23 +187,28 @@ impl ZainoShell {
                         } else {
                             "session-island-deny"
                         };
+                        let allow = button.decision == PermissionDecision::Allow;
                         Some(
                             div()
                                 .id(selector)
                                 .debug_selector(move || selector.into())
                                 .keyboard_control()
                                 .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(layout::BUTTON_RADIUS))
-                                .bg(if button.decision == PermissionDecision::Allow {
+                                .h(unit(32.0))
+                                .px(unit(12.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(unit(10.0))
+                                .when(allow, gpui::Styled::flex_1)
+                                .bg(if allow {
                                     colors::PRIMARY_BG
                                 } else {
                                     colors::BG_HOVER
                                 }
                                 .to_hsla())
                                 .text_color(
-                                    if button.decision == PermissionDecision::Allow {
+                                    if allow {
                                         colors::PRIMARY_FG
                                     } else {
                                         colors::TEXT
@@ -184,24 +230,49 @@ impl ZainoShell {
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(px(56.0))
+                .top(top)
                 .flex()
                 .justify_center()
                 .child(
                     div()
-                        .w(px(264.0 + phase * 130.0))
+                        .w(unit(264.0 + phase * 130.0))
                         .max_w_full()
-                        .h(px(40.0 + phase * 96.0))
+                        .h(unit(40.0 + phase * 96.0))
                         .overflow_hidden()
-                        .rounded(px(20.0))
+                        .rounded(unit(21.0))
                         .border_1()
                         .border_color(colors::ISLAND_BORDER.to_hsla())
-                        .bg(colors::BG_WINDOW.to_hsla())
-                        .text_size(px(13.0))
+                        .bg(gpui::black())
+                        .shadow(floating_shadow(18.0, 44.0, 0.65, window))
+                        .text_size(unit(13.0))
                         .child(button)
                         .children(details),
                 ),
         )
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+impl ZainoShell {
+    pub(in crate::ui::shell) fn screenshot_expand_island(&mut self) {
+        let Some(request) =
+            self.workspace_shell
+                .sessions
+                .timelines
+                .iter()
+                .find_map(|(id, timeline)| {
+                    timeline
+                        .pending()
+                        .map(|permission| (id.clone(), permission.request_id.clone()))
+                })
+        else {
+            return;
+        };
+        let tab = self.workspace_shell.model.active().cloned();
+        let workspace = self.workspace_shell.model.current().map(str::to_owned);
+        let island = &mut self.workspace_shell.sessions.island;
+        island.location = Some((self.state.route, workspace, tab));
+        island.expanded = Some(request);
     }
 }
 
@@ -212,5 +283,34 @@ impl super::timeline::Timeline {
                 Content::Permission(permission) => Some(permission),
                 _ => None,
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ISLAND_CONTENT_FADE, ISLAND_MORPH, Island};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn island_content_fade_is_160ms_interrupts_and_jumps_under_reduce_motion() {
+        assert_eq!(ISLAND_CONTENT_FADE, Duration::from_millis(160));
+        assert_eq!(ISLAND_MORPH, Duration::from_millis(280));
+        let t0 = Instant::now();
+        let mut island = Island::default();
+        assert_eq!(island.prepare_content(false, t0, false), (0.0, false));
+        assert_eq!(island.prepare_content(true, t0, false), (0.0, true));
+        let mid = t0 + Duration::from_millis(80);
+        let (half, active) = island.prepare_content(true, mid, false);
+        assert!(active);
+        assert!(half > 0.0 && half < 1.0);
+        let (reversed, active) = island.prepare_content(false, mid, false);
+        assert!(active);
+        assert!((reversed - half).abs() < 1e-4);
+        assert_eq!(
+            island.prepare_content(false, mid + ISLAND_CONTENT_FADE, false),
+            (0.0, false)
+        );
+        let (instant, active) = island.prepare_content(true, mid, true);
+        assert_eq!((instant, active), (1.0, false));
     }
 }

@@ -151,6 +151,11 @@ impl UsageView {
             target: target(&last.from.lineup),
         })
     }
+
+    /// Returns whether the usage notice is currently shown.
+    pub(in crate::ui::shell) fn has_notice(&self, lineups: &Lineups) -> bool {
+        self.notice(lineups).is_some()
+    }
 }
 
 impl ZainoShell {

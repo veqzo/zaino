@@ -4,9 +4,10 @@ use zaino_protocol::{
     EffectiveComputeResult, EffectiveConfigRowDto, FileDiff, HarnessKind, ItemSourceDto,
     LineupAssignmentDto, LineupDto, LineupListResult, LoadTimingKind, PackageListItemDto,
     PackageSkillPatchDto, PackagesDiscoverResult, PackagesListResult, PermissionOptionDto,
-    SessionCreateParams, SessionEventEnvelope, SessionEventKind, SessionStateKind,
-    StoreEntrySummary, TokenEstimateDto, UpstreamStatusDto, UsageGetResult, UsageSnapshot,
-    UsageStatus, UsageWindowDto, WorkspaceAddParams,
+    SessionCreateParams, SessionEventEnvelope, SessionEventKind, SessionSelection,
+    SessionSelectionOption, SessionStateKind, StoreEntrySummary, TokenEstimateDto,
+    UpstreamStatusDto, UsageGetResult, UsageSnapshot, UsageStatus, UsageWindowDto,
+    WorkspaceAddParams,
 };
 
 pub(super) const FILE: &str = "crates/zaino-ui/src/tab_bar.rs";
@@ -47,7 +48,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
                     workspace_id: workspace.id.clone(),
                     title: Some(title.into()),
                     harness: harness.as_str().into(),
-                    role: None,
+                    role: Some("implementer".into()),
                     model: None,
                 })
                 .await?
@@ -142,6 +143,12 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
             event,
         });
     }
+    client.record_session_event(SessionEventEnvelope {
+        session_id: id.clone(),
+        seq: 7,
+        timestamp_ms: 0,
+        event: model_mode_event(),
+    });
     for (seq, event) in (1..).zip([
         SessionEventKind::PromptSubmitted {
             text: "Prevent duplicate OAuth refreshes when the token expires.".into(),
@@ -182,6 +189,12 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
             event,
         });
     }
+    client.record_session_event(SessionEventEnvelope {
+        session_id: subagents.clone(),
+        seq: 5,
+        timestamp_ms: 0,
+        event: model_mode_event(),
+    });
     client.set_diff(FileDiff {
         file: DiffFile {
             path: FILE.into(),
@@ -416,6 +429,27 @@ fn lineups(client: &MockDaemonClient) {
         ]
         .into(),
     });
+}
+
+fn model_mode_event() -> SessionEventKind {
+    let selection = |current: &str, options: &[&str]| SessionSelection {
+        current_id: current.into(),
+        available: options
+            .iter()
+            .map(|name| SessionSelectionOption {
+                id: (*name).into(),
+                name: (*name).into(),
+                description: None,
+            })
+            .collect(),
+    };
+    SessionEventKind::ModelModeChanged {
+        model: Some(selection(
+            "Sonnet 4.5",
+            &["Opus 4.1", "Sonnet 4.5", "Codex 5.2", "agy-pro-2"],
+        )),
+        mode: Some(selection("Default", &["Default", "Plan", "Accept edits"])),
+    }
 }
 
 const PROMPT: &str =

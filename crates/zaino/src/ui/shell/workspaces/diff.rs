@@ -204,6 +204,21 @@ impl ZainoShell {
             .map(|session| session.id.clone())
     }
 
+    /// Opens the right panel on Effective config for the current Session.
+    pub(in crate::ui::shell) fn open_effective_panel(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.panel_target_session() else {
+            return;
+        };
+        let already_open = self.workspace_shell.drawer.open
+            && self.workspace_shell.drawer.panel == Some(Panel::Effective);
+        self.workspace_shell.drawer.panel = Some(Panel::Effective);
+        self.workspace_shell.drawer.open = true;
+        if !already_open {
+            self.replay_session(&session_id, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn watch_diff(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -409,6 +424,17 @@ impl ZainoShell {
         cx.notify();
     }
 
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(in crate::ui::shell) fn screenshot_open_role_panel(&mut self, cx: &mut Context<Self>) {
+        self.open_effective_panel(cx);
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(in crate::ui::shell) fn screenshot_close_panel(&mut self, cx: &mut Context<Self>) {
+        self.workspace_shell.drawer.open = false;
+        cx.notify();
+    }
+
     pub(super) fn diff_pill(&self, cx: &Context<Self>) -> Option<gpui::Stateful<Div>> {
         let files = self.workspace_shell.drawer.files.as_ref()?.as_ref().ok()?;
         if files.is_empty() {
@@ -420,20 +446,39 @@ impl ZainoShell {
                 r + f.removed.unwrap_or_default(),
             )
         });
-        let suffix = if files.iter().any(|f| f.unavailable.is_some()) {
-            " (partial)"
+        let partial = files.iter().any(|f| f.unavailable.is_some());
+        let pill = crate::ui::components::context_chip("diff-pill")
+            .debug_selector(|| "diff-pill".into())
+            .flex_shrink_0()
+            .font_family(self.fonts.mono.clone())
+            .cursor_pointer()
+            .keyboard_control()
+            .on_click(cx.listener(|shell, _, _, cx| {
+                shell.workspace_shell.drawer.panel = Some(Panel::Diff);
+                shell.workspace_shell.drawer.open = true;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "diff-pill-added".into())
+                    .text_color(colors::SUCCESS.to_hsla())
+                    .child(format!("+{added}")),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "diff-pill-removed".into())
+                    .text_color(colors::DANGER.to_hsla())
+                    .child(format!("−{removed}")),
+            );
+        Some(if partial {
+            pill.child(
+                div()
+                    .text_color(colors::TEXT_3.to_hsla())
+                    .child("(partial)"),
+            )
         } else {
-            ""
-        };
-        Some(
-            button("diff-pill", &format!("+{added} −{removed}{suffix}")).on_click(cx.listener(
-                |shell, _, _, cx| {
-                    shell.workspace_shell.drawer.panel = Some(Panel::Diff);
-                    shell.workspace_shell.drawer.open = true;
-                    cx.notify();
-                },
-            )),
-        )
+            pill
+        })
     }
 
     pub(in crate::ui::shell) fn render_right_panel(
@@ -807,6 +852,7 @@ impl ZainoShell {
         let relative = &file.file.path;
         let (directory, basename) = relative.split_at(relative.rfind('/').map_or(0, |i| i + 1));
         let mut header = div()
+            .debug_selector(|| "diff-header".into())
             .flex()
             .h(px(44.))
             .flex_shrink_0()

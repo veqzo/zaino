@@ -146,14 +146,27 @@ fn capture_client_views() -> anyhow::Result<()> {
         Ok(())
     };
     shot("01-session", &|s, _, cx| {
+        s.ui_toast = None;
+        s.usage.clear_suggestion_for_screenshot();
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
+    })?;
+    shot("02-model-menu", &|s, _, cx| {
+        s.screenshot_open_selection_menu(true, cx);
+    })?;
+    shot("260-mode-menu", &|s, _, cx| {
+        s.screenshot_open_selection_menu(false, cx);
+    })?;
+    shot("260-role-effective", &|s, _, cx| {
+        s.screenshot_close_selection_menu(cx);
+        s.screenshot_open_role_panel(cx);
     })?;
     shot("sidebar-collapsed", &|s, _, _| {
         if let Some(workspace) = s.workspace_shell.model.workspaces().first() {
             s.workspace_shell.collapsed.insert(workspace.id.clone());
         }
     })?;
-    shot("usage-pins", &|s, _, _| {
+    shot("usage-pins", &|s, _, cx| {
+        s.screenshot_close_panel(cx);
         s.workspace_shell.collapsed.clear();
         s.usage.pins_open = true;
     })?;
@@ -376,6 +389,22 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     shot("04-subagents", &|s, _, cx| {
         s.screenshot_expand_deck(&subagents, cx);
+    })?;
+    shot("05-island-collapsed", &|s, _, cx| {
+        s.screenshot_close_panel(cx);
+        s.change_workspace_tabs(cx, |m| m.open_session(&subagents, false));
+    })?;
+    shot("05-island", &|s, _, _| {
+        s.screenshot_expand_island();
+    })?;
+    shot("260-diff-island", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| {
+            m.open_session(&session, false);
+            m.open(Tab::Diff {
+                session: session.clone(),
+                path: demo::FILE.into(),
+            })
+        });
     })?;
     shot("sidebar-remote", &|s, _, cx| {
         if let Some(peer) = s.remotes.first().cloned() {

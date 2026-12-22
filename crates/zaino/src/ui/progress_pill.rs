@@ -14,7 +14,7 @@ use crate::model::progress::{
     SessionProgressView, SessionStateView, StepTextFade, StepView, TICKET_TITLE_FLEX_SHRINK,
     TicketPartView,
 };
-use crate::theme::{ColorToken, colors, layout};
+use crate::theme::{ColorToken, colors, unit};
 use crate::ui::sync_row::sync_tooltip;
 
 /// Segment width in the pill (`DESIGN.md` §16.3).
@@ -78,22 +78,10 @@ pub(crate) fn render_progress_pill(
     now: Instant,
     window: &Window,
 ) -> Stateful<Div> {
-    let mut pill = div()
-        .id("session-progress-pill")
+    let mut pill = crate::ui::components::context_chip("session-progress-pill")
         .debug_selector(|| "session-progress-pill".into())
         .flex_1()
-        .min_w(px(0.0))
-        .h(px(30.0))
-        .px(px(8.0))
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .rounded(px(layout::ROW_RADIUS))
-        .bg(colors::BG_INPUT.to_hsla())
-        .border_1()
-        .border_color(colors::BORDER.to_hsla())
-        .text_size(px(12.0))
-        .text_color(colors::TEXT_2.to_hsla());
+        .min_w(unit(0.0));
     pill = pill.children(render_ticket_part(&progress.ticket, fonts));
     match &progress.step {
         ProgressView::Step(step) => {

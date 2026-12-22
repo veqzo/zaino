@@ -38,7 +38,7 @@ use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::pixel_wave::PixelWave;
 use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
 use crate::ui::sidebar::{SidebarFocus, render_sidebar};
-use crate::ui::sync_row::SyncPulseRing;
+use crate::ui::sync_row::PulseRing;
 use crate::ui::views::EffectiveConfigView;
 use crate::ui::views::SettingsPage;
 use crate::ui::views::effective_config::EffectiveEvent;
@@ -54,11 +54,15 @@ pub struct ZainoShell {
     tokio_rt: Arc<Runtime>,
     fonts: FontFamilies,
     daemon: crate::model::workspaces::DaemonId,
+    daemon_count: usize,
+    daemon_label: Option<String>,
     remotes: Vec<gpui::Entity<Self>>,
     selected_remote: Option<gpui::Entity<Self>>,
     state: ShellState,
     workspace_shell: workspaces::WorkspaceShell,
     sidebar_rows: std::collections::BTreeMap<String, crate::model::progress::SidebarRowMotion>,
+    sidebar_pulses:
+        std::collections::BTreeMap<String, gpui::Entity<crate::ui::sync_row::PulseRing>>,
     lineups: lineups::Lineups,
     usage: usage::UsageView,
     connection: ConnectionState,
@@ -78,7 +82,7 @@ pub struct ZainoShell {
     retry_focus_pending: bool,
     mode_highlight: SlidingHighlight,
     sync: SyncViewModel,
-    sync_pulse: gpui::Entity<SyncPulseRing>,
+    sync_pulse: gpui::Entity<PulseRing>,
     settings_page: gpui::Entity<SettingsPage>,
     settings_subscription: Option<gpui::Subscription>,
     effective_subscription: Option<gpui::Subscription>,
@@ -143,7 +147,7 @@ impl ZainoShell {
         ]);
         let reduce_motion = settings_page.read(cx).reduce_motion();
         cx.set_reduce_motion(reduce_motion);
-        let sync_pulse = cx.new(|_| SyncPulseRing::new());
+        let sync_pulse = cx.new(|_| PulseRing::new("sync-pulse", colors::SUCCESS));
         let files_view = cx.new(|cx| {
             AgentConfigFiles::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
         });
@@ -155,6 +159,8 @@ impl ZainoShell {
             tokio_rt,
             fonts,
             daemon: crate::model::workspaces::DaemonId::default(),
+            daemon_count: 1,
+            daemon_label: None,
             remotes: Vec::new(),
             selected_remote: None,
             state: ShellState {
@@ -163,6 +169,7 @@ impl ZainoShell {
             },
             workspace_shell: workspaces::WorkspaceShell::default(),
             sidebar_rows: std::collections::BTreeMap::new(),
+            sidebar_pulses: std::collections::BTreeMap::new(),
             lineups: lineups::Lineups::new(cx),
             usage: usage::UsageView::default(),
             connection: ConnectionState::Connecting,
@@ -479,8 +486,9 @@ impl ZainoShell {
     fn refresh_sync_state(&mut self, cx: &mut Context<Self>) {
         self.state.sync = self.sync.badge();
         let syncing = matches!(self.state.sync, SyncBadge::Syncing);
-        self.sync_pulse
-            .update(cx, |pulse, cx| pulse.configure(syncing, cx));
+        self.sync_pulse.update(cx, |pulse, cx| {
+            pulse.configure(syncing, colors::SUCCESS, cx);
+        });
     }
 
     fn load_sync_status(&mut self, cx: &mut Context<Self>) {
@@ -612,21 +620,17 @@ impl ZainoShell {
         cx.notify();
     }
 
-    fn activate_sidebar(
-        &mut self,
-        item: SidebarItem,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if item == SidebarItem::SyncRow {
-            match self.sync.action() {
+    fn activate_sidebar(&mut self, item: SidebarItem, window: &mut Window, cx: &mut Context<Self>) {
+        match item {
+            SidebarItem::NewSession => self.open_new_session_tab(cx),
+            SidebarItem::Search => self.toggle_palette(window, cx),
+            SidebarItem::SyncRow => match self.sync.action() {
                 SyncAction::RunSync => self.run_sync(cx),
                 SyncAction::OpenSettings => self.state.navigate(NavRoute::Settings),
                 SyncAction::OpenConflictPopover => self.sync.toggle_conflict_popover(),
                 SyncAction::Ignore => {}
-            }
-        } else {
-            self.state.activate_sidebar_item(item);
+            },
+            _ => self.state.activate_sidebar_item(item),
         }
         if self.connection.is_connected() {
             match item {
@@ -804,7 +808,7 @@ impl ZainoShell {
                 let next = self
                     .sidebar_focus
                     .focused_item(window)
-                    .map_or(SidebarItem::AgentConfig, SidebarItem::next);
+                    .map_or(SidebarItem::NewSession, SidebarItem::next);
                 window.focus(self.sidebar_focus.handle(next), cx);
                 cx.notify();
             }
@@ -820,7 +824,7 @@ impl ZainoShell {
                 // Focused buttons and rows activate natively on Enter. Only seed focus when
                 // nothing is focused yet, so one Enter does not activate a row twice.
                 if self.root_focus.is_focused(window) {
-                    window.focus(self.sidebar_focus.handle(SidebarItem::AgentConfig), cx);
+                    window.focus(self.sidebar_focus.handle(SidebarItem::NewSession), cx);
                     cx.notify();
                 }
             }
@@ -1307,14 +1311,14 @@ impl Render for ZainoShell {
             cx.background_executor().now(),
             cx.reduce_motion(),
         );
-        let (new_session, workspace_rows) = self.render_workspace_rows(window, cx, now);
+        let workspace_rows = self.render_workspace_rows(window, cx, now);
         let usage_sidebar = self.render_usage_sidebar(window, cx, now);
         let sidebar = render_sidebar(
             &self.state,
             &self.sidebar_focus,
             self.connection.is_connected(),
             &self.sync_pulse,
-            (new_session, workspace_rows, usage_sidebar),
+            (workspace_rows, usage_sidebar),
             cx,
             Self::activate_sidebar,
         );

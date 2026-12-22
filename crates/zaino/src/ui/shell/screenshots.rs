@@ -1,10 +1,10 @@
 #[path = "../../../tests/fixtures/screenshot_demo.rs"]
 mod demo;
-use super::{AgentConfigMode, SidebarItem, ZainoShell};
+use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell};
 use crate::{
     assets::{BundledFonts, ZainoAssets, register_bundled_fonts},
     daemon_client::{DaemonClient, MockDaemonClient},
-    model::{NavRoute, workspaces::Tab},
+    model::workspaces::{DaemonId, Tab},
 };
 use anyhow::Context as _;
 use gpui::{AppContext as _, HeadlessAppContext, px, size};
@@ -59,8 +59,45 @@ fn capture_client_views() -> anyhow::Result<()> {
     );
     app.allow_parking();
     let fonts = register_bundled_fonts(app.text_system(), BundledFonts::embedded())?;
+    let remote_client = Arc::new(MockDaemonClient::new());
+    let remote_workspace = runtime.block_on(remote_client.workspace_add(
+        zaino_protocol::WorkspaceAddParams {
+            path: "/demo/vps".into(),
+            confirmed_common_dir: None,
+        },
+    ))?;
+    let remote_session = runtime.block_on(remote_client.session_create(
+        zaino_protocol::SessionCreateParams {
+            workspace_id: remote_workspace.workspace.id.clone(),
+            title: Some("Deploy the vps daemon".into()),
+            harness: zaino_protocol::HarnessKind::DEFAULT.as_str().to_owned(),
+            role: None,
+            model: None,
+        },
+    ))?;
+    remote_client.set_session_state(
+        &remote_session.session.id,
+        zaino_protocol::SessionStateKind::Running,
+    );
+    let remote_session_id = remote_session.session.id.clone();
+    let remote_init = runtime.block_on(remote_client.initialize())?;
+    let remote_fonts = fonts.clone();
     let window = app.open_window(size(px(1280.), px(800.)), |_, cx| {
-        cx.new(|cx| ZainoShell::new_with_client(runtime.clone(), fonts, client, init, cx))
+        cx.new(|cx| {
+            let mut shell =
+                ZainoShell::new_with_client(runtime.clone(), fonts.clone(), client, init, cx);
+            let peer = cx.new(|cx| {
+                let page =
+                    cx.new(|cx| crate::ui::views::SettingsPage::new(runtime.clone(), None, cx));
+                let mut peer = ZainoShell::build(runtime.clone(), remote_fonts, page, cx);
+                peer.daemon = DaemonId(Some("vps".into()));
+                peer.state.navigate(NavRoute::Workspace);
+                peer.attach_daemon(remote_client, remote_init, None, cx);
+                peer
+            });
+            shell.set_remotes(vec![("vps".into(), peer)], cx);
+            shell
+        })
     })?;
     app.simulate_window_scale_factor_change(window.into(), 1.);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -107,7 +144,15 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("01-session", &|s, _, cx| {
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
-    shot("usage-pins", &|s, _, _| s.usage.pins_open = true)?;
+    shot("sidebar-collapsed", &|s, _, _| {
+        if let Some(workspace) = s.workspace_shell.model.workspaces().first() {
+            s.workspace_shell.collapsed.insert(workspace.id.clone());
+        }
+    })?;
+    shot("usage-pins", &|s, _, _| {
+        s.workspace_shell.collapsed.clear();
+        s.usage.pins_open = true;
+    })?;
     shot("20-session-context-menu", &|s, w, cx| {
         s.usage.pins_open = false;
         s.open_context_menu(&session, Some(gpui::point(px(160.), px(190.))), w, cx);
@@ -282,6 +327,17 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     shot("04-subagents", &|s, _, cx| {
         s.screenshot_expand_deck(&subagents, cx);
+    })?;
+    shot("sidebar-remote", &|s, _, cx| {
+        if let Some(peer) = s.remotes.first().cloned() {
+            peer.update(cx, |peer, cx| {
+                peer.change_workspace_tabs(cx, |model| {
+                    model.open_session(&remote_session_id, false)
+                });
+                peer.state.navigate(NavRoute::Workspace);
+            });
+            s.selected_remote = Some(peer);
+        }
     })?;
     Ok(())
 }

@@ -41,5 +41,5 @@ pub use plan::{
     GenerationWarning, HarnessGenerationError, PlannedCommand, PlannedFile, TargetPlatform,
     allowed_partial_json_targets, native_cleanup_boundaries, native_scan_dirs, native_scan_files,
     passthrough_partial_json_targets, plan_generation, plan_generation_with_command_filter,
-    plan_harness_generation,
+    plan_harness_generation, plan_harness_generation_with_command_filter,
 };

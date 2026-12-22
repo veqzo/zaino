@@ -146,6 +146,7 @@ pub(crate) struct SettingsPage {
     // The Local page owns the device settings and serializes all writes.
     local: Option<gpui::Entity<Self>>,
     pub(crate) connections: Option<gpui::Entity<crate::ui::shell::daemons::Connections>>,
+    progress_subscriptions: Vec<gpui::Subscription>,
     rt: Arc<Runtime>,
     model: SettingsViewModel,
     focus: SettingsFocus,
@@ -170,6 +171,31 @@ impl Drop for SettingsPage {
 }
 
 impl SettingsPage {
+    pub(crate) fn set_connections(
+        &mut self,
+        connections: gpui::Entity<crate::ui::shell::daemons::Connections>,
+        pages: &[gpui::Entity<Self>],
+        cx: &mut Context<Self>,
+    ) {
+        self.progress_subscriptions.clear();
+        self.progress_subscriptions
+            .push(cx.observe(&connections, |_, _, cx| cx.notify()));
+        // Pages survive disconnects. Keep their subscriptions until the group changes.
+        // Listen for settings events only, so sibling redraws cannot notify each other.
+        for sibling in pages {
+            if sibling != &cx.entity() {
+                self.progress_subscriptions
+                    .push(cx.subscribe(sibling, |_, _, event, cx| {
+                        if matches!(event, SettingsEvent::ClientSettingsChanged) {
+                            cx.notify();
+                        }
+                    }));
+            }
+        }
+        self.connections = Some(connections);
+        cx.notify();
+    }
+
     pub(crate) fn for_remote(
         local: &gpui::Entity<Self>,
         daemon: DaemonId,
@@ -211,6 +237,7 @@ impl SettingsPage {
             local: None,
             host_paths: None,
             connections: None,
+            progress_subscriptions: Vec::new(),
             rt,
             model: SettingsViewModel::new(ClientSettings::default()),
             focus: SettingsFocus::new(cx),
@@ -1195,6 +1222,7 @@ mod tests {
                 local: None,
                 host_paths: None,
                 connections: None,
+                progress_subscriptions: Vec::new(),
                 rt: rt.clone(),
                 model: SettingsViewModel::new(ClientSettings::default()),
                 focus: SettingsFocus::new(cx),
@@ -1266,6 +1294,7 @@ mod tests {
                 local: None,
                 host_paths: None,
                 connections: None,
+                progress_subscriptions: Vec::new(),
                 rt,
                 model,
                 focus,

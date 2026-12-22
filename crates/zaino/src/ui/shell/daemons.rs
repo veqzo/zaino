@@ -71,10 +71,9 @@ impl ZainoShell {
             }
             Connections { rows, selected: 0 }
         });
-        for page in pages {
+        for page in &pages {
             page.update(cx, |page, cx| {
-                page.connections = Some(connections.clone());
-                cx.notify();
+                page.set_connections(connections.clone(), &pages, cx);
             });
         }
         cx.notify();
@@ -224,6 +223,72 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn github_switch_tracks_remote_settings_and_connection(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let local = Arc::new(MockDaemonClient::new());
+        let remote = Arc::new(MockDaemonClient::new());
+        let init = local.initialize().await.unwrap();
+        let other = remote.initialize().await.unwrap();
+        let (root, view) = app.add_window_view(|_, cx| {
+            let mut shell = ZainoShell::new_with_client(rt.clone(), fonts.clone(), local, init, cx);
+            let peer =
+                cx.new(|cx| ZainoShell::new_with_client(rt.clone(), fonts, remote, other, cx));
+            shell.set_remotes(vec![("Build".into(), peer)], cx);
+            shell.state.navigate(NavRoute::Settings);
+            shell
+        });
+        assert!(view.debug_bounds("settings-github-tickets-0").is_some());
+        assert!(view.debug_bounds("settings-github-tickets-1").is_some());
+        assert!(
+            view.debug_bounds("settings-session-progress-sidebar")
+                .is_some()
+        );
+        view.simulate_resize(gpui::size(px(1200.), px(3000.)));
+        rt.block_on(tokio::task::yield_now());
+        view.run_until_parked();
+        let knob = "settings-github-tickets-1-knob";
+        let before = view.debug_bounds(knob).unwrap().origin.x;
+        let switch = view.debug_bounds("settings-github-tickets-1").unwrap();
+        view.simulate_click(switch.center(), Modifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt.block_on(tokio::task::yield_now());
+            view.run_until_parked();
+            if view.update(|_, cx| {
+                let local = root.read(cx);
+                assert!(local.show_github_tickets(cx));
+                !local.remotes[0].read(cx).show_github_tickets(cx)
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "remote switch did not change");
+        }
+        assert_eq!(view.debug_bounds(knob).unwrap().origin.x, before - px(12.));
+        let peer = view.update(|_, cx| root.read(cx).remotes[0].clone());
+        let connected = peer.update(view, |shell, cx| {
+            cx.notify();
+            std::mem::replace(&mut shell.connection, ConnectionState::Retrying)
+        });
+        view.run_until_parked();
+        assert!(view.debug_bounds("settings-github-tickets-1").is_none());
+        peer.update(view, |shell, cx| {
+            shell.connection = connected;
+            cx.notify();
+        });
+        view.run_until_parked();
+        assert_eq!(view.debug_bounds(knob).unwrap().origin.x, before - px(12.));
+    }
+
+    #[gpui::test]
     async fn daemon_scope_settings_selects_remote_store(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
@@ -259,12 +324,6 @@ mod tests {
             shell.state.navigate(NavRoute::Settings);
             shell
         });
-        assert!(view.debug_bounds("settings-github-tickets-0").is_some());
-        assert!(view.debug_bounds("settings-github-tickets-1").is_some());
-        assert!(
-            view.debug_bounds("settings-session-progress-sidebar")
-                .is_some()
-        );
         let button = view.debug_bounds("daemon-select-1").unwrap();
         view.simulate_click(button.center(), Modifiers::default());
         let deadline = Instant::now() + Duration::from_secs(5);

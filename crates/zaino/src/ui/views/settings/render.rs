@@ -677,6 +677,7 @@ impl SettingsPage {
         target: Option<gpui::Entity<Self>>,
         cx: &mut Context<Self>,
     ) -> Div {
+        let knob = format!("{id}-knob");
         div()
             .flex()
             .items_center()
@@ -714,6 +715,7 @@ impl SettingsPage {
                     }))
                     .child(
                         div()
+                            .debug_selector(move || knob)
                             .size(px(12.0))
                             .rounded_full()
                             .bg(colors::TEXT.to_hsla())

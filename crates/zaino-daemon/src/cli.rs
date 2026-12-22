@@ -1,7 +1,7 @@
 //! CLI argument parsing and command dispatch for `zaino-daemon`.
 
 use std::ffi::OsString;
-use std::io::{BufRead as _, IsTerminal as _, Write};
+use std::io::{BufRead, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -13,7 +13,7 @@ use zaino_config::{
 use zaino_harness::Harness;
 use zaino_protocol::escape_terminal_text;
 
-use crate::generate::approval::approve_with_details;
+use crate::generate::approval::{ApproveOutcome, approve_with_details, is_workspace_script};
 use crate::generate::{
     GenerateError, GenerateOptions, GenerateReport, run_generate_with_options,
     run_generate_with_prompt,
@@ -70,9 +70,13 @@ enum Command {
     },
     /// List or approve pending native commands on this Machine.
     Approve {
-        /// Approve all commands in the last recorded pending list.
+        /// List all pending commands except Workspace scripts, then approve the listed
+        /// commands after confirmation.
         #[arg(long, conflicts_with = "ids")]
         all: bool,
+        /// Skip the confirmation of `--all`. Required without a terminal.
+        #[arg(long, requires = "all")]
+        yes: bool,
         /// Approve the given pending command IDs.
         #[arg(value_name = "ID")]
         ids: Vec<String>,
@@ -212,6 +216,11 @@ pub enum DaemonError {
     /// Validating the `--remote` argument failed.
     #[error(transparent)]
     InvalidRemote(#[from] RemoteUrlError),
+    /// `approve --all` ran without a terminal and without `--yes`.
+    #[error(
+        "`approve --all` needs a terminal to confirm the commands; review them with `zaino-daemon approve`, then pass their IDs or `--all --yes`"
+    )]
+    ApproveNeedsConfirmation,
     /// Writing CLI output failed.
     #[error("failed to write CLI output: {0}")]
     Output(#[from] std::io::Error),
@@ -270,28 +279,23 @@ where
             role,
         } => run_init(&machine, remote.as_deref(), role.as_deref(), out),
         Command::Generate { overwrite } => run_generate_command(overwrite, out, err),
-        Command::Approve { all, ids } => {
-            let outcome = approve_with_details(&DaemonPaths::resolve_from_env()?, &ids, all)?;
-            if all || !ids.is_empty() {
-                writeln!(out, "Approved {} command(s).", outcome.result.approved)?;
-                for entry in &outcome.approved_entries {
-                    writeln!(out, "  {} {}", entry.id, escape_terminal_text(&entry.new))?;
+        Command::Approve { all, yes, ids } => {
+            let paths = DaemonPaths::resolve_from_env()?;
+            if all {
+                if yes {
+                    return run_approve_all(&paths, None, out, err);
                 }
-                if all && outcome.skipped_workspace > 0 {
-                    writeln!(
-                        out,
-                        "Left {} workspace script(s) pending; pass explicit IDs to approve them.",
-                        outcome.skipped_workspace
-                    )?;
+                let stdin = std::io::stdin();
+                if !stdin.is_terminal() {
+                    return Err(DaemonError::ApproveNeedsConfirmation);
                 }
+                return run_approve_all(&paths, Some(&mut stdin.lock()), out, err);
             }
-            if outcome.result.pending_approvals.is_empty() {
-                writeln!(out, "No pending command approvals.")?;
+            let outcome = approve_with_details(&paths, &ids)?;
+            if !ids.is_empty() {
+                write_approved(out, &outcome)?;
             }
-            for entry in &outcome.result.pending_approvals {
-                write_pending_approval(out, entry)?;
-            }
-            Ok(())
+            write_still_pending(out, &outcome)
         }
         Command::Import {
             path: Some(path),
@@ -418,6 +422,80 @@ fn run_generate_command(
     write_generate_report(&report, out, err)
 }
 
+/// Approve only the entries listed here. A Session or sync can add more at any time.
+/// `confirm` is `None` when the caller passed `--yes`.
+fn run_approve_all(
+    paths: &DaemonPaths,
+    confirm: Option<&mut dyn BufRead>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DaemonError> {
+    let mut listed = approve_with_details(paths, &[])?.result.pending_approvals;
+    listed.retain(|entry| !is_workspace_script(entry));
+    // The list and the question share one stream, so a redirect cannot hide only the list.
+    for entry in &listed {
+        write_pending_approval(err, entry)?;
+    }
+    if let Some(input) = confirm
+        && !listed.is_empty()
+    {
+        write!(
+            err,
+            "Approve these {} command(s) on this Machine? [y/N] ",
+            listed.len()
+        )?;
+        err.flush()?;
+        if !read_yes(input)? {
+            writeln!(out, "Approved 0 command(s).")?;
+            return Ok(());
+        }
+    }
+    let ids: Vec<_> = listed.into_iter().map(|entry| entry.id).collect();
+    let outcome = approve_with_details(paths, &ids)?;
+    write_approved(out, &outcome)?;
+    let scripts = outcome
+        .result
+        .pending_approvals
+        .iter()
+        .filter(|entry| is_workspace_script(entry))
+        .count();
+    if scripts > 0 {
+        writeln!(
+            out,
+            "Left {scripts} workspace script(s) pending; pass explicit IDs to approve them."
+        )?;
+    }
+    write_still_pending(out, &outcome)
+}
+
+/// Read one answer. End of input counts as no.
+fn read_yes(input: &mut dyn BufRead) -> std::io::Result<bool> {
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn write_approved(out: &mut dyn Write, outcome: &ApproveOutcome) -> std::io::Result<()> {
+    writeln!(out, "Approved {} command(s).", outcome.result.approved)?;
+    for entry in &outcome.approved_entries {
+        writeln!(out, "  {} {}", entry.id, escape_terminal_text(&entry.new))?;
+    }
+    Ok(())
+}
+
+fn write_still_pending(out: &mut dyn Write, outcome: &ApproveOutcome) -> Result<(), DaemonError> {
+    if outcome.result.pending_approvals.is_empty() {
+        writeln!(out, "No pending command approvals.")?;
+    }
+    for entry in &outcome.result.pending_approvals {
+        write_pending_approval(out, entry)?;
+    }
+    Ok(())
+}
+
 fn write_pending_approval(
     out: &mut dyn Write,
     entry: &zaino_protocol::PendingApproval,
@@ -427,10 +505,13 @@ fn write_pending_approval(
         "Pending approval {} for {} {:?}",
         entry.id, entry.harness, entry.store_path,
     )?;
-    let old_text = entry
-        .old
-        .as_deref()
-        .map_or_else(|| "(none identified)".to_owned(), escape_terminal_text);
+    let old_text = match &entry.old {
+        Some(old) => escape_terminal_text(old),
+        None if entry.old_not_compared => {
+            "(not compared: this command can replace an older version)".to_owned()
+        }
+        None => "(none identified)".to_owned(),
+    };
     writeln!(out, "  Old: {old_text}")?;
     writeln!(out, "  New: {}", escape_terminal_text(&entry.new))
 }
@@ -788,4 +869,90 @@ fn short_commit(commit: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use std::io::{BufRead, Read};
+
+    use zaino_protocol::PendingApproval;
+
+    use super::run_approve_all;
+    use crate::generate::approval::record_refusals;
+    use crate::paths::{DaemonPaths, PathOverrides};
+
+    fn entry(id: &str) -> PendingApproval {
+        PendingApproval {
+            id: id.to_owned(),
+            harness: "claude".to_owned(),
+            store_path: format!("hooks/{id}.toml"),
+            old: None,
+            old_not_compared: true,
+            new: format!("echo {id}"),
+        }
+    }
+
+    /// Records another refusal while the user reads the list, then answers.
+    struct LateRefusal<'a> {
+        paths: &'a DaemonPaths,
+        answer: &'a [u8],
+    }
+
+    impl Read for LateRefusal<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.answer.read(buf)
+        }
+    }
+
+    impl BufRead for LateRefusal<'_> {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            record_refusals(self.paths, vec![entry("late")]).map_err(std::io::Error::other)?;
+            Ok(self.answer)
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.answer.consume(amount);
+        }
+    }
+
+    #[test]
+    fn approve_all_approves_only_the_listed_entries() -> anyhow::Result<()> {
+        for (answer, approved) in [("y\n", 1), ("n\n", 0), ("", 0)] {
+            let tmp = tempfile::TempDir::new()?;
+            let paths = DaemonPaths::resolve(&PathOverrides {
+                home_dir: Some(tmp.path().to_path_buf()),
+                store_dir: Some(tmp.path().join("store")),
+                config_dir: Some(tmp.path().join("config")),
+                data_dir: Some(tmp.path().join("data")),
+                ..PathOverrides::default()
+            })?;
+            std::fs::create_dir_all(paths.data_dir())?;
+            record_refusals(&paths, vec![entry("listed")])?;
+
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = LateRefusal {
+                paths: &paths,
+                answer: answer.as_bytes(),
+            };
+            run_approve_all(&paths, Some(&mut input), &mut out, &mut err)?;
+
+            let question = String::from_utf8(err)?;
+            assert!(question.contains("echo listed"), "{question}");
+            assert!(question.contains("these 1 command(s)"), "{question}");
+            assert!(!question.contains("late"), "{question}");
+            let out = String::from_utf8(out)?;
+            assert!(
+                out.starts_with(&format!("Approved {approved} command(s).")),
+                "{out}"
+            );
+            let record: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                paths.data_dir().join("command-approvals.json"),
+            )?)?;
+            let ids = if approved == 1 {
+                vec!["listed"]
+            } else {
+                vec![]
+            };
+            assert_eq!(record["approved"], serde_json::json!(ids));
+            assert!(record["pending"].to_string().contains("late"), "{record}");
+        }
+        Ok(())
+    }
+}

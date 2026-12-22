@@ -253,7 +253,7 @@ fn sync_requires_local_approval_for_a_pushed_hook_change() -> anyhow::Result<()>
     let settings = beta.path().join(".claude/settings.json");
     let first_settings = fs::read_to_string(&settings).unwrap_or_default();
     assert!(!first_settings.contains("original-hook"));
-    run(&beta, &["approve", "--all"])?;
+    run(&beta, &["approve", "--all", "--yes"])?;
     run(&beta, &["sync"])?;
     let before = fs::read(&settings)?;
     assert!(String::from_utf8_lossy(&before).contains("original-hook"));
@@ -265,7 +265,7 @@ fn sync_requires_local_approval_for_a_pushed_hook_change() -> anyhow::Result<()>
         b"# Pulled rule\n",
     );
     run(&alpha, &["sync"])?;
-    run(&alpha, &["approve", "--all"])?;
+    run(&alpha, &["approve", "--all", "--yes"])?;
     let blocked = run(&beta, &["sync"])?;
     let pending = stderr_text(&blocked);
     assert!(pending.contains("Pending approval"), "{pending}");
@@ -354,7 +354,7 @@ NODE_OPTIONS = "--require=./fixture.js"
         serde_json::json!({"foreign":true, "spinnerTipsEnabled":false})
     );
 
-    run(&beta, &["approve", "--all"])?;
+    run(&beta, &["approve", "--all", "--yes"])?;
     assert!(!stderr_text(&run(&beta, &["sync"])?).contains("Pending approval"));
     let approved: Value = serde_json::from_slice(&fs::read(&settings)?)?;
     assert_eq!(approved["statusLine"]["command"], "echo fixture-status");

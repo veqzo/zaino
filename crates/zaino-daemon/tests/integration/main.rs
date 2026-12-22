@@ -28,7 +28,7 @@ fn with_fixture_approval(
     if !String::from_utf8_lossy(&output.stderr).contains("Pending approval ") {
         return Ok(output);
     }
-    let approval = daemon.args(["approve", "--all"]).output()?;
+    let approval = daemon.args(["approve", "--all", "--yes"]).output()?;
     assert!(
         approval.status.success(),
         "{}",

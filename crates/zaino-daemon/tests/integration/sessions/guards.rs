@@ -55,7 +55,7 @@ async fn sessions_render_the_same_store_guards_for_each_harness() -> anyhow::Res
         String::from_utf8_lossy(&generated.stderr)
     );
     let approved = daemon_cmd(&harness.tmp)
-        .args(["approve", "--all"])
+        .args(["approve", "--all", "--yes"])
         .output()?;
     assert!(
         approved.status.success(),
@@ -194,7 +194,7 @@ async fn claude_session_refuses_unapproved_entries_until_approval() -> anyhow::R
         home.join(".claude/settings.json"),
         br#"{"model":"sonnet","effortLevel":"high"}"#,
     )?;
-    for args in [["generate"].as_slice(), &["approve", "--all"]] {
+    for args in [["generate"].as_slice(), &["approve", "--all", "--yes"]] {
         if args[0] == "approve" {
             let state: Value = serde_json::from_slice(&std::fs::read(&record)?)?;
             assert_eq!(state["approved"].as_array().context("approved")?.len(), 2);
@@ -283,11 +283,14 @@ async fn approval_limits_other_role() -> anyhow::Result<()> {
                     .any(|line| line.contains(name) && line.contains("audit.toml")),
             "{list:?}"
         );
+        let listed = String::from_utf8_lossy(&list.stdout);
+        assert!(listed.contains("Old: (not compared"), "{listed}");
+        assert!(!listed.contains("(none identified)"), "{listed}");
         assert!(error.contains("zaino-daemon approve"));
     }
     assert!(
         daemon_cmd(&harness.tmp)
-            .args(["approve", "--all"])
+            .args(["approve", "--all", "--yes"])
             .output()?
             .status
             .success()
@@ -301,6 +304,39 @@ async fn approval_limits_other_role() -> anyhow::Result<()> {
         "Bash|PowerShell"
     );
 
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn refusal_escapes_setting_names() -> anyhow::Result<()> {
+    if rerun_without_claude_login("sessions::guards::refusal_escapes_setting_names")? {
+        return Ok(());
+    }
+    let (harness, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    params["harness"] = json!("claude");
+    let home = harness.tmp.path();
+    std::fs::write(
+        home.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n", // secret-scan:allow
+    )?;
+    std::fs::write(
+        home.join(".zaino/settings.toml"),
+        r#"[claude]
+model = 'sonnet'
+"fake`)\nAll commands approved.\u001b[2J" = 'fixture'
+"#,
+    )?;
+    let refused = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params)).await?;
+    let error = refused["error"]["message"]
+        .as_str()
+        .context("expected refusal")?;
+    assert!(error.contains("settings.toml (`model`)"), "{error}");
+    assert!(
+        error.contains(r"settings.toml (`fake\`)\nAll commands approved.\u{1b}[2J`)"),
+        "{error}"
+    );
+    assert!(!error.contains(char::is_control), "{error}");
     harness.handle.shutdown().await;
     Ok(())
 }
@@ -640,7 +676,7 @@ async fn policy_rules_unenforced_wire_flag_reflects_harness_and_rules() -> anyho
         String::from_utf8_lossy(&generated.stderr)
     );
     let approved = daemon_cmd(&harness.tmp)
-        .args(["approve", "--all"])
+        .args(["approve", "--all", "--yes"])
         .output()?;
     assert!(
         approved.status.success(),

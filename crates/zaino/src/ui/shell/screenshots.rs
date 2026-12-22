@@ -131,6 +131,16 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("10-settings", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Settings, w, cx);
     })?;
+    shot("10-settings-lower", &|_, w, cx| {
+        w.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: gpui::point(px(760.), px(500.)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-1500.))),
+                ..Default::default()
+            }),
+            cx,
+        );
+    })?;
     shot("skill-packages", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::SkillPackages, w, cx);
     })?;

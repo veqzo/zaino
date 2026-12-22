@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -1365,7 +1365,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[gpui::test]
     fn dragging_past_the_field_edge_keeps_the_selection(cx: &mut TestAppContext) {
-        use gpui::{Modifiers, MouseButton, point};
+        use gpui::{Modifiers, MouseButton, point, px};
 
         let (page, cx) = focused_machine_field(cx, "abcd");
         let bounds = cx
@@ -1681,6 +1681,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: ascii_path.to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "cargo test".to_owned(),
                 },
                 zaino_protocol::PendingApproval {
@@ -1688,6 +1689,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: cyrillic_user_path.to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "cargo test".to_owned(),
                 },
                 zaino_protocol::PendingApproval {
@@ -1695,6 +1697,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: cyrillic_path.to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "cargo test".to_owned(),
                 },
             ]);
@@ -1737,6 +1740,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "./scripts/check.sh".to_owned(),
                 },
                 // Nearest command that must not trigger: bare tool + subcommand with no path separator.
@@ -1745,6 +1749,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "cargo test".to_owned(),
                 },
             ]);
@@ -1782,6 +1787,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "bash check.sh".to_owned(),
                 },
                 zaino_protocol::PendingApproval {
@@ -1789,6 +1795,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "python check.py".to_owned(),
                 },
                 // Nearest non-script subcommand: must not trigger.
@@ -1797,6 +1804,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "cargo test".to_owned(),
                 },
             ]);
@@ -1839,6 +1847,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: r"C:\tools\lint.exe".to_owned(),
                 },
                 // Must not trigger: home-relative path outside the checkout.
@@ -1847,6 +1856,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "~/bin/x".to_owned(),
                 },
                 // Must not trigger: interpreter runs an absolute script outside the checkout.
@@ -1855,6 +1865,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "bash /tmp/check.sh".to_owned(),
                 },
             ]);
@@ -1897,6 +1908,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: r#"bash -c "echo hi""#.to_owned(),
                 },
                 // Must not trigger: node eval body is not a script path.
@@ -1905,6 +1917,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: r#"node -e "console.log(1 + 2)""#.to_owned(),
                 },
                 // Must not trigger: `-m` selects a module, and its trailing argument is not a script.
@@ -1913,6 +1926,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "python -m http.server 8000".to_owned(),
                 },
                 // Must still trigger: an interpreter runs a checkout-relative script.
@@ -1921,6 +1935,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "bash check.sh".to_owned(),
                 },
             ]);
@@ -1970,6 +1985,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "echo \u{202e}evil".to_owned(),
                 },
                 // Nearest safe value: plain ASCII command must stay unchanged.
@@ -1978,6 +1994,7 @@ mod tests {
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
                     old: None,
+                    old_not_compared: false,
                     new: "cargo test".to_owned(),
                 },
             ]);

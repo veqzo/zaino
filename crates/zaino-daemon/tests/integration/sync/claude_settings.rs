@@ -84,7 +84,7 @@ fn check_setting(key: &str, first: Value, second: Value, gated: bool) -> anyhow:
         let store = toml::to_string(&json!({"claude":{(key):value}}))?;
         fs::write(publisher.path().join(".zaino/settings.toml"), store)?;
         run(&publisher, &["sync"])?;
-        run(&publisher, &["approve", "--all"])?;
+        run(&publisher, &["approve", "--all", "--yes"])?;
         let synced = stderr_text(&run(&receiver, &["sync"])?);
         assert_eq!(
             synced.matches("Pending approval ").count(),
@@ -117,7 +117,7 @@ fn check_setting(key: &str, first: Value, second: Value, gated: bool) -> anyhow:
         }
         let listed = stdout_text(&run(&receiver, &["approve"])?);
         assert_eq!(listed.contains("Pending approval"), gated);
-        let approved = stdout_text(&run(&receiver, &["approve", "--all"])?);
+        let approved = stdout_text(&run(&receiver, &["approve", "--all", "--yes"])?);
         assert!(approved.contains(&format!("Approved {} command(s)", usize::from(gated))));
         if gated {
             assert_eq!(fs::read(&native)?, before);
@@ -163,7 +163,7 @@ fn pty_generate_approval_persists_a_record_and_writes_the_native_value() -> anyh
     let approved_value = json!({"type":"command","command":"echo pty-approved"});
     write_store(&approved_value)?;
     run(&publisher, &["sync"])?;
-    run(&publisher, &["approve", "--all"])?;
+    run(&publisher, &["approve", "--all", "--yes"])?;
     let before = fs::read(&native)?;
     let pending = stderr_text(&run(&receiver, &["sync"])?);
     assert_eq!(pending.matches("Pending approval ").count(), 1, "{pending}");

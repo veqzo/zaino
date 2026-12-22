@@ -372,6 +372,9 @@ pub struct PendingApproval {
     pub store_path: String,
     /// Previous native command, when identifiable.
     pub old: Option<String>,
+    /// The Daemon did not look for a previous command, so `old` says nothing about one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_not_compared: bool,
     /// Proposed native command.
     pub new: String,
 }

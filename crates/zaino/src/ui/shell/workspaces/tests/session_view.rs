@@ -229,6 +229,71 @@ async fn effective_popovers_dismiss_outside_the_view(app: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn effective_role_list_covers_the_rows_below_it(app: &mut TestAppContext) {
+    use zaino_protocol::{
+        ConfigCategoryKind, EffectiveComputeResult, EffectiveConfigRowDto, ItemSourceDto,
+        LoadTimingKind, TokenEstimateDto,
+    };
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client
+        .set_config_entries(zaino_protocol::ConfigListResult {
+            entries: (0..10)
+                .map(|n| zaino_protocol::StoreEntrySummary {
+                    path: format!("roles/role-{n}.toml"),
+                    category: ConfigCategoryKind::Roles,
+                    name: format!("role-{n}"),
+                    approx_tokens: None,
+                    drifted: false,
+                    native_path: None,
+                    one_to_one: false,
+                    adopt_into_source: false,
+                })
+                .collect(),
+        });
+    f.client.set_effective_result(EffectiveComputeResult {
+        dir: "/work/project".into(),
+        harness: PRIMARY,
+        machine: "test".into(),
+        role_id: None,
+        role_name: None,
+        harness_installed: true,
+        directory_issue: None,
+        total_at_start_tokens: 10,
+        warnings: vec![],
+        rows: (0..10)
+            .map(|n| EffectiveConfigRowDto {
+                name: format!("rule-{n}"),
+                path: format!("rules/rule-{n}.md"),
+                category: ConfigCategoryKind::Rules,
+                timing: LoadTimingKind::AtStart,
+                source: ItemSourceDto::Zaino {
+                    store_path: format!("rules/rule-{n}.md"),
+                    drifted: false,
+                    overridden_by_project: false,
+                },
+                tokens: TokenEstimateDto::Exact { tokens: 1 },
+            })
+            .collect(),
+    });
+    f.view.simulate_resize(gpui::size(px(1024.), px(700.)));
+    f.click("nav-agent-config");
+    f.click("agent-config-effective");
+    f.click("effective-directory");
+    f.view.simulate_input("/work/project");
+    f.view.simulate_keystrokes("enter");
+    f.wait_until("effective rows", |f| !f.client.effective_calls().is_empty());
+    f.click("effective-role");
+    let card = f.wait("effective-role-popover");
+    // Every item of the list must take its own click, not the row under it.
+    f.view.simulate_click(
+        gpui::point(card.left() + px(20.), card.bottom() - px(24.)),
+        gpui::Modifiers::default(),
+    );
+    f.view.run_until_parked();
+    assert!(f.view.debug_bounds("effective-role").is_some());
+}
+
+#[gpui::test]
 async fn effective_drawer_shows_context_from_first_usage_update(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.client.record_session_config(

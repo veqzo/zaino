@@ -492,6 +492,17 @@ impl EffectiveConfigView {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn preview_popover(&mut self, role: bool, cx: &mut Context<Self>) {
+        self.role_open = role;
+        if role {
+            self.model.close_suggestions();
+        } else {
+            self.model.set_dir("/work");
+            self.model.open_suggestions();
+        }
+        cx.notify();
+    }
     fn render_control_row(
         &mut self,
         window: &Window,
@@ -614,7 +625,8 @@ impl EffectiveConfigView {
                     ),
             );
         }
-        crate::ui::components::Popover("directory-entry", popover).into_any_element()
+        gpui::deferred(crate::ui::components::Popover("directory-entry", popover))
+            .into_any_element()
     }
 
     fn render_harness_control(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
@@ -760,7 +772,10 @@ impl EffectiveConfigView {
                     }),
                 ));
             }
-            control = control.child(crate::ui::components::Popover("role-entry", popover));
+            control = control.child(gpui::deferred(crate::ui::components::Popover(
+                "role-entry",
+                popover,
+            )));
         }
         control.into_any_element()
     }

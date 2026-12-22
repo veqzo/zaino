@@ -29,6 +29,7 @@ impl gpui::RenderOnce for Popover {
         let rise = unit(8. * (1. - progress));
         let pixels = |n| unit(n).to_pixels(window.rem_size());
         self.1
+            .occlude()
             .opacity(progress)
             .mt(rise)
             .mb(unit(-8. * (1. - progress)))

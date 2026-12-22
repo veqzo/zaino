@@ -340,8 +340,8 @@ impl ZainoShell {
                     }))
                     .absolute()
                     .right_0()
-                    .top(px(32.0))
-                    .p(px(4.0))
+                    .top(crate::theme::unit(32.))
+                    .p(crate::theme::unit(4.))
                     .flex()
                     .flex_col()
                     .children(options),

@@ -1396,7 +1396,11 @@ impl Render for ZainoShell {
                 gpui::ParentElement::child,
             )
             .when_some(self.render_pin(window, cx), gpui::ParentElement::child)
-            .when_some(palette, gpui::ParentElement::child)
+            // The palette stays above the deferred popovers of a page.
+            .when_some(
+                palette.map(|palette| gpui::deferred(palette).with_priority(1)),
+                gpui::ParentElement::child,
+            )
             .when_some(toast, gpui::ParentElement::child)
             .into_any_element()
     }

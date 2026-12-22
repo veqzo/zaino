@@ -149,6 +149,7 @@ impl ZainoShell {
                     cx.listener(move |shell, event: &gpui::KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
                             shell.dismiss_completion(&dismiss_id, window, cx);
+                            cx.stop_propagation();
                         }
                     }),
                 )
@@ -350,7 +351,13 @@ impl ZainoShell {
         )
     }
 
-    fn edit_prompt(&mut self, id: &str, text: &str, caret: usize, cx: &mut Context<Self>) {
+    pub(in crate::ui::shell) fn edit_prompt(
+        &mut self,
+        id: &str,
+        text: &str,
+        caret: usize,
+        cx: &mut Context<Self>,
+    ) {
         let fragment = {
             let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
                 return;
@@ -431,8 +438,9 @@ impl ZainoShell {
             draft.stop_completion();
             if let Some(focus) = &draft.focus {
                 window.focus(focus, cx);
+                // Keeps focus in the composer; the clicked element still gets the click.
+                window.prevent_default();
             }
-            cx.stop_propagation();
             cx.notify();
         }
     }
@@ -453,7 +461,7 @@ impl ZainoShell {
         let mut menu = div()
             .id("path-menu")
             .on_mouse_down_out(cx.listener(move |shell, _, window, cx| {
-                shell.dismiss_completion(&dismiss_id, window, cx)
+                shell.dismiss_completion(&dismiss_id, window, cx);
             }))
             .overflow_y_scroll()
             .max_h(px(180.))

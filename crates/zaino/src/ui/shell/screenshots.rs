@@ -251,6 +251,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.packages_open_dialog(w, cx);
     })?;
     shot("259-session-tool-open", &|s, _, cx| {
+        s.packages_close_dialog(cx);
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
         s.screenshot_expand_tool(&session, cx);
     })?;

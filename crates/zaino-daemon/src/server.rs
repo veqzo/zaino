@@ -570,6 +570,7 @@ async fn handle_connection(
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut notif_rx = state.notifications.subscribe();
+    let visibility = state.sessions.client_visibility().await;
     let mut client = None;
     let mut pending = VecDeque::new();
     let read_deadline = tokio::time::sleep(read_timeout);
@@ -616,7 +617,7 @@ async fn handle_connection(
                         }) {
                             cancellation.cancel();
                         }
-                        let request = process_text_frame(&state, &mut client, text.as_ref(), cancellation.clone());
+                        let request = process_text_frame(&state, &visibility, &mut client, text.as_ref(), cancellation.clone());
                         tokio::pin!(request);
                         let outcome = loop {
                             tokio::select! {
@@ -750,6 +751,7 @@ fn is_completion(text: &str) -> bool {
 
 async fn process_text_frame(
     state: &ServerState,
+    visibility: &crate::session::ticket_cache::Visibility,
     client: &mut Option<zaino_protocol::ClientCapabilities>,
     raw: &str,
     cancellation: CancellationToken,
@@ -814,5 +816,5 @@ async fn process_text_frame(
         }
     };
 
-    dispatch_request(state, client, req, cancellation).await
+    dispatch_request(state, visibility, client, req, cancellation).await
 }

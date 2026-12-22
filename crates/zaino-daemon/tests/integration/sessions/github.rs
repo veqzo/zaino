@@ -33,6 +33,7 @@ impl Fixture {
         let api = listener.local_addr()?;
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
+            let mut last = std::time::Instant::now();
             for (status, body) in replies {
                 let (s, _) = listener.accept().await?;
                 let mut s = BufReader::new(s);
@@ -44,6 +45,10 @@ impl Fixture {
                     }
                     request.push_str(&line);
                 }
+                if let Some(ms) = body.get("_after_ms").and_then(Value::as_u64) {
+                    assert!(last.elapsed() >= Duration::from_millis(ms));
+                }
+                last = std::time::Instant::now();
                 requests.push(
                     request
                         .lines()
@@ -57,11 +62,27 @@ impl Fixture {
                         .to_ascii_lowercase()
                         .contains(&format!("authorization: bearer {SECRET}"))
                 );
+                let reset = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs()
+                    + 9;
+                let headers = body
+                    .get("_headers")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .replace("RESET", &reset.to_string());
+                if status == 304 {
+                    assert!(
+                        request
+                            .to_ascii_lowercase()
+                            .contains("if-none-match: \"v1\"")
+                    );
+                }
                 let body = body
                     .to_string()
                     .replace("API_BASE", &format!("http://{api}"));
                 let response = format!(
-                    "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} Response\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 s.write_all(response.as_bytes()).await?;
@@ -387,6 +408,254 @@ async fn archived_last_binding_drops_cached_ticket() -> anyhow::Result<()> {
     let p = f.progress(&new_id, "error_reason").await?;
     assert_eq!(p["error_reason"], "network");
     assert!(p["ticket"].is_null());
+    f.finish().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_refresh_uses_cached_etag_below_budget_floor() -> anyhow::Result<()> {
+    let mut initial = spec();
+    initial["_headers"] =
+        json!("ETag: \"v1\"\r\nx-ratelimit-remaining: 1\r\nx-ratelimit-reset: 4102444800\r\n");
+    let mut f = Fixture::new(Some(&token()), vec![(200, initial), (304, json!(null))]).await?;
+    let id = f.bind().await?;
+    let old = f.progress(&id, "ticket").await?;
+    let result = send_rpc(
+        &mut f.ws,
+        5,
+        "session.progress.refresh",
+        Some(json!({"session_id":id})),
+    )
+    .await?;
+    assert_eq!(result["result"]["progress"]["ticket"], old["ticket"]);
+    assert!(result["result"]["progress"]["error_reason"].is_null());
+    assert_eq!(f.finish().await?.len(), 2);
+    Ok(())
+}
+
+async fn prompt_writes(f: &mut Fixture, id: &Value) -> anyhow::Result<()> {
+    let reply = send_rpc(
+        &mut f.ws,
+        7,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id":id,"text":"fixture"})),
+    )
+    .await?;
+    assert!(reply["error"].is_null());
+    Ok(())
+}
+
+fn script_writes(f: &Fixture, command: &str) -> anyhow::Result<()> {
+    let updates: Vec<_> = (0..5)
+        .map(|id| {
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": id.to_string(),
+                "kind": "execute",
+                "status": "completed",
+                "rawInput": {"command": command},
+                "title": command,
+            })
+        })
+        .collect();
+    let path = f.daemon.tmp.path().join("updates.json");
+    std::fs::write(&path, serde_json::to_vec(&updates)?)?;
+    register_fake_harness(
+        &f.daemon.handle,
+        "echo",
+        None,
+        vec!["--turn-updates".into(), path.display().to_string()],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn writes_to_shared_parent_refresh_only_the_spec() -> anyhow::Result<()> {
+    let issue =
+        json!({"title":"Reader","state":"open","parent_issue_url":"API_BASE/repos/a/b/issues/1"});
+    let updated = json!({"title":"Updated","state":"closed","_after_ms":4900});
+    let mut f = Fixture::new(
+        Some(&token()),
+        vec![(200, issue), (200, spec()), (200, updated)],
+    )
+    .await?;
+    script_writes(
+        &f,
+        "gh api -X POST repos/a/b/issues/1/sub_issues -F sub_issue_id=2",
+    )?;
+    let id = f.bind().await?;
+    f.progress(&id, "ticket").await?;
+    prompt_writes(&mut f, &id).await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let p = f.progress(&id, "ticket").await?;
+            assert_eq!(p["binding"]["number"], 42);
+            if p["ticket"]["spec"]["title"] == "Updated" {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    // The fake server closed after the merged read. A queued duplicate would
+    // produce a network error at the next five-second boundary.
+    tokio::time::sleep(Duration::from_millis(5200)).await;
+    assert!(f.progress(&id, "ticket").await?["error_reason"].is_null());
+    assert_eq!(f.finish().await?[2], "GET /repos/a/b/issues/1 HTTP/1.1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn writes_wait_until_the_host_budget_resets() -> anyhow::Result<()> {
+    let mut initial = spec();
+    initial["_headers"] = "x-ratelimit-remaining: 499\r\nx-ratelimit-reset: RESET\r\n".into();
+    let mut f = Fixture::new(
+        Some(&token()),
+        vec![
+            (200, initial),
+            (
+                200,
+                json!({"title":"Updated","state":"closed","_after_ms":7500}),
+            ),
+        ],
+    )
+    .await?;
+    script_writes(&f, "gh issue edit 42 --add-label done")?;
+    let id = f.bind().await?;
+    f.progress(&id, "ticket").await?;
+    prompt_writes(&mut f, &id).await?;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if f.progress(&id, "ticket").await?["ticket"]["title"] == "Updated" {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    f.finish().await?;
+    Ok(())
+}
+
+async fn header_delays_manual(header: &str) -> anyhow::Result<()> {
+    let mut first = spec();
+    first["_headers"] = format!("{header}: 7\r\n").into();
+    let mut f = Fixture::new(
+        Some(&token()),
+        vec![
+            (200, first),
+            (200, json!({"title":"New","state":"open","_after_ms":6900})),
+        ],
+    )
+    .await?;
+    let id = f.bind().await?;
+    f.progress(&id, "ticket").await?;
+    let reply = send_rpc(
+        &mut f.ws,
+        7,
+        "session.progress.refresh",
+        Some(json!({"session_id":id})),
+    )
+    .await?;
+    assert_eq!(reply["result"]["progress"]["ticket"]["title"], "New");
+    f.finish().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_after_delays_manual_refresh() -> anyhow::Result<()> {
+    header_delays_manual("retry-after").await
+}
+
+#[tokio::test]
+async fn poll_interval_delays_refresh() -> anyhow::Result<()> {
+    header_delays_manual("x-poll-interval").await
+}
+
+#[tokio::test]
+async fn hidden_ticket_skips_timer_then_refreshes_when_shown() -> anyhow::Result<()> {
+    let mut f = Fixture::new(
+        Some(&token()),
+        vec![
+            (200, spec()),
+            (200, json!({"title":"Visible","state":"open"})),
+        ],
+    )
+    .await?;
+    let id = f.bind().await?;
+    f.progress(&id, "ticket").await?;
+    let mut other = f.daemon.connect().await?;
+    initialize_v3(&mut other, 1).await?;
+    let subscribed = send_rpc(
+        &mut other,
+        2,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":id})),
+    )
+    .await?;
+    assert!(subscribed["error"].is_null());
+    drop(other);
+    for ids in [json!([id]), json!([])] {
+        let reply = send_rpc(
+            &mut f.ws,
+            5,
+            "session.progress.shown",
+            Some(json!({"session_ids":ids})),
+        )
+        .await?;
+        assert!(reply["error"].is_null());
+    }
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(
+        f.progress(&id, "ticket").await?["ticket"]["title"],
+        "Roadmap"
+    );
+    let reply = send_rpc(
+        &mut f.ws,
+        6,
+        "session.progress.shown",
+        Some(json!({"session_ids":[id]})),
+    )
+    .await?;
+    assert!(reply["error"].is_null());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if f.progress(&id, "ticket").await?["ticket"]["title"] == "Visible" {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    f.finish().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn subscription_refreshes_after_sixty_seconds() -> anyhow::Result<()> {
+    let mut f = Fixture::new(
+        Some(&token()),
+        vec![
+            (200, spec()),
+            (
+                200,
+                json!({"title":"Timer","state":"closed","_after_ms":59_900}),
+            ),
+        ],
+    )
+    .await?;
+    let id = f.bind().await?;
+    f.progress(&id, "ticket").await?;
+    let reply = send_rpc(
+        &mut f.ws,
+        5,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id":id})),
+    )
+    .await?;
+    assert!(reply["error"].is_null());
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(f.progress(&id, "ticket").await?["ticket"]["title"], "Timer");
     f.finish().await?;
     Ok(())
 }

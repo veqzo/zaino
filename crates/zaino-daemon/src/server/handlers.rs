@@ -80,6 +80,7 @@ pub(crate) struct ServerState {
 
 pub(crate) async fn dispatch_request(
     state: &ServerState,
+    visibility: &crate::session::ticket_cache::Visibility,
     client: &mut Option<zaino_protocol::ClientCapabilities>,
     req: JsonRpcRequest,
     cancellation: CancellationToken,
@@ -182,9 +183,16 @@ pub(crate) async fn dispatch_request(
         METHOD_SESSION_SET_MODE => handle_session_set_mode(state, req.params).await,
         METHOD_SESSION_PERMISSION => handle_session_permission(state, req.params).await,
         METHOD_SESSION_ARCHIVE => handle_session_archive(state, req.params).await,
+        zaino_protocol::METHOD_SESSION_PROGRESS_REFRESH => {
+            session::refresh(state, req.params, cancellation).await
+        }
+        zaino_protocol::METHOD_SESSION_PROGRESS_SHOWN => {
+            session::shown(state, visibility, req.params)
+        }
         METHOD_SESSION_SUBSCRIBE => {
             handle_session_subscribe(
                 state,
+                visibility,
                 req.params,
                 client.as_ref().is_some_and(|c| c.session_progress),
             )

@@ -182,6 +182,7 @@ pub(super) async fn handle_session_archive(
 
 pub(super) async fn handle_session_subscribe(
     state: &ServerState,
+    visibility: &crate::session::ticket_cache::Visibility,
     params: Option<Value>,
     session_progress: bool,
 ) -> Result<Value, JsonRpcError> {
@@ -191,6 +192,10 @@ pub(super) async fn handle_session_subscribe(
         .subscribe(&parsed.session_id, parsed.after_seq)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    visibility.send_modify(|v| {
+        v.subscribed.insert(parsed.session_id);
+    });
+    state.sessions.visibility_changed();
     let mut wire = to_json(&result)?;
     if !session_progress && let Some(events) = wire["events"].as_array_mut() {
         for event in events {
@@ -212,4 +217,29 @@ pub(in crate::server) fn adapt_legacy_event(envelope: &mut Value) {
     {
         event["update"] = serde_json::json!({"sessionUpdate":"plan","entries":entries});
     }
+}
+
+pub(super) async fn refresh(
+    state: &ServerState,
+    params: Option<Value>,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<Value, JsonRpcError> {
+    let params: SessionGetParams = parse_required_params(params)?;
+    let progress = state
+        .sessions
+        .manual_refresh(&params.session_id, stop)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&zaino_protocol::RefreshProgressResult { progress })
+}
+
+pub(super) fn shown(
+    state: &ServerState,
+    visibility: &crate::session::ticket_cache::Visibility,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let params: zaino_protocol::ShownSessionsParams = parse_required_params(params)?;
+    visibility.send_modify(|v| v.sidebar = params.session_ids.into_iter().collect());
+    state.sessions.visibility_changed();
+    Ok(serde_json::json!({}))
 }

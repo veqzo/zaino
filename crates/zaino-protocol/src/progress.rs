@@ -205,3 +205,22 @@ mod tests {
         Ok(())
     }
 }
+
+/// Refresh the bound Ticket and return the current Session Progress.
+pub const METHOD_SESSION_PROGRESS_REFRESH: &str = "session.progress.refresh";
+/// Replace the reporting connection's sidebar Session list.
+pub const METHOD_SESSION_PROGRESS_SHOWN: &str = "session.progress.shown";
+
+/// Sessions currently listed by this Client.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ShownSessionsParams {
+    /// Complete replacement list of Session identifiers.
+    pub session_ids: Vec<String>,
+}
+
+/// Progress after a manual refresh.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RefreshProgressResult {
+    /// Current progress, absent when the Session has no signals.
+    pub progress: Option<SessionProgress>,
+}

@@ -80,6 +80,13 @@ pub(super) fn apply_gh_write(
     if progress.binding.as_ref() == Some(&binding) {
         return false;
     }
+    if progress
+        .binding
+        .as_ref()
+        .is_none_or(|old| old.repo != binding.repo || old.number != binding.number)
+    {
+        progress.github = zaino_protocol::TicketSnapshot::default();
+    }
     progress.binding = Some(binding);
     true
 }

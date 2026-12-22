@@ -9,7 +9,7 @@ pub(crate) mod gh_write;
 pub(crate) mod github;
 mod progress;
 pub(crate) mod store;
-mod ticket_cache;
+pub(crate) mod ticket_cache;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -251,6 +251,7 @@ pub(crate) struct SessionManager {
     next_reservation_seq: AtomicU64,
     endpoint: std::net::SocketAddr,
     sessions: RwLock<BTreeMap<String, Arc<SessionEntry>>>,
+    ticket_requests: Mutex<ticket_cache::Requests>,
     ticket_bindings_changed: tokio::sync::Notify,
     result_ready: Arc<tokio::sync::Notify>,
     next_session_seq: AtomicU64,
@@ -338,6 +339,7 @@ impl SessionManager {
             discovery: discovery::Registry::default(),
             reserved_children: std::sync::Mutex::new(HashMap::new()),
             next_reservation_seq: AtomicU64::new(1),
+            ticket_requests: Mutex::default(),
             ticket_bindings_changed: tokio::sync::Notify::new(),
             result_ready: Arc::default(),
             next_session_seq: AtomicU64::new(max_seq_num + 1),
@@ -1466,23 +1468,27 @@ impl SessionManager {
                         {
                             notice = Some(failure);
                         }
-                        let gh_writes = if matches!(
+                        let mut changed = progress::reduce(&mut guard.dto.progress, &event);
+                        if matches!(
                             update["sessionUpdate"].as_str(),
                             Some("tool_call" | "tool_call_update")
                         ) {
-                            let workspace_repo = manager
+                            let remote = manager
                                 .workspaces
                                 .github_remote(&guard.dto.workspace_id)
                                 .ok()
-                                .flatten()
-                                .map(|remote| remote.repository);
-                            guard.gh_writes.observe(update, workspace_repo.as_deref())
-                        } else {
-                            Vec::new()
-                        };
-                        let mut changed = progress::reduce(&mut guard.dto.progress, &event);
-                        for write in &gh_writes {
-                            changed |= progress::apply_gh_write(&mut guard.dto.progress, write);
+                                .flatten();
+                            let writes = guard
+                                .gh_writes
+                                .observe(update, remote.as_ref().map(|r| r.repository.as_str()));
+                            if !writes.is_empty()
+                                && let Some(remote) = remote
+                            {
+                                manager.ticket_writes(&remote.host, &writes).await;
+                            }
+                            for write in &writes {
+                                changed |= progress::apply_gh_write(&mut guard.dto.progress, write);
+                            }
                         }
                         record_and_emit(&mut guard, &manager.notifications, event);
                         if changed {

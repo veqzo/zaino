@@ -167,6 +167,37 @@ async fn new_session_shows_lineup_refusal_and_keeps_selection(app: &mut TestAppC
 }
 
 #[gpui::test]
+async fn effective_popovers_dismiss_outside_the_view(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client
+        .set_suggestions(zaino_protocol::DirectoriesSuggestResult {
+            directories: vec![zaino_protocol::SuggestedDirectory {
+                path: "/work/zaino".into(),
+                name: "zaino".into(),
+                origin: zaino_protocol::DirectoryOrigin::Recent,
+            }],
+        });
+    f.wait_until("directory suggestions", |f| f.client.suggest_count() > 0);
+    f.click("nav-agent-config");
+    f.click("agent-config-effective");
+    for (trigger, card) in [
+        ("effective-directory", "effective-suggestions"),
+        ("effective-role", "effective-role-popover"),
+    ] {
+        f.click(trigger);
+        f.wait(card);
+        f.view
+            .simulate_click(gpui::point(px(4.), px(4.)), gpui::Modifiers::default());
+        f.view.run_until_parked();
+        assert!(f.view.debug_bounds(card).is_none(), "{card}");
+        f.click(trigger);
+        f.wait(card);
+        f.view.simulate_keystrokes("escape");
+        assert!(f.view.debug_bounds(card).is_none(), "{card}");
+    }
+}
+
+#[gpui::test]
 async fn effective_drawer_shows_context_from_first_usage_update(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.client.record_session_config(

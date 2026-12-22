@@ -1405,6 +1405,7 @@ fn mode_switch_cell(
 ) -> impl IntoElement {
     let mut cell = div()
         .id(id)
+        .debug_selector(|| id.into())
         .w(px(width))
         .h(px(SEGMENT_HEIGHT))
         .flex_shrink_0()

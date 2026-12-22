@@ -267,7 +267,11 @@ impl SessionManager {
         usage: Arc<crate::usage::UsageManager>,
     ) -> Result<Self, std::io::Error> {
         let store = SessionDiskStore::new(paths.data_dir());
-        let loaded = store.load_all()?;
+        let loaded = store.load_all(|id| {
+            harnesses
+                .resolve(id)
+                .and_then(|adapter| adapter.config_harness())
+        })?;
         let mut sessions = BTreeMap::new();
         let mut max_seq_num = 0_u64;
 

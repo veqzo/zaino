@@ -10,7 +10,9 @@ This file is the source of truth for look, layout and motion. Where it differs f
 | `reference/App.dc.html` | exact values, markup, interaction logic | 2 |
 | `screenshots/*.png` | visual target (rendered with a fallback font) | 3 |
 
-`reference/*.dc.html` are design-tool mockups, not runnable web apps. Read them as code: the markup between `<x-dc>` tags holds the styles, `{{name}}` is filled by `renderVals()` in the script at the bottom. All data in them is fake demo data. Do not port the HTML/JS architecture.
+`reference/*.dc.html` are design-tool mockups, not runnable web apps. Read them as code: the markup between `<x-dc>` tags holds the styles, `{{name}}` is filled by `renderVals()` in the script at the bottom. All data in them is fake demo data: the Client shows the real Harnesses, Roles and Lineups in the same look. Do not port the HTML/JS architecture.
+
+This design is binding for every view. A Client part that this file does not describe keeps its function and uses the tokens and components below.
 
 ---
 
@@ -80,7 +82,7 @@ Session status dot: needs permission `accent`, running `success` (+ pulse ring),
 
 ### Type
 
-**Figtree** (400/500/600) for UI, **Geist Mono** (400/500) for code, paths, branches, token counts. Both are OFL: bundle the TTFs in `crates/zaino/assets/fonts/` and register them at startup. Percentages and counters use tabular figures so they do not jitter.
+**Figtree** (400/500/600) for UI, **Geist Mono** (400/500) for code, paths, branches, token counts. Both are OFL: bundle the TTFs and their license texts in `crates/zaino/assets/fonts/` and register them at startup. Use one static TTF for each weight: GPUI renders a variable font at its default weight, which is too thin. A missing font file stops the build. Percentages and counters use tabular figures so they do not jitter.
 
 | Role | Size / weight |
 |---|---|
@@ -116,6 +118,12 @@ Design size 1280×800. Must resize: sidebar and drawer are fixed width, main fle
 └─────────────┴─────────────────────────────────────────────┴────────────────┘
 ```
 
+**Title bar:** the Client draws its own. `bg_window` goes to the top edge of the window, and there is no system title bar. Windows and Linux: minimize, maximize and close buttons at the top right. macOS: the system traffic light buttons stay. The free area at the top drags the window, and a double-click maximizes it.
+
+**Drawer:** a separate panel to the right of main, with its own border and radius 16. It is not inside the main panel.
+
+**UI scale:** a setting with the steps 100 (default), 110, 125 and 150 %. It scales text, spacing and components together, so the proportions stay the same. ⌘/Ctrl with `+` and `-` moves one step, and `0` resets to 100 %. All measurements in this file are for 100 %. Column widths do not grow with the window.
+
 Scrollbars: thin, overlay, thumb `#2c2c31`, no track. (The white scrollbar in some screenshots is a browser artefact.)
 
 ---
@@ -123,7 +131,7 @@ Scrollbars: thin, overlay, thumb `#2c2c31`, no track. (The white scrollbar in so
 ## 4. Components
 
 ### 4.1 Sidebar (padding 12 10 10)
-- **Nav rows** 32px, radius 9: New session (⌘N), Search (⌘K), Agent config (hint "1 drift"), Lineups.
+- **Nav rows** 32px, radius 9: New session (⌘N), Search (⌘K), Agent config (hint "1 drift"), Skill packages (§15.1), Lineups. Each row starts with a 16px icon in the text colour (gap 8). The mockup has no icons here; this file applies.
 - **"WORKSPACES · 2 DAEMONS"** label above a top divider.
 - **Workspace header** 36px: 22px icon tile (radius 7, letter 11/600) · name 13/600 with branch under it (mono 10) · tag ("vps", or session count when collapsed) · 12px chevron. Click toggles.
 - **Sessions** under it: container with left margin 18, 1px `tree_line` left border, padding-left 7. Rows 28px, 12.5px, `#a9a9b0`; 6px status dot, title with ellipsis, right tag ("Allow?", "Reply", "Error", "now"). 8px gap between workspace groups. Phase 2 adds a second line for Session Progress (§16.2).
@@ -141,14 +149,14 @@ Shown when the Claude 5h window ≥ 80% and the active lineup is not "agy only".
 2. Messages: user = right-aligned bubble, max 82%, radius 14, padding 10×15. Agent = plain full-width text.
 3. **Plan card:** title + `2/4`, 5px segmented bar (done `success`, current `accent`, rest track), step list with 7px dots.
 4. **Tool line:** mono 12, `▸ command · 42ms`, expands to output with a 2px left rule.
-5. **Permission card:** title, policy file name, command in an inset box, "Allow once" (primary) and "Deny". After a decision the buttons collapse and the title becomes "Running tests…" → "Allowed · 1 passed" or "Denied · skipped". It sits **above** the diff so it is visible.
+5. **Permission card:** title, policy file name, command in an inset box, "Allow once" (primary) and "Deny". After a decision the buttons collapse and the title becomes "Running tests…" → "Allowed · 1 passed" or "Denied · skipped". The title is always one short line. The full tool result opens with a click, as in the tool line. Raw JSON never shows in the title. It sits **above** the diff so it is visible.
 6. **Diff card:** header with path and `+14 −5`, tinted rows, mono 12/1.8.
 7. **Sub-agent deck** (sessions with sub-agents): 3 stacked cards of 56px; collapsed offsets top 0/12/24 and side inset 0/16/32; fanned top 0/64/128, inset 0. Click toggles.
 8. **Thinking:** "Thinking…" with an opacity wave across the letters.
 
 ### 4.5 Composer dock (max 620, padding 0 20 14)
 - **Context row** above the box, 30px chips: **branch chip** (18px workspace tile, branch icon, branch in mono 11.5) · **Session Progress pill** (§16.3) · spacer · **diff pill** `+40 −5` (opens the drawer on Diff).
-- **Box:** multiline input, placeholder "Ask the agent or reference @files…", model button (popover opens upward), role button (opens drawer), round 30px send. Enter sends, Shift+Enter inserts a newline.
+- **Box:** multiline input, placeholder "Ask the agent or reference @files…", model button and mode button (popovers open upward), role button (opens drawer), round 30px send. The three buttons use the quiet style of the mockup's model and role buttons. Enter sends, Shift+Enter inserts a newline.
 
 ### 4.6 New session (column 680, vertically centred, gap 14)
 1. Title "New session".
@@ -161,9 +169,9 @@ Role defaults come from the active lineup; a manual model choice resets when rol
 
 ### 4.7 Lineups (column max 900, gap 12)
 1. Title left; segmented lineup switch right (3 cells of 156×30, sliding highlight).
-2. **Card, 274px high, split:**
-   - Left: description, then 4 role rows (52px): harness icon tile · role · harness · model (mono). Click highlights that role in the orb.
-   - Right (310px): **dot orb** + legend with harness share (each role = 25%).
+2. **Card, 274px high, split.** It grows when a Lineup has more than 4 Roles:
+   - Left: description, then one role row (52px) for each Role of the Lineup: harness icon tile · role · harness · model (mono). Click highlights that role in the orb.
+   - Right (310px): **dot orb** + legend with harness share (each role has an equal share).
 3. "USAGE LIMITS" table: columns Harness (170px, with account under the name) · 5-hour window · Weekly window. Each window = 24 ticks of 12px + percentage. Unknown = empty ticks and "—".
 
 Lineups:
@@ -181,10 +189,10 @@ Split view. Left 250px: file rows 34px (mono name, drift dot, token count). Righ
 ### 4.9 Settings
 Column 600. Daemon card (local, vps with Reconnect → "connecting…" → "connected"). Danger card for the worktree with "Delete…". Session Progress card: §16.5.
 
-There is no zoom (§9.4). A font size setting may come later.
+The UI scale setting (§3) is on this page (§15.4).
 
 ### 4.10 Drawer (272px fixed, ⌘B)
-**Effective config:** big token number, stacked category bar, one 40px row per item with a 28×16 switch. **Diff:** file list, see §10.2.
+**Effective config:** big token number, stacked category bar, one 40px row per item with its ≈ tokens on the right (mono 11, tabular). There are no switches, because a running Session cannot change its config. The mockup differs; this file applies. On a page (§9.3), the drawer shows the last active Session of the current Workspace. Without a Session, the "Panel" button is disabled. **Diff:** file list, see §10.2.
 
 ### 4.11 Command palette (⌘K)
 540px, 110px from the top, scrim black 70%. Input row, then up to 7 results (36px) of actions and sessions with a category on the right. Type to filter, ↑↓ to move, Enter to run, Esc to close (the mockup only has mouse selection).
@@ -279,7 +287,7 @@ BAYER = [0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5]
 **D. Dot orb** — 380 points on a Fibonacci sphere, radius 108 in a 310×274 box, centre (155, 128).
 ```
 y = 1 - 2*(i+.5)/380;  r = sqrt(1 - y*y);  base = (i * 2.39996) mod 2π
-role  = floor(base / 2π * 4)          -> one quarter per role
+role  = floor(base / 2π * n)          -> n = number of Roles, one equal slice per Role
 th    = base + angle;  z = sin(th) * r
 skip if z < -0.25
 screen = (155 + cos(th)*r*108, 128 - y*108)
@@ -287,7 +295,7 @@ dot radius = 0.9 + max(0,z)*1.9
 alpha = (z > .45 ? 1 : .4) * (a role is selected and role != it ? .14 : 1)
 colour = harness colour of that role
 ```
-Lineup switch: **colour sweep** top to bottom over 700ms (`(1-y)/2 < sweep` uses the new lineup, else the previous one).
+Lineup switch: **colour sweep** top to bottom over 700ms (`(1-y)/2 < sweep` uses the new lineup, else the previous one). A Lineup with one Harness gives an orb in one colour. The rotation stops when the page or window is hidden and under Reduce motion.
 
 **E. Count-up** — token totals ease toward the target by 20% per frame (snap within 6). Usage table ticks and numbers fill from 0 over 600ms each time Lineups opens.
 
@@ -381,6 +389,7 @@ crates/zaino/
 ```
 
 ## 8. Done means
+- Each UI ticket includes a Client screenshot at 1280×800 with the mockup's demo data, next to the reference image. The user approves the look of each view. GPUI's headless renderer makes the screenshots on Linux with a software Vulkan driver. Check the title bar and the feel of the motion in a real window.
 - Every view matches its screenshot (`01`–`12` and §13) at 1280×800 and still works at 1024×700 and maximised.
 - Every interaction in section 4 works with mouse and keyboard.
 - Every row of 5.2–5.4 is implemented, interruptible, and off under Reduce motion.
@@ -426,7 +435,7 @@ Closing the active tab selects its left neighbour. Closing a **diff** tab return
 Lineups, Agent config and Settings fill the main area under the tab bar. The tab strip stays visible, **no tab is active**, and the underline fades out (opacity 120ms). Clicking any tab returns to it. The sidebar nav item (or Settings row) shows the selected state.
 
 ### 9.4 Window
-Right panel is a fixed 272px, not resizable. There is no zoom.
+Right panel is a fixed 272px, not resizable. The UI scale (§3) is the only zoom.
 
 ## 10. Diff tab
 
@@ -678,6 +687,7 @@ Column 600, cards as in §4.9, in this order:
 | Sync | git remote URL, branch, Store path `~/.zaino` with **Open in editor**, last sync time | Daemon local settings |
 | Directories | roots for the repository search of §14.3; rows with remove `×`, **Add root** | Daemon local settings |
 | Editor | preset VS Code / Cursor / Zed / Custom, local template (§10.6) | Client settings for each device |
+| Appearance | UI scale: 100, 110, 125 or 150 % (§3) | Client settings for each device |
 | Motion | "Reduce motion" switch (§5.1) | Client settings for each device |
 
 Daemon local settings are never synced. `zaino-daemon init --machine <name> --remote <url>` sets the same values without a Client. The Machine Role is CLI-only: `init --role <name>` sets it, and the Client settings have no Role field.

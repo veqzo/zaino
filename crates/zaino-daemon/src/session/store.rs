@@ -123,7 +123,9 @@ impl SessionDiskStore {
             };
 
             // Old logs can contain only raw ACP updates. Replay them without emitting new events.
-            meta.dto.progress = None;
+            if let Some(progress) = &mut meta.dto.progress {
+                progress.step = None;
+            }
             let harness = harness_for(&meta.dto.harness);
             for envelope in &events {
                 let mut event = envelope.event.clone();

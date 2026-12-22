@@ -9,7 +9,10 @@ mod jsonrpc;
 mod lineup;
 mod methods;
 mod progress;
-pub use progress::{SessionProgress, SessionStep, StepEntry, StepStatus, main_plan_entries};
+pub use progress::{
+    BindingSource, SessionProgress, SessionStep, StepEntry, StepStatus, TicketBinding,
+    main_plan_entries,
+};
 mod rtk;
 mod text;
 mod usage;

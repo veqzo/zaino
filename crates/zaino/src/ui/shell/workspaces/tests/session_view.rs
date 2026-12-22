@@ -1558,6 +1558,7 @@ fn progress_step(
                 })
                 .collect(),
         }),
+        ..zaino_protocol::SessionProgress::default()
     }
 }
 
@@ -1649,6 +1650,7 @@ async fn composer_pill_renders_one_bar_for_long_plan(app: &mut TestAppContext) {
                 .map(|(text, status)| zaino_protocol::StepEntry { text, status })
                 .collect(),
         }),
+        ..zaino_protocol::SessionProgress::default()
     };
     fixture.emit(1, SessionEventKind::ProgressChanged { progress });
     fixture.wait("session-progress-bar");

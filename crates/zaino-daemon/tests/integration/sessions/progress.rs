@@ -1,6 +1,123 @@
 use super::*;
 
 #[tokio::test]
+async fn ticket_binding_from_start_signals_survives_restart() -> anyhow::Result<()> {
+    for (branch, github, prompt, expected) in [
+        (
+            "fix/213-x",
+            true,
+            "work on #42",
+            Some(("acme/project", 213, "branch")),
+        ),
+        (
+            "main",
+            true,
+            "work on #42 then #73",
+            Some(("acme/project", 42, "first_prompt")),
+        ),
+        (
+            "main",
+            false,
+            "see other/repo#17",
+            Some(("other/repo", 17, "first_prompt")),
+        ),
+        (
+            "main",
+            false,
+            "see https://github.com/x/y/issues/3",
+            Some(("x/y", 3, "first_prompt")),
+        ),
+        ("main", false, "work on #42", None),
+        ("main", true, "no reference", None),
+    ] {
+        let daemon = SessionTestHarness::start().await?;
+        register_fake_harness(&daemon.handle, "echo", None, vec![]);
+        let repo = daemon.tmp.path().join("repo");
+        init_git_repo(&repo)?;
+        if github {
+            assert!(
+                Command::new("git")
+                    .current_dir(&repo)
+                    .args([
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://github.com/acme/project.git"
+                    ])
+                    .status()?
+                    .success()
+            );
+        }
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])
+                .status()?
+                .success()
+        );
+        let mut ws = daemon.connect().await?;
+        initialize_v3(&mut ws, 1).await?;
+        let added = send_rpc(&mut ws, 2, METHOD_WORKSPACE_ADD, Some(json!({"path":repo}))).await?;
+        let created = send_rpc(
+            &mut ws,
+            3,
+            METHOD_SESSION_CREATE,
+            Some(json!({"workspace_id":added["result"]["workspace"]["id"],"harness":"fake"})),
+        )
+        .await?;
+        let session = &created["result"]["session"];
+        let id = session["id"].as_str().context("missing Session")?;
+        let binding = expected
+            .map(|(repo, number, source)| json!({ "repo":repo,"number":number,"source":source }));
+        assert_eq!(
+            session["progress"].get("binding"),
+            binding.as_ref().filter(|_| branch != "main")
+        );
+        let mut watch = daemon.connect().await?;
+        initialize_v3(&mut watch, 1).await?;
+        for text in [prompt, "switch to other/repo#99"] {
+            let result = send_rpc(
+                &mut ws,
+                4,
+                METHOD_SESSION_PROMPT,
+                Some(json!({"session_id":id,"text":text})),
+            )
+            .await?;
+            assert!(result["error"].is_null(), "{result}");
+            let (_, events) = wait_for_event(&mut watch, |e| e["event"]["state"] == "idle").await?;
+            if text == prompt && branch == "main" && binding.is_some() {
+                let updates = changes(&events);
+                assert_eq!(updates.len(), 1);
+                assert_eq!(
+                    updates[0]["event"]["progress"].get("binding"),
+                    binding.as_ref()
+                );
+            } else {
+                assert_eq!(changes(&events), [] as [&Value; 0]);
+            }
+        }
+        drop(watch);
+        drop(ws);
+        let restarted = daemon.restart().await?;
+        let mut ws = restarted.connect().await?;
+        initialize_v3(&mut ws, 1).await?;
+        let result = send_rpc(
+            &mut ws,
+            2,
+            METHOD_SESSION_GET,
+            Some(json!({"session_id":id})),
+        )
+        .await?;
+        assert_eq!(
+            result["result"]["session"]["progress"].get("binding"),
+            binding.as_ref()
+        );
+        restarted.handle.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn initialize_advertises_plan() -> anyhow::Result<()> {
     let (daemon, _, session) = start_switch_session("require_plan").await?;
     assert!(session.get("progress").is_none());
@@ -89,7 +206,7 @@ async fn main_plan_changes_live_and_replays_once_in_order() -> anyhow::Result<()
     let (_, live) = wait_for_event(&mut watch, |e| e["event"]["kind"] == "turn_completed").await?;
     let events = changes(&live);
     assert_eq!(events.len(), 3);
-    let progress = json!({"step":{"position":2,"count":3,"text":"Build","entries":[
+    let progress = json!({"pinned":false,"step":{"position":2,"count":3,"text":"Build","entries":[
         {"text":"Read","status":"done"},{"text":"Build","status":"current"},{"text":"Test","status":"rest"}
     ]}});
     assert_eq!(events[0]["event"]["progress"], progress);
@@ -208,7 +325,7 @@ fn claude_plan_update() -> Value {
 }
 
 fn agy_progress() -> Value {
-    json!({"step":{"position":2,"count":3,"text":"Two","entries":[
+    json!({"pinned":false,"step":{"position":2,"count":3,"text":"Two","entries":[
         {"text":"One","status":"done"},{"text":"Two","status":"current"},{"text":"Three","status":"rest"}
     ]}})
 }

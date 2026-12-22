@@ -1290,8 +1290,13 @@ impl Render for ZainoShell {
             view.set_editor(editor.clone());
         });
 
-        self.lineups
-            .set_page_visible(self.state.route == NavRoute::Lineups, cx);
+        let lineups_visible = self.state.route == NavRoute::Lineups;
+        self.lineups.set_page_visible(lineups_visible, cx);
+        self.usage.set_page_visible(
+            lineups_visible,
+            cx.background_executor().now(),
+            cx.reduce_motion(),
+        );
         let (new_session, workspace_rows) = self.render_workspace_rows(window, cx, now);
         let usage_sidebar = self.render_usage_sidebar(window, cx, now);
         let sidebar = render_sidebar(

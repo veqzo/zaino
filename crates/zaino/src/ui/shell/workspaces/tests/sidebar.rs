@@ -293,7 +293,7 @@ fn usage_fixture(five_hour: f64, week: f64) -> UsageGetResult {
     .collect();
     UsageGetResult {
         harnesses: BTreeMap::from([(
-            HarnessKind::Claude.as_str().into(),
+            HarnessKind::DEFAULT.as_str().into(),
             UsageSnapshot {
                 status: UsageStatus::Available,
                 observed_at_epoch_ms: Some(1_893_553_445_000),
@@ -408,8 +408,10 @@ async fn usage_bar_moves_to_new_value_in_320ms_and_honors_reduce_motion(app: &mu
     let mut fixture = Fixture::with_usage(app, Some(usage_fixture(40.0, 90.0)))
         .await
         .unwrap();
-    let bar: &'static str = "usage-sidebar-bar-claude";
-    fixture.wait("usage-sidebar-claude-40%");
+    let harness = HarnessKind::DEFAULT.as_str();
+    let bar: &'static str = format!("usage-sidebar-bar-{harness}").leak();
+    let start_row: &'static str = format!("usage-sidebar-{harness}-40%").leak();
+    fixture.wait(start_row);
     fixture.advance(320);
     let start = fixture.wait(bar).size.width;
     assert!(start > gpui::px(0.0), "{start:?}");

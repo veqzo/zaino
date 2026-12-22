@@ -124,7 +124,12 @@ fn capture_client_views() -> anyhow::Result<()> {
         }
         app.run_until_parked();
         app.advance_clock(Duration::from_millis(220));
-        window.update(&mut app, |_, window, cx| {
+        window.update(&mut app, |shell, window, cx| {
+            if shell.state.route == NavRoute::Lineups {
+                shell.ui_toast = None;
+                shell.usage.clear_suggestion_for_screenshot();
+                shell.lineups.settle_highlight_for_screenshot();
+            }
             window.refresh();
             cx.notify();
         })?;
@@ -235,13 +240,27 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("07-lineups", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Lineups, w, cx);
         s.lineups.freeze_orb(0.6, None, cx);
+        s.usage.freeze_fill_for_screenshot(Some(1.0));
+    })?;
+    shot("07-lineups-fill", &|s, _, cx| {
+        s.usage.freeze_fill_for_screenshot(Some(0.5));
+        s.lineups.freeze_orb(0.6, None, cx);
+    })?;
+    shot("07-lineups-many-roles", &|s, _, cx| {
+        s.update_lineups(Some("extended".into()), cx);
+        s.usage.freeze_fill_for_screenshot(Some(1.0));
+        s.lineups.freeze_orb(0.6, None, cx);
     })?;
     for (name, angle) in [
         ("07-lineups-orb-t0", 0.0),
         ("07-lineups-orb-t1", 2.1),
         ("07-lineups-orb-t2", 4.2),
     ] {
-        shot(name, &|s, _, cx| s.lineups.freeze_orb(angle, None, cx))?;
+        shot(name, &|s, _, cx| {
+            s.update_lineups(Some(demo::FIRST_LINEUP.into()), cx);
+            s.usage.freeze_fill_for_screenshot(Some(1.0));
+            s.lineups.freeze_orb(angle, None, cx);
+        })?;
     }
     shot("07-lineups-orb-highlight", &|s, _, cx| {
         s.lineups.toggle_role("explorer");

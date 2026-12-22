@@ -9,6 +9,7 @@ use zaino_protocol::{
 };
 
 pub(super) const FILE: &str = "crates/zaino-ui/src/tab_bar.rs";
+pub(super) const FIRST_LINEUP: &str = "claude";
 
 pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<String> {
     use HarnessKind::{Agy, Claude};
@@ -192,25 +193,57 @@ fn lineups(client: &MockDaemonClient) {
             "claude",
             "Claude orchestrates",
             "Claude plans and implements, agy explores and reviews.",
+            &["planner", "implementer", "explorer", "reviewer"][..],
         ),
-        ("agy", "agy only", "Use agy for every Role."),
+        (
+            "agy",
+            "agy only",
+            "Every Role runs on agy while Claude is near its limit.",
+            &["planner", "implementer", "explorer", "reviewer"][..],
+        ),
+        (
+            "extended",
+            "Extended roles",
+            "Six Roles show how the card grows with a longer Lineup.",
+            &[
+                "planner",
+                "implementer",
+                "explorer",
+                "reviewer",
+                "tester",
+                "writer",
+            ][..],
+        ),
     ]
-    .map(|(id, name, description)| LineupDto {
+    .map(|(id, name, description, roles)| LineupDto {
         id: id.into(),
         name: name.into(),
         description: description.into(),
         thresholds: std::collections::BTreeMap::new(),
-        fallback: None,
-        roles: ["planner", "implementer", "explorer", "reviewer"]
-            .into_iter()
+        fallback: (id == "claude").then(|| "agy".into()),
+        roles: roles
+            .iter()
             .map(|role| {
-                let (harness, model) = match (id, role) {
-                    ("claude", "planner") => (HarnessKind::Claude, "Opus 4.1"),
-                    ("claude", "implementer") => (HarnessKind::Claude, "Sonnet 4.5"),
-                    _ => (HarnessKind::Agy, "agy-pro-2"),
+                let claude_role = (id == "claude" && matches!(*role, "planner" | "implementer"))
+                    || (id == "extended" && matches!(*role, "planner" | "reviewer"));
+                let harness = if claude_role {
+                    HarnessKind::Claude
+                } else {
+                    HarnessKind::Agy
+                };
+                let model = if *role == "planner" && id != "agy" {
+                    "Opus 4.1"
+                } else if (*role == "implementer" && id == "claude")
+                    || (*role == "reviewer" && id == "extended")
+                {
+                    "Sonnet 4.5"
+                } else if *role == "reviewer" || (id == "agy" && *role == "planner") {
+                    "agy-pro-2"
+                } else {
+                    "agy-fast-2"
                 };
                 (
-                    role.into(),
+                    (*role).into(),
                     LineupAssignmentDto {
                         harness: harness.as_str().into(),
                         model: Some(model.into()),
@@ -234,16 +267,20 @@ fn lineups(client: &MockDaemonClient) {
                 HarnessKind::Claude.as_str().into(),
                 UsageSnapshot {
                     status: UsageStatus::Available,
+                    default_thresholds: [("5h".into(), 80)].into(),
                     account: Some("personal-pro".into()),
-                    windows: [("5h", 18_000, 86.), ("7d", 604_800, 41.)]
-                        .map(|(id, seconds, used)| UsageWindowDto {
-                            id: id.into(),
-                            label: id.into(),
-                            duration_seconds: Some(seconds),
-                            used_percent: Some(used),
-                            resets_at_epoch_seconds: None,
-                        })
-                        .into(),
+                    windows: [
+                        ("5h", "5-hour", 18_000, 86.),
+                        ("7d", "Weekly", 604_800, 41.),
+                    ]
+                    .map(|(id, label, seconds, used)| UsageWindowDto {
+                        id: id.into(),
+                        label: label.into(),
+                        duration_seconds: Some(seconds),
+                        used_percent: Some(used),
+                        resets_at_epoch_seconds: None,
+                    })
+                    .into(),
                     ..Default::default()
                 },
             ),

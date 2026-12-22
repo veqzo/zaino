@@ -184,6 +184,8 @@ pub mod colors {
     pub const HARNESS_CODEX: ColorToken = ColorToken::opaque(0x5f_e0_a8);
     /// Gemini CLI identity colour (`#6fb0ff`).
     pub const HARNESS_GEMINI: ColorToken = ColorToken::opaque(0x6f_b0_ff);
+    /// Lighter identity bar colour in the usage table (`#b69cff`).
+    pub const USAGE_BAR_LIGHT: ColorToken = ColorToken::opaque(0xb6_9c_ff);
     /// Context category: skill (`#8b7cff`).
     pub const CATEGORY_SKILL: ColorToken = ColorToken::opaque(0x8b_7c_ff);
     /// Context category: MCP (`#5fe0a8`).

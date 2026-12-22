@@ -4,15 +4,13 @@ use std::time::Instant;
 
 use gpui::{
     Bounds, Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Window, canvas, div, fill, point, px, rems, size,
+    Styled as _, Subscription, Window, canvas, div, fill, point, px, size,
 };
 
 use crate::motion::orb::{
-    BOX_HEIGHT, RADIANS_PER_SECOND, SWEEP_DURATION, orb_points, sweep_uses_new,
+    BOX_HEIGHT, BOX_WIDTH, RADIANS_PER_SECOND, SWEEP_DURATION, orb_points, sweep_uses_new,
 };
-use crate::theme::colors;
-
-const DEFAULT_REM: f32 = 16.0;
+use crate::theme::{colors, unit};
 
 /// Role id and its current Harness colour.
 #[derive(Debug, Clone, PartialEq)]
@@ -127,7 +125,7 @@ impl Render for Orb {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_observers(window, cx);
         if self.roles.is_empty() {
-            return div().w_full().h(rems(BOX_HEIGHT / DEFAULT_REM));
+            return div().w(unit(BOX_WIDTH)).h(unit(BOX_HEIGHT));
         }
         let now = Instant::now();
         let motion = self.page_visible
@@ -198,7 +196,7 @@ impl Render for Orb {
                 (dot, color.opacity(dot.alpha))
             })
             .collect();
-        let scale = f32::from(window.rem_size()) / DEFAULT_REM;
+        let scale = f32::from(unit(1.0).to_pixels(window.rem_size()));
         let canvas = canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
@@ -213,8 +211,8 @@ impl Render for Orb {
         .size_full();
         div()
             .debug_selector(|| "lineup-orb".into())
-            .w_full()
-            .h(rems(BOX_HEIGHT / DEFAULT_REM))
+            .w(unit(BOX_WIDTH))
+            .h(unit(BOX_HEIGHT))
             .child(canvas)
     }
 }

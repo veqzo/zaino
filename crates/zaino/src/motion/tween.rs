@@ -42,7 +42,7 @@ impl Tween {
 
     /// Returns `true` while the tween is still animating at `now`.
     pub fn active_at(&self, now: Instant) -> bool {
-        if self.reduce_motion || self.dur.is_zero() {
+        if self.reduce_motion || self.dur.is_zero() || (self.to - self.from).abs() <= f32::EPSILON {
             return false;
         }
         now.saturating_duration_since(self.start) < self.dur
@@ -53,6 +53,9 @@ impl Tween {
     /// Turning it on jumps this tween to its target and stops it from requesting frames.
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         self.reduce_motion = reduce_motion;
+        if reduce_motion {
+            self.from = self.to;
+        }
     }
 
     /// Returns `true` when `target` is already this tween's target.
@@ -155,6 +158,19 @@ mod tests {
 
         assert!(tween.active_at(t0));
         tween.set_reduce_motion(true);
+
+        assert!(!tween.active_at(t0));
+        assert!((tween.value_at(t0) - 272.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn disabling_reduce_motion_after_the_jump_stays_settled() {
+        let t0 = Instant::now();
+        let dur = Duration::from_millis(220);
+        let mut tween = Tween::settled(0.0, dur, false);
+        tween.retarget_at(272.0, t0);
+        tween.set_reduce_motion(true);
+        tween.set_reduce_motion(false);
 
         assert!(!tween.active_at(t0));
         assert!((tween.value_at(t0) - 272.0).abs() < 1e-4);

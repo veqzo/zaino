@@ -166,6 +166,7 @@ impl ZainoShell {
                     Ok(Ok(_)) => {
                         sessions.timelines.remove(&id);
                         sessions.drafts.remove(&id);
+                        shell.sidebar_rows.remove(&id);
                         shell.workspace_shell.model.remove_archived_session(&id);
                         shell.save_workspace_tabs();
                         shell.watch_selected_session(cx);

@@ -496,7 +496,7 @@ async fn effective_drawer_uses_remote_session_with_same_local_id(app: &mut TestA
     }
     let init = local.initialize().await.unwrap();
     let other = remote.initialize().await.unwrap();
-    let (_, view) = app.add_window_view(|_, cx| {
+    let (root_shell, view) = app.add_window_view(|_, cx| {
         let fonts = FontFamilies {
             ui: ".SystemUIFont".into(),
             mono: ".SystemUIFont".into(),
@@ -524,6 +524,7 @@ async fn effective_drawer_uses_remote_session_with_same_local_id(app: &mut TestA
     let mut fixture = Fixture {
         runtime,
         client: remote,
+        root_shell,
         view,
         session_id,
     };
@@ -536,6 +537,7 @@ async fn effective_drawer_uses_remote_session_with_same_local_id(app: &mut TestA
 struct Fixture<'a> {
     runtime: Arc<tokio::runtime::Runtime>,
     client: Arc<MockDaemonClient>,
+    root_shell: gpui::Entity<ZainoShell>,
     view: &'a mut VisualTestContext,
     session_id: String,
 }
@@ -550,7 +552,7 @@ impl<'a> Fixture<'a> {
         let (client, session_id) = seeded_session().await?;
         let mut init = client.initialize().await?;
         init.container = container;
-        let (_, view) = app.add_window_view(|_, cx| {
+        let (root_shell, view) = app.add_window_view(|_, cx| {
             let fonts = FontFamilies {
                 ui: ".SystemUIFont".into(),
                 mono: ".SystemUIFont".into(),
@@ -560,6 +562,7 @@ impl<'a> Fixture<'a> {
         Ok(Self {
             runtime,
             client,
+            root_shell,
             view,
             session_id,
         })
@@ -1424,7 +1427,7 @@ async fn session_view_and_permission_card_show_notice_when_policy_rules_unenforc
     let (client, session_id) = seeded_session().await.unwrap();
     client.set_session_policy_rules_unenforced(&session_id, true);
     let init = client.initialize().await.unwrap();
-    let (_, view) = app.add_window_view(|_, cx| {
+    let (root_shell, view) = app.add_window_view(|_, cx| {
         let fonts = FontFamilies {
             ui: ".SystemUIFont".into(),
             mono: ".SystemUIFont".into(),
@@ -1434,6 +1437,7 @@ async fn session_view_and_permission_card_show_notice_when_policy_rules_unenforc
     let mut fixture = Fixture {
         runtime,
         client,
+        root_shell,
         view,
         session_id,
     };
@@ -1682,6 +1686,53 @@ async fn composer_pill_shows_no_plan_session_state_from_mock_data(app: &mut Test
             .debug_bounds("session-progress-step-Idle")
             .is_none()
     );
+}
+
+#[gpui::test]
+async fn sidebar_row_shows_progress_line_and_setting_off_shrinks_rows_and_keeps_pill(
+    app: &mut TestAppContext,
+) {
+    use zaino_protocol::StepStatus;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let row_selector: &'static str = format!("session-{}", fixture.session_id).leak();
+    let line_selector: &'static str = format!("session-row-progress-{}", fixture.session_id).leak();
+    let initial = fixture.wait(row_selector);
+    assert_eq!(initial.size.height, px(40.0));
+    fixture.wait(line_selector);
+    fixture.wait(format!("session-row-step-{}-Idle", fixture.session_id).leak());
+
+    fixture.emit(
+        1,
+        SessionEventKind::ProgressChanged {
+            progress: progress_step(
+                3,
+                &[
+                    ("Read spec", StepStatus::Done),
+                    ("Write tests", StepStatus::Done),
+                    ("Add a GPUI test", StepStatus::Current),
+                    ("Commit", StepStatus::Rest),
+                ],
+            ),
+        },
+    );
+    fixture.wait(format!("session-row-step-{}-Add a GPUI test", fixture.session_id).leak());
+    fixture.wait(format!("session-row-position-{}-3/4", fixture.session_id).leak());
+
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.root_shell.update(fixture.view, |shell, cx| {
+        shell.settings_page.update(cx, |page, cx| {
+            page.set_show_session_progress_in_sidebar(false, cx);
+        });
+    });
+    fixture.view.run_until_parked();
+    let single = fixture.wait(row_selector);
+    assert_eq!(single.size.height, px(28.0));
+    assert!(fixture.view.debug_bounds(line_selector).is_none());
+
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+    fixture.wait("session-progress-step-Add a GPUI test");
 }
 
 #[gpui::test]

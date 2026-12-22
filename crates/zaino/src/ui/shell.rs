@@ -54,6 +54,7 @@ pub struct ZainoShell {
     selected_remote: Option<gpui::Entity<Self>>,
     state: ShellState,
     workspace_shell: workspaces::WorkspaceShell,
+    sidebar_rows: std::collections::BTreeMap<String, crate::model::progress::SidebarRowMotion>,
     lineups: lineups::Lineups,
     usage: usage::UsageView,
     connection: ConnectionState,
@@ -151,6 +152,7 @@ impl ZainoShell {
                 ..ShellState::default()
             },
             workspace_shell: workspaces::WorkspaceShell::default(),
+            sidebar_rows: std::collections::BTreeMap::new(),
             lineups: lineups::Lineups::default(),
             usage: usage::UsageView::default(),
             connection: ConnectionState::Connecting,
@@ -199,6 +201,7 @@ impl ZainoShell {
                 SettingsEvent::Toast { text, is_error } => {
                     shell.show_toast(text.clone(), *is_error, cx);
                 }
+                SettingsEvent::ClientSettingsChanged => cx.notify(),
             },
         );
         shell.settings_subscription = Some(subscription);
@@ -1068,7 +1071,7 @@ impl Render for ZainoShell {
             view.set_editor(editor.clone());
         });
 
-        let (new_session, workspace_rows) = self.render_workspace_rows(cx);
+        let (new_session, workspace_rows) = self.render_workspace_rows(window, cx, now);
         let usage_sidebar = self.render_usage_sidebar(window, cx, now);
         let sidebar = render_sidebar(
             &self.state,

@@ -87,6 +87,8 @@ pub(crate) enum SettingsEvent {
         /// Whether the toast reports an error.
         is_error: bool,
     },
+    /// Per-device Client settings changed; the shell re-reads them on render.
+    ClientSettingsChanged,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsPage {}
@@ -230,6 +232,22 @@ impl SettingsPage {
     /// Returns the Reduce motion preference loaded from local Client settings.
     pub const fn reduce_motion(&self) -> bool {
         self.model.reduce_motion()
+    }
+
+    /// Returns whether sidebar Session rows show the Session Progress line.
+    pub const fn show_session_progress_in_sidebar(&self) -> bool {
+        self.model.show_session_progress_in_sidebar()
+    }
+
+    /// Applies the sidebar Session Progress setting and notifies the shell.
+    pub(crate) fn set_show_session_progress_in_sidebar(
+        &mut self,
+        show: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_show_session_progress_in_sidebar(show);
+        cx.emit(SettingsEvent::ClientSettingsChanged);
+        cx.notify();
     }
 
     pub(crate) fn editor(&self) -> editor::Editor {
@@ -384,6 +402,7 @@ impl SettingsPage {
                             cx.emit(SettingsEvent::Destinations(settings.daemons.clone()));
                         }
                         page.model.set_client_settings(settings);
+                        cx.emit(SettingsEvent::ClientSettingsChanged);
                     }
                     Err(error) => {
                         tracing::warn!(error, "failed to load Client settings");
@@ -407,10 +426,14 @@ impl SettingsPage {
         let Some(local) = &self.local else {
             return false;
         };
+        let before = local.read(cx).model.show_session_progress_in_sidebar();
         local.update(cx, |page, cx| {
             page.model
                 .set_client_settings(self.model.client_settings().clone());
             save(page, cx);
+            if page.model.show_session_progress_in_sidebar() != before {
+                cx.emit(SettingsEvent::ClientSettingsChanged);
+            }
             cx.notify();
         });
         true
@@ -515,6 +538,12 @@ impl SettingsPage {
         cx.set_reduce_motion(reduce);
         self.persist_client_settings(cx);
         cx.notify();
+    }
+
+    fn toggle_show_session_progress_in_sidebar(&mut self, cx: &mut Context<Self>) {
+        let show = !self.model.show_session_progress_in_sidebar();
+        self.set_show_session_progress_in_sidebar(show, cx);
+        self.persist_client_settings(cx);
     }
 
     fn add_root(&mut self, cx: &mut Context<Self>) {
@@ -965,6 +994,47 @@ mod tests {
             ClientSettings::load_from_path(&path).unwrap().editor_preset,
             EditorPreset::Zed
         );
+    }
+
+    #[gpui::test]
+    fn sidebar_progress_switch_persists_with_other_client_settings(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        let page =
+            app.update(|cx| cx.new(|cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx)));
+        let wait = |app: &mut TestAppContext, ready: &dyn Fn(&mut TestAppContext) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready(app) {
+                assert!(Instant::now() < deadline);
+                rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+                app.run_until_parked();
+            }
+        };
+        wait(app, &|app| {
+            app.update(|cx| page.read(cx).client_settings_writable)
+        });
+        app.update(|cx| assert!(page.read(cx).show_session_progress_in_sidebar()));
+        app.update(|cx| {
+            page.update(cx, SettingsPage::toggle_show_session_progress_in_sidebar);
+        });
+        wait(app, &|_| {
+            ClientSettings::load_from_path(&path).is_ok_and(|settings| {
+                !settings.show_session_progress_in_sidebar && !settings.reduce_motion
+            })
+        });
+        app.update(|cx| {
+            page.update(cx, SettingsPage::toggle_show_session_progress_in_sidebar);
+        });
+        wait(app, &|_| {
+            ClientSettings::load_from_path(&path)
+                .is_ok_and(|settings| settings.show_session_progress_in_sidebar)
+        });
     }
 
     #[gpui::test]

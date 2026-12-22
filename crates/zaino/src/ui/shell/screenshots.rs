@@ -120,7 +120,17 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("07-lineups-orb-sweep", &|s, _, cx| {
         s.lineups.toggle_role("explorer");
         s.lineups.freeze_orb(1.2, Some(0.5), cx);
-        s.update_lineups(Some("agy".into()), cx);
+        let target = s.lineups.first_status().and_then(|status| {
+            let active = status.active_id.as_deref()?;
+            status
+                .lineups
+                .iter()
+                .find(|lineup| lineup.id != active)
+                .map(|lineup| lineup.id.clone())
+        });
+        if let Some(target) = target {
+            s.update_lineups(Some(target), cx);
+        }
     })?;
     shot("08-agent-config", &|s, _, cx| {
         s.open_store_file("skills/auth-oauth-pkce/SKILL.md", cx);

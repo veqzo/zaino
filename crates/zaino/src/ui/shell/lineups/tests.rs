@@ -8,6 +8,9 @@ use super::*;
 use crate::assets::FontFamilies;
 use crate::daemon_client::MockDaemonClient;
 
+const PRIMARY: HarnessKind = HarnessKind::ALL[0];
+const ALTERNATE: HarnessKind = HarnessKind::ALL[1];
+
 fn role_lineup(id: &str, name: &str, assignments: [&str; 4]) -> LineupDto {
     LineupDto {
         id: id.into(),
@@ -40,20 +43,20 @@ fn orb_fixture() -> LineupListResult {
                 "one",
                 "One",
                 [
-                    HarnessKind::Claude.as_str(),
-                    HarnessKind::Claude.as_str(),
-                    HarnessKind::Agy.as_str(),
-                    HarnessKind::Agy.as_str(),
+                    PRIMARY.as_str(),
+                    PRIMARY.as_str(),
+                    ALTERNATE.as_str(),
+                    ALTERNATE.as_str(),
                 ],
             ),
             role_lineup(
                 "two",
                 "Two",
                 [
-                    HarnessKind::Agy.as_str(),
-                    HarnessKind::Agy.as_str(),
-                    HarnessKind::Agy.as_str(),
-                    HarnessKind::Agy.as_str(),
+                    ALTERNATE.as_str(),
+                    ALTERNATE.as_str(),
+                    ALTERNATE.as_str(),
+                    ALTERNATE.as_str(),
                 ],
             ),
         ],
@@ -116,13 +119,13 @@ async fn open_lineups(
 #[test]
 fn one_harness_lineup_gives_one_orb_color() {
     let lineup = role_lineup(
-        "agy",
-        "agy only",
+        "same",
+        "Same",
         [
-            HarnessKind::Agy.as_str(),
-            HarnessKind::Agy.as_str(),
-            HarnessKind::Agy.as_str(),
-            HarnessKind::Agy.as_str(),
+            ALTERNATE.as_str(),
+            ALTERNATE.as_str(),
+            ALTERNATE.as_str(),
+            ALTERNATE.as_str(),
         ],
     );
     let roles = orb_roles(&lineup);

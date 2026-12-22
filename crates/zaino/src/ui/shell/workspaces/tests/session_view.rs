@@ -2542,7 +2542,9 @@ async fn pixel_wave_runs_one_pass_for_1_1_seconds(app: &mut TestAppContext) {
     let callbacks = fixture.view.update(gpui::Window::simulate_next_frame);
     assert!(callbacks > 0);
     fixture.view.run_until_parked();
-    std::thread::sleep(Duration::from_millis(1150));
+    fixture.runtime.block_on(async {
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+    });
     let callbacks = fixture.view.update(gpui::Window::simulate_next_frame);
     assert!(callbacks > 0);
     fixture.view.run_until_parked();

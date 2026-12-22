@@ -774,7 +774,7 @@ impl ZainoShell {
             return;
         }
         if self.ticket_details.is_open() && event.keystroke.key == "escape" {
-            self.ticket_details.close();
+            self.ticket_details.dismiss(window, cx);
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1055,6 +1055,7 @@ impl ZainoShell {
         session_id: &str,
         anchor: crate::ui::views::ticket_details::TicketDetailsAnchor,
         position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let has_binding = self
@@ -1067,7 +1068,8 @@ impl ZainoShell {
         if !self.show_github_tickets(cx) || !has_binding {
             return;
         }
-        self.ticket_details.open(session_id, anchor, position);
+        self.ticket_details
+            .open(session_id, anchor, position, window, cx);
         cx.notify();
     }
 
@@ -1159,7 +1161,7 @@ impl ZainoShell {
             self.ticket_details.close();
             return None;
         }
-        let (session_id, anchor, raw) = self.ticket_details.target()?;
+        let (first, session_id, anchor, raw) = self.ticket_details.target()?;
         let session_id = session_id.to_owned();
         let session = self.workspace_shell.model.session(&session_id)?;
         let details = crate::model::progress::TicketDetailsView::from_session(
@@ -1171,6 +1173,7 @@ impl ZainoShell {
         let refresh_id = session_id.clone();
         let card = crate::ui::views::ticket_details::render_ticket_details(
             &details,
+            first,
             cx,
             move |shell, _, cx| shell.refresh_ticket(&refresh_id, cx),
             pinned,
@@ -1208,8 +1211,8 @@ impl ZainoShell {
                 .inset_0()
                 .on_mouse_down(
                     gpui::MouseButton::Left,
-                    cx.listener(|shell, _, _, cx| {
-                        shell.ticket_details.close();
+                    cx.listener(|shell, _, window, cx| {
+                        shell.ticket_details.dismiss(window, cx);
                         cx.notify();
                     }),
                 )

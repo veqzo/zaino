@@ -264,11 +264,12 @@ impl ZainoShell {
         let pill = if view.ticket.has_binding() {
             let open_id = session.id.clone();
             pill.cursor_pointer().on_click(cx.listener(
-                move |shell, event: &gpui::ClickEvent, _, cx| {
+                move |shell, event: &gpui::ClickEvent, window, cx| {
                     shell.open_ticket_details(
                         &open_id,
                         crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
                         event.position(),
+                        window,
                         cx,
                     );
                 },

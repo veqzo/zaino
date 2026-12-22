@@ -2012,6 +2012,53 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
 }
 
 #[gpui::test]
+async fn ticket_details_keyboard_actions(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.set_progress(
+        1,
+        ticket_progress(
+            42,
+            Some(mock_ticket("Test", TicketState::Open)),
+            None,
+            false,
+            None,
+            None,
+        ),
+    );
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.view.update(|w, cx| {
+        w.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            }),
+            cx,
+        );
+    });
+    fixture.wait_until("refresh from keyboard", |f| {
+        !f.client.progress_refresh_calls().is_empty()
+    });
+    fixture.view.simulate_keystrokes("tab");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.view.update(|w, cx| {
+        w.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            }),
+            cx,
+        );
+    });
+    fixture.view.run_until_parked();
+    assert_eq!(
+        fixture.view.opened_url().as_deref(),
+        Some("https://github.com/octo/project/issues/42")
+    );
+}
+
+#[gpui::test]
 async fn ticket_details_open_from_pill_and_selected_row_and_run_actions(app: &mut TestAppContext) {
     use zaino_protocol::StepStatus;
 

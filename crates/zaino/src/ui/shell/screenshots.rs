@@ -105,9 +105,24 @@ fn capture_client_views() -> anyhow::Result<()> {
         Ok(())
     };
     shot("01-session", &|s, _, cx| {
+        s.ui_toast = None;
+        s.usage.clear_suggestion_for_screenshot();
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
-    shot("usage-pins", &|s, _, _| s.usage.pins_open = true)?;
+    shot("02-model-menu", &|s, _, cx| {
+        s.screenshot_open_selection_menu(true, cx);
+    })?;
+    shot("260-mode-menu", &|s, _, cx| {
+        s.screenshot_open_selection_menu(false, cx);
+    })?;
+    shot("260-role-effective", &|s, _, cx| {
+        s.screenshot_close_selection_menu(cx);
+        s.screenshot_open_role_panel(cx);
+    })?;
+    shot("usage-pins", &|s, _, cx| {
+        s.screenshot_close_panel(cx);
+        s.usage.pins_open = true;
+    })?;
     shot("20-session-context-menu", &|s, w, cx| {
         s.usage.pins_open = false;
         s.open_context_menu(&session, Some(gpui::point(px(160.), px(190.))), w, cx);
@@ -282,6 +297,22 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     shot("04-subagents", &|s, _, cx| {
         s.screenshot_expand_deck(&subagents, cx);
+    })?;
+    shot("05-island-collapsed", &|s, _, cx| {
+        s.screenshot_close_panel(cx);
+        s.change_workspace_tabs(cx, |m| m.open_session(&subagents, false));
+    })?;
+    shot("05-island", &|s, _, _| {
+        s.screenshot_expand_island();
+    })?;
+    shot("260-diff-island", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| {
+            m.open_session(&session, false);
+            m.open(Tab::Diff {
+                session: session.clone(),
+                path: demo::FILE.into(),
+            })
+        });
     })?;
     Ok(())
 }

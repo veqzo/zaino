@@ -28,6 +28,8 @@ pub enum IconName {
     Reviewer,
     /// Git branch icon (`icons/branch.svg`).
     Branch,
+    /// Send arrow icon (`icons/send.svg`).
+    Send,
     /// Trash / delete icon (`icons/trash.svg`).
     Trash,
 }
@@ -44,12 +46,13 @@ impl IconName {
             Self::Explorer => "icons/explorer.svg",
             Self::Reviewer => "icons/reviewer.svg",
             Self::Branch => "icons/branch.svg",
+            Self::Send => "icons/send.svg",
             Self::Trash => "icons/trash.svg",
         }
     }
 
-    /// All 10 icons defined in `DESIGN.md` §4.
-    pub const ALL: [Self; 10] = [
+    /// All embedded design icons.
+    pub const ALL: [Self; 11] = [
         Self::Harness(HarnessKind::DEFAULT),
         Self::Codex,
         Self::Gemini,
@@ -59,6 +62,7 @@ impl IconName {
         Self::Explorer,
         Self::Reviewer,
         Self::Branch,
+        Self::Send,
         Self::Trash,
     ];
 }
@@ -145,7 +149,7 @@ mod tests {
             assert!(svg.contains("viewBox=\"0 0 16 16\""));
             assert!(svg.contains("stroke-width=\"1.5\""));
         }
-        assert_eq!(assets.list("icons").expect("list").len(), 10);
+        assert_eq!(assets.list("icons").expect("list").len(), 11);
     }
 
     #[test]

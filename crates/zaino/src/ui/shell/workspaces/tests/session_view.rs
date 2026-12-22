@@ -1627,6 +1627,14 @@ async fn reduce_motion_expands_the_island_immediately_in_an_active_window(
     assert!(fixture.view.update(|_, cx| cx.reduce_motion()));
     let expanded = fixture.wait("session-island");
     assert_eq!(expanded.size.width, px(392.0));
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-island-expanded")
+            .is_some()
+    );
+    assert!(fixture.view.debug_bounds("session-island-allow").is_some());
+    assert!(!fixture.requests_frames());
 }
 
 #[gpui::test]
@@ -3587,4 +3595,318 @@ async fn pixel_wave_runs_one_pass_for_1_1_seconds(app: &mut TestAppContext) {
     fixture.view.run_until_parked();
     assert!(fixture.view.debug_bounds("pixel-wave").is_none());
     assert_eq!(fixture.view.update(gpui::Window::simulate_next_frame), 0);
+}
+
+fn live_selection(current: &str, options: &[(&str, &str)]) -> zaino_protocol::SessionSelection {
+    zaino_protocol::SessionSelection {
+        current_id: current.into(),
+        available: options
+            .iter()
+            .map(|(id, name)| zaino_protocol::SessionSelectionOption {
+                id: (*id).into(),
+                name: (*name).into(),
+                description: None,
+            })
+            .collect(),
+    }
+}
+
+fn set_live_selections(
+    fixture: &Fixture<'_>,
+    model: zaino_protocol::SessionSelection,
+    mode: zaino_protocol::SessionSelection,
+) {
+    let event = SessionEventKind::ModelModeChanged {
+        model: Some(model),
+        mode: Some(mode),
+    };
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: event.clone(),
+    });
+    fixture.emit(1, event);
+}
+
+fn press_key(view: &mut VisualTestContext, key: &'static str) {
+    let Ok(stroke) = gpui::Keystroke::parse(key) else {
+        return;
+    };
+    view.update(|window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: stroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: stroke }),
+            cx,
+        );
+    });
+    view.run_until_parked();
+}
+
+fn small_diff() -> zaino_protocol::FileDiff {
+    zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: "src/lib.rs".into(),
+            old_path: None,
+            revision: None,
+            unavailable: None,
+            status: zaino_protocol::DiffStatus::Modified,
+            added: Some(3),
+            removed: Some(1),
+        },
+        patch: "@@ -1 +1,3 @@\n-old\n+new\n+more\n+lines\n".into(),
+        sizes: None,
+    }
+}
+
+#[gpui::test]
+async fn composer_send_and_stop_are_round_30px_buttons_with_icons(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    let send = fixture.wait("session-send");
+    assert_eq!(send.size.width, px(30.0));
+    assert_eq!(send.size.height, px(30.0));
+    assert!(fixture.view.debug_bounds("session-send-icon").is_some());
+    fixture.click("session-composer");
+    fixture.view.simulate_input("run");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.wait("session-cancel");
+    let stop = fixture.wait("session-cancel");
+    assert_eq!(stop.size.width, px(30.0));
+    assert_eq!(stop.size.height, px(30.0));
+    assert!(fixture.view.debug_bounds("session-cancel-icon").is_some());
+}
+
+#[gpui::test]
+async fn composer_model_and_mode_popovers_open_upward_without_moving_the_view(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    set_live_selections(
+        &fixture,
+        live_selection("balanced", &[("fast", "Fast"), ("balanced", "Balanced")]),
+        live_selection("build", &[("plan", "Plan"), ("build", "Build")]),
+    );
+    fixture.wait("session-current-Model-balanced");
+    fixture.wait("session-current-Mode-build");
+    let composer_before = fixture.wait("session-composer");
+    let model_anchor = fixture.wait("session-select-Model");
+    fixture.click("session-select-Model");
+    let option = fixture.wait("session-option-Model-fast");
+    assert!(
+        option.bottom() <= model_anchor.top(),
+        "Model menu opens upward: option bottom {} button top {}",
+        option.bottom(),
+        model_anchor.top()
+    );
+    assert_eq!(
+        fixture.wait("session-composer"),
+        composer_before,
+        "the composer does not move when Model opens"
+    );
+    fixture.view.simulate_keystrokes("escape");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-option-Model-fast")
+            .is_none()
+    );
+    let choice_anchor = fixture.wait("session-select-Mode");
+    fixture.click("session-select-Mode");
+    let mode_option = fixture.wait("session-option-Mode-plan");
+    assert!(
+        mode_option.bottom() <= choice_anchor.top(),
+        "Mode menu opens upward: option bottom {} button top {}",
+        mode_option.bottom(),
+        choice_anchor.top()
+    );
+    assert_eq!(
+        fixture.wait("session-composer"),
+        composer_before,
+        "the composer does not move when Mode opens"
+    );
+}
+
+#[gpui::test]
+async fn composer_selection_popover_works_with_the_keyboard(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    set_live_selections(
+        &fixture,
+        live_selection("balanced", &[("fast", "Fast"), ("balanced", "Balanced")]),
+        live_selection("build", &[("plan", "Plan"), ("build", "Build")]),
+    );
+    fixture.wait("session-current-Model-balanced");
+    fixture.click("session-select-Model");
+    fixture.wait("session-option-Model-fast");
+    fixture.view.simulate_keystrokes("escape");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-option-Model-fast")
+            .is_none()
+    );
+    assert!(
+        fixture
+            .view
+            .update(|window, cx| window.focused(cx))
+            .is_some()
+    );
+    press_key(fixture.view, "enter");
+    fixture.wait("session-option-Model-fast");
+    press_key(fixture.view, "enter");
+    fixture.wait("session-current-Model-fast");
+}
+
+#[gpui::test]
+async fn composer_role_button_opens_the_effective_config_panel(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    assert!(fixture.view.debug_bounds("session-role").is_some());
+    fixture.click("session-role");
+    fixture.wait("effective-panel");
+    fixture.wait("right-panel");
+}
+
+#[gpui::test]
+async fn composer_context_chips_share_the_composer_chip_style(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(small_diff());
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.wait("diff-pill");
+    fixture.freeze_motion();
+    let branch = fixture.wait("composer-branch-chip");
+    let progress = fixture.wait("session-progress-pill");
+    let diff = fixture.wait("diff-pill");
+    assert_eq!(branch.size.height, px(30.0));
+    assert_eq!(progress.size.height, px(30.0));
+    assert_eq!(diff.size.height, px(30.0));
+    fixture.click("diff-pill");
+    fixture.wait("diff-panel");
+    fixture.wait("diff-file-0");
+}
+
+#[gpui::test]
+async fn island_sits_8px_below_diff_header_on_diff_tab(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(small_diff());
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.permission(1);
+    fixture.freeze_motion();
+    fixture.wait("diff-pill");
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    let header = fixture.wait("diff-header");
+    let island = fixture.wait("session-island");
+    assert_eq!(island.top() - header.bottom(), px(8.0));
+}
+
+#[gpui::test]
+async fn composer_fits_the_supported_window_sizes(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    set_live_selections(
+        &fixture,
+        live_selection("balanced", &[("fast", "Fast"), ("balanced", "Balanced")]),
+        live_selection("build", &[("plan", "Plan"), ("build", "Build")]),
+    );
+    fixture.wait("session-current-Model-balanced");
+    fixture.wait("session-current-Mode-build");
+    for (width, height) in [(1280.0, 800.0), (1024.0, 700.0), (1920.0, 1080.0)] {
+        fixture
+            .view
+            .simulate_resize(gpui::size(px(width), px(height)));
+        fixture.view.run_until_parked();
+        let main = fixture.wait("main-panel");
+        let composer = fixture.wait("session-composer");
+        let send = fixture.wait("session-send");
+        let role = fixture.wait("session-role");
+        assert!(composer.left() >= main.left());
+        assert!(composer.right() <= main.right());
+        assert!(composer.bottom() <= main.bottom());
+        assert!(send.right() <= main.right());
+        assert!(role.left() >= main.left());
+    }
+}
+
+#[gpui::test]
+async fn island_sits_8px_below_diff_header_with_usage_notice(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_lineups(
+        zaino_protocol::LineupListResult {
+            machine: Some("mock-machine".into()),
+            active_id: Some("main".into()),
+            lineups: [zaino_protocol::LineupDto {
+                id: "main".into(),
+                name: "Main".into(),
+                description: String::new(),
+                thresholds: std::collections::BTreeMap::new(),
+                fallback: None,
+                roles: [(
+                    "implementer".to_owned(),
+                    zaino_protocol::LineupAssignmentDto {
+                        harness: PRIMARY.as_str().into(),
+                        model: None,
+                    },
+                )]
+                .into(),
+            }]
+            .into(),
+        },
+        None,
+    );
+    fixture.client.set_usage(zaino_protocol::UsageGetResult {
+        harnesses: [(
+            PRIMARY.as_str().into(),
+            zaino_protocol::UsageSnapshot {
+                status: zaino_protocol::UsageStatus::Available,
+                default_thresholds: [("5h".into(), 80)].into(),
+                windows: [zaino_protocol::UsageWindowDto {
+                    id: "5h".into(),
+                    label: "5-hour".into(),
+                    duration_seconds: Some(18_000),
+                    used_percent: Some(86.0),
+                    resets_at_epoch_seconds: None,
+                }]
+                .into(),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    });
+    fixture.root_shell.update(fixture.view, |shell, cx| {
+        shell.usage.set_supported(true);
+        shell.update_lineups(None, cx);
+        shell.load_usage(None, cx);
+    });
+    fixture.wait("usage-notice");
+    fixture.client.set_diff(small_diff());
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.permission(1);
+    fixture.freeze_motion();
+    fixture.wait("diff-pill");
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    let header = fixture.wait("diff-header");
+    let island = fixture.wait("session-island");
+    assert_eq!(island.top() - header.bottom(), px(8.0));
 }

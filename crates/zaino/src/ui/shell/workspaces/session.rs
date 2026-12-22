@@ -111,6 +111,10 @@ impl Sessions {
             .map(|(id, _)| id.clone())
             .collect()
     }
+
+    pub(in crate::ui::shell) fn draft_focus(&self, id: &str) -> Option<gpui::FocusHandle> {
+        self.drafts.get(id).and_then(|draft| draft.focus.clone())
+    }
 }
 
 pub(super) fn harness_display_name(harness: &str) -> &str {

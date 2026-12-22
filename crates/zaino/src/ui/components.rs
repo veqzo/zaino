@@ -1,9 +1,43 @@
 //! Shared Client controls. Measurements use the window's rem size.
 use crate::theme::{colors, unit};
 use crate::{motion::Tween, ui::KeyboardControl as _};
-use gpui::{App, Stateful, StatefulInteractiveElement as _, Window};
+use gpui::{App, BoxShadow, Pixels, Stateful, StatefulInteractiveElement as _, Window};
 use gpui::{Div, InteractiveElement as _, ParentElement as _, Styled as _, div};
 use std::time::Duration;
+
+/// Shared shadow of the floating surfaces: composer, island, and popovers (`DESIGN.md` §2).
+pub(crate) fn floating_shadow(
+    offset_y: f32,
+    blur_radius: f32,
+    alpha: f32,
+    window: &Window,
+) -> Vec<BoxShadow> {
+    let pixels = |value: f32| unit(value).to_pixels(window.rem_size());
+    vec![BoxShadow {
+        color: gpui::black().opacity(alpha),
+        offset: gpui::point(Pixels::ZERO, pixels(offset_y)),
+        blur_radius: pixels(blur_radius),
+        spread_radius: Pixels::ZERO,
+        inset: false,
+    }]
+}
+
+/// Shared 30px composer context chip (`DESIGN.md` §4.5, §16.3).
+pub(crate) fn context_chip(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(unit(30.0))
+        .px(unit(8.0))
+        .flex()
+        .items_center()
+        .gap(unit(6.0))
+        .rounded(unit(crate::theme::layout::ROW_RADIUS))
+        .bg(colors::BG_INPUT.to_hsla())
+        .border_1()
+        .border_color(colors::BORDER.to_hsla())
+        .text_size(unit(12.0))
+        .text_color(colors::TEXT_2.to_hsla())
+}
 
 // The window drops this state when the overlay leaves the element tree.
 // Content changes during entry keep the same clock. Closing is instant (§11).
@@ -27,7 +61,6 @@ impl gpui::RenderOnce for Popover {
     fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let progress = entrance(self.0, 130, window, cx);
         let rise = unit(8. * (1. - progress));
-        let pixels = |n| unit(n).to_pixels(window.rem_size());
         self.1
             .occlude()
             .opacity(progress)
@@ -37,13 +70,7 @@ impl gpui::RenderOnce for Popover {
             .border_1()
             .border_color(colors::BORDER_POPOVER.to_hsla())
             .bg(colors::BG_POPOVER.to_hsla())
-            .shadow(vec![gpui::BoxShadow {
-                color: gpui::black().opacity(0.55),
-                offset: gpui::point(gpui::Pixels::ZERO, pixels(18.)),
-                blur_radius: pixels(40.),
-                spread_radius: gpui::Pixels::ZERO,
-                inset: false,
-            }])
+            .shadow(floating_shadow(18., 40., 0.55, window))
     }
 }
 #[derive(gpui::IntoElement)]

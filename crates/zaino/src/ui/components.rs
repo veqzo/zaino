@@ -1,0 +1,214 @@
+//! Shared Client controls. Measurements use the window's rem size.
+use crate::theme::{colors, unit};
+use crate::{motion::Tween, ui::KeyboardControl as _};
+use gpui::{App, Stateful, StatefulInteractiveElement as _, Window};
+use gpui::{Div, InteractiveElement as _, ParentElement as _, Styled as _, div};
+use std::time::Duration;
+
+pub(crate) fn section_label(title: &str) -> Div {
+    div()
+        .text_size(unit(10.5))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(colors::TEXT_MUTED.to_hsla())
+        .child(title.to_uppercase())
+}
+
+pub(crate) fn card(title: &'static str) -> Div {
+    div()
+        .debug_selector(move || title.into())
+        .w_full()
+        .flex_none()
+        .px(unit(16.))
+        .py(unit(14.))
+        .rounded(unit(16.))
+        .border_1()
+        .border_color(colors::BORDER_CARD.to_hsla())
+        .bg(colors::BG_CARD.to_hsla())
+        .flex()
+        .flex_col()
+        .gap(unit(8.))
+        .child(section_label(title))
+}
+
+pub(crate) fn switch(id: String, on: bool, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    let target = f32::from(on);
+    let duration = Duration::from_millis(140);
+    let key = gpui::SharedString::from(id.clone());
+    let slide = window.use_keyed_state(key.clone(), cx, |_, _| {
+        Tween::settled(target, duration, false)
+    });
+    let now = cx.background_executor().now();
+    let progress = slide.update(cx, |slide, cx| {
+        let (value, active) = transition(slide, on, now, cx.reduce_motion(), duration);
+        if active {
+            window.request_animation_frame();
+        }
+        value
+    });
+    let track = colors::BG_SEGMENT
+        .to_rgba()
+        .blend(colors::ACCENT.to_rgba().alpha(progress));
+    let knob = format!("{id}-knob");
+    div()
+        .id(key)
+        .debug_selector(move || id)
+        .w(unit(28.))
+        .h(unit(16.))
+        .rounded_full()
+        .bg(track)
+        .cursor_pointer()
+        .keyboard_control()
+        .hover(|style| style.opacity(0.85))
+        .child(
+            div()
+                .debug_selector(move || knob)
+                .size(unit(12.))
+                .rounded_full()
+                .bg(colors::TEXT.to_hsla())
+                .mt(unit(2.))
+                .ml(unit(2. + 12. * progress)),
+        )
+}
+
+fn transition(
+    tween: &mut Tween,
+    on: bool,
+    now: std::time::Instant,
+    reduce: bool,
+    duration: Duration,
+) -> (f32, bool) {
+    let target = f32::from(on);
+    if reduce {
+        *tween = Tween::settled(target, duration, false);
+    }
+    tween.retarget_at(target, now);
+    // A freshly settled tween can be newer than the window clock.
+    let value = tween.value_at(now);
+    (
+        value,
+        tween.active_at(now) && (value - target).abs() > f32::EPSILON,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Button {
+    Primary,
+    Bordered,
+    Quiet,
+}
+
+pub(crate) fn button(
+    id: impl Into<gpui::ElementId>,
+    kind: Button,
+    enabled: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let id = id.into();
+    let mut button = div()
+        .id(id.clone())
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(unit(crate::theme::layout::BUTTON_RADIUS))
+        .px(unit(12.))
+        .h(unit(30.))
+        .text_size(unit(12.))
+        .text_color(colors::TEXT_2.to_hsla());
+    button = match kind {
+        Button::Primary => button
+            .bg(colors::PRIMARY_BG.to_hsla())
+            .text_color(colors::PRIMARY_FG.to_hsla())
+            .font_weight(gpui::FontWeight::MEDIUM),
+        Button::Bordered => button.border_1().border_color(colors::BORDER.to_hsla()),
+        Button::Quiet => button,
+    };
+    if !enabled {
+        return button.opacity(0.5);
+    }
+    let duration = Duration::from_millis(100);
+    let hover = window.use_keyed_state(id, cx, |_, _| (false, Tween::settled(0., duration, false)));
+    let (progress, active) = hover.update(cx, |(on, tween), cx| {
+        transition(
+            tween,
+            *on,
+            cx.background_executor().now(),
+            cx.reduce_motion(),
+            duration,
+        )
+    });
+    if active {
+        window.request_animation_frame();
+    }
+    let bg = match kind {
+        Button::Primary => colors::PRIMARY_BG
+            .to_rgba()
+            .blend(colors::PRIMARY_HOVER.to_rgba().alpha(progress)),
+        _ => colors::BG_HOVER.to_rgba().alpha(progress),
+    };
+    button
+        .bg(bg)
+        .cursor_pointer()
+        .keyboard_control()
+        .on_hover(move |on, _, cx| {
+            hover.update(cx, |(inside, _), cx| {
+                *inside = *on;
+                cx.notify();
+            });
+        })
+}
+
+pub(crate) fn chip(
+    id: impl Into<gpui::ElementId>,
+    active: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let chip = button(id, Button::Bordered, true, window, cx)
+        .px(unit(10.))
+        .text_size(unit(11.));
+    if active {
+        chip.border_color(colors::ACCENT_BORDER.to_hsla())
+            .bg(colors::ACCENT_PILL_BG.to_hsla())
+            .text_color(colors::TEXT.to_hsla())
+    } else {
+        chip
+    }
+}
+
+#[test]
+fn hover_reversal_and_reduced_motion_settle_without_a_restart() {
+    let now = std::time::Instant::now();
+    let mut hover = Tween::settled(0., Duration::from_millis(100), false);
+    let sample = |hover: &mut Tween, target, ms, reduce| {
+        transition(
+            hover,
+            target,
+            now + Duration::from_millis(ms),
+            reduce,
+            Duration::from_millis(100),
+        )
+    };
+    assert_eq!(sample(&mut hover, true, 0, false), (0., true));
+    let middle = sample(&mut hover, true, 20, false);
+    assert!(middle.0 > 0. && middle.0 < 1.);
+    assert_eq!(sample(&mut hover, false, 20, false), middle);
+    assert_eq!(sample(&mut hover, false, 21, true), (0., false));
+    assert_eq!(sample(&mut hover, false, 22, false), (0., false));
+}
+
+#[test]
+fn settled_controls_never_request_frames_on_the_window_clock() {
+    let now = std::time::Instant::now();
+    let duration = Duration::from_millis(140);
+    let mut slide = Tween::settled(1., duration, false);
+    assert_eq!(
+        transition(&mut slide, true, now, false, duration),
+        (1., false)
+    );
+    assert_eq!(
+        transition(&mut slide, false, now, true, duration),
+        (0., false)
+    );
+}

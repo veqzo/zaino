@@ -2,6 +2,15 @@
 //!
 //! All colour literals and layout measurements live here so views never embed raw hex values.
 
+/// Convert design pixels to rem at the default 16px base.
+pub(crate) fn unit(pixels: f32) -> gpui::Rems {
+    gpui::rems(pixels / 16.)
+}
+
+#[test]
+fn design_pixels_scale_from_sixteen() {
+    assert_eq!(unit(600.), gpui::rems(37.5));
+}
 use gpui::{Hsla, Rgba, rgb, rgba};
 
 /// Pure RGB colour token (24-bit `0xRRGGBB` or 32-bit `0xRRGGBBAA`).

@@ -5,7 +5,7 @@ mod remote;
 pub(crate) mod script;
 mod worktree;
 
-pub(crate) use remote::GitHubRemote;
+pub(crate) use remote::{GitHubRemote, is_github_host, is_valid_component as is_github_component};
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -492,7 +492,6 @@ impl WorkspaceManager {
     }
 
     /// Returns the GitHub remote recorded when the Workspace was registered.
-    #[expect(dead_code, reason = "used by later Session Progress tickets")]
     pub(crate) fn github_remote(&self, id: &str) -> Result<Option<GitHubRemote>, WorkspaceError> {
         let guard = self
             .inner

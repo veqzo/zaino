@@ -91,7 +91,7 @@ fn strip_port(authority: &str) -> Option<&str> {
     (!authority.is_empty()).then_some(authority)
 }
 
-fn is_github_host(host: &str) -> bool {
+pub(crate) fn is_github_host(host: &str) -> bool {
     if host.is_empty()
         || !host
             .bytes()
@@ -126,7 +126,7 @@ fn parse_repository_path(path: &str) -> Option<String> {
     Some(format!("{owner}/{repository}"))
 }
 
-fn is_valid_component(component: &str) -> bool {
+pub(crate) fn is_valid_component(component: &str) -> bool {
     !component.is_empty()
         && component != "."
         && component != ".."

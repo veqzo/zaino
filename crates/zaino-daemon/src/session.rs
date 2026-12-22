@@ -147,11 +147,14 @@ struct SessionRecord {
 
 impl SessionRecord {
     fn metadata(&self) -> PersistedSessionMeta {
+        let mut dto = self.dto.clone();
+        // Keep the binding in metadata. The event log supplies the Step on recovery.
+        dto.progress = dto.progress.filter(|p| p.binding.is_some() || p.pinned);
+        if let Some(progress) = &mut dto.progress {
+            progress.step = None;
+        }
         PersistedSessionMeta {
-            dto: SessionDto {
-                progress: None,
-                ..self.dto.clone()
-            },
+            dto,
             effective_config: self.effective_config.clone(),
             pending_results: self.pending_results.clone(),
             cwd: self.cwd.clone(),
@@ -450,6 +453,14 @@ impl SessionManager {
         slot: Option<ChildSlotGuard>,
     ) -> Result<SessionDto, SessionError> {
         let workspace = self.workspaces.get(&params.workspace_id)?;
+        let remote = self.workspaces.github_remote(&workspace.id)?;
+        let binding = workspace.branch.as_deref().and_then(|branch| {
+            progress::ticket_binding(
+                branch,
+                remote.as_ref().map(|r| r.repository.as_str()),
+                zaino_protocol::BindingSource::Branch,
+            )
+        });
         let paths = self.paths.clone();
         let requested_role = params.role.clone();
         let env_role = self.env_role.clone();
@@ -510,7 +521,10 @@ impl SessionManager {
         let missing = discovery::missing(discovery.as_ref()).await;
         let now = now_epoch_ms();
         let dto = SessionDto {
-            progress: None,
+            progress: binding.map(|binding| zaino_protocol::SessionProgress {
+                binding: Some(binding),
+                ..zaino_protocol::SessionProgress::default()
+            }),
             id: session_id.clone(),
             workspace_id: workspace.id,
             harness: adapter.id().to_owned(),
@@ -580,6 +594,13 @@ impl SessionManager {
                 error: None,
             },
         );
+        if let Some(progress) = record.dto.progress.clone() {
+            record_and_emit(
+                &mut record,
+                &self.notifications,
+                SessionEventKind::ProgressChanged { progress },
+            );
+        }
         if missing {
             warn_missing_tools(&mut record, &self.notifications);
         }
@@ -695,6 +716,30 @@ impl SessionManager {
                 });
             }
 
+            let first_prompt = !matches!(source, PromptSource::Child { .. })
+                && guard
+                    .dto
+                    .progress
+                    .as_ref()
+                    .is_none_or(|p| p.binding.is_none())
+                && !guard
+                    .events
+                    .iter()
+                    .any(|e| matches!(e.event, SessionEventKind::PromptSubmitted { .. }));
+            let binding = if first_prompt {
+                let remote = self.workspaces.github_remote(&guard.dto.workspace_id)?;
+                progress::ticket_binding(
+                    &text,
+                    remote.as_ref().map(|r| r.repository.as_str()),
+                    zaino_protocol::BindingSource::FirstPrompt,
+                )
+            } else {
+                None
+            };
+            let changed = binding.is_some();
+            if let Some(binding) = binding {
+                guard.dto.progress.get_or_insert_default().binding = Some(binding);
+            }
             record_and_emit(
                 &mut guard,
                 &self.notifications,
@@ -715,6 +760,14 @@ impl SessionManager {
                     }
                 },
             );
+            if changed {
+                let progress = guard.dto.progress.clone().unwrap_or_default();
+                record_and_emit(
+                    &mut guard,
+                    &self.notifications,
+                    SessionEventKind::ProgressChanged { progress },
+                );
+            }
             guard.active_turn = Some(ActiveTurn::default());
             set_state(
                 &mut guard,

@@ -85,6 +85,8 @@ pub(crate) struct ClientSettings {
     pub custom_remote_template: String,
     /// Reduce motion preference (`DESIGN.md` §5.1).
     pub reduce_motion: bool,
+    /// Show the Session Progress line on sidebar Session rows (`DESIGN.md` §16.2, §16.5).
+    pub show_session_progress_in_sidebar: bool,
 }
 
 impl Default for ClientSettings {
@@ -95,6 +97,7 @@ impl Default for ClientSettings {
             custom_local_template: "code --goto {path}:{line}".to_owned(),
             custom_remote_template: String::new(),
             reduce_motion: false,
+            show_session_progress_in_sidebar: true,
         }
     }
 }
@@ -672,6 +675,11 @@ impl SettingsViewModel {
         self.client.reduce_motion = reduce_motion;
     }
 
+    /// Sets whether sidebar Session rows show the Session Progress line.
+    pub fn set_show_session_progress_in_sidebar(&mut self, show: bool) {
+        self.client.show_session_progress_in_sidebar = show;
+    }
+
     /// Replaces the draft of a text field.
     pub(crate) fn set_text(&mut self, field: SettingsField, text: String) {
         let draft = match field {
@@ -774,6 +782,11 @@ impl SettingsViewModel {
     /// Returns the Reduce motion preference.
     pub const fn reduce_motion(&self) -> bool {
         self.client.reduce_motion
+    }
+
+    /// Returns whether sidebar Session rows show the Session Progress line.
+    pub const fn show_session_progress_in_sidebar(&self) -> bool {
+        self.client.show_session_progress_in_sidebar
     }
 }
 
@@ -953,6 +966,45 @@ mod tests {
         let loaded = ClientSettings::load_from_path(&path).expect("reload");
         assert!(!loaded.reduce_motion);
         assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn sidebar_progress_setting_defaults_on_and_old_files_load() {
+        assert!(ClientSettings::default().show_session_progress_in_sidebar);
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("client-settings.json");
+        std::fs::write(&path, r#"{"reduce_motion":true}"#).expect("write old settings");
+        let loaded = ClientSettings::load_from_path(&path).expect("load old settings");
+        assert!(loaded.reduce_motion);
+        assert!(
+            loaded.show_session_progress_in_sidebar,
+            "settings files without the new field default to on"
+        );
+    }
+
+    #[test]
+    fn client_settings_round_trip_sidebar_progress_setting() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("client-settings.json");
+        let mut settings = ClientSettings::default();
+        assert!(settings.show_session_progress_in_sidebar);
+        settings.show_session_progress_in_sidebar = false;
+        settings.save_to_path(&path).expect("save");
+
+        let loaded = ClientSettings::load_from_path(&path).expect("load");
+        assert!(!loaded.show_session_progress_in_sidebar);
+        assert!(!loaded.reduce_motion);
+        assert_eq!(loaded.daemons, settings.daemons);
+    }
+
+    #[test]
+    fn settings_view_model_toggles_sidebar_progress_setting() {
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        assert!(model.show_session_progress_in_sidebar());
+        model.set_show_session_progress_in_sidebar(false);
+        assert!(!model.show_session_progress_in_sidebar());
+        model.set_show_session_progress_in_sidebar(true);
+        assert!(model.show_session_progress_in_sidebar());
     }
 
     #[test]

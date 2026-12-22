@@ -13,6 +13,13 @@ pub(crate) const MAX_PLAN_SEGMENTS: usize = 12;
 /// Crossfade duration for Step text changes (`DESIGN.md` §16.7).
 pub(crate) const STEP_TEXT_FADE: Duration = Duration::from_millis(160);
 
+/// Sidebar Session row height with the progress line off (`DESIGN.md` §4.1, §16.2).
+pub(crate) const SIDEBAR_ROW_HEIGHT_SINGLE: f32 = 28.0;
+/// Sidebar Session row height with the progress line on (`DESIGN.md` §16.2).
+pub(crate) const SIDEBAR_ROW_HEIGHT_PROGRESS: f32 = 40.0;
+/// Row height transition duration (`DESIGN.md` §16.7).
+pub(crate) const SIDEBAR_ROW_HEIGHT_DURATION: Duration = Duration::from_millis(200);
+
 /// Step part of the composer pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProgressView {
@@ -77,6 +84,31 @@ impl ProgressView {
         match self {
             Self::Step(step) => Some(&step.text),
             Self::State(_) => None,
+        }
+    }
+}
+
+/// Second line of a sidebar Session row (`DESIGN.md` §16.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SidebarProgressLine {
+    /// One-based Step position and plan count, when the Session has a Step.
+    pub(crate) position: Option<String>,
+    /// Step text, or the Session state label when there is no Step.
+    pub(crate) text: String,
+}
+
+impl SidebarProgressLine {
+    /// Builds the sidebar line from the shared Step and Session state view model.
+    pub(crate) fn from_view(view: &ProgressView) -> Self {
+        match view {
+            ProgressView::Step(step) => Self {
+                position: Some(format!("{}/{}", step.position, step.count)),
+                text: step.text.clone(),
+            },
+            ProgressView::State(state) => Self {
+                position: None,
+                text: state.label.to_owned(),
+            },
         }
     }
 }
@@ -190,6 +222,68 @@ impl StepTextFade {
     }
 }
 
+/// Animated state for one sidebar Session row (`DESIGN.md` §16.2, §16.7).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SidebarRowMotion {
+    height: Tween,
+    fade: StepTextFade,
+}
+
+impl SidebarRowMotion {
+    /// Creates a settled row at the given progress-line setting.
+    pub(crate) fn new(show_progress: bool, reduce_motion: bool) -> Self {
+        Self {
+            height: Tween::settled(
+                sidebar_row_height(show_progress),
+                SIDEBAR_ROW_HEIGHT_DURATION,
+                reduce_motion,
+            ),
+            fade: StepTextFade::new(reduce_motion),
+        }
+    }
+
+    /// Updates the row height and Step text animation for the current frame.
+    pub(crate) fn prepare(
+        &mut self,
+        show_progress: bool,
+        line: Option<&SidebarProgressLine>,
+        animate: bool,
+        now: Instant,
+    ) {
+        let reduce_motion = !animate;
+        self.height.set_reduce_motion(reduce_motion);
+        self.height
+            .retarget_at(sidebar_row_height(show_progress), now);
+        self.fade.set_reduce_motion(reduce_motion);
+        if show_progress {
+            self.fade.update(line.map(|line| line.text.as_str()), now);
+        }
+    }
+
+    /// Returns the current row height at `now`.
+    pub(crate) fn height_at(&self, now: Instant) -> f32 {
+        self.height.value_at(now)
+    }
+
+    /// Returns `true` while either the row height or Step text still animates.
+    pub(crate) fn active_at(&self, now: Instant) -> bool {
+        self.height.active_at(now) || self.fade.active_at(now)
+    }
+
+    /// Returns the Step text crossfade state.
+    pub(crate) fn fade(&self) -> &StepTextFade {
+        &self.fade
+    }
+}
+
+const fn sidebar_row_height(show_progress: bool) -> f32 {
+    if show_progress {
+        SIDEBAR_ROW_HEIGHT_PROGRESS
+    } else {
+        SIDEBAR_ROW_HEIGHT_SINGLE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -197,8 +291,9 @@ mod tests {
     use zaino_protocol::{SessionProgress, SessionStateKind, SessionStep, StepEntry, StepStatus};
 
     use super::{
-        MAX_PLAN_SEGMENTS, PlanSegments, ProgressView, STEP_TEXT_FADE, SessionStateView,
-        StepTextFade,
+        MAX_PLAN_SEGMENTS, PlanSegments, ProgressView, SIDEBAR_ROW_HEIGHT_DURATION,
+        SIDEBAR_ROW_HEIGHT_PROGRESS, SIDEBAR_ROW_HEIGHT_SINGLE, STEP_TEXT_FADE, SessionStateView,
+        SidebarProgressLine, SidebarRowMotion, StepTextFade,
     };
     use crate::theme::colors;
 
@@ -349,6 +444,104 @@ mod tests {
         assert_eq!(fade.shown(), Some("Three"));
         assert_eq!(fade.previous(), Some("Two"));
         assert!((fade.phase_at(mid_time) - mid_phase).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sidebar_line_shows_step_position_and_text_from_the_shared_view() {
+        let progress = step(
+            3,
+            vec![
+                entry("Read spec", StepStatus::Done),
+                entry("Write tests", StepStatus::Done),
+                entry("Add a GPUI test", StepStatus::Current),
+                entry("Commit", StepStatus::Rest),
+            ],
+        );
+        let view = ProgressView::from_session(Some(&progress), SessionStateKind::Running);
+        assert_eq!(
+            SidebarProgressLine::from_view(&view),
+            SidebarProgressLine {
+                position: Some("3/4".to_owned()),
+                text: "Add a GPUI test".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn sidebar_line_without_a_step_shows_only_the_session_state() {
+        let cases = [
+            (SessionStateKind::NeedsYou, "Needs you"),
+            (SessionStateKind::Running, "Running"),
+            (SessionStateKind::WaitingForReply, "Waiting for reply"),
+            (SessionStateKind::Error, "Error"),
+            (SessionStateKind::Idle, "Idle"),
+        ];
+        for (state, label) in cases {
+            let view = ProgressView::from_session(None, state);
+            assert_eq!(
+                SidebarProgressLine::from_view(&view),
+                SidebarProgressLine {
+                    position: None,
+                    text: label.to_owned(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_row_height_and_step_text_animate_and_honor_reduce_motion() {
+        let t0 = Instant::now();
+        let first = SidebarProgressLine {
+            position: Some("1/2".to_owned()),
+            text: "First step".to_owned(),
+        };
+        let second = SidebarProgressLine {
+            position: Some("2/2".to_owned()),
+            text: "Second step".to_owned(),
+        };
+        let mut row = SidebarRowMotion::new(false, false);
+        assert!((row.height_at(t0) - SIDEBAR_ROW_HEIGHT_SINGLE).abs() < 1e-4);
+
+        row.prepare(true, Some(&first), true, t0);
+        assert_eq!(row.fade().shown(), Some("First step"));
+        assert_eq!(row.fade().previous(), None);
+        assert!(row.active_at(t0));
+        let mid_height = row.height_at(t0 + SIDEBAR_ROW_HEIGHT_DURATION / 2);
+        assert!(mid_height > SIDEBAR_ROW_HEIGHT_SINGLE);
+        assert!(mid_height < SIDEBAR_ROW_HEIGHT_PROGRESS);
+        let t1 = t0 + SIDEBAR_ROW_HEIGHT_DURATION;
+        assert!(
+            !row.active_at(t1),
+            "initial transition settles after 200 ms"
+        );
+        assert!((row.height_at(t1) - SIDEBAR_ROW_HEIGHT_PROGRESS).abs() < 1e-4);
+
+        row.prepare(true, Some(&second), true, t1);
+        assert_eq!(row.fade().shown(), Some("Second step"));
+        assert_eq!(row.fade().previous(), Some("First step"));
+        assert!(row.fade().active_at(t1));
+        let mid_phase = row.fade().phase_at(t1 + STEP_TEXT_FADE / 2);
+        assert!(mid_phase > 0.0 && mid_phase < 1.0);
+
+        row.prepare(false, Some(&second), true, t1);
+        let mid_down = row.height_at(t1 + SIDEBAR_ROW_HEIGHT_DURATION / 2);
+        assert!(mid_down < SIDEBAR_ROW_HEIGHT_PROGRESS);
+        assert!(mid_down > SIDEBAR_ROW_HEIGHT_SINGLE);
+        assert!(
+            (row.height_at(t1 + SIDEBAR_ROW_HEIGHT_DURATION) - SIDEBAR_ROW_HEIGHT_SINGLE).abs()
+                < 1e-4
+        );
+
+        let mut reduced = SidebarRowMotion::new(true, true);
+        assert!((reduced.height_at(t0) - SIDEBAR_ROW_HEIGHT_PROGRESS).abs() < 1e-4);
+        reduced.prepare(true, Some(&first), false, t0);
+        reduced.prepare(true, Some(&second), false, t0);
+        assert_eq!(reduced.fade().shown(), Some("Second step"));
+        assert!((reduced.fade().phase_at(t0) - 1.0).abs() < 1e-4);
+        assert!(!reduced.active_at(t0));
+        reduced.prepare(false, None, false, t0);
+        assert!((reduced.height_at(t0) - SIDEBAR_ROW_HEIGHT_SINGLE).abs() < 1e-4);
+        assert!(!reduced.active_at(t0));
     }
 
     #[test]

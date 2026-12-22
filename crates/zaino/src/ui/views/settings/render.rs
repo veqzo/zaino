@@ -19,7 +19,8 @@ impl Render for SettingsPage {
             .child(self.render_sync_card(window, cx))
             .child(self.render_directories_card(window, cx))
             .child(self.render_editor_card(window, cx))
-            .child(self.render_motion_card(cx));
+            .child(self.render_motion_card(cx))
+            .child(self.render_session_progress_card(cx));
 
         let mut page = div()
             .size_full()
@@ -622,6 +623,48 @@ impl SettingsPage {
                         .keyboard_control()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_reduce_motion(cx);
+                        }))
+                        .child(
+                            div()
+                                .size(px(12.0))
+                                .rounded_full()
+                                .bg(colors::TEXT.to_hsla())
+                                .mt(px(2.0))
+                                .ml(px(if on { 14.0 } else { 2.0 })),
+                        ),
+                ),
+        )
+    }
+
+    fn render_session_progress_card(&self, cx: &mut Context<Self>) -> Div {
+        let on = self.model.show_session_progress_in_sidebar();
+        card("Session Progress").child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(colors::TEXT_2.to_hsla())
+                        .child("Show Session Progress in the sidebar"),
+                )
+                .child(
+                    div()
+                        .id("settings-session-progress-sidebar")
+                        .debug_selector(|| "settings-session-progress-sidebar".into())
+                        .w(px(28.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(if on {
+                            colors::ACCENT.to_hsla()
+                        } else {
+                            colors::BG_SEGMENT.to_hsla()
+                        })
+                        .cursor_pointer()
+                        .keyboard_control()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_show_session_progress_in_sidebar(cx);
                         }))
                         .child(
                             div()

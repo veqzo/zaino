@@ -4,8 +4,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 use serde::{Deserialize, Serialize};
-use zaino_harness::Harness;
+use zaino_harness::{FilePermissions, Harness};
 use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind};
 
 /// Persisted metadata for a single Session stored under `<data_dir>/sessions/<id>/meta.json`.
@@ -61,12 +62,9 @@ impl SessionDiskStore {
     pub(crate) fn save_meta(&self, meta: &PersistedSessionMeta) -> std::io::Result<()> {
         let dir = self.session_dir(&meta.dto.id);
         fs::create_dir_all(&dir)?;
-        let tmp_path = dir.join("meta.json.tmp");
         let final_path = dir.join("meta.json");
         let bytes = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
-        fs::write(&tmp_path, bytes)?;
-        fs::rename(tmp_path, final_path)?;
-        Ok(())
+        write_bytes_atomic_nofollow(&final_path, &bytes, FilePermissions::UserOnly)
     }
 
     /// Appends a single sequenced event line to `events.jsonl` and flushes it.
@@ -259,7 +257,13 @@ mod tests {
             applied_policies: Vec::new(),
         };
         store.save_meta(&meta)?;
-        let raw_meta = fs::read_to_string(dir.path().join("sessions/sess-1/meta.json"))?;
+        let path = dir.path().join("sessions/sess-1/meta.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        }
+        let raw_meta = fs::read_to_string(path)?;
         assert!(
             !raw_meta.contains("policy_rules_unenforced"),
             "stored meta.json should omit false policy_rules_unenforced: {raw_meta}"

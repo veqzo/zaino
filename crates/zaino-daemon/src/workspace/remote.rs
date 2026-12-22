@@ -92,7 +92,10 @@ fn strip_port(authority: &str) -> Option<&str> {
 }
 
 pub(crate) fn is_github_host(host: &str) -> bool {
-    if host.is_empty()
+    if host == "ghe.com"
+        || host
+            .split('.')
+            .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
         || !host
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
@@ -101,7 +104,6 @@ pub(crate) fn is_github_host(host: &str) -> bool {
     }
     host == "github.com"
         || host.ends_with(".github.com")
-        || host == "ghe.com"
         || host.ends_with(".ghe.com")
         || host.split('.').any(|label| {
             label == "github"
@@ -138,6 +140,20 @@ pub(crate) fn is_valid_component(component: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_hosts_require_valid_labels() {
+        for host in [
+            "ghe.com",
+            ".github.com",
+            "a..ghe.com",
+            "-a.github.com",
+            "github.a-.org",
+        ] {
+            assert!(!is_github_host(host), "{host}");
+        }
+        assert!(is_github_host("octo.ghe.com"));
+    }
 
     fn remote(host: &str, repository: &str) -> GitHubRemote {
         GitHubRemote {

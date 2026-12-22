@@ -139,7 +139,7 @@ impl Reader {
             {
                 return Err(Error::Network);
             }
-            let number = n.parse::<u64>().map_err(|_| Error::Network)?;
+            let number = parent_number(n).ok_or(Error::Network)?;
             Some(Key {
                 host: key.host.clone(),
                 repo: format!("{owner}/{repo}").to_ascii_lowercase(),
@@ -152,7 +152,7 @@ impl Reader {
             parent,
             etag: conditional.tag.clone(),
             data: TicketData {
-                title: issue.title,
+                title: zaino_protocol::progress_text(&issue.title),
                 state: issue.state,
                 spec: None,
                 counts: issue
@@ -353,5 +353,23 @@ impl ReaderConfig {
             drop(child.kill().await);
         }
         result
+    }
+}
+
+fn parent_number(value: &str) -> Option<u64> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().filter(|n| *n > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parent_numbers_are_positive_ascii_decimals() {
+        for value in ["", "0", "00", "+1", " 1", "1 ", "١", "-1"] {
+            assert_eq!(super::parent_number(value), None);
+        }
+        assert_eq!(super::parent_number("42"), Some(42));
     }
 }

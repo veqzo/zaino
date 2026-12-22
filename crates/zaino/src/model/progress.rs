@@ -135,7 +135,7 @@ impl SidebarProgressLine {
             ProgressView::Step(step) => Self {
                 ticket: SidebarTicket::Hidden,
                 position: Some(format!("{}/{}", step.position, step.count)),
-                text: step.text.clone(),
+                text: zaino_protocol::progress_text(&step.text),
             },
             ProgressView::State(state) => Self {
                 ticket: SidebarTicket::Hidden,
@@ -192,7 +192,7 @@ impl StepView {
         Self {
             position: step.position,
             count: step.count,
-            text: step.text.clone(),
+            text: zaino_protocol::progress_text(&step.text),
             segments,
         }
     }
@@ -281,9 +281,12 @@ impl TicketPartView {
         });
         match snapshot.ticket.as_ref() {
             Some(ticket) => Self::Bound {
-                spec_title: ticket.spec.as_ref().map(|spec| spec.title.clone()),
+                spec_title: ticket
+                    .spec
+                    .as_ref()
+                    .map(|spec| zaino_protocol::progress_text(&spec.title)),
                 number: binding.number,
-                title: ticket.title.clone(),
+                title: zaino_protocol::progress_text(&ticket.title),
                 counts: ticket.counts.clone(),
                 closed: ticket.state == TicketState::Closed,
                 stale,
@@ -446,7 +449,11 @@ impl TicketDetailsView {
         let header = if unavailable {
             format!("#{} · Ticket unavailable", binding.number)
         } else if let Some(ticket) = ticket {
-            format!("#{} {}", binding.number, ticket.title)
+            format!(
+                "#{} {}",
+                binding.number,
+                zaino_protocol::progress_text(&ticket.title)
+            )
         } else {
             format!("#{}", binding.number)
         };
@@ -458,7 +465,7 @@ impl TicketDetailsView {
                 .or_else(|| {
                     ticket.counts.as_ref().map(|counts| SpecDetailsView {
                         number: binding.number,
-                        title: ticket.title.clone(),
+                        title: zaino_protocol::progress_text(&ticket.title),
                         closed: counts.closed,
                         total: counts.total,
                     })
@@ -470,7 +477,12 @@ impl TicketDetailsView {
         });
         let step = match ProgressView::from_session(Some(progress), state) {
             ProgressView::Step(step) => {
-                format!("{}/{} · {}", step.position, step.count, step.text)
+                format!(
+                    "{}/{} · {}",
+                    step.position,
+                    step.count,
+                    zaino_protocol::progress_text(&step.text)
+                )
             }
             ProgressView::State(session_state) => format!("no plan · {}", session_state.label),
         };
@@ -500,7 +512,7 @@ impl SpecDetailsView {
     fn from_parent(parent: &ParentSpec) -> Self {
         Self {
             number: parent.number,
-            title: parent.title.clone(),
+            title: zaino_protocol::progress_text(&parent.title),
             closed: parent.counts.closed,
             total: parent.counts.total,
         }

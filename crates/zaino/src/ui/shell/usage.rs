@@ -1,7 +1,7 @@
 //! Sidebar, notice, and Lineups table for Daemon Usage limits.
 
 use std::collections::BTreeSet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -12,8 +12,12 @@ use zaino_protocol::{
     HarnessKind, UsageGetResult, UsageRefreshParams, UsageSnapshot, UsageStatus, UsageWindowDto,
 };
 
-use crate::theme::colors;
+use crate::motion::Tween;
+use crate::theme::{colors, unit};
 use crate::ui::KeyboardControl as _;
+use crate::ui::components::{
+    Button, button as shared_button, section_label as shared_section_label, surface,
+};
 use crate::ui::segmented::SlidingHighlight;
 
 use super::ZainoShell;
@@ -23,6 +27,7 @@ mod suggestions;
 use suggestions::{LastSwitch, NoticeKey, Suggestion};
 const WARNING_PERCENT: f64 = 80.0;
 const PERIOD_WIDTHS: [f32; 2] = [42.0; 2];
+const FILL_DURATION: Duration = Duration::from_millis(600);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Period {
@@ -79,6 +84,10 @@ enum RefreshState {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the view tracks independent loading, visibility and pin flags"
+)]
 pub(super) struct UsageView {
     pub(super) supported: bool,
     observed: UsageGetResult,
@@ -93,9 +102,39 @@ pub(super) struct UsageView {
     dismissed: Vec<NoticeKey>,
     last_switch: Option<LastSwitch>,
     period_highlight: Option<SlidingHighlight>,
+    page_visible: bool,
+    fill: Option<Tween>,
+    #[cfg(test)]
+    frozen_fill: Option<f32>,
 }
 
 impl UsageView {
+    #[cfg(test)]
+    pub(super) fn freeze_fill_for_screenshot(&mut self, progress: Option<f32>) {
+        self.frozen_fill = progress;
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_suggestion_for_screenshot(&mut self) {
+        self.suggestion = None;
+    }
+
+    pub(super) fn set_page_visible(&mut self, visible: bool, now: Instant, reduce_motion: bool) {
+        let opened = visible && !self.page_visible;
+        self.page_visible = visible;
+        if !opened {
+            return;
+        }
+        if let Some(fill) = self.fill.as_mut().filter(|fill| fill.active_at(now)) {
+            fill.set_reduce_motion(reduce_motion);
+            fill.retarget_at(1.0, now);
+        } else {
+            let mut fill = Tween::settled(0.0, FILL_DURATION, reduce_motion);
+            fill.retarget_at(1.0, now);
+            self.fill = Some(fill);
+        }
+    }
+
     pub(super) fn lineup_selected(&mut self, active: Option<&str>) {
         if self
             .last_switch
@@ -364,65 +403,123 @@ impl ZainoShell {
         )
     }
 
-    pub(super) fn render_usage_table(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let usage = &self.usage;
-        if !usage.supported {
+    pub(super) fn render_usage_table(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        now: Instant,
+    ) -> Option<Div> {
+        if !self.usage.supported {
             return None;
         }
-        let refresh = HarnessKind::ALL
+        let reduce_motion = cx.reduce_motion();
+        #[cfg(test)]
+        let frozen_fill = self.usage.frozen_fill;
+        let progress = {
+            let fill = self
+                .usage
+                .fill
+                .get_or_insert_with(|| Tween::settled(1.0, FILL_DURATION, reduce_motion));
+            fill.set_reduce_motion(reduce_motion);
+            if fill.active_at(now) && window.is_visible() {
+                window.request_animation_frame();
+            }
+            #[cfg(test)]
+            {
+                frozen_fill.unwrap_or_else(|| fill.value_at(now))
+            }
+            #[cfg(not(test))]
+            {
+                fill.value_at(now)
+            }
+        };
+        let refresh_harnesses: Vec<HarnessKind> = HarnessKind::ALL
             .into_iter()
             .filter(|harness| {
-                usage.task.is_none()
-                    && usage
+                self.usage.task.is_none()
+                    && self
+                        .usage
                         .snapshot(*harness)
                         .is_some_and(|entry| entry.manual_refresh)
             })
-            .map(|harness| {
-                button(
-                    format!("usage-refresh-{}", harness.as_str()),
-                    format!("Refresh {}", harness.display_name()),
-                )
-                .on_click(cx.listener(move |shell, _, _, cx| shell.load_usage(Some(harness), cx)))
-            });
+            .collect();
+        let refreshing = self.usage.refresh == RefreshState::Running;
+        let failed = self.usage.refresh == RefreshState::Failed;
+
+        let mut actions = div().flex().items_center().gap(unit(8.0));
+        if refreshing {
+            actions = actions.child(
+                div()
+                    .text_size(unit(12.0))
+                    .text_color(colors::TEXT_3.to_hsla())
+                    .child("Refreshing…"),
+            );
+        }
+        for harness in refresh_harnesses {
+            let selector = format!("usage-refresh-{}", harness.as_str());
+            actions = actions.child(
+                shared_button(selector.clone(), Button::Bordered, true, window, cx)
+                    .debug_selector(move || selector.clone())
+                    .on_click(
+                        cx.listener(move |shell, _, _, cx| shell.load_usage(Some(harness), cx)),
+                    )
+                    .child(format!("Refresh {}", harness.display_name())),
+            );
+        }
         let header = div()
+            .debug_selector(|| "usage-limits-header".into())
+            .pt(unit(6.0))
             .flex()
             .items_center()
             .justify_between()
-            .child(section_label("USAGE LIMITS"))
-            .when(usage.refresh == RefreshState::Running, |row| {
-                row.child("Refreshing…")
-            })
-            .children(refresh);
+            .gap(unit(8.0))
+            .child(
+                div()
+                    .debug_selector(|| "usage-limits-label".into())
+                    .child(shared_section_label("USAGE LIMITS")),
+            )
+            .child(actions);
+
+        let usage = &self.usage;
         let table_header = div()
+            .debug_selector(|| "usage-table-header".into())
             .flex()
-            .gap(px(10.0))
-            .text_color(colors::TEXT_2.to_hsla())
-            .child(div().w(px(170.0)).child("Harness"))
-            .child(div().flex_1().min_w(px(0.0)).child("5-hour window"))
-            .child(div().flex_1().min_w(px(0.0)).child("Weekly window"));
+            .items_center()
+            .gap(unit(20.0))
+            .h(unit(32.0))
+            .text_size(unit(11.5))
+            .text_color(colors::TEXT_MUTED.to_hsla())
+            .child(div().w(unit(170.0)).flex_none().child("Harness"))
+            .child(div().flex_1().min_w(unit(0.0)).child("5-hour window"))
+            .child(div().flex_1().min_w(unit(0.0)).child("Weekly window"));
+
         let rows = HarnessKind::ALL.into_iter().map(|harness| {
-            let name = harness_label(harness);
+            let name = harness.display_name();
             let account = usage.account(harness).map(str::to_owned);
             let label = div()
-                .w(px(170.0))
-                .flex_shrink_0()
+                .w(unit(170.0))
+                .flex_none()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
-                .child(name)
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(colors::TEXT.to_hsla())
+                        .child(name),
+                )
                 .when_some(account, |label, account| {
                     let selector = format!("usage-table-{}-account-{account}", harness.as_str());
                     let presence_selector = format!("usage-table-{}-account", harness.as_str());
                     label.child(
                         div()
-                            .min_w(px(0.0))
+                            .min_w(unit(0.0))
                             .debug_selector(move || presence_selector.clone())
                             .child(
                                 div()
                                     .truncate()
                                     .font_family(self.fonts.mono.clone())
-                                    .text_size(px(10.5))
-                                    .text_color(colors::TEXT_2.to_hsla())
+                                    .text_size(unit(10.5))
+                                    .text_color(colors::TEXT_MUTED.to_hsla())
                                     .debug_selector(move || selector.clone())
                                     .child(account),
                             ),
@@ -431,6 +528,7 @@ impl ZainoShell {
                 .when(usage.is_limited(harness), |label| {
                     label.child(
                         div()
+                            .text_size(unit(11.0))
                             .text_color(colors::WARNING.to_hsla())
                             .child("Limit reached"),
                     )
@@ -441,12 +539,17 @@ impl ZainoShell {
                     .iter()
                     .filter(|window| window.duration_seconds == Some(period.seconds()))
                     .peekable();
-                let mut cell = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(5.0));
+                let mut cell = div()
+                    .flex_1()
+                    .min_w(unit(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(unit(5.0));
                 if windows.peek().is_none() {
-                    return cell.child(tick_bar(harness, period, None));
+                    return cell.child(tick_bar(harness, period, None, progress));
                 }
                 for window in windows {
-                    cell = cell.child(tick_bar(harness, period, Some(window)).when(
+                    cell = cell.child(tick_bar(harness, period, Some(window), progress).when(
                         window.label != period.title(),
                         |bar| {
                             bar.child(
@@ -459,6 +562,7 @@ impl ZainoShell {
                                         )
                                     })
                                     .truncate()
+                                    .text_size(unit(11.5))
                                     .text_color(colors::TEXT_2.to_hsla())
                                     .child(window.label.clone()),
                             )
@@ -472,58 +576,76 @@ impl ZainoShell {
                 .iter()
                 .filter(|window| window.duration_seconds.is_none())
                 .map(|window| {
-                    let percent = percent_label(window.used_percent, "—");
+                    let target = percent_label(window.used_percent, "—");
+                    let displayed = fill_label(window.used_percent, progress, "—");
                     div()
-                        .debug_selector(|| format!("usage-unclassified-{}-{percent}", window.label))
+                        .debug_selector(|| format!("usage-unclassified-{}-{target}", window.label))
                         .flex()
-                        .gap(px(10.0))
+                        .items_center()
+                        .gap(unit(20.0))
                         .child(
                             div()
-                                .w(px(170.0))
-                                .flex_shrink_0()
+                                .w(unit(170.0))
+                                .flex_none()
                                 .text_color(colors::TEXT_2.to_hsla())
                                 .child("Window unknown"),
                         )
-                        .child(div().flex_1().min_w(px(0.0)).child(window.label.clone()))
+                        .child(div().flex_1().min_w(unit(0.0)).child(window.label.clone()))
                         .child(
                             div()
-                                .text_color(bar_color(harness, window.used_percent))
-                                .child(percent),
+                                .flex_none()
+                                .w(unit(34.0))
+                                .text_right()
+                                .text_color(colors::TEXT.to_hsla())
+                                .font_features(tabular_figures())
+                                .child(displayed),
                         )
                 });
             div()
+                .debug_selector(move || format!("usage-row-{}", harness.as_str()))
+                .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
-                .py(px(8.0))
+                .justify_center()
+                .gap(unit(5.0))
+                .min_h(unit(46.0))
                 .border_t_1()
                 .border_color(colors::BORDER_FAINT.to_hsla())
                 .child(
                     div()
                         .flex()
-                        .gap(px(10.0))
-                        .items_start()
+                        .gap(unit(20.0))
+                        .items_center()
                         .child(label)
                         .children(periods),
                 )
                 .children(models)
         });
+
+        let mut card = surface()
+            .debug_selector(|| "usage-limits-card".into())
+            .px(unit(16.0))
+            .py(unit(2.0))
+            .flex()
+            .flex_col()
+            .text_size(unit(13.0))
+            .text_color(colors::TEXT.to_hsla());
+        if failed {
+            card = card.child(
+                div()
+                    .py(unit(6.0))
+                    .text_color(colors::DANGER.to_hsla())
+                    .child("Usage refresh failed."),
+            );
+        }
+        card = card.child(table_header).children(rows);
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .text_size(px(12.0))
+                .gap(unit(12.0))
                 .child(header)
-                .when(usage.refresh == RefreshState::Failed, |table| {
-                    table.child(
-                        div()
-                            .text_color(colors::DANGER.to_hsla())
-                            .child("Usage refresh failed."),
-                    )
-                })
-                .child(table_header)
-                .children(rows),
+                .child(card),
         )
     }
 }
@@ -594,49 +716,123 @@ fn percent_ratio(percent: f64) -> f32 {
     (percent.clamp(0.0, 100.0) / 100.0) as f32
 }
 
-fn tick_bar(harness: HarnessKind, period: Period, window: Option<&UsageWindowDto>) -> Div {
+fn tick_bar(
+    harness: HarnessKind,
+    period: Period,
+    window: Option<&UsageWindowDto>,
+    progress: f32,
+) -> Div {
     let value = window.and_then(|window| window.used_percent);
-    let filled = value
-        .map_or(0.0, |percent| percent_ratio(percent) * 24.0)
-        .ceil();
-    let tint = bar_color(harness, value);
+    let target = percent_label(value, "unknown");
+    let displayed = fill_label(value, progress, "—");
+    let filled = filled_ticks(value, progress);
+    let tint = table_tick_color(harness, value);
+    let root_selector = format!(
+        "usage-table-{}-{}-{}",
+        harness.as_str(),
+        period.id(),
+        target
+    );
+    let ticks_selector = format!(
+        "usage-ticks-{}-{}-{}",
+        harness.as_str(),
+        period.id(),
+        filled
+    );
+    let fill_selector = format!(
+        "usage-fill-{}-{}-{}",
+        harness.as_str(),
+        period.id(),
+        displayed
+    );
+    let value_color = if value.is_some() {
+        colors::TEXT.to_hsla()
+    } else {
+        colors::TEXT_MUTED.to_hsla()
+    };
     let ticks = (0_u8..24).map(|tick| {
         div()
             .flex_1()
-            .max_w(px(12.0))
-            .h(px(12.0))
-            .rounded(px(2.0))
-            .bg(if f32::from(tick) < filled {
+            .max_w(unit(12.0))
+            .h(unit(12.0))
+            .rounded(unit(2.0))
+            .bg(if usize::from(tick) < filled {
                 tint
             } else {
                 colors::TRACK_TICK.to_hsla()
             })
     });
     div()
-        .debug_selector(|| {
-            format!(
-                "usage-table-{}-{}-{}",
-                harness.as_str(),
-                period.id(),
-                percent_label(value, "unknown")
-            )
-        })
+        .debug_selector(move || root_selector.clone())
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(unit(4.0))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .child(div().flex_1().flex().gap(px(2.0)).children(ticks))
+                .gap(unit(10.0))
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .text_color(tint)
-                        .child(percent_label(value, "—")),
+                        .debug_selector(move || ticks_selector.clone())
+                        .flex_1()
+                        .flex()
+                        .gap(unit(2.0))
+                        .children(ticks),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || fill_selector.clone())
+                        .flex_none()
+                        .w(unit(34.0))
+                        .text_right()
+                        .text_color(value_color)
+                        .font_features(tabular_figures())
+                        .child(displayed),
                 ),
         )
+}
+
+fn tabular_figures() -> gpui::FontFeatures {
+    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}
+
+fn table_tick_color(harness: HarnessKind, value: Option<f64>) -> gpui::Hsla {
+    match value {
+        Some(pct) if pct >= WARNING_PERCENT => colors::WARNING.to_hsla(),
+        Some(_) if harness == HarnessKind::DEFAULT => colors::USAGE_BAR_LIGHT.to_hsla(),
+        Some(_) => rgb(harness.identity_rgb()).into(),
+        None => colors::TEXT_MUTED.to_hsla(),
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "24 ticks fit in usize and the fraction is clamped"
+)]
+fn filled_ticks(percent: Option<f64>, progress: f32) -> usize {
+    let Some(percent) = percent else {
+        return 0;
+    };
+    let filled = (percent.clamp(0.0, 100.0) / 100.0 * 24.0 * f64::from(progress.clamp(0.0, 1.0)))
+        .round() as usize;
+    filled.min(24)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the displayed percentage is clamped to 0..=100"
+)]
+fn filled_percent(percent: Option<f64>, progress: f32) -> Option<u32> {
+    percent
+        .map(|value| (value.clamp(0.0, 100.0) * f64::from(progress.clamp(0.0, 1.0))).round() as u32)
+}
+
+fn fill_label(percent: Option<f64>, progress: f32, unknown: &str) -> String {
+    filled_percent(percent, progress)
+        .map_or_else(|| unknown.to_owned(), |value| format!("{value}%"))
 }
 
 #[cfg(test)]
@@ -646,6 +842,18 @@ mod tests {
     use crate::daemon_client::{DaemonClient as _, MockDaemonClient};
     use gpui::{AppContext as _, TestAppContext};
     use std::sync::Arc;
+
+    #[test]
+    fn usage_fill_starts_at_zero_and_reaches_the_target() {
+        assert_eq!(filled_percent(Some(86.0), 0.0), Some(0));
+        assert_eq!(filled_percent(Some(86.0), 1.0), Some(86));
+        assert_eq!(filled_percent(None, 0.5), None);
+        assert_eq!(filled_ticks(Some(86.0), 0.0), 0);
+        assert_eq!(filled_ticks(Some(86.0), 1.0), 21);
+        assert_eq!(filled_ticks(None, 0.5), 0);
+        assert_eq!(fill_label(Some(86.0), 0.5, "—"), "43%");
+        assert_eq!(fill_label(None, 0.5, "—"), "—");
+    }
 
     #[gpui::test]
     async fn failed_usage_get_keeps_last_observation(app: &mut TestAppContext) {

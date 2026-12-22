@@ -88,17 +88,22 @@ pub(crate) fn section_label(title: &str) -> Div {
         .child(title.to_uppercase())
 }
 
-pub(crate) fn card(title: &'static str) -> Div {
+/// Shared card surface without padding or content.
+pub(crate) fn surface() -> Div {
     div()
-        .debug_selector(move || title.into())
         .w_full()
         .flex_none()
-        .px(unit(16.))
-        .py(unit(14.))
         .rounded(unit(16.))
         .border_1()
         .border_color(colors::BORDER_CARD.to_hsla())
         .bg(colors::BG_CARD.to_hsla())
+}
+
+pub(crate) fn card(title: &'static str) -> Div {
+    surface()
+        .debug_selector(move || title.into())
+        .px(unit(16.))
+        .py(unit(14.))
         .flex()
         .flex_col()
         .gap(unit(8.))

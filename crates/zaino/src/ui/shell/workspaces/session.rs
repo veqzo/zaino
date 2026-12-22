@@ -74,6 +74,7 @@ pub(super) struct Sessions {
     timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
     drafts: HashMap<String, composer::Draft>,
+    pub(super) progress_pill: crate::ui::progress_pill::ProgressPillState,
     completion_workspace: Option<String>,
     degraded_completion_workspaces: HashSet<String>,
     island: island::Island,
@@ -213,6 +214,10 @@ impl ZainoShell {
                 Some(SessionEventKind::ModelModeChanged { model, mode }) => {
                     session.model.clone_from(model);
                     session.mode.clone_from(mode);
+                    true
+                }
+                Some(SessionEventKind::ProgressChanged { progress }) => {
+                    session.progress = Some(progress.clone());
                     true
                 }
                 _ => false,

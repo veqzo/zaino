@@ -862,11 +862,11 @@ impl ZainoShell {
                         .on_click(cx.listener(|this, _, _, cx| this.retry_daemon(cx)))
                         .child("Retry"),
                 )
-                .children(self.offline_draft(window, cx)),
+                .children(self.offline_draft(window, cx, now)),
             ConnectionState::Connected { .. } => match self.state.route {
                 NavRoute::AgentConfig(_) => self.render_agent_config_page(cx, now),
                 NavRoute::Settings => div().size_full().child(self.settings_page.clone()),
-                NavRoute::Workspace => self.render_workspace_content(window, cx),
+                NavRoute::Workspace => self.render_workspace_content(window, cx, now),
                 NavRoute::Lineups => self.render_lineups(window, cx, now),
                 NavRoute::SkillPackages => skill_packages::render_skill_packages_page(
                     &self.skill_packages,

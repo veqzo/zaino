@@ -44,6 +44,7 @@ win32job = "2.1"
 nix = { version = "0.32", default-features = false, features = ["signal"] }
 
 [dev-dependencies]
+ttf-parser = "0.25.1"
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 zaino = { path = ".", features = ["test-support"] }

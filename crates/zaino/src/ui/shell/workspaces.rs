@@ -509,13 +509,12 @@ impl ZainoShell {
             new_session,
             content
                 .child(
-                    div()
+                    crate::theme::typography(crate::theme::TextRole::Section)
                         .px(px(6.0))
                         .py(px(6.0))
                         .mt(px(6.0))
                         .border_t_1()
                         .border_color(colors::BORDER_FAINT.to_hsla())
-                        .text_size(px(10.0))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child("WORKSPACES"),
                 )

@@ -222,9 +222,86 @@ pub mod layout {
     pub const FONT_MONO: &str = "Geist Mono";
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TextRole {
+    Body,
+    Section,
+    NewSession,
+    BigNumber,
+}
+
+pub(crate) fn typography(role: TextRole) -> gpui::Div {
+    use gpui::{Styled as _, px};
+    let element = gpui::div();
+    match role {
+        TextRole::Body => element
+            .text_size(px(13.))
+            .line_height(gpui::relative(1.5))
+            .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
+                "tnum".into(),
+                1,
+            )]))),
+        TextRole::Section => element.text_size(px(10.5)),
+        TextRole::NewSession => element
+            .text_size(px(26.))
+            .font_weight(gpui::FontWeight::MEDIUM),
+        TextRole::BigNumber => element
+            .text_size(px(34.))
+            .font_weight(gpui::FontWeight::MEDIUM),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ColorToken, colors, layout};
+
+    use super::{
+        TextRole::{BigNumber, Body, NewSession, Section},
+        typography,
+    };
+    use gpui::{FontWeight, Styled as _, px, relative};
+
+    #[test]
+    fn client_typography_body() {
+        let mut root = typography(Body);
+        let style = root.text_style();
+        assert_eq!(style.font_size, Some(px(13.).into()));
+        assert_eq!(style.line_height, Some(relative(1.5)));
+    }
+    #[test]
+    fn client_typography_digits() {
+        let mut root = typography(Body);
+        let style = root.text_style();
+        assert_eq!(
+            style
+                .font_features
+                .as_ref()
+                .expect("digit features")
+                .tag_value_list(),
+            &[("tnum".to_owned(), 1)]
+        );
+    }
+    #[test]
+    fn client_typography_section() {
+        let mut element = typography(Section);
+        let text = element.text_style();
+        assert_eq!(text.font_size, Some(px(10.5).into()));
+    }
+
+    #[test]
+    fn client_typography_new_session() {
+        let mut element = typography(NewSession);
+        let text = element.text_style();
+        assert_eq!(text.font_size, Some(px(26.0).into()));
+        assert_eq!(text.font_weight, Some(FontWeight::MEDIUM));
+    }
+    #[test]
+    fn client_typography_big_number() {
+        let mut element = typography(BigNumber);
+        let text = element.text_style();
+        assert_eq!(text.font_size, Some(px(34.0).into()));
+        assert_eq!(text.font_weight, Some(FontWeight::MEDIUM));
+    }
 
     #[test]
     fn theme_tokens_match_design_spec_hex_values() {

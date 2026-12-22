@@ -1,0 +1,126 @@
+#[path = "../../../tests/fixtures/screenshot_demo.rs"]
+mod demo;
+use super::{AgentConfigMode, SidebarItem, ZainoShell};
+use crate::{
+    assets::{BundledFonts, ZainoAssets, register_bundled_fonts},
+    daemon_client::{DaemonClient, MockDaemonClient},
+    model::workspaces::Tab,
+};
+use anyhow::Context as _;
+use gpui::{AppContext as _, HeadlessAppContext, px, size};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+type Setup<'a> = dyn Fn(&mut ZainoShell, &mut gpui::Window, &mut gpui::Context<ZainoShell>) + 'a;
+
+#[test]
+#[ignore = "#249 requires a headless renderer, run scripts/screenshots.sh"]
+fn capture_client_views() -> anyhow::Result<()> {
+    // A direct --ignored run must never load or save the developer's tab layout.
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    anyhow::ensure!(
+        home.parent()
+            .is_some_and(|parent| output.canonicalize().is_ok_and(|dir| dir == parent))
+            && home.is_absolute()
+            && std::env::var_os("ZAINO_CLIENT_CONFIG_DIR").as_deref()
+                == Some(home.join("config").as_os_str()),
+        "Run sh scripts/screenshots.sh to isolate Client settings"
+    );
+    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    let client = Arc::new(MockDaemonClient::new());
+    let session = runtime.block_on(demo::populate(&client))?;
+    let mut init = runtime.block_on(client.initialize())?;
+    init.capabilities.usage = true;
+    init.capabilities.supported_harnesses = zaino_protocol::HarnessKind::ALL.into();
+    init.machine = Some("local".into());
+    let mut app = HeadlessAppContext::with_platform(
+        Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Figtree")),
+        Arc::new(ZainoAssets),
+        || {
+            gpui_platform::current_headless_renderer().context(if cfg!(target_os = "linux") {
+                "Headless capture requires a Vulkan driver (Mesa lavapipe or hardware)"
+            } else {
+                "Headless capture requires Metal"
+            })
+        },
+    );
+    app.allow_parking();
+    let fonts = register_bundled_fonts(app.text_system(), BundledFonts::embedded())?;
+    let window = app.open_window(size(px(1280.), px(800.)), |_, cx| {
+        cx.new(|cx| ZainoShell::new_with_client(runtime.clone(), fonts, client, init, cx))
+    })?;
+    app.simulate_window_scale_factor_change(window.into(), 1.);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.run_until_parked();
+        if window.update(&mut app, |shell, _, _| {
+            shell.workspace_shell.model.session(&session).is_some()
+        })? {
+            break;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "demo Session did not load");
+        std::thread::yield_now();
+    }
+    let mut shot = |name: &str, setup: &Setup<'_>| -> anyhow::Result<()> {
+        window.update(&mut app, |shell, window, cx| {
+            setup(shell, window, cx);
+            cx.notify();
+        })?;
+        // Tokio resolves mock RPCs outside GPUI's simulated clock.
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            app.run_until_parked();
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+        }
+        app.run_until_parked();
+        window.update(&mut app, |_, window, cx| {
+            window.refresh();
+            cx.notify();
+        })?;
+        app.run_until_parked();
+        let image = app
+            .capture_screenshot(window.into())
+            .context("cannot render Client")?;
+        assert_eq!(image.dimensions(), (1280, 800));
+        image.save(output.join(format!("{name}.png")))?;
+        Ok(())
+    };
+    shot("01-session", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
+    })?;
+    shot("03-panel", &|s, _, cx| s.toggle_panel(cx))?;
+    shot("14-diff-modified", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| {
+            m.open(Tab::Diff {
+                session: session.clone(),
+                path: demo::FILE.into(),
+            })
+        });
+    })?;
+    shot("06-new-session", &|s, _, cx| s.open_new_session_tab(cx))?;
+    shot("07-lineups", &|s, w, cx| {
+        s.activate_sidebar(SidebarItem::Lineups, w, cx);
+    })?;
+    shot("08-agent-config", &|s, _, cx| {
+        s.open_store_file("skills/auth-oauth-pkce/SKILL.md", cx);
+    })?;
+    shot("effective", &|s, _, cx| {
+        s.set_agent_config_mode(AgentConfigMode::Effective, cx);
+    })?;
+    shot("10-settings", &|s, w, cx| {
+        s.activate_sidebar(SidebarItem::Settings, w, cx);
+    })?;
+    shot("skill-packages", &|s, w, cx| {
+        s.activate_sidebar(SidebarItem::SkillPackages, w, cx);
+    })?;
+    shot("09-search", &|s, w, cx| s.toggle_palette(w, cx))?;
+    shot("add-package", &|s, w, cx| {
+        s.toggle_palette(w, cx);
+        s.packages_open_dialog(w, cx);
+    })?;
+    Ok(())
+}

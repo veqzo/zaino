@@ -104,6 +104,7 @@ impl ApprovedCommands {
             harness: candidate.harness.as_str().to_owned(),
             store_path: candidate.store_path.to_owned(),
             old: None,
+            old_not_compared: true,
             new: command.preview(None, secrets),
         })
     }
@@ -137,6 +138,11 @@ fn save(paths: &DaemonPaths, record: &Record) -> Result<(), GenerateError> {
 }
 
 const WORKSPACE: &str = "workspace";
+
+/// Agent-triggered Workspace scripts need explicit IDs, so `approve --all` leaves them out.
+pub(crate) fn is_workspace_script(entry: &PendingApproval) -> bool {
+    entry.harness == WORKSPACE
+}
 
 /// Merge Session refusals with the latest decisions under the record lock.
 pub(crate) fn record_refusals(
@@ -200,6 +206,7 @@ pub(crate) fn workspace_script(
         harness: WORKSPACE.to_owned(),
         store_path,
         old: None,
+        old_not_compared: false,
         new: format!("{text:?}"),
     });
     save(paths, &record)?;
@@ -229,21 +236,18 @@ pub(crate) fn remove_workspace_pending(
 pub(crate) struct ApproveOutcome {
     pub(crate) result: ConfigApproveResult,
     pub(crate) approved_entries: Vec<PendingApproval>,
-    pub(crate) skipped_workspace: usize,
 }
 
 pub(crate) fn approve(
     paths: &DaemonPaths,
     ids: &[String],
-    all: bool,
 ) -> Result<ConfigApproveResult, GenerateError> {
-    approve_with_details(paths, ids, all).map(|outcome| outcome.result)
+    approve_with_details(paths, ids).map(|outcome| outcome.result)
 }
 
 pub(crate) fn approve_with_details(
     paths: &DaemonPaths,
     ids: &[String],
-    all: bool,
 ) -> Result<ApproveOutcome, GenerateError> {
     let _lock = lock_record(paths)?;
     let mut record = load(paths)?.unwrap_or_default();
@@ -256,9 +260,7 @@ pub(crate) fn approve_with_details(
     let mut approved_entries = Vec::new();
     let mut retained = Vec::with_capacity(record.pending.len());
     for entry in record.pending.drain(..) {
-        // `--all` approves only native entries; agent-triggered workspace scripts
-        // require explicit IDs after reviewing the checkout and command text.
-        if (all && entry.harness != WORKSPACE) || ids.contains(&entry.id) {
+        if ids.contains(&entry.id) {
             record.approved.insert(entry.id.clone());
             approved_entries.push(entry);
         } else {
@@ -270,22 +272,12 @@ pub(crate) fn approve_with_details(
     if approved > 0 {
         save(paths, &record)?;
     }
-    let skipped_workspace = if all {
-        record
-            .pending
-            .iter()
-            .filter(|entry| entry.harness == WORKSPACE)
-            .count()
-    } else {
-        0
-    };
     Ok(ApproveOutcome {
         result: ConfigApproveResult {
             approved,
             pending_approvals: record.pending,
         },
         approved_entries,
-        skipped_workspace,
     })
 }
 
@@ -375,6 +367,7 @@ impl Approvals {
             harness: candidate.harness.as_str().to_owned(),
             store_path: candidate.store_path.to_owned(),
             old: old.map(|entry| entry.command().preview(Some(&entry.value), secrets)),
+            old_not_compared: false,
             new: command.preview(None, secrets),
         };
         if prompt(&pending) {

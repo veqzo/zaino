@@ -26,7 +26,7 @@ use crate::model::effective::{
     token_hint, token_label,
 };
 use crate::motion::Tween;
-use crate::theme::{ColorToken, colors, layout};
+use crate::theme::{ColorToken, colors, layout, unit};
 use crate::ui::segmented::{
     SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, StackedBar, highlight_overlay,
     segment_fractions,
@@ -1071,15 +1071,16 @@ impl EffectiveConfigView {
         values: &[f32; BAR_SEGMENTS],
     ) -> AnyElement {
         let mut bar = div()
-            .h(px(7.0))
+            .h(unit(7.0))
             .w_full()
-            .rounded(px(4.0))
+            .rounded(unit(4.0))
             .overflow_hidden()
             .bg(colors::TRACK.to_hsla())
             .flex();
-        for (total, value) in totals.iter().zip(values) {
+        for (index, (total, value)) in totals.iter().zip(values).enumerate() {
             bar = bar.child(
                 div()
+                    .debug_selector(move || format!("category-bar-segment-{index}"))
                     .h_full()
                     .w(relative(*value))
                     .flex_shrink_0()
@@ -1406,13 +1407,14 @@ pub(crate) fn render_source_pill(source: &SourceKind) -> AnyElement {
         SourceKind::Leak { .. } => ("Leak", colors::DANGER, colors::PILL_LEAK_BG),
     };
     div()
-        .h(px(18.0))
-        .px(px(8.0))
-        .rounded(px(6.0))
+        .h(unit(18.0))
+        .px(unit(8.0))
+        .rounded(unit(6.0))
         .bg(background.to_hsla())
         .flex()
         .items_center()
-        .text_size(px(11.0))
+        .flex_shrink_0()
+        .text_size(unit(11.0))
         .text_color(text.to_hsla())
         .child(label)
         .into_any_element()

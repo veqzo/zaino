@@ -1,4 +1,6 @@
 mod completion;
+#[cfg(unix)]
+mod github;
 mod guards;
 mod lineups;
 mod orchestration;
@@ -26,7 +28,6 @@ use tokio_util::sync::CancellationToken;
 use zaino_config::{LocalSettings, MachineName, init_store};
 use zaino_daemon::{
     DaemonPaths, FakeHarnessAdapter, PathOverrides, ServeConfig, ServeHandle, save_local_settings,
-    start_server,
 };
 use zaino_protocol::{
     DOMAIN_ERROR, DaemonAuth, INCOMPATIBLE_VERSION, METHOD_INITIALIZE, METHOD_SESSION_ARCHIVE,
@@ -57,6 +58,14 @@ impl SessionTestHarness {
     }
 
     async fn start_in(tmp: TempDir, init: bool) -> anyhow::Result<Self> {
+        Self::start_with_github(tmp, init, None).await
+    }
+
+    async fn start_with_github(
+        tmp: TempDir,
+        init: bool,
+        api: Option<SocketAddr>,
+    ) -> anyhow::Result<Self> {
         let overrides = PathOverrides {
             home_dir: Some(tmp.path().to_path_buf()),
             store_dir: Some(tmp.path().join(".zaino")),
@@ -77,12 +86,16 @@ impl SessionTestHarness {
             )?;
         }
 
-        let handle = start_server(ServeConfig {
-            paths,
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            env_role: None,
-            shutdown: CancellationToken::new(),
-        })
+        let handle = zaino_daemon::start_server_for_github_test(
+            ServeConfig {
+                paths,
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                env_role: None,
+                shutdown: CancellationToken::new(),
+            },
+            tmp.path().join("bin"),
+            api,
+        )
         .await?;
 
         let token = std::fs::read_to_string(&handle.token_path)?;

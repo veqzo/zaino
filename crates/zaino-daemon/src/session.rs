@@ -5,8 +5,10 @@ pub(crate) mod adapter;
 mod config;
 mod credential_relay;
 mod discovery;
+pub(crate) mod github;
 mod progress;
 pub(crate) mod store;
+mod ticket_cache;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -152,6 +154,7 @@ impl SessionRecord {
         dto.progress = dto.progress.filter(|p| p.binding.is_some() || p.pinned);
         if let Some(progress) = &mut dto.progress {
             progress.step = None;
+            progress.github = zaino_protocol::TicketSnapshot::default();
         }
         PersistedSessionMeta {
             dto,
@@ -246,6 +249,7 @@ pub(crate) struct SessionManager {
     next_reservation_seq: AtomicU64,
     endpoint: std::net::SocketAddr,
     sessions: RwLock<BTreeMap<String, Arc<SessionEntry>>>,
+    ticket_bindings_changed: tokio::sync::Notify,
     result_ready: Arc<tokio::sync::Notify>,
     next_session_seq: AtomicU64,
     next_perm_seq: AtomicU64,
@@ -331,6 +335,7 @@ impl SessionManager {
             discovery: discovery::Registry::default(),
             reserved_children: std::sync::Mutex::new(HashMap::new()),
             next_reservation_seq: AtomicU64::new(1),
+            ticket_bindings_changed: tokio::sync::Notify::new(),
             result_ready: Arc::default(),
             next_session_seq: AtomicU64::new(max_seq_num + 1),
             next_perm_seq: AtomicU64::new(1),
@@ -622,6 +627,9 @@ impl SessionManager {
         drop(sessions);
         drop(tree);
 
+        if final_dto.progress.is_some() {
+            self.ticket_bindings_changed.notify_one();
+        }
         self.spawn_incoming_pump(session_id, entry, acp, in_rx);
         launch.keep_config();
         Ok(final_dto)
@@ -761,6 +769,7 @@ impl SessionManager {
                 },
             );
             if changed {
+                self.ticket_bindings_changed.notify_one();
                 let progress = guard.dto.progress.clone().unwrap_or_default();
                 record_and_emit(
                     &mut guard,
@@ -1186,6 +1195,7 @@ impl SessionManager {
             let mut guard = entry.record.lock().await;
             guard.archiving = true;
             guard.dto.archived = true;
+            self.ticket_bindings_changed.notify_one();
             guard.active_turn = None;
             guard.pending_permissions.clear();
             clear_live_selections(&mut guard, &self.notifications);

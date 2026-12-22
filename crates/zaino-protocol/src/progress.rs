@@ -11,9 +11,93 @@ pub struct SessionProgress {
     /// Whether a manual pin controls the binding.
     #[serde(default)]
     pub pinned: bool,
+    /// Last GitHub read for the binding.
+    #[serde(flatten)]
+    pub github: TicketSnapshot,
     /// Absent when the plan has no current entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<SessionStep>,
+}
+
+/// Data from the most recent refresh of a bound Ticket.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketSnapshot {
+    /// Last known Ticket, cleared when GitHub reports not found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<TicketData>,
+    /// A failed refresh left last-known data in use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    /// Time of the last successful read, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_ms: Option<u64>,
+    /// Recovery reason for the last failed refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_reason: Option<TicketError>,
+}
+
+/// Read-only Ticket fields used by Session Progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketData {
+    /// Bound issue title.
+    pub title: String,
+    /// Bound issue state.
+    pub state: TicketState,
+    /// Parent Spec when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec: Option<ParentSpec>,
+    /// Child count when the bound issue itself has children.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counts: Option<SpecCounts>,
+}
+
+/// GitHub issue state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TicketState {
+    /// Open issue.
+    Open,
+    /// Closed issue.
+    Closed,
+}
+
+/// Parent Spec in the issue hierarchy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentSpec {
+    /// Issue number.
+    pub number: u64,
+    /// Issue title.
+    pub title: String,
+    /// Child progress.
+    #[serde(flatten)]
+    pub counts: SpecCounts,
+}
+
+/// Spec child completion totals.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecCounts {
+    /// Closed children.
+    pub closed: u64,
+    /// All children.
+    pub total: u64,
+}
+
+/// Credential and service failures safe to send to a Client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketError {
+    /// GitHub CLI executable was absent.
+    GhMissing,
+    /// No usable credential for the host.
+    GhNotSignedIn,
+    /// GitHub rejected the reread credential.
+    CredentialRejected,
+    /// Ticket is unavailable to this account.
+    NotFound,
+    /// GitHub limited requests.
+    RateLimited,
+    /// Service or transport failure.
+    Network,
 }
 
 /// Ticket observed for a Session.

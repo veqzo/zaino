@@ -1,0 +1,276 @@
+use crate::daemon_client::{DaemonClient, MockDaemonClient};
+use zaino_protocol::{
+    ConfigCategoryKind, ConfigListResult, DiffFile, DiffStatus, EffectiveComputeResult,
+    EffectiveConfigRowDto, FileDiff, HarnessKind, ItemSourceDto, LineupAssignmentDto, LineupDto,
+    LineupListResult, LoadTimingKind, PackageListItemDto, PackagesListResult, PermissionOptionDto,
+    SessionCreateParams, SessionEventEnvelope, SessionEventKind, SessionStateKind,
+    StoreEntrySummary, TokenEstimateDto, UpstreamStatusDto, UsageGetResult, UsageSnapshot,
+    UsageStatus, UsageWindowDto, WorkspaceAddParams,
+};
+
+pub(super) const FILE: &str = "crates/zaino-ui/src/tab_bar.rs";
+
+pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<String> {
+    use HarnessKind::{Agy, Claude};
+    use SessionStateKind::{Error, NeedsYou, Running, WaitingForReply};
+    let mut active = None;
+    for (path, sessions) in [
+        (
+            "zaino",
+            vec![
+                ("Fix GPUI focus ring", Claude, NeedsYou),
+                ("Trace SSH reconnect loop", Agy, Running),
+            ],
+        ),
+        (
+            "zaino-wt-login",
+            vec![
+                ("PKCE token refresh flow", Claude, Running),
+                ("Audit session cookie flags", Agy, WaitingForReply),
+            ],
+        ),
+        ("dotfiles", vec![("Sync Neovim LSP keymaps", Agy, Error)]),
+    ] {
+        let workspace = client
+            .workspace_add(WorkspaceAddParams {
+                path: format!("/demo/{path}"),
+                confirmed_common_dir: None,
+            })
+            .await?
+            .workspace;
+        for (title, harness, state) in sessions {
+            let session = client
+                .session_create(SessionCreateParams {
+                    workspace_id: workspace.id.clone(),
+                    title: Some(title.into()),
+                    harness: harness.as_str().into(),
+                    role: None,
+                    model: None,
+                })
+                .await?
+                .session;
+            client.set_session_state(&session.id, state);
+            active.get_or_insert(session.id);
+        }
+    }
+    let id = active.ok_or_else(|| anyhow::anyhow!("missing demo Session"))?;
+    for (seq, event) in (1..).zip([
+        SessionEventKind::PromptSubmitted {
+            text: PROMPT.into(),
+        },
+        SessionEventKind::AgentMessageChunk { text: REPLY.into() },
+        SessionEventKind::PermissionRequested {
+            request_id: "test".into(),
+            tool_call_id: None,
+            title: "cargo test -p zaino-ui tab_bar_test".into(),
+            policy_files: vec![],
+            options: [("allow_once", "Allow once"), ("reject_once", "Deny")]
+                .map(|(kind, name)| PermissionOptionDto {
+                    option_id: kind.into(),
+                    kind: kind.into(),
+                    name: name.into(),
+                })
+                .into(),
+        },
+    ]) {
+        client.record_session_event(SessionEventEnvelope {
+            session_id: id.clone(),
+            seq,
+            timestamp_ms: 0,
+            event,
+        });
+    }
+    client.set_diff(FileDiff {
+        file: DiffFile {
+            path: FILE.into(),
+            old_path: None,
+            status: DiffStatus::Modified,
+            added: Some(4),
+            removed: Some(1),
+            revision: None,
+            unavailable: None,
+        },
+        patch: PATCH.into(),
+        sizes: None,
+    });
+    let mut settings = client
+        .settings()
+        .ok_or_else(|| anyhow::anyhow!("missing mock settings"))?;
+    settings.recent_directories = vec!["/demo/zaino".into()];
+    client.set_settings(settings);
+    config(client, &id);
+    lineups(client);
+    Ok(id)
+}
+
+fn config(client: &MockDaemonClient, session: &str) {
+    let mut entries = Vec::new();
+    let mut rows = Vec::new();
+    for (name, category, tokens) in [
+        ("auth-oauth-pkce", ConfigCategoryKind::Skills, 340),
+        ("rust-gpui-notes", ConfigCategoryKind::Rules, 720),
+        ("CLAUDE", ConfigCategoryKind::Rules, 480),
+    ] {
+        let skill = category == ConfigCategoryKind::Skills;
+        let path = if skill {
+            format!("skills/{name}/SKILL.md")
+        } else {
+            format!("rules/{name}.md")
+        };
+        client.set_file_content(
+            &path,
+            if skill {
+                SKILL
+            } else {
+                "# Project rules\nKeep focus on the active tab."
+            },
+        );
+        entries.push(StoreEntrySummary {
+            path: path.clone(),
+            category,
+            name: name.into(),
+            approx_tokens: Some(tokens),
+            drifted: skill,
+            native_path: Some(format!("/demo/.claude/{path}")),
+            one_to_one: true,
+            adopt_into_source: false,
+        });
+        rows.push(EffectiveConfigRowDto {
+            name: name.into(),
+            path: path.clone(),
+            category,
+            timing: if skill {
+                LoadTimingKind::OnDemand
+            } else {
+                LoadTimingKind::AtStart
+            },
+            source: ItemSourceDto::Zaino {
+                store_path: path,
+                drifted: skill,
+                overridden_by_project: false,
+            },
+            tokens: TokenEstimateDto::Exact { tokens },
+        });
+    }
+    client.set_config_entries(ConfigListResult { entries });
+    client.record_session_config(
+        session.into(),
+        zaino_protocol::SessionEffectiveConfig {
+            rows: rows.clone(),
+            total_at_start_tokens: 1200,
+        },
+    );
+    client.set_effective_result(EffectiveComputeResult {
+        dir: "/demo/zaino".into(),
+        harness: HarnessKind::Claude,
+        machine: "local".into(),
+        role_id: None,
+        role_name: None,
+        harness_installed: true,
+        directory_issue: None,
+        rows,
+        total_at_start_tokens: 1200,
+        warnings: vec![],
+    });
+    client.set_packages(PackagesListResult {
+        packages: vec![PackageListItemDto {
+            name: "developer-tools".into(),
+            repo: "/demo/developer-tools".into(),
+            git_ref: None,
+            commit: "1234567890".repeat(4),
+            license: Some("MIT".into()),
+            skills: vec!["auth-oauth-pkce".into()],
+            patches: vec![],
+            upstream: UpstreamStatusDto::UpToDate,
+        }],
+    });
+}
+
+fn lineups(client: &MockDaemonClient) {
+    let lineups = [
+        (
+            "claude",
+            "Claude orchestrates",
+            "Claude plans and implements, agy explores and reviews.",
+        ),
+        ("agy", "agy only", "Use agy for every Role."),
+    ]
+    .map(|(id, name, description)| LineupDto {
+        id: id.into(),
+        name: name.into(),
+        description: description.into(),
+        thresholds: std::collections::BTreeMap::new(),
+        fallback: None,
+        roles: ["planner", "implementer", "explorer", "reviewer"]
+            .into_iter()
+            .map(|role| {
+                let (harness, model) = match (id, role) {
+                    ("claude", "planner") => (HarnessKind::Claude, "Opus 4.1"),
+                    ("claude", "implementer") => (HarnessKind::Claude, "Sonnet 4.5"),
+                    _ => (HarnessKind::Agy, "agy-pro-2"),
+                };
+                (
+                    role.into(),
+                    LineupAssignmentDto {
+                        harness: harness.as_str().into(),
+                        model: Some(model.into()),
+                    },
+                )
+            })
+            .collect(),
+    })
+    .into();
+    client.set_lineups(
+        LineupListResult {
+            machine: Some("local".into()),
+            active_id: Some("claude".into()),
+            lineups,
+        },
+        None,
+    );
+    client.set_usage(UsageGetResult {
+        harnesses: [(
+            HarnessKind::Claude.as_str().into(),
+            UsageSnapshot {
+                status: UsageStatus::Available,
+                windows: [("5h", 86.), ("7d", 41.)]
+                    .map(|(id, used)| UsageWindowDto {
+                        id: id.into(),
+                        label: id.into(),
+                        duration_seconds: None,
+                        used_percent: Some(used),
+                        resets_at_epoch_seconds: None,
+                    })
+                    .into(),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    });
+}
+
+const PROMPT: &str =
+    "Closing the active tab with Ctrl+W drops focus to the root window. Fix it and add a test.";
+
+const REPLY: &str = "Found it. close_tab changes active_ix without moving focus. I patched it and added a regression test.";
+
+const PATCH: &str = "@@ -138,4 +138,7 @@ impl TabBar
+     pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
++        let was_active = ix == self.active_ix;
+         self.tabs.remove(ix);
+-        self.active_ix = ix.saturating_sub(1);
++        if was_active {
++            self.focus_tab(ix.saturating_sub(1), window, cx);
++        }
+     }
+";
+
+const SKILL: &str = "---
+name: auth-oauth-pkce
+description: Use when changing OAuth or callback servers
+---
+# OAuth with PKCE
+Always use S256 for the code challenge.
+
+- Generate a fresh verifier per request
+- Bind callbacks to the loopback interface";

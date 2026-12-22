@@ -6,6 +6,8 @@ mod lineups;
 mod packages;
 mod palette;
 mod quit;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod screenshots;
 mod ticket_pin;
 mod usage;
 mod workspaces;

@@ -1172,6 +1172,91 @@ async fn project_mcp_servers_are_not_spawned_without_probe_flag() -> anyhow::Res
     Ok(())
 }
 
+fn status_with_broken_claude_hook(harness: &str) -> anyhow::Result<String> {
+    let tmp = TempDir::new()?;
+    let (paths, machine) = mcp_status_paths(&tmp);
+    let hooks = paths.store_root().as_path().join("hooks");
+    fs::write(
+        hooks.join("broken.toml"),
+        "harnesses=['claude']\nevent='PreToolUse'\ntool='shell'\n[command]\nruntime='node'\nscript='missing.js'",
+    )?;
+    fs::write(
+        hooks.join("guard.toml"),
+        "harnesses=['agy']\nevent='PreToolUse'\ntool='shell'\ncommand='echo guard'",
+    )?;
+    let work = tmp.path().join("work");
+    fs::create_dir(&work)?;
+    let out = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, machine.as_str())
+        .arg("status")
+        .arg(&work)
+        .args(["--harness", harness])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    Ok(stdout_text(&out))
+}
+
+#[test]
+fn broken_claude_hook_does_not_hide_pending_agy_hook() -> anyhow::Result<()> {
+    let report = status_with_broken_claude_hook("agy")?;
+    assert!(
+        report.contains("hook:guard") && report.contains("Store hook pending approval"),
+        "{report}"
+    );
+    Ok(())
+}
+
+#[test]
+fn broken_claude_hook_reports_unchecked_approval() -> anyhow::Result<()> {
+    let report = status_with_broken_claude_hook("claude")?;
+    assert!(
+        report.contains("hook:broken")
+            && report.contains("Store hook approval not checked: Zaino could not plan this hook"),
+        "{report}"
+    );
+    Ok(())
+}
+
+#[test]
+fn approval_limits_script_status() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let (paths, machine) = mcp_status_paths(&tmp);
+    let hooks = paths.store_root().as_path().join("hooks");
+    fs::create_dir_all(hooks.join("scripts"))?;
+    fs::write(hooks.join("scripts/guard.js"), "throw Error()")?;
+    fs::write(
+        hooks.join("guard.toml"),
+        "event='PreToolUse'\ntool='shell'\n[command]\nruntime='node'\nscript='guard.js'",
+    )?;
+    let work = tmp.path().join("work");
+    fs::create_dir(&work)?;
+    for pending in [true, false] {
+        for name in ["claude", "agy"] {
+            let out = daemon_cmd(&tmp)
+                .env(ENV_MACHINE, machine.as_str())
+                .arg("status")
+                .arg(&work)
+                .args(["--harness", name])
+                .output()?;
+            let report = stdout_text(&out);
+            assert!(
+                out.status.success() && report.contains("hook:guard"),
+                "{out:?}"
+            );
+            assert_eq!(
+                report.contains("Store hook pending approval"),
+                pending,
+                "{name}: {report}"
+            );
+        }
+        if pending {
+            assert!(!paths.data_dir().join("command-approvals.json").exists());
+            generate_mcp_fixture(&tmp, &machine);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn effective_store_mcp_requires_machine_approval_before_spawn() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;

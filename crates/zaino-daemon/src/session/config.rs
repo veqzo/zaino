@@ -6,9 +6,11 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context as _, ensure};
 use serde_json::Value;
 use zaino_config::{SecretMap, load_store};
-use zaino_harness::{AcpLaunchSpec, FilePermissions, GenerationContext, TargetPlatform};
+use zaino_harness::{
+    AcpLaunchSpec, FilePermissions, GenerationContext, SessionConfigError, TargetPlatform,
+};
 
-use crate::generate::approval::ApprovedCommands;
+use crate::generate::approval::{ApprovedCommands, record_refusals};
 use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 use crate::generate::{install_hook_script, load_secrets};
 use crate::identity::{read_env_machine, resolve_machine_identity, resolve_machine_role};
@@ -143,9 +145,20 @@ pub(super) fn prepare(
                 platform: TargetPlatform::current(),
             };
             let approvals = ApprovedCommands::read(paths)?;
-            let files = harness
-                .plan_session_config(&ctx, root, &mut |command| approvals.contains(&command))?
-                .context("missing Session config plan")?;
+            let mut refused = Vec::new();
+            let plan = harness.plan_session_config(&ctx, root, &mut |command| {
+                if let Some(entry) = approvals.refusal(&command, &secrets) {
+                    refused.push(entry);
+                    return false;
+                }
+                true
+            });
+            if let Err(error @ SessionConfigError::Unapproved(_)) = &plan {
+                record_refusals(paths, refused).map_err(|write| {
+                    anyhow::anyhow!("{error} Failed to record pending approvals: {write}")
+                })?;
+            }
+            let files = plan?.context("missing Session config plan")?;
             launch.effective_config = Some(crate::status::session_config(
                 paths,
                 &machine,

@@ -223,10 +223,16 @@ script name and quoted command. Its ID hashes a JSON array containing
 the exact parsed command. Review individual entries in Client Settings
 through `config.approve`. The existing CLI approval commands also use this
 record, except `zaino-daemon approve --all` skips `workspace` entries so each
-workspace script requires an explicit ID. If MCP creates the record before the first generation, the optional
+workspace script requires an explicit ID. If MCP or a Session creates the record before the first generation, the optional
 `awaiting_first_generate` flag keeps native approval initialization with
 that generation. No approval comes from the Store or the checkout. The hash does
 not cover programs or files that the command uses.
+
+A refused Session adds pending commands for its Role to the same record.
+Review them with `zaino-daemon approve`. Each `generate` rebuilds the native
+pending list. The next refused Session adds missing entries again.
+Effective config shows a pending approval hint for unapproved Store hooks
+and MCP servers.
 
 ### Machine-local Session events
 

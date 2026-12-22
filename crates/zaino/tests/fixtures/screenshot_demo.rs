@@ -1,8 +1,9 @@
 use crate::daemon_client::{DaemonClient, MockDaemonClient};
 use zaino_protocol::{
-    ConfigCategoryKind, ConfigListResult, DiffFile, DiffStatus, EffectiveComputeResult,
-    EffectiveConfigRowDto, FileDiff, HarnessKind, ItemSourceDto, LineupAssignmentDto, LineupDto,
-    LineupListResult, LoadTimingKind, PackageListItemDto, PackagesListResult, PermissionOptionDto,
+    ConfigCategoryKind, ConfigListResult, DiffFile, DiffStatus, DiscoveredSkillDto,
+    EffectiveComputeResult, EffectiveConfigRowDto, FileDiff, HarnessKind, ItemSourceDto,
+    LineupAssignmentDto, LineupDto, LineupListResult, LoadTimingKind, PackageListItemDto,
+    PackageSkillPatchDto, PackagesDiscoverResult, PackagesListResult, PermissionOptionDto,
     SessionCreateParams, SessionEventEnvelope, SessionEventKind, SessionSelection,
     SessionSelectionOption, SessionStateKind, StoreEntrySummary, TokenEstimateDto,
     UpstreamStatusDto, UsageGetResult, UsageSnapshot, UsageStatus, UsageWindowDto,
@@ -289,15 +290,36 @@ fn config(client: &MockDaemonClient, session: &str) {
     client.set_packages(PackagesListResult {
         packages: vec![PackageListItemDto {
             name: "developer-tools".into(),
-            repo: "/demo/developer-tools".into(),
+            repo: "https://github.com/acme/developer-tools.git".into(),
             git_ref: None,
             commit: "1234567890".repeat(4),
             license: Some("MIT".into()),
             skills: vec!["auth-oauth-pkce".into()],
-            patches: vec![],
+            patches: vec![PackageSkillPatchDto {
+                skill: "auth-oauth-pkce".into(),
+                added: 2,
+                removed: 1,
+                patch_path: Some("packages/developer-tools/patches/auth-oauth-pkce.patch".into()),
+            }],
             upstream: UpstreamStatusDto::UpToDate,
         }],
     });
+    client.set_discover_result(Ok(PackagesDiscoverResult {
+        repo: "https://github.com/acme/plugins.git".into(),
+        commit: "abcdef1234567890abcdef1234567890abcdef12".into(),
+        skills: vec![
+            DiscoveredSkillDto {
+                name: "code-review".into(),
+                rel_path: "skills/code-review".into(),
+                license: Some("MIT".into()),
+            },
+            DiscoveredSkillDto {
+                name: "release-notes".into(),
+                rel_path: "skills/release-notes".into(),
+                license: Some("Apache-2.0".into()),
+            },
+        ],
+    }));
 }
 
 fn lineups(client: &MockDaemonClient) {

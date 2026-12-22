@@ -1,0 +1,481 @@
+use super::*;
+use crate::assets::FontFamilies;
+use crate::daemon_client::{DaemonNotification, MockDaemonClient};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+use zaino_protocol::{
+    HarnessKind, SessionCreateParams, SessionEventEnvelope, SessionEventKind, SessionStateKind,
+    UsageGetResult, UsageSnapshot, UsageStatus, UsageWindowDto, WorkspaceAddParams,
+};
+
+struct Fixture<'a> {
+    runtime: Arc<tokio::runtime::Runtime>,
+    client: Arc<MockDaemonClient>,
+    shell: Entity<ZainoShell>,
+    view: &'a mut VisualTestContext,
+    workspace_id: String,
+    session_id: String,
+}
+
+impl<'a> Fixture<'a> {
+    async fn new(app: &'a mut TestAppContext) -> anyhow::Result<Self> {
+        Self::with_usage(app, None).await
+    }
+
+    async fn with_usage(
+        app: &'a mut TestAppContext,
+        usage: Option<UsageGetResult>,
+    ) -> anyhow::Result<Self> {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+        );
+        let client = Arc::new(MockDaemonClient::new());
+        let workspace = client
+            .workspace_add(WorkspaceAddParams {
+                path: "/work/project".into(),
+                confirmed_common_dir: None,
+            })
+            .await?
+            .workspace;
+        let session = client
+            .session_create(SessionCreateParams {
+                workspace_id: workspace.id.clone(),
+                title: Some("Alpha session".into()),
+                harness: HarnessKind::DEFAULT.as_str().to_owned(),
+                role: None,
+                model: None,
+            })
+            .await?
+            .session;
+        let mut init = client.initialize().await?;
+        if let Some(usage) = usage {
+            client.set_usage(usage);
+            init.capabilities.usage = true;
+        }
+        let (shell, view) = app.add_window_view(|_, cx| {
+            let fonts = FontFamilies {
+                ui: ".SystemUIFont".into(),
+                mono: ".SystemUIFont".into(),
+            };
+            ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+        });
+        let mut fixture = Self {
+            runtime,
+            client,
+            shell,
+            view,
+            workspace_id: workspace.id,
+            session_id: session.id,
+        };
+        fixture.wait(format!("session-{}", fixture.session_id).leak());
+        Ok(fixture)
+    }
+
+    fn advance(&mut self, millis: u64) {
+        self.view
+            .background_executor
+            .advance_clock(Duration::from_millis(millis));
+        self.view.update(|window, _| window.refresh());
+        self.view.run_until_parked();
+    }
+
+    fn settle_frames(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if self.drain_frame() == 0 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "frames stayed active");
+        }
+    }
+
+    fn wait(&mut self, selector: &'static str) -> gpui::Bounds<gpui::Pixels> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.view.run_until_parked();
+            if let Some(bounds) = self.view.debug_bounds(selector) {
+                return bounds;
+            }
+            assert!(Instant::now() < deadline, "Missing {selector}");
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        let bounds = self.wait(selector);
+        self.view
+            .simulate_click(bounds.center(), Modifiers::default());
+    }
+
+    fn drain_frame(&mut self) -> usize {
+        let count = self.view.update(gpui::Window::simulate_next_frame);
+        self.view.run_until_parked();
+        count
+    }
+
+    fn press_enter(&mut self) {
+        self.view.simulate_keystrokes("enter");
+        self.view.update(|window, cx| {
+            if let Ok(keystroke) = gpui::Keystroke::parse("enter") {
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                    cx,
+                );
+            }
+        });
+        self.view.run_until_parked();
+    }
+}
+
+fn platform_shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+#[gpui::test]
+async fn search_row_opens_palette_and_nav_rows_have_icons_and_shortcuts(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+
+    for (id, key) in [("new-session-tab", "N"), ("nav-search", "K")] {
+        let hint: &'static str = format!("nav-hint-{id}-{}", platform_shortcut(key)).leak();
+        fixture.wait(hint);
+        let icon: &'static str = format!("nav-icon-{id}").leak();
+        let icon = fixture.wait(icon);
+        assert_eq!(icon.size.width, gpui::px(16.0));
+        assert_eq!(icon.size.height, gpui::px(16.0));
+    }
+
+    fixture.click("nav-search");
+    fixture.wait("palette-overlay");
+    fixture.view.simulate_keystrokes("escape");
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds("palette-overlay").is_none());
+}
+
+#[gpui::test]
+async fn sidebar_keyboard_focus_reaches_new_session_and_search(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait("new-session-tab");
+    fixture.view.simulate_keystrokes("down");
+    fixture.view.run_until_parked();
+    fixture.view.simulate_keystrokes("down");
+    fixture.view.run_until_parked();
+    fixture.press_enter();
+    fixture.wait("palette-overlay");
+    fixture.view.simulate_keystrokes("escape");
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds("palette-overlay").is_none());
+
+    fixture.view.simulate_keystrokes("up");
+    fixture.view.run_until_parked();
+    fixture.press_enter();
+    fixture.wait("tab-label-0");
+}
+
+#[gpui::test]
+async fn nav_rows_scale_with_the_window_rem_size(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture
+        .view
+        .update(|window, _| window.set_rem_size(gpui::px(24.0)));
+    fixture.shell.update(fixture.view, |_, cx| cx.notify());
+    let icon = fixture.wait("nav-icon-nav-search");
+    assert_eq!(icon.size.width, gpui::px(24.0));
+    assert_eq!(icon.size.height, gpui::px(24.0));
+    let row = fixture.wait("nav-search");
+    assert_eq!(row.size.height, gpui::px(48.0));
+}
+
+#[gpui::test]
+async fn workspace_header_shows_daemon_count_and_remote_tag(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let local = Arc::new(MockDaemonClient::new());
+    let remote = Arc::new(MockDaemonClient::new());
+    let remote_ws = remote
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/remote".into(),
+            confirmed_common_dir: None,
+        })
+        .await
+        .unwrap()
+        .workspace;
+    let remote_session = remote
+        .session_create(SessionCreateParams {
+            workspace_id: remote_ws.id.clone(),
+            title: Some("Remote session".into()),
+            harness: HarnessKind::DEFAULT.as_str().to_owned(),
+            role: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .session;
+    let local_init = local.initialize().await.unwrap();
+    let remote_init = remote.initialize().await.unwrap();
+    let (_root, view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        let mut shell =
+            ZainoShell::new_with_client(runtime.clone(), fonts.clone(), local, local_init, cx);
+        let peer = cx.new(|cx| {
+            let page = cx.new(|cx| crate::ui::views::SettingsPage::new(runtime.clone(), None, cx));
+            let mut peer = ZainoShell::build(runtime.clone(), fonts, page, cx);
+            peer.daemon = crate::model::workspaces::DaemonId(Some("vps".into()));
+            peer.state.navigate(NavRoute::Workspace);
+            peer.attach_daemon(remote, remote_init, None, cx);
+            peer
+        });
+        shell.set_remotes(vec![("vps".into(), peer.clone())], cx);
+        shell.selected_remote = Some(peer);
+        shell
+    });
+    let runtime_wait = Arc::clone(&runtime);
+    let mut wait = |selector: &'static str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            view.run_until_parked();
+            if let Some(bounds) = view.debug_bounds(selector) {
+                return bounds;
+            }
+            assert!(Instant::now() < deadline, "Missing {selector}");
+            runtime_wait.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    };
+    wait(format!("session-{}", remote_session.id).leak());
+    wait("workspaces-daemon-count-2 DAEMONS");
+    wait(format!("workspace-tag-{}-vps", remote_ws.id).leak());
+}
+
+#[gpui::test]
+async fn sidebar_measurements_scale_with_the_window_rem_size(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let workspace: &'static str = format!("workspace-{}", fixture.workspace_id).leak();
+    let session: &'static str = format!("session-{}", fixture.session_id).leak();
+    assert_eq!(fixture.wait(workspace).size.height, gpui::px(36.0));
+    assert_eq!(fixture.wait(session).size.height, gpui::px(40.0));
+
+    fixture
+        .view
+        .update(|window, _| window.set_rem_size(gpui::px(24.0)));
+    fixture.shell.update(fixture.view, |_, cx| cx.notify());
+    fixture.view.run_until_parked();
+    assert_eq!(fixture.wait(workspace).size.height, gpui::px(54.0));
+    assert_eq!(fixture.wait(session).size.height, gpui::px(60.0));
+}
+
+fn usage_fixture(five_hour: f64, week: f64) -> UsageGetResult {
+    let windows = [
+        ("five_hour", 18_000, five_hour),
+        ("seven_day", 604_800, week),
+    ]
+    .into_iter()
+    .map(|(id, seconds, value)| UsageWindowDto {
+        id: id.into(),
+        label: id.into(),
+        duration_seconds: Some(seconds),
+        used_percent: Some(value),
+        resets_at_epoch_seconds: Some(1_893_553_445),
+    })
+    .collect();
+    UsageGetResult {
+        harnesses: BTreeMap::from([(
+            HarnessKind::DEFAULT.as_str().into(),
+            UsageSnapshot {
+                status: UsageStatus::Available,
+                observed_at_epoch_ms: Some(1_893_553_445_000),
+                windows,
+                ..UsageSnapshot::default()
+            },
+        )]),
+    }
+}
+
+#[gpui::test]
+async fn running_session_pulse_ring_stops_when_hidden_and_for_reduce_motion(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.view.update(|window, _| window.activate_window());
+    fixture.view.run_until_parked();
+    fixture.settle_frames();
+    assert_eq!(fixture.drain_frame(), 0, "an idle sidebar must be still");
+
+    fixture
+        .client
+        .emit_notification(DaemonNotification::SessionEvent(SessionEventEnvelope {
+            session_id: fixture.session_id.clone(),
+            seq: 1,
+            timestamp_ms: 0,
+            event: SessionEventKind::StateChanged {
+                state: SessionStateKind::Running,
+                reason: None,
+                error: None,
+            },
+        }));
+    let pulse: &'static str = format!("session-pulse-{}", fixture.session_id).leak();
+    fixture.wait(pulse);
+    fixture.view.run_until_parked();
+    assert!(
+        fixture.drain_frame() > 0,
+        "a visible running Session requests frames"
+    );
+
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    fixture.view.run_until_parked();
+    let _ = fixture.drain_frame();
+    assert_eq!(
+        fixture.drain_frame(),
+        0,
+        "a hidden window must not request frames"
+    );
+
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Visible);
+    fixture.view.run_until_parked();
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.shell.update(fixture.view, |_, cx| cx.notify());
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds(pulse).is_none());
+    let _ = fixture.drain_frame();
+    assert_eq!(
+        fixture.drain_frame(),
+        0,
+        "Reduce motion must not request frames"
+    );
+}
+
+#[gpui::test]
+async fn workspace_group_collapses_in_220ms_with_an_svg_chevron(app: &mut TestAppContext) {
+    let clock = app.executor();
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let header: &'static str = format!("workspace-{}", fixture.workspace_id).leak();
+    let sessions: &'static str = format!("workspace-sessions-{}", fixture.workspace_id).leak();
+    let chevron: &'static str = format!("workspace-chevron-{}", fixture.workspace_id).leak();
+    assert_eq!(fixture.wait(chevron).size.width, gpui::px(12.0));
+    let initial = fixture.wait(sessions).size.height;
+    assert!(initial > gpui::px(0.0));
+
+    fixture.click(header);
+    fixture.view.run_until_parked();
+    assert_eq!(fixture.wait(sessions).size.height, initial);
+    clock.advance_clock(Duration::from_millis(40));
+    fixture.view.update(|window, _| window.refresh());
+    fixture.view.run_until_parked();
+    let mid = fixture.wait(sessions).size.height;
+    assert!(mid < initial && mid > gpui::px(0.0), "{mid:?}");
+
+    fixture.click(header);
+    fixture.view.run_until_parked();
+    assert_eq!(
+        fixture.wait(sessions).size.height,
+        mid,
+        "an interrupted collapse continues from its current height"
+    );
+    fixture.advance(20);
+    assert!(fixture.wait(sessions).size.height > mid);
+    fixture.advance(220);
+    assert_eq!(fixture.wait(sessions).size.height, initial);
+
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.shell.update(fixture.view, |_, cx| cx.notify());
+    fixture.view.run_until_parked();
+    fixture.click(header);
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds(sessions).is_none());
+    fixture.settle_frames();
+}
+
+#[gpui::test]
+async fn usage_bar_moves_to_new_value_in_320ms_and_honors_reduce_motion(app: &mut TestAppContext) {
+    let clock = app.executor();
+    let mut fixture = Fixture::with_usage(app, Some(usage_fixture(40.0, 90.0)))
+        .await
+        .unwrap();
+    let harness = HarnessKind::DEFAULT.as_str();
+    let bar: &'static str = format!("usage-sidebar-bar-{harness}").leak();
+    let start_row: &'static str = format!("usage-sidebar-{harness}-40%").leak();
+    fixture.wait(start_row);
+    fixture.advance(320);
+    let start = fixture.wait(bar).size.width;
+    assert!(start > gpui::px(0.0), "{start:?}");
+
+    fixture.click("week");
+    fixture.view.run_until_parked();
+    clock.advance_clock(Duration::from_millis(40));
+    fixture.view.update(|window, _| window.refresh());
+    fixture.view.run_until_parked();
+    let mid = fixture.wait(bar).size.width;
+    assert!(mid > start, "{start:?} -> {mid:?}");
+
+    fixture.click("5h");
+    fixture.view.run_until_parked();
+    assert_eq!(
+        fixture.wait(bar).size.width,
+        mid,
+        "an interrupted usage bar continues from its current width"
+    );
+    fixture.advance(40);
+    let returning = fixture.wait(bar).size.width;
+    assert!(
+        returning < mid && returning > start,
+        "{mid:?} -> {returning:?}"
+    );
+    fixture.advance(320);
+    assert_eq!(fixture.wait(bar).size.width, start);
+
+    fixture.click("week");
+    fixture.advance(40);
+    let mid = fixture.wait(bar).size.width;
+    fixture.advance(320);
+    let end = fixture.wait(bar).size.width;
+    assert!(mid > start && mid < end, "{start:?} {mid:?} {end:?}");
+    fixture.settle_frames();
+    assert_eq!(fixture.drain_frame(), 0, "a settled usage bar is still");
+
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.shell.update(fixture.view, |_, cx| cx.notify());
+    fixture.view.run_until_parked();
+    fixture.click("5h");
+    fixture.view.run_until_parked();
+    assert_eq!(fixture.wait(bar).size.width, start);
+    let _ = fixture.drain_frame();
+    assert_eq!(
+        fixture.drain_frame(),
+        0,
+        "Reduce motion must not request frames"
+    );
+}
+
+#[test]
+fn session_tag_colors_follow_state() {
+    assert_eq!(
+        session_status(SessionStateKind::NeedsYou).2,
+        colors::ACCENT_TEXT
+    );
+    assert_eq!(session_status(SessionStateKind::Error).2, colors::DANGER);
+    assert_eq!(
+        session_status(SessionStateKind::Running).2,
+        colors::TEXT_MUTED
+    );
+    assert_eq!(
+        session_status(SessionStateKind::WaitingForReply).2,
+        colors::TEXT_MUTED
+    );
+}

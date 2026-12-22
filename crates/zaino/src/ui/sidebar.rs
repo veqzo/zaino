@@ -2,18 +2,39 @@
 
 use crate::ui::KeyboardControl as _;
 use gpui::{
-    AnyElement, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px, svg,
+    Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, svg,
 };
 
 use crate::assets::IconName;
 use crate::model::{NavRoute, ShellState, SidebarItem, SyncBadge};
-use crate::theme::{colors, layout};
-use crate::ui::sync_row::{SyncPulseRing, sync_tooltip};
+use crate::theme::{colors, layout, unit};
+use crate::ui::sync_row::{PulseRing, sync_tooltip};
+
+/// Formats a primary-modifier shortcut hint (`⌘` on macOS, `Ctrl+` elsewhere).
+pub(crate) fn shortcut_label(key: &str, macos: bool) -> String {
+    if macos {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+fn platform_shortcut(key: &str) -> String {
+    shortcut_label(key, cfg!(target_os = "macos"))
+}
+
+/// Formats the Daemon count in the Workspaces section header.
+pub(crate) fn daemon_count_label(count: usize) -> String {
+    format!("{count} DAEMON{}", if count == 1 { "" } else { "S" })
+}
 
 /// Focus handles for keyboard navigation (`↑` / `↓` / `Enter` / `Esc`) across sidebar rows.
 pub(crate) struct SidebarFocus {
+    /// New session row focus handle.
+    pub new_session: FocusHandle,
+    /// Search row focus handle.
+    pub search: FocusHandle,
     /// Agent config row focus handle.
     pub agent_config: FocusHandle,
     /// Skill packages row focus handle.
@@ -29,6 +50,8 @@ impl SidebarFocus {
     /// Allocates focus handles for page and footer navigation.
     pub fn new(cx: &mut Context<crate::ui::ZainoShell>) -> Self {
         Self {
+            new_session: cx.focus_handle().tab_stop(true),
+            search: cx.focus_handle().tab_stop(true),
             agent_config: cx.focus_handle().tab_stop(true),
             skill_packages: cx.focus_handle().tab_stop(true),
             sync_row: cx.focus_handle().tab_stop(true),
@@ -40,6 +63,8 @@ impl SidebarFocus {
     /// Returns the [`FocusHandle`] for a given [`SidebarItem`].
     pub const fn handle(&self, item: SidebarItem) -> &FocusHandle {
         match item {
+            SidebarItem::NewSession => &self.new_session,
+            SidebarItem::Search => &self.search,
             SidebarItem::AgentConfig => &self.agent_config,
             SidebarItem::SkillPackages => &self.skill_packages,
             SidebarItem::Lineups => &self.lineups,
@@ -61,29 +86,51 @@ pub(crate) fn render_sidebar<V: 'static>(
     state: &ShellState,
     focus: &SidebarFocus,
     daemon_connected: bool,
-    pulse: &Entity<SyncPulseRing>,
-    (new_session, workspace_rows, usage): (Option<AnyElement>, Div, Option<Div>),
+    pulse: &Entity<PulseRing>,
+    (workspace_rows, usage): (Div, Option<Div>),
     cx: &mut Context<V>,
     on_activate: impl Fn(&mut V, SidebarItem, &mut Window, &mut Context<V>) + Copy + 'static,
 ) -> Div {
     let brand = div()
-        .px(px(8.0))
-        .pb(px(12.0))
-        .text_size(px(18.0))
+        .px(unit(8.0))
+        .pb(unit(12.0))
+        .text_size(unit(18.0))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(colors::TEXT.to_hsla())
         .child("zaino");
 
-    let agent_active = matches!(state.route, NavRoute::AgentConfig(_));
-    let packages_active = matches!(state.route, NavRoute::SkillPackages);
-    let settings_active = matches!(state.route, NavRoute::Settings);
+    let active = |route: NavRoute| state.route == route;
+
+    let new_session_row = render_nav_row(
+        "new-session-tab",
+        "New session",
+        Some(platform_shortcut("N")),
+        IconName::NewSession,
+        false,
+        focus.handle(SidebarItem::NewSession),
+        cx.listener(move |this, _, window, cx| {
+            on_activate(this, SidebarItem::NewSession, window, cx);
+        }),
+    );
+
+    let search_row = render_nav_row(
+        "nav-search",
+        "Search",
+        Some(platform_shortcut("K")),
+        IconName::Search,
+        false,
+        focus.handle(SidebarItem::Search),
+        cx.listener(move |this, _, window, cx| {
+            on_activate(this, SidebarItem::Search, window, cx);
+        }),
+    );
 
     let agent_row = render_nav_row(
         "nav-agent-config",
         "Agent config",
         state.drift_hint(),
         IconName::Implementer,
-        agent_active,
+        matches!(state.route, NavRoute::AgentConfig(_)),
         focus.handle(SidebarItem::AgentConfig),
         cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::AgentConfig, window, cx);
@@ -95,7 +142,7 @@ pub(crate) fn render_sidebar<V: 'static>(
         "Skill packages",
         state.update_hint(),
         IconName::Planner,
-        packages_active,
+        active(NavRoute::SkillPackages),
         focus.handle(SidebarItem::SkillPackages),
         cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::SkillPackages, window, cx);
@@ -107,7 +154,7 @@ pub(crate) fn render_sidebar<V: 'static>(
         "Lineups",
         None,
         IconName::Reviewer,
-        state.route == NavRoute::Lineups,
+        active(NavRoute::Lineups),
         focus.handle(SidebarItem::Lineups),
         cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::Lineups, window, cx);
@@ -129,18 +176,19 @@ pub(crate) fn render_sidebar<V: 'static>(
         colors::IDLE.to_hsla()
     };
 
+    let settings_active = active(NavRoute::Settings);
     let settings_row = div()
         .id("nav-settings")
         .debug_selector(|| "nav-settings".into())
         .track_focus(focus.handle(SidebarItem::Settings))
-        .h(px(layout::FOOTER_ROW_HEIGHT))
-        .px(px(10.0))
-        .rounded(px(layout::ROW_RADIUS))
+        .h(unit(layout::FOOTER_ROW_HEIGHT))
+        .px(unit(10.0))
+        .rounded(unit(layout::ROW_RADIUS))
         .flex()
         .items_center()
         .justify_between()
         .cursor_pointer()
-        .text_size(px(13.0))
+        .text_size(unit(13.0))
         .text_color(if settings_active {
             colors::TEXT.to_hsla()
         } else {
@@ -151,28 +199,29 @@ pub(crate) fn render_sidebar<V: 'static>(
         } else {
             colors::TRANSPARENT.to_hsla()
         })
-        .border(px(layout::FOCUS_RING_WIDTH))
+        .border(unit(layout::FOCUS_RING_WIDTH))
         .border_color(colors::TRANSPARENT.to_hsla())
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
         .keyboard_control()
         .on_click(cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::Settings, window, cx);
         }))
-        .child("Settings & Daemons")
-        .child(div().size(px(6.0)).rounded_full().bg(daemon_dot_color));
+        .child("Settings & daemons")
+        .child(div().size(unit(6.0)).rounded_full().bg(daemon_dot_color));
 
     div()
-        .w(px(layout::SIDEBAR_WIDTH))
+        .w(unit(layout::SIDEBAR_WIDTH))
         .h_full()
         .flex_shrink_0()
-        .pt(px(12.0))
-        .px(px(10.0))
-        .pb(px(10.0))
+        .pt(unit(12.0))
+        .px(unit(10.0))
+        .pb(unit(10.0))
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(unit(2.0))
         .child(brand)
-        .children(new_session)
+        .child(new_session_row)
+        .child(search_row)
         .child(agent_row)
         .child(packages_row)
         .child(lineups_row)
@@ -191,13 +240,19 @@ fn render_nav_row(
     focus_handle: &FocusHandle,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let fg = if active {
+        colors::TEXT.to_hsla()
+    } else {
+        colors::TEXT_2.to_hsla()
+    };
+    let icon_selector = format!("nav-icon-{id}");
     let mut row = div()
         .id(id)
         .debug_selector(|| id.to_owned())
         .track_focus(focus_handle)
-        .h(px(layout::NAV_ROW_HEIGHT))
-        .px(px(10.0))
-        .rounded(px(layout::ROW_RADIUS))
+        .h(unit(layout::NAV_ROW_HEIGHT))
+        .px(unit(10.0))
+        .rounded(unit(layout::ROW_RADIUS))
         .flex()
         .items_center()
         .justify_between()
@@ -207,7 +262,7 @@ fn render_nav_row(
         } else {
             colors::TRANSPARENT.to_hsla()
         })
-        .border(px(layout::FOCUS_RING_WIDTH))
+        .border(unit(layout::FOCUS_RING_WIDTH))
         .border_color(colors::TRANSPARENT.to_hsla())
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
         .keyboard_control()
@@ -216,34 +271,28 @@ fn render_nav_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .child(
-                    svg()
-                        .path(icon.asset_path())
-                        .size(px(16.0))
-                        .text_color(if active {
-                            colors::TEXT.to_hsla()
-                        } else {
-                            colors::TEXT_2.to_hsla()
-                        }),
-                )
+                .gap(unit(8.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(if active {
-                            colors::TEXT.to_hsla()
-                        } else {
-                            colors::TEXT_2.to_hsla()
-                        })
-                        .child(label),
-                ),
+                        .debug_selector(move || icon_selector.clone())
+                        .flex()
+                        .items_center()
+                        .child(
+                            svg()
+                                .path(icon.asset_path())
+                                .size(unit(16.0))
+                                .text_color(fg),
+                        ),
+                )
+                .child(div().text_size(unit(13.0)).text_color(fg).child(label)),
         );
 
     if let Some(hint_text) = hint {
+        let hint_selector = format!("nav-hint-{id}-{hint_text}");
         row = row.child(
             div()
-                .text_size(px(11.0))
+                .debug_selector(move || hint_selector.clone())
+                .text_size(unit(11.0))
                 .text_color(colors::TEXT_MUTED.to_hsla())
                 .child(hint_text),
         );
@@ -254,7 +303,7 @@ fn render_nav_row(
 
 fn render_sync_row(
     sync: &SyncBadge,
-    pulse: &Entity<SyncPulseRing>,
+    pulse: &Entity<PulseRing>,
     focus_handle: &FocusHandle,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
@@ -274,7 +323,7 @@ fn render_sync_row(
         pulse.clone().into_any_element()
     } else {
         div()
-            .size(px(6.0))
+            .size(unit(6.0))
             .rounded_full()
             .bg(dot_color)
             .into_any_element()
@@ -284,14 +333,14 @@ fn render_sync_row(
         .id("nav-sync-row")
         .debug_selector(|| "nav-sync-row".into())
         .track_focus(focus_handle)
-        .h(px(layout::FOOTER_ROW_HEIGHT))
-        .px(px(10.0))
-        .rounded(px(layout::ROW_RADIUS))
+        .h(unit(layout::FOOTER_ROW_HEIGHT))
+        .px(unit(10.0))
+        .rounded(unit(layout::ROW_RADIUS))
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(unit(8.0))
         .cursor_pointer()
-        .border(px(layout::FOCUS_RING_WIDTH))
+        .border(unit(layout::FOCUS_RING_WIDTH))
         .border_color(colors::TRANSPARENT.to_hsla())
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
         .keyboard_control()
@@ -299,7 +348,7 @@ fn render_sync_row(
         .child(dot)
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(unit(12.0))
                 .text_color(colors::TEXT_2.to_hsla())
                 .child(text),
         );
@@ -312,4 +361,23 @@ fn render_sync_row(
     }
 
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shortcut_label;
+
+    #[test]
+    fn shortcuts_use_command_on_macos_and_ctrl_elsewhere() {
+        assert_eq!(shortcut_label("N", true), "⌘N");
+        assert_eq!(shortcut_label("K", true), "⌘K");
+        assert_eq!(shortcut_label("N", false), "Ctrl+N");
+        assert_eq!(shortcut_label("K", false), "Ctrl+K");
+    }
+
+    #[test]
+    fn daemon_count_label_pluralizes() {
+        assert_eq!(super::daemon_count_label(1), "1 DAEMON");
+        assert_eq!(super::daemon_count_label(2), "2 DAEMONS");
+    }
 }

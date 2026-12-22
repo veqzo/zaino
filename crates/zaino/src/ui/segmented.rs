@@ -80,10 +80,21 @@ impl SlidingHighlight {
         index: usize,
         reduce_motion: bool,
     ) -> Self {
+        Self::new_at(widths, index, reduce_motion, Instant::now())
+    }
+
+    /// Creates a settled highlight on `index` on the supplied animation clock.
+    #[must_use]
+    pub(crate) fn new_at<const N: usize>(
+        widths: &[f32; N],
+        index: usize,
+        reduce_motion: bool,
+        now: Instant,
+    ) -> Self {
         let span = segment_span(widths, index);
         Self {
-            left: Tween::settled(span.left, HIGHLIGHT_DURATION, reduce_motion),
-            width: Tween::settled(span.width, HIGHLIGHT_DURATION, reduce_motion),
+            left: Tween::settled_at(span.left, HIGHLIGHT_DURATION, reduce_motion, now),
+            width: Tween::settled_at(span.width, HIGHLIGHT_DURATION, reduce_motion, now),
         }
     }
 

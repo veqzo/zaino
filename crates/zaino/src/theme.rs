@@ -143,6 +143,8 @@ pub mod colors {
     pub const TEXT_3: ColorToken = ColorToken::opaque(0x98_98_9f);
     /// Muted labels and hints (`#8b8b92`).
     pub const TEXT_MUTED: ColorToken = ColorToken::opaque(0x8b_8b_92);
+    /// Unselected Session title in the sidebar (`#a9a9b0`).
+    pub const SIDEBAR_SESSION_TEXT: ColorToken = ColorToken::opaque(0xa9_a9_b0);
 
     /// Primary button background (`#ececee`).
     pub const PRIMARY_BG: ColorToken = ColorToken::opaque(0xec_ec_ee);
@@ -351,6 +353,7 @@ mod tests {
         assert_eq!(colors::BORDER_FAINT.hex, 0x22_22_24);
         assert_eq!(colors::TEXT.hex, 0xf3_f3_f4);
         assert_eq!(colors::TEXT_MUTED.hex, 0x8b_8b_92);
+        assert_eq!(colors::SIDEBAR_SESSION_TEXT.hex, 0xa9_a9_b0);
         assert_eq!(colors::PRIMARY_BG.hex, 0xec_ec_ee);
         assert_eq!(colors::PRIMARY_FG.hex, 0x10_10_11);
         assert_eq!(colors::ACCENT.hex, 0x8b_7c_ff);

@@ -881,7 +881,7 @@ mod tests {
     fn entry(id: &str) -> PendingApproval {
         PendingApproval {
             id: id.to_owned(),
-            harness: "claude".to_owned(),
+            harness: "fixture".to_owned(),
             store_path: format!("hooks/{id}.toml"),
             old: None,
             old_not_compared: true,

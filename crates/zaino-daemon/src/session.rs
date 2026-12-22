@@ -144,6 +144,8 @@ struct SessionRecord {
     /// Relays shared login links while `acp` runs.
     relay: Option<CredentialRelay>,
     config_options: HashMap<SelectionKind, String>,
+    // While pinned, keep the latest signal for unpin.
+    observed: Option<zaino_protocol::TicketBinding>,
     gh_writes: gh_write::Tracker,
     archiving: bool,
     store: SessionDiskStore,
@@ -159,6 +161,7 @@ impl SessionRecord {
             progress.github = zaino_protocol::TicketSnapshot::default();
         }
         PersistedSessionMeta {
+            observed: self.observed.clone(),
             dto,
             effective_config: self.effective_config.clone(),
             pending_results: self.pending_results.clone(),
@@ -313,6 +316,7 @@ impl SessionManager {
                     orchestration: meta.orchestration,
                     parent_id: meta.parent_id,
                     pending_results: meta.pending_results,
+                    observed: meta.observed,
                     dto: meta.dto,
                     cwd: meta.cwd,
                     agent_session_id: meta.agent_session_id,
@@ -578,6 +582,7 @@ impl SessionManager {
             acp: Some(Arc::clone(&acp)),
             relay,
             config_options: HashMap::new(),
+            observed: None,
             gh_writes: gh_write::Tracker::default(),
             archiving: false,
             store: self.store.clone(),
@@ -738,11 +743,13 @@ impl SessionManager {
             }
 
             let first_prompt = !matches!(source, PromptSource::Child { .. })
-                && guard
-                    .dto
-                    .progress
-                    .as_ref()
-                    .is_none_or(|p| p.binding.is_none())
+                && guard.dto.progress.as_ref().is_none_or(|p| {
+                    if p.pinned {
+                        guard.observed.is_none()
+                    } else {
+                        p.binding.is_none()
+                    }
+                })
                 && !guard
                     .events
                     .iter()
@@ -757,9 +764,14 @@ impl SessionManager {
             } else {
                 None
             };
-            let changed = binding.is_some();
+            let pinned = guard.dto.progress.as_ref().is_some_and(|p| p.pinned);
+            let changed = binding.is_some() && !pinned;
             if let Some(binding) = binding {
-                guard.dto.progress.get_or_insert_default().binding = Some(binding);
+                if pinned {
+                    guard.observed = Some(binding);
+                } else {
+                    guard.dto.progress.get_or_insert_default().binding = Some(binding);
+                }
             }
             record_and_emit(
                 &mut guard,
@@ -1494,7 +1506,15 @@ impl SessionManager {
                                 manager.ticket_writes(&remote.host, &writes).await;
                             }
                             for write in &writes {
-                                changed |= progress::apply_gh_write(&mut guard.dto.progress, write);
+                                if guard.dto.progress.as_ref().is_some_and(|p| p.pinned) {
+                                    let mut signal = None;
+                                    if progress::apply_gh_write(&mut signal, write) {
+                                        guard.observed = signal.and_then(|p| p.binding);
+                                    }
+                                } else {
+                                    changed |=
+                                        progress::apply_gh_write(&mut guard.dto.progress, write);
+                                }
                             }
                         }
                         record_and_emit(&mut guard, &manager.notifications, event);

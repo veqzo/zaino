@@ -6,6 +6,7 @@ mod lineups;
 mod packages;
 mod palette;
 mod quit;
+mod ticket_pin;
 mod usage;
 mod workspaces;
 
@@ -83,6 +84,7 @@ pub struct ZainoShell {
     restart_pending: bool,
     palette: palette::CommandPalette,
     context_menu: context_menu::SessionContextMenu,
+    pin_dialog: Option<ticket_pin::Dialog>,
     ticket_details: crate::ui::views::ticket_details::TicketDetailsState,
     reported_shown: Option<Vec<String>>,
 }
@@ -183,6 +185,7 @@ impl ZainoShell {
             restart_pending: false,
             palette: palette::CommandPalette::new(reduce_motion, cx),
             context_menu: context_menu::SessionContextMenu::default(),
+            pin_dialog: None,
             ticket_details: crate::ui::views::ticket_details::TicketDetailsState::default(),
             reported_shown: None,
         };
@@ -403,6 +406,7 @@ impl ZainoShell {
                             if was_connected && shell.connection.is_offline() {
                                 shell.client = None;
                                 shell.reported_shown = None;
+                                shell.pin_dialog = None;
                                 shell.ticket_details.close();
                                 shell.lineups.set_daemons(Vec::new());
                                 shell.usage.set_supported(false);
@@ -728,6 +732,10 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pin_dialog.is_some() {
+            self.pin_key(&event.keystroke.key, cx);
+            return;
+        }
         if self.skill_packages.add_dialog.is_some() {
             match event.keystroke.key.as_str() {
                 "escape" => {
@@ -1145,6 +1153,7 @@ impl ZainoShell {
         now_ms: u64,
     ) -> Option<gpui::Stateful<gpui::Div>> {
         if !self.show_github_tickets(cx) {
+            self.pin_dialog = None;
             self.ticket_details.close();
             return None;
         }
@@ -1156,11 +1165,21 @@ impl ZainoShell {
             session.state,
             now_ms,
         )?;
-        let refresh_id = session_id;
+        let pinned = session.progress.as_ref().is_some_and(|p| p.pinned);
+        let refresh_id = session_id.clone();
         let card = crate::ui::views::ticket_details::render_ticket_details(
             &details,
             cx,
             move |shell, _, cx| shell.refresh_ticket(&refresh_id, cx),
+            pinned,
+            move |shell, remove, window, cx| {
+                shell.ticket_details.close();
+                if remove {
+                    shell.change_pin(&session_id, ticket_pin::Change::Unpin, cx);
+                } else {
+                    shell.open_pin(&session_id, window, cx);
+                }
+            },
         );
         let viewport = window.viewport_size();
         let width = crate::ui::views::ticket_details::TICKET_DETAILS_WIDTH;
@@ -1351,6 +1370,7 @@ impl Render for ZainoShell {
             .when_some(popover, gpui::ParentElement::child)
             .when_some(context_menu, gpui::ParentElement::child)
             .when_some(ticket_details, gpui::ParentElement::child)
+            .when_some(self.render_pin(window, cx), gpui::ParentElement::child)
             .when_some(palette, gpui::ParentElement::child)
             .when_some(toast, gpui::ParentElement::child)
             .into_any_element()

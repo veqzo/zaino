@@ -224,3 +224,72 @@ pub struct RefreshProgressResult {
     /// Current progress, absent when the Session has no signals.
     pub progress: Option<SessionProgress>,
 }
+
+/// Set a manual Ticket binding.
+pub const METHOD_SESSION_PROGRESS_PIN: &str = "session.progress.pin";
+/// Restore the observed Ticket binding.
+pub const METHOD_SESSION_PROGRESS_UNPIN: &str = "session.progress.unpin";
+/// GitHub could not find the requested Ticket.
+pub const UNKNOWN_TICKET: i32 = -32006;
+
+/// A manual binding request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinProgressParams {
+    /// Session to update.
+    pub session_id: String,
+    /// Explicit null suppresses all observed bindings.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub ticket: Option<String>,
+}
+
+/// Parse a complete Ticket reference. Bare numbers need a Workspace repository.
+pub fn parse_ticket_reference(input: &str) -> Option<(Option<&str>, u64)> {
+    let (repo, number) = if let Some(path) = input.strip_prefix("https://github.com/") {
+        let (repo, n) = path.split_once("/issues/")?;
+        (Some(repo), n.strip_suffix('/').unwrap_or(n))
+    } else if let Some(n) = input.strip_prefix('#') {
+        (None, n)
+    } else {
+        let (repo, n) = input.split_once('#')?;
+        (Some(repo), n)
+    };
+    if let Some(repo) = repo {
+        let (owner, name) = repo.split_once('/')?;
+        if owner.is_empty()
+            || owner.len() > 39
+            || owner.starts_with('-')
+            || owner.ends_with('-')
+            || owner.contains("--")
+            || !owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || matches!(name, "" | "." | "..")
+            || name.len() > 100
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return None;
+        }
+    }
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((repo, number.parse().ok().filter(|n| *n > 0)?))
+}
+
+#[test]
+fn rejects_malformed_references() {
+    for input in [
+        "#0",
+        "a/b/c#1",
+        "a/..#1",
+        "-a/b#1",
+        "a//b#1",
+        "https://github.com.evil/a/b/issues/1",
+        "https://github.com/a/b/issues/1/foo",
+        "https://github.com/a/b/pull/1",
+    ] {
+        assert!(parse_ticket_reference(input).is_none(), "{input}");
+    }
+}

@@ -828,3 +828,37 @@ async fn agy_raw_update_steps_replay_normalizes_without_rewriting_log() -> anyho
     daemon.handle.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn pin_none_suppresses_prompt_and_write_until_unpin() -> anyhow::Result<()> {
+    let updates = [
+        tool_start("c1", "gh issue comment 45 --body hi"),
+        tool_done("c1"),
+    ];
+    let (daemon, mut ws, mut watch, id, _) = scripted_progress_session(&updates).await?;
+    let none = send_rpc(
+        &mut ws,
+        5,
+        "session.progress.pin",
+        Some(json!({"session_id":id,"ticket":null})),
+    )
+    .await?;
+    assert_eq!(none["result"]["progress"]["pinned"], true);
+    let events = prompt_events(&mut ws, &mut watch, &id, "work on #33").await?;
+    assert_eq!(progress_bindings(&events), Vec::<Value>::new());
+    let back = send_rpc(
+        &mut ws,
+        6,
+        "session.progress.unpin",
+        Some(json!({"session_id":id})),
+    )
+    .await?;
+    assert_eq!(
+        back["result"]["progress"]["binding"],
+        binding("acme/project", 45, "gh_comment")
+    );
+    drop(watch);
+    drop(ws);
+    daemon.handle.shutdown().await;
+    Ok(())
+}

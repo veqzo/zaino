@@ -662,6 +662,26 @@ impl DaemonClient for WsDaemonClient {
         Box::pin(async move { self.call(METHOD_SESSION_SUBSCRIBE, Some(&params)).await })
     }
 
+    /// Set the manual Ticket binding.
+    fn session_progress_pin(
+        &self,
+        params: zaino_protocol::PinProgressParams,
+    ) -> ClientFuture<'_, RefreshProgressResult> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_SESSION_PROGRESS_PIN, Some(&params))
+                .await
+        })
+    }
+    /// Remove the manual Ticket binding.
+    fn session_progress_unpin(
+        &self,
+        params: SessionGetParams,
+    ) -> ClientFuture<'_, RefreshProgressResult> {
+        Box::pin(async move {
+            self.call(zaino_protocol::METHOD_SESSION_PROGRESS_UNPIN, Some(&params))
+                .await
+        })
+    }
     fn session_progress_refresh(
         &self,
         params: SessionGetParams,

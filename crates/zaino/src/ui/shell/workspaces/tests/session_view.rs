@@ -2174,3 +2174,60 @@ async fn ticket_details_hide_open_on_github_for_invalid_repository(app: &mut Tes
     );
     assert_eq!(fixture.view.opened_url(), None);
 }
+
+#[gpui::test]
+async fn ticket_pin_menu_and_input(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    let mut progress = ticket_progress(42, None, None, false, None, None);
+    progress.pinned = true;
+    f.set_progress(1, progress);
+    f.wait("session-progress-ticket-number-42");
+    f.client
+        .unknown_ticket
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let row: &'static str = format!("session-{}", f.session_id).leak();
+    let items = [
+        "context-menu-bind",
+        "context-menu-no-ticket",
+        "context-menu-unpin",
+        "context-menu-refresh",
+    ];
+    for input in [
+        "#42",
+        "owner/repo#42",
+        "https://github.com/owner/repo/issues/42",
+    ] {
+        let point = f.wait(row).center();
+        f.view
+            .simulate_mouse_down(point, gpui::MouseButton::Right, gpui::Modifiers::default());
+        f.view
+            .simulate_mouse_up(point, gpui::MouseButton::Right, gpui::Modifiers::default());
+        for item in items {
+            f.wait(item);
+        }
+        f.click(items[0]);
+        f.wait("ticket-pin-input");
+        f.view.simulate_input(input);
+        f.view.simulate_keystrokes("enter");
+        f.wait("ticket-pin-unknown");
+        f.view.simulate_keystrokes("escape");
+    }
+    f.root_shell.update(f.view, |shell, cx| {
+        shell.settings_page.update(
+            cx,
+            crate::ui::views::settings::SettingsPage::toggle_github_tickets,
+        );
+    });
+    // Settings updates complete asynchronously. Wait for the Session title to replace the Ticket.
+    f.wait("session-progress-ticket-title-Review changes");
+    let point = f.wait(row).center();
+    f.view
+        .simulate_mouse_down(point, gpui::MouseButton::Right, gpui::Modifiers::default());
+    f.view
+        .simulate_mouse_up(point, gpui::MouseButton::Right, gpui::Modifiers::default());
+    f.wait("session-context-menu");
+    for item in items {
+        assert!(f.view.debug_bounds(item).is_none());
+    }
+}

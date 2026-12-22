@@ -1,6 +1,6 @@
 //! Detects completed, successful `gh` writes from ACP tool-call updates.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use serde_json::Value;
 use zaino_protocol::BindingSource;
@@ -19,10 +19,12 @@ pub(crate) struct GhWrite {
     pub(crate) source: Option<BindingSource>,
 }
 
+const MAX_PENDING: usize = 256;
+
 /// Tracks execute-kind tool calls until they complete.
 #[derive(Default)]
 pub(crate) struct Tracker {
-    calls: HashMap<String, PendingCall>,
+    calls: VecDeque<(String, PendingCall)>,
 }
 
 #[derive(Default)]
@@ -40,30 +42,46 @@ impl Tracker {
         let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
             return Vec::new();
         };
-        let pending = self.calls.entry(id.to_owned()).or_default();
+        let index = self.calls.iter().position(|(key, _)| key == id);
+        let status = update.get("status").and_then(Value::as_str);
+        let mut completed = PendingCall::default();
+        let pending = match status {
+            Some("failed" | "cancelled") => {
+                if let Some(i) = index {
+                    self.calls.remove(i);
+                }
+                return Vec::new();
+            }
+            Some("completed") => {
+                if let Some((_, call)) = index.and_then(|i| self.calls.remove(i)) {
+                    completed = call;
+                }
+                &mut completed
+            }
+            _ => {
+                let i = index.unwrap_or_else(|| {
+                    if self.calls.len() == MAX_PENDING {
+                        self.calls.pop_front();
+                    }
+                    self.calls
+                        .push_back((id.to_owned(), PendingCall::default()));
+                    self.calls.len() - 1
+                });
+                &mut self.calls[i].1
+            }
+        };
         if let Some(kind) = update.get("kind").and_then(Value::as_str) {
             pending.kind = Some(kind.to_ascii_lowercase());
         }
         if let Some(command) = command_from_update(update) {
             pending.command = Some(command.to_owned());
         }
-        match update.get("status").and_then(Value::as_str) {
-            Some("failed" | "cancelled") => {
-                self.calls.remove(id);
-                Vec::new()
-            }
-            Some("completed") => {
-                let call = self.calls.remove(id).unwrap_or_default();
-                if call.kind.as_deref() != Some("execute") {
-                    return Vec::new();
-                }
-                let Some(command) = call.command else {
-                    return Vec::new();
-                };
-                parse_command(&command, workspace_repo)
-            }
-            _ => Vec::new(),
+        if completed.kind.as_deref() == Some("execute")
+            && let Some(command) = completed.command
+        {
+            return parse_command(&command, workspace_repo);
         }
+        Vec::new()
     }
 }
 
@@ -785,6 +803,19 @@ mod tests {
             ),
             sub_issue
         );
+    }
+
+    #[test]
+    fn tracker_evicts_oldest_pending_call() {
+        let mut tracker = Tracker::default();
+        for i in 0..=MAX_PENDING {
+            tracker.observe(
+                &tool_call(&i.to_string(), "execute", "gh issue close 1", "in_progress"),
+                None,
+            );
+        }
+        assert_eq!(tracker.calls.len(), MAX_PENDING);
+        assert_eq!(tracker.calls.front().map(|(id, _)| id.as_str()), Some("1"));
     }
 
     #[test]

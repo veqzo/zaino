@@ -2,6 +2,20 @@
 
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
+/// Keeps up to 256 visible characters of a single-line Session Progress label.
+#[must_use]
+pub fn progress_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|&c| {
+            !matches!(c.general_category_group(), GeneralCategoryGroup::Other)
+                && !matches!(c, '\u{2028}' | '\u{2029}' | '\u{034f}')
+                && !is_invisible_filler(c)
+        })
+        .take(256)
+        .collect()
+}
+
 /// Escapes control, format, non-ASCII space, filler, private-use, unassigned,
 /// and unattached combining/variation-selector characters for safe display, and
 /// escapes confusable script characters in mixed-script segments (containing
@@ -271,6 +285,15 @@ fn is_combining_mark(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::escape_terminal_text;
+
+    #[test]
+    fn progress_labels_strip_controls_and_cap_unicode_characters() {
+        let input = format!("a\n\u{202e}\u{200b}\u{200d}\u{feff}{}", "é".repeat(300));
+        assert_eq!(
+            super::progress_text(&input),
+            format!("a{}", "é".repeat(255))
+        );
+    }
 
     #[test]
     fn escape_terminal_text_limits_marks_per_base_and_escapes_braille_blank() {

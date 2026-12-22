@@ -104,6 +104,23 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("06-new-session", &|s, _, cx| s.open_new_session_tab(cx))?;
     shot("07-lineups", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Lineups, w, cx);
+        s.lineups.freeze_orb(0.6, None, cx);
+    })?;
+    for (name, angle) in [
+        ("07-lineups-orb-t0", 0.0),
+        ("07-lineups-orb-t1", 2.1),
+        ("07-lineups-orb-t2", 4.2),
+    ] {
+        shot(name, &|s, _, cx| s.lineups.freeze_orb(angle, None, cx))?;
+    }
+    shot("07-lineups-orb-highlight", &|s, _, cx| {
+        s.lineups.toggle_role("explorer");
+        s.lineups.freeze_orb(1.2, None, cx);
+    })?;
+    shot("07-lineups-orb-sweep", &|s, _, cx| {
+        s.lineups.toggle_role("explorer");
+        s.lineups.freeze_orb(1.2, Some(0.5), cx);
+        s.update_lineups(Some("agy".into()), cx);
     })?;
     shot("08-agent-config", &|s, _, cx| {
         s.open_store_file("skills/auth-oauth-pkce/SKILL.md", cx);

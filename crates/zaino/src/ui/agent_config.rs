@@ -1114,9 +1114,8 @@ fn is_allowed_url(url: &str) -> bool {
 }
 
 fn section_label(label: &'static str) -> gpui::Div {
-    div()
+    crate::theme::typography(crate::theme::TextRole::Section)
         .pb(px(6.0))
-        .text_size(px(11.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(colors::TEXT_MUTED.to_hsla())
         .child(label)

@@ -122,7 +122,9 @@ impl ZainoShell {
             .flex_col()
             .gap(px(14.))
             .text_size(px(13.))
-            .child(div().text_size(px(24.)).child("New session"));
+            .child(
+                crate::theme::typography(crate::theme::TextRole::NewSession).child("New session"),
+            );
         let lineup = self.active_lineup();
         let label = lineup.map_or("Select Lineup", |l| l.name.as_str());
         let model = &self.workspace_shell.model;

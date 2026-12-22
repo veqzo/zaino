@@ -73,10 +73,9 @@ impl ZainoShell {
         }
         panel
             .child(
-                div()
+                crate::theme::typography(crate::theme::TextRole::BigNumber)
                     .debug_selector(|| format!("session-estimate-{estimate}"))
                     .font_family(self.fonts.mono.clone())
-                    .text_size(px(24.))
                     .child(format!("≈{estimate} tok")),
             )
             .child(EffectiveConfigView::render_category_bar(&totals, &values))

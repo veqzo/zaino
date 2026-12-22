@@ -1335,7 +1335,7 @@ impl Render for ZainoShell {
         let ticket_details =
             self.render_ticket_details_overlay(window, cx, crate::model::progress::now_epoch_ms());
         let toast = toast.map(|toast| self.suggestion_toast(toast, now, window, cx));
-        div()
+        crate::theme::typography(crate::theme::TextRole::Body)
             .id("zaino-shell-root")
             .track_focus(&self.root_focus)
             .tab_group()

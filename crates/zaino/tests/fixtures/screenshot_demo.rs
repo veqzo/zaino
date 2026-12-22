@@ -411,6 +411,22 @@ async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {
     loop {
         view.run_until_parked();
         if let Some(row) = view.debug_bounds("usage-sidebar-claude-86%") {
+            let trigger = view.debug_bounds("usage-pins").unwrap().center();
+            for escape in [true, false] {
+                view.simulate_click(trigger, gpui::Modifiers::default());
+                view.run_until_parked();
+                assert!(view.debug_bounds("claude").is_some());
+                if escape {
+                    view.simulate_keystrokes("escape");
+                } else {
+                    view.simulate_click(
+                        gpui::point(gpui::px(4.), gpui::px(4.)),
+                        gpui::Modifiers::default(),
+                    );
+                }
+                view.run_until_parked();
+                assert!(view.debug_bounds("claude").is_none());
+            }
             view.simulate_click(row.center(), gpui::Modifiers::default());
             break;
         }

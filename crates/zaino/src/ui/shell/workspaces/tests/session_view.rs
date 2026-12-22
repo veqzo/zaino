@@ -167,6 +167,133 @@ async fn new_session_shows_lineup_refusal_and_keeps_selection(app: &mut TestAppC
 }
 
 #[gpui::test]
+async fn sync_conflict_returns_focus_to_the_row(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client.set_sync_status(zaino_protocol::SyncStatusResult {
+        initialized: true,
+        remote: Some("origin".into()),
+        branch: Some("main".into()),
+        dirty: true,
+        ahead: 0,
+        behind: 0,
+        state: "dirty".into(),
+    });
+    f.client.fail_sync_run_conflict(&["skills/oauth/SKILL.md"]);
+    f.wait_until("sync status", |f| f.client.sync_status_count() > 0);
+    f.click("nav-sync-row");
+    f.wait("sync-conflict-popover");
+    f.view.simulate_keystrokes("tab");
+    f.view.simulate_keystrokes("escape");
+    assert!(f.view.debug_bounds("sync-conflict-popover").is_none());
+    f.view.simulate_keystrokes("enter");
+    f.view.update(|w, cx| {
+        w.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            }),
+            cx,
+        );
+    });
+    f.wait("sync-conflict-popover");
+}
+
+#[gpui::test]
+async fn effective_popovers_dismiss_outside_the_view(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client
+        .set_suggestions(zaino_protocol::DirectoriesSuggestResult {
+            directories: vec![zaino_protocol::SuggestedDirectory {
+                path: "/work/zaino".into(),
+                name: "zaino".into(),
+                origin: zaino_protocol::DirectoryOrigin::Recent,
+            }],
+        });
+    f.wait_until("directory suggestions", |f| f.client.suggest_count() > 0);
+    f.click("nav-agent-config");
+    f.click("agent-config-effective");
+    for (trigger, card) in [
+        ("effective-directory", "effective-suggestions"),
+        ("effective-role", "effective-role-popover"),
+    ] {
+        f.click(trigger);
+        f.wait(card);
+        f.view
+            .simulate_click(gpui::point(px(4.), px(4.)), gpui::Modifiers::default());
+        f.view.run_until_parked();
+        assert!(f.view.debug_bounds(card).is_none(), "{card}");
+        f.click(trigger);
+        f.wait(card);
+        f.view.simulate_keystrokes("escape");
+        assert!(f.view.debug_bounds(card).is_none(), "{card}");
+    }
+}
+
+#[gpui::test]
+async fn effective_role_list_covers_the_rows_below_it(app: &mut TestAppContext) {
+    use zaino_protocol::{
+        ConfigCategoryKind, EffectiveComputeResult, EffectiveConfigRowDto, ItemSourceDto,
+        LoadTimingKind, TokenEstimateDto,
+    };
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client
+        .set_config_entries(zaino_protocol::ConfigListResult {
+            entries: (0..10)
+                .map(|n| zaino_protocol::StoreEntrySummary {
+                    path: format!("roles/role-{n}.toml"),
+                    category: ConfigCategoryKind::Roles,
+                    name: format!("role-{n}"),
+                    approx_tokens: None,
+                    drifted: false,
+                    native_path: None,
+                    one_to_one: false,
+                    adopt_into_source: false,
+                })
+                .collect(),
+        });
+    f.client.set_effective_result(EffectiveComputeResult {
+        dir: "/work/project".into(),
+        harness: PRIMARY,
+        machine: "test".into(),
+        role_id: None,
+        role_name: None,
+        harness_installed: true,
+        directory_issue: None,
+        total_at_start_tokens: 10,
+        warnings: vec![],
+        rows: (0..10)
+            .map(|n| EffectiveConfigRowDto {
+                name: format!("rule-{n}"),
+                path: format!("rules/rule-{n}.md"),
+                category: ConfigCategoryKind::Rules,
+                timing: LoadTimingKind::AtStart,
+                source: ItemSourceDto::Zaino {
+                    store_path: format!("rules/rule-{n}.md"),
+                    drifted: false,
+                    overridden_by_project: false,
+                },
+                tokens: TokenEstimateDto::Exact { tokens: 1 },
+            })
+            .collect(),
+    });
+    f.view.simulate_resize(gpui::size(px(1024.), px(700.)));
+    f.click("nav-agent-config");
+    f.click("agent-config-effective");
+    f.click("effective-directory");
+    f.view.simulate_input("/work/project");
+    f.view.simulate_keystrokes("enter");
+    f.wait_until("effective rows", |f| !f.client.effective_calls().is_empty());
+    f.click("effective-role");
+    let card = f.wait("effective-role-popover");
+    // Every item of the list must take its own click, not the row under it.
+    f.view.simulate_click(
+        gpui::point(card.left() + px(20.), card.bottom() - px(24.)),
+        gpui::Modifiers::default(),
+    );
+    f.view.run_until_parked();
+    assert!(f.view.debug_bounds("effective-role").is_some());
+}
+
+#[gpui::test]
 async fn effective_drawer_shows_context_from_first_usage_update(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.client.record_session_config(
@@ -2163,6 +2290,26 @@ async fn composer_replaces_harness_commands_on_update_and_clears_on_session_chan
 }
 
 #[gpui::test]
+async fn composer_dismisses_completions_without_losing_input(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.click("session-composer");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/clear");
+    fixture.view.simulate_keystrokes("escape");
+    assert!(fixture.view.debug_bounds("completion-/clear").is_none());
+    fixture.view.simulate_input("c");
+    fixture.wait("completion-/clear");
+    fixture
+        .view
+        .simulate_click(gpui::point(px(4.), px(4.)), gpui::Modifiers::default());
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds("completion-/clear").is_none());
+    fixture.view.simulate_input("l");
+    fixture.wait("completion-/clear");
+}
+
+#[gpui::test]
 async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
     app: &mut TestAppContext,
 ) {
@@ -2853,6 +3000,81 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
 }
 
 #[gpui::test]
+async fn ticket_popover_rises_unless_motion_is_reduced(app: &mut TestAppContext) {
+    let clock = app.executor();
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.set_progress(
+        1,
+        ticket_progress(
+            42,
+            Some(mock_ticket("Test", TicketState::Open)),
+            None,
+            false,
+            None,
+            None,
+        ),
+    );
+    fixture.open_session();
+    fixture.click("session-progress-pill");
+    let start = fixture.wait("ticket-details").origin.y;
+    clock.advance_clock(Duration::from_millis(130));
+    fixture.view.update(|w, _| w.refresh());
+    let end = fixture.wait("ticket-details").origin.y;
+    assert_eq!(start - end, px(8.));
+    fixture.view.simulate_keystrokes("escape");
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.click("session-progress-pill");
+    assert_eq!(fixture.wait("ticket-details").origin.y, end);
+}
+
+#[gpui::test]
+async fn ticket_details_keyboard_actions(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.set_progress(
+        1,
+        ticket_progress(
+            42,
+            Some(mock_ticket("Test", TicketState::Open)),
+            None,
+            false,
+            None,
+            None,
+        ),
+    );
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.view.update(|w, cx| {
+        w.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            }),
+            cx,
+        );
+    });
+    fixture.wait_until("refresh from keyboard", |f| {
+        !f.client.progress_refresh_calls().is_empty()
+    });
+    fixture.view.simulate_keystrokes("tab");
+    fixture.view.simulate_keystrokes("enter");
+    fixture.view.update(|w, cx| {
+        w.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            }),
+            cx,
+        );
+    });
+    fixture.view.run_until_parked();
+    assert_eq!(
+        fixture.view.opened_url().as_deref(),
+        Some("https://github.com/octo/project/issues/42")
+    );
+}
+
+#[gpui::test]
 async fn ticket_details_open_from_pill_and_selected_row_and_run_actions(app: &mut TestAppContext) {
     use zaino_protocol::StepStatus;
 
@@ -3014,6 +3236,29 @@ async fn ticket_details_hide_open_on_github_for_invalid_repository(app: &mut Tes
             .is_none()
     );
     assert_eq!(fixture.view.opened_url(), None);
+}
+
+#[gpui::test]
+async fn bind_dialog_rises_and_keeps_tab_in_the_field(app: &mut TestAppContext) {
+    let clock = app.executor();
+    let mut f = Fixture::new(app).await.unwrap();
+    f.set_progress(1, ticket_progress(42, None, None, false, None, None));
+    f.open_session();
+    f.click("session-progress-pill");
+    f.click("ticket-details-change");
+    let first = f.wait("ticket-pin-input");
+    clock.advance_clock(Duration::from_millis(200));
+    f.view.update(|w, _| w.refresh());
+    let last = f.wait("ticket-pin-input");
+    assert_eq!(first.origin.y - last.origin.y, px(8.));
+    assert_eq!(last.size.width, px(306.));
+    f.client
+        .unknown_ticket
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    f.view.simulate_keystrokes("tab");
+    f.view.simulate_input("#42");
+    f.view.simulate_keystrokes("enter");
+    f.wait("ticket-pin-unknown");
 }
 
 #[gpui::test]

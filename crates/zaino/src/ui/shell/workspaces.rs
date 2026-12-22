@@ -437,7 +437,7 @@ impl ZainoShell {
                             }
                             .to_hsla())
                             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                            .on_click(cx.listener(move |shell, event: &gpui::ClickEvent, _, cx| {
+                            .on_click(cx.listener(move |shell, event: &gpui::ClickEvent, window, cx| {
                                 let modifiers = event.modifiers();
                                 let in_new_tab = if cfg!(target_os = "macos") {
                                     modifiers.platform
@@ -448,7 +448,7 @@ impl ZainoShell {
                                     shell.open_ticket_details(
                                         &details_id,
                                         crate::ui::views::ticket_details::TicketDetailsAnchor::Sidebar,
-                                        event.position(),
+                                        event.position(),window,
                                         cx,
                                     );
                                 } else {

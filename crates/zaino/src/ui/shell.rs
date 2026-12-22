@@ -780,7 +780,7 @@ impl ZainoShell {
             return;
         }
         if self.ticket_details.is_open() && event.keystroke.key == "escape" {
-            self.ticket_details.close();
+            self.ticket_details.dismiss(window, cx);
             cx.notify();
             cx.stop_propagation();
             return;
@@ -825,8 +825,10 @@ impl ZainoShell {
                 }
             }
             "escape" => {
-                if self.sync.is_popover_open() {
-                    self.sync.close_conflict_popover();
+                if self.usage.pins_open {
+                    self.close_pins(window, cx);
+                } else if self.sync.is_popover_open() {
+                    self.dismiss_conflict(window, cx);
                 } else {
                     window.blur(cx);
                 }
@@ -904,8 +906,6 @@ impl ZainoShell {
                 NavRoute::SkillPackages => skill_packages::render_skill_packages_page(
                     &self.skill_packages,
                     &self.fonts,
-                    &self.packages_focus,
-                    window,
                     cx,
                 ),
             },
@@ -943,19 +943,21 @@ impl ZainoShell {
                     .child(self.pixel_wave.clone()),
             )
     }
-    fn render_conflict_popover(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn dismiss_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync.close_conflict_popover();
+        window.focus(&self.sidebar_focus.sync_row, cx);
+        cx.notify();
+    }
+    fn render_conflict_popover(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let files = self.sync.conflict_files().to_vec();
         let mut card = div()
             .id("sync-conflict-popover")
+            .debug_selector(|| "sync-conflict-popover".into())
             .absolute()
             .left(px(12.0))
             .bottom(px(48.0))
             .w(px(320.0))
             .p(px(12.0))
-            .rounded(px(11.0))
-            .border_1()
-            .border_color(colors::BORDER_POPOVER.to_hsla())
-            .bg(colors::BG_POPOVER.to_hsla())
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -1043,9 +1045,8 @@ impl ZainoShell {
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                         .keyboard_control()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sync.close_conflict_popover();
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss_conflict(window, cx);
                         }))
                         .child("Close"),
                 ),
@@ -1063,6 +1064,7 @@ impl ZainoShell {
         session_id: &str,
         anchor: crate::ui::views::ticket_details::TicketDetailsAnchor,
         position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let has_binding = self
@@ -1075,7 +1077,8 @@ impl ZainoShell {
         if !self.show_github_tickets(cx) || !has_binding {
             return;
         }
-        self.ticket_details.open(session_id, anchor, position);
+        self.ticket_details
+            .open(session_id, anchor, position, window, cx);
         cx.notify();
     }
 
@@ -1167,7 +1170,7 @@ impl ZainoShell {
             self.ticket_details.close();
             return None;
         }
-        let (session_id, anchor, raw) = self.ticket_details.target()?;
+        let (first, session_id, anchor, raw) = self.ticket_details.target()?;
         let session_id = session_id.to_owned();
         let session = self.workspace_shell.model.session(&session_id)?;
         let details = crate::model::progress::TicketDetailsView::from_session(
@@ -1179,6 +1182,7 @@ impl ZainoShell {
         let refresh_id = session_id.clone();
         let card = crate::ui::views::ticket_details::render_ticket_details(
             &details,
+            first,
             cx,
             move |shell, _, cx| shell.refresh_ticket(&refresh_id, cx),
             pinned,
@@ -1216,12 +1220,18 @@ impl ZainoShell {
                 .inset_0()
                 .on_mouse_down(
                     gpui::MouseButton::Left,
-                    cx.listener(|shell, _, _, cx| {
-                        shell.ticket_details.close();
+                    cx.listener(|shell, _, window, cx| {
+                        shell.ticket_details.dismiss(window, cx);
                         cx.notify();
                     }),
                 )
-                .child(div().absolute().left(px(left)).top(px(top)).child(card)),
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .child(crate::ui::components::Popover("ticket-entry", card)),
+                ),
         )
     }
 }
@@ -1321,11 +1331,10 @@ impl Render for ZainoShell {
                     .left(px(0.0))
                     .right(px(0.0))
                     .bottom(px(0.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sync.close_conflict_popover();
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dismiss_conflict(window, cx);
                     }))
-                    .child(card),
+                    .child(crate::ui::components::Popover("sync-entry", card)),
             )
         } else {
             None
@@ -1348,17 +1357,13 @@ impl Render for ZainoShell {
                     .max_w(px(420.0))
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(11.0))
-                    .border_1()
-                    .border_color(colors::BORDER_POPOVER.to_hsla())
-                    .bg(colors::BG_POPOVER.to_hsla())
                     .text_size(px(12.0))
                     .text_color(color.to_hsla())
                     .child(div().min_w(px(0.0)).flex_1().child(toast.text.clone()))
             });
 
         let palette = self.render_palette(window, cx, now);
-        let context_menu = self.render_context_menu(window, cx, now);
+        let context_menu = self.render_context_menu(window, cx);
         let ticket_details =
             self.render_ticket_details_overlay(window, cx, crate::model::progress::now_epoch_ms());
         let toast = toast.map(|toast| self.suggestion_toast(toast, now, window, cx));
@@ -1374,6 +1379,9 @@ impl Render for ZainoShell {
             .flex()
             .flex_row()
             .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
+                if shell.pin_dialog.is_some() {
+                    return;
+                }
                 if shell.palette.is_open() {
                     window.focus(&shell.palette.focus, cx);
                 } else if shell.packages_focus.footer_last.is_focused(window) {
@@ -1383,6 +1391,9 @@ impl Render for ZainoShell {
                 }
             }))
             .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
+                if shell.pin_dialog.is_some() {
+                    return;
+                }
                 if shell.palette.is_open() {
                     window.focus(&shell.palette.focus, cx);
                 } else if shell.packages_focus.dialog_repo.is_focused(window) {
@@ -1398,8 +1409,22 @@ impl Render for ZainoShell {
             .when_some(popover, gpui::ParentElement::child)
             .when_some(context_menu, gpui::ParentElement::child)
             .when_some(ticket_details, gpui::ParentElement::child)
+            .when_some(
+                skill_packages::render_add_dialog(
+                    &self.skill_packages,
+                    &self.fonts,
+                    &self.packages_focus,
+                    window,
+                    cx,
+                ),
+                gpui::ParentElement::child,
+            )
             .when_some(self.render_pin(window, cx), gpui::ParentElement::child)
-            .when_some(palette, gpui::ParentElement::child)
+            // The palette stays above the deferred popovers of a page.
+            .when_some(
+                palette.map(|palette| gpui::deferred(palette).with_priority(1)),
+                gpui::ParentElement::child,
+            )
             .when_some(toast, gpui::ParentElement::child)
             .into_any_element()
     }
@@ -1414,6 +1439,7 @@ fn mode_switch_cell(
 ) -> impl IntoElement {
     let mut cell = div()
         .id(id)
+        .debug_selector(|| id.into())
         .w(px(width))
         .h(px(SEGMENT_HEIGHT))
         .flex_shrink_0()

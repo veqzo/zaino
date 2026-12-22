@@ -4,7 +4,7 @@ use crate::ui::KeyboardControl as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, FocusHandle, InteractiveElement as _, KeyDownEvent, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::assets::FontFamilies;
@@ -53,8 +53,6 @@ impl SkillPackagesFocus {
 pub(crate) fn render_skill_packages_page(
     view_model: &SkillPackagesViewModel,
     fonts: &FontFamilies,
-    focus: &SkillPackagesFocus,
-    window: &Window,
     cx: &mut Context<ZainoShell>,
 ) -> Div {
     let add_button = render_button(
@@ -122,10 +120,6 @@ pub(crate) fn render_skill_packages_page(
             .items_center()
             .child(column),
     );
-
-    if view_model.add_dialog.is_some() {
-        page = page.child(render_add_dialog(view_model, fonts, focus, window, cx));
-    }
 
     if let Some(toast) = &view_model.toast {
         let color = if toast.is_error {
@@ -469,16 +463,14 @@ fn render_conflict_card(
     card_body.child(actions)
 }
 
-fn render_add_dialog(
+pub(crate) fn render_add_dialog(
     view_model: &SkillPackagesViewModel,
     fonts: &FontFamilies,
     focus: &SkillPackagesFocus,
     window: &Window,
     cx: &mut Context<ZainoShell>,
-) -> Div {
-    let Some(dialog) = view_model.add_dialog.as_ref() else {
-        return div();
-    };
+) -> Option<crate::ui::components::Dialog> {
+    let dialog = view_model.add_dialog.as_ref()?;
 
     let mut body = div()
         .flex()
@@ -642,30 +634,11 @@ fn render_add_dialog(
             |_, _, _| {},
         )));
     }
-    body = body.child(footer);
-
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgba(0x00_00_00_99))
-        .child(
-            div()
-                .w(px(DIALOG_WIDTH))
-                .bg(colors::BG_POPOVER.to_hsla())
-                .border_1()
-                .border_color(colors::BORDER_POPOVER.to_hsla())
-                .rounded(px(layout::CARD_RADIUS))
-                .p(px(20.0))
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(body),
-        )
+    Some(crate::ui::components::Dialog {
+        id: "add-package",
+        width: DIALOG_WIDTH,
+        body: body.child(footer),
+    })
 }
 
 #[expect(

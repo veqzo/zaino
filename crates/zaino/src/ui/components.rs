@@ -5,6 +5,81 @@ use gpui::{App, Stateful, StatefulInteractiveElement as _, Window};
 use gpui::{Div, InteractiveElement as _, ParentElement as _, Styled as _, div};
 use std::time::Duration;
 
+// The window drops this state when the overlay leaves the element tree.
+// Content changes during entry keep the same clock. Closing is instant (§11).
+fn entrance(key: &'static str, millis: u64, window: &mut Window, cx: &mut App) -> f32 {
+    let now = cx.background_executor().now();
+    let duration = Duration::from_millis(millis);
+    let state = window.use_keyed_state(key, cx, |_, _| Tween::settled(0., duration, false));
+    state.update(cx, |tween, cx| {
+        let (progress, active) = transition(tween, true, now, cx.reduce_motion(), duration);
+        if active {
+            window.request_animation_frame();
+        }
+        progress
+    })
+}
+
+#[derive(gpui::IntoElement)]
+pub(crate) struct Popover(pub(crate) &'static str, pub(crate) Stateful<Div>);
+
+impl gpui::RenderOnce for Popover {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        let progress = entrance(self.0, 130, window, cx);
+        let rise = unit(8. * (1. - progress));
+        let pixels = |n| unit(n).to_pixels(window.rem_size());
+        self.1
+            .occlude()
+            .opacity(progress)
+            .mt(rise)
+            .mb(unit(-8. * (1. - progress)))
+            .rounded(unit(12.))
+            .border_1()
+            .border_color(colors::BORDER_POPOVER.to_hsla())
+            .bg(colors::BG_POPOVER.to_hsla())
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::black().opacity(0.55),
+                offset: gpui::point(gpui::Pixels::ZERO, pixels(18.)),
+                blur_radius: pixels(40.),
+                spread_radius: gpui::Pixels::ZERO,
+                inset: false,
+            }])
+    }
+}
+#[derive(gpui::IntoElement)]
+pub(crate) struct Dialog {
+    pub(crate) id: &'static str,
+    pub(crate) width: f32,
+    pub(crate) body: Div,
+}
+
+impl gpui::RenderOnce for Dialog {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        let progress = entrance(self.id, 200, window, cx);
+        let scrim = entrance("dialog-scrim", 140, window, cx);
+        div()
+            .id(self.id)
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .bg(gpui::black().opacity(0.74 * scrim))
+            .child(
+                self.body
+                    .w(unit(self.width))
+                    .relative()
+                    .top(unit(8. * (1. - progress)))
+                    .rounded(unit(22.))
+                    .p(unit(26.))
+                    .bg(colors::BG_POPOVER.to_hsla())
+                    .border_1()
+                    .border_color(colors::BORDER_POPOVER.to_hsla()),
+            )
+    }
+}
+
 pub(crate) fn section_label(title: &str) -> Div {
     div()
         .text_size(unit(10.5))

@@ -23,7 +23,7 @@ impl ZainoShell {
         now: Instant,
     ) -> Div {
         let panel = div()
-            .debug_selector(|| "panel-effective".into())
+            .debug_selector(|| "effective-panel".into())
             .flex()
             .flex_col()
             .flex_1()

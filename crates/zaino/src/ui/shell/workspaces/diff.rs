@@ -514,7 +514,7 @@ impl ZainoShell {
     fn render_diff_panel(&self, session_id: Option<&str>, cx: &mut Context<Self>) -> Div {
         let drawer = &self.workspace_shell.drawer;
         let mut body = div()
-            .debug_selector(|| "panel-diff".into())
+            .debug_selector(|| "diff-panel".into())
             .mt(unit(2.0))
             .flex()
             .flex_col()

@@ -662,7 +662,7 @@ async fn panel_button_works_on_pages_for_the_last_active_session(app: &mut TestA
         fixture.wait("panel-toggle");
         fixture.wait("panel-shortcut");
         fixture.click("panel-toggle");
-        fixture.wait("panel-effective");
+        fixture.wait("effective-panel");
         fixture.wait("panel-title");
         fixture.wait("session-estimate-73");
         fixture.click("panel-toggle");
@@ -695,7 +695,7 @@ async fn panel_button_is_disabled_without_a_session(app: &mut TestAppContext) {
     view.simulate_click(button.center(), Modifiers::default());
     view.run_until_parked();
     assert!(view.debug_bounds("right-panel").is_none());
-    assert!(view.debug_bounds("panel-effective").is_none());
+    assert!(view.debug_bounds("effective-panel").is_none());
     let _ = root_shell;
 }
 
@@ -712,7 +712,7 @@ async fn effective_panel_shows_title_big_number_rows_and_tokens_without_switch(
     fixture.view.update(|_, cx| cx.set_reduce_motion(true));
     fixture.view.run_until_parked();
     fixture.click("panel-toggle");
-    fixture.wait("panel-effective");
+    fixture.wait("effective-panel");
 
     let title = fixture.wait("panel-title");
     assert!(title.size.height > px(10.));
@@ -754,9 +754,8 @@ async fn diff_panel_shows_title_rows_and_opens_on_diff_tab(app: &mut TestAppCont
     fixture.view.run_until_parked();
 
     fixture.click("diff-pill");
-    fixture.wait("panel-diff");
+    fixture.wait("diff-panel");
     fixture.wait("panel-title");
-    assert!(fixture.view.debug_bounds("diff-panel").is_none());
     assert!(fixture.view.debug_bounds("effective-panel").is_none());
     fixture.wait("diff-file-count-1");
     let row = fixture.wait("diff-file-0");
@@ -770,7 +769,7 @@ async fn diff_panel_shows_title_rows_and_opens_on_diff_tab(app: &mut TestAppCont
     fixture.view.run_until_parked();
     assert!(fixture.view.debug_bounds("right-panel").is_none());
     fixture.click("panel-toggle");
-    fixture.wait("panel-diff");
+    fixture.wait("diff-panel");
     fixture.wait("diff-file-count-1");
     fixture.wait("diff-file-0");
 }
@@ -788,7 +787,7 @@ async fn panel_keyboard_shortcut_opens_on_pages(app: &mut TestAppContext) {
     fixture.click("nav-settings");
     fixture.wait("settings-panel");
     fixture.view.simulate_keystrokes(shortcut_b());
-    fixture.wait("panel-effective");
+    fixture.wait("effective-panel");
     fixture.wait("session-estimate-73");
     fixture.view.simulate_keystrokes(shortcut_b());
     fixture.view.run_until_parked();

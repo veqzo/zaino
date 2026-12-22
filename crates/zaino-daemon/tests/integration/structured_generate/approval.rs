@@ -58,7 +58,9 @@ command = "echo hook-action # ${ZAINO_APPROVAL_FIXTURE}"
     let second = generate("second-fixture-value")?;
     assert!(second.status.success(), "{}", stderr_text(&second));
     assert_eq!(fs::read(&record_path)?, before);
-    let approved = daemon_cmd(&tmp).args(["approve", "--all"]).output()?;
+    let approved = daemon_cmd(&tmp)
+        .args(["approve", "--all", "--yes"])
+        .output()?;
     assert!(approved.status.success(), "{}", stderr_text(&approved));
     let applied = generate("final-fixture-value")?;
     assert!(applied.status.success(), "{}", stderr_text(&applied));
@@ -101,7 +103,9 @@ fn script_hook_runs_only_the_approved_bytes() -> anyhow::Result<()> {
             .output()
     };
     let approve = || -> anyhow::Result<()> {
-        let output = daemon_cmd(&tmp).args(["approve", "--all"]).output()?;
+        let output = daemon_cmd(&tmp)
+            .args(["approve", "--all", "--yes"])
+            .output()?;
         assert!(output.status.success(), "{}", stderr_text(&output));
         Ok(())
     };
@@ -245,7 +249,9 @@ fn generate_bootstraps_native_mcp_and_withholds_changes_on_piped_stdin() -> anyh
         initial
     );
 
-    let approve = daemon_cmd(&tmp).args(["approve", "--all"]).output()?;
+    let approve = daemon_cmd(&tmp)
+        .args(["approve", "--all", "--yes"])
+        .output()?;
     assert!(approve.status.success(), "{}", stderr_text(&approve));
     assert!(!stderr_text(&generate()?).contains("Pending approval"));
     let updated: Value = serde_json::from_slice(&fs::read(&native)?)?;
@@ -282,6 +288,52 @@ fn generate_bootstraps_native_mcp_and_withholds_changes_on_piped_stdin() -> anyh
     let retained: Value = serde_json::from_slice(&fs::read(home.join(".claude/settings.json"))?)?;
     assert_eq!(retained["hooks"], drifted["hooks"]);
     assert_eq!(retained["spinnerTipsEnabled"], false);
+    Ok(())
+}
+
+#[test]
+fn approve_all_without_terminal_needs_yes() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    write_file(
+        &tmp.path().join(".zaino"),
+        "hooks/fixture.toml",
+        b"harnesses = ['agy']\nevent = 'SessionStart'\ncommand = 'echo native-action'\n",
+    )?;
+    let generated = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(generated.status.success(), "{}", stderr_text(&generated));
+    let record = tmp.path().join("data/command-approvals.json");
+    let before = fs::read(&record)?;
+
+    // A piped answer is not a confirmation by the user.
+    let mut child = daemon_cmd(&tmp)
+        .args(["approve", "--all"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing stdin"))?;
+    // The child can exit before it reads the pipe.
+    if let Err(error) = stdin.write_all(b"y\n") {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+    }
+    drop(stdin);
+    let refused = child.wait_with_output()?;
+    assert!(!refused.status.success());
+    assert!(stderr_text(&refused).contains("--all --yes"), "{refused:?}");
+    assert_eq!(fs::read(&record)?, before);
+
+    let approved = daemon_cmd(&tmp)
+        .args(["approve", "--all", "--yes"])
+        .output()?;
+    assert!(approved.status.success(), "{}", stderr_text(&approved));
+    assert!(stderr_text(&approved).contains("echo native-action"));
+    assert!(String::from_utf8(approved.stdout)?.contains("Approved 1 command(s)."));
     Ok(())
 }
 
@@ -323,7 +375,9 @@ command = "echo native-action"
         }));
     fs::write(&record_path, serde_json::to_vec_pretty(&record)?)?;
 
-    let all = daemon_cmd(&tmp).args(["approve", "--all"]).output()?;
+    let all = daemon_cmd(&tmp)
+        .args(["approve", "--all", "--yes"])
+        .output()?;
     assert!(all.status.success(), "{}", stderr_text(&all));
     let all_out = String::from_utf8(all.stdout)?;
     assert!(all_out.contains("Approved 1 command(s)."), "{all_out}");

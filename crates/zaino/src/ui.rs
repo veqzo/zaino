@@ -1,5 +1,6 @@
 //! GPUI desktop UI for the Phase 1 Zaino Client (`DESIGN.md` §1–§8, §15.1).
 
+pub(crate) mod components;
 pub(crate) mod progress_pill;
 pub(crate) mod segmented;
 pub mod shell;

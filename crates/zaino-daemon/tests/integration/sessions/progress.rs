@@ -117,6 +117,335 @@ async fn ticket_binding_from_start_signals_survives_restart() -> anyhow::Result<
     Ok(())
 }
 
+fn binding(repo: &str, number: u64, source: &str) -> Value {
+    json!({"repo": repo, "number": number, "source": source})
+}
+
+fn tool_start(id: &str, command: &str) -> Value {
+    json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "title": command,
+        "kind": "execute",
+        "status": "in_progress",
+        "rawInput": {"command": command}
+    })
+}
+
+fn tool_done(id: &str) -> Value {
+    json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": id,
+        "status": "completed"
+    })
+}
+
+fn tool_failed(id: &str) -> Value {
+    json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": id,
+        "status": "failed"
+    })
+}
+
+async fn scripted_progress_session(
+    updates: &[Value],
+) -> anyhow::Result<(
+    SessionTestHarness,
+    WsClient,
+    WsClient,
+    String,
+    std::path::PathBuf,
+)> {
+    let daemon = SessionTestHarness::start().await?;
+    let updates_path = daemon.tmp.path().join("updates.json");
+    std::fs::write(&updates_path, serde_json::to_vec(updates)?)?;
+    register_fake_harness(
+        &daemon.handle,
+        "echo",
+        None,
+        vec!["--turn-updates".into(), updates_path.display().to_string()],
+    );
+    let repo = daemon.tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/project.git"
+            ])
+            .status()?
+            .success()
+    );
+    let mut ws = daemon.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo})),
+    )
+    .await?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({"workspace_id": added["result"]["workspace"]["id"], "harness": "fake"})),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "{created}");
+    let id = created["result"]["session"]["id"]
+        .as_str()
+        .context("missing Session")?
+        .to_owned();
+    let mut watch = daemon.connect().await?;
+    initialize_v3(&mut watch, 1).await?;
+    Ok((daemon, ws, watch, id, updates_path))
+}
+
+async fn prompt_events(
+    ws: &mut WsClient,
+    watch: &mut WsClient,
+    id: &str,
+    text: &str,
+) -> anyhow::Result<Vec<Value>> {
+    let reply = send_rpc(
+        ws,
+        4,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": text})),
+    )
+    .await?;
+    assert!(reply["error"].is_null(), "{reply}");
+    let (_, events) = wait_for_event(watch, |event| {
+        event["session_id"] == id && event["event"]["state"] == "idle"
+    })
+    .await?;
+    Ok(events)
+}
+
+fn progress_bindings(events: &[Value]) -> Vec<Value> {
+    changes(events)
+        .into_iter()
+        .filter_map(|event| event["event"]["progress"].get("binding").cloned())
+        .collect()
+}
+
+#[tokio::test]
+async fn gh_counted_cli_writes_move_binding() -> anyhow::Result<()> {
+    let mut updates = Vec::new();
+    for (id, command) in [
+        ("c1", "gh issue comment 42 --body hi"),
+        ("c2", "gh issue close 43 --comment done"),
+        ("c3", "gh issue edit 44 --add-assignee @me"),
+        ("c4", "gh issue comment 45 --repo other/repo --body hi"),
+    ] {
+        updates.push(tool_start(id, command));
+        updates.push(tool_done(id));
+    }
+    let (daemon, mut ws, mut watch, id, _) = scripted_progress_session(&updates).await?;
+    let events = prompt_events(&mut ws, &mut watch, &id, "fixture").await?;
+    assert_eq!(
+        progress_bindings(&events),
+        vec![
+            binding("acme/project", 42, "gh_comment"),
+            binding("acme/project", 43, "gh_close"),
+            binding("acme/project", 44, "gh_claim"),
+            binding("other/repo", 45, "gh_comment"),
+        ]
+    );
+    drop(watch);
+    drop(ws);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gh_ignored_and_failed_tool_calls_do_not_move_binding() -> anyhow::Result<()> {
+    let mut updates = Vec::new();
+    for (id, command) in [
+        ("c1", "gh issue view 42 --json title"),
+        ("c2", "gh issue create --title x --body y"),
+        ("c3", "gh issue edit 43 --add-label bug"),
+        ("c4", "gh issue edit 44 --remove-assignee octocat"),
+        (
+            "c5",
+            "gh api -X PATCH repos/other/repo/issues/45 -f title=new",
+        ),
+        (
+            "c6",
+            "gh api -X POST repos/other/repo/issues/46/sub_issues -F sub_issue_id=1",
+        ),
+        ("c7", "gh api -X GET repos/other/repo/issues/47"),
+    ] {
+        updates.push(tool_start(id, command));
+        updates.push(tool_done(id));
+    }
+    updates.push(tool_start("failed", "gh issue close 48"));
+    updates.push(tool_failed("failed"));
+    updates.push(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "read-kind",
+        "title": "gh issue close 49",
+        "kind": "read",
+        "status": "in_progress",
+        "rawInput": {"command": "gh issue close 49"}
+    }));
+    updates.push(tool_done("read-kind"));
+    let (daemon, mut ws, mut watch, id, _) = scripted_progress_session(&updates).await?;
+    let events = prompt_events(&mut ws, &mut watch, &id, "fixture").await?;
+    assert_eq!(progress_bindings(&events), Vec::<Value>::new());
+    let get = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert!(
+        get["result"]["session"]["progress"]
+            .get("binding")
+            .is_none(),
+        "{get}"
+    );
+    drop(watch);
+    drop(ws);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gh_api_writes_bind_to_path_repo_and_triggers_do_not_move() -> anyhow::Result<()> {
+    let mut updates = Vec::new();
+    for (id, command) in [
+        (
+            "c1",
+            "gh api -X POST repos/other/repo/issues/7/comments -f body=hi",
+        ),
+        (
+            "c2",
+            "gh api --method PATCH repos/other/repo/issues/8 -f state=closed",
+        ),
+        (
+            "c3",
+            "gh api -X PATCH repos/other/repo/issues/9 -f 'assignees[]=octo'",
+        ),
+        (
+            "c4",
+            "gh api -X PATCH repos/other/repo/issues/10 -f title=new",
+        ),
+        (
+            "c5",
+            "gh api -X POST repos/other/repo/issues/11/sub_issues -F sub_issue_id=1",
+        ),
+        (
+            "c6",
+            "gh api -X POST repos/{owner}/{repo}/issues/12/assignees -f 'assignees[]=me'",
+        ),
+        ("c7", "gh api -X GET repos/other/repo/issues/13"),
+    ] {
+        updates.push(tool_start(id, command));
+        updates.push(tool_done(id));
+    }
+    let (daemon, mut ws, mut watch, id, _) = scripted_progress_session(&updates).await?;
+    let events = prompt_events(&mut ws, &mut watch, &id, "fixture").await?;
+    assert_eq!(
+        progress_bindings(&events),
+        vec![
+            binding("other/repo", 7, "gh_comment"),
+            binding("other/repo", 8, "gh_close"),
+            binding("other/repo", 9, "gh_claim"),
+            binding("acme/project", 12, "gh_claim"),
+        ]
+    );
+    drop(watch);
+    drop(ws);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn newest_counted_write_across_turns_wins() -> anyhow::Result<()> {
+    let (daemon, mut ws, mut watch, id, updates_path) = scripted_progress_session(&[
+        tool_start("c1", "gh issue comment 42 --body hi"),
+        tool_done("c1"),
+    ])
+    .await?;
+    let first = prompt_events(&mut ws, &mut watch, &id, "first").await?;
+    assert_eq!(
+        progress_bindings(&first),
+        vec![binding("acme/project", 42, "gh_comment")]
+    );
+    std::fs::write(
+        &updates_path,
+        serde_json::to_vec(&[
+            tool_start("c2", "gh issue edit 43 --add-assignee @me"),
+            tool_done("c2"),
+        ])?,
+    )?;
+    let second = prompt_events(&mut ws, &mut watch, &id, "second").await?;
+    assert_eq!(
+        progress_bindings(&second),
+        vec![binding("acme/project", 43, "gh_claim")]
+    );
+    std::fs::write(
+        &updates_path,
+        serde_json::to_vec(&[tool_start("c3", "gh issue view 44"), tool_done("c3")])?,
+    )?;
+    let third = prompt_events(&mut ws, &mut watch, &id, "third").await?;
+    assert_eq!(progress_bindings(&third), Vec::<Value>::new());
+    let get = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(
+        get["result"]["session"]["progress"]["binding"],
+        binding("acme/project", 43, "gh_claim")
+    );
+    drop(watch);
+    drop(ws);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_gh_write_moves_binding_and_survives_restart() -> anyhow::Result<()> {
+    let mut start = tool_start("sub-1", "gh issue comment 42 --body delegated");
+    start["_meta"] = json!({"parentToolUseId": "agent-1"});
+    let mut done = tool_done("sub-1");
+    done["_meta"] = json!({"parentToolUseId": "agent-1"});
+    let (daemon, mut ws, mut watch, id, _) = scripted_progress_session(&[start, done]).await?;
+    let events = prompt_events(&mut ws, &mut watch, &id, "fixture").await?;
+    assert_eq!(
+        progress_bindings(&events),
+        vec![binding("acme/project", 42, "gh_comment")]
+    );
+    drop(watch);
+    drop(ws);
+    let restarted = daemon.restart().await?;
+    let mut ws = restarted.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let get = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_GET,
+        Some(json!({"session_id": id})),
+    )
+    .await?;
+    assert_eq!(
+        get["result"]["session"]["progress"]["binding"],
+        binding("acme/project", 42, "gh_comment")
+    );
+    restarted.handle.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn initialize_advertises_plan() -> anyhow::Result<()> {
     let (daemon, _, session) = start_switch_session("require_plan").await?;

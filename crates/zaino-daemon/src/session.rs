@@ -5,6 +5,7 @@ pub(crate) mod adapter;
 mod config;
 mod credential_relay;
 mod discovery;
+pub(crate) mod gh_write;
 mod progress;
 pub(crate) mod store;
 
@@ -141,6 +142,7 @@ struct SessionRecord {
     /// Relays shared login links while `acp` runs.
     relay: Option<CredentialRelay>,
     config_options: HashMap<SelectionKind, String>,
+    gh_writes: gh_write::Tracker,
     archiving: bool,
     store: SessionDiskStore,
 }
@@ -317,6 +319,7 @@ impl SessionManager {
                     acp: None,
                     relay: None,
                     config_options: HashMap::new(),
+                    gh_writes: gh_write::Tracker::default(),
                     archiving: false,
                     store: store.clone(),
                 }),
@@ -561,6 +564,7 @@ impl SessionManager {
             acp: Some(Arc::clone(&acp)),
             relay,
             config_options: HashMap::new(),
+            gh_writes: gh_write::Tracker::default(),
             archiving: false,
             store: self.store.clone(),
         };
@@ -1452,7 +1456,24 @@ impl SessionManager {
                         {
                             notice = Some(failure);
                         }
-                        let changed = progress::reduce(&mut guard.dto.progress, &event);
+                        let gh_writes = if matches!(
+                            update["sessionUpdate"].as_str(),
+                            Some("tool_call" | "tool_call_update")
+                        ) {
+                            let workspace_repo = manager
+                                .workspaces
+                                .github_remote(&guard.dto.workspace_id)
+                                .ok()
+                                .flatten()
+                                .map(|remote| remote.repository);
+                            guard.gh_writes.observe(update, workspace_repo.as_deref())
+                        } else {
+                            Vec::new()
+                        };
+                        let mut changed = progress::reduce(&mut guard.dto.progress, &event);
+                        for write in &gh_writes {
+                            changed |= progress::apply_gh_write(&mut guard.dto.progress, write);
+                        }
                         record_and_emit(&mut guard, &manager.notifications, event);
                         if changed {
                             let progress = guard.dto.progress.clone().unwrap_or_default();

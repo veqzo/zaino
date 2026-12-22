@@ -51,6 +51,39 @@ pub(super) fn ticket_binding(
     })
 }
 
+pub(super) fn issue_target(token: &str) -> Option<(Option<&str>, u64)> {
+    if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
+        return Some((None, issue_number(token)?));
+    }
+    reference(token)
+}
+
+pub(super) fn apply_gh_write(
+    progress: &mut Option<SessionProgress>,
+    write: &crate::session::gh_write::GhWrite,
+) -> bool {
+    let Some(source) = write.source else {
+        return false;
+    };
+    let Some(repo) = write.repo.as_deref() else {
+        return false;
+    };
+    let progress = progress.get_or_insert_with(SessionProgress::default);
+    if progress.pinned {
+        return false;
+    }
+    let binding = zaino_protocol::TicketBinding {
+        repo: repo.to_owned(),
+        number: write.number,
+        source,
+    };
+    if progress.binding.as_ref() == Some(&binding) {
+        return false;
+    }
+    progress.binding = Some(binding);
+    true
+}
+
 fn issue_number(value: &str) -> Option<u64> {
     if !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -143,6 +176,76 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn gh_writes_replace_binding_unless_pinned_or_uncounted() {
+        let write = |repo: Option<&str>, number, source| crate::session::gh_write::GhWrite {
+            repo: repo.map(str::to_owned),
+            number,
+            source,
+        };
+        let mut progress = None;
+        assert!(!apply_gh_write(
+            &mut progress,
+            &write(None, 42, Some(zaino_protocol::BindingSource::GhComment))
+        ));
+        assert!(progress.is_none());
+        assert!(apply_gh_write(
+            &mut progress,
+            &write(
+                Some("a/b"),
+                42,
+                Some(zaino_protocol::BindingSource::GhComment)
+            )
+        ));
+        assert_eq!(
+            progress.as_ref().and_then(|p| p.binding.as_ref()).map(|b| (
+                b.repo.as_str(),
+                b.number,
+                b.source
+            )),
+            Some(("a/b", 42, zaino_protocol::BindingSource::GhComment))
+        );
+        assert!(!apply_gh_write(
+            &mut progress,
+            &write(
+                Some("a/b"),
+                42,
+                Some(zaino_protocol::BindingSource::GhComment)
+            )
+        ));
+        assert!(apply_gh_write(
+            &mut progress,
+            &write(
+                Some("a/b"),
+                42,
+                Some(zaino_protocol::BindingSource::GhClose)
+            )
+        ));
+        assert!(!apply_gh_write(
+            &mut progress,
+            &write(Some("a/b"), 43, None)
+        ));
+        if let Some(progress) = &mut progress {
+            progress.pinned = true;
+        }
+        assert!(!apply_gh_write(
+            &mut progress,
+            &write(
+                Some("a/b"),
+                44,
+                Some(zaino_protocol::BindingSource::GhClaim)
+            )
+        ));
+        assert_eq!(
+            progress.as_ref().and_then(|p| p.binding.as_ref()).map(|b| (
+                b.repo.as_str(),
+                b.number,
+                b.source
+            )),
+            Some(("a/b", 42, zaino_protocol::BindingSource::GhClose))
+        );
     }
 
     #[test]

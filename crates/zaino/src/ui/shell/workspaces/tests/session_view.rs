@@ -1,7 +1,9 @@
 use super::*;
 use gpui::{Bounds, Pixels, VisualTestContext};
 use zaino_protocol::{
-    HarnessKind, PermissionOptionDto, SessionEventEnvelope, SessionEventKind, SessionGetParams,
+    BindingSource, HarnessKind, ParentSpec, PermissionOptionDto, SessionEventEnvelope,
+    SessionEventKind, SessionGetParams, SessionProgress, SessionStep, SpecCounts, TicketBinding,
+    TicketData, TicketError, TicketSnapshot, TicketState,
 };
 
 const PRIMARY: HarnessKind = HarnessKind::ALL[0];
@@ -589,6 +591,25 @@ impl<'a> Fixture<'a> {
 
     fn open_session(&mut self) {
         self.click(format!("session-{}", self.session_id).leak());
+    }
+
+    fn wait_until(&mut self, label: &str, mut condition: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.view.run_until_parked();
+            if condition(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Timed out waiting for {label}");
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    }
+
+    fn set_progress(&self, seq: u64, progress: SessionProgress) {
+        self.client
+            .set_session_progress(&self.session_id, Some(progress.clone()));
+        self.emit(seq, SessionEventKind::ProgressChanged { progress });
     }
 
     fn emit(&self, seq: u64, event: SessionEventKind) {
@@ -1773,4 +1794,279 @@ async fn composer_pill_reduce_motion_skips_step_text_crossfade(app: &mut TestApp
             .debug_bounds("session-progress-previous-First step")
             .is_none()
     );
+}
+
+fn mock_binding(number: u64) -> TicketBinding {
+    TicketBinding {
+        repo: "octo/project".to_owned(),
+        number,
+        source: BindingSource::Branch,
+    }
+}
+
+fn mock_ticket(title: &str, state: TicketState) -> TicketData {
+    TicketData {
+        title: title.to_owned(),
+        state,
+        spec: None,
+        counts: None,
+    }
+}
+
+fn ticket_progress(
+    number: u64,
+    ticket: Option<TicketData>,
+    error_reason: Option<TicketError>,
+    stale: bool,
+    last_updated_ms: Option<u64>,
+    step: Option<SessionStep>,
+) -> SessionProgress {
+    SessionProgress {
+        binding: Some(mock_binding(number)),
+        github: TicketSnapshot {
+            ticket,
+            stale,
+            last_updated_ms,
+            error_reason,
+        },
+        step,
+        ..SessionProgress::default()
+    }
+}
+
+#[gpui::test]
+async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_404(
+    app: &mut TestAppContext,
+) {
+    use zaino_protocol::StepStatus;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+    let id = fixture.session_id.clone();
+    let now = crate::model::progress::now_epoch_ms();
+
+    // Ticket + Step.
+    let step_progress = progress_step(
+        2,
+        &[
+            ("Read spec", StepStatus::Done),
+            ("Add a GPUI test", StepStatus::Current),
+            ("Run checks", StepStatus::Rest),
+            ("Commit", StepStatus::Rest),
+        ],
+    );
+    fixture.set_progress(
+        1,
+        ticket_progress(
+            42,
+            Some(mock_ticket("Add a GPUI test", TicketState::Open)),
+            None,
+            false,
+            Some(now),
+            step_progress.step,
+        ),
+    );
+    fixture.wait("session-progress-ticket-number-42");
+    fixture.wait("session-progress-ticket-title-Add a GPUI test");
+    fixture.wait("session-progress-position-2-4");
+    fixture.wait("session-progress-step-Add a GPUI test");
+    fixture.wait(format!("session-row-ticket-{id}-#42").leak());
+    fixture.wait(format!("session-row-position-{id}-2/4").leak());
+    fixture.wait(format!("session-row-step-{id}-Add a GPUI test").leak());
+
+    // Spec bound.
+    let mut spec = mock_ticket("Session Progress", TicketState::Open);
+    spec.counts = Some(SpecCounts {
+        closed: 3,
+        total: 7,
+    });
+    fixture.set_progress(
+        2,
+        ticket_progress(28, Some(spec), None, false, Some(now), None),
+    );
+    fixture.wait("session-progress-ticket-number-28");
+    fixture.wait("session-progress-ticket-title-Session Progress");
+    fixture.wait("session-progress-ticket-counts-3-7");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-progress-ticket-number-42")
+            .is_none()
+    );
+
+    // No binding: Session title in the pill, only the Step part in the sidebar.
+    fixture.set_progress(3, progress_step(1, &[("First step", StepStatus::Current)]));
+    fixture.wait("session-progress-ticket-title-Review changes");
+    fixture.wait("session-progress-step-First step");
+    fixture.wait(format!("session-row-step-{id}-First step").leak());
+    assert!(
+        fixture
+            .view
+            .debug_bounds(format!("session-row-ticket-{id}-#28").leak())
+            .is_none()
+    );
+
+    // No plan: Session state instead of the Step.
+    fixture.set_progress(
+        4,
+        ticket_progress(
+            42,
+            Some(mock_ticket("Add a GPUI test", TicketState::Open)),
+            None,
+            false,
+            Some(now),
+            None,
+        ),
+    );
+    fixture.emit(
+        5,
+        SessionEventKind::StateChanged {
+            state: SessionStateKind::NeedsYou,
+            reason: None,
+            error: None,
+        },
+    );
+    fixture.wait("session-progress-state-Needs you");
+    fixture.wait(format!("session-row-step-{id}-Needs you").leak());
+    assert!(fixture.view.debug_bounds("session-progress-bar").is_none());
+
+    // Refresh failed: stale dot, tooltip tooltip data and recovery step.
+    let updated = now.saturating_sub(14 * 60 * 1_000);
+    fixture.set_progress(
+        6,
+        ticket_progress(
+            42,
+            Some(mock_ticket("Add a GPUI test", TicketState::Open)),
+            Some(TicketError::GhNotSignedIn),
+            true,
+            Some(updated),
+            None,
+        ),
+    );
+    fixture.wait("session-progress-ticket-stale");
+    fixture.wait(format!("session-row-stale-{id}").leak());
+    fixture.wait("session-progress-ticket-title-Add a GPUI test");
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details");
+    fixture.wait("ticket-details-header-#42 Add a GPUI test");
+    fixture.wait("ticket-details-recovery-Sign in to gh for github.com");
+    fixture.wait("ticket-details-reason-gh not signed in for github.com");
+    fixture.view.simulate_keystrokes("escape");
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds("ticket-details").is_none());
+
+    // Ticket 404.
+    fixture.set_progress(
+        7,
+        ticket_progress(42, None, Some(TicketError::NotFound), false, None, None),
+    );
+    fixture.wait("session-progress-ticket-unavailable");
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details");
+    fixture.wait("ticket-details-header-#42 · Ticket unavailable");
+    fixture.wait("ticket-details-recovery-Check the Ticket link and your access.");
+    fixture.view.simulate_keystrokes("escape");
+    fixture.view.run_until_parked();
+
+    // Setup error without a cached title: only #42.
+    fixture.set_progress(
+        8,
+        ticket_progress(42, None, Some(TicketError::GhMissing), false, None, None),
+    );
+    fixture.wait("session-progress-ticket-number-42");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-progress-ticket-title-Add a GPUI test")
+            .is_none()
+    );
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details");
+    fixture.wait("ticket-details-header-#42");
+    fixture.wait("ticket-details-recovery-Install gh on the Daemon host");
+}
+
+#[gpui::test]
+async fn ticket_details_open_from_pill_and_selected_row_and_run_actions(app: &mut TestAppContext) {
+    use zaino_protocol::StepStatus;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let id = fixture.session_id.clone();
+    let now = crate::model::progress::now_epoch_ms();
+    let mut ticket = mock_ticket("Add a GPUI test", TicketState::Open);
+    ticket.spec = Some(ParentSpec {
+        number: 28,
+        title: "Session Progress".to_owned(),
+        counts: SpecCounts {
+            closed: 3,
+            total: 7,
+        },
+    });
+    let step = progress_step(
+        3,
+        &[
+            ("Read spec", StepStatus::Done),
+            ("Write tests", StepStatus::Done),
+            ("Add a GPUI test", StepStatus::Current),
+            ("Commit", StepStatus::Rest),
+        ],
+    );
+    fixture.set_progress(
+        1,
+        ticket_progress(
+            42,
+            Some(ticket),
+            None,
+            false,
+            Some(now.saturating_sub(14 * 60 * 1_000)),
+            step.step,
+        ),
+    );
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details");
+    fixture.wait("ticket-details-header-#42 Add a GPUI test");
+    fixture.wait("ticket-details-spec-#28 Session Progress · 3/7 done");
+    fixture.wait("ticket-details-state-open");
+    fixture.wait("ticket-details-bound-by-branch");
+    fixture.wait("ticket-details-step-3/4 · Add a GPUI test");
+    fixture.wait("ticket-details-last-updated-14 min ago");
+
+    fixture.click("ticket-details-refresh");
+    fixture.wait_until("session.progress.refresh", |fixture| {
+        fixture
+            .client
+            .progress_refresh_calls()
+            .iter()
+            .any(|call| call.session_id == fixture.session_id)
+    });
+
+    fixture.click("ticket-details-open-github");
+    assert_eq!(
+        fixture.view.opened_url().as_deref(),
+        Some("https://github.com/octo/project/issues/42")
+    );
+
+    fixture.view.simulate_keystrokes("escape");
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds("ticket-details").is_none());
+
+    fixture.click(format!("session-{id}").leak());
+    fixture.wait("ticket-details");
+    fixture.wait("ticket-details-header-#42 Add a GPUI test");
+}
+
+#[gpui::test]
+async fn client_reports_shown_sessions_to_the_daemon(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait_until("session.progress.shown", |fixture| {
+        fixture
+            .client
+            .progress_shown_calls()
+            .iter()
+            .any(|ids| ids.contains(&fixture.session_id))
+    });
 }

@@ -20,7 +20,7 @@ use gpui::{
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
-use zaino_protocol::InitializeResult;
+use zaino_protocol::{InitializeResult, SessionDto, SessionGetParams, ShownSessionsParams};
 
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
@@ -83,6 +83,8 @@ pub struct ZainoShell {
     restart_pending: bool,
     palette: palette::CommandPalette,
     context_menu: context_menu::SessionContextMenu,
+    ticket_details: crate::ui::views::ticket_details::TicketDetailsState,
+    reported_shown: Option<Vec<String>>,
 }
 
 impl ZainoShell {
@@ -181,6 +183,8 @@ impl ZainoShell {
             restart_pending: false,
             palette: palette::CommandPalette::new(reduce_motion, cx),
             context_menu: context_menu::SessionContextMenu::default(),
+            ticket_details: crate::ui::views::ticket_details::TicketDetailsState::default(),
+            reported_shown: None,
         };
         let subscription = cx.subscribe(
             &shell.settings_page,
@@ -312,6 +316,8 @@ impl ZainoShell {
             .update(cx, |page, _| page.host_paths = paths);
         self.connection.mark_connected(init);
         self.client = Some(Arc::clone(&client));
+        self.reported_shown = None;
+        self.ticket_details.close();
         if process.is_some() {
             self.managed_daemon = process;
         }
@@ -396,6 +402,8 @@ impl ZainoShell {
                             shell.refresh_sync_state(cx);
                             if was_connected && shell.connection.is_offline() {
                                 shell.client = None;
+                                shell.reported_shown = None;
+                                shell.ticket_details.close();
                                 shell.lineups.set_daemons(Vec::new());
                                 shell.usage.set_supported(false);
                                 shell.workspace_shell.watch = None;
@@ -755,6 +763,12 @@ impl ZainoShell {
             cx.stop_propagation();
             return;
         }
+        if self.ticket_details.is_open() && event.keystroke.key == "escape" {
+            self.ticket_details.close();
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if primary_modifier
             && !modifiers.shift
             && !modifiers.alt
@@ -1021,6 +1035,157 @@ impl ZainoShell {
     }
 }
 
+impl ZainoShell {
+    pub(in crate::ui::shell) fn open_ticket_details(
+        &mut self,
+        session_id: &str,
+        anchor: crate::ui::views::ticket_details::TicketDetailsAnchor,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let has_binding = self
+            .workspace_shell
+            .model
+            .session(session_id)
+            .and_then(|session| session.progress.as_ref())
+            .and_then(|progress| progress.binding.as_ref())
+            .is_some();
+        if !has_binding {
+            return;
+        }
+        self.ticket_details.open(session_id, anchor, position);
+        cx.notify();
+    }
+
+    pub(in crate::ui::shell) fn refresh_ticket(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let id = session_id.to_owned();
+        let params = SessionGetParams {
+            session_id: id.clone(),
+        };
+        let request = self
+            .tokio_rt
+            .spawn(async move { client.session_progress_refresh(params).await });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            drop(this.update(cx, |shell, cx| {
+                match result {
+                    Ok(Ok(reply)) => {
+                        if let Some(progress) = reply.progress
+                            && let Some(session) = shell.workspace_shell.model.session(&id)
+                        {
+                            let mut session = SessionDto::clone(session);
+                            session.progress = Some(progress);
+                            shell.workspace_shell.model.refresh_session(session);
+                        }
+                    }
+                    Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
+                    Err(err) => shell.show_toast(err.to_string(), true, cx),
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn shown_session_ids(&self) -> Vec<String> {
+        if !self.connection.is_connected() {
+            return Vec::new();
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for workspace in self.workspace_shell.model.workspaces() {
+            if self.workspace_shell.collapsed.contains(&workspace.id) {
+                continue;
+            }
+            for session in self.workspace_shell.model.sessions_in(&workspace.id) {
+                ids.insert(session.id.clone());
+            }
+        }
+        ids.extend(self.workspace_shell.sessions.subscribed_ids());
+        ids.into_iter().collect()
+    }
+
+    pub(in crate::ui::shell) fn report_shown_sessions(&mut self) {
+        if !self.connection.is_connected() {
+            return;
+        }
+        let ids = self.shown_session_ids();
+        if self.reported_shown.as_ref() == Some(&ids) {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.reported_shown = Some(ids.clone());
+        self.tokio_rt.spawn(async move {
+            let params = ShownSessionsParams { session_ids: ids };
+            if let Err(error) = client.session_progress_shown(params).await {
+                tracing::debug!(%error, "failed to report shown Sessions");
+            }
+        });
+    }
+
+    fn render_ticket_details_overlay(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        now_ms: u64,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let (session_id, anchor, raw) = self.ticket_details.target()?;
+        let session_id = session_id.to_owned();
+        let session = self.workspace_shell.model.session(&session_id)?;
+        let details = crate::model::progress::TicketDetailsView::from_session(
+            session.progress.as_ref(),
+            session.state,
+            now_ms,
+        )?;
+        let refresh_id = session_id;
+        let card = crate::ui::views::ticket_details::render_ticket_details(
+            &details,
+            cx,
+            move |shell, _, cx| shell.refresh_ticket(&refresh_id, cx),
+        );
+        let viewport = window.viewport_size();
+        let width = crate::ui::views::ticket_details::TICKET_DETAILS_WIDTH;
+        let height = crate::ui::views::ticket_details::TICKET_DETAILS_HEIGHT_ESTIMATE;
+        let max_left = (f32::from(viewport.width) - width - 8.0).max(8.0);
+        let max_top = (f32::from(viewport.height) - height - 8.0).max(8.0);
+        let (left, top) = match anchor {
+            crate::ui::views::ticket_details::TicketDetailsAnchor::Pill => {
+                let left = f32::from(raw.x) - width / 2.0;
+                let top = f32::from(raw.y) - height - 8.0;
+                (left.clamp(8.0, max_left), top.clamp(8.0, max_top))
+            }
+            crate::ui::views::ticket_details::TicketDetailsAnchor::Sidebar => {
+                let left = f32::from(raw.x).max(layout::SIDEBAR_WIDTH + 8.0);
+                let top = f32::from(raw.y) - 16.0;
+                (left.clamp(8.0, max_left), top.clamp(8.0, max_top))
+            }
+        };
+        Some(
+            div()
+                .id("ticket-details-scrim")
+                .debug_selector(|| "ticket-details-scrim".into())
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|shell, _, _, cx| {
+                        shell.ticket_details.close();
+                        cx.notify();
+                    }),
+                )
+                .child(div().absolute().left(px(left)).top(px(top)).child(card)),
+        )
+    }
+}
+
 impl Drop for ZainoShell {
     fn drop(&mut self) {
         let Some(process) = self.managed_daemon.take() else {
@@ -1137,6 +1302,8 @@ impl Render for ZainoShell {
 
         let palette = self.render_palette(window, cx, now);
         let context_menu = self.render_context_menu(window, cx, now);
+        let ticket_details =
+            self.render_ticket_details_overlay(window, cx, crate::model::progress::now_epoch_ms());
         let toast = toast.map(|toast| self.suggestion_toast(toast, now, window, cx));
         div()
             .id("zaino-shell-root")
@@ -1172,6 +1339,7 @@ impl Render for ZainoShell {
             .child(main_panel)
             .when_some(popover, gpui::ParentElement::child)
             .when_some(context_menu, gpui::ParentElement::child)
+            .when_some(ticket_details, gpui::ParentElement::child)
             .when_some(palette, gpui::ParentElement::child)
             .when_some(toast, gpui::ParentElement::child)
             .into_any_element()

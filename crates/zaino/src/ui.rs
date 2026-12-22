@@ -12,6 +12,7 @@ pub(crate) mod views;
 
 pub mod agent_config;
 pub mod pixel_bar;
+pub(crate) mod pixel_wave;
 
 pub use shell::ZainoShell;
 

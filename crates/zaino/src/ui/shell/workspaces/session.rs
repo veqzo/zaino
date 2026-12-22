@@ -22,6 +22,7 @@ use self::timeline::{Content, Permission, PermissionStatus, PreparedEvent, StepS
 use super::{Tab, ZainoShell};
 use crate::theme::{colors, layout};
 use crate::ui::KeyboardControl as _;
+use crate::ui::pixel_wave::PixelWave;
 
 const REPLAY_BATCH: usize = 128;
 
@@ -247,12 +248,39 @@ impl ZainoShell {
                 .entry(id.clone())
                 .or_default();
         }
-        let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(&id) else {
-            return;
+        let (moment, needs_replay) = {
+            let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(&id) else {
+                return;
+            };
+            let moment = timeline.ingest(envelope);
+            (moment, !timeline.waiting.is_empty())
         };
-        timeline.ingest(envelope);
-        if !timeline.waiting.is_empty() {
+        if needs_replay {
             self.replay_session(&id, cx);
+        }
+        if moment.is_some() && self.visible_session_id() == Some(id.as_str()) {
+            self.pixel_wave.update(cx, PixelWave::start);
+            cx.notify();
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn show_pixel_wave_at(&mut self, t: f32, cx: &mut Context<Self>) {
+        self.pixel_wave.update(cx, |wave, cx| wave.show_at(t, cx));
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn clear_pixel_wave(&mut self, cx: &mut Context<Self>) {
+        self.pixel_wave.update(cx, PixelWave::clear);
+    }
+
+    fn visible_session_id(&self) -> Option<&str> {
+        if self.state.route != crate::model::NavRoute::Workspace {
+            return None;
+        }
+        match self.workspace_shell.model.active() {
+            Some(Tab::Session(id)) => Some(id.as_str()),
+            _ => None,
         }
     }
 
@@ -376,7 +404,7 @@ impl ZainoShell {
                             .spawn(async move {
                                 batch
                                     .into_iter()
-                                    .map(PreparedEvent::from_wire)
+                                    .map(PreparedEvent::replayed)
                                     .collect::<Vec<_>>()
                             })
                             .await;
@@ -394,7 +422,7 @@ impl ZainoShell {
                                 return false;
                             };
                             for event in batch {
-                                timeline.ingest(event);
+                                let _moment = timeline.ingest(event);
                             }
                             cx.notify();
                             true

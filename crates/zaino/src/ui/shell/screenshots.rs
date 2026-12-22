@@ -92,7 +92,19 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("01-session", &|s, _, cx| {
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
-    shot("03-panel", &|s, _, cx| s.toggle_panel(cx))?;
+    shot("12-pixel-wave-early", &|s, _, cx| {
+        s.show_pixel_wave_at(0.25, cx);
+    })?;
+    shot("12-pixel-wave-mid", &|s, _, cx| {
+        s.show_pixel_wave_at(0.5, cx);
+    })?;
+    shot("12-pixel-wave-late", &|s, _, cx| {
+        s.show_pixel_wave_at(0.75, cx);
+    })?;
+    shot("03-panel", &|s, _, cx| {
+        s.clear_pixel_wave(cx);
+        s.toggle_panel(cx);
+    })?;
     shot("03-panel-page", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Lineups, w, cx);
     })?;

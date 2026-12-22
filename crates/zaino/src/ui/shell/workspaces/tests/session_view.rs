@@ -914,15 +914,64 @@ impl<'a> Fixture<'a> {
     }
 
     fn emit(&self, seq: u64, event: SessionEventKind) {
+        self.emit_for(&self.session_id, seq, event);
+    }
+
+    fn emit_for(&self, session_id: &str, seq: u64, event: SessionEventKind) {
         self.client
             .emit_notification(crate::daemon_client::DaemonNotification::SessionEvent(
                 SessionEventEnvelope {
-                    session_id: self.session_id.clone(),
+                    session_id: session_id.to_owned(),
                     seq,
                     timestamp_ms: 0,
                     event,
                 },
             ));
+    }
+
+    fn tool_started(&self, seq: u64, id: &str, command: &str) {
+        self.emit(
+            seq,
+            SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": id,
+                    "title": command,
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {"command": command},
+                }),
+            },
+        );
+    }
+
+    fn tool_finished(&self, seq: u64, id: &str, status: &str) {
+        self.emit(
+            seq,
+            SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": id,
+                    "status": status,
+                }),
+            },
+        );
+    }
+
+    fn assert_no_wave(&mut self) {
+        let deadline = Instant::now() + Duration::from_millis(80);
+        loop {
+            self.view.run_until_parked();
+            assert!(
+                self.view.debug_bounds("pixel-wave").is_none(),
+                "unexpected Pixel Wave"
+            );
+            if Instant::now() >= deadline {
+                break;
+            }
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
     }
 
     fn permission(&self, seq: u64) {
@@ -2531,4 +2580,275 @@ async fn ticket_pin_menu_and_input(app: &mut TestAppContext) {
     for item in items {
         assert!(f.view.debug_bounds(item).is_none());
     }
+}
+
+#[gpui::test]
+async fn pixel_wave_plays_when_the_visible_session_starts(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-timeline");
+    fixture.assert_no_wave();
+    fixture.emit(
+        1,
+        SessionEventKind::StateChanged {
+            state: SessionStateKind::Running,
+            reason: Some("agent_streaming".into()),
+            error: None,
+        },
+    );
+    let wave = fixture.wait("pixel-wave");
+    let panel = fixture.wait("main-panel");
+    assert!(wave.left() >= panel.left());
+    assert!(wave.right() <= panel.right());
+    assert!(wave.top() >= panel.top());
+    assert!(wave.bottom() <= panel.bottom());
+    assert!(wave.size.width >= panel.size.width - px(2.0));
+    assert!(wave.size.height >= panel.size.height - px(2.0));
+}
+
+#[gpui::test]
+async fn pixel_wave_ignores_sessions_that_are_not_visible(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-timeline");
+    let second = fixture
+        .client
+        .session_create(SessionCreateParams {
+            workspace_id: "ws-1".into(),
+            harness: PRIMARY.as_str().into(),
+            model: None,
+            role: None,
+            title: Some("Second".into()),
+        })
+        .await
+        .unwrap()
+        .session;
+    fixture.emit_for(
+        &second.id,
+        1,
+        SessionEventKind::PromptSubmitted {
+            text: "Start in the background".into(),
+        },
+    );
+    fixture.assert_no_wave();
+}
+
+#[gpui::test]
+async fn pixel_wave_plays_when_a_test_command_passes(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-timeline");
+    fixture.tool_started(1, "test-1", "cargo test -p zaino-ui tab_bar_test");
+    fixture.tool_finished(2, "test-1", "completed");
+    fixture.wait("pixel-wave");
+}
+
+#[gpui::test]
+async fn pixel_wave_ignores_non_test_and_failed_test_commands(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-timeline");
+    fixture.tool_started(1, "near-miss", "cargo test-assets");
+    fixture.tool_finished(2, "near-miss", "completed");
+    fixture.wait("session-tool-1");
+    fixture.assert_no_wave();
+
+    fixture.tool_started(3, "failed", "cargo test -p zaino-ui");
+    fixture.tool_finished(4, "failed", "failed");
+    fixture.wait("session-tool-3");
+    fixture.assert_no_wave();
+
+    fixture.emit(
+        5,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "title-only",
+                "title": "Run cargo test -p zaino-ui",
+                "status": "completed",
+            }),
+        },
+    );
+    fixture.wait("session-tool-5");
+    fixture.wait("pixel-wave");
+}
+
+#[gpui::test]
+async fn replayed_start_and_test_pass_events_do_not_start_the_wave(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    for (seq, event) in [
+        (
+            1,
+            SessionEventKind::StateChanged {
+                state: SessionStateKind::Running,
+                reason: Some("agent_streaming".into()),
+                error: None,
+            },
+        ),
+        (
+            2,
+            SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "old-test",
+                    "title": "cargo test -p zaino-ui",
+                    "status": "in_progress",
+                    "rawInput": {"command": "cargo test -p zaino-ui"},
+                }),
+            },
+        ),
+        (
+            3,
+            SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "old-test",
+                    "status": "completed",
+                }),
+            },
+        ),
+    ] {
+        fixture.client.record_session_event(SessionEventEnvelope {
+            session_id: fixture.session_id.clone(),
+            seq,
+            timestamp_ms: 0,
+            event,
+        });
+    }
+    fixture.open_session();
+    fixture.wait("session-tool-2");
+    fixture.assert_no_wave();
+
+    // Missed notifications replay after a reconnect.
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 4,
+        timestamp_ms: 0,
+        event: SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "missed-test",
+                "title": "cargo test -p zaino-ui",
+                "status": "in_progress",
+                "rawInput": {"command": "cargo test -p zaino-ui"},
+            }),
+        },
+    });
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 5,
+        timestamp_ms: 0,
+        event: SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "missed-test",
+                "status": "completed",
+            }),
+        },
+    });
+    for _ in 0..64 {
+        fixture
+            .client
+            .emit_notification(crate::daemon_client::DaemonNotification::UsageChanged);
+    }
+    fixture.wait("session-tool-4");
+    fixture.assert_no_wave();
+
+    // A new live pass still triggers the wave after the replay.
+    fixture.tool_started(6, "live-test", "cargo test -p zaino-ui");
+    fixture.tool_finished(7, "live-test", "completed");
+    fixture.wait("pixel-wave");
+}
+
+#[gpui::test]
+async fn pixel_wave_respects_reduce_motion_and_hidden_window(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-timeline");
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.tool_started(1, "reduced", "cargo test -p zaino-ui");
+    fixture.tool_finished(2, "reduced", "completed");
+    fixture.wait("session-tool-1");
+    fixture.assert_no_wave();
+
+    fixture.view.update(|_, cx| cx.set_reduce_motion(false));
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    fixture.view.run_until_parked();
+    fixture.tool_started(3, "hidden", "cargo test -p zaino-ui");
+    fixture.tool_finished(4, "hidden", "completed");
+    fixture.wait("session-tool-3");
+    fixture.assert_no_wave();
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Visible);
+    fixture.view.run_until_parked();
+    fixture.assert_no_wave();
+
+    fixture.tool_started(5, "visible", "cargo test -p zaino-ui");
+    fixture.tool_finished(6, "visible", "completed");
+    fixture.wait("pixel-wave");
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    fixture.view.run_until_parked();
+    fixture.view.update(|window, _| window.refresh());
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds("pixel-wave").is_none());
+    fixture
+        .view
+        .simulate_visibility_change(gpui::WindowVisibility::Visible);
+    fixture.view.run_until_parked();
+    fixture.view.update(|window, _| window.refresh());
+    fixture.view.run_until_parked();
+    fixture.assert_no_wave();
+}
+
+#[gpui::test]
+async fn pixel_wave_does_not_take_clicks_keys_or_focus(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.click("session-composer");
+    let focused = fixture.view.update(|window, cx| window.focused(cx));
+    assert!(focused.is_some());
+    fixture.tool_started(1, "test-1", "cargo test -p zaino-ui");
+    fixture.tool_finished(2, "test-1", "completed");
+    let wave = fixture.wait("pixel-wave");
+    assert_eq!(
+        fixture.view.update(|window, cx| window.focused(cx)),
+        focused
+    );
+    let composer = fixture.wait("session-composer");
+    assert!(wave.contains(&composer.center()));
+
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/clear");
+    assert!(fixture.view.debug_bounds("pixel-wave").is_some());
+
+    fixture.click("panel-toggle");
+    fixture.wait("effective-panel");
+    assert!(fixture.view.debug_bounds("pixel-wave").is_some());
+}
+
+#[gpui::test]
+async fn pixel_wave_runs_one_pass_for_1_1_seconds(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-timeline");
+    fixture.tool_started(1, "test-1", "cargo test -p zaino-ui");
+    fixture.tool_finished(2, "test-1", "completed");
+    fixture.wait("pixel-wave");
+    let callbacks = fixture.view.update(gpui::Window::simulate_next_frame);
+    assert!(callbacks > 0);
+    fixture.view.run_until_parked();
+    fixture.runtime.block_on(async {
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+    });
+    let callbacks = fixture.view.update(gpui::Window::simulate_next_frame);
+    assert!(callbacks > 0);
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds("pixel-wave").is_none());
+    assert_eq!(fixture.view.update(gpui::Window::simulate_next_frame), 0);
 }

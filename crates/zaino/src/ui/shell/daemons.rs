@@ -1,6 +1,10 @@
 //! A shell per Daemon keeps every asynchronous reply in its original view.
 use super::*;
 use crate::model::{settings::RemoteDaemon, workspaces::DaemonId};
+use crate::{
+    theme::unit,
+    ui::components::{Button, button},
+};
 use gpui::{Entity, WeakEntity};
 
 pub(crate) struct Connections {
@@ -117,8 +121,8 @@ impl Connections {
 }
 
 impl Render for Connections {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div().flex().flex_col().gap(px(4.0)).text_size(px(13.0));
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div().flex().flex_col().gap(unit(4.0)).text_size(unit(13.0));
         for (index, (label, peer)) in self.rows.iter().enumerate() {
             let Some(peer) = peer.upgrade() else { continue };
             let state = &peer.read(cx).connection;
@@ -136,19 +140,22 @@ impl Render for Connections {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .px(px(8.0))
-                    .py(px(6.0))
+                    .gap(unit(8.0))
+                    .px(unit(8.0))
+                    .py(unit(6.0))
                     .when(index == self.selected, |row| {
                         row.bg(colors::BG_SELECTED.to_hsla())
                     })
-                    .child(div().size(px(6.0)).rounded_full().bg(color.to_hsla()))
+                    .child(div().size(unit(6.0)).rounded_full().bg(color.to_hsla()))
                     .child(
                         div()
                             .id(gpui::SharedString::from(format!("daemon-select-{index}")))
                             .debug_selector(|| format!("daemon-select-{index}"))
                             .keyboard_control()
                             .flex_1()
+                            .min_w(unit(0.))
+                            .truncate()
+                            .tooltip(crate::ui::sync_row::sync_tooltip(status.clone().into()))
                             .cursor_pointer()
                             .text_color(colors::TEXT.to_hsla())
                             .on_click(cx.listener(move |this, _, _, cx| this.select(index, cx)))
@@ -156,16 +163,18 @@ impl Render for Connections {
                     )
                     .when(state.is_offline() || state.is_connected(), |row| {
                         row.child(
-                            div()
-                                .id(format!("daemon-reconnect-{index}"))
-                                .debug_selector(|| format!("daemon-reconnect-{index}"))
-                                .keyboard_control()
-                                .cursor_pointer()
-                                .text_color(colors::TEXT_2.to_hsla())
-                                .on_click(move |_, _, cx| {
-                                    peer.update(cx, ZainoShell::reconnect);
-                                })
-                                .child("Reconnect"),
+                            button(
+                                format!("daemon-reconnect-{index}"),
+                                Button::Quiet,
+                                true,
+                                window,
+                                cx,
+                            )
+                            .debug_selector(|| format!("daemon-reconnect-{index}"))
+                            .on_click(move |_, _, cx| {
+                                peer.update(cx, ZainoShell::reconnect);
+                            })
+                            .child("Reconnect"),
                         )
                     }),
             );
@@ -211,6 +220,8 @@ mod tests {
         view.run_until_parked();
         assert!(view.debug_bounds("settings-github-tickets-1").is_none());
         let button = view.debug_bounds("daemon-reconnect-1").unwrap();
+        assert_eq!(button.size.height, px(30.));
+        assert!(button.right() < view.debug_bounds("Daemon").unwrap().right());
         view.simulate_click(button.center(), Modifiers::default());
         view.update(|_, cx| {
             let local = root.read(cx);
@@ -222,8 +233,13 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    async fn github_switch_tracks_remote_settings_and_connection(app: &mut TestAppContext) {
+    async fn settings_window(
+        app: &mut TestAppContext,
+    ) -> (
+        Arc<Runtime>,
+        Entity<ZainoShell>,
+        &mut gpui::VisualTestContext,
+    ) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -239,13 +255,103 @@ mod tests {
         let init = local.initialize().await.unwrap();
         let other = remote.initialize().await.unwrap();
         let (root, view) = app.add_window_view(|_, cx| {
-            let mut shell = ZainoShell::new_with_client(rt.clone(), fonts.clone(), local, init, cx);
-            let peer =
-                cx.new(|cx| ZainoShell::new_with_client(rt.clone(), fonts, remote, other, cx));
+            // An asynchronous device settings load could reset the test's motion preference.
+            let build = |client: Arc<MockDaemonClient>, init, cx: &mut Context<ZainoShell>| {
+                let page = cx.new(|cx| SettingsPage::new(rt.clone(), None, cx));
+                let mut shell = ZainoShell::build(rt.clone(), fonts.clone(), page, cx);
+                shell.attach_daemon(client, init, None, cx);
+                shell
+            };
+            let mut shell = build(local, init, cx);
+            let peer = cx.new(|cx| build(remote, other, cx));
             shell.set_remotes(vec![("Build".into(), peer)], cx);
             shell.state.navigate(NavRoute::Settings);
             shell
         });
+        (rt, root, view)
+    }
+
+    #[gpui::test]
+    async fn settings_column_scales(app: &mut TestAppContext) {
+        let (_rt, _root, view) = settings_window(app).await;
+        for (width, height, base, expected) in [
+            (1024., 700., 16., 600.),
+            (1280., 800., 16., 600.),
+            (1920., 1080., 20., 750.),
+        ] {
+            view.simulate_resize(gpui::size(px(width), px(height)));
+            view.update(|window, _| {
+                window.set_rem_size(px(base));
+                window.refresh();
+            });
+            view.run_until_parked();
+            let column = view.debug_bounds("settings-panel").unwrap();
+            let card = view.debug_bounds("Daemon").unwrap();
+            assert_eq!(card.size.width, px(expected));
+            assert_eq!(card.center().x, column.center().x);
+            assert_eq!(
+                view.debug_bounds("Editor").unwrap().size.width,
+                card.size.width
+            );
+            assert_eq!(
+                view.debug_bounds("settings-machine").unwrap().left() - card.left(),
+                px(1. + base)
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn remote_switch_reverses_during_slide(app: &mut TestAppContext) {
+        let (rt, root, view) = settings_window(app).await;
+        view.simulate_resize(gpui::size(px(1200.), px(3000.)));
+        rt.block_on(tokio::task::yield_now());
+        view.run_until_parked();
+        let position = |view: &mut gpui::VisualTestContext| {
+            view.debug_bounds("settings-github-tickets-1-knob")
+                .unwrap()
+                .left()
+        };
+        let start = position(view);
+        let change = |view: &mut gpui::VisualTestContext, expected| {
+            let switch = view.debug_bounds("settings-github-tickets-1").unwrap();
+            view.simulate_click(switch.center(), Modifiers::default());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                rt.block_on(tokio::task::yield_now());
+                view.run_until_parked();
+                if view.update(|_, cx| root.read(cx).remotes[0].read(cx).show_github_tickets(cx))
+                    == expected
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+            }
+        };
+        let advance = |view: &mut gpui::VisualTestContext, ms| {
+            view.background_executor
+                .advance_clock(Duration::from_millis(ms));
+            view.update(|window, _| window.refresh());
+            view.run_until_parked();
+            position(view)
+        };
+        change(view, false);
+        let middle = advance(view, 20);
+        assert!(
+            middle > start - px(12.) && middle < start,
+            "{start:?} to {middle:?}"
+        );
+        change(view, true);
+        assert_eq!(position(view), middle);
+        let returning = advance(view, 20);
+        assert!(returning > middle && returning < start);
+        assert_eq!(advance(view, 120), start);
+        change(view, false);
+        assert_eq!(advance(view, 140), start - px(12.));
+    }
+
+    #[gpui::test]
+    async fn github_switch_tracks_remote_settings_and_connection(app: &mut TestAppContext) {
+        let (rt, root, view) = settings_window(app).await;
         assert!(view.debug_bounds("settings-github-tickets-0").is_some());
         assert!(view.debug_bounds("settings-github-tickets-1").is_some());
         assert!(
@@ -255,6 +361,7 @@ mod tests {
         view.simulate_resize(gpui::size(px(1200.), px(3000.)));
         rt.block_on(tokio::task::yield_now());
         view.run_until_parked();
+        view.update(|_, cx| cx.set_reduce_motion(true));
         let knob = "settings-github-tickets-1-knob";
         let before = view.debug_bounds(knob).unwrap().origin.x;
         let switch = view.debug_bounds("settings-github-tickets-1").unwrap();

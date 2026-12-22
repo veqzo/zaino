@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -1365,7 +1365,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[gpui::test]
     fn dragging_past_the_field_edge_keeps_the_selection(cx: &mut TestAppContext) {
-        use gpui::{Modifiers, MouseButton, point};
+        use gpui::{Modifiers, MouseButton, point, px};
 
         let (page, cx) = focused_machine_field(cx, "abcd");
         let bounds = cx

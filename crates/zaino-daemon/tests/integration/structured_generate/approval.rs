@@ -314,12 +314,15 @@ fn approve_all_without_terminal_needs_yes() -> anyhow::Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    // The child can exit before it reads the pipe.
-    let _ = child
+    let mut stdin = child
         .stdin
         .take()
-        .ok_or_else(|| anyhow::anyhow!("missing stdin"))?
-        .write_all(b"y\n");
+        .ok_or_else(|| anyhow::anyhow!("missing stdin"))?;
+    // The child can exit before it reads the pipe.
+    if let Err(error) = stdin.write_all(b"y\n") {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+    }
+    drop(stdin);
     let refused = child.wait_with_output()?;
     assert!(!refused.status.success());
     assert!(stderr_text(&refused).contains("--all --yes"), "{refused:?}");

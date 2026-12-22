@@ -10,7 +10,7 @@ use zaino_protocol::{SessionCancelParams, SessionDto, SessionPromptParams, Sessi
 use super::motion_enabled;
 use super::timeline::HarnessCommand;
 use super::{ZainoShell, harness_display_name};
-use crate::model::progress::ProgressView;
+use crate::model::progress::SessionProgressView;
 use crate::theme::{colors, layout};
 use crate::ui::{KeyboardControl as _, progress_pill, text_input::composer_field};
 
@@ -241,12 +241,18 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Div {
-        let view = ProgressView::from_session(session.progress.as_ref(), session.state);
+        let title = session.title.clone().unwrap_or_else(|| session.id.clone());
+        let view = SessionProgressView::from_session(
+            session.progress.as_ref(),
+            session.state,
+            &title,
+            crate::model::progress::now_epoch_ms(),
+        );
         let animate = motion_enabled(window, cx);
         self.workspace_shell
             .sessions
             .progress_pill
-            .prepare(&session.id, &view, animate, now);
+            .prepare(&session.id, &view.step, animate, now);
         let pill = progress_pill::render_progress_pill(
             &view,
             &self.workspace_shell.sessions.progress_pill,
@@ -254,6 +260,21 @@ impl ZainoShell {
             now,
             window,
         );
+        let pill = if view.ticket.has_binding() {
+            let open_id = session.id.clone();
+            pill.cursor_pointer().on_click(cx.listener(
+                move |shell, event: &gpui::ClickEvent, _, cx| {
+                    shell.open_ticket_details(
+                        &open_id,
+                        crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
+                        event.position(),
+                        cx,
+                    );
+                },
+            ))
+        } else {
+            pill
+        };
         div()
             .flex()
             .items_center()

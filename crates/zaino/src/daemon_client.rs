@@ -18,14 +18,15 @@ use zaino_protocol::{
     EffectiveComputeResult, InitializeResult, PackagesAddParams, PackagesAddResult,
     PackagesChangedNotification, PackagesCheckUpdatesResult, PackagesDiscoverParams,
     PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
-    PackagesUpdateParams, PackagesUpdateResult, SessionArchiveParams, SessionArchiveResult,
-    SessionCancelParams, SessionCancelResult, SessionCreateParams, SessionCreateResult,
-    SessionEventEnvelope, SessionGetParams, SessionGetResult, SessionListParams, SessionListResult,
-    SessionPermissionParams, SessionPermissionResult, SessionPromptParams, SessionPromptResult,
-    SessionSetModeParams, SessionSetModeResult, SessionSetModelParams, SessionSetModelResult,
-    SessionSubscribeParams, SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams,
-    SyncRunResult, SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams,
-    WorkspaceAddResult, WorkspaceListResult,
+    PackagesUpdateParams, PackagesUpdateResult, RefreshProgressResult, SessionArchiveParams,
+    SessionArchiveResult, SessionCancelParams, SessionCancelResult, SessionCreateParams,
+    SessionCreateResult, SessionEventEnvelope, SessionGetParams, SessionGetResult,
+    SessionListParams, SessionListResult, SessionPermissionParams, SessionPermissionResult,
+    SessionPromptParams, SessionPromptResult, SessionSetModeParams, SessionSetModeResult,
+    SessionSetModelParams, SessionSetModelResult, SessionSubscribeParams, SessionSubscribeResult,
+    SettingsGetResult, SettingsUpdateParams, ShownSessionsParams, SyncRunResult,
+    SyncStatusChangedNotification, SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceListResult,
 };
 /// Settings actions for the optional RTK executable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,6 +341,15 @@ pub trait DaemonClient: Send + Sync {
         &self,
         params: SessionSubscribeParams,
     ) -> ClientFuture<'_, SessionSubscribeResult>;
+
+    /// Refreshes the bound Ticket via `session.progress.refresh`.
+    fn session_progress_refresh(
+        &self,
+        params: SessionGetParams,
+    ) -> ClientFuture<'_, RefreshProgressResult>;
+
+    /// Reports the Sessions listed or subscribed by this Client via `session.progress.shown`.
+    fn session_progress_shown(&self, params: ShownSessionsParams) -> ClientFuture<'_, ()>;
 
     /// Subscribes to live server-push notifications (`config.changed`, etc.).
     fn subscribe_notifications(&self) -> broadcast::Receiver<DaemonNotification>;

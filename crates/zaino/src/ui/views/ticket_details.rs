@@ -1,0 +1,240 @@
+//! Ticket details popover (`DESIGN.md` §16.4, §11).
+
+use gpui::{
+    BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement as _, MouseButton,
+    ParentElement as _, Pixels, Point, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window, div, point, px,
+};
+
+use crate::model::progress::TicketDetailsView;
+use crate::theme::{colors, layout};
+
+/// Width of the Ticket details popover (`DESIGN.md` §16.4).
+pub(crate) const TICKET_DETAILS_WIDTH: f32 = 320.0;
+
+/// Estimated height used to place the popover above the composer pill.
+pub(crate) const TICKET_DETAILS_HEIGHT_ESTIMATE: f32 = 300.0;
+
+/// Where the Ticket details popover was opened from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TicketDetailsAnchor {
+    /// The composer Session Progress pill.
+    Pill,
+    /// A click on the selected sidebar Session row.
+    Sidebar,
+}
+
+struct OpenTicketDetails {
+    session_id: String,
+    anchor: TicketDetailsAnchor,
+    position: Point<Pixels>,
+}
+
+/// Open state of the Ticket details popover.
+#[derive(Default)]
+pub(crate) struct TicketDetailsState {
+    open: Option<OpenTicketDetails>,
+}
+
+impl TicketDetailsState {
+    /// Opens the popover for `session_id` at the click position.
+    pub(crate) fn open(
+        &mut self,
+        session_id: &str,
+        anchor: TicketDetailsAnchor,
+        position: Point<Pixels>,
+    ) {
+        self.open = Some(OpenTicketDetails {
+            session_id: session_id.to_owned(),
+            anchor,
+            position,
+        });
+    }
+
+    /// Closes the popover.
+    pub(crate) fn close(&mut self) {
+        self.open = None;
+    }
+
+    /// Returns `true` while the popover is open.
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Returns the target Session, anchor and click position.
+    pub(crate) fn target(&self) -> Option<(&str, TicketDetailsAnchor, Point<Pixels>)> {
+        self.open
+            .as_ref()
+            .map(|open| (open.session_id.as_str(), open.anchor, open.position))
+    }
+}
+
+/// Renders the Ticket details card, anchored by the caller.
+pub(crate) fn render_ticket_details<V: 'static>(
+    view: &TicketDetailsView,
+    cx: &mut Context<V>,
+    on_refresh: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> Stateful<Div> {
+    let mut card = div()
+        .id("ticket-details")
+        .debug_selector(|| "ticket-details".into())
+        .w(px(TICKET_DETAILS_WIDTH))
+        .p(px(12.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(colors::BORDER_POPOVER.to_hsla())
+        .bg(colors::BG_POPOVER.to_hsla())
+        .shadow(vec![BoxShadow {
+            color: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.0,
+                a: 0.55,
+            },
+            offset: point(px(0.0), px(18.0)),
+            blur_radius: px(40.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        .flex()
+        .flex_col()
+        .gap(px(8.0));
+
+    let header_selector = format!("ticket-details-header-{}", view.header);
+    card = card.child(
+        div()
+            .debug_selector(move || header_selector.clone())
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(
+                if view.unavailable {
+                    colors::DANGER
+                } else {
+                    colors::TEXT
+                }
+                .to_hsla(),
+            )
+            .truncate()
+            .child(view.header.clone()),
+    );
+
+    if let Some(spec) = &view.spec {
+        card = card.child(details_row(
+            "Spec",
+            spec.display_text(),
+            "ticket-details-spec",
+        ));
+    }
+    if let Some(state) = view.state {
+        card = card.child(details_row(
+            "State",
+            state.to_owned(),
+            "ticket-details-state",
+        ));
+    }
+    card = card.child(details_row(
+        "Bound by",
+        view.bound_by.to_owned(),
+        "ticket-details-bound-by",
+    ));
+    card = card.child(details_row(
+        "Step",
+        view.step.clone(),
+        "ticket-details-step",
+    ));
+    card = card.child(details_row(
+        "Last updated",
+        view.last_updated.clone(),
+        "ticket-details-last-updated",
+    ));
+
+    if let Some(reason) = &view.failure_reason {
+        let selector = format!("ticket-details-reason-{reason}");
+        card = card.child(
+            div()
+                .debug_selector(move || selector.clone())
+                .text_size(px(11.5))
+                .text_color(colors::WARNING.to_hsla())
+                .child(reason.clone()),
+        );
+    }
+    if let Some(recovery) = &view.recovery_step {
+        let selector = format!("ticket-details-recovery-{recovery}");
+        card = card.child(
+            div()
+                .debug_selector(move || selector.clone())
+                .text_size(px(11.5))
+                .text_color(colors::TEXT_2.to_hsla())
+                .child(recovery.clone()),
+        );
+    }
+
+    let mut actions = div().flex().items_center().gap(px(8.0)).pt(px(4.0)).child(
+        div()
+            .id("ticket-details-refresh")
+            .debug_selector(|| "ticket-details-refresh".into())
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(layout::BUTTON_RADIUS))
+            .border_1()
+            .border_color(colors::BORDER.to_hsla())
+            .text_size(px(12.0))
+            .text_color(colors::TEXT_2.to_hsla())
+            .cursor_pointer()
+            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_refresh(this, window, cx);
+            }))
+            .child("Refresh"),
+    );
+    if let Some(open_url) = view.ticket_url.clone() {
+        actions = actions.child(
+            div()
+                .id("ticket-details-open-github")
+                .debug_selector(|| "ticket-details-open-github".into())
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(layout::BUTTON_RADIUS))
+                .border_1()
+                .border_color(colors::BORDER.to_hsla())
+                .text_size(px(12.0))
+                .text_color(colors::TEXT_2.to_hsla())
+                .cursor_pointer()
+                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .on_click(cx.listener(move |_this, _, _, cx| {
+                    cx.open_url(&open_url);
+                }))
+                .child("Open on GitHub"),
+        );
+    }
+    card.child(actions)
+}
+
+fn details_row(label: &'static str, value: String, selector: &'static str) -> Div {
+    let value_selector = format!("{selector}-{value}");
+    div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap(px(12.0))
+        .text_size(px(12.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(colors::TEXT_MUTED.to_hsla())
+                .child(label),
+        )
+        .child(
+            div()
+                .debug_selector(move || value_selector.clone())
+                .min_w(px(0.0))
+                .truncate()
+                .text_color(colors::TEXT_2.to_hsla())
+                .child(value),
+        )
+}

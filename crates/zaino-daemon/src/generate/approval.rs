@@ -22,7 +22,7 @@ use super::{GenerateError, read_optional_bytes};
 #[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Record {
-    // An MCP refusal may create this file before the first generate.
+    // A Session or MCP refusal may create this file before the first generate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     awaiting_first_generate: bool,
     approved: BTreeSet<String>,
@@ -92,6 +92,22 @@ fn load(paths: &DaemonPaths) -> Result<Option<Record>, GenerateError> {
 pub(crate) struct ApprovedCommands(BTreeSet<String>);
 
 impl ApprovedCommands {
+    pub(crate) fn refusal(
+        &self,
+        candidate: &PlannedCommand<'_>,
+        secrets: &SecretMap,
+    ) -> Option<PendingApproval> {
+        let command = NormalizedEntry::from(candidate);
+        let id = command.id();
+        (!self.0.contains(&id)).then(|| PendingApproval {
+            id,
+            harness: candidate.harness.as_str().to_owned(),
+            store_path: candidate.store_path.to_owned(),
+            old: None,
+            new: command.preview(None, secrets),
+        })
+    }
+
     pub(crate) fn contains(&self, command: &PlannedCommand<'_>) -> bool {
         self.0.contains(&NormalizedEntry::from(command).id())
     }
@@ -121,6 +137,39 @@ fn save(paths: &DaemonPaths, record: &Record) -> Result<(), GenerateError> {
 }
 
 const WORKSPACE: &str = "workspace";
+
+/// Merge Session refusals with the latest decisions under the record lock.
+pub(crate) fn record_refusals(
+    paths: &DaemonPaths,
+    mut refused: Vec<PendingApproval>,
+) -> Result<(), GenerateError> {
+    let _lock = lock_record(paths)?;
+    let mut record = load(paths)?.unwrap_or_else(|| Record {
+        awaiting_first_generate: true,
+        ..Record::default()
+    });
+    refused.retain(|entry| !record.approved.contains(&entry.id));
+    // Several current settings can share one Store path. Remove only stale IDs.
+    let before = record.pending.len();
+    record.pending.retain(|p| {
+        refused.iter().any(|entry| entry.id == p.id)
+            || !refused
+                .iter()
+                .any(|entry| entry.harness == p.harness && entry.store_path == p.store_path)
+    });
+    let mut changed = before != record.pending.len();
+    for entry in refused {
+        // Keep the previous native preview supplied by generate.
+        if !record.pending.iter().any(|p| p.id == entry.id) {
+            record.pending.push(entry);
+            changed = true;
+        }
+    }
+    if changed {
+        save(paths, &record)?;
+    }
+    Ok(())
+}
 
 /// Propose the exact command without initializing any native approvals.
 pub(crate) fn workspace_script(

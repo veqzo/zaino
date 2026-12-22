@@ -1173,6 +1173,46 @@ async fn project_mcp_servers_are_not_spawned_without_probe_flag() -> anyhow::Res
 }
 
 #[test]
+fn approval_limits_script_status() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let (paths, machine) = mcp_status_paths(&tmp);
+    let hooks = paths.store_root().as_path().join("hooks");
+    fs::create_dir_all(hooks.join("scripts"))?;
+    fs::write(hooks.join("scripts/guard.js"), "throw Error()")?;
+    fs::write(
+        hooks.join("guard.toml"),
+        "event='PreToolUse'\ntool='shell'\n[command]\nruntime='node'\nscript='guard.js'",
+    )?;
+    let work = tmp.path().join("work");
+    fs::create_dir(&work)?;
+    for pending in [true, false] {
+        for name in ["claude", "agy"] {
+            let out = daemon_cmd(&tmp)
+                .env(ENV_MACHINE, machine.as_str())
+                .arg("status")
+                .arg(&work)
+                .args(["--harness", name])
+                .output()?;
+            let report = stdout_text(&out);
+            assert!(
+                out.status.success() && report.contains("hook:guard"),
+                "{out:?}"
+            );
+            assert_eq!(
+                report.contains("Store hook pending approval"),
+                pending,
+                "{name}: {report}"
+            );
+        }
+        if pending {
+            assert!(!paths.data_dir().join("command-approvals.json").exists());
+            generate_mcp_fixture(&tmp, &machine);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn effective_store_mcp_requires_machine_approval_before_spawn() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let (paths, machine) = mcp_status_paths(&tmp);

@@ -148,14 +148,18 @@ async fn claude_session_refuses_unapproved_entries_until_approval() -> anyhow::R
             "{existing}\n[programs.claude-agent-acp]\ncommand = {program}\nargs = ['--record-launch', 'claude-launch.json']\n"
         ),
     )?;
-    let hook = "event = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo fixture'\n";
+    let hook =
+        "event = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo ${CLAUDE_CODE_OAUTH_TOKEN}'\n";
     std::fs::write(store.join("hooks/check-shell.toml"), hook)?;
     std::fs::create_dir_all(store.join("mcp"))?;
     std::fs::write(
         store.join("mcp/example.toml"),
         "command = 'fixture-command'\n",
     )?;
-    std::fs::write(store.join("settings.toml"), "[claude]\nmodel = 'sonnet'\n")?;
+    std::fs::write(
+        store.join("settings.toml"),
+        "[claude]\nmodel = 'sonnet'\neffortLevel = 'high'\n",
+    )?;
     let harness = harness.restart().await?;
     let home = harness.tmp.path();
     let mut ws = harness.connect().await?;
@@ -179,7 +183,23 @@ async fn claude_session_refuses_unapproved_entries_until_approval() -> anyhow::R
         hook
     );
 
+    let record = home.join("data/command-approvals.json");
+    let raw = std::fs::read_to_string(&record)?;
+    assert!(!raw.contains("synthetic-fixture"));
+    let state: Value = serde_json::from_str(&raw)?;
+    assert_eq!(state["awaiting_first_generate"], true);
+    assert_eq!(state["pending"].as_array().context("pending")?.len(), 4);
+    std::fs::create_dir_all(home.join(".claude"))?;
+    std::fs::write(
+        home.join(".claude/settings.json"),
+        br#"{"model":"sonnet","effortLevel":"high"}"#,
+    )?;
     for args in [["generate"].as_slice(), &["approve", "--all"]] {
+        if args[0] == "approve" {
+            let state: Value = serde_json::from_slice(&std::fs::read(&record)?)?;
+            assert_eq!(state["approved"].as_array().context("approved")?.len(), 2);
+            assert!(!state["pending"].to_string().contains("settings.toml"));
+        }
         let output = daemon_cmd(&harness.tmp).args(args).output()?;
         assert!(
             output.status.success(),
@@ -196,6 +216,91 @@ async fn claude_session_refuses_unapproved_entries_until_approval() -> anyhow::R
         "Bash|PowerShell"
     );
     assert_eq!(settings["model"], "sonnet");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_limits_other_role() -> anyhow::Result<()> {
+    if rerun_without_claude_login("sessions::guards::approval_limits_other_role")? {
+        return Ok(());
+    }
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, mut params) = agy_fixture(program).await?;
+    drop(ws);
+    params["harness"] = json!("claude");
+    let home = harness.tmp.path();
+    let store = home.join(".zaino");
+    std::fs::write(
+        home.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n", // secret-scan:allow
+    )?;
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    let program = toml::Value::String(program.to_owned());
+    std::fs::write(
+        settings,
+        format!(
+            "{existing}\n[programs.claude-agent-acp]\ncommand = {program}\nargs = ['--record-launch', 'claude-launch.json']\n"
+        ),
+    )?;
+    agy_test_login(home)?;
+    for role in ["builder", "auditor"] {
+        std::fs::write(
+            store.join(format!("roles/{role}.toml")),
+            format!("name='{role}'"),
+        )?;
+    }
+    params["role"] = json!("auditor");
+    std::fs::write(
+        store.join("hooks/audit.toml"),
+        "roles=['auditor']\nevent='PreToolUse'\ntool='shell'\ncommand='echo audit'",
+    )?;
+    let out = daemon_cmd(&harness.tmp)
+        .env("ZAINO_ROLE", "builder")
+        .arg("generate")
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    let list = daemon_cmd(&harness.tmp).arg("approve").output()?;
+    assert!(list.status.success() && !String::from_utf8_lossy(&list.stdout).contains("audit.toml"));
+    let harness = harness.restart().await?;
+    let home = harness.tmp.path();
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+
+    for (id, name) in [(2, "agy"), (3, "claude")] {
+        params["harness"] = json!(name);
+        let refused = send_rpc(&mut ws, id, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+        let error = refused["error"]["message"]
+            .as_str()
+            .context("expected refusal")?;
+        assert!(error.contains("audit.toml"), "{error}");
+        let list = daemon_cmd(&harness.tmp).arg("approve").output()?;
+        assert!(
+            list.status.success()
+                && String::from_utf8_lossy(&list.stdout)
+                    .lines()
+                    .any(|line| line.contains(name) && line.contains("audit.toml")),
+            "{list:?}"
+        );
+        assert!(error.contains("zaino-daemon approve"));
+    }
+    assert!(
+        daemon_cmd(&harness.tmp)
+            .args(["approve", "--all"])
+            .output()?
+            .status
+            .success()
+    );
+    let created = send_rpc(&mut ws, 4, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created["error"].is_null(), "{created}");
+    let config = private_dir(home, &created)?;
+    let settings: Value = serde_json::from_slice(&std::fs::read(config.join("settings.json"))?)?;
+    assert_eq!(
+        settings["hooks"]["PreToolUse"][0]["matcher"],
+        "Bash|PowerShell"
+    );
+
     harness.handle.shutdown().await;
     Ok(())
 }
@@ -565,6 +670,40 @@ async fn policy_rules_unenforced_wire_flag_reflects_harness_and_rules() -> anyho
         "false policy_rules_unenforced should be omitted from SessionDto JSON: {claude}"
     );
 
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_limits_replaces_stale_hook() -> anyhow::Result<()> {
+    let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    let record = home.join("data/command-approvals.json");
+    let workspace = json!({"id":"fixture","harness":"workspace","store_path":"repo","old":null,"new":"echo workspace"});
+    std::fs::write(
+        &record,
+        json!({"approved":[],"pending":[workspace]}).to_string(),
+    )?;
+    for (id, value) in [(3, "previous"), (4, "replacement")] {
+        std::fs::write(
+            home.join(".zaino/hooks/check.toml"),
+            format!("event='PreToolUse'\ntool='shell'\ncommand='echo {value}'"),
+        )?;
+        let refused = send_rpc(&mut ws, id, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("check.toml")),
+            "{refused}"
+        );
+    }
+    let state: Value = serde_json::from_slice(&std::fs::read(record)?)?;
+    let entries = state["pending"].as_array().context("pending")?;
+    assert!(entries.contains(&workspace));
+    assert_eq!(entries.len(), 2);
+    assert!(state.to_string().contains("replacement"));
+    assert!(!state.to_string().contains("previous"));
     harness.handle.shutdown().await;
     Ok(())
 }

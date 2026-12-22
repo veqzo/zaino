@@ -214,6 +214,10 @@ pub mod layout {
     pub const MAIN_PANEL_MARGIN: f32 = 8.0;
     /// Main panel corner radius (`DESIGN.md` §2).
     pub const PANEL_RADIUS: f32 = 16.0;
+    /// Right panel slot width including its outer margin (`DESIGN.md` §4.10, §9.4).
+    pub const RIGHT_PANEL_WIDTH: f32 = 272.0;
+    /// Visible right panel width inside the fixed 272px slot (`DESIGN.md` §3).
+    pub const RIGHT_PANEL_INNER_WIDTH: f32 = 264.0;
     /// Card corner radius (`DESIGN.md` §2).
     pub const CARD_RADIUS: f32 = 16.0;
     /// Sidebar nav row height (`DESIGN.md` §4.1).

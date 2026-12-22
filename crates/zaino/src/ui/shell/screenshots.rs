@@ -33,6 +33,15 @@ fn capture_client_views() -> anyhow::Result<()> {
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
     let client = Arc::new(MockDaemonClient::new());
     let session = runtime.block_on(demo::populate(&client))?;
+    client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
+        directories: vec![zaino_protocol::SuggestedDirectory {
+            path: "/work/zaino".into(),
+            name: "zaino".into(),
+            origin: zaino_protocol::DirectoryOrigin::Recent,
+        }],
+    });
+    client.fail_sync_run_conflict(&["skills/auth-oauth-pkce/SKILL.md", "roles/reviewer.md"]);
+    let sync_client = client.clone();
     let mut init = runtime.block_on(client.initialize())?;
     init.capabilities.usage = true;
     init.capabilities.supported_harnesses = zaino_protocol::HarnessKind::ALL.into();
@@ -77,6 +86,7 @@ fn capture_client_views() -> anyhow::Result<()> {
             runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
         }
         app.run_until_parked();
+        app.advance_clock(Duration::from_millis(220));
         window.update(&mut app, |shell, window, cx| {
             if shell.state.route == NavRoute::Lineups {
                 shell.ui_toast = None;
@@ -97,7 +107,60 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("01-session", &|s, _, cx| {
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
+    shot("usage-pins", &|s, _, _| s.usage.pins_open = true)?;
+    shot("20-session-context-menu", &|s, w, cx| {
+        s.usage.pins_open = false;
+        s.open_context_menu(&session, Some(gpui::point(px(160.), px(190.))), w, cx);
+    })?;
+    shot("bind-ticket", &|s, w, cx| {
+        s.context_menu.close(w, cx);
+        s.open_pin(&session, w, cx);
+    })?;
+    shot("completion", &|s, _, cx| {
+        s.pin_dialog = None;
+        s.edit_prompt(&session, "/", 1, cx);
+    })?;
+    shot("ticket-details", &|s, w, cx| {
+        s.edit_prompt(&session, "", 0, cx);
+        if let Some(current) = s.workspace_shell.model.session(&session) {
+            let mut dto = (**current).clone();
+            dto.progress = Some(zaino_protocol::SessionProgress {
+                binding: Some(zaino_protocol::TicketBinding {
+                    repo: "octo/zaino".into(),
+                    number: 42,
+                    source: zaino_protocol::BindingSource::Branch,
+                }),
+                github: zaino_protocol::TicketSnapshot {
+                    ticket: Some(zaino_protocol::TicketData {
+                        title: "Add keyboard navigation".into(),
+                        state: zaino_protocol::TicketState::Open,
+                        spec: None,
+                        counts: None,
+                    }),
+                    stale: false,
+                    error_reason: None,
+                    last_updated_ms: None,
+                },
+                ..Default::default()
+            });
+            s.workspace_shell.model.refresh_session(dto);
+        }
+        s.open_ticket_details(
+            &session,
+            crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
+            gpui::point(px(720.), px(640.)),
+            w,
+            cx,
+        );
+    })?;
+    shot("sync-conflict", &|s, _, cx| {
+        s.ticket_details.close();
+        s.sync.finish_sync(runtime.block_on(sync_client.sync_run()));
+        s.sync.clear_toast();
+        s.refresh_sync_state(cx);
+    })?;
     shot("12-pixel-wave-early", &|s, _, cx| {
+        s.sync.close_conflict_popover();
         s.show_pixel_wave_at(0.25, cx);
     })?;
     shot("12-pixel-wave-mid", &|s, _, cx| {
@@ -110,6 +173,13 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.clear_pixel_wave(cx);
         s.toggle_panel(cx);
     })?;
+    shot("03-panel-page", &|s, w, cx| {
+        s.activate_sidebar(SidebarItem::Lineups, w, cx);
+    })?;
+    shot("13-diff-list", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
+        s.show_diff_panel(cx);
+    })?;
     shot("14-diff-modified", &|s, _, cx| {
         s.change_workspace_tabs(cx, |m| {
             m.open(Tab::Diff {
@@ -118,7 +188,10 @@ fn capture_client_views() -> anyhow::Result<()> {
             })
         });
     })?;
-    shot("06-new-session", &|s, _, cx| s.open_new_session_tab(cx))?;
+    shot("06-new-session", &|s, _, cx| {
+        s.toggle_panel(cx);
+        s.open_new_session_tab(cx);
+    })?;
     shot("07-lineups", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Lineups, w, cx);
         s.lineups.freeze_orb(0.6, None, cx);
@@ -169,6 +242,12 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("effective", &|s, _, cx| {
         s.set_agent_config_mode(AgentConfigMode::Effective, cx);
     })?;
+    for (name, role) in [("effective-role", true), ("effective-directory", false)] {
+        shot(name, &|s, _, cx| {
+            s.effective_view
+                .update(cx, |v, cx| v.preview_popover(role, cx));
+        })?;
+    }
     shot("10-settings", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Settings, w, cx);
     })?;

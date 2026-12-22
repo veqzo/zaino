@@ -26,7 +26,7 @@ use crate::model::effective::{
     token_hint, token_label,
 };
 use crate::motion::Tween;
-use crate::theme::{ColorToken, colors, layout};
+use crate::theme::{ColorToken, colors, layout, unit};
 use crate::ui::segmented::{
     SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, StackedBar, highlight_overlay,
     segment_fractions,
@@ -56,6 +56,7 @@ pub(crate) struct EffectiveConfigView {
     client: Option<Arc<dyn DaemonClient>>,
     notify_client: Option<Arc<dyn DaemonClient>>,
     dir_focus: FocusHandle,
+    role_focus: FocusHandle,
     role_open: bool,
     editor: editor::Editor,
     count_tween: Tween,
@@ -81,6 +82,7 @@ impl EffectiveConfigView {
             client: None,
             notify_client: None,
             dir_focus: cx.focus_handle().tab_stop(true),
+            role_focus: cx.focus_handle().tab_stop(true),
             role_open: false,
             editor: editor::Editor::default(),
             count_tween: Tween::settled(0.0, Duration::from_millis(260), reduce_motion),
@@ -468,19 +470,39 @@ impl EffectiveConfigView {
         cx.notify();
     }
 
+    fn dismiss_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.role_open {
+            self.role_open = false;
+            window.focus(&self.role_focus, cx);
+        } else {
+            self.model.close_suggestions();
+            window.focus(&self.dir_focus, cx);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
     fn handle_view_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key == "escape" && self.role_open {
-            self.role_open = false;
-            cx.stop_propagation();
-            cx.notify();
+        if event.keystroke.key == "escape" && (self.role_open || self.model.suggestions_open()) {
+            self.dismiss_popover(window, cx);
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn preview_popover(&mut self, role: bool, cx: &mut Context<Self>) {
+        self.role_open = role;
+        if role {
+            self.model.close_suggestions();
+        } else {
+            self.model.set_dir("/work");
+            self.model.open_suggestions();
+        }
+        cx.notify();
+    }
     fn render_control_row(
         &mut self,
         window: &Window,
@@ -504,6 +526,7 @@ impl EffectiveConfigView {
     fn render_directory_field(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let input = div()
             .id("effective-directory")
+            .debug_selector(|| "effective-directory".into())
             .track_focus(&self.dir_focus)
             .flex_1()
             .min_w(px(0.0))
@@ -548,15 +571,13 @@ impl EffectiveConfigView {
         let selected = self.model.suggestion_index();
         let mut popover = div()
             .id("effective-suggestions")
+            .on_mouse_down_out(cx.listener(|view, _, window, cx| view.dismiss_popover(window, cx)))
+            .debug_selector(|| "effective-suggestions".into())
             .absolute()
             .top(px(36.0))
             .left(px(0.0))
             .w(px(430.0))
             .p(px(5.0))
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(colors::BORDER_POPOVER.to_hsla())
-            .bg(colors::BG_POPOVER.to_hsla())
             .flex()
             .flex_col()
             .gap(px(1.0));
@@ -604,7 +625,8 @@ impl EffectiveConfigView {
                     ),
             );
         }
-        popover.into_any_element()
+        gpui::deferred(crate::ui::components::Popover("directory-entry", popover))
+            .into_any_element()
     }
 
     fn render_harness_control(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
@@ -679,6 +701,8 @@ impl EffectiveConfigView {
         let mut control = div().relative().flex_shrink_0().child(
             div()
                 .id("effective-role")
+                .track_focus(&self.role_focus)
+                .debug_selector(|| "effective-role".into())
                 .h(px(32.0))
                 .px(px(10.0))
                 .rounded(px(9.0))
@@ -697,7 +721,8 @@ impl EffectiveConfigView {
                 .cursor_pointer()
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                 .keyboard_control()
-                .on_click(cx.listener(|view, _, _, cx| {
+                .on_click(cx.listener(|view, _, window, cx| {
+                    window.focus(&view.role_focus, cx);
                     view.role_open = !view.role_open;
                     cx.notify();
                 }))
@@ -712,15 +737,15 @@ impl EffectiveConfigView {
         if self.role_open {
             let mut popover = div()
                 .id("effective-role-popover")
+                .on_mouse_down_out(
+                    cx.listener(|view, _, window, cx| view.dismiss_popover(window, cx)),
+                )
+                .debug_selector(|| "effective-role-popover".into())
                 .absolute()
                 .top(px(36.0))
                 .right(px(0.0))
                 .w(px(220.0))
                 .p(px(5.0))
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(colors::BORDER_POPOVER.to_hsla())
-                .bg(colors::BG_POPOVER.to_hsla())
                 .flex()
                 .flex_col()
                 .gap(px(1.0));
@@ -747,7 +772,10 @@ impl EffectiveConfigView {
                     }),
                 ));
             }
-            control = control.child(popover);
+            control = control.child(gpui::deferred(crate::ui::components::Popover(
+                "role-entry",
+                popover,
+            )));
         }
         control.into_any_element()
     }
@@ -1071,15 +1099,16 @@ impl EffectiveConfigView {
         values: &[f32; BAR_SEGMENTS],
     ) -> AnyElement {
         let mut bar = div()
-            .h(px(7.0))
+            .h(unit(7.0))
             .w_full()
-            .rounded(px(4.0))
+            .rounded(unit(4.0))
             .overflow_hidden()
             .bg(colors::TRACK.to_hsla())
             .flex();
-        for (total, value) in totals.iter().zip(values) {
+        for (index, (total, value)) in totals.iter().zip(values).enumerate() {
             bar = bar.child(
                 div()
+                    .debug_selector(move || format!("category-bar-segment-{index}"))
                     .h_full()
                     .w(relative(*value))
                     .flex_shrink_0()
@@ -1290,36 +1319,21 @@ impl Render for EffectiveConfigView {
         {
             window.request_animation_frame();
         }
-        let mut root = div()
+        div()
             .id("effective-view-root")
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .on_key_down(cx.listener(Self::handle_view_key_down));
-        if self.role_open {
-            root = root.child(
+            .on_key_down(cx.listener(Self::handle_view_key_down))
+            .child(
                 div()
-                    .id("effective-role-scrim")
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .bottom(px(0.0))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.role_open = false;
-                        cx.notify();
-                    })),
-            );
-        }
-        root.child(
-            div()
-                .flex_shrink_0()
-                .p(px(20.0))
-                .pb(px(0.0))
-                .child(control_row),
-        )
-        .child(body)
+                    .flex_shrink_0()
+                    .p(px(20.0))
+                    .pb(px(0.0))
+                    .child(control_row),
+            )
+            .child(body)
     }
 }
 
@@ -1406,13 +1420,14 @@ pub(crate) fn render_source_pill(source: &SourceKind) -> AnyElement {
         SourceKind::Leak { .. } => ("Leak", colors::DANGER, colors::PILL_LEAK_BG),
     };
     div()
-        .h(px(18.0))
-        .px(px(8.0))
-        .rounded(px(6.0))
+        .h(unit(18.0))
+        .px(unit(8.0))
+        .rounded(unit(6.0))
         .bg(background.to_hsla())
         .flex()
         .items_center()
-        .text_size(px(11.0))
+        .flex_shrink_0()
+        .text_size(unit(11.0))
         .text_color(text.to_hsla())
         .child(label)
         .into_any_element()

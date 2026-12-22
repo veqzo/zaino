@@ -131,6 +131,7 @@ pub(crate) fn render_sidebar<V: 'static>(
 
     let settings_row = div()
         .id("nav-settings")
+        .debug_selector(|| "nav-settings".into())
         .track_focus(focus.handle(SidebarItem::Settings))
         .h(px(layout::FOOTER_ROW_HEIGHT))
         .px(px(10.0))
@@ -281,6 +282,7 @@ fn render_sync_row(
 
     let mut row = div()
         .id("nav-sync-row")
+        .debug_selector(|| "nav-sync-row".into())
         .track_focus(focus_handle)
         .h(px(layout::FOOTER_ROW_HEIGHT))
         .px(px(10.0))

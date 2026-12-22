@@ -93,7 +93,8 @@ pub(super) struct UsageView {
     observed: UsageGetResult,
     period: Period,
     hidden: BTreeSet<HarnessKind>,
-    pins_open: bool,
+    pub(super) pins_open: bool,
+    pin_trigger: Option<gpui::FocusHandle>,
     task: Option<gpui::Task<()>>,
     pending: bool,
     refresh: RefreshState,
@@ -221,6 +222,13 @@ impl ZainoShell {
         cx.notify();
     }
 
+    pub(super) fn close_pins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage.pins_open = false;
+        if let Some(trigger) = &self.usage.pin_trigger {
+            window.focus(trigger, cx);
+        }
+        cx.notify();
+    }
     pub(super) fn render_usage_sidebar(
         &mut self,
         window: &mut Window,
@@ -261,6 +269,9 @@ impl ZainoShell {
                     }))
             })
             .collect::<Vec<_>>();
+        let trigger = state
+            .pin_trigger
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(true));
         let header = div()
             .flex()
             .items_center()
@@ -280,12 +291,15 @@ impl ZainoShell {
                             .child(highlight)
                             .children(tabs),
                     )
-                    .child(button("usage-pins", "+").w(px(20.0)).on_click(cx.listener(
-                        |shell, _, _, cx| {
-                            shell.usage.pins_open = !shell.usage.pins_open;
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        button("usage-pins", "+")
+                            .track_focus(trigger)
+                            .w(px(20.0))
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                shell.usage.pins_open = !shell.usage.pins_open;
+                                cx.notify();
+                            })),
+                    ),
             );
 
         let rows = HarnessKind::ALL
@@ -355,18 +369,22 @@ impl ZainoShell {
                     cx.notify();
                 }))
             });
-            div()
-                .absolute()
-                .right_0()
-                .top(px(32.0))
-                .p(px(4.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(colors::BORDER_POPOVER.to_hsla())
-                .bg(colors::BG_POPOVER.to_hsla())
-                .flex()
-                .flex_col()
-                .children(options)
+            crate::ui::components::Popover(
+                "usage-entry",
+                div()
+                    .id("usage-options")
+                    .on_mouse_down_out(cx.listener(|shell, _, window, cx| {
+                        shell.close_pins(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .absolute()
+                    .right_0()
+                    .top(crate::theme::unit(32.))
+                    .p(crate::theme::unit(4.))
+                    .flex()
+                    .flex_col()
+                    .children(options),
+            )
         });
         Some(
             div()

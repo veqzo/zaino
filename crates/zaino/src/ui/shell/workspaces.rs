@@ -437,7 +437,7 @@ impl ZainoShell {
                             }
                             .to_hsla())
                             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                            .on_click(cx.listener(move |shell, event: &gpui::ClickEvent, _, cx| {
+                            .on_click(cx.listener(move |shell, event: &gpui::ClickEvent, window, cx| {
                                 let modifiers = event.modifiers();
                                 let in_new_tab = if cfg!(target_os = "macos") {
                                     modifiers.platform
@@ -448,7 +448,7 @@ impl ZainoShell {
                                     shell.open_ticket_details(
                                         &details_id,
                                         crate::ui::views::ticket_details::TicketDetailsAnchor::Sidebar,
-                                        event.position(),
+                                        event.position(),window,
                                         cx,
                                     );
                                 } else {
@@ -524,7 +524,7 @@ impl ZainoShell {
 
     pub(super) fn render_tabs(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Div {
@@ -703,7 +703,7 @@ impl ZainoShell {
             .flex()
             .items_center()
             .child(strip.flex_1().min_w_0())
-            .children(self.panel_button(cx))
+            .child(self.panel_button(window, cx))
     }
 
     fn switch_selection(
@@ -827,17 +827,13 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Div {
-        div()
-            .size_full()
-            .flex()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.workspace_body(window, cx, now)),
-            )
-            .children(self.drawer(cx))
+        div().size_full().flex().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.workspace_body(window, cx, now)),
+        )
     }
 
     fn workspace_body(&mut self, window: &Window, cx: &mut Context<Self>, now: Instant) -> Div {

@@ -141,9 +141,18 @@ impl ZainoShell {
         let change_id = id.clone();
         let submit_shell = cx.weak_entity();
         let submit_id = id.clone();
+        let dismiss_id = id.clone();
         let field = composer_field(
             div()
                 .id("session-composer")
+                .on_key_down(
+                    cx.listener(move |shell, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            shell.dismiss_completion(&dismiss_id, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
                 .debug_selector(|| "session-composer".into())
                 .track_focus(focus)
                 .w_full()
@@ -264,11 +273,12 @@ impl ZainoShell {
         let pill = if view.ticket.has_binding() {
             let open_id = session.id.clone();
             pill.cursor_pointer().on_click(cx.listener(
-                move |shell, event: &gpui::ClickEvent, _, cx| {
+                move |shell, event: &gpui::ClickEvent, window, cx| {
                     shell.open_ticket_details(
                         &open_id,
                         crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
                         event.position(),
+                        window,
                         cx,
                     );
                 },
@@ -341,7 +351,13 @@ impl ZainoShell {
         )
     }
 
-    fn edit_prompt(&mut self, id: &str, text: &str, caret: usize, cx: &mut Context<Self>) {
+    pub(in crate::ui::shell) fn edit_prompt(
+        &mut self,
+        id: &str,
+        text: &str,
+        caret: usize,
+        cx: &mut Context<Self>,
+    ) {
         let fragment = {
             let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id) else {
                 return;
@@ -415,12 +431,25 @@ impl ZainoShell {
         .detach();
     }
 
+    fn dismiss_completion(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id)
+            && !draft.suggestions.is_empty()
+        {
+            draft.stop_completion();
+            if let Some(focus) = &draft.focus {
+                window.focus(focus, cx);
+                // Keeps focus in the composer; the clicked element still gets the click.
+                window.prevent_default();
+            }
+            cx.notify();
+        }
+    }
     fn completion_menu(
         &self,
         session: &SessionDto,
         draft: &Draft,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<Div>> {
+    ) -> Option<crate::ui::components::Popover> {
         if draft.suggestions.is_empty() {
             return None;
         }
@@ -428,13 +457,15 @@ impl ZainoShell {
         if is_path_menu && self.client.is_none() {
             return None;
         }
+        let dismiss_id = session.id.clone();
         let mut menu = div()
             .id("path-menu")
+            .on_mouse_down_out(cx.listener(move |shell, _, window, cx| {
+                shell.dismiss_completion(&dismiss_id, window, cx);
+            }))
             .overflow_y_scroll()
             .max_h(px(180.))
-            .rounded(px(12.))
-            .bg(colors::BG_POPOVER.to_hsla())
-            .p(px(4.));
+            .p(crate::theme::unit(5.));
         if is_path_menu
             && self
                 .workspace_shell
@@ -540,7 +571,7 @@ impl ZainoShell {
                 }
             }
         }
-        Some(menu)
+        Some(crate::ui::components::Popover("completion-entry", menu))
     }
 
     fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {

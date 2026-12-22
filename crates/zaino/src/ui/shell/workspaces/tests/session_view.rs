@@ -997,6 +997,37 @@ impl<'a> Fixture<'a> {
         self.view.run_until_parked();
     }
 
+    fn activate(&mut self) {
+        self.view.update(|window, _| window.activate_window());
+        self.view.run_until_parked();
+    }
+
+    fn advance(&mut self, ms: u64) {
+        self.view
+            .background_executor
+            .advance_clock(Duration::from_millis(ms));
+        self.view.update(|window, _| window.refresh());
+        self.view.run_until_parked();
+    }
+
+    fn wait_real(&mut self, ms: u64) {
+        self.runtime
+            .block_on(async { tokio::time::sleep(Duration::from_millis(ms)).await });
+        self.view.update(|window, _| window.refresh());
+        self.view.run_until_parked();
+    }
+
+    fn requests_frames(&mut self) -> bool {
+        let mut callbacks = self.view.update(gpui::Window::simulate_next_frame);
+        self.view.run_until_parked();
+        if callbacks == 0 {
+            return false;
+        }
+        callbacks = self.view.update(gpui::Window::simulate_next_frame);
+        self.view.run_until_parked();
+        callbacks > 0
+    }
+
     fn wait(&mut self, selector: &'static str) -> Bounds<Pixels> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1670,6 +1701,467 @@ async fn permission_card_hides_policy_label_when_none_applied(app: &mut TestAppC
             .debug_bounds("session-permission-policy-1")
             .is_none()
     );
+}
+
+#[gpui::test]
+async fn permission_card_puts_policy_beside_the_short_title(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_with_policies(1, None, vec!["standard-dev.toml".into()]);
+    let title = fixture.wait("session-permission-title-1-Permission required");
+    let policy = fixture.wait("session-permission-policy-1");
+    let card = fixture.wait("session-permission-card-1");
+    assert!(
+        policy.left() >= title.right(),
+        "policy file name sits at the right of the title"
+    );
+    assert!(
+        (policy.top() - title.top()).abs() <= px(6.),
+        "policy file name shares the title row"
+    );
+    assert!(policy.right() <= card.right());
+}
+
+#[gpui::test]
+async fn permission_title_hides_raw_json_and_result_opens_on_click(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-answered-1");
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "completed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "{\"ok\":true,\"items\":[1,2]}"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-permission-title-1-Allowed");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-title-1-Allowed · {\"ok\":true,\"items\":[1,2]}")
+            .is_none(),
+        "raw JSON never shows in the permission title"
+    );
+    let line = fixture.wait("session-permission-title-line-1");
+    assert!(line.size.height <= px(24.0), "title is one line");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-result-1")
+            .is_none()
+    );
+    fixture.click("session-permission-answered-1");
+    fixture.wait("session-permission-result-1");
+}
+
+#[gpui::test]
+async fn long_permission_result_truncates_title_and_opens_full_result(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.permission_for_tool(1, Some("tool-1"));
+    fixture.click("session-allow-1");
+    fixture.wait("session-permission-answered-1");
+    let long = "result-".to_owned() + &"x".repeat(240);
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "completed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": long}},
+                ],
+            }),
+        },
+    );
+    let line = fixture.wait("session-permission-title-line-1");
+    let card = fixture.wait("session-permission-card-1");
+    assert!(line.size.height <= px(24.0), "title is one short line");
+    assert!(line.size.width <= card.size.width);
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-result-1")
+            .is_none()
+    );
+    fixture.click("session-permission-answered-1");
+    let result = fixture.wait("session-permission-result-1");
+    assert!(result.size.width <= card.size.width);
+    assert!(result.size.height > px(12.0));
+}
+
+#[gpui::test]
+async fn session_view_column_and_user_message_follow_design(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: SessionEventKind::PromptSubmitted {
+            text: "First message".into(),
+        },
+    });
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 2,
+        timestamp_ms: 0,
+        event: SessionEventKind::AgentMessageChunk {
+            text: "Reply".into(),
+        },
+    });
+    fixture.open_session();
+    let user = fixture.wait("session-user-1");
+    let reply = fixture.wait("session-agent-2");
+    let meta = fixture.wait("session-meta");
+    let column = fixture.wait("session-column");
+    assert_eq!(column.size.width, px(660.0));
+    assert_eq!(meta.size.width, px(660.0));
+    assert_eq!(
+        meta.right() - user.right(),
+        px(20.0),
+        "column has 20px horizontal padding"
+    );
+    assert_eq!(
+        user.top() - meta.bottom(),
+        px(14.0),
+        "14px gap after the meta line"
+    );
+    assert_eq!(
+        reply.top() - user.bottom(),
+        px(14.0),
+        "14px gap between messages"
+    );
+}
+
+#[gpui::test]
+async fn session_view_measurements_scale_with_rem(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: SessionEventKind::PromptSubmitted {
+            text: "First message".into(),
+        },
+    });
+    fixture.open_session();
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1920.0), px(1080.0)));
+    fixture.view.update(|window, _| {
+        window.set_rem_size(px(24.0));
+        window.refresh();
+    });
+    fixture.view.run_until_parked();
+    let user = fixture.wait("session-user-1");
+    let meta = fixture.wait("session-meta");
+    let column = fixture.wait("session-column");
+    assert_eq!(column.size.width, px(990.0));
+    assert_eq!(meta.right() - user.right(), px(30.0));
+}
+
+#[gpui::test]
+async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.activate();
+    fixture.client.record_session_event(SessionEventEnvelope {
+        session_id: fixture.session_id.clone(),
+        seq: 1,
+        timestamp_ms: 0,
+        event: SessionEventKind::PromptSubmitted {
+            text: "Replayed".into(),
+        },
+    });
+    fixture.open_session();
+    let replayed = fixture.wait("session-user-1");
+    fixture.advance(30);
+    assert_eq!(
+        fixture.wait("session-user-1").origin,
+        replayed.origin,
+        "first load and replay do not animate"
+    );
+    fixture.wait_real(300);
+    assert!(
+        !fixture.requests_frames(),
+        "the settled view requests no frames"
+    );
+
+    fixture.emit(
+        2,
+        SessionEventKind::PromptSubmitted {
+            text: "Live message".into(),
+        },
+    );
+    fixture.wait("session-user-2");
+    assert!(
+        fixture.requests_frames(),
+        "a live message requests animation frames"
+    );
+    fixture.advance(90);
+    assert!(
+        fixture.requests_frames(),
+        "the rise is still running halfway through 180ms"
+    );
+    fixture.advance(120);
+    assert!(
+        !fixture.requests_frames(),
+        "the message animation stops when it finishes"
+    );
+
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.view.run_until_parked();
+    fixture.advance(100);
+    fixture.emit(
+        3,
+        SessionEventKind::PromptSubmitted {
+            text: "Reduced message".into(),
+        },
+    );
+    fixture.wait("session-user-3");
+    assert!(
+        !fixture.requests_frames(),
+        "Reduce motion jumps the message to its end without frames"
+    );
+
+    fixture.emit(
+        4,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "tool-r",
+                "title": "rg thing", "kind": "execute", "status": "completed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "line one\nline two"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-tool-4");
+    fixture.click("session-tool-4");
+    fixture.wait("session-tool-output-4");
+    assert!(!fixture.requests_frames());
+
+    fixture.emit(
+        5,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "plan_update",
+                "plan": {"type": "items", "planId": "plan", "entries": [
+                    {"content": "Plan step", "status": "in_progress"}
+                ]},
+            }),
+        },
+    );
+    fixture.wait("session-plan-5");
+    fixture.emit(
+        6,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "plan_update",
+                "plan": {"type": "items", "planId": "plan", "entries": [
+                    {"content": "Plan step", "status": "completed"}
+                ]},
+            }),
+        },
+    );
+    fixture.wait("session-plan-5");
+    assert!(!fixture.requests_frames());
+
+    for (seq, id, title) in [(7, "sub-1", "Trace callers"), (8, "sub-2", "Check retries")] {
+        fixture.emit(
+            seq,
+            SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call", "toolCallId": id, "title": title,
+                    "kind": "other", "_meta": {"subagent": true}, "status": "in_progress",
+                }),
+            },
+        );
+    }
+    fixture.wait("session-deck-7");
+    fixture.click("session-deck-7");
+    fixture.wait("session-sub-agent-7");
+    assert!(!fixture.requests_frames());
+
+    fixture.permission(9);
+    fixture.click("session-allow-9");
+    fixture.wait("session-permission-answered-9");
+    assert!(fixture.view.debug_bounds("session-allow-9").is_none());
+    assert!(!fixture.requests_frames());
+}
+
+#[gpui::test]
+async fn scrolling_a_long_session_does_not_animate_messages(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.activate();
+    for seq in 1..=60 {
+        fixture.client.record_session_event(SessionEventEnvelope {
+            session_id: fixture.session_id.clone(),
+            seq,
+            timestamp_ms: 0,
+            event: SessionEventKind::PromptSubmitted {
+                text: format!("Message {seq}"),
+            },
+        });
+    }
+    fixture.open_session();
+    fixture.wait("session-user-60");
+    fixture.wait_real(300);
+    let viewport = fixture.wait("session-timeline");
+    fixture.view.simulate_event(gpui::ScrollEvent {
+        position: viewport.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(240.0))),
+        ..Default::default()
+    });
+    fixture.view.run_until_parked();
+    let scrolled = fixture.wait("session-user-50");
+    let origin = scrolled.origin;
+    fixture.advance(30);
+    assert_eq!(fixture.wait("session-user-50").origin, origin);
+    assert!(!fixture.requests_frames());
+}
+
+#[gpui::test]
+async fn tool_output_and_permission_buttons_animate_height(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.activate();
+    fixture.open_session();
+    fixture.wait_real(300);
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "tool-1",
+                "title": "rg thing", "kind": "execute", "status": "completed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "line one\nline two"}},
+                ],
+            }),
+        },
+    );
+    fixture.wait("session-tool-1");
+    fixture.click("session-tool-1");
+    fixture.advance(30);
+    let mid = fixture.wait("session-tool-output-1");
+    fixture.advance(250);
+    let open = fixture.wait("session-tool-output-1");
+    assert!(
+        mid.size.height > px(0.0) && mid.size.height < open.size.height,
+        "tool output height is mid-transition: {mid:?} -> {open:?}"
+    );
+    assert!(!fixture.requests_frames());
+    fixture.click("session-tool-1");
+    fixture.advance(30);
+    let closing = fixture.wait("session-tool-output-1");
+    assert!(
+        closing.size.height > px(0.0) && closing.size.height < open.size.height,
+        "tool output closes smoothly: {closing:?} -> {open:?}"
+    );
+    fixture.advance(250);
+    assert!(fixture.view.debug_bounds("session-tool-output-1").is_none());
+    assert!(!fixture.requests_frames());
+
+    fixture.permission(2);
+    let actions = fixture.wait("session-permission-actions-2");
+    assert_eq!(actions.size.height, px(42.0));
+    fixture.click("session-allow-2");
+    fixture.advance(30);
+    let closing = fixture.wait("session-permission-actions-2");
+    assert!(
+        closing.size.height > px(0.0) && closing.size.height < actions.size.height,
+        "permission buttons collapse smoothly: {closing:?} -> {actions:?}"
+    );
+    fixture.advance(260);
+    assert!(
+        fixture
+            .view
+            .debug_bounds("session-permission-actions-2")
+            .is_none()
+    );
+    assert!(fixture.view.debug_bounds("session-allow-2").is_none());
+    assert!(!fixture.requests_frames());
+}
+
+#[gpui::test]
+async fn plan_segments_and_subagent_deck_animate(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.activate();
+    fixture.open_session();
+    fixture.wait_real(300);
+    fixture.emit(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "plan_update",
+                "plan": {"type": "items", "planId": "plan", "entries": [
+                    {"content": "Inspect", "status": "completed"},
+                    {"content": "Fix", "status": "in_progress"},
+                    {"content": "Verify", "status": "pending"}
+                ]},
+            }),
+        },
+    );
+    fixture.wait("session-plan-1");
+    assert!(!fixture.requests_frames(), "first plan does not animate");
+    fixture.emit(
+        2,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "plan_update",
+                "plan": {"type": "items", "planId": "plan", "entries": [
+                    {"content": "Inspect", "status": "completed"},
+                    {"content": "Fix", "status": "completed"},
+                    {"content": "Verify", "status": "in_progress"}
+                ]},
+            }),
+        },
+    );
+    fixture.wait("session-plan-1");
+    assert!(
+        fixture.requests_frames(),
+        "changing plan segments requests animation frames"
+    );
+    fixture.advance(450);
+    assert!(!fixture.requests_frames());
+
+    for (seq, id, title) in [
+        (3, "sub-1", "Trace callers"),
+        (4, "sub-2", "Check retries"),
+        (5, "sub-3", "Review mutex"),
+    ] {
+        fixture.emit(
+            seq,
+            SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call", "toolCallId": id, "title": title,
+                    "kind": "other", "_meta": {"subagent": true}, "status": "in_progress",
+                }),
+            },
+        );
+    }
+    fixture.wait("session-deck-3");
+    let card1 = fixture.wait("session-sub-agent-card-3-1");
+    let card2 = fixture.wait("session-sub-agent-card-3-2");
+    fixture.click("session-deck-3");
+    fixture.advance(60);
+    let mid1 = fixture.wait("session-sub-agent-card-3-1");
+    fixture.advance(320);
+    let end1 = fixture.wait("session-sub-agent-card-3-1");
+    let end2 = fixture.wait("session-sub-agent-card-3-2");
+    assert!(mid1.top() > card1.top() && mid1.top() < end1.top());
+    assert!(mid1.left() > end1.left() && mid1.left() < card1.left());
+    assert_eq!(end1.top() - card1.top(), px(52.0));
+    assert_eq!(end2.top() - card2.top(), px(104.0));
+    assert_eq!(end1.left(), end2.left());
+    assert!(!fixture.requests_frames());
 }
 
 #[gpui::test]

@@ -93,6 +93,22 @@ pub mod colors {
     pub const WORKSPACE_CURRENT: ColorToken = ColorToken::opaque(0x17_17_1a);
     /// Hover and active nav background (`#1d1d20`).
     pub const BG_HOVER: ColorToken = ColorToken::opaque(0x1d_1d_20);
+    /// Right-aligned user message bubble (`#1b1b1e`).
+    pub const USER_MESSAGE: ColorToken = ColorToken::opaque(0x1b_1b_1e);
+    /// Permission card surface (`#151519`).
+    pub const PERMISSION_BG: ColorToken = ColorToken::opaque(0x15_15_19);
+    /// Pending permission card border (`#4b4480`).
+    pub const PERMISSION_BORDER_PENDING: ColorToken = ColorToken::opaque(0x4b_44_80);
+    /// Finished permission card border (`#235c43`).
+    pub const PERMISSION_BORDER_DONE: ColorToken = ColorToken::opaque(0x23_5c_43);
+    /// Pending plan step dot (`#3a3a40`).
+    pub const PLAN_DOT_PENDING: ColorToken = ColorToken::opaque(0x3a_3a_40);
+    /// Stacked Sub-agent card surfaces, top card first.
+    pub const SUBAGENT_BG: [ColorToken; 3] = [
+        ColorToken::opaque(0x1f_1f_23),
+        ColorToken::opaque(0x1a_1a_1e),
+        ColorToken::opaque(0x16_16_19),
+    ];
     /// Selected session row background (`#222226`).
     pub const BG_SELECTED: ColorToken = ColorToken::opaque(0x22_22_26);
     /// Sliding segment highlight (`#2a2a2f`).
@@ -324,6 +340,14 @@ mod tests {
         assert_eq!(colors::BG_SURFACE.hex, 0x10_10_11);
         assert_eq!(colors::BG_CARD.hex, 0x14_14_16_u32);
         assert_eq!(colors::BG_HOVER.hex, 0x1d_1d_20);
+        assert_eq!(colors::USER_MESSAGE.hex, 0x1b_1b_1e);
+        assert_eq!(colors::PERMISSION_BG.hex, 0x15_15_19);
+        assert_eq!(colors::PERMISSION_BORDER_PENDING.hex, 0x4b_44_80);
+        assert_eq!(colors::PERMISSION_BORDER_DONE.hex, 0x23_5c_43);
+        assert_eq!(colors::PLAN_DOT_PENDING.hex, 0x3a_3a_40);
+        assert_eq!(colors::SUBAGENT_BG[0].hex, 0x1f_1f_23);
+        assert_eq!(colors::SUBAGENT_BG[1].hex, 0x1a_1a_1e);
+        assert_eq!(colors::SUBAGENT_BG[2].hex, 0x16_16_19);
         assert_eq!(colors::BORDER_FAINT.hex, 0x22_22_24);
         assert_eq!(colors::TEXT.hex, 0xf3_f3_f4);
         assert_eq!(colors::TEXT_MUTED.hex, 0x8b_8b_92);

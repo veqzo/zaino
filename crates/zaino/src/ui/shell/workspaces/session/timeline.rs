@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -7,6 +8,8 @@ use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionEventEnvelope, SessionEventKind,
     SessionStateKind,
 };
+
+use super::motion::{CollapseState, ColorTransition, RiseState};
 
 pub(in crate::ui::shell) struct PreparedEvent {
     pub(super) session_id: String,
@@ -123,7 +126,7 @@ enum SessionStart {
 
 impl Default for Timeline {
     fn default() -> Self {
-        let list = ListState::new(0, ListAlignment::Bottom, px(180.0));
+        let list = ListState::new(0, ListAlignment::Top, px(180.0));
         list.set_follow_mode(FollowMode::Tail);
         Self {
             seq: 0,
@@ -149,6 +152,8 @@ impl Default for Timeline {
 pub(super) struct Row {
     pub(super) seq: u64,
     pub(super) content: Content,
+    pub(super) fresh: Cell<bool>,
+    pub(super) rise: RefCell<RiseState>,
 }
 
 pub(super) enum Content {
@@ -156,9 +161,9 @@ pub(super) enum Content {
     ChildResult(SharedString),
     Agent(String),
     Permission(Permission),
-    Plan(Vec<Step>),
+    Plan(Plan),
     Tool(Tool),
-    Deck(Vec<Tool>, bool),
+    Deck(Deck),
 }
 
 pub(super) struct Permission {
@@ -169,6 +174,20 @@ pub(super) struct Permission {
     pub(super) status: PermissionStatus,
     pub(super) progress: Option<SharedString>,
     pub(super) result: Option<SharedString>,
+    pub(super) result_expanded: bool,
+    pub(super) buttons_anim: RefCell<CollapseState>,
+    pub(super) border_anim: RefCell<Option<ColorTransition>>,
+}
+
+pub(super) struct Plan {
+    pub(super) steps: Vec<Step>,
+    pub(super) bar: RefCell<Vec<ColorTransition>>,
+}
+
+pub(super) struct Deck {
+    pub(super) tools: Vec<Tool>,
+    pub(super) expanded: bool,
+    pub(super) fan: RefCell<CollapseState>,
 }
 
 #[derive(Clone, Copy)]
@@ -248,6 +267,7 @@ pub(super) struct Tool {
     pub(super) expanded: bool,
     pub(super) started: u64,
     pub(super) duration: Option<u64>,
+    pub(super) output_anim: RefCell<CollapseState>,
 }
 
 pub(super) struct Diff {
@@ -311,13 +331,13 @@ impl Timeline {
             SessionEventKind::PromptSubmitted { text } => {
                 self.plan = None;
                 self.deck = None;
-                self.push(Content::User(text.into()));
+                self.push(Content::User(text.into()), live);
                 return self.note_start(live);
             }
             SessionEventKind::ChildResultSubmitted { text, .. } => {
                 self.plan = None;
                 self.deck = None;
-                self.push(Content::ChildResult(text.into()));
+                self.push(Content::ChildResult(text.into()), live);
             }
             SessionEventKind::AgentMessageChunk { text } => {
                 self.thinking = false;
@@ -330,7 +350,7 @@ impl Timeline {
                     existing.push_str(&text);
                     self.list.remeasure_items(index..index + 1);
                 } else {
-                    self.push(Content::Agent(text));
+                    self.push(Content::Agent(text), live);
                 }
             }
             SessionEventKind::PermissionRequested {
@@ -349,15 +369,21 @@ impl Timeline {
                         .or_default()
                         .push(index);
                 }
-                self.push(Content::Permission(Permission {
-                    request_id,
-                    title: title.into(),
-                    policy_files: policy_files.into_iter().map(Into::into).collect(),
-                    options,
-                    status: PermissionStatus::Pending,
-                    progress: None,
-                    result: None,
-                }));
+                self.push(
+                    Content::Permission(Permission {
+                        request_id,
+                        title: title.into(),
+                        policy_files: policy_files.into_iter().map(Into::into).collect(),
+                        options,
+                        status: PermissionStatus::Pending,
+                        progress: None,
+                        result: None,
+                        result_expanded: false,
+                        buttons_anim: RefCell::new(CollapseState::default()),
+                        border_anim: RefCell::new(None),
+                    }),
+                    false,
+                );
                 if let Some(tool_call_id) = &tool_call_id {
                     self.sync_permission_from_tool(tool_call_id);
                 }
@@ -377,11 +403,13 @@ impl Timeline {
         None
     }
 
-    fn push(&mut self, content: Content) -> usize {
+    fn push(&mut self, content: Content, fresh: bool) -> usize {
         let index = self.rows.len();
         self.rows.push(Row {
             seq: self.seq,
             content,
+            fresh: Cell::new(fresh),
+            rise: RefCell::new(RiseState::default()),
         });
         self.list.splice(index..index, 1);
         index
@@ -411,7 +439,12 @@ impl Timeline {
         };
         match &mut row.content {
             Content::Tool(tool) => tool.expanded = !tool.expanded,
-            Content::Deck(_, expanded) => *expanded = !*expanded,
+            Content::Deck(deck) => deck.expanded = !deck.expanded,
+            Content::Permission(permission) => {
+                if permission.result.is_some() {
+                    permission.result_expanded = !permission.result_expanded;
+                }
+            }
             _ => return,
         }
         self.list.remeasure_items(index..index + 1);
@@ -424,10 +457,18 @@ impl Timeline {
             Update::Commands(commands) => self.commands = commands,
             Update::Plan(steps) => {
                 if let Some(index) = self.plan {
-                    self.rows[index].content = Content::Plan(steps);
+                    if let Content::Plan(plan) = &mut self.rows[index].content {
+                        plan.steps = steps;
+                    }
                     self.list.remeasure_items(index..index + 1);
                 } else {
-                    self.plan = Some(self.push(Content::Plan(steps)));
+                    self.plan = Some(self.push(
+                        Content::Plan(Plan {
+                            steps,
+                            bar: RefCell::new(Vec::new()),
+                        }),
+                        false,
+                    ));
                 }
             }
             Update::Tool(update) => {
@@ -444,7 +485,8 @@ impl Timeline {
         if let Some(&index) = self.tools.get(&id) {
             let was_completed = match &self.rows[index].content {
                 Content::Tool(tool) => tool.status == ToolStatus::Completed,
-                Content::Deck(tools, _) => tools
+                Content::Deck(deck) => deck
+                    .tools
                     .iter()
                     .find(|tool| tool.id == id)
                     .is_some_and(|tool| tool.status == ToolStatus::Completed),
@@ -452,7 +494,7 @@ impl Timeline {
             };
             let tool = match &mut self.rows[index].content {
                 Content::Tool(tool) => Some(tool),
-                Content::Deck(tools, _) => tools.iter_mut().find(|tool| tool.id == update.id),
+                Content::Deck(deck) => deck.tools.iter_mut().find(|tool| tool.id == update.id),
                 _ => None,
             };
             if let Some(tool) = tool {
@@ -481,7 +523,7 @@ impl Timeline {
             let index = if sub_agent {
                 self.add_sub_agent(tool)
             } else {
-                self.push(Content::Tool(tool))
+                self.push(Content::Tool(tool), false)
             };
             self.tools.insert(id.clone(), index);
             self.sync_permission_from_tool(&id);
@@ -503,7 +545,8 @@ impl Timeline {
         };
         let (progress, result) = match &self.rows[tool_index].content {
             Content::Tool(tool) => (tool.progress(), tool.result()),
-            Content::Deck(tools, _) => tools
+            Content::Deck(deck) => deck
+                .tools
                 .iter()
                 .find(|tool| tool.id == tool_id)
                 .map_or((None, None), |tool| (tool.progress(), tool.result())),
@@ -542,19 +585,42 @@ impl Timeline {
 
     fn add_sub_agent(&mut self, tool: Tool) -> usize {
         if let Some(index) = self.deck
-            && let Content::Deck(tools, _) = &mut self.rows[index].content
+            && let Content::Deck(deck) = &mut self.rows[index].content
         {
-            tools.push(tool);
+            deck.tools.push(tool);
             self.list.remeasure_items(index..index + 1);
             return index;
         }
-        let index = self.push(Content::Deck(vec![tool], false));
+        let index = self.push(
+            Content::Deck(Deck {
+                tools: vec![tool],
+                expanded: false,
+                fan: RefCell::new(CollapseState::default()),
+            }),
+            false,
+        );
         self.deck = Some(index);
         index
     }
 }
 
 impl Tool {
+    /// Secondary line shown on a Sub-agent card.
+    pub(super) fn subtitle(&self) -> Option<SharedString> {
+        if let Some(command) = self
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+        {
+            return Some(command.lines().next().unwrap_or(command).to_owned().into());
+        }
+        if let Some(path) = self.diffs.first() {
+            return Some(path.path.clone());
+        }
+        None
+    }
+
     fn progress(&self) -> Option<SharedString> {
         (self.status == ToolStatus::InProgress && self.title != "Tool call")
             .then(|| self.title.clone())

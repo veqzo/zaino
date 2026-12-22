@@ -1,12 +1,244 @@
 use std::time::{Duration, Instant};
 
-use gpui::{Modifiers, TestAppContext};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, WindowVisibility, px};
 use tokio::runtime::Builder;
-use zaino_protocol::{LineupDto, LineupListResult};
+use zaino_protocol::{HarnessKind, LineupAssignmentDto, LineupDto, LineupListResult};
 
 use super::*;
 use crate::assets::FontFamilies;
 use crate::daemon_client::MockDaemonClient;
+
+const PRIMARY: HarnessKind = HarnessKind::ALL[0];
+const ALTERNATE: HarnessKind = HarnessKind::ALL[1];
+
+fn role_lineup(id: &str, name: &str, assignments: [&str; 4]) -> LineupDto {
+    LineupDto {
+        id: id.into(),
+        name: name.into(),
+        description: format!("{name} description"),
+        fallback: None,
+        thresholds: BTreeMap::new(),
+        roles: ["planner", "implementer", "explorer", "reviewer"]
+            .into_iter()
+            .zip(assignments)
+            .map(|(role, harness)| {
+                (
+                    role.into(),
+                    LineupAssignmentDto {
+                        harness: harness.into(),
+                        model: Some(format!("{harness}-{role}")),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+fn orb_fixture() -> LineupListResult {
+    LineupListResult {
+        machine: Some("example".into()),
+        active_id: Some("one".into()),
+        lineups: vec![
+            role_lineup(
+                "one",
+                "One",
+                [
+                    PRIMARY.as_str(),
+                    PRIMARY.as_str(),
+                    ALTERNATE.as_str(),
+                    ALTERNATE.as_str(),
+                ],
+            ),
+            role_lineup(
+                "two",
+                "Two",
+                [
+                    ALTERNATE.as_str(),
+                    ALTERNATE.as_str(),
+                    ALTERNATE.as_str(),
+                    ALTERNATE.as_str(),
+                ],
+            ),
+        ],
+    }
+}
+
+fn wait_for(
+    runtime: &Arc<tokio::runtime::Runtime>,
+    view: &mut VisualTestContext,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        view.run_until_parked();
+        if let Some(bounds) = view.debug_bounds(selector) {
+            return bounds;
+        }
+        assert!(Instant::now() < deadline, "Missing {selector}");
+        runtime.block_on(tokio::task::yield_now());
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "a missing runtime, mock response or UI element fails the test"
+)]
+async fn open_lineups(
+    app: &mut TestAppContext,
+    fixture: LineupListResult,
+) -> (
+    Arc<tokio::runtime::Runtime>,
+    Arc<MockDaemonClient>,
+    Entity<ZainoShell>,
+    &mut VisualTestContext,
+) {
+    let runtime = Arc::new(
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime"),
+    );
+    let client = Arc::new(MockDaemonClient::new());
+    client.set_lineups(fixture, None);
+    let init = client.initialize().await.expect("mock initialize");
+    let (shell, view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+    });
+    let nav = view
+        .debug_bounds("nav-lineups")
+        .expect("Lineups navigation");
+    view.simulate_click(nav.center(), Modifiers::default());
+    wait_for(&runtime, view, "lineup-choice-one");
+    (runtime, client, shell, view)
+}
+
+#[test]
+fn one_harness_lineup_gives_one_orb_color() {
+    let lineup = role_lineup(
+        "same",
+        "Same",
+        [
+            ALTERNATE.as_str(),
+            ALTERNATE.as_str(),
+            ALTERNATE.as_str(),
+            ALTERNATE.as_str(),
+        ],
+    );
+    let roles = orb_roles(&lineup);
+    assert_eq!(roles.len(), 4);
+    assert!(roles.iter().all(|role| role.color == roles[0].color));
+}
+
+#[gpui::test]
+async fn lineup_switch_sweeps_the_new_colors(app: &mut TestAppContext) {
+    let (runtime, _client, shell, view) = open_lineups(app, orb_fixture()).await;
+    view.update(|window, _| window.activate_window());
+    view.run_until_parked();
+    wait_for(&runtime, view, "lineup-choice-two");
+    assert!(!shell.read_with(view, |shell, cx| {
+        shell.lineups.orb.read(cx).is_sweeping()
+    }));
+    let button = wait_for(&runtime, view, "lineup-choice-two");
+    view.simulate_click(button.center(), Modifiers::default());
+    wait_for(&runtime, view, "lineup-active-0-two");
+    assert!(shell.read_with(view, |shell, cx| {
+        shell.lineups.orb.read(cx).is_sweeping()
+    }));
+}
+
+#[gpui::test]
+async fn role_click_highlights_and_second_click_clears(app: &mut TestAppContext) {
+    let (runtime, _client, shell, view) = open_lineups(app, orb_fixture()).await;
+    let role = wait_for(&runtime, view, "lineup-role-planner");
+    view.simulate_click(role.center(), Modifiers::default());
+    view.run_until_parked();
+    assert_eq!(
+        shell.read_with(view, |shell, _| shell.lineups.role.clone()),
+        Some("planner".into())
+    );
+    let role = wait_for(&runtime, view, "lineup-role-planner");
+    view.simulate_click(role.center(), Modifiers::default());
+    view.run_until_parked();
+    assert_eq!(
+        shell.read_with(view, |shell, _| shell.lineups.role.clone()),
+        None
+    );
+}
+
+#[gpui::test]
+async fn orb_stops_requesting_frames_when_hidden_and_for_reduce_motion(app: &mut TestAppContext) {
+    let (runtime, _client, shell, view) = open_lineups(app, orb_fixture()).await;
+    wait_for(&runtime, view, "lineup-orb");
+    view.update(|window, _| window.activate_window());
+    view.run_until_parked();
+    assert!(view.update(|window, _| window.is_window_active()));
+
+    let drain_frame = |view: &mut VisualTestContext| {
+        let count = view.update(gpui::Window::simulate_next_frame);
+        view.run_until_parked();
+        count
+    };
+    assert!(
+        drain_frame(view) > 0,
+        "a visible orb requests animation frames"
+    );
+
+    view.simulate_visibility_change(WindowVisibility::Hidden);
+    view.run_until_parked();
+    let _ = drain_frame(view);
+    assert_eq!(
+        drain_frame(view),
+        0,
+        "a hidden window must not request frames"
+    );
+
+    view.simulate_visibility_change(WindowVisibility::Visible);
+    view.run_until_parked();
+    view.update(|_, cx| cx.set_reduce_motion(true));
+    shell.update(view, |_, cx| cx.notify());
+    view.run_until_parked();
+    let _ = drain_frame(view);
+    assert_eq!(
+        drain_frame(view),
+        0,
+        "Reduce motion must not request frames"
+    );
+
+    view.update(|_, cx| cx.set_reduce_motion(false));
+    shell.update(view, |_, cx| cx.notify());
+    view.run_until_parked();
+    let agent_config = view.debug_bounds("nav-agent-config");
+    assert!(agent_config.is_some(), "Agent config navigation");
+    if let Some(agent_config) = agent_config {
+        view.simulate_click(agent_config.center(), Modifiers::default());
+    }
+    view.run_until_parked();
+    let _ = drain_frame(view);
+    assert_eq!(
+        drain_frame(view),
+        0,
+        "a hidden Lineups page must not request frames"
+    );
+}
+
+#[gpui::test]
+async fn orb_scales_with_window_rem_size(app: &mut TestAppContext) {
+    let (runtime, _client, shell, view) = open_lineups(app, orb_fixture()).await;
+    let default = wait_for(&runtime, view, "lineup-orb");
+    assert_eq!(default.size.width, px(310.0));
+    assert_eq!(default.size.height, px(274.0));
+
+    view.update(|window, _| window.set_rem_size(px(24.0)));
+    shell.update(view, |_, cx| cx.notify());
+    view.run_until_parked();
+    let scaled = wait_for(&runtime, view, "lineup-orb");
+    assert_eq!(scaled.size.width, px(465.0));
+    assert_eq!(scaled.size.height, px(411.0));
+}
 
 #[expect(
     clippy::expect_used,

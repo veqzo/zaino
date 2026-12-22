@@ -33,7 +33,7 @@ use crate::model::{
     AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
     SyncToast, SyncViewModel,
 };
-use crate::theme::{colors, layout};
+use crate::theme::{colors, layout, unit};
 use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
 use crate::ui::sidebar::{SidebarFocus, render_sidebar};
@@ -910,14 +910,15 @@ impl ZainoShell {
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .pt(px(layout::MAIN_PANEL_MARGIN))
-            .pr(px(layout::MAIN_PANEL_MARGIN))
-            .pb(px(layout::MAIN_PANEL_MARGIN))
+            .pt(unit(layout::MAIN_PANEL_MARGIN))
+            .pr(unit(layout::MAIN_PANEL_MARGIN))
+            .pb(unit(layout::MAIN_PANEL_MARGIN))
             .child(
                 div()
+                    .debug_selector(|| "main-panel".into())
                     .size_full()
                     .relative()
-                    .rounded(px(layout::PANEL_RADIUS))
+                    .rounded(unit(layout::PANEL_RADIUS))
                     .border_1()
                     .border_color(colors::BORDER_FAINT.to_hsla())
                     .bg(colors::BG_SURFACE.to_hsla())
@@ -1282,6 +1283,7 @@ impl Render for ZainoShell {
             Self::activate_sidebar,
         );
         let main_panel = self.render_main_panel(window, cx, now);
+        let right_panel = self.render_right_panel(window, cx, now);
         if !self.state.reduce_motion
             && matches!(self.state.route, NavRoute::AgentConfig(_))
             && self.mode_highlight.active_at(now)
@@ -1371,6 +1373,7 @@ impl Render for ZainoShell {
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(sidebar)
             .child(main_panel)
+            .child(right_panel)
             .when_some(popover, gpui::ParentElement::child)
             .when_some(context_menu, gpui::ParentElement::child)
             .when_some(ticket_details, gpui::ParentElement::child)

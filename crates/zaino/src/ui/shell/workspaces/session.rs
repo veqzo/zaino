@@ -333,7 +333,7 @@ impl ZainoShell {
         }
     }
 
-    fn replay_session(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(in crate::ui::shell) fn replay_session(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };

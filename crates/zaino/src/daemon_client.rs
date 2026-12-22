@@ -342,6 +342,16 @@ pub trait DaemonClient: Send + Sync {
         params: SessionSubscribeParams,
     ) -> ClientFuture<'_, SessionSubscribeResult>;
 
+    /// Set the manual Ticket binding.
+    fn session_progress_pin(
+        &self,
+        params: zaino_protocol::PinProgressParams,
+    ) -> ClientFuture<'_, RefreshProgressResult>;
+    /// Remove the manual Ticket binding.
+    fn session_progress_unpin(
+        &self,
+        params: SessionGetParams,
+    ) -> ClientFuture<'_, RefreshProgressResult>;
     /// Refreshes the bound Ticket via `session.progress.refresh`.
     fn session_progress_refresh(
         &self,

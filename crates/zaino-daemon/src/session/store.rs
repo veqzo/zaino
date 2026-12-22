@@ -13,6 +13,8 @@ use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, Session
 pub(crate) struct PersistedSessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) observed: Option<zaino_protocol::TicketBinding>,
     pub(crate) dto: SessionDto,
     #[serde(default)]
     pub(crate) orchestration: bool,
@@ -245,6 +247,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = SessionDiskStore::new(dir.path());
         let meta = PersistedSessionMeta {
+            observed: None,
             effective_config: None,
             dto,
             orchestration: false,

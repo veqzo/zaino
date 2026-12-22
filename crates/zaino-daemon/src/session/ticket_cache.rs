@@ -5,11 +5,20 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use zaino_protocol::{
-    ParentSpec, SessionDto, SessionEventKind, SessionProgress, TicketError, TicketSnapshot,
+    BindingSource, JsonRpcError, ParentSpec, SessionDto, SessionEventKind, SessionProgress,
+    TicketBinding, TicketError, TicketSnapshot,
 };
 
 use super::github::{Conditional, Key, Limits, Reader, ReaderConfig, Resource};
 use super::{SessionEntry, SessionError, SessionManager, now_epoch_ms, record_and_emit};
+
+type PinResult = Result<Option<SessionProgress>, JsonRpcError>;
+struct PinRequest {
+    id: String,
+    key: Key,
+    binding: TicketBinding,
+    reply: oneshot::Sender<PinResult>,
+}
 
 const MERGE_MS: u64 = 5000;
 const TIMER_MS: u64 = 60_000;
@@ -26,6 +35,7 @@ pub(crate) type Visibility = watch::Sender<Shown>;
 pub(super) struct Requests {
     clients: Vec<watch::Receiver<Shown>>,
     writes: HashSet<Key>,
+    pins: Vec<PinRequest>,
     manual: Vec<(Key, oneshot::Sender<()>)>,
 }
 
@@ -186,6 +196,113 @@ impl SessionManager {
         self.visibility_changed();
     }
 
+    pub(crate) async fn pin(
+        &self,
+        params: zaino_protocol::PinProgressParams,
+        stop: CancellationToken,
+    ) -> PinResult {
+        let id = params.session_id;
+        let Some(input) = params.ticket else {
+            return self
+                .set_pin(&id, true, None, TicketSnapshot::default())
+                .await;
+        };
+        let invalid = || JsonRpcError::invalid_params("Invalid Ticket reference");
+        let (repo, number) = zaino_protocol::parse_ticket_reference(&input).ok_or_else(invalid)?;
+        let dto = self
+            .get(&id)
+            .await
+            .map_err(|e| JsonRpcError::domain_error(e.to_string()))?;
+        let remote = self
+            .workspaces
+            .github_remote(&dto.workspace_id)
+            .map_err(|e| JsonRpcError::domain_error(e.to_string()))?
+            .ok_or_else(invalid)?;
+        let repo = repo.unwrap_or(&remote.repository);
+        zaino_protocol::parse_ticket_reference(&format!("{repo}#{number}")).ok_or_else(invalid)?;
+        let key = Key {
+            host: remote.host,
+            repo: repo.to_ascii_lowercase(),
+            number,
+        };
+        let binding = TicketBinding {
+            repo: repo.to_owned(),
+            number,
+            source: BindingSource::Pin,
+        };
+        let (reply, rx) = oneshot::channel();
+        let unavailable = || JsonRpcError::domain_error("Ticket validation unavailable");
+        {
+            let mut requests = self.ticket_requests.lock().await;
+            if !*self.github_enabled.borrow() {
+                return Err(unavailable());
+            }
+            requests.pins.push(PinRequest {
+                id,
+                key,
+                binding,
+                reply,
+            });
+        }
+        self.visibility_changed();
+        tokio::select! {
+        result=rx=>result.map_err(|_|unavailable())?,
+        ()=stop.cancelled()=>Err(unavailable())
+        }
+    }
+
+    pub(crate) async fn set_pin(
+        &self,
+        id: &str,
+        pinned: bool,
+        binding: Option<TicketBinding>,
+        github: TicketSnapshot,
+    ) -> PinResult {
+        let entry = self
+            .lookup(id)
+            .await
+            .map_err(|e| JsonRpcError::domain_error(e.to_string()))?;
+        let mut record = entry.record.lock().await;
+        if record.dto.archived || record.archiving {
+            return Err(JsonRpcError::domain_error("Session is archived"));
+        }
+        let mut progress = record.dto.progress.clone().unwrap_or_default();
+        if !pinned && !progress.pinned {
+            return Ok(record.dto.progress.clone());
+        }
+        let mut meta = record.metadata();
+        if !progress.pinned {
+            meta.observed = progress.binding.take();
+        }
+        progress.binding = if pinned {
+            binding
+        } else {
+            meta.observed.take()
+        };
+        progress.pinned = pinned;
+        progress.github = TicketSnapshot::default();
+        meta.dto.progress = Some(SessionProgress {
+            step: None,
+            ..progress.clone()
+        });
+        record
+            .store
+            .save_meta(&meta)
+            .map_err(|e| JsonRpcError::domain_error(e.to_string()))?;
+        record.observed = meta.observed;
+        progress.github = github;
+        record.dto.progress = Some(progress.clone());
+        record_and_emit(
+            &mut record,
+            &self.notifications,
+            SessionEventKind::ProgressChanged {
+                progress: progress.clone(),
+            },
+        );
+        self.visibility_changed();
+        Ok(Some(progress))
+    }
+
     pub(crate) async fn manual_refresh(
         &self,
         id: &str,
@@ -214,6 +331,7 @@ impl SessionManager {
             let active = *enabled.borrow_and_update();
             if !active {
                 let mut requests = self.ticket_requests.lock().await;
+                requests.pins.clear();
                 requests.manual.clear();
                 requests.writes.clear();
             }
@@ -240,7 +358,7 @@ impl SessionManager {
         let mut cache: HashMap<Key, Entry> = HashMap::new();
         let mut waiters = Vec::new();
         loop {
-            let (shown, writes, manual) = {
+            let (shown, writes, manual, pins) = {
                 let mut requests = self.ticket_requests.lock().await;
                 requests.clients.retain(|c| c.has_changed().is_ok());
                 let mut shown = HashSet::new();
@@ -252,8 +370,57 @@ impl SessionManager {
                     shown,
                     std::mem::take(&mut requests.writes),
                     std::mem::take(&mut requests.manual),
+                    std::mem::take(&mut requests.pins),
                 )
             };
+            for mut pin in pins {
+                if pin.reply.is_closed() {
+                    continue;
+                }
+                let mut fresh = Entry::default();
+                let limits = reader.as_ref().and_then(|r| r.limits.get(&pin.key.host));
+                if limits.is_some_and(|l| l.retry_ms > now_epoch_ms()) {
+                    let _sent = pin
+                        .reply
+                        .send(Err(JsonRpcError::domain_error("GitHub rate limited")));
+                    continue;
+                }
+                tokio::select! {
+                ()=pin.reply.closed()=>continue,
+                ()=fresh.refresh(reader.as_mut(), &pin.key)=>{}
+                }
+                if pin.reply.is_closed() || shutdown.is_cancelled() {
+                    continue;
+                }
+                let result = match fresh.error {
+                    Some(TicketError::NotFound) => Err(JsonRpcError::new(
+                        zaino_protocol::UNKNOWN_TICKET,
+                        "Unknown Ticket",
+                    )),
+                    Some(_) => Err(JsonRpcError::domain_error("Ticket validation failed")),
+                    None => {
+                        let snapshot = fresh.snapshot(&cache).unwrap_or_default();
+                        let result = self
+                            .set_pin(&pin.id, true, Some(pin.binding), snapshot)
+                            .await;
+                        if result.is_ok() {
+                            if let Some(old) = cache.remove(&pin.key) {
+                                fresh.bound = old.bound;
+                            }
+                            fresh.bound.insert(pin.id);
+                            if let Some(parent) = fresh.parent() {
+                                cache
+                                    .entry(parent.clone())
+                                    .or_default()
+                                    .schedule(Trigger::BindingOrManual);
+                            }
+                            cache.insert(pin.key, fresh);
+                        }
+                        result
+                    }
+                };
+                let _sent = pin.reply.send(result);
+            }
             let entries: Vec<_> = self.sessions.read().await.values().cloned().collect();
             let mut bindings: HashMap<Key, Vec<(String, Arc<SessionEntry>)>> = HashMap::new();
             for entry in entries {

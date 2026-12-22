@@ -10,10 +10,11 @@ mod lineup;
 mod methods;
 mod progress;
 pub use progress::{
-    BindingSource, METHOD_SESSION_PROGRESS_REFRESH, METHOD_SESSION_PROGRESS_SHOWN, ParentSpec,
+    BindingSource, METHOD_SESSION_PROGRESS_PIN, METHOD_SESSION_PROGRESS_REFRESH,
+    METHOD_SESSION_PROGRESS_SHOWN, METHOD_SESSION_PROGRESS_UNPIN, ParentSpec, PinProgressParams,
     RefreshProgressResult, SessionProgress, SessionStep, ShownSessionsParams, SpecCounts,
     StepEntry, StepStatus, TicketBinding, TicketData, TicketError, TicketSnapshot, TicketState,
-    main_plan_entries,
+    UNKNOWN_TICKET, main_plan_entries, parse_ticket_reference,
 };
 mod rtk;
 mod text;

@@ -243,3 +243,31 @@ pub(super) fn shown(
     state.sessions.visibility_changed();
     Ok(serde_json::json!({}))
 }
+
+pub(super) async fn pin(
+    state: &ServerState,
+    params: Option<Value>,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<Value, JsonRpcError> {
+    let progress = state
+        .sessions
+        .pin(parse_required_params(params)?, stop)
+        .await?;
+    to_json(&zaino_protocol::RefreshProgressResult { progress })
+}
+pub(super) async fn unpin(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let params: SessionGetParams = parse_required_params(params)?;
+    let progress = state
+        .sessions
+        .set_pin(
+            &params.session_id,
+            false,
+            None,
+            zaino_protocol::TicketSnapshot::default(),
+        )
+        .await?;
+    to_json(&zaino_protocol::RefreshProgressResult { progress })
+}

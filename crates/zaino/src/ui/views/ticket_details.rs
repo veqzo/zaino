@@ -13,7 +13,7 @@ use crate::theme::{colors, layout};
 pub(crate) const TICKET_DETAILS_WIDTH: f32 = 320.0;
 
 /// Estimated height used to place the popover above the composer pill.
-pub(crate) const TICKET_DETAILS_HEIGHT_ESTIMATE: f32 = 300.0;
+pub(crate) const TICKET_DETAILS_HEIGHT_ESTIMATE: f32 = 336.0;
 
 /// Where the Ticket details popover was opened from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +74,8 @@ pub(crate) fn render_ticket_details<V: 'static>(
     view: &TicketDetailsView,
     cx: &mut Context<V>,
     on_refresh: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    pinned: bool,
+    on_pin: impl Fn(&mut V, bool, &mut Window, &mut Context<V>) + 'static,
 ) -> Stateful<Div> {
     let mut card = div()
         .id("ticket-details")
@@ -212,7 +214,36 @@ pub(crate) fn render_ticket_details<V: 'static>(
                 .child("Open on GitHub"),
         );
     }
-    card.child(actions)
+    let mut pins = div().flex().gap(px(8.0));
+    let on_pin = std::rc::Rc::new(on_pin);
+    for (remove, id, label) in [
+        (false, "ticket-details-change", "Change Ticket…"),
+        (true, "ticket-details-unpin", "Remove pin"),
+    ] {
+        if remove && !pinned {
+            continue;
+        }
+        let callback = on_pin.clone();
+        pins = pins.child(
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(layout::BUTTON_RADIUS))
+                .border_1()
+                .border_color(colors::BORDER.to_hsla())
+                .text_size(px(12.0))
+                .text_color(colors::TEXT_2.to_hsla())
+                .cursor_pointer()
+                .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| callback(this, remove, window, cx)),
+                )
+                .child(label),
+        );
+    }
+    card.child(actions).child(pins)
 }
 
 fn details_row(label: &'static str, value: String, selector: &'static str) -> Div {

@@ -130,6 +130,7 @@ pub struct MockDaemonClient {
     progress_shown_calls: Mutex<Vec<Vec<String>>>,
     lineups: Mutex<LineupListResult>,
     lineup_refusal: Mutex<Option<String>>,
+    pub(crate) unknown_ticket: AtomicBool,
     fail_usage: AtomicBool,
     rtk: Mutex<zaino_protocol::RtkStatus>,
     usage: Mutex<UsageGetResult>,
@@ -277,6 +278,7 @@ impl MockDaemonClient {
             progress_shown_calls: Mutex::new(Vec::new()),
             lineups: Mutex::new(LineupListResult::default()),
             lineup_refusal: Mutex::new(None),
+            unknown_ticket: AtomicBool::new(false),
             fail_usage: AtomicBool::new(false),
             rtk: Mutex::new(zaino_protocol::RtkStatus {
                 other_tool: false,
@@ -1759,6 +1761,53 @@ impl DaemonClient for MockDaemonClient {
         })
     }
 
+    /// Set the manual Ticket binding.
+    fn session_progress_pin(
+        &self,
+        params: zaino_protocol::PinProgressParams,
+    ) -> ClientFuture<'_, RefreshProgressResult> {
+        Box::pin(async move {
+            if params.ticket.is_some() && self.unknown_ticket.load(Ordering::SeqCst) {
+                return Err(DaemonClientError::Rpc {
+                    code: zaino_protocol::UNKNOWN_TICKET,
+                    message: "Unknown Ticket".into(),
+                    data: None,
+                });
+            }
+            let binding = params
+                .ticket
+                .as_deref()
+                .and_then(zaino_protocol::parse_ticket_reference)
+                .map(|(repo, number)| zaino_protocol::TicketBinding {
+                    repo: repo.unwrap_or("octo/project").into(),
+                    number,
+                    source: zaino_protocol::BindingSource::Pin,
+                });
+            let progress = zaino_protocol::SessionProgress {
+                binding,
+                pinned: true,
+                ..Default::default()
+            };
+            self.set_session_progress(&params.session_id, Some(progress.clone()));
+            Ok(RefreshProgressResult {
+                progress: Some(progress),
+            })
+        })
+    }
+    /// Remove the manual Ticket binding.
+    fn session_progress_unpin(
+        &self,
+        params: SessionGetParams,
+    ) -> ClientFuture<'_, RefreshProgressResult> {
+        Box::pin(async move {
+            let progress = zaino_protocol::SessionProgress::default();
+
+            self.set_session_progress(&params.session_id, Some(progress.clone()));
+            Ok(RefreshProgressResult {
+                progress: Some(progress),
+            })
+        })
+    }
     fn session_progress_refresh(
         &self,
         params: SessionGetParams,

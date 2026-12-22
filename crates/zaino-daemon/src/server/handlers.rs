@@ -183,6 +183,10 @@ pub(crate) async fn dispatch_request(
         METHOD_SESSION_SET_MODE => handle_session_set_mode(state, req.params).await,
         METHOD_SESSION_PERMISSION => handle_session_permission(state, req.params).await,
         METHOD_SESSION_ARCHIVE => handle_session_archive(state, req.params).await,
+        zaino_protocol::METHOD_SESSION_PROGRESS_PIN => {
+            session::pin(state, req.params, cancellation).await
+        }
+        zaino_protocol::METHOD_SESSION_PROGRESS_UNPIN => session::unpin(state, req.params).await,
         zaino_protocol::METHOD_SESSION_PROGRESS_REFRESH => {
             session::refresh(state, req.params, cancellation).await
         }

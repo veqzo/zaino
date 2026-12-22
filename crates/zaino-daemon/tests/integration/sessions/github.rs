@@ -722,3 +722,74 @@ async fn subscription_refreshes_after_sixty_seconds() -> anyhow::Result<()> {
     f.finish().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn pin_validates_once_and_preserves_observations() -> anyhow::Result<()> {
+    let mut f = Fixture::new(
+        Some(&token()),
+        vec![
+            (200, spec()),
+            (404, json!({})),
+            (200, spec()),
+            (200, spec()),
+            (200, spec()),
+        ],
+    )
+    .await?;
+    let id = f.bind().await?;
+    let original = f.progress(&id, "ticket").await?;
+    let pin = "session.progress.pin";
+    let bad = send_rpc(
+        &mut f.ws,
+        5,
+        pin,
+        Some(json!({"session_id":id,"ticket":"#999"})),
+    )
+    .await?;
+    assert_eq!(
+        bad["error"]["code"],
+        zaino_protocol::UNKNOWN_TICKET,
+        "{bad}"
+    );
+    assert_eq!(f.progress(&id, "ticket").await?, original);
+    let ok = send_rpc(
+        &mut f.ws,
+        6,
+        pin,
+        Some(json!({"session_id":id,"ticket":"a/b#77"})),
+    )
+    .await?;
+    assert_eq!(
+        ok["result"]["progress"]["binding"],
+        json!({"repo":"a/b","number":77,"source":"pin"}),
+        "{ok}"
+    );
+    drop(f.ws);
+    f.daemon.handle.shutdown().await;
+    f.daemon = SessionTestHarness::start_with_github(f.daemon.tmp, false, Some(f.api)).await?;
+    f.ws = f.daemon.connect().await?;
+    initialize_v3(&mut f.ws, 1).await?;
+    let restored = f.progress(&id, "ticket").await?;
+    assert_eq!(restored["pinned"], true);
+    assert_eq!(restored["binding"]["number"], 77);
+    let none = send_rpc(
+        &mut f.ws,
+        7,
+        pin,
+        Some(json!({"session_id":id,"ticket":null})),
+    )
+    .await?;
+    assert_eq!(none["result"]["progress"]["pinned"], true);
+    assert!(none["result"]["progress"]["binding"].is_null());
+    let back = send_rpc(
+        &mut f.ws,
+        8,
+        "session.progress.unpin",
+        Some(json!({"session_id":id})),
+    )
+    .await?;
+    assert_eq!(back["result"]["progress"]["binding"], original["binding"]);
+    f.progress(&id, "ticket").await?;
+    assert_eq!(f.finish().await?.len(), 5);
+    Ok(())
+}

@@ -220,6 +220,33 @@ pub(crate) async fn start_server_with_read_timeout(
     config: ServeConfig,
     read_timeout: Duration,
 ) -> Result<ServeHandle, ServerError> {
+    start_with_github(
+        config,
+        read_timeout,
+        Some(crate::session::github::ReaderConfig::default()),
+    )
+    .await
+}
+
+/// Runs Session tests with a private gh search path and a loopback API.
+#[cfg(feature = "test-support")]
+pub async fn start_server_for_github_test(
+    config: ServeConfig,
+    bin: PathBuf,
+    api: Option<SocketAddr>,
+) -> Result<ServeHandle, ServerError> {
+    let reader = api.map(|addr| crate::session::github::ReaderConfig {
+        api: Some(addr),
+        bin: Some(bin),
+    });
+    start_with_github(config, READ_TIMEOUT, reader).await
+}
+
+async fn start_with_github(
+    config: ServeConfig,
+    read_timeout: Duration,
+    reader: Option<crate::session::github::ReaderConfig>,
+) -> Result<ServeHandle, ServerError> {
     let container_paths = container_paths()?.map(Arc::new);
     let listener = TcpListener::bind(config.bind_addr)
         .await
@@ -292,6 +319,11 @@ pub(crate) async fn start_server_with_read_timeout(
     #[cfg(test)]
     let agent_task = agent_server.abort_handle();
     let task = tokio::spawn(async move {
+        let github = reader.map(|config| {
+            let sessions = Arc::clone(&sessions);
+            let stop = shutdown.clone();
+            tokio::spawn(async move { sessions.read_tickets(config, stop).await })
+        });
         let delivery = tokio::spawn(sessions.clone().forward_results());
         let mut conn_tasks = tokio::task::JoinSet::new();
         loop {
@@ -351,6 +383,9 @@ pub(crate) async fn start_server_with_read_timeout(
             .inspect_err(|err| tracing::error!(task = %err.id(), "MCP server task failed"));
         delivery.abort();
         drop(delivery.await);
+        if let Some(worker) = github {
+            worker.await.map_err(ServerError::Task)?;
+        }
         sessions.shutdown_all().await;
         while usage_tasks.join_next().await.is_some() {}
         if let Err(err) = watcher_task.await {

@@ -1322,6 +1322,26 @@ async fn composer_replaces_harness_commands_on_update_and_clears_on_session_chan
 }
 
 #[gpui::test]
+async fn composer_dismisses_completions_without_losing_input(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.click("session-composer");
+    fixture.view.simulate_input("/");
+    fixture.wait("completion-/clear");
+    fixture.view.simulate_keystrokes("escape");
+    assert!(fixture.view.debug_bounds("completion-/clear").is_none());
+    fixture.view.simulate_input("c");
+    fixture.wait("completion-/clear");
+    fixture
+        .view
+        .simulate_click(gpui::point(px(4.), px(4.)), gpui::Modifiers::default());
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds("completion-/clear").is_none());
+    fixture.view.simulate_input("l");
+    fixture.wait("completion-/clear");
+}
+
+#[gpui::test]
 async fn composer_prefixes_zaino_commands_on_collision_and_shows_source_labels(
     app: &mut TestAppContext,
 ) {

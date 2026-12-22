@@ -141,9 +141,17 @@ impl ZainoShell {
         let change_id = id.clone();
         let submit_shell = cx.weak_entity();
         let submit_id = id.clone();
+        let dismiss_id = id.clone();
         let field = composer_field(
             div()
                 .id("session-composer")
+                .on_key_down(
+                    cx.listener(move |shell, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            shell.dismiss_completion(&dismiss_id, window, cx);
+                        }
+                    }),
+                )
                 .debug_selector(|| "session-composer".into())
                 .track_focus(focus)
                 .w_full()
@@ -416,6 +424,18 @@ impl ZainoShell {
         .detach();
     }
 
+    fn dismiss_completion(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = self.workspace_shell.sessions.drafts.get_mut(id)
+            && !draft.suggestions.is_empty()
+        {
+            draft.stop_completion();
+            if let Some(focus) = &draft.focus {
+                window.focus(focus, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
     fn completion_menu(
         &self,
         session: &SessionDto,
@@ -429,8 +449,12 @@ impl ZainoShell {
         if is_path_menu && self.client.is_none() {
             return None;
         }
+        let dismiss_id = session.id.clone();
         let mut menu = div()
             .id("path-menu")
+            .on_mouse_down_out(cx.listener(move |shell, _, window, cx| {
+                shell.dismiss_completion(&dismiss_id, window, cx)
+            }))
             .overflow_y_scroll()
             .max_h(px(180.))
             .p(crate::theme::unit(5.));

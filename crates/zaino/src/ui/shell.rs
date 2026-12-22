@@ -822,7 +822,7 @@ impl ZainoShell {
                 if self.usage.pins_open {
                     self.close_pins(window, cx);
                 } else if self.sync.is_popover_open() {
-                    self.sync.close_conflict_popover();
+                    self.dismiss_conflict(window, cx);
                 } else {
                     window.blur(cx);
                 }
@@ -935,10 +935,16 @@ impl ZainoShell {
                     .children(island),
             )
     }
+    fn dismiss_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync.close_conflict_popover();
+        window.focus(&self.sidebar_focus.sync_row, cx);
+        cx.notify();
+    }
     fn render_conflict_popover(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let files = self.sync.conflict_files().to_vec();
         let mut card = div()
             .id("sync-conflict-popover")
+            .debug_selector(|| "sync-conflict-popover".into())
             .absolute()
             .left(px(12.0))
             .bottom(px(48.0))
@@ -1031,9 +1037,8 @@ impl ZainoShell {
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                         .keyboard_control()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sync.close_conflict_popover();
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss_conflict(window, cx);
                         }))
                         .child("Close"),
                 ),
@@ -1301,9 +1306,8 @@ impl Render for ZainoShell {
                     .left(px(0.0))
                     .right(px(0.0))
                     .bottom(px(0.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sync.close_conflict_popover();
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dismiss_conflict(window, cx);
                     }))
                     .child(crate::ui::components::Popover("sync-entry", card)),
             )

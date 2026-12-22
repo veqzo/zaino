@@ -167,6 +167,37 @@ async fn new_session_shows_lineup_refusal_and_keeps_selection(app: &mut TestAppC
 }
 
 #[gpui::test]
+async fn sync_conflict_returns_focus_to_the_row(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.client.set_sync_status(zaino_protocol::SyncStatusResult {
+        initialized: true,
+        remote: Some("origin".into()),
+        branch: Some("main".into()),
+        dirty: true,
+        ahead: 0,
+        behind: 0,
+        state: "dirty".into(),
+    });
+    f.client.fail_sync_run_conflict(&["skills/oauth/SKILL.md"]);
+    f.wait_until("sync status", |f| f.client.sync_status_count() > 0);
+    f.click("nav-sync-row");
+    f.wait("sync-conflict-popover");
+    f.view.simulate_keystrokes("tab");
+    f.view.simulate_keystrokes("escape");
+    assert!(f.view.debug_bounds("sync-conflict-popover").is_none());
+    f.view.simulate_keystrokes("enter");
+    f.view.update(|w, cx| {
+        w.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            }),
+            cx,
+        );
+    });
+    f.wait("sync-conflict-popover");
+}
+
+#[gpui::test]
 async fn effective_popovers_dismiss_outside_the_view(app: &mut TestAppContext) {
     let mut f = Fixture::new(app).await.unwrap();
     f.client

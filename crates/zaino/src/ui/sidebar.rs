@@ -281,6 +281,7 @@ fn render_sync_row(
 
     let mut row = div()
         .id("nav-sync-row")
+        .debug_selector(|| "nav-sync-row".into())
         .track_focus(focus_handle)
         .h(px(layout::FOOTER_ROW_HEIGHT))
         .px(px(10.0))

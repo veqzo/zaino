@@ -910,6 +910,7 @@ impl ZainoShell {
                 NavRoute::SkillPackages => skill_packages::render_skill_packages_page(
                     &self.skill_packages,
                     &self.fonts,
+                    window,
                     cx,
                 ),
             },

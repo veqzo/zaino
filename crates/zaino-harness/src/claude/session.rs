@@ -43,7 +43,10 @@ fn plan_session(
         &mut |command| {
             let entry = match command.kind {
                 CommandKind::GuardedSetting => {
-                    format!("{} (`{}`)", command.store_path, command.name)
+                    // A quoted TOML key can hold line breaks and backticks. Keep it on one
+                    // line inside its own backticks.
+                    let name = command.name.escape_debug().to_string();
+                    format!("{} (`{}`)", command.store_path, name.replace('`', "\\`"))
                 }
                 CommandKind::McpServer | CommandKind::Hook { .. } => command.store_path.to_owned(),
             };

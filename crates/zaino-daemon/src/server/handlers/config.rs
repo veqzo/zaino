@@ -1466,7 +1466,7 @@ pub(super) async fn handle_config_approve(
     let parsed: ConfigApproveParams = parse_params(params)?;
     let paths = state.paths.clone();
     let result = run_blocking(move || {
-        crate::generate::approval::approve(&paths, &parsed.ids, false)
+        crate::generate::approval::approve(&paths, &parsed.ids)
             .map_err(|error| JsonRpcError::domain_error(error.to_string()))
     })
     .await?;

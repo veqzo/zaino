@@ -89,7 +89,7 @@ fn capture_client_views() -> anyhow::Result<()> {
         Ok(())
     };
     shot("01-session", &|s, _, cx| {
-        s.change_workspace_tabs(cx, |m| m.open_session(&session, false))
+        s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
     shot("03-panel", &|s, _, cx| s.toggle_panel(cx))?;
     shot("14-diff-modified", &|s, _, cx| {
@@ -98,28 +98,28 @@ fn capture_client_views() -> anyhow::Result<()> {
                 session: session.clone(),
                 path: demo::FILE.into(),
             })
-        })
+        });
     })?;
     shot("06-new-session", &|s, _, cx| s.open_new_session_tab(cx))?;
     shot("07-lineups", &|s, w, cx| {
-        s.activate_sidebar(SidebarItem::Lineups, w, cx)
+        s.activate_sidebar(SidebarItem::Lineups, w, cx);
     })?;
     shot("08-agent-config", &|s, _, cx| {
-        s.open_store_file("skills/auth-oauth-pkce/SKILL.md", cx)
+        s.open_store_file("skills/auth-oauth-pkce/SKILL.md", cx);
     })?;
     shot("effective", &|s, _, cx| {
-        s.set_agent_config_mode(AgentConfigMode::Effective, cx)
+        s.set_agent_config_mode(AgentConfigMode::Effective, cx);
     })?;
     shot("10-settings", &|s, w, cx| {
-        s.activate_sidebar(SidebarItem::Settings, w, cx)
+        s.activate_sidebar(SidebarItem::Settings, w, cx);
     })?;
     shot("skill-packages", &|s, w, cx| {
-        s.activate_sidebar(SidebarItem::SkillPackages, w, cx)
+        s.activate_sidebar(SidebarItem::SkillPackages, w, cx);
     })?;
     shot("09-search", &|s, w, cx| s.toggle_palette(w, cx))?;
     shot("add-package", &|s, w, cx| {
         s.toggle_palette(w, cx);
-        s.packages_open_dialog(w, cx)
+        s.packages_open_dialog(w, cx);
     })?;
     Ok(())
 }

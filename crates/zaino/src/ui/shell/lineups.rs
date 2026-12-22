@@ -269,7 +269,12 @@ impl ZainoShell {
             })
         }) {
             let highlight = lineups.highlight.get_or_insert_with(|| {
-                Tween::settled(SWITCH_PADDING + target, HIGHLIGHT_DURATION, reduce_motion)
+                Tween::settled_at(
+                    SWITCH_PADDING + target,
+                    HIGHLIGHT_DURATION,
+                    reduce_motion,
+                    motion_now,
+                )
             });
             highlight.set_reduce_motion(reduce_motion);
             highlight.retarget_at(SWITCH_PADDING + target, motion_now);

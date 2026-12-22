@@ -62,7 +62,13 @@ impl ZainoShell {
     ) {
         let mut rows = vec![("Local".into(), cx.weak_entity())];
         let mut pages = vec![self.settings_page.clone()];
+        let daemon_count = remotes.len() + 1;
+        self.daemon_count = daemon_count;
         for (label, peer) in remotes {
+            peer.update(cx, |peer, _| {
+                peer.daemon_count = daemon_count;
+                peer.daemon_label = Some(label.clone());
+            });
             rows.push((label, peer.downgrade()));
             pages.push(peer.read(cx).settings_page.clone());
             self.remotes.push(peer);

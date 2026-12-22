@@ -15,7 +15,11 @@ pub struct Tween {
 impl Tween {
     /// Creates a settled tween at `initial` with the given transition duration.
     pub fn settled(initial: f32, dur: Duration, reduce_motion: bool) -> Self {
-        let now = Instant::now();
+        Self::settled_at(initial, dur, reduce_motion, Instant::now())
+    }
+
+    /// Creates a settled tween on the supplied clock.
+    pub fn settled_at(initial: f32, dur: Duration, reduce_motion: bool, now: Instant) -> Self {
         Self {
             from: initial,
             to: initial,
@@ -49,6 +53,9 @@ impl Tween {
     /// Turning it on jumps this tween to its target and stops it from requesting frames.
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         self.reduce_motion = reduce_motion;
+        if reduce_motion {
+            self.from = self.to;
+        }
     }
 
     /// Returns `true` when `target` is already this tween's target.
@@ -124,6 +131,14 @@ mod tests {
     }
 
     #[test]
+    fn settled_tween_on_a_supplied_clock_is_inactive_immediately() {
+        let t0 = Instant::now();
+        let tween = Tween::settled_at(4.0, Duration::from_millis(220), false, t0);
+        assert!(!tween.active_at(t0));
+        assert!((tween.value_at(t0) - 4.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
     fn reduce_motion_jumps_to_target_and_never_activates() {
         let t0 = Instant::now();
         let dur = Duration::from_millis(220);
@@ -143,6 +158,19 @@ mod tests {
 
         assert!(tween.active_at(t0));
         tween.set_reduce_motion(true);
+
+        assert!(!tween.active_at(t0));
+        assert!((tween.value_at(t0) - 272.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn disabling_reduce_motion_after_the_jump_stays_settled() {
+        let t0 = Instant::now();
+        let dur = Duration::from_millis(220);
+        let mut tween = Tween::settled(0.0, dur, false);
+        tween.retarget_at(272.0, t0);
+        tween.set_reduce_motion(true);
+        tween.set_reduce_motion(false);
 
         assert!(!tween.active_at(t0));
         assert!((tween.value_at(t0) - 272.0).abs() < 1e-4);

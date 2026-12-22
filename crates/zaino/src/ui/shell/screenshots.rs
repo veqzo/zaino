@@ -1,10 +1,14 @@
 #[path = "../../../tests/fixtures/screenshot_demo.rs"]
 mod demo;
-use super::{AgentConfigMode, SidebarItem, ZainoShell};
+use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell};
 use crate::{
     assets::{BundledFonts, ZainoAssets, register_bundled_fonts},
     daemon_client::{DaemonClient, MockDaemonClient},
-    model::{NavRoute, workspaces::Tab},
+    model::{
+        packages::{ConflictState, UpdateState},
+        workspaces::{DaemonId, Tab},
+    },
+    ui::views::skill_packages::DialogField,
 };
 use anyhow::Context as _;
 use gpui::{AppContext as _, HeadlessAppContext, px, size};
@@ -59,8 +63,45 @@ fn capture_client_views() -> anyhow::Result<()> {
     );
     app.allow_parking();
     let fonts = register_bundled_fonts(app.text_system(), BundledFonts::embedded())?;
+    let remote_client = Arc::new(MockDaemonClient::new());
+    let remote_workspace = runtime.block_on(remote_client.workspace_add(
+        zaino_protocol::WorkspaceAddParams {
+            path: "/demo/vps".into(),
+            confirmed_common_dir: None,
+        },
+    ))?;
+    let remote_session = runtime.block_on(remote_client.session_create(
+        zaino_protocol::SessionCreateParams {
+            workspace_id: remote_workspace.workspace.id.clone(),
+            title: Some("Deploy the vps daemon".into()),
+            harness: zaino_protocol::HarnessKind::DEFAULT.as_str().to_owned(),
+            role: None,
+            model: None,
+        },
+    ))?;
+    remote_client.set_session_state(
+        &remote_session.session.id,
+        zaino_protocol::SessionStateKind::Running,
+    );
+    let remote_session_id = remote_session.session.id.clone();
+    let remote_init = runtime.block_on(remote_client.initialize())?;
+    let remote_fonts = fonts.clone();
     let window = app.open_window(size(px(1280.), px(800.)), |_, cx| {
-        cx.new(|cx| ZainoShell::new_with_client(runtime.clone(), fonts, client, init, cx))
+        cx.new(|cx| {
+            let mut shell =
+                ZainoShell::new_with_client(runtime.clone(), fonts.clone(), client, init, cx);
+            let peer = cx.new(|cx| {
+                let page =
+                    cx.new(|cx| crate::ui::views::SettingsPage::new(runtime.clone(), None, cx));
+                let mut peer = ZainoShell::build(runtime.clone(), remote_fonts, page, cx);
+                peer.daemon = DaemonId(Some("vps".into()));
+                peer.state.navigate(NavRoute::Workspace);
+                peer.attach_daemon(remote_client, remote_init, None, cx);
+                peer
+            });
+            shell.set_remotes(vec![("vps".into(), peer)], cx);
+            shell
+        })
     })?;
     app.simulate_window_scale_factor_change(window.into(), 1.);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -111,9 +152,30 @@ fn capture_client_views() -> anyhow::Result<()> {
         Ok(())
     };
     shot("01-session", &|s, _, cx| {
+        s.ui_toast = None;
+        s.usage.clear_suggestion_for_screenshot();
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
-    shot("usage-pins", &|s, _, _| s.usage.pins_open = true)?;
+    shot("02-model-menu", &|s, _, cx| {
+        s.screenshot_open_selection_menu(true, cx);
+    })?;
+    shot("260-mode-menu", &|s, _, cx| {
+        s.screenshot_open_selection_menu(false, cx);
+    })?;
+    shot("260-role-effective", &|s, _, cx| {
+        s.screenshot_close_selection_menu(cx);
+        s.screenshot_open_role_panel(cx);
+    })?;
+    shot("sidebar-collapsed", &|s, _, _| {
+        if let Some(workspace) = s.workspace_shell.model.workspaces().first() {
+            s.workspace_shell.collapsed.insert(workspace.id.clone());
+        }
+    })?;
+    shot("usage-pins", &|s, _, cx| {
+        s.screenshot_close_panel(cx);
+        s.workspace_shell.collapsed.clear();
+        s.usage.pins_open = true;
+    })?;
     shot("20-session-context-menu", &|s, w, cx| {
         s.usage.pins_open = false;
         s.open_context_menu(&session, Some(gpui::point(px(160.), px(190.))), w, cx);
@@ -281,10 +343,55 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("skill-packages", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::SkillPackages, w, cx);
     })?;
+    shot("skill-packages-update", &|s, _, _| {
+        if let Some(card) = s.skill_packages.packages.first_mut() {
+            card.update = UpdateState::UpdateAvailable {
+                commit: "cafebabe1234567890abcdef1234567890abcdef".into(),
+            };
+        }
+    })?;
+    shot("skill-packages-conflict", &|s, _, _| {
+        if let Some(card) = s.skill_packages.packages.first_mut() {
+            card.conflict = Some(ConflictState {
+                files: vec![
+                    "skills/auth-oauth-pkce/SKILL.md".into(),
+                    "skills/release-notes/SKILL.md".into(),
+                ],
+                markers_written: false,
+            });
+        }
+    })?;
+    shot("skill-packages-empty", &|s, _, _| {
+        s.skill_packages.packages.clear();
+    })?;
     shot("09-search", &|s, w, cx| s.toggle_palette(w, cx))?;
     shot("add-package", &|s, w, cx| {
+        s.activate_sidebar(SidebarItem::SkillPackages, w, cx);
         s.toggle_palette(w, cx);
         s.packages_open_dialog(w, cx);
+    })?;
+    shot("add-package-discovered", &|s, _, cx| {
+        s.packages_set_text(
+            DialogField::Repo,
+            "https://github.com/acme/plugins.git".to_owned(),
+            cx,
+        );
+        s.packages_discover(cx);
+    })?;
+    shot("add-package-selected", &|s, _, cx| {
+        s.packages_toggle_skill("code-review", cx);
+    })?;
+    let error_client = sync_client.clone();
+    shot("add-package-error", &|s, w, cx| {
+        s.packages_close_dialog(cx);
+        s.packages_open_dialog(w, cx);
+        s.packages_set_text(
+            DialogField::Repo,
+            "https://example.invalid/missing.git".to_owned(),
+            cx,
+        );
+        error_client.set_discover_result(Err("repository not reachable".to_owned()));
+        s.packages_discover(cx);
     })?;
     shot("259-session-tool-open", &|s, _, cx| {
         s.packages_close_dialog(cx);
@@ -299,6 +406,33 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     shot("04-subagents", &|s, _, cx| {
         s.screenshot_expand_deck(&subagents, cx);
+    })?;
+    shot("05-island-collapsed", &|s, _, cx| {
+        s.screenshot_close_panel(cx);
+        s.change_workspace_tabs(cx, |m| m.open_session(&subagents, false));
+    })?;
+    shot("05-island", &|s, _, _| {
+        s.screenshot_expand_island();
+    })?;
+    shot("260-diff-island", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| {
+            m.open_session(&session, false);
+            m.open(Tab::Diff {
+                session: session.clone(),
+                path: demo::FILE.into(),
+            })
+        });
+    })?;
+    shot("sidebar-remote", &|s, _, cx| {
+        if let Some(peer) = s.remotes.first().cloned() {
+            peer.update(cx, |peer, cx| {
+                peer.change_workspace_tabs(cx, |model| {
+                    model.open_session(&remote_session_id, false)
+                });
+                peer.state.navigate(NavRoute::Workspace);
+            });
+            s.selected_remote = Some(peer);
+        }
     })?;
     Ok(())
 }

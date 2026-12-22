@@ -111,6 +111,10 @@ impl Sessions {
             .map(|(id, _)| id.clone())
             .collect()
     }
+
+    pub(in crate::ui::shell) fn draft_focus(&self, id: &str) -> Option<gpui::FocusHandle> {
+        self.drafts.get(id).and_then(|draft| draft.focus.clone())
+    }
 }
 
 pub(super) fn harness_display_name(harness: &str) -> &str {
@@ -193,6 +197,7 @@ impl ZainoShell {
                         sessions.timelines.remove(&id);
                         sessions.drafts.remove(&id);
                         shell.sidebar_rows.remove(&id);
+                        shell.sidebar_pulses.remove(&id);
                         shell.workspace_shell.model.remove_archived_session(&id);
                         shell.save_workspace_tabs();
                         shell.watch_selected_session(cx);

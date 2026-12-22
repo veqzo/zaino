@@ -1,11 +1,13 @@
 use crate::daemon_client::{DaemonClient, MockDaemonClient};
 use zaino_protocol::{
-    ConfigCategoryKind, ConfigListResult, DiffFile, DiffStatus, EffectiveComputeResult,
-    EffectiveConfigRowDto, FileDiff, HarnessKind, ItemSourceDto, LineupAssignmentDto, LineupDto,
-    LineupListResult, LoadTimingKind, PackageListItemDto, PackagesListResult, PermissionOptionDto,
-    SessionCreateParams, SessionEventEnvelope, SessionEventKind, SessionStateKind,
-    StoreEntrySummary, TokenEstimateDto, UpstreamStatusDto, UsageGetResult, UsageSnapshot,
-    UsageStatus, UsageWindowDto, WorkspaceAddParams,
+    ConfigCategoryKind, ConfigListResult, DiffFile, DiffStatus, DiscoveredSkillDto,
+    EffectiveComputeResult, EffectiveConfigRowDto, FileDiff, HarnessKind, ItemSourceDto,
+    LineupAssignmentDto, LineupDto, LineupListResult, LoadTimingKind, PackageListItemDto,
+    PackageSkillPatchDto, PackagesDiscoverResult, PackagesListResult, PermissionOptionDto,
+    SessionCreateParams, SessionEventEnvelope, SessionEventKind, SessionSelection,
+    SessionSelectionOption, SessionStateKind, StoreEntrySummary, TokenEstimateDto,
+    UpstreamStatusDto, UsageGetResult, UsageSnapshot, UsageStatus, UsageWindowDto,
+    WorkspaceAddParams,
 };
 
 pub(super) const FILE: &str = "crates/zaino-ui/src/tab_bar.rs";
@@ -46,7 +48,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
                     workspace_id: workspace.id.clone(),
                     title: Some(title.into()),
                     harness: harness.as_str().into(),
-                    role: None,
+                    role: Some("implementer".into()),
                     model: None,
                 })
                 .await?
@@ -141,6 +143,12 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
             event,
         });
     }
+    client.record_session_event(SessionEventEnvelope {
+        session_id: id.clone(),
+        seq: 7,
+        timestamp_ms: 0,
+        event: model_mode_event(),
+    });
     for (seq, event) in (1..).zip([
         SessionEventKind::PromptSubmitted {
             text: "Prevent duplicate OAuth refreshes when the token expires.".into(),
@@ -181,6 +189,12 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
             event,
         });
     }
+    client.record_session_event(SessionEventEnvelope {
+        session_id: subagents.clone(),
+        seq: 5,
+        timestamp_ms: 0,
+        event: model_mode_event(),
+    });
     client.set_diff(FileDiff {
         file: DiffFile {
             path: FILE.into(),
@@ -314,15 +328,36 @@ fn config(client: &MockDaemonClient, session: &str) {
     client.set_packages(PackagesListResult {
         packages: vec![PackageListItemDto {
             name: "developer-tools".into(),
-            repo: "/demo/developer-tools".into(),
+            repo: "https://github.com/acme/developer-tools.git".into(),
             git_ref: None,
             commit: "1234567890".repeat(4),
             license: Some("MIT".into()),
             skills: vec!["auth-oauth-pkce".into()],
-            patches: vec![],
+            patches: vec![PackageSkillPatchDto {
+                skill: "auth-oauth-pkce".into(),
+                added: 2,
+                removed: 1,
+                patch_path: Some("packages/developer-tools/patches/auth-oauth-pkce.patch".into()),
+            }],
             upstream: UpstreamStatusDto::UpToDate,
         }],
     });
+    client.set_discover_result(Ok(PackagesDiscoverResult {
+        repo: "https://github.com/acme/plugins.git".into(),
+        commit: "abcdef1234567890abcdef1234567890abcdef12".into(),
+        skills: vec![
+            DiscoveredSkillDto {
+                name: "code-review".into(),
+                rel_path: "skills/code-review".into(),
+                license: Some("MIT".into()),
+            },
+            DiscoveredSkillDto {
+                name: "release-notes".into(),
+                rel_path: "skills/release-notes".into(),
+                license: Some("Apache-2.0".into()),
+            },
+        ],
+    }));
 }
 
 fn lineups(client: &MockDaemonClient) {
@@ -432,6 +467,27 @@ fn lineups(client: &MockDaemonClient) {
         ]
         .into(),
     });
+}
+
+fn model_mode_event() -> SessionEventKind {
+    let selection = |current: &str, options: &[&str]| SessionSelection {
+        current_id: current.into(),
+        available: options
+            .iter()
+            .map(|name| SessionSelectionOption {
+                id: (*name).into(),
+                name: (*name).into(),
+                description: None,
+            })
+            .collect(),
+    };
+    SessionEventKind::ModelModeChanged {
+        model: Some(selection(
+            "Sonnet 4.5",
+            &["Opus 4.1", "Sonnet 4.5", "Codex 5.2", "agy-pro-2"],
+        )),
+        mode: Some(selection("Default", &["Default", "Plan", "Accept edits"])),
+    }
 }
 
 const PROMPT: &str =

@@ -327,7 +327,9 @@ impl ZainoShell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AppContext, TestAppContext};
+    use std::time::Instant;
+
+    use gpui::{AppContext, TestAppContext, px};
     use zaino_protocol::{DiscoveredSkillDto, PackagesChangedNotification, PackagesDiscoverResult};
 
     use crate::assets::FontFamilies;
@@ -364,6 +366,8 @@ mod tests {
             .expect("inspect sidebar focus");
         };
         app.run_until_parked();
+        press(app, "tab", Some(SidebarItem::NewSession));
+        press(app, "tab", Some(SidebarItem::Search));
         press(app, "tab", Some(SidebarItem::AgentConfig));
         press(app, "tab", Some(SidebarItem::SkillPackages));
         press(app, "tab", Some(SidebarItem::Lineups));
@@ -396,7 +400,7 @@ mod tests {
         })
         .expect("switch to offline screen");
         app.run_until_parked();
-        press(app, "tab", Some(SidebarItem::AgentConfig));
+        press(app, "tab", Some(SidebarItem::NewSession));
         press(app, "shift-tab", None);
         app.update(|cx| {
             window.update(cx, |shell, window, _| {
@@ -404,7 +408,7 @@ mod tests {
             })
         })
         .expect("inspect Retry focus");
-        press(app, "tab", Some(SidebarItem::AgentConfig));
+        press(app, "tab", Some(SidebarItem::NewSession));
     }
 
     #[gpui::test]
@@ -566,5 +570,325 @@ mod tests {
                     .is_some_and(|error| error.contains("reload failed"))
             );
         });
+    }
+
+    async fn open_skill_packages(
+        app: &mut TestAppContext,
+    ) -> (
+        Arc<tokio::runtime::Runtime>,
+        Arc<MockDaemonClient>,
+        gpui::Entity<ZainoShell>,
+        &mut gpui::VisualTestContext,
+    ) {
+        use zaino_protocol::{
+            ConfigCategoryKind, PackageListItemDto, PackageSkillPatchDto, PackagesListResult,
+            StoreEntrySummary, UpstreamStatusDto,
+        };
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime"),
+        );
+        let client = Arc::new(MockDaemonClient::new());
+        client.set_packages(PackagesListResult {
+            packages: vec![PackageListItemDto {
+                name: "developer-tools".into(),
+                repo: "https://github.com/acme/developer-tools.git".into(),
+                git_ref: None,
+                commit: "abcdef1234567890abcdef1234567890abcdef12".into(),
+                license: Some("MIT".into()),
+                skills: vec!["alpha".into()],
+                patches: vec![PackageSkillPatchDto {
+                    skill: "alpha".into(),
+                    added: 2,
+                    removed: 1,
+                    patch_path: Some("packages/developer-tools/patches/alpha.patch".into()),
+                }],
+                upstream: UpstreamStatusDto::UpdateAvailable {
+                    commit: "cafebabe1234567890abcdef1234567890abcdef".into(),
+                },
+            }],
+        });
+        client.set_skill_entries(vec![StoreEntrySummary {
+            path: "skills/alpha/SKILL.md".into(),
+            category: ConfigCategoryKind::Skills,
+            name: "alpha".into(),
+            approx_tokens: Some(340),
+            drifted: false,
+            native_path: None,
+            one_to_one: false,
+            adopt_into_source: false,
+        }]);
+        client.set_discover_result(Ok(PackagesDiscoverResult {
+            repo: "https://github.com/acme/plugins.git".into(),
+            commit: "abcdef1234567890".into(),
+            skills: vec![
+                DiscoveredSkillDto {
+                    name: "alpha".into(),
+                    rel_path: "skills/alpha".into(),
+                    license: Some("MIT".into()),
+                },
+                DiscoveredSkillDto {
+                    name: "beta".into(),
+                    rel_path: "skills/beta".into(),
+                    license: None,
+                },
+            ],
+        }));
+        let init = client.initialize().await.expect("mock initialization");
+        let (shell, view) = app.add_window_view(|_, cx| {
+            let fonts = FontFamilies {
+                ui: ".SystemUIFont".into(),
+                mono: ".SystemUIFont".into(),
+            };
+            ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+        });
+        let nav = wait_for_bounds(&runtime, view, "nav-skill-packages");
+        view.simulate_click(nav.center(), gpui::Modifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            view.run_until_parked();
+            if shell.read_with(view, |shell, _| {
+                !shell.skill_packages.is_loading() && !shell.skill_packages.packages.is_empty()
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Skill packages did not load");
+            runtime.block_on(async { tokio::task::yield_now().await });
+        }
+        (runtime, client, shell, view)
+    }
+
+    fn wait_for_bounds(
+        runtime: &Arc<tokio::runtime::Runtime>,
+        view: &mut gpui::VisualTestContext,
+        selector: &'static str,
+    ) -> gpui::Bounds<gpui::Pixels> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            view.run_until_parked();
+            if let Some(bounds) = view.debug_bounds(selector) {
+                return bounds;
+            }
+            assert!(Instant::now() < deadline, "Missing {selector}");
+            runtime.block_on(tokio::task::yield_now());
+        }
+    }
+
+    fn drain_frame(view: &mut gpui::VisualTestContext) -> usize {
+        let count = view.update(gpui::Window::simulate_next_frame);
+        view.run_until_parked();
+        count
+    }
+
+    #[gpui::test]
+    async fn skill_packages_fits_window_sizes_and_scales_with_rem(app: &mut TestAppContext) {
+        let (runtime, _client, shell, view) = open_skill_packages(app).await;
+        view.update(|window, _| window.activate_window());
+        view.run_until_parked();
+        let _ = wait_for_bounds(&runtime, view, "packages-card-0");
+
+        for (width, height, base, wide_fixed) in [
+            (1024.0, 700.0, 16.0, false),
+            (1280.0, 800.0, 16.0, false),
+            (1920.0, 1080.0, 16.0, true),
+            (1920.0, 1080.0, 24.0, false),
+        ] {
+            view.simulate_resize(gpui::size(px(width), px(height)));
+            view.update(|window, _| {
+                window.set_rem_size(px(base));
+                window.refresh();
+            });
+            shell.update(view, |_, cx| cx.notify());
+            view.run_until_parked();
+            let page = wait_for_bounds(&runtime, view, "packages-page");
+            let column = wait_for_bounds(&runtime, view, "packages-column");
+            let card = wait_for_bounds(&runtime, view, "packages-card-0");
+            let add = wait_for_bounds(&runtime, view, "packages-add");
+            let skill = wait_for_bounds(&runtime, view, "packages-skill-0-0");
+            assert!(
+                column.left() >= page.left() && column.right() <= page.right(),
+                "column fits {width}x{height} at {base}px rem"
+            );
+            assert!(card.left() >= page.left() && card.right() <= page.right());
+            assert_eq!(card.size.width, column.size.width);
+            assert!(add.right() <= page.right());
+            assert_eq!(skill.size.height, px(40.0 * base / 16.0));
+            let max = 900.0 * base / 16.0;
+            assert!(column.size.width <= px(max + 0.5));
+            if wide_fixed {
+                assert_eq!(column.size.width, px(900.0));
+            }
+            if base > 16.0 {
+                assert!(
+                    column.size.width > px(900.0),
+                    "measurements scale with the rem size"
+                );
+            }
+            view.simulate_click(add.center(), gpui::Modifiers::default());
+            let repo = wait_for_bounds(&runtime, view, "add-package-repo");
+            assert_eq!(repo.size.height, px(32.0 * base / 16.0));
+            view.simulate_keystrokes("escape");
+            view.run_until_parked();
+            assert!(view.debug_bounds("add-package-repo").is_none());
+        }
+    }
+
+    #[gpui::test]
+    async fn package_card_conflict_actions_and_empty_state(app: &mut TestAppContext) {
+        let (runtime, _client, shell, view) = open_skill_packages(app).await;
+        shell.update(view, |shell, cx| {
+            if let Some(card) = shell.skill_packages.packages.first_mut() {
+                card.conflict = Some(crate::model::packages::ConflictState {
+                    files: vec!["skills/alpha/SKILL.md".into()],
+                    markers_written: false,
+                });
+            }
+            cx.notify();
+        });
+        view.run_until_parked();
+        let card = wait_for_bounds(&runtime, view, "packages-card-0");
+        let conflict = wait_for_bounds(&runtime, view, "packages-conflict-0");
+        assert!(conflict.left() >= card.left() && conflict.right() <= card.right());
+        let _ = wait_for_bounds(&runtime, view, "packages-conflict-editor-0");
+        let _ = wait_for_bounds(&runtime, view, "packages-conflict-markers-0");
+        let dismiss = wait_for_bounds(&runtime, view, "packages-conflict-dismiss-0");
+        view.simulate_click(dismiss.center(), gpui::Modifiers::default());
+        view.run_until_parked();
+        assert!(view.debug_bounds("packages-conflict-0").is_none());
+
+        let remove = wait_for_bounds(&runtime, view, "packages-remove-0");
+        view.simulate_click(remove.center(), gpui::Modifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            view.run_until_parked();
+            if shell.read_with(view, |shell, _| shell.skill_packages.is_empty()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Remove did not drop the card");
+            runtime.block_on(async { tokio::task::yield_now().await });
+        }
+        let _ = wait_for_bounds(&runtime, view, "packages-empty");
+        let _ = wait_for_bounds(&runtime, view, "packages-empty-add");
+    }
+
+    #[gpui::test]
+    async fn add_package_dialog_honors_reduce_motion_and_keyboard(app: &mut TestAppContext) {
+        let (runtime, client, shell, view) = open_skill_packages(app).await;
+        view.run_until_parked();
+        let add = wait_for_bounds(&runtime, view, "packages-add");
+        view.simulate_click(add.center(), gpui::Modifiers::default());
+        let first = wait_for_bounds(&runtime, view, "add-package-repo");
+        view.background_executor
+            .advance_clock(Duration::from_millis(220));
+        view.update(|window, _| window.refresh());
+        view.run_until_parked();
+        let settled = wait_for_bounds(&runtime, view, "add-package-repo");
+        assert_eq!(first.origin.y - settled.origin.y, px(8.0));
+        for _ in 0..4 {
+            let _ = drain_frame(view);
+        }
+        assert_eq!(drain_frame(view), 0, "a settled dialog requests no frames");
+
+        view.simulate_keystrokes("escape");
+        view.run_until_parked();
+        assert!(view.debug_bounds("add-package-repo").is_none());
+
+        view.update(|_, cx| cx.set_reduce_motion(true));
+        view.run_until_parked();
+        let add = wait_for_bounds(&runtime, view, "packages-add");
+        view.simulate_click(add.center(), gpui::Modifiers::default());
+        let reduced = wait_for_bounds(&runtime, view, "add-package-repo");
+        assert_eq!(reduced.origin.y, settled.origin.y);
+        assert_eq!(
+            drain_frame(view),
+            0,
+            "Reduce motion jumps the dialog to its end without frames"
+        );
+
+        view.simulate_keystrokes("shift-tab");
+        view.update(|window, cx| {
+            assert!(
+                shell.read(cx).packages_focus.footer_last.is_focused(window),
+                "Shift+Tab must focus the dialog footer"
+            );
+        });
+        view.simulate_keystrokes("enter");
+        view.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").expect("Enter key"),
+                }),
+                cx,
+            );
+        });
+        view.run_until_parked();
+        assert!(
+            view.debug_bounds("add-package-repo").is_none(),
+            "Enter on Cancel must close the dialog"
+        );
+
+        let add = wait_for_bounds(&runtime, view, "packages-add");
+        view.simulate_click(add.center(), gpui::Modifiers::default());
+        let _ = wait_for_bounds(&runtime, view, "add-package-repo");
+        view.simulate_input("https://github.com/acme/plugins.git");
+        view.simulate_keystrokes("enter");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            view.run_until_parked();
+            if shell.read_with(view, |shell, _| {
+                matches!(
+                    shell
+                        .skill_packages
+                        .add_dialog
+                        .as_ref()
+                        .map(|dialog| &dialog.phase),
+                    Some(AddDialogPhase::Discovered { .. })
+                )
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "discovery did not finish");
+            runtime.block_on(async { tokio::task::yield_now().await });
+        }
+        let _ = wait_for_bounds(&runtime, view, "add-package-skill-0");
+        assert!(view.debug_bounds("add-package-add-disabled").is_some());
+        view.simulate_keystrokes("tab tab");
+        view.simulate_keystrokes("space");
+        view.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("space").expect("Space key"),
+                }),
+                cx,
+            );
+        });
+        view.run_until_parked();
+        assert!(shell.read_with(view, |shell, _| { shell.skill_packages.can_install() }));
+        let _ = wait_for_bounds(&runtime, view, "add-package-add");
+        assert!(view.debug_bounds("add-package-add-disabled").is_none());
+
+        view.simulate_keystrokes("escape");
+        view.run_until_parked();
+        client.set_discover_result(Err("repository not reachable".into()));
+        let add = wait_for_bounds(&runtime, view, "packages-add");
+        view.simulate_click(add.center(), gpui::Modifiers::default());
+        let _ = wait_for_bounds(&runtime, view, "add-package-repo");
+        view.simulate_input("https://example.invalid/repo.git");
+        view.simulate_keystrokes("enter");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            view.run_until_parked();
+            if view.debug_bounds("add-package-error").is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "error line did not appear");
+            runtime.block_on(async { tokio::task::yield_now().await });
+        }
+        let repo = wait_for_bounds(&runtime, view, "add-package-repo");
+        let error = wait_for_bounds(&runtime, view, "add-package-error");
+        assert!(error.top() >= repo.bottom(), "error sits under the fields");
     }
 }

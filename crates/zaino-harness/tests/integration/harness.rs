@@ -123,3 +123,62 @@ fn agy_links_the_linux_file_login_and_accepts_only_json_objects() {
     assert!(!(link.accepts)(b"synthetic fixture"));
     assert!(!(link.accepts)(b"[]"));
 }
+
+#[test]
+fn agy_update_steps_fixture_maps_to_claude_plan_and_unknown_shapes_stay_unchanged() {
+    use serde_json::{Value, json};
+
+    let fixture: Vec<Value> =
+        serde_json::from_str(include_str!("../fixtures/agy-update-steps.json"))
+            .expect("parse agy update_steps fixture");
+    assert_eq!(fixture.len(), 2, "tool_call and tool_call_update");
+    let claude_plan = json!({
+        "sessionUpdate": "plan_update",
+        "plan": {
+            "type": "items",
+            "planId": "plan",
+            "entries": [
+                {"content": "One", "priority": "medium", "status": "completed"},
+                {"content": "Two", "priority": "medium", "status": "in_progress"},
+                {"content": "Three", "priority": "medium", "status": "pending"}
+            ]
+        }
+    });
+    for raw in fixture {
+        let mut update = raw.clone();
+        Harness::Agy.normalize_acp_update(&mut update);
+        assert_eq!(update, claude_plan, "raw fixture update: {raw}");
+    }
+
+    let mut claude_after = claude_plan.clone();
+    Harness::Claude.normalize_acp_update(&mut claude_after);
+    assert_eq!(claude_after, claude_plan);
+
+    for original in [
+        json!({
+            "sessionUpdate": "tool_call",
+            "name": "update_steps",
+            "rawInput": {"steps": [{"title": "One", "status": "blocked"}]}
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "name": "update_steps",
+            "rawInput": {"steps": [{"status": "pending"}]}
+        }),
+        json!({
+            "sessionUpdate": "tool_call",
+            "name": "update_steps",
+            "rawInput": {"steps": "One"}
+        }),
+        json!({
+            "sessionUpdate": "tool_call",
+            "name": "other",
+            "rawInput": {"steps": [{"title": "One", "status": "pending"}]}
+        }),
+        json!({"sessionUpdate": "plan", "entries": []}),
+    ] {
+        let mut update = original.clone();
+        Harness::Agy.normalize_acp_update(&mut update);
+        assert_eq!(update, original);
+    }
+}

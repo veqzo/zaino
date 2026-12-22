@@ -13,8 +13,12 @@ use zaino_protocol::{
 };
 
 use super::ZainoShell;
+use crate::assets::FontFamilies;
 use crate::daemon_client::DaemonClient;
 use crate::model::NavRoute;
+use crate::model::progress::{
+    SessionProgressView, SidebarProgressLine, SidebarRowMotion, SidebarTicket,
+};
 use crate::model::workspaces::{Tab, TabLayout, WorkspaceSnapshot, Workspaces};
 use crate::motion::Tween;
 use crate::theme::{colors, layout};
@@ -34,7 +38,7 @@ pub(super) struct WorkspaceShell {
     pub(super) model: Workspaces,
     new_session: new_session::Draft,
     drawer: diff::Drawer,
-    collapsed: BTreeSet<String>,
+    pub(super) collapsed: BTreeSet<String>,
     tab_scroll: ScrollHandle,
     scroll_target: Option<(String, usize)>,
     underline: Option<Tween>,
@@ -45,7 +49,7 @@ pub(super) struct WorkspaceShell {
     pub(super) save: Option<tokio::task::JoinHandle<()>>,
     selection_menu: Option<(String, SelectionControl)>,
     pub(super) session_focus: BTreeMap<String, FocusHandle>,
-    sessions: session::Sessions,
+    pub(super) sessions: session::Sessions,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,6 +132,7 @@ impl ZainoShell {
                                 .workspace_shell
                                 .session_focus
                                 .retain(|id, _| ids.contains(id));
+                            shell.sidebar_rows.retain(|id, _| ids.contains(id));
                             for id in ids {
                                 shell
                                     .workspace_shell
@@ -141,6 +146,7 @@ impl ZainoShell {
                             cx.notify();
                         }
                         shell.watch_selected_session(cx);
+                        shell.report_shown_sessions();
                     }
                     Ok(Err(err)) => tracing::warn!(%err, "could not list Workspaces and Sessions"),
                     Err(err) => tracing::warn!(%err, "Workspace refresh worker stopped"),
@@ -198,14 +204,22 @@ impl ZainoShell {
     }
 
     pub(super) fn render_workspace_rows(
-        &self,
+        &mut self,
+        window: &Window,
         cx: &mut Context<Self>,
+        now: Instant,
     ) -> (Option<AnyElement>, Div) {
-        let model = &self.workspace_shell.model;
         let content = div().flex_1().min_h(px(0.0)).flex().flex_col();
         if !self.connection.is_connected() {
             return (None, content);
         }
+        let show_progress = self
+            .settings_page
+            .read(cx)
+            .show_session_progress_in_sidebar();
+        let animate = session::motion_enabled(window, cx);
+        let now_ms = crate::model::progress::now_epoch_ms();
+        let model = &self.workspace_shell.model;
 
         let new_session = model.current().map(|_| {
             div()
@@ -256,6 +270,7 @@ impl ZainoShell {
                     if !shell.workspace_shell.collapsed.remove(&id) && current {
                         shell.workspace_shell.collapsed.insert(id.clone());
                     }
+                    shell.report_shown_sessions();
                     shell.change_workspace_tabs(cx, |model| model.select_workspace(&id));
                 }))
                 .child(
@@ -323,6 +338,7 @@ impl ZainoShell {
                 for session in model.sessions_in(&workspace.id) {
                     let id = session.id.clone();
                     let click_id = id.clone();
+                    let details_id = id.clone();
                     let middle_id = id.clone();
                     let right_id = id.clone();
                     let key_id = id.clone();
@@ -330,6 +346,31 @@ impl ZainoShell {
                         && model.active().and_then(Tab::session_id) == Some(id.as_str());
                     let menu_open = self.context_menu.target() == Some(id.as_str());
                     let (dot, tag) = session_status(session.state);
+                    let title = session_title(session);
+                    let progress_view = SessionProgressView::from_session(
+                        session.progress.as_ref(),
+                        session.state,
+                        &title,
+                        now_ms,
+                        self.show_github_tickets(cx),
+                    );
+                    let progress_line = progress_view.sidebar_line();
+                    let has_binding = progress_view.ticket.has_binding();
+                    let motion = self
+                        .sidebar_rows
+                        .entry(id.clone())
+                        .or_insert_with(|| SidebarRowMotion::new(show_progress, !animate));
+                    motion.prepare(show_progress, Some(&progress_line), animate, now);
+                    let row_height = motion.height_at(now);
+                    let row_active = motion.active_at(now);
+                    let phase = motion.fade().phase_at(now);
+                    let shown = motion.fade().shown().map(str::to_owned);
+                    let previous = motion.fade().previous().map(str::to_owned);
+                    if row_active {
+                        window.request_animation_frame();
+                    }
+                    let dot_color = dot.to_hsla();
+                    let tag = tag.map(str::to_owned);
                     let mut row = div()
                         .id(gpui::SharedString::from(format!("session-{id}")))
                         .debug_selector(|| format!("session-{id}"))
@@ -337,13 +378,55 @@ impl ZainoShell {
                     if let Some(focus) = self.workspace_shell.session_focus.get(&id) {
                         row = row.track_focus(focus);
                     }
+                    let mut line1 = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(dot_color),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(colors::TEXT_2.to_hsla())
+                                .child(title),
+                        );
+                    if let Some(tag) = tag {
+                        line1 = line1.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(colors::TEXT_3.to_hsla())
+                                .child(tag),
+                        );
+                    }
+                    let mut row = row
+                        .h(px(row_height))
+                        .px(px(5.0))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(line1);
+                    if show_progress {
+                        let shown = shown.as_deref().unwrap_or(progress_line.text.as_str());
+                        row = row.child(sidebar_progress_line(
+                            &id,
+                            &progress_line,
+                            phase,
+                            shown,
+                            previous.as_deref(),
+                            &self.fonts,
+                        ));
+                    }
                     sessions = sessions.child(
-                        row.h(px(28.0))
-                            .px(px(5.0))
-                            .flex()
-                            .gap(px(6.0))
-                            .items_center()
-                            .rounded(px(layout::ROW_RADIUS))
+                        row.rounded(px(layout::ROW_RADIUS))
                             .cursor_pointer()
                             .bg(if menu_open {
                                 colors::BG_HOVER
@@ -361,9 +444,18 @@ impl ZainoShell {
                                 } else {
                                     modifiers.control
                                 };
-                                shell.change_workspace_tabs(cx, |model| {
-                                    model.open_session(&click_id, in_new_tab)
-                                });
+                                if selected && has_binding && !in_new_tab {
+                                    shell.open_ticket_details(
+                                        &details_id,
+                                        crate::ui::views::ticket_details::TicketDetailsAnchor::Sidebar,
+                                        event.position(),
+                                        cx,
+                                    );
+                                } else {
+                                    shell.change_workspace_tabs(cx, |model| {
+                                        model.open_session(&click_id, in_new_tab)
+                                    });
+                                }
                             }))
                             .on_mouse_down(
                                 MouseButton::Middle,
@@ -406,29 +498,7 @@ impl ZainoShell {
                                         cx.stop_propagation();
                                     }
                                 },
-                            ))
-                            .child(
-                                div()
-                                    .size(px(6.0))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(dot.to_hsla()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .text_color(colors::TEXT_2.to_hsla())
-                                    .child(session_title(session)),
-                            )
-                            .children(tag.map(|tag| {
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(colors::TEXT_3.to_hsla())
-                                    .child(tag)
-                            })),
+                            )),
                     );
                 }
                 group = group.child(sessions);
@@ -752,7 +822,12 @@ impl ZainoShell {
             }))
     }
 
-    pub(super) fn render_workspace_content(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_workspace_content(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        now: Instant,
+    ) -> Div {
         div()
             .size_full()
             .flex()
@@ -761,25 +836,25 @@ impl ZainoShell {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(self.workspace_body(window, cx)),
+                    .child(self.workspace_body(window, cx, now)),
             )
             .children(self.drawer(cx))
     }
 
-    fn workspace_body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let model = &self.workspace_shell.model;
-        if matches!(model.active(), Some(Tab::Diff { .. })) {
+    fn workspace_body(&mut self, window: &Window, cx: &mut Context<Self>, now: Instant) -> Div {
+        let active = self.workspace_shell.model.active().cloned();
+        if matches!(active, Some(Tab::Diff { .. })) {
             return self.render_diff(cx);
         }
-        if let Some(Tab::Session(id)) = model.active()
-            && let Some(session) = model.session(id)
+        if let Some(Tab::Session(id)) = active.as_ref()
+            && let Some(session) = self.workspace_shell.model.session(id).cloned()
         {
             return div()
                 .size_full()
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(self.render_session_metadata(session, cx))
+                .child(self.render_session_metadata(&session, cx))
                 .children(session.policy_rules_unenforced.then(|| {
                     div()
                         .debug_selector(|| "session-policy-rules-notice".into())
@@ -794,7 +869,7 @@ impl ZainoShell {
                         )
                 }))
                 .child(self.render_session_timeline(
-                    session,
+                    &session,
                     cx,
                     session::motion_enabled(window, cx),
                 ))
@@ -807,13 +882,15 @@ impl ZainoShell {
                         .text_color(colors::DANGER.to_hsla())
                         .child(error.clone())
                 }))
-                .child(self.render_composer(session, window, cx));
+                .child(self.render_composer(&session, window, cx, now));
         }
-        let text = match model.active() {
-            Some(Tab::Session(id)) => model
-                .session(id)
+        let text = match active {
+            Some(Tab::Session(id)) => self
+                .workspace_shell
+                .model
+                .session(&id)
                 .map_or_else(|| "Session".into(), |session| session_title(session)),
-            Some(Tab::Diff { path, .. }) => path.clone(),
+            Some(Tab::Diff { path, .. }) => path,
             Some(Tab::NewSession) => return self.render_new_session(window, cx),
             None => "No open tabs. Pick a session on the left.".into(),
         };
@@ -850,6 +927,101 @@ impl ZainoShell {
             }),
         )
     }
+}
+
+fn sidebar_progress_line(
+    id: &str,
+    line: &SidebarProgressLine,
+    phase: f32,
+    shown: &str,
+    previous: Option<&str>,
+    fonts: &FontFamilies,
+) -> Div {
+    let line_selector = format!("session-row-progress-{id}");
+    let mut row = div()
+        .debug_selector(move || line_selector.clone())
+        .pl(px(12.0))
+        .h(px(14.0))
+        .min_w(px(0.0))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(11.0))
+        .text_color(colors::TEXT_3.to_hsla());
+    if let SidebarTicket::Bound {
+        number,
+        stale,
+        stale_tooltip,
+    } = &line.ticket
+    {
+        let ticket_selector = format!("session-row-ticket-{id}-#{number}");
+        let mut ticket = div()
+            .debug_selector(move || ticket_selector.clone())
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .font_family(fonts.mono.clone())
+            .text_color(colors::TEXT_MUTED.to_hsla())
+            .child(format!("#{number}"));
+        if *stale {
+            let dot_id = format!("session-row-stale-{id}");
+            let mut dot = div()
+                .id(dot_id.clone())
+                .debug_selector(move || dot_id.clone())
+                .size(px(crate::model::progress::STALE_DOT_SIZE))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(colors::WARNING.to_hsla());
+            if let Some(tooltip) = stale_tooltip {
+                dot = dot.tooltip(sync_tooltip(tooltip.clone().into()));
+            }
+            ticket = ticket.child(dot);
+        }
+        row = row.child(ticket);
+    }
+    if let Some(position) = &line.position {
+        let position_selector = format!("session-row-position-{id}-{position}");
+        row = row.child(
+            div()
+                .debug_selector(move || position_selector.clone())
+                .flex_shrink_0()
+                .font_family(fonts.mono.clone())
+                .text_color(colors::TEXT_MUTED.to_hsla())
+                .child(position.clone()),
+        );
+    }
+    let text_selector = format!("session-row-step-{id}-{shown}");
+    let mut text = div()
+        .relative()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(14.0))
+        .overflow_hidden()
+        .child(
+            div()
+                .debug_selector(move || text_selector.clone())
+                .truncate()
+                .opacity(phase)
+                .child(shown.to_owned()),
+        );
+    if phase < 1.0
+        && let Some(previous) = previous
+    {
+        let previous_selector = format!("session-row-previous-{id}-{previous}");
+        text = text.child(
+            div()
+                .debug_selector(move || previous_selector.clone())
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .truncate()
+                .opacity(1.0 - phase)
+                .child(previous.to_owned()),
+        );
+    }
+    row.child(text)
 }
 
 fn workspace_color(id: &str) -> gpui::Hsla {

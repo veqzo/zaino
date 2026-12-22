@@ -4,7 +4,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::generate::atomic_write::write_bytes_atomic_nofollow;
 use serde::{Deserialize, Serialize};
+use zaino_harness::{FilePermissions, Harness};
 use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, SessionStateKind};
 
 /// Persisted metadata for a single Session stored under `<data_dir>/sessions/<id>/meta.json`.
@@ -12,6 +14,8 @@ use zaino_protocol::{SessionDto, SessionEventEnvelope, SessionEventKind, Session
 pub(crate) struct PersistedSessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) effective_config: Option<zaino_protocol::SessionEffectiveConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) observed: Option<zaino_protocol::TicketBinding>,
     pub(crate) dto: SessionDto,
     #[serde(default)]
     pub(crate) orchestration: bool,
@@ -58,12 +62,9 @@ impl SessionDiskStore {
     pub(crate) fn save_meta(&self, meta: &PersistedSessionMeta) -> std::io::Result<()> {
         let dir = self.session_dir(&meta.dto.id);
         fs::create_dir_all(&dir)?;
-        let tmp_path = dir.join("meta.json.tmp");
         let final_path = dir.join("meta.json");
         let bytes = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
-        fs::write(&tmp_path, bytes)?;
-        fs::rename(tmp_path, final_path)?;
-        Ok(())
+        write_bytes_atomic_nofollow(&final_path, &bytes, FilePermissions::UserOnly)
     }
 
     /// Appends a single sequenced event line to `events.jsonl` and flushes it.
@@ -87,8 +88,13 @@ impl SessionDiskStore {
     }
 
     /// Loads all persisted Sessions from disk, dropping a torn last log line if present.
+    ///
+    /// `harness_for` resolves the adapter Harness for a persisted Session identifier.
+    /// Progress recovery normalizes old raw ACP updates through that adapter without
+    /// changing the events kept in memory or the bytes on disk.
     pub(crate) fn load_all(
         &self,
+        harness_for: impl Fn(&str) -> Option<Harness>,
     ) -> std::io::Result<Vec<(PersistedSessionMeta, Vec<SessionEventEnvelope>)>> {
         if !self.sessions_root.exists() {
             return Ok(Vec::new());
@@ -115,6 +121,21 @@ impl SessionDiskStore {
             } else {
                 Vec::new()
             };
+
+            // Old logs can contain only raw ACP updates. Replay them without emitting new events.
+            if let Some(progress) = &mut meta.dto.progress {
+                progress.step = None;
+            }
+            let harness = harness_for(&meta.dto.harness);
+            for envelope in &events {
+                let mut event = envelope.event.clone();
+                if let (Some(harness), SessionEventKind::AgentUpdate { update }) =
+                    (harness, &mut event)
+                {
+                    harness.normalize_acp_update(update);
+                }
+                super::progress::reduce(&mut meta.dto.progress, &event);
+            }
 
             // Recover a selection event written before its metadata snapshot.
             for event in events
@@ -196,6 +217,7 @@ mod tests {
     fn session_dto_omits_false_policy_rules_unenforced_and_meta_parses_without_it()
     -> std::io::Result<()> {
         let dto = SessionDto {
+            progress: None,
             id: "sess-1".to_owned(),
             workspace_id: "ws-1".to_owned(),
             harness: "fake".to_owned(),
@@ -223,6 +245,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = SessionDiskStore::new(dir.path());
         let meta = PersistedSessionMeta {
+            observed: None,
             effective_config: None,
             dto,
             orchestration: false,
@@ -234,13 +257,19 @@ mod tests {
             applied_policies: Vec::new(),
         };
         store.save_meta(&meta)?;
-        let raw_meta = fs::read_to_string(dir.path().join("sessions/sess-1/meta.json"))?;
+        let path = dir.path().join("sessions/sess-1/meta.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        }
+        let raw_meta = fs::read_to_string(path)?;
         assert!(
             !raw_meta.contains("policy_rules_unenforced"),
             "stored meta.json should omit false policy_rules_unenforced: {raw_meta}"
         );
 
-        let loaded = store.load_all()?;
+        let loaded = store.load_all(|_| None)?;
         assert_eq!(loaded.len(), 1);
         assert!(!loaded[0].0.dto.policy_rules_unenforced);
         Ok(())

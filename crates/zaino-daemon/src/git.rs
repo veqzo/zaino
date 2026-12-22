@@ -806,6 +806,43 @@ where
     run_git(programs, cwd, workspace_git_args(access, args))
 }
 
+/// Reads configured remote names and URLs from a workspace checkout.
+///
+/// Uses the hardened workspace runner so remote inspection keeps the standard
+/// timeout, process cleanup, disabled prompts and neutralized Git settings.
+pub(crate) fn read_workspace_remote_urls(
+    programs: &ProgramTable,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<Vec<(String, String)>, GitError> {
+    let args = ["config", "--null", "--get-regexp", r"^remote\..*\.url$"];
+    let output = run_workspace_git_raw(
+        programs,
+        Some(cwd),
+        args,
+        timeout,
+        WorkspaceGitAccess::ReadOnly,
+    )?;
+    if output.status.code() == Some(1) && output.stderr.is_empty() {
+        return Ok(Vec::new());
+    }
+    let output = require_git_success(output, &args)?;
+    let mut remotes = Vec::new();
+    for entry in output.stdout_lossy().split_terminator('\0') {
+        let Some((key, url)) = entry.split_once('\n') else {
+            continue;
+        };
+        let Some(name) = key
+            .strip_prefix("remote.")
+            .and_then(|rest| rest.strip_suffix(".url"))
+        else {
+            continue;
+        };
+        remotes.push((name.to_owned(), url.to_owned()));
+    }
+    Ok(remotes)
+}
+
 /// Runs a hardened read-only Git command in a workspace checkout with a stdout limit.
 pub(crate) fn run_workspace_git_bounded<I, S>(
     programs: &ProgramTable,

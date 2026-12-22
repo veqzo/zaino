@@ -24,6 +24,10 @@ enum ContextAction {
     Open,
     OpenInNewTab,
     CopyBranch,
+    Bind,
+    NoTicket,
+    Unpin,
+    Refresh,
     Archive,
 }
 
@@ -40,6 +44,10 @@ impl ContextAction {
             Self::Open => "Open",
             Self::OpenInNewTab => "Open in new tab",
             Self::CopyBranch => "Copy branch name",
+            Self::Bind => "Bind to Ticket…",
+            Self::NoTicket => "No Ticket",
+            Self::Unpin => "Remove pin",
+            Self::Refresh => "Refresh",
             Self::Archive => "Archive session",
         }
     }
@@ -52,7 +60,12 @@ impl ContextAction {
             } else {
                 "Ctrl+↵"
             }),
-            Self::CopyBranch | Self::Archive => None,
+            Self::CopyBranch
+            | Self::Archive
+            | Self::Bind
+            | Self::NoTicket
+            | Self::Unpin
+            | Self::Refresh => None,
         }
     }
 
@@ -61,12 +74,17 @@ impl ContextAction {
             Self::Open => "context-menu-open",
             Self::OpenInNewTab => "context-menu-open-new-tab",
             Self::CopyBranch => "context-menu-copy-branch",
+            Self::Bind => "context-menu-bind",
+            Self::NoTicket => "context-menu-no-ticket",
+            Self::Unpin => "context-menu-unpin",
+            Self::Refresh => "context-menu-refresh",
             Self::Archive => "context-menu-archive",
         }
     }
 }
 
 struct OpenMenu {
+    actions: Vec<ContextAction>,
     session_id: String,
     position: Option<Point<Pixels>>,
     selected: usize,
@@ -114,7 +132,22 @@ impl ZainoShell {
         let focus = cx.focus_handle();
         let mut enter = Tween::settled(0.0, OPEN_DURATION, self.state.reduce_motion);
         enter.retarget_at(1.0, now);
+        let mut actions = ContextAction::ALL.to_vec();
+        if self.show_github_tickets(cx) {
+            actions.extend([ContextAction::Bind, ContextAction::NoTicket]);
+            if self
+                .workspace_shell
+                .model
+                .session(session_id)
+                .and_then(|s| s.progress.as_ref())
+                .is_some_and(|p| p.pinned)
+            {
+                actions.push(ContextAction::Unpin);
+            }
+            actions.push(ContextAction::Refresh);
+        }
         self.context_menu.open = Some(OpenMenu {
+            actions,
             session_id: session_id.to_owned(),
             position,
             selected: 0,
@@ -135,7 +168,7 @@ impl ZainoShell {
         let Some(menu) = &mut self.context_menu.open else {
             return false;
         };
-        let count = ContextAction::ALL.len();
+        let count = menu.actions.len();
         match key {
             "escape" => {
                 self.context_menu.close(window, cx);
@@ -156,10 +189,10 @@ impl ZainoShell {
                 true
             }
             "enter" => {
-                let action = ContextAction::ALL[menu.selected];
+                let action = menu.actions[menu.selected];
                 let session_id = menu.session_id.clone();
                 self.context_menu.close(window, cx);
-                self.run_context_action(action, &session_id, cx);
+                self.run_context_action(action, &session_id, window, cx);
                 true
             }
             _ => false,
@@ -170,6 +203,7 @@ impl ZainoShell {
         &mut self,
         action: ContextAction,
         session_id: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
@@ -193,6 +227,14 @@ impl ZainoShell {
                     self.show_toast("No branch name", true, cx);
                 }
             }
+            ContextAction::Bind => self.open_pin(session_id, window, cx),
+            ContextAction::NoTicket => {
+                self.change_pin(session_id, super::ticket_pin::Change::Pin(None), cx);
+            }
+            ContextAction::Unpin => {
+                self.change_pin(session_id, super::ticket_pin::Change::Unpin, cx);
+            }
+            ContextAction::Refresh => self.refresh_ticket(session_id, cx),
             ContextAction::Archive => {
                 self.archive_session(session_id, cx);
             }
@@ -205,7 +247,12 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Option<Stateful<gpui::Div>> {
+        let show_tickets = self.show_github_tickets(cx);
         let menu = self.context_menu.open.as_mut()?;
+        if !show_tickets {
+            menu.actions.truncate(ContextAction::ALL.len());
+            menu.selected = menu.selected.min(menu.actions.len() - 1);
+        }
         menu.enter.set_reduce_motion(self.state.reduce_motion);
         let progress = menu.enter.value_at(now);
         if menu.enter.active_at(now) {
@@ -216,8 +263,14 @@ impl ZainoShell {
         let viewport = window.viewport_size();
         let raw = menu.position.unwrap_or(point(px(212.0), px(120.0)));
         let max_x = (f32::from(viewport.width) - MENU_WIDTH - WINDOW_MARGIN).max(WINDOW_MARGIN);
-        let max_y =
-            (f32::from(viewport.height) - MENU_HEIGHT_ESTIMATE - WINDOW_MARGIN).max(WINDOW_MARGIN);
+        let max_y = (f32::from(viewport.height)
+            - MENU_HEIGHT_ESTIMATE
+            - ITEM_HEIGHT
+                * f32::from(
+                    u8::try_from(menu.actions.len() - ContextAction::ALL.len()).unwrap_or_default(),
+                )
+            - WINDOW_MARGIN)
+            .max(WINDOW_MARGIN);
         let x = f32::from(raw.x).clamp(WINDOW_MARGIN, max_x);
         let y = f32::from(raw.y).clamp(WINDOW_MARGIN, max_y) + rise;
 
@@ -259,7 +312,7 @@ impl ZainoShell {
             .flex()
             .flex_col();
 
-        for (idx, action) in ContextAction::ALL.into_iter().enumerate() {
+        for (idx, action) in menu.actions.iter().copied().enumerate() {
             if idx == 2 {
                 card = card.child(
                     div()
@@ -291,7 +344,7 @@ impl ZainoShell {
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                 .on_click(cx.listener(move |shell, _, window, cx| {
                     shell.context_menu.close(window, cx);
-                    shell.run_context_action(action, &id, cx);
+                    shell.run_context_action(action, &id, window, cx);
                 }))
                 .child(
                     div()

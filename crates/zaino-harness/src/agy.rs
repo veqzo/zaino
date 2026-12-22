@@ -599,6 +599,50 @@ pub(crate) fn acp_launch_spec() -> crate::AcpLaunchSpec {
     }
 }
 
+/// Maps agy's `update_steps` tool call to the same main ACP plan update as Claude Code.
+///
+/// The closed agent names `update_steps` and sends a full checklist in `rawInput.steps`.
+/// Unknown shapes stay unchanged so the shared Session path reports no plan and the
+/// Client falls back to the Session state.
+fn normalize_acp_update(update: &mut Value) {
+    if !matches!(
+        update["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    ) || update["name"].as_str() != Some("update_steps")
+    {
+        return;
+    }
+    let Some(steps) = update["rawInput"]["steps"].as_array() else {
+        return;
+    };
+    let Some(entries) = steps.iter().map(normalize_step).collect::<Option<Vec<_>>>() else {
+        return;
+    };
+    *update = serde_json::json!({
+        "sessionUpdate": "plan_update",
+        "plan": {
+            "type": "items",
+            "planId": "plan",
+            "entries": entries
+        }
+    });
+}
+
+fn normalize_step(step: &Value) -> Option<Value> {
+    let content = step["title"].as_str()?;
+    let status = match step["status"].as_str()? {
+        "pending" => "pending",
+        "in_progress" => "in_progress",
+        "done" => "completed",
+        _ => return None,
+    };
+    Some(serde_json::json!({
+        "content": content,
+        "priority": "medium",
+        "status": status
+    }))
+}
+
 fn session_launch(dir: &Path) -> std::io::Result<crate::SessionConfigLaunch> {
     let path = dir.to_str().ok_or_else(|| {
         std::io::Error::new(
@@ -907,7 +951,7 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     account_reader: None,
     limit_signal: failures::limit_signal,
     turn_failure: failures::turn_failure,
-    normalize_acp_update: |_| {},
+    normalize_acp_update,
     cleanup_boundaries: |home, _| cleanup_boundaries(home),
     project_layout: crate::ProjectLayout::Repository {
         instructions: &["AGENTS.md", "GEMINI.md"],

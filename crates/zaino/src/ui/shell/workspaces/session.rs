@@ -70,10 +70,11 @@ pub(super) fn motion_enabled(window: &gpui::Window, cx: &gpui::App) -> bool {
 }
 
 #[derive(Default)]
-pub(super) struct Sessions {
+pub(in crate::ui::shell) struct Sessions {
     timelines: HashMap<String, Timeline>,
     answering: HashSet<(String, String)>,
     drafts: HashMap<String, composer::Draft>,
+    pub(super) progress_pill: crate::ui::progress_pill::ProgressPillState,
     completion_workspace: Option<String>,
     degraded_completion_workspaces: HashSet<String>,
     island: island::Island,
@@ -87,6 +88,14 @@ impl Sessions {
 
     pub(super) fn is_completion_degraded(&self, workspace_id: &str) -> bool {
         self.degraded_completion_workspaces.contains(workspace_id)
+    }
+
+    pub(in crate::ui::shell) fn subscribed_ids(&self) -> Vec<String> {
+        self.timelines
+            .iter()
+            .filter(|(_, timeline)| timeline.subscribed)
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 }
 
@@ -165,9 +174,11 @@ impl ZainoShell {
                     Ok(Ok(_)) => {
                         sessions.timelines.remove(&id);
                         sessions.drafts.remove(&id);
+                        shell.sidebar_rows.remove(&id);
                         shell.workspace_shell.model.remove_archived_session(&id);
                         shell.save_workspace_tabs();
                         shell.watch_selected_session(cx);
+                        shell.report_shown_sessions();
                         shell.show_toast("Session archived", false, cx);
                     }
                     Ok(Err(err)) => shell.show_toast(err.to_string(), true, cx),
@@ -213,6 +224,10 @@ impl ZainoShell {
                 Some(SessionEventKind::ModelModeChanged { model, mode }) => {
                     session.model.clone_from(model);
                     session.mode.clone_from(mode);
+                    true
+                }
+                Some(SessionEventKind::ProgressChanged { progress }) => {
+                    session.progress = Some(progress.clone());
                     true
                 }
                 _ => false,
@@ -417,6 +432,7 @@ impl ZainoShell {
                     return;
                 };
                 timeline.replaying = false;
+                let mut newly_subscribed = false;
                 match result {
                     Ok((session, config)) => {
                         timeline.config = config;
@@ -426,10 +442,14 @@ impl ZainoShell {
                                 .list
                                 .reset_with_uniform_height(timeline.rows.len(), px(50.0));
                         }
+                        newly_subscribed = !timeline.subscribed;
                         timeline.subscribed = true;
                         shell.workspace_shell.model.refresh_session(session);
                     }
                     Err(err) => shell.show_toast(err, true, cx),
+                }
+                if newly_subscribed {
+                    shell.report_shown_sessions();
                 }
                 cx.notify();
             }));

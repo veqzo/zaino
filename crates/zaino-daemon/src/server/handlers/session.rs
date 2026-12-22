@@ -182,7 +182,9 @@ pub(super) async fn handle_session_archive(
 
 pub(super) async fn handle_session_subscribe(
     state: &ServerState,
+    visibility: &crate::session::ticket_cache::Visibility,
     params: Option<Value>,
+    session_progress: bool,
 ) -> Result<Value, JsonRpcError> {
     let parsed: SessionSubscribeParams = parse_required_params(params)?;
     let result = state
@@ -190,5 +192,82 @@ pub(super) async fn handle_session_subscribe(
         .subscribe(&parsed.session_id, parsed.after_seq)
         .await
         .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
-    to_json(&result)
+    visibility.send_modify(|v| {
+        v.subscribed.insert(parsed.session_id);
+    });
+    state.sessions.visibility_changed();
+    let mut wire = to_json(&result)?;
+    if !session_progress && let Some(events) = wire["events"].as_array_mut() {
+        for event in events {
+            adapt_legacy_event(event);
+        }
+    }
+    Ok(wire)
+}
+
+/// Older Clients require contiguous sequence numbers and decode a closed event enum.
+/// Keep each envelope and use their generic ACP event for the new event kind.
+pub(in crate::server) fn adapt_legacy_event(envelope: &mut Value) {
+    let event = &mut envelope["event"];
+    if event["kind"] == "progress_changed" {
+        *event = serde_json::json!({"kind":"agent_update","update":{"sessionUpdate":"progress_changed"}});
+    } else if event["kind"] == "agent_update"
+        && event["update"]["sessionUpdate"] != "plan"
+        && let Some(entries) = zaino_protocol::main_plan_entries(&event["update"])
+    {
+        event["update"] = serde_json::json!({"sessionUpdate":"plan","entries":entries});
+    }
+}
+
+pub(super) async fn refresh(
+    state: &ServerState,
+    params: Option<Value>,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<Value, JsonRpcError> {
+    let params: SessionGetParams = parse_required_params(params)?;
+    let progress = state
+        .sessions
+        .manual_refresh(&params.session_id, stop)
+        .await
+        .map_err(|err| JsonRpcError::domain_error(err.to_string()))?;
+    to_json(&zaino_protocol::RefreshProgressResult { progress })
+}
+
+pub(super) fn shown(
+    state: &ServerState,
+    visibility: &crate::session::ticket_cache::Visibility,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let params: zaino_protocol::ShownSessionsParams = parse_required_params(params)?;
+    visibility.send_modify(|v| v.sidebar = params.session_ids.into_iter().collect());
+    state.sessions.visibility_changed();
+    Ok(serde_json::json!({}))
+}
+
+pub(super) async fn pin(
+    state: &ServerState,
+    params: Option<Value>,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<Value, JsonRpcError> {
+    let progress = state
+        .sessions
+        .pin(parse_required_params(params)?, stop)
+        .await?;
+    to_json(&zaino_protocol::RefreshProgressResult { progress })
+}
+pub(super) async fn unpin(
+    state: &ServerState,
+    params: Option<Value>,
+) -> Result<Value, JsonRpcError> {
+    let params: SessionGetParams = parse_required_params(params)?;
+    let progress = state
+        .sessions
+        .set_pin(
+            &params.session_id,
+            false,
+            None,
+            zaino_protocol::TicketSnapshot::default(),
+        )
+        .await?;
+    to_json(&zaino_protocol::RefreshProgressResult { progress })
 }

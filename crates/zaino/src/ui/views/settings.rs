@@ -87,6 +87,8 @@ pub(crate) enum SettingsEvent {
         /// Whether the toast reports an error.
         is_error: bool,
     },
+    /// Per-device Client settings changed; the shell re-reads them on render.
+    ClientSettingsChanged,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsPage {}
@@ -144,6 +146,7 @@ pub(crate) struct SettingsPage {
     // The Local page owns the device settings and serializes all writes.
     local: Option<gpui::Entity<Self>>,
     pub(crate) connections: Option<gpui::Entity<crate::ui::shell::daemons::Connections>>,
+    progress_subscriptions: Vec<gpui::Subscription>,
     rt: Arc<Runtime>,
     model: SettingsViewModel,
     focus: SettingsFocus,
@@ -168,6 +171,31 @@ impl Drop for SettingsPage {
 }
 
 impl SettingsPage {
+    pub(crate) fn set_connections(
+        &mut self,
+        connections: gpui::Entity<crate::ui::shell::daemons::Connections>,
+        pages: &[gpui::Entity<Self>],
+        cx: &mut Context<Self>,
+    ) {
+        self.progress_subscriptions.clear();
+        self.progress_subscriptions
+            .push(cx.observe(&connections, |_, _, cx| cx.notify()));
+        // Pages survive disconnects. Keep their subscriptions until the group changes.
+        // Listen for settings events only, so sibling redraws cannot notify each other.
+        for sibling in pages {
+            if sibling != &cx.entity() {
+                self.progress_subscriptions
+                    .push(cx.subscribe(sibling, |_, _, event, cx| {
+                        if matches!(event, SettingsEvent::ClientSettingsChanged) {
+                            cx.notify();
+                        }
+                    }));
+            }
+        }
+        self.connections = Some(connections);
+        cx.notify();
+    }
+
     pub(crate) fn for_remote(
         local: &gpui::Entity<Self>,
         daemon: DaemonId,
@@ -209,6 +237,7 @@ impl SettingsPage {
             local: None,
             host_paths: None,
             connections: None,
+            progress_subscriptions: Vec::new(),
             rt,
             model: SettingsViewModel::new(ClientSettings::default()),
             focus: SettingsFocus::new(cx),
@@ -230,6 +259,22 @@ impl SettingsPage {
     /// Returns the Reduce motion preference loaded from local Client settings.
     pub const fn reduce_motion(&self) -> bool {
         self.model.reduce_motion()
+    }
+
+    /// Returns whether sidebar Session rows show the Session Progress line.
+    pub const fn show_session_progress_in_sidebar(&self) -> bool {
+        self.model.show_session_progress_in_sidebar()
+    }
+
+    /// Applies the sidebar Session Progress setting and notifies the shell.
+    pub(crate) fn set_show_session_progress_in_sidebar(
+        &mut self,
+        show: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_show_session_progress_in_sidebar(show);
+        cx.emit(SettingsEvent::ClientSettingsChanged);
+        cx.notify();
     }
 
     pub(crate) fn editor(&self) -> editor::Editor {
@@ -384,6 +429,7 @@ impl SettingsPage {
                             cx.emit(SettingsEvent::Destinations(settings.daemons.clone()));
                         }
                         page.model.set_client_settings(settings);
+                        cx.emit(SettingsEvent::ClientSettingsChanged);
                     }
                     Err(error) => {
                         tracing::warn!(error, "failed to load Client settings");
@@ -407,10 +453,14 @@ impl SettingsPage {
         let Some(local) = &self.local else {
             return false;
         };
+        let before = local.read(cx).model.show_session_progress_in_sidebar();
         local.update(cx, |page, cx| {
             page.model
                 .set_client_settings(self.model.client_settings().clone());
             save(page, cx);
+            if page.model.show_session_progress_in_sidebar() != before {
+                cx.emit(SettingsEvent::ClientSettingsChanged);
+            }
             cx.notify();
         });
         true
@@ -517,6 +567,12 @@ impl SettingsPage {
         cx.notify();
     }
 
+    fn toggle_show_session_progress_in_sidebar(&mut self, cx: &mut Context<Self>) {
+        let show = !self.model.show_session_progress_in_sidebar();
+        self.set_show_session_progress_in_sidebar(show, cx);
+        self.persist_client_settings(cx);
+    }
+
     fn add_root(&mut self, cx: &mut Context<Self>) {
         if self.model.add_new_root() {
             cx.notify();
@@ -556,7 +612,10 @@ impl SettingsPage {
             drop(this.update(cx, |page, cx| {
                 page.busy = false;
                 match result {
-                    Ok(snapshot) => page.model.apply_snapshot(snapshot),
+                    Ok(snapshot) => {
+                        page.model.apply_snapshot(snapshot);
+                        cx.emit(SettingsEvent::ClientSettingsChanged);
+                    }
                     Err(err) => {
                         tracing::warn!(error = %err, "failed to load Daemon settings");
                         page.model.set_error(err.to_string());
@@ -570,10 +629,10 @@ impl SettingsPage {
     }
 
     fn save_daemon(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
+        if self.client.is_none() {
             self.model.set_error("Daemon is not connected");
             return;
-        };
+        }
         if self.busy {
             return;
         }
@@ -582,8 +641,37 @@ impl SettingsPage {
             cx.notify();
             return;
         }
+        self.send_update(self.model.daemon_update_params(), true, cx);
+    }
+
+    pub(crate) fn show_github_tickets(&self) -> bool {
+        self.model.show_github_tickets.unwrap_or(true)
+    }
+
+    pub(crate) fn toggle_github_tickets(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.send_update(
+            zaino_protocol::SettingsUpdateParams {
+                show_github_tickets: Some(!self.show_github_tickets()),
+                ..Default::default()
+            },
+            false,
+            cx,
+        );
+    }
+
+    fn send_update(
+        &mut self,
+        params: zaino_protocol::SettingsUpdateParams,
+        save_draft: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         self.busy = true;
-        let params = self.model.daemon_update_params();
         let sent = self.model.draft();
         let (tx, rx) = oneshot::channel();
         self.rt.spawn(async move {
@@ -604,7 +692,14 @@ impl SettingsPage {
             drop(this.update(cx, |page, cx| {
                 page.busy = false;
                 match result {
-                    Ok(settings) => page.model.apply_saved(&settings, &sent),
+                    Ok(settings) => {
+                        if save_draft {
+                            page.model.apply_saved(&settings, &sent);
+                        } else {
+                            page.model.show_github_tickets = Some(settings.show_github_tickets);
+                        }
+                        cx.emit(SettingsEvent::ClientSettingsChanged);
+                    }
                     Err(err) => {
                         tracing::warn!(error = %err, "settings.update failed");
                         page.model.set_error(err.to_string());
@@ -968,6 +1063,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn sidebar_progress_switch_persists_with_other_client_settings(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(CLIENT_SETTINGS_FILE);
+        let page =
+            app.update(|cx| cx.new(|cx| SettingsPage::new(rt.clone(), Some(path.clone()), cx)));
+        let wait = |app: &mut TestAppContext, ready: &dyn Fn(&mut TestAppContext) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready(app) {
+                assert!(Instant::now() < deadline);
+                rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+                app.run_until_parked();
+            }
+        };
+        wait(app, &|app| {
+            app.update(|cx| page.read(cx).client_settings_writable)
+        });
+        app.update(|cx| assert!(page.read(cx).show_session_progress_in_sidebar()));
+        app.update(|cx| {
+            page.update(cx, SettingsPage::toggle_show_session_progress_in_sidebar);
+        });
+        wait(app, &|_| {
+            ClientSettings::load_from_path(&path).is_ok_and(|settings| {
+                !settings.show_session_progress_in_sidebar && !settings.reduce_motion
+            })
+        });
+        app.update(|cx| {
+            page.update(cx, SettingsPage::toggle_show_session_progress_in_sidebar);
+        });
+        wait(app, &|_| {
+            ClientSettings::load_from_path(&path)
+                .is_ok_and(|settings| settings.show_session_progress_in_sidebar)
+        });
+    }
+
+    #[gpui::test]
     async fn remote_rtk_actions_use_the_remote_daemon(app: &mut TestAppContext) {
         use crate::daemon_client::MockDaemonClient;
 
@@ -1086,6 +1222,7 @@ mod tests {
                 local: None,
                 host_paths: None,
                 connections: None,
+                progress_subscriptions: Vec::new(),
                 rt: rt.clone(),
                 model: SettingsViewModel::new(ClientSettings::default()),
                 focus: SettingsFocus::new(cx),
@@ -1157,6 +1294,7 @@ mod tests {
                 local: None,
                 host_paths: None,
                 connections: None,
+                progress_subscriptions: Vec::new(),
                 rt,
                 model,
                 focus,

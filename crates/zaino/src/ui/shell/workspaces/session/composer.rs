@@ -1,15 +1,18 @@
 use std::collections::HashSet;
+use std::time::Instant;
 
 use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    Styled as _, Window, div, px, svg,
 };
 use zaino_protocol::{SessionCancelParams, SessionDto, SessionPromptParams, SessionStateKind};
 
+use super::motion_enabled;
 use super::timeline::HarnessCommand;
 use super::{ZainoShell, harness_display_name};
+use crate::model::progress::SessionProgressView;
 use crate::theme::{colors, layout};
-use crate::ui::{KeyboardControl as _, text_input::composer_field};
+use crate::ui::{KeyboardControl as _, progress_pill, text_input::composer_field};
 
 const ZAINO_COMMANDS: &[(&str, &str)] = &[
     ("clear", "Clear the composer draft"),
@@ -90,29 +93,30 @@ impl Drop for Draft {
 
 impl ZainoShell {
     pub(in crate::ui::shell) fn offline_draft(
-        &self,
+        &mut self,
         window: &Window,
         cx: &mut Context<Self>,
+        now: Instant,
     ) -> Option<Div> {
         if self.state.route != crate::model::NavRoute::Workspace {
             return None;
         }
-        let model = &self.workspace_shell.model;
-        let super::Tab::Session(id) = model.active()? else {
+        let super::Tab::Session(id) = self.workspace_shell.model.active()?.clone() else {
             return None;
         };
-        let session = model.session(id)?;
+        let session = SessionDto::clone(self.workspace_shell.model.session(&id)?);
         if session.read_only || session.archived {
             return None;
         }
-        Some(self.render_composer(session, window, cx))
+        Some(self.render_composer(&session, window, cx, now))
     }
 
     pub(in crate::ui::shell::workspaces) fn render_composer(
-        &self,
+        &mut self,
         session: &SessionDto,
         window: &Window,
         cx: &mut Context<Self>,
+        now: Instant,
     ) -> Div {
         let dock = div().w_full().max_w(px(620.0)).px(px(20.0)).pb(px(14.0));
         if session.read_only || session.archived {
@@ -124,6 +128,7 @@ impl ZainoShell {
                     .to_owned(),
             );
         }
+        let context_row = self.composer_context_row(session, window, cx, now);
         let Some(draft) = self.workspace_shell.sessions.drafts.get(&session.id) else {
             return dock;
         };
@@ -159,6 +164,7 @@ impl ZainoShell {
         );
         if self.client.is_none() {
             return dock
+                .child(context_row)
                 .children(self.completion_menu(session, draft, cx))
                 .child(
                     div()
@@ -197,7 +203,8 @@ impl ZainoShell {
                 .child(if draft.sending { "Sending…" } else { "Send" })
                 .on_click(cx.listener(move |shell, _, _, cx| shell.send_prompt(&id, cx)))
         };
-        dock.children(self.completion_menu(session, draft, cx))
+        dock.child(context_row)
+            .children(self.completion_menu(session, draft, cx))
             .child(
                 div()
                     .flex()
@@ -215,7 +222,6 @@ impl ZainoShell {
                             .justify_between()
                             .items_center()
                             .child(self.render_session_selections(session, cx))
-                            .children(self.diff_pill(cx))
                             .child(
                                 send.keyboard_control()
                                     .cursor_pointer()
@@ -226,6 +232,113 @@ impl ZainoShell {
                             ),
                     ),
             )
+    }
+
+    fn composer_context_row(
+        &mut self,
+        session: &SessionDto,
+        window: &Window,
+        cx: &mut Context<Self>,
+        now: Instant,
+    ) -> Div {
+        let title = session.title.clone().unwrap_or_else(|| session.id.clone());
+        let view = SessionProgressView::from_session(
+            session.progress.as_ref(),
+            session.state,
+            &title,
+            crate::model::progress::now_epoch_ms(),
+            self.show_github_tickets(cx),
+        );
+        let animate = motion_enabled(window, cx);
+        self.workspace_shell
+            .sessions
+            .progress_pill
+            .prepare(&session.id, &view.step, animate, now);
+        let pill = progress_pill::render_progress_pill(
+            &view,
+            &self.workspace_shell.sessions.progress_pill,
+            &self.fonts,
+            now,
+            window,
+        );
+        let pill = if view.ticket.has_binding() {
+            let open_id = session.id.clone();
+            pill.cursor_pointer().on_click(cx.listener(
+                move |shell, event: &gpui::ClickEvent, _, cx| {
+                    shell.open_ticket_details(
+                        &open_id,
+                        crate::ui::views::ticket_details::TicketDetailsAnchor::Pill,
+                        event.position(),
+                        cx,
+                    );
+                },
+            ))
+        } else {
+            pill
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .mb(px(8.0))
+            .children(self.branch_chip(session))
+            .child(pill)
+            .children(self.diff_pill(cx))
+    }
+
+    fn branch_chip(&self, session: &SessionDto) -> Option<gpui::Stateful<Div>> {
+        let workspace = self
+            .workspace_shell
+            .model
+            .workspace(&session.workspace_id)?;
+        let branch = workspace.branch.as_ref()?;
+        let color = super::super::workspace_color(&workspace.id);
+        let initial = workspace
+            .name
+            .chars()
+            .next()
+            .map_or_else(String::new, |ch| ch.to_uppercase().collect::<String>());
+        Some(
+            div()
+                .id("composer-branch-chip")
+                .debug_selector(|| "composer-branch-chip".into())
+                .flex_shrink_0()
+                .h(px(30.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(layout::ROW_RADIUS))
+                .bg(colors::BG_INPUT.to_hsla())
+                .border_1()
+                .border_color(colors::BORDER.to_hsla())
+                .child(
+                    div()
+                        .size(px(18.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .bg(gpui::Hsla { a: 0.15, ..color })
+                        .text_color(color)
+                        .child(initial),
+                )
+                .child(
+                    svg()
+                        .path("icons/branch.svg")
+                        .size(px(12.0))
+                        .text_color(colors::TEXT_3.to_hsla()),
+                )
+                .child(
+                    div()
+                        .font_family(self.fonts.mono.clone())
+                        .text_size(px(11.5))
+                        .text_color(colors::TEXT_2.to_hsla())
+                        .child(branch.clone()),
+                ),
+        )
     }
 
     fn edit_prompt(&mut self, id: &str, text: &str, caret: usize, cx: &mut Context<Self>) {

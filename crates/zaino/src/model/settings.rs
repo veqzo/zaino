@@ -85,6 +85,8 @@ pub(crate) struct ClientSettings {
     pub custom_remote_template: String,
     /// Reduce motion preference (`DESIGN.md` §5.1).
     pub reduce_motion: bool,
+    /// Show the Session Progress line on sidebar Session rows (`DESIGN.md` §16.2, §16.5).
+    pub show_session_progress_in_sidebar: bool,
 }
 
 impl Default for ClientSettings {
@@ -95,6 +97,7 @@ impl Default for ClientSettings {
             custom_local_template: "code --goto {path}:{line}".to_owned(),
             custom_remote_template: String::new(),
             reduce_motion: false,
+            show_session_progress_in_sidebar: true,
         }
     }
 }
@@ -409,6 +412,7 @@ pub(crate) struct SettingsSnapshot {
 /// Pure view model for the Settings page.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SettingsViewModel {
+    pub(crate) show_github_tickets: Option<bool>,
     client: ClientSettings,
     daemon: Option<DaemonStatusResult>,
     sync: Option<SyncStatusResult>,
@@ -453,6 +457,7 @@ impl SettingsViewModel {
     }
 
     fn apply_server_settings(&mut self, settings: &SettingsGetResult, keep_changes: bool) {
+        self.show_github_tickets = Some(settings.show_github_tickets);
         let server_machine = settings.machine.clone().unwrap_or_default();
         let server_remote = settings.remote.clone().unwrap_or_default();
         let machine_changed = keep_changes && self.machine.trim() != self.saved.machine;
@@ -526,6 +531,7 @@ impl SettingsViewModel {
             },
             search_roots: (self.search_roots != self.saved.search_roots)
                 .then(|| self.search_roots.clone()),
+            show_github_tickets: None,
             recent_directories: None,
         }
     }
@@ -541,6 +547,7 @@ impl SettingsViewModel {
 
     /// Applies a `settings.update` result without discarding edits made while it was in flight.
     pub fn apply_saved(&mut self, result: &SettingsGetResult, sent: &SettingsDraft) {
+        self.show_github_tickets = Some(result.show_github_tickets);
         let server_machine = result.machine.clone().unwrap_or_default();
         let server_remote = result.remote.clone().unwrap_or_default();
         if self.machine == sent.machine {
@@ -672,6 +679,11 @@ impl SettingsViewModel {
         self.client.reduce_motion = reduce_motion;
     }
 
+    /// Sets whether sidebar Session rows show the Session Progress line.
+    pub fn set_show_session_progress_in_sidebar(&mut self, show: bool) {
+        self.client.show_session_progress_in_sidebar = show;
+    }
+
     /// Replaces the draft of a text field.
     pub(crate) fn set_text(&mut self, field: SettingsField, text: String) {
         let draft = match field {
@@ -775,6 +787,11 @@ impl SettingsViewModel {
     pub const fn reduce_motion(&self) -> bool {
         self.client.reduce_motion
     }
+
+    /// Returns whether sidebar Session rows show the Session Progress line.
+    pub const fn show_session_progress_in_sidebar(&self) -> bool {
+        self.client.show_session_progress_in_sidebar
+    }
 }
 
 #[cfg(test)]
@@ -808,6 +825,7 @@ mod tests {
             machine: Some("laptop".to_owned()),
             remote: Some("git@example.com:zaino.git".to_owned()),
             search_roots: vec!["/home/me/code".to_owned()],
+            show_github_tickets: true,
             recent_directories: Vec::new(),
         }
     }
@@ -956,6 +974,45 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_progress_setting_defaults_on_and_old_files_load() {
+        assert!(ClientSettings::default().show_session_progress_in_sidebar);
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("client-settings.json");
+        std::fs::write(&path, r#"{"reduce_motion":true}"#).expect("write old settings");
+        let loaded = ClientSettings::load_from_path(&path).expect("load old settings");
+        assert!(loaded.reduce_motion);
+        assert!(
+            loaded.show_session_progress_in_sidebar,
+            "settings files without the new field default to on"
+        );
+    }
+
+    #[test]
+    fn client_settings_round_trip_sidebar_progress_setting() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("client-settings.json");
+        let mut settings = ClientSettings::default();
+        assert!(settings.show_session_progress_in_sidebar);
+        settings.show_session_progress_in_sidebar = false;
+        settings.save_to_path(&path).expect("save");
+
+        let loaded = ClientSettings::load_from_path(&path).expect("load");
+        assert!(!loaded.show_session_progress_in_sidebar);
+        assert!(!loaded.reduce_motion);
+        assert_eq!(loaded.daemons, settings.daemons);
+    }
+
+    #[test]
+    fn settings_view_model_toggles_sidebar_progress_setting() {
+        let mut model = SettingsViewModel::new(ClientSettings::default());
+        assert!(model.show_session_progress_in_sidebar());
+        model.set_show_session_progress_in_sidebar(false);
+        assert!(!model.show_session_progress_in_sidebar());
+        model.set_show_session_progress_in_sidebar(true);
+        assert!(model.show_session_progress_in_sidebar());
+    }
+
+    #[test]
     fn missing_client_settings_file_returns_defaults() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let loaded =
@@ -1029,6 +1086,7 @@ mod tests {
                 machine: Some("desktop".to_owned()),
                 remote: Some("git@example.com:zaino.git".to_owned()),
                 search_roots: vec!["/home/me/code".to_owned()],
+                show_github_tickets: true,
                 recent_directories: Vec::new(),
             },
             &sent,

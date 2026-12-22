@@ -8,6 +8,14 @@ mod harness_kind;
 mod jsonrpc;
 mod lineup;
 mod methods;
+mod progress;
+pub use progress::{
+    BindingSource, METHOD_SESSION_PROGRESS_PIN, METHOD_SESSION_PROGRESS_REFRESH,
+    METHOD_SESSION_PROGRESS_SHOWN, METHOD_SESSION_PROGRESS_UNPIN, ParentSpec, PinProgressParams,
+    RefreshProgressResult, SessionProgress, SessionStep, ShownSessionsParams, SpecCounts,
+    StepEntry, StepStatus, TicketBinding, TicketData, TicketError, TicketSnapshot, TicketState,
+    UNKNOWN_TICKET, main_plan_entries, parse_ticket_reference,
+};
 mod rtk;
 mod text;
 mod usage;
@@ -68,7 +76,7 @@ pub use methods::{
     SyncStatusChangedNotification, SyncStatusResult, TokenEstimateDto, UpstreamStatusDto,
     WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
 };
-pub use text::escape_terminal_text;
+pub use text::{escape_terminal_text, progress_text};
 
 /// Current integer wire protocol version negotiated during `initialize`.
 pub const PROTOCOL_VERSION: u32 = 3;

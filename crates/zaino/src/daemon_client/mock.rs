@@ -13,14 +13,15 @@ use zaino_protocol::{
     EffectiveComputeParams, EffectiveComputeResult, HarnessKind, InitializeResult,
     PackagesAddParams, PackagesAddResult, PackagesCheckUpdatesResult, PackagesDiscoverParams,
     PackagesDiscoverResult, PackagesListResult, PackagesRemoveParams, PackagesRemoveResult,
-    PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, SessionArchiveParams,
-    SessionArchiveResult, SessionCancelParams, SessionCancelResult, SessionCreateParams,
-    SessionCreateResult, SessionDto, SessionGetParams, SessionGetResult, SessionListParams,
-    SessionListResult, SessionPermissionParams, SessionPermissionResult, SessionPromptParams,
-    SessionPromptResult, SessionSetModeParams, SessionSetModeResult, SessionSetModelParams,
-    SessionSetModelResult, SessionStateKind, SessionSubscribeParams, SessionSubscribeResult,
-    SettingsGetResult, SettingsUpdateParams, StoreEntrySummary, SyncRunResult, SyncStatusResult,
-    WorkspaceAddParams, WorkspaceAddResult, WorkspaceDto, WorkspaceListResult,
+    PackagesUpdateParams, PackagesUpdateResult, ProtocolVersion, RefreshProgressResult,
+    SessionArchiveParams, SessionArchiveResult, SessionCancelParams, SessionCancelResult,
+    SessionCreateParams, SessionCreateResult, SessionDto, SessionGetParams, SessionGetResult,
+    SessionListParams, SessionListResult, SessionPermissionParams, SessionPermissionResult,
+    SessionPromptParams, SessionPromptResult, SessionSetModeParams, SessionSetModeResult,
+    SessionSetModelParams, SessionSetModelResult, SessionStateKind, SessionSubscribeParams,
+    SessionSubscribeResult, SettingsGetResult, SettingsUpdateParams, ShownSessionsParams,
+    StoreEntrySummary, SyncRunResult, SyncStatusResult, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceDto, WorkspaceListResult,
 };
 
 use zaino_protocol::{LineupActivateParams, LineupListResult, UsageGetResult, UsageRefreshParams};
@@ -125,8 +126,11 @@ pub struct MockDaemonClient {
     sessions: Mutex<Vec<SessionDto>>,
     session_configs: Mutex<HashMap<String, zaino_protocol::SessionEffectiveConfig>>,
     session_events: Mutex<Vec<zaino_protocol::SessionEventEnvelope>>,
+    progress_refresh_calls: Mutex<Vec<SessionGetParams>>,
+    progress_shown_calls: Mutex<Vec<Vec<String>>>,
     lineups: Mutex<LineupListResult>,
     lineup_refusal: Mutex<Option<String>>,
+    pub(crate) unknown_ticket: AtomicBool,
     fail_usage: AtomicBool,
     rtk: Mutex<zaino_protocol::RtkStatus>,
     usage: Mutex<UsageGetResult>,
@@ -220,6 +224,7 @@ impl MockDaemonClient {
                 machine: Some("mock-machine".to_owned()),
                 remote: None,
                 search_roots: Vec::new(),
+                show_github_tickets: true,
                 recent_directories: Vec::new(),
             }),
             last_settings_update: Mutex::new(None),
@@ -269,8 +274,11 @@ impl MockDaemonClient {
             sessions: Mutex::new(Vec::new()),
             session_configs: Mutex::default(),
             session_events: Mutex::new(Vec::new()),
+            progress_refresh_calls: Mutex::new(Vec::new()),
+            progress_shown_calls: Mutex::new(Vec::new()),
             lineups: Mutex::new(LineupListResult::default()),
             lineup_refusal: Mutex::new(None),
+            unknown_ticket: AtomicBool::new(false),
             fail_usage: AtomicBool::new(false),
             rtk: Mutex::new(zaino_protocol::RtkStatus {
                 other_tool: false,
@@ -537,6 +545,52 @@ impl MockDaemonClient {
             .insert(id, config);
     }
 
+    /// Returns every `session.progress.refresh` call received so far.
+    pub fn progress_refresh_calls(&self) -> Vec<SessionGetParams> {
+        self.progress_refresh_calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    /// Returns every `session.progress.shown` Session list received so far.
+    pub fn progress_shown_calls(&self) -> Vec<Vec<String>> {
+        self.progress_shown_calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    /// Replaces a Session's Session Progress payload.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_session_progress(
+        &self,
+        id: &str,
+        progress: Option<zaino_protocol::SessionProgress>,
+    ) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("mock lock")
+            .iter_mut()
+            .find(|session| session.id == id)
+        {
+            session.progress = progress;
+        }
+    }
+
+    /// Replaces a Session's Daemon-reported state.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_session_state(&self, id: &str, state: SessionStateKind) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("mock lock")
+            .iter_mut()
+            .find(|session| session.id == id)
+        {
+            session.state = state;
+        }
+    }
+
     /// Supplies persisted Session history without sending a live notification.
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn record_session_event(&self, event: zaino_protocol::SessionEventEnvelope) {
@@ -556,6 +610,9 @@ impl MockDaemonClient {
                 zaino_protocol::SessionEventKind::StateChanged { state, error, .. } => {
                     session.state = *state;
                     session.error.clone_from(error);
+                }
+                zaino_protocol::SessionEventKind::ProgressChanged { progress } => {
+                    session.progress = Some(progress.clone());
                 }
                 _ => {}
             }
@@ -1071,6 +1128,9 @@ impl DaemonClient for MockDaemonClient {
                 .map_err(|_| DaemonClientError::Transport {
                     detail: "mock lock poisoned".to_owned(),
                 })?;
+            if let Some(show) = params.show_github_tickets {
+                guard.show_github_tickets = show;
+            }
             if let Some(machine) = params.machine {
                 guard.machine = Some(machine);
             }
@@ -1423,6 +1483,7 @@ impl DaemonClient for MockDaemonClient {
                 })?;
             let id = format!("sess-{}", guard.len() + 1);
             let session = SessionDto {
+                progress: None,
                 mode: None,
                 id,
                 workspace_id: params.workspace_id,
@@ -1697,6 +1758,89 @@ impl DaemonClient for MockDaemonClient {
                 events,
                 latest_seq,
             })
+        })
+    }
+
+    /// Set the manual Ticket binding.
+    fn session_progress_pin(
+        &self,
+        params: zaino_protocol::PinProgressParams,
+    ) -> ClientFuture<'_, RefreshProgressResult> {
+        Box::pin(async move {
+            if params.ticket.is_some() && self.unknown_ticket.load(Ordering::SeqCst) {
+                return Err(DaemonClientError::Rpc {
+                    code: zaino_protocol::UNKNOWN_TICKET,
+                    message: "Unknown Ticket".into(),
+                    data: None,
+                });
+            }
+            let binding = params
+                .ticket
+                .as_deref()
+                .and_then(zaino_protocol::parse_ticket_reference)
+                .map(|(repo, number)| zaino_protocol::TicketBinding {
+                    repo: repo.unwrap_or("octo/project").into(),
+                    number,
+                    source: zaino_protocol::BindingSource::Pin,
+                });
+            let progress = zaino_protocol::SessionProgress {
+                binding,
+                pinned: true,
+                ..Default::default()
+            };
+            self.set_session_progress(&params.session_id, Some(progress.clone()));
+            Ok(RefreshProgressResult {
+                progress: Some(progress),
+            })
+        })
+    }
+    /// Remove the manual Ticket binding.
+    fn session_progress_unpin(
+        &self,
+        params: SessionGetParams,
+    ) -> ClientFuture<'_, RefreshProgressResult> {
+        Box::pin(async move {
+            let progress = zaino_protocol::SessionProgress::default();
+
+            self.set_session_progress(&params.session_id, Some(progress.clone()));
+            Ok(RefreshProgressResult {
+                progress: Some(progress),
+            })
+        })
+    }
+    fn session_progress_refresh(
+        &self,
+        params: SessionGetParams,
+    ) -> ClientFuture<'_, RefreshProgressResult> {
+        Box::pin(async move {
+            self.progress_refresh_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params.clone());
+            let progress = self
+                .sessions
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .iter()
+                .find(|session| session.id == params.session_id)
+                .and_then(|session| session.progress.clone());
+            Ok(RefreshProgressResult { progress })
+        })
+    }
+
+    fn session_progress_shown(&self, params: ShownSessionsParams) -> ClientFuture<'_, ()> {
+        Box::pin(async move {
+            self.progress_shown_calls
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".to_owned(),
+                })?
+                .push(params.session_ids);
+            Ok(())
         })
     }
 }

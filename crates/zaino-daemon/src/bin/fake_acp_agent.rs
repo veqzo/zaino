@@ -230,6 +230,11 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
         match method {
             "initialize" => {
+                if scenario == "require_plan"
+                    && !msg["params"]["clientCapabilities"]["plan"].is_object()
+                {
+                    return Err("missing ACP plan capability".into());
+                }
                 let supports_load = scenario != "no_load_session";
                 if let Some(req_id) = id {
                     send_json(

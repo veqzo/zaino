@@ -5,7 +5,11 @@ pub(crate) mod adapter;
 mod config;
 mod credential_relay;
 mod discovery;
+pub(crate) mod gh_write;
+pub(crate) mod github;
+mod progress;
 pub(crate) mod store;
+pub(crate) mod ticket_cache;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -140,14 +144,25 @@ struct SessionRecord {
     /// Relays shared login links while `acp` runs.
     relay: Option<CredentialRelay>,
     config_options: HashMap<SelectionKind, String>,
+    // While pinned, keep the latest signal for unpin.
+    observed: Option<zaino_protocol::TicketBinding>,
+    gh_writes: gh_write::Tracker,
     archiving: bool,
     store: SessionDiskStore,
 }
 
 impl SessionRecord {
     fn metadata(&self) -> PersistedSessionMeta {
+        let mut dto = self.dto.clone();
+        // Keep the binding in metadata. The event log supplies the Step on recovery.
+        dto.progress = dto.progress.filter(|p| p.binding.is_some() || p.pinned);
+        if let Some(progress) = &mut dto.progress {
+            progress.step = None;
+            progress.github = zaino_protocol::TicketSnapshot::default();
+        }
         PersistedSessionMeta {
-            dto: self.dto.clone(),
+            observed: self.observed.clone(),
+            dto,
             effective_config: self.effective_config.clone(),
             pending_results: self.pending_results.clone(),
             cwd: self.cwd.clone(),
@@ -239,6 +254,9 @@ pub(crate) struct SessionManager {
     next_reservation_seq: AtomicU64,
     endpoint: std::net::SocketAddr,
     sessions: RwLock<BTreeMap<String, Arc<SessionEntry>>>,
+    github_enabled: tokio::sync::watch::Sender<bool>,
+    ticket_requests: Mutex<ticket_cache::Requests>,
+    ticket_bindings_changed: tokio::sync::Notify,
     result_ready: Arc<tokio::sync::Notify>,
     next_session_seq: AtomicU64,
     next_perm_seq: AtomicU64,
@@ -263,7 +281,11 @@ impl SessionManager {
         usage: Arc<crate::usage::UsageManager>,
     ) -> Result<Self, std::io::Error> {
         let store = SessionDiskStore::new(paths.data_dir());
-        let loaded = store.load_all()?;
+        let loaded = store.load_all(|id| {
+            harnesses
+                .resolve(id)
+                .and_then(|adapter| adapter.config_harness())
+        })?;
         let mut sessions = BTreeMap::new();
         let mut max_seq_num = 0_u64;
 
@@ -294,6 +316,7 @@ impl SessionManager {
                     orchestration: meta.orchestration,
                     parent_id: meta.parent_id,
                     pending_results: meta.pending_results,
+                    observed: meta.observed,
                     dto: meta.dto,
                     cwd: meta.cwd,
                     agent_session_id: meta.agent_session_id,
@@ -306,6 +329,7 @@ impl SessionManager {
                     acp: None,
                     relay: None,
                     config_options: HashMap::new(),
+                    gh_writes: gh_write::Tracker::default(),
                     archiving: false,
                     store: store.clone(),
                 }),
@@ -320,6 +344,14 @@ impl SessionManager {
             discovery: discovery::Registry::default(),
             reserved_children: std::sync::Mutex::new(HashMap::new()),
             next_reservation_seq: AtomicU64::new(1),
+            github_enabled: tokio::sync::watch::Sender::new(
+                crate::identity::load_preferences(&paths)
+                    .map_err(std::io::Error::other)?
+                    .show_github_tickets
+                    .unwrap_or(true),
+            ),
+            ticket_requests: Mutex::default(),
+            ticket_bindings_changed: tokio::sync::Notify::new(),
             result_ready: Arc::default(),
             next_session_seq: AtomicU64::new(max_seq_num + 1),
             next_perm_seq: AtomicU64::new(1),
@@ -442,6 +474,14 @@ impl SessionManager {
         slot: Option<ChildSlotGuard>,
     ) -> Result<SessionDto, SessionError> {
         let workspace = self.workspaces.get(&params.workspace_id)?;
+        let remote = self.workspaces.github_remote(&workspace.id)?;
+        let binding = workspace.branch.as_deref().and_then(|branch| {
+            progress::ticket_binding(
+                branch,
+                remote.as_ref().map(|r| r.repository.as_str()),
+                zaino_protocol::BindingSource::Branch,
+            )
+        });
         let paths = self.paths.clone();
         let requested_role = params.role.clone();
         let env_role = self.env_role.clone();
@@ -502,6 +542,10 @@ impl SessionManager {
         let missing = discovery::missing(discovery.as_ref()).await;
         let now = now_epoch_ms();
         let dto = SessionDto {
+            progress: binding.map(|binding| zaino_protocol::SessionProgress {
+                binding: Some(binding),
+                ..zaino_protocol::SessionProgress::default()
+            }),
             id: session_id.clone(),
             workspace_id: workspace.id,
             harness: adapter.id().to_owned(),
@@ -538,6 +582,8 @@ impl SessionManager {
             acp: Some(Arc::clone(&acp)),
             relay,
             config_options: HashMap::new(),
+            observed: None,
+            gh_writes: gh_write::Tracker::default(),
             archiving: false,
             store: self.store.clone(),
         };
@@ -571,6 +617,13 @@ impl SessionManager {
                 error: None,
             },
         );
+        if let Some(progress) = record.dto.progress.clone() {
+            record_and_emit(
+                &mut record,
+                &self.notifications,
+                SessionEventKind::ProgressChanged { progress },
+            );
+        }
         if missing {
             warn_missing_tools(&mut record, &self.notifications);
         }
@@ -592,6 +645,9 @@ impl SessionManager {
         drop(sessions);
         drop(tree);
 
+        if final_dto.progress.is_some() {
+            self.ticket_bindings_changed.notify_one();
+        }
         self.spawn_incoming_pump(session_id, entry, acp, in_rx);
         launch.keep_config();
         Ok(final_dto)
@@ -686,6 +742,37 @@ impl SessionManager {
                 });
             }
 
+            let first_prompt = !matches!(source, PromptSource::Child { .. })
+                && guard.dto.progress.as_ref().is_none_or(|p| {
+                    if p.pinned {
+                        guard.observed.is_none()
+                    } else {
+                        p.binding.is_none()
+                    }
+                })
+                && !guard
+                    .events
+                    .iter()
+                    .any(|e| matches!(e.event, SessionEventKind::PromptSubmitted { .. }));
+            let binding = if first_prompt {
+                let remote = self.workspaces.github_remote(&guard.dto.workspace_id)?;
+                progress::ticket_binding(
+                    &text,
+                    remote.as_ref().map(|r| r.repository.as_str()),
+                    zaino_protocol::BindingSource::FirstPrompt,
+                )
+            } else {
+                None
+            };
+            let pinned = guard.dto.progress.as_ref().is_some_and(|p| p.pinned);
+            let changed = binding.is_some() && !pinned;
+            if let Some(binding) = binding {
+                if pinned {
+                    guard.observed = Some(binding);
+                } else {
+                    guard.dto.progress.get_or_insert_default().binding = Some(binding);
+                }
+            }
             record_and_emit(
                 &mut guard,
                 &self.notifications,
@@ -706,6 +793,15 @@ impl SessionManager {
                     }
                 },
             );
+            if changed {
+                self.ticket_bindings_changed.notify_one();
+                let progress = guard.dto.progress.clone().unwrap_or_default();
+                record_and_emit(
+                    &mut guard,
+                    &self.notifications,
+                    SessionEventKind::ProgressChanged { progress },
+                );
+            }
             guard.active_turn = Some(ActiveTurn::default());
             set_state(
                 &mut guard,
@@ -1124,6 +1220,7 @@ impl SessionManager {
             let mut guard = entry.record.lock().await;
             guard.archiving = true;
             guard.dto.archived = true;
+            self.ticket_bindings_changed.notify_one();
             guard.active_turn = None;
             guard.pending_permissions.clear();
             clear_live_selections(&mut guard, &self.notifications);
@@ -1390,7 +1487,45 @@ impl SessionManager {
                         {
                             notice = Some(failure);
                         }
+                        let mut changed = progress::reduce(&mut guard.dto.progress, &event);
+                        if matches!(
+                            update["sessionUpdate"].as_str(),
+                            Some("tool_call" | "tool_call_update")
+                        ) {
+                            let remote = manager
+                                .workspaces
+                                .github_remote(&guard.dto.workspace_id)
+                                .ok()
+                                .flatten();
+                            let writes = guard
+                                .gh_writes
+                                .observe(update, remote.as_ref().map(|r| r.repository.as_str()));
+                            if !writes.is_empty()
+                                && let Some(remote) = remote
+                            {
+                                manager.ticket_writes(&remote.host, &writes).await;
+                            }
+                            for write in &writes {
+                                if guard.dto.progress.as_ref().is_some_and(|p| p.pinned) {
+                                    let mut signal = None;
+                                    if progress::apply_gh_write(&mut signal, write) {
+                                        guard.observed = signal.and_then(|p| p.binding);
+                                    }
+                                } else {
+                                    changed |=
+                                        progress::apply_gh_write(&mut guard.dto.progress, write);
+                                }
+                            }
+                        }
                         record_and_emit(&mut guard, &manager.notifications, event);
+                        if changed {
+                            let progress = guard.dto.progress.clone().unwrap_or_default();
+                            record_and_emit(
+                                &mut guard,
+                                &manager.notifications,
+                                SessionEventKind::ProgressChanged { progress },
+                            );
+                        }
                     }
                     AcpIncoming::SelectionChanged(change) => {
                         let mut guard = entry.record.lock().await;

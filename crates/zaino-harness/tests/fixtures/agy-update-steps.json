@@ -1,0 +1,82 @@
+[
+  {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "call_7865638939816758129",
+    "name": "update_steps",
+    "args": {
+      "steps": [
+        {
+          "status": "done",
+          "title": "One"
+        },
+        {
+          "status": "in_progress",
+          "title": "Two"
+        },
+        {
+          "status": "pending",
+          "title": "Three"
+        }
+      ]
+    },
+    "status": "in_progress",
+    "kind": "other",
+    "title": "Run update_steps",
+    "rawInput": {
+      "steps": [
+        {
+          "status": "done",
+          "title": "One"
+        },
+        {
+          "status": "in_progress",
+          "title": "Two"
+        },
+        {
+          "status": "pending",
+          "title": "Three"
+        }
+      ]
+    }
+  },
+  {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "call_7865638939816758129",
+    "name": "update_steps",
+    "args": {
+      "steps": [
+        {
+          "status": "done",
+          "title": "One"
+        },
+        {
+          "status": "in_progress",
+          "title": "Two"
+        },
+        {
+          "status": "pending",
+          "title": "Three"
+        }
+      ]
+    },
+    "status": "completed",
+    "kind": "other",
+    "title": "Run update_steps",
+    "rawInput": {
+      "steps": [
+        {
+          "status": "done",
+          "title": "One"
+        },
+        {
+          "status": "in_progress",
+          "title": "Two"
+        },
+        {
+          "status": "pending",
+          "title": "Three"
+        }
+      ]
+    }
+  }
+]

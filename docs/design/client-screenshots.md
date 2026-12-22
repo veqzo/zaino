@@ -17,4 +17,4 @@ Compare numbered files with the same names under `docs/design/screenshots/`.
 Effective config, Skill packages and its Add package dialog have no reference image.
 To add a state, add a `shot` call in `crates/zaino/src/ui/shell/screenshots.rs`.
 Its closure can open a menu or dialog in the current window. Calls share window
-state and run in order. Change the synthetic data in `screenshots/demo.rs`.
+state and run in order. Change the synthetic data in `crates/zaino/tests/fixtures/screenshot_demo.rs`.

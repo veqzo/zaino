@@ -1,3 +1,4 @@
+#[path = "../../../tests/fixtures/screenshot_demo.rs"]
 mod demo;
 use super::{AgentConfigMode, SidebarItem, ZainoShell};
 use crate::{
@@ -16,7 +17,7 @@ use std::{
 type Setup<'a> = dyn Fn(&mut ZainoShell, &mut gpui::Window, &mut gpui::Context<ZainoShell>) + 'a;
 
 #[test]
-#[ignore = "requires a headless renderer, run scripts/screenshots.sh"]
+#[ignore = "#249 requires a headless renderer, run scripts/screenshots.sh"]
 fn capture_client_views() -> anyhow::Result<()> {
     // A direct --ignored run must never load or save the developer's tab layout.
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");

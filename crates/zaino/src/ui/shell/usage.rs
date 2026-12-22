@@ -1,18 +1,19 @@
 //! Sidebar, notice, and Lineups table for Daemon Usage limits.
 
-use std::collections::BTreeSet;
-use std::time::Instant;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px, rgb, svg,
+    Context, Div, Hsla, InteractiveElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb, svg,
 };
 use zaino_protocol::{
     HarnessKind, UsageGetResult, UsageRefreshParams, UsageSnapshot, UsageStatus, UsageWindowDto,
 };
 
-use crate::theme::colors;
+use crate::motion::Tween;
+use crate::theme::{colors, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::segmented::SlidingHighlight;
 
@@ -23,6 +24,7 @@ mod suggestions;
 use suggestions::{LastSwitch, NoticeKey, Suggestion};
 const WARNING_PERCENT: f64 = 80.0;
 const PERIOD_WIDTHS: [f32; 2] = [42.0; 2];
+const USAGE_BAR_DURATION: Duration = Duration::from_millis(320);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Period {
@@ -93,6 +95,63 @@ pub(super) struct UsageView {
     dismissed: Vec<NoticeKey>,
     last_switch: Option<LastSwitch>,
     period_highlight: Option<SlidingHighlight>,
+    bars: BTreeMap<HarnessKind, BarMotion>,
+}
+
+struct BarMotion {
+    width: Tween,
+    tint_progress: Tween,
+    from_tint: Hsla,
+    to_tint: Hsla,
+}
+
+impl BarMotion {
+    fn new(ratio: f32, tint: Hsla, reduce_motion: bool, now: Instant) -> Self {
+        Self {
+            width: Tween::settled_at(ratio, USAGE_BAR_DURATION, reduce_motion, now),
+            tint_progress: Tween::settled_at(1.0, USAGE_BAR_DURATION, reduce_motion, now),
+            from_tint: tint,
+            to_tint: tint,
+        }
+    }
+
+    fn prepare(&mut self, ratio: f32, tint: Hsla, reduce_motion: bool, now: Instant) {
+        self.width.set_reduce_motion(reduce_motion);
+        self.tint_progress.set_reduce_motion(reduce_motion);
+        self.width.retarget_at(ratio, now);
+        if self.to_tint != tint {
+            self.from_tint = self.tint_at(now);
+            self.to_tint = tint;
+            self.tint_progress = Tween::settled_at(0.0, USAGE_BAR_DURATION, reduce_motion, now);
+            self.tint_progress.retarget_at(1.0, now);
+        }
+    }
+
+    fn active_at(&self, now: Instant) -> bool {
+        self.width.active_at(now) || self.tint_progress.active_at(now)
+    }
+
+    fn width_at(&self, now: Instant) -> f32 {
+        self.width.value_at(now)
+    }
+
+    fn tint_at(&self, now: Instant) -> Hsla {
+        mix_hsla(
+            self.from_tint,
+            self.to_tint,
+            self.tint_progress.value_at(now),
+        )
+    }
+}
+
+fn mix_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    Hsla {
+        h: from.h + (to.h - from.h) * t,
+        s: from.s + (to.s - from.s) * t,
+        l: from.l + (to.l - from.l) * t,
+        a: from.a + (to.a - from.a) * t,
+    }
 }
 
 impl UsageView {
@@ -194,13 +253,14 @@ impl ZainoShell {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        now: Instant,
+        _now: Instant,
     ) -> Option<Div> {
         if !self.usage.supported {
             return None;
         }
+        let now = cx.background_executor().now();
+        let reduce_motion = cx.reduce_motion();
         let state = &mut self.usage;
-        let reduce_motion = self.state.reduce_motion;
         let highlight = state.period_highlight.get_or_insert_with(|| {
             SlidingHighlight::new(&PERIOD_WIDTHS, state.period.index(), reduce_motion)
         });
@@ -212,17 +272,17 @@ impl ZainoShell {
         let span = highlight.span_at(now);
         let highlight = div()
             .absolute()
-            .left(px(span.left))
+            .left(unit(span.left))
             .top_0()
-            .w(px(span.width))
-            .h(px(20.0))
-            .rounded(px(7.0))
+            .w(unit(span.width))
+            .h(unit(20.0))
+            .rounded(unit(7.0))
             .bg(colors::BG_SEGMENT.to_hsla());
         let tabs = Period::ALL
             .into_iter()
             .map(|period| {
                 button(period.id(), period.label())
-                    .w(px(42.0))
+                    .w(unit(42.0))
                     .relative()
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.usage.period = period;
@@ -242,12 +302,12 @@ impl ZainoShell {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(unit(4.0))
                     .child(
                         div()
                             .relative()
                             .flex()
-                            .rounded(px(7.0))
+                            .rounded(unit(7.0))
                             .bg(colors::BG_RAISED.to_hsla())
                             .child(highlight)
                             .children(tabs),
@@ -255,7 +315,7 @@ impl ZainoShell {
                     .child(
                         button("usage-pins", "+")
                             .track_focus(trigger)
-                            .w(px(20.0))
+                            .w(unit(20.0))
                             .on_click(cx.listener(|shell, _, _, cx| {
                                 shell.usage.pins_open = !shell.usage.pins_open;
                                 cx.notify();
@@ -263,9 +323,12 @@ impl ZainoShell {
                     ),
             );
 
-        let rows = HarnessKind::ALL
+        let visible: Vec<HarnessKind> = HarnessKind::ALL
             .into_iter()
             .filter(|harness| !state.hidden.contains(harness))
+            .collect();
+        let rows = visible
+            .into_iter()
             .map(|harness| {
                 let value = state
                     .windows(harness)
@@ -275,6 +338,18 @@ impl ZainoShell {
                     .max_by(f64::total_cmp);
                 let percent = percent_label(value, "unknown");
                 let tint = bar_color(harness, value);
+                let percent_tint = usage_text_color(value);
+                let ratio = value.map_or(0.0, percent_ratio);
+                let motion = state
+                    .bars
+                    .entry(harness)
+                    .or_insert_with(|| BarMotion::new(ratio, tint, reduce_motion, now));
+                motion.prepare(ratio, tint, reduce_motion, now);
+                if motion.active_at(now) {
+                    window.request_animation_frame();
+                }
+                let displayed_ratio = motion.width_at(now);
+                let displayed_tint = motion.tint_at(now);
                 div()
                     .id(format!("usage-harness-{}", harness.as_str()))
                     .debug_selector(|| format!("usage-sidebar-{}-{percent}", harness.as_str()))
@@ -283,9 +358,9 @@ impl ZainoShell {
                     .cursor_pointer()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .p(px(4.0))
-                    .rounded(px(7.0))
+                    .gap(unit(4.0))
+                    .p(unit(4.0))
+                    .rounded(unit(7.0))
                     .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                     .on_click(cx.listener(|shell, _, window, cx| {
                         shell.activate_sidebar(crate::model::SidebarItem::Lineups, window, cx);
@@ -296,22 +371,23 @@ impl ZainoShell {
                             .items_center()
                             .justify_between()
                             .child(harness_label(harness))
-                            .child(div().text_color(tint).child(percent)),
+                            .child(div().text_color(percent_tint.to_hsla()).child(percent)),
                     )
                     .child(
                         div()
-                            .h(px(4.0))
+                            .h(unit(4.0))
                             .rounded_full()
                             .bg(colors::TRACK.to_hsla())
-                            .when_some(value, |bar, percent| {
-                                bar.child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .w(gpui::relative(percent_ratio(percent)))
-                                        .bg(tint),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .debug_selector(|| {
+                                        format!("usage-sidebar-bar-{}", harness.as_str())
+                                    })
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(gpui::relative(displayed_ratio))
+                                    .bg(displayed_tint),
+                            ),
                     )
             })
             .collect::<Vec<_>>();
@@ -353,11 +429,11 @@ impl ZainoShell {
                 .flex_shrink_0()
                 .border_t_1()
                 .border_color(colors::BORDER_FAINT.to_hsla())
-                .p(px(6.0))
+                .p(unit(6.0))
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
-                .text_size(px(11.0))
+                .gap(unit(3.0))
+                .text_size(unit(11.0))
                 .child(header)
                 .children(rows)
                 .children(pins),
@@ -530,7 +606,7 @@ impl ZainoShell {
 
 fn section_label(label: &'static str) -> Div {
     div()
-        .text_size(px(10.5))
+        .text_size(unit(10.5))
         .text_color(colors::TEXT_MUTED.to_hsla())
         .child(label)
 }
@@ -547,13 +623,13 @@ fn button(
         .keyboard_control()
         .cursor_pointer()
         .flex_shrink_0()
-        .h(px(20.0))
-        .px(px(6.0))
-        .rounded(px(6.0))
+        .h(unit(20.0))
+        .px(unit(6.0))
+        .rounded(unit(6.0))
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.0))
+        .text_size(unit(11.0))
         .text_color(colors::TEXT.to_hsla())
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
         .child(label.into())
@@ -563,15 +639,23 @@ fn harness_label(harness: HarnessKind) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(5.0))
+        .gap(unit(5.0))
         .text_color(colors::TEXT.to_hsla())
         .child(
             svg()
                 .path(harness.icon_path())
-                .size(px(11.0))
+                .size(unit(11.0))
                 .text_color(rgb(harness.identity_rgb())),
         )
         .child(harness.display_name())
+}
+
+fn usage_text_color(value: Option<f64>) -> crate::theme::ColorToken {
+    match value {
+        Some(pct) if pct >= WARNING_PERCENT => colors::WARNING,
+        Some(_) => colors::TEXT_2,
+        None => colors::TEXT_MUTED,
+    }
 }
 
 fn bar_color(harness: HarnessKind, value: Option<f64>) -> gpui::Hsla {
@@ -579,6 +663,20 @@ fn bar_color(harness: HarnessKind, value: Option<f64>) -> gpui::Hsla {
         Some(pct) if pct >= WARNING_PERCENT => colors::WARNING.to_hsla(),
         Some(_) => rgb(harness.identity_rgb()).into(),
         None => colors::TEXT_MUTED.to_hsla(),
+    }
+}
+
+#[cfg(test)]
+mod sidebar_color_tests {
+    use super::usage_text_color;
+    use crate::theme::colors;
+
+    #[test]
+    fn usage_numbers_warn_at_eighty_percent_and_mute_unknown() {
+        assert_eq!(usage_text_color(None), colors::TEXT_MUTED);
+        assert_eq!(usage_text_color(Some(79.9)), colors::TEXT_2);
+        assert_eq!(usage_text_color(Some(80.0)), colors::WARNING);
+        assert_eq!(usage_text_color(Some(100.0)), colors::WARNING);
     }
 }
 

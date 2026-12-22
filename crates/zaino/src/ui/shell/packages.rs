@@ -364,6 +364,8 @@ mod tests {
             .expect("inspect sidebar focus");
         };
         app.run_until_parked();
+        press(app, "tab", Some(SidebarItem::NewSession));
+        press(app, "tab", Some(SidebarItem::Search));
         press(app, "tab", Some(SidebarItem::AgentConfig));
         press(app, "tab", Some(SidebarItem::SkillPackages));
         press(app, "tab", Some(SidebarItem::Lineups));
@@ -396,7 +398,7 @@ mod tests {
         })
         .expect("switch to offline screen");
         app.run_until_parked();
-        press(app, "tab", Some(SidebarItem::AgentConfig));
+        press(app, "tab", Some(SidebarItem::NewSession));
         press(app, "shift-tab", None);
         app.update(|cx| {
             window.update(cx, |shell, window, _| {
@@ -404,7 +406,7 @@ mod tests {
             })
         })
         .expect("inspect Retry focus");
-        press(app, "tab", Some(SidebarItem::AgentConfig));
+        press(app, "tab", Some(SidebarItem::NewSession));
     }
 
     #[gpui::test]

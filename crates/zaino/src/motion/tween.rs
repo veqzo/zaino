@@ -15,7 +15,11 @@ pub struct Tween {
 impl Tween {
     /// Creates a settled tween at `initial` with the given transition duration.
     pub fn settled(initial: f32, dur: Duration, reduce_motion: bool) -> Self {
-        let now = Instant::now();
+        Self::settled_at(initial, dur, reduce_motion, Instant::now())
+    }
+
+    /// Creates a settled tween on the supplied clock.
+    pub fn settled_at(initial: f32, dur: Duration, reduce_motion: bool, now: Instant) -> Self {
         Self {
             from: initial,
             to: initial,
@@ -121,6 +125,14 @@ mod tests {
 
         assert!((tween.value_at(mid) - mid_val).abs() < 1e-4);
         assert!((tween.value_at(mid + dur) - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn settled_tween_on_a_supplied_clock_is_inactive_immediately() {
+        let t0 = Instant::now();
+        let tween = Tween::settled_at(4.0, Duration::from_millis(220), false, t0);
+        assert!(!tween.active_at(t0));
+        assert!((tween.value_at(t0) - 4.0).abs() < f32::EPSILON);
     }
 
     #[test]

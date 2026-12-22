@@ -34,26 +34,48 @@ fn bayer_threshold(cx: usize, cy: usize) -> f32 {
 ///
 /// Uses a 10px grid of 6px squares. Returns an empty list when `reduce_motion` is `true`
 /// or `panel_width <= 0.0` / `panel_height <= 0.0`.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "grid cell counts are bounded by UI panel pixel dimensions"
-)]
 pub fn lit_cells(
     t: f32,
     panel_width: f32,
     panel_height: f32,
     reduce_motion: bool,
 ) -> Vec<DitherCell> {
-    if reduce_motion || panel_width <= 0.0 || panel_height <= 0.0 {
+    lit_cells_scaled(t, panel_width, panel_height, reduce_motion, 1.0)
+}
+
+/// Computes lit cells for the Pixel Wave in window pixels at `scale`.
+///
+/// The wave is defined at 100 % UI scale (`scale = 1.0`, a 16px rem). The grid, squares,
+/// span, wave amplitude and width all scale together so the look is the same at every rem
+/// size (`DESIGN.md` §3, §5.4 A).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "grid cell counts are bounded by UI panel pixel dimensions"
+)]
+pub fn lit_cells_scaled(
+    t: f32,
+    panel_width: f32,
+    panel_height: f32,
+    reduce_motion: bool,
+    scale: f32,
+) -> Vec<DitherCell> {
+    if reduce_motion
+        || !scale.is_finite()
+        || scale <= 0.0
+        || panel_width <= 0.0
+        || panel_height <= 0.0
+    {
         return Vec::new();
     }
 
+    let width = panel_width / scale;
+    let height = panel_height / scale;
     let t = t.clamp(0.0, 1.0);
-    let cols = (panel_width / 10.0).ceil() as usize;
-    let rows = (panel_height / 10.0).ceil() as usize;
-    let front = -160.0 + t * (panel_width + 320.0);
+    let cols = (width / 10.0).ceil() as usize;
+    let rows = (height / 10.0).ceil() as usize;
+    let front = -160.0 + t * (width + 320.0);
 
     let mut cells = Vec::new();
     for cy in 0..rows {
@@ -69,9 +91,9 @@ pub fn lit_cells(
                     DitherTone::Success
                 };
                 cells.push(DitherCell {
-                    x,
-                    y,
-                    size: 6.0,
+                    x: x * scale,
+                    y: y * scale,
+                    size: 6.0 * scale,
                     tone,
                 });
             }
@@ -82,7 +104,7 @@ pub fn lit_cells(
 
 #[cfg(test)]
 mod tests {
-    use super::{DitherTone, lit_cells};
+    use super::{DitherTone, lit_cells, lit_cells_scaled};
 
     #[test]
     fn lit_cells_moves_wavefront_across_panel_and_splits_tones() {
@@ -100,5 +122,19 @@ mod tests {
     #[test]
     fn lit_cells_disables_wave_under_reduce_motion() {
         assert_eq!(lit_cells(0.5, 1020.0, 780.0, true).len(), 0);
+    }
+
+    #[test]
+    fn lit_cells_scales_grid_and_squares_with_rem() {
+        let base = lit_cells_scaled(0.5, 1020.0, 780.0, false, 1.0);
+        let scaled = lit_cells_scaled(0.5, 1020.0 * 1.25, 780.0 * 1.25, false, 1.25);
+        assert_eq!(base.len(), scaled.len());
+        for (unit, big) in base.iter().zip(scaled.iter()) {
+            assert!((big.x - unit.x * 1.25).abs() < 1e-3);
+            assert!((big.y - unit.y * 1.25).abs() < 1e-3);
+            assert!((big.size - 7.5).abs() < 1e-3);
+            assert_eq!(unit.tone, big.tone);
+        }
+        assert_eq!(lit_cells_scaled(0.5, 1020.0, 780.0, false, 0.0).len(), 0);
     }
 }

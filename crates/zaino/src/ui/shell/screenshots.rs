@@ -154,9 +154,26 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.sync.clear_toast();
         s.refresh_sync_state(cx);
     })?;
-    shot("03-panel", &|s, _, cx| {
+    shot("12-pixel-wave-early", &|s, _, cx| {
         s.sync.close_conflict_popover();
+        s.show_pixel_wave_at(0.25, cx);
+    })?;
+    shot("12-pixel-wave-mid", &|s, _, cx| {
+        s.show_pixel_wave_at(0.5, cx);
+    })?;
+    shot("12-pixel-wave-late", &|s, _, cx| {
+        s.show_pixel_wave_at(0.75, cx);
+    })?;
+    shot("03-panel", &|s, _, cx| {
+        s.clear_pixel_wave(cx);
         s.toggle_panel(cx);
+    })?;
+    shot("03-panel-page", &|s, w, cx| {
+        s.activate_sidebar(SidebarItem::Lineups, w, cx);
+    })?;
+    shot("13-diff-list", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
+        s.show_diff_panel(cx);
     })?;
     shot("14-diff-modified", &|s, _, cx| {
         s.change_workspace_tabs(cx, |m| {
@@ -166,7 +183,10 @@ fn capture_client_views() -> anyhow::Result<()> {
             })
         });
     })?;
-    shot("06-new-session", &|s, _, cx| s.open_new_session_tab(cx))?;
+    shot("06-new-session", &|s, _, cx| {
+        s.toggle_panel(cx);
+        s.open_new_session_tab(cx);
+    })?;
     shot("07-lineups", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Lineups, w, cx);
         s.lineups.freeze_orb(0.6, None, cx);

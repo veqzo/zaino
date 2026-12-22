@@ -33,8 +33,9 @@ use crate::model::{
     AgentConfigMode, ConnectionState, NavRoute, ShellState, SidebarItem, SyncAction, SyncBadge,
     SyncToast, SyncViewModel,
 };
-use crate::theme::{colors, layout};
+use crate::theme::{colors, layout, unit};
 use crate::ui::agent_config::AgentConfigFiles;
+use crate::ui::pixel_wave::PixelWave;
 use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
 use crate::ui::sidebar::{SidebarFocus, render_sidebar};
 use crate::ui::sync_row::SyncPulseRing;
@@ -89,6 +90,8 @@ pub struct ZainoShell {
     pin_dialog: Option<ticket_pin::Dialog>,
     ticket_details: crate::ui::views::ticket_details::TicketDetailsState,
     reported_shown: Option<Vec<String>>,
+    pixel_wave: gpui::Entity<PixelWave>,
+    wave_visibility: Option<gpui::Subscription>,
 }
 
 impl ZainoShell {
@@ -147,6 +150,7 @@ impl ZainoShell {
         let effective_view = cx.new(|cx| {
             EffectiveConfigView::new(Arc::clone(&tokio_rt), fonts.clone(), reduce_motion, cx)
         });
+        let pixel_wave = cx.new(|_| PixelWave::new());
         let mut shell = Self {
             tokio_rt,
             fonts,
@@ -190,6 +194,8 @@ impl ZainoShell {
             pin_dialog: None,
             ticket_details: crate::ui::views::ticket_details::TicketDetailsState::default(),
             reported_shown: None,
+            pixel_wave,
+            wave_visibility: None,
         };
         let subscription = cx.subscribe(
             &shell.settings_page,
@@ -910,14 +916,15 @@ impl ZainoShell {
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .pt(px(layout::MAIN_PANEL_MARGIN))
-            .pr(px(layout::MAIN_PANEL_MARGIN))
-            .pb(px(layout::MAIN_PANEL_MARGIN))
+            .pt(unit(layout::MAIN_PANEL_MARGIN))
+            .pr(unit(layout::MAIN_PANEL_MARGIN))
+            .pb(unit(layout::MAIN_PANEL_MARGIN))
             .child(
                 div()
+                    .debug_selector(|| "main-panel".into())
                     .size_full()
                     .relative()
-                    .rounded(px(layout::PANEL_RADIUS))
+                    .rounded(unit(layout::PANEL_RADIUS))
                     .border_1()
                     .border_color(colors::BORDER_FAINT.to_hsla())
                     .bg(colors::BG_SURFACE.to_hsla())
@@ -932,7 +939,8 @@ impl ZainoShell {
                     })
                     .children(usage_notice)
                     .child(div().flex_1().min_h(px(0.0)).child(content))
-                    .children(island),
+                    .children(island)
+                    .child(self.pixel_wave.clone()),
             )
     }
     fn dismiss_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1264,6 +1272,20 @@ impl Render for ZainoShell {
             self.state.reduce_motion = reduce_motion;
             self.mode_highlight.set_reduce_motion(reduce_motion);
         }
+        if self.wave_visibility.is_none() {
+            let wave = self.pixel_wave.downgrade();
+            self.wave_visibility = Some(window.observe_window_visibility(
+                move |visibility, _window, cx| {
+                    drop(wave.update(cx, |wave, cx| {
+                        wave.set_visible(visibility.is_visible(), cx);
+                    }));
+                },
+            ));
+        }
+        let window_visible = window.is_visible();
+        self.pixel_wave.update(cx, |wave, cx| {
+            wave.set_visible(window_visible, cx);
+        });
 
         let now = Instant::now();
 
@@ -1292,6 +1314,7 @@ impl Render for ZainoShell {
             Self::activate_sidebar,
         );
         let main_panel = self.render_main_panel(window, cx, now);
+        let right_panel = self.render_right_panel(window, cx, now);
         if !self.state.reduce_motion
             && matches!(self.state.route, NavRoute::AgentConfig(_))
             && self.mode_highlight.active_at(now)
@@ -1382,6 +1405,7 @@ impl Render for ZainoShell {
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(sidebar)
             .child(main_panel)
+            .child(right_panel)
             .when_some(popover, gpui::ParentElement::child)
             .when_some(context_menu, gpui::ParentElement::child)
             .when_some(ticket_details, gpui::ParentElement::child)

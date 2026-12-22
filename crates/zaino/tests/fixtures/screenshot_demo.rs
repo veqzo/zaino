@@ -11,10 +11,11 @@ use zaino_protocol::{
 pub(super) const FILE: &str = "crates/zaino-ui/src/tab_bar.rs";
 pub(super) const FIRST_LINEUP: &str = "claude";
 
-pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<String> {
+pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(String, String)> {
     use HarnessKind::{Agy, Claude};
     use SessionStateKind::{Error, NeedsYou, Running, WaitingForReply};
     let mut active = None;
+    let mut subagents = None;
     for (path, sessions) in [
         (
             "zaino",
@@ -51,31 +52,130 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<String
                 .await?
                 .session;
             client.set_session_state(&session.id, state);
+            if path == "zaino-wt-login" && subagents.is_none() {
+                subagents = Some(session.id.clone());
+            }
             active.get_or_insert(session.id);
         }
     }
     let id = active.ok_or_else(|| anyhow::anyhow!("missing demo Session"))?;
+    let subagents = subagents.ok_or_else(|| anyhow::anyhow!("missing sub-agent Session"))?;
+    for (seq, timestamp_ms, event) in [
+        (
+            1,
+            0,
+            SessionEventKind::PromptSubmitted {
+                text: PROMPT.into(),
+            },
+        ),
+        (
+            2,
+            100,
+            SessionEventKind::AgentMessageChunk { text: REPLY.into() },
+        ),
+        (
+            3,
+            200,
+            SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "plan_update",
+                    "plan": {"type": "items", "planId": "plan", "entries": [
+                        {"content": "Inspect close_tab and focus wiring", "status": "completed"},
+                        {"content": "Restore focus to the adjacent tab", "status": "completed"},
+                        {"content": "Add a GPUI test", "status": "in_progress"},
+                        {"content": "Run UI tests and verify", "status": "pending"}
+                    ]},
+                }),
+            },
+        ),
+        (
+            4,
+            300,
+            SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "rg",
+                    "title": "rg 'fn close_tab' crates/zaino-ui/src",
+                    "kind": "execute", "status": "in_progress",
+                    "rawInput": {"command": "rg 'fn close_tab' crates/zaino-ui/src"},
+                }),
+            },
+        ),
+        (
+            5,
+            342,
+            SessionEventKind::AgentUpdate {
+                update: serde_json::json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "rg",
+                    "status": "completed",
+                    "content": [
+                        {"type": "content", "content": {
+                            "type": "text",
+                            "text": "tab_bar.rs:142: pub fn close_tab(&mut self, ix: usize)",
+                        }},
+                    ],
+                }),
+            },
+        ),
+        (
+            6,
+            350,
+            SessionEventKind::PermissionRequested {
+                request_id: "test".into(),
+                tool_call_id: None,
+                title: "cargo test -p zaino-ui tab_bar_test".into(),
+                policy_files: vec!["standard-dev.toml".into()],
+                options: [("allow_once", "Allow once"), ("reject_once", "Deny")]
+                    .map(|(kind, name)| PermissionOptionDto {
+                        option_id: kind.into(),
+                        kind: kind.into(),
+                        name: name.into(),
+                    })
+                    .into(),
+            },
+        ),
+    ] {
+        client.record_session_event(SessionEventEnvelope {
+            session_id: id.clone(),
+            seq,
+            timestamp_ms,
+            event,
+        });
+    }
     for (seq, event) in (1..).zip([
         SessionEventKind::PromptSubmitted {
-            text: PROMPT.into(),
+            text: "Prevent duplicate OAuth refreshes when the token expires.".into(),
         },
-        SessionEventKind::AgentMessageChunk { text: REPLY.into() },
-        SessionEventKind::PermissionRequested {
-            request_id: "test".into(),
-            tool_call_id: None,
-            title: "cargo test -p zaino-ui tab_bar_test".into(),
-            policy_files: vec![],
-            options: [("allow_once", "Allow once"), ("reject_once", "Deny")]
-                .map(|(kind, name)| PermissionOptionDto {
-                    option_id: kind.into(),
-                    kind: kind.into(),
-                    name: name.into(),
-                })
+        SessionEventKind::AgentMessageChunk {
+            text: "I added a single-flight mutex and started sub-agents to check the callers."
                 .into(),
+        },
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "sub-1",
+                "title": "Trace AuthClient callers", "kind": "other",
+                "_meta": {"subagent": true}, "status": "in_progress",
+                "rawInput": {"command": "4 crates · 7 call sites"},
+            }),
+        },
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "sub-2",
+                "title": "Check zaino-sync retries", "kind": "other",
+                "_meta": {"subagent": true}, "status": "pending",
+                "rawInput": {"command": "retry.rs"},
+            }),
+        },
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "sub-3",
+                "title": "Review refresh mutex", "kind": "other",
+                "_meta": {"subagent": true}, "status": "completed",
+                "rawInput": {"command": "pkce.rs"},
+            }),
         },
     ]) {
         client.record_session_event(SessionEventEnvelope {
-            session_id: id.clone(),
+            session_id: subagents.clone(),
             seq,
             timestamp_ms: 0,
             event,
@@ -101,7 +201,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<String
     client.set_settings(settings);
     config(client, &id);
     lineups(client);
-    Ok(id)
+    Ok((id, subagents))
 }
 
 fn config(client: &MockDaemonClient, session: &str) {

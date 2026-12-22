@@ -1,12 +1,12 @@
 use gpui::prelude::FluentBuilder as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Context, Div, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    div, list, px,
+    Animation, AnimationExt as _, AnyElement, BoxShadow, Context, Div, Hsla,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, div, list, px,
 };
 use zaino_protocol::{
     PermissionDecision, PermissionOptionDto, SessionArchiveParams, SessionDto,
@@ -16,15 +16,28 @@ use zaino_protocol::{
 mod composer;
 mod effective;
 mod island;
+mod motion;
 mod timeline;
 
-use self::timeline::{Content, Permission, PermissionStatus, PreparedEvent, StepStatus, Timeline};
+use self::motion::{
+    ColorTransition, DECK_FAN_DURATION, PERMISSION_BORDER_DURATION, PERMISSION_BUTTONS_DURATION,
+    PLAN_COLOR_DURATION, TOOL_OUTPUT_DURATION,
+};
+use self::timeline::{
+    Content, Permission, PermissionStatus, PreparedEvent, StepStatus, Timeline, ToolStatus,
+};
 use super::{Tab, ZainoShell};
-use crate::theme::{colors, layout};
+use crate::theme::{ColorToken, colors, layout, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::pixel_wave::PixelWave;
 
 const REPLAY_BATCH: usize = 128;
+
+struct RowRender<'a> {
+    window: &'a mut Window,
+    now: Instant,
+    reduce: bool,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct PermissionButton {
@@ -125,13 +138,15 @@ impl ZainoShell {
         let id = session.id.clone();
         let archiving = self.workspace_shell.sessions.archiving.contains(&id);
         div()
+            .debug_selector(|| "session-meta".into())
             .w_full()
-            .max_w(px(660.0))
-            .px(px(20.0))
-            .py(px(8.0))
+            .max_w(unit(660.0))
+            .px(unit(20.0))
+            .pt(unit(18.0))
+            .pb(unit(8.0))
             .border_b_1()
             .border_color(colors::BORDER_FAINT.to_hsla())
-            .text_size(px(12.0))
+            .text_size(unit(12.0))
             .text_color(colors::TEXT_3.to_hsla())
             .flex()
             .justify_between()
@@ -144,8 +159,10 @@ impl ZainoShell {
                     .keyboard_control()
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(4.0))
+                    .px(unit(8.0))
+                    .py(unit(2.0))
+                    .rounded(unit(7.0))
+                    .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                     .child(if archiving { "Archiving…" } else { "Archive" })
                     .on_click(cx.listener(move |shell, _, _, cx| shell.archive_session(&id, cx))),
             )
@@ -528,12 +545,16 @@ impl ZainoShell {
         animate: bool,
     ) -> Div {
         let mut column = div()
+            .debug_selector(|| "session-column".into())
             .flex()
             .flex_col()
             .flex_1()
-            .min_h(px(0.0))
+            .min_h(unit(0.0))
             .w_full()
-            .max_w(px(660.0));
+            .max_w(unit(660.0))
+            .px(unit(20.0))
+            .pt(unit(14.0))
+            .pb(unit(4.0));
         if let Some(timeline) = self.workspace_shell.sessions.timelines.get(&session.id) {
             let id = session.id.clone();
             let weak = cx.weak_entity();
@@ -542,16 +563,28 @@ impl ZainoShell {
                     .id("session-timeline")
                     .debug_selector(|| "session-timeline".into())
                     .flex_1()
-                    .min_h(px(0.0))
+                    .min_h(unit(0.0))
                     .w_full()
                     .child(
-                        list(timeline.list.clone(), move |index, _, cx| {
+                        list(timeline.list.clone(), move |index, window, cx| {
+                            let now = cx.background_executor().now();
+                            let reduce = !motion_enabled(window, cx);
                             let Some(shell) = weak.upgrade() else {
                                 return div().into_any_element();
                             };
                             let shell = shell.read(cx);
                             let row = &shell.workspace_shell.sessions.timelines[&id].rows[index];
-                            shell.render_timeline_row(&id, index, row, &weak)
+                            shell.render_timeline_row(
+                                &id,
+                                index,
+                                row,
+                                &weak,
+                                RowRender {
+                                    window,
+                                    now,
+                                    reduce,
+                                },
+                            )
                         })
                         .size_full(),
                     ),
@@ -563,14 +596,27 @@ impl ZainoShell {
         column
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "timeline row and card counts fit in f32 pixels"
+    )]
     fn render_timeline_row(
         &self,
         id: &str,
         index: usize,
         row: &timeline::Row,
         shell: &WeakEntity<Self>,
+        mut render: RowRender<'_>,
     ) -> AnyElement {
         let seq = row.seq;
+        let fresh = row.fresh.replace(false);
+        let (rise, rise_active) = row
+            .rise
+            .borrow_mut()
+            .progress(fresh, render.now, render.reduce);
+        if rise_active {
+            render.window.request_animation_frame();
+        }
         let toggle = |label: &'static str| {
             let id = id.to_owned();
             let shell = shell.clone();
@@ -594,167 +640,321 @@ impl ZainoShell {
             Content::User(text) => div().flex().justify_end().child(
                 marked("user", seq)
                     .max_w(gpui::relative(0.82))
-                    .rounded(px(14.0))
-                    .bg(colors::BG_HOVER.to_hsla())
-                    .px(px(15.0))
-                    .py(px(10.0))
+                    .rounded(unit(14.0))
+                    .bg(colors::USER_MESSAGE.to_hsla())
+                    .px(unit(15.0))
+                    .py(unit(10.0))
+                    .line_height(gpui::relative(1.6))
                     .child(text.clone()),
             ),
             Content::ChildResult(text) => div().child(
                 marked("child-result", seq)
+                    .line_height(gpui::relative(1.6))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(text.clone()),
             ),
-            Content::Agent(text) => div().child(marked("agent", seq).child(text.clone())),
-            Content::Permission(permission) => self.render_permission(id, seq, permission, shell),
-            Content::Plan(steps) => {
+            Content::Agent(text) => div().child(
+                marked("agent", seq)
+                    .line_height(gpui::relative(1.6))
+                    .child(text.clone()),
+            ),
+            Content::Permission(permission) => {
+                self.render_permission(id, index, seq, permission, shell, &mut render)
+            }
+            Content::Plan(plan) => {
+                let steps = &plan.steps;
                 let done = steps
                     .iter()
                     .filter(|step| step.status == StepStatus::Done)
                     .count();
+                let now = render.now;
+                let reduce = render.reduce;
+                let segment_colors = {
+                    let mut bar = plan.bar.borrow_mut();
+                    let mut segments = Vec::with_capacity(steps.len());
+                    let mut active = false;
+                    for (index, step) in steps.iter().enumerate() {
+                        let target = step_bar_color(step.status);
+                        if index >= bar.len() {
+                            bar.push(ColorTransition::settled(target, PLAN_COLOR_DURATION));
+                        }
+                        let transition = &mut bar[index];
+                        active = transition.retarget_at(target, now, reduce, PLAN_COLOR_DURATION)
+                            || active;
+                        segments.push(transition.color_at(now));
+                    }
+                    bar.truncate(steps.len());
+                    if active {
+                        render.window.request_animation_frame();
+                    }
+                    segments
+                };
                 div().child(
                     marked("plan", seq)
-                        .rounded(px(16.0))
+                        .rounded(unit(16.0))
                         .bg(colors::BG_CARD.to_hsla())
                         .border_1()
                         .border_color(colors::BORDER_CARD.to_hsla())
-                        .p(px(14.0))
+                        .px(unit(16.0))
+                        .py(unit(14.0))
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
                         .child(
                             div()
                                 .flex()
                                 .justify_between()
-                                .child("Plan")
-                                .child(format!("{done}/{}", steps.len())),
+                                .items_center()
+                                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Plan"))
+                                .child(
+                                    div()
+                                        .text_color(colors::TEXT_3.to_hsla())
+                                        .child(format!("{done}/{}", steps.len())),
+                                ),
                         )
-                        .child(div().flex().gap(px(2.0)).children(steps.iter().map(|step| {
-                            div()
-                                .h(px(5.0))
-                                .flex_1()
-                                .rounded(px(2.0))
-                                .bg(step_color(step.status))
-                        })))
+                        .child(
+                            div().my(unit(8.0)).flex().gap(unit(3.0)).children(
+                                segment_colors
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(index, color)| {
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("session-plan-segment-{seq}-{index}")
+                                            })
+                                            .h(unit(5.0))
+                                            .flex_1()
+                                            .rounded(unit(3.0))
+                                            .bg(color)
+                                    }),
+                            ),
+                        )
                         .children(steps.iter().map(|step| {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(unit(10.0))
+                                .h(unit(24.0))
+                                .text_color(step_text_color(step.status).to_hsla())
                                 .child(
                                     div()
-                                        .size(px(7.0))
+                                        .size(unit(7.0))
                                         .flex_shrink_0()
                                         .rounded_full()
-                                        .bg(step_color(step.status)),
+                                        .bg(step_dot_color(step.status).to_hsla()),
                                 )
                                 .child(step.text.clone())
                         })),
                 )
             }
-            Content::Tool(tool) => div()
-                .font_family(self.fonts.mono.clone())
-                .text_size(px(12.0))
-                .child(toggle("tool").child(
-                    format!("{} {}{}", if tool.expanded { "▾" } else { "▸" },
-                    tool.title, tool.duration.map_or_else(String::new, |ms| format!(" · {ms}ms"))),
-                ))
-                .children(tool.expanded.then(|| {
-                    marked("tool-output", seq)
-                        .mt(px(6.0))
-                        .pl(px(10.0))
-                        .border_l(px(2.0))
-                        .border_color(colors::BORDER.to_hsla())
-                        .children(tool.output.iter().map(|text| div().child(text.clone())))
-                }))
-                .children(tool.diffs.iter().enumerate().map(|(index, diff)| {
-                    div()
-                        .id(("diff", index))
-                        .debug_selector(move || format!("session-diff-{seq}"))
-                        .mt(px(8.0))
-                        .rounded(px(16.0))
-                        .bg(colors::BG_CARD.to_hsla())
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(colors::BORDER_CARD.to_hsla())
-                        .line_height(px(21.6))
-                        .child(
-                            div()
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .flex()
-                                .justify_between()
-                                .child(diff.path.clone())
-                                .child(format!("+{} −{}", diff.added, diff.removed)),
-                        )
-                        .when(diff.removed > 0, |el| {
-                            el.child(
+            Content::Tool(tool) => {
+                let (output, output_active) = tool.output_anim.borrow_mut().value(
+                    tool.expanded,
+                    render.now,
+                    render.reduce,
+                    TOOL_OUTPUT_DURATION,
+                );
+                if output_active {
+                    render.window.request_animation_frame();
+                }
+                let mut tool_row = div()
+                    .font_family(self.fonts.mono.clone())
+                    .text_size(unit(12.0))
+                    .text_color(colors::TEXT_3.to_hsla());
+                tool_row = tool_row.child(
+                    toggle("tool")
+                        .px(unit(4.0))
+                        .py(unit(2.0))
+                        .rounded(unit(7.0))
+                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .child(format!(
+                            "{} {}{}",
+                            if tool.expanded { "▾" } else { "▸" },
+                            tool.title,
+                            tool.duration
+                                .map_or_else(String::new, |ms| format!(" · {ms}ms"))
+                        )),
+                );
+                if output > 0.0 && !tool.output.is_empty() {
+                    let lines: usize = tool
+                        .output
+                        .iter()
+                        .map(|text| text.lines().count().max(1))
+                        .sum();
+                    let content_height = 14.0 + 17.0 * lines as f32;
+                    tool_row = tool_row.child(
+                        marked("tool-output", seq)
+                            .h(unit(content_height * output))
+                            .overflow_hidden()
+                            .child(
                                 div()
-                                    .px(px(12.0))
-                                    .bg(colors::DIFF_REMOVED.to_hsla())
-                                    .child(diff.before.clone()),
-                            )
-                        })
-                        .when(diff.added > 0, |el| {
-                            el.child(
+                                    .mt(unit(6.0))
+                                    .border_l(unit(2.0))
+                                    .border_color(colors::TREE_LINE.to_hsla())
+                                    .pl(unit(12.0))
+                                    .py(unit(4.0))
+                                    .text_size(unit(11.5))
+                                    .line_height(unit(17.0))
+                                    .text_color(colors::TEXT_2.to_hsla())
+                                    .children(
+                                        tool.output
+                                            .iter()
+                                            .flat_map(|text| text.lines())
+                                            .map(|line| div().child(line.to_owned())),
+                                    ),
+                            ),
+                    );
+                }
+                for (index, diff) in tool.diffs.iter().enumerate() {
+                    tool_row = tool_row.child(
+                        div()
+                            .id(("diff", index))
+                            .debug_selector(move || format!("session-diff-{seq}"))
+                            .mt(unit(8.0))
+                            .rounded(unit(14.0))
+                            .bg(colors::BG_CARD.to_hsla())
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(colors::BORDER_CARD.to_hsla())
+                            .line_height(gpui::relative(1.8))
+                            .text_color(colors::TEXT_2.to_hsla())
+                            .child(
                                 div()
-                                    .px(px(12.0))
-                                    .bg(colors::DIFF_ADDED.to_hsla())
-                                    .child(diff.after.clone()),
+                                    .px(unit(14.0))
+                                    .py(unit(7.0))
+                                    .bg(colors::BG_INPUT.to_hsla())
+                                    .flex()
+                                    .justify_between()
+                                    .child(diff.path.clone())
+                                    .child(format!("+{} −{}", diff.added, diff.removed)),
                             )
-                        })
-                })),
-            Content::Deck(tools, expanded) => {
+                            .when(diff.removed > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px(unit(14.0))
+                                        .py(unit(3.0))
+                                        .bg(colors::DIFF_REMOVED.to_hsla())
+                                        .child(diff.before.clone()),
+                                )
+                            })
+                            .when(diff.added > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px(unit(14.0))
+                                        .py(unit(3.0))
+                                        .bg(colors::DIFF_ADDED.to_hsla())
+                                        .child(diff.after.clone()),
+                                )
+                            }),
+                    );
+                }
+                tool_row
+            }
+            Content::Deck(deck) => {
+                let (fan, fan_active) = deck.fan.borrow_mut().value(
+                    deck.expanded,
+                    render.now,
+                    render.reduce,
+                    DECK_FAN_DURATION,
+                );
+                if fan_active {
+                    render.window.request_animation_frame();
+                }
+                let tools = &deck.tools;
                 let stack = tools.len().min(3);
-                let mut deck = toggle("deck").relative().h(if *expanded {
-                    px(64.0) * tools.len()
-                } else {
-                    px(56.0) + px(12.0) * stack.saturating_sub(1)
-                });
-                let count = if *expanded { tools.len() } else { stack };
+                let collapsed_height = 56.0 + 12.0 * stack.saturating_sub(1) as f32 + 2.0;
+                let fanned_height = 56.0 + 64.0 * tools.len().saturating_sub(1) as f32 + 2.0;
+                let height = collapsed_height + (fanned_height - collapsed_height) * fan;
+                let count = if deck.expanded { tools.len() } else { stack };
+                let mut deck_element = toggle("deck").relative().w_full().h(unit(height));
                 for index in (0..count).rev() {
-                    let inset = if *expanded { px(0.0) } else { px(16.0) * index };
-                    let top = px(if *expanded { 64.0 } else { 12.0 }) * index;
+                    let inset = 16.0 * index as f32 * (1.0 - fan);
+                    let top = (12.0 + (64.0 - 12.0) * fan) * index as f32;
                     let tool = &tools[index];
+                    let selector = if deck.expanded && index == 0 {
+                        format!("session-sub-agent-{seq}")
+                    } else {
+                        format!("session-sub-agent-card-{seq}-{index}")
+                    };
+                    let (state_label, state_color) = subagent_state(&tool.status);
+                    let subtitle = tool.subtitle();
                     let card = div()
+                        .id(gpui::SharedString::from(format!(
+                            "sub-agent-card-{seq}-{index}"
+                        )))
+                        .debug_selector(move || selector.clone())
                         .absolute()
-                        .top(top)
-                        .left(inset)
-                        .right(inset)
-                        .h(px(56.0))
-                        .rounded(px(12.0))
+                        .top(unit(top))
+                        .left(unit(inset))
+                        .right(unit(inset))
+                        .h(unit(56.0))
+                        .rounded(unit(14.0))
                         .border_1()
-                        .border_color(colors::BORDER_CARD.to_hsla())
-                        .bg(colors::BG_CARD.to_hsla())
-                        .px(px(12.0))
+                        .border_color(colors::BORDER_POPOVER.to_hsla())
+                        .bg(colors::SUBAGENT_BG[index % 3].to_hsla())
+                        .shadow(vec![BoxShadow {
+                            color: Hsla {
+                                h: 0.0,
+                                s: 0.0,
+                                l: 0.0,
+                                a: 0.4,
+                            },
+                            offset: gpui::point(
+                                px(0.0),
+                                unit(10.0).to_pixels(render.window.rem_size()),
+                            ),
+                            blur_radius: unit(24.0).to_pixels(render.window.rem_size()),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        }])
+                        .px(unit(16.0))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(if *expanded {
-                            tool.title.clone()
-                        } else {
-                            format!("Sub-agents · {}", tools.len()).into()
-                        })
-                        .children(expanded.then(|| {
+                        .child(
                             div()
-                                .text_color(colors::TEXT_MUTED.to_hsla())
-                                .child(tool.status.to_string())
-                        }));
-                    deck = deck.child(if *expanded && index == 0 {
-                        marked("sub-agent", seq).child(card).into_any_element()
-                    } else {
-                        card.into_any_element()
-                    });
+                                .flex_1()
+                                .min_w(unit(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(unit(2.0))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .truncate()
+                                        .child(tool.title.clone()),
+                                )
+                                .when_some(subtitle, |el, subtitle| {
+                                    el.child(
+                                        div()
+                                            .font_family(self.fonts.mono.clone())
+                                            .text_size(unit(11.0))
+                                            .text_color(colors::TEXT_3.to_hsla())
+                                            .truncate()
+                                            .child(subtitle),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(unit(12.5))
+                                .text_color(state_color.to_hsla())
+                                .child(state_label),
+                        );
+                    deck_element = deck_element.child(card);
                 }
-                div().child(deck)
+                div().child(deck_element)
             }
         };
         div()
             .id(("timeline-row", seq))
-            .px(px(20.0))
-            .pb(px(14.0))
-            .text_size(px(13.0))
-            .line_height(px(20.8))
+            .relative()
+            .top(unit(8.0 * (1.0 - rise)))
+            .opacity(rise)
+            .w_full()
+            .pb(unit(14.0))
+            .text_size(unit(13.0))
+            .line_height(gpui::relative(1.5))
             .text_color(colors::TEXT_BODY.to_hsla())
             .child(body)
             .into_any_element()
@@ -763,50 +963,105 @@ impl ZainoShell {
     fn render_permission(
         &self,
         id: &str,
+        index: usize,
         seq: u64,
         row: &Permission,
         shell: &WeakEntity<Self>,
+        render: &mut RowRender<'_>,
     ) -> Div {
+        let now = render.now;
+        let reduce = render.reduce;
         let pending = self
             .workspace_shell
             .sessions
             .answering
             .contains(&(id.to_owned(), row.request_id.clone()));
+        let border_token = permission_border(row.status, row.result.is_some());
+        let border_color = {
+            let mut border_anim = row.border_anim.borrow_mut();
+            let anim = border_anim.get_or_insert_with(|| {
+                ColorTransition::settled(border_token, PERMISSION_BORDER_DURATION)
+            });
+            let active = anim.retarget_at(border_token, now, reduce, PERMISSION_BORDER_DURATION);
+            let color = anim.color_at(now);
+            drop(border_anim);
+            if active {
+                render.window.request_animation_frame();
+            }
+            color
+        };
+        let actions_open = matches!(row.status, PermissionStatus::Pending) && !pending;
+        let (actions, actions_active) = row.buttons_anim.borrow_mut().value(
+            actions_open,
+            now,
+            reduce,
+            PERMISSION_BUTTONS_DURATION,
+        );
+        if actions_active {
+            render.window.request_animation_frame();
+        }
         let mut card = div()
+            .debug_selector(move || format!("session-permission-card-{seq}"))
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .p(px(14.0))
-            .rounded(px(16.0))
+            .px(unit(16.0))
+            .py(unit(14.0))
+            .rounded(unit(16.0))
             .border_1()
-            .border_color(colors::ACCENT_BORDER.to_hsla())
-            .bg(colors::BG_CARD.to_hsla());
-        card = match row.status {
-            PermissionStatus::Pending => card.child("Permission requested"),
+            .border_color(border_color)
+            .bg(colors::PERMISSION_BG.to_hsla());
+        let (title, expandable) = match row.status {
+            PermissionStatus::Pending => ("Permission required".to_owned(), false),
             PermissionStatus::Answered(decision) => {
-                let title = match decision {
-                    PermissionDecision::Deny => "Denied · skipped".to_owned(),
-                    PermissionDecision::Allow => match (&row.result, &row.progress) {
-                        (Some(result), _) => format!("Allowed · {result}"),
-                        (None, Some(progress)) => progress.to_string(),
-                        (None, None) => "Allowed".to_owned(),
-                    },
-                };
-                let selector_title = title.clone();
-                card.child(
-                    marked("permission-answered", seq).child(
-                        div()
-                            .debug_selector(move || {
-                                format!("session-permission-title-{seq}-{selector_title}")
-                            })
-                            .child(title),
-                    ),
-                )
+                answered_permission_title(decision, row.progress.as_deref(), row.result.as_deref())
             }
-            PermissionStatus::Expired => {
-                card.child(marked("permission-expired", seq).child("Permission expired"))
-            }
+            PermissionStatus::Expired => ("Permission expired".to_owned(), false),
         };
+        let selector_title = title.clone();
+        let title_text = div()
+            .debug_selector(move || format!("session-permission-title-{seq}-{selector_title}"))
+            .flex_1()
+            .min_w(unit(0.0))
+            .truncate()
+            .child(title);
+        let title_line = div()
+            .debug_selector(move || format!("session-permission-title-line-{seq}"))
+            .flex()
+            .flex_1()
+            .min_w(unit(0.0))
+            .child(title_text);
+        let mut title_row = div().flex().items_center().justify_between().gap(unit(8.0));
+        title_row =
+            match row.status {
+                PermissionStatus::Answered(_) => {
+                    let mut answered = marked("permission-answered", seq)
+                        .flex()
+                        .flex_1()
+                        .min_w(unit(0.0))
+                        .child(title_line);
+                    if expandable {
+                        let id = id.to_owned();
+                        let shell = shell.clone();
+                        answered = answered.keyboard_control().cursor_pointer().on_click(
+                            move |_, _, cx| {
+                                drop(shell.update(cx, |shell, cx| {
+                                    if let Some(timeline) =
+                                        shell.workspace_shell.sessions.timelines.get_mut(&id)
+                                    {
+                                        timeline.toggle(index);
+                                        cx.notify();
+                                    }
+                                }));
+                            },
+                        );
+                    }
+                    title_row.child(answered)
+                }
+                PermissionStatus::Expired => {
+                    title_row.child(marked("permission-expired", seq).child(title_line))
+                }
+                PermissionStatus::Pending => title_row.child(title_line),
+            };
         if !row.policy_files.is_empty() {
             let policy_label = row
                 .policy_files
@@ -814,15 +1069,28 @@ impl ZainoShell {
                 .map(AsRef::as_ref)
                 .collect::<Vec<_>>()
                 .join(", ");
-            card = card.child(
+            title_row = title_row.child(
                 div()
                     .debug_selector(move || format!("session-permission-policy-{seq}"))
-                    .text_size(px(12.0))
+                    .flex_shrink_0()
+                    .text_size(unit(11.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .font_family(self.fonts.mono.clone())
                     .child(policy_label),
             );
         }
+        card = card.child(title_row).child(
+            div()
+                .mt(unit(8.0))
+                .px(unit(12.0))
+                .py(unit(9.0))
+                .rounded(unit(9.0))
+                .bg(colors::BG_WINDOW.to_hsla())
+                .font_family(self.fonts.mono.clone())
+                .text_size(unit(12.0))
+                .text_color(colors::TEXT.to_hsla())
+                .child(row.title.clone()),
+        );
         if self
             .workspace_shell
             .model
@@ -832,51 +1100,148 @@ impl ZainoShell {
             card = card.child(
                 div()
                     .debug_selector(move || format!("session-permission-policy-notice-{seq}"))
-                    .text_size(px(12.0))
+                    .mt(unit(8.0))
+                    .text_size(unit(12.0))
                     .text_color(colors::WARNING.to_hsla())
                     .child("This Harness may skip some policy rules."),
             );
         }
-        card = card.child(
-            div()
-                .p(px(8.0))
-                .rounded(px(8.0))
-                .bg(colors::BG_WINDOW.to_hsla())
-                .font_family(self.fonts.mono.clone())
-                .child(row.title.clone()),
-        );
+        if row.result_expanded
+            && let Some(result) = &row.result
+        {
+            card = card.child(
+                div()
+                    .debug_selector(move || format!("session-permission-result-{seq}"))
+                    .mt(unit(6.0))
+                    .border_l(unit(2.0))
+                    .border_color(colors::TREE_LINE.to_hsla())
+                    .pl(unit(12.0))
+                    .py(unit(4.0))
+                    .font_family(self.fonts.mono.clone())
+                    .text_size(unit(11.5))
+                    .line_height(unit(17.0))
+                    .text_color(colors::TEXT_2.to_hsla())
+                    .children(result.lines().map(|line| div().child(line.to_owned()))),
+            );
+        }
         if pending && matches!(row.status, PermissionStatus::Pending) {
-            card = card.child("Sending decision…");
-        } else if matches!(row.status, PermissionStatus::Pending) {
-            card = card.child(div().flex().gap(px(8.0)).children(
-                PERMISSION_BUTTONS.into_iter().filter_map(|button| {
-                    let params = permission_params(id, &row.request_id, &row.options, button)?;
-                    let shell = shell.clone();
-                    Some(
-                        div()
-                            .id((button.action, seq))
-                            .debug_selector(move || format!("session-{}-{seq}", button.action))
-                            .keyboard_control()
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(layout::BUTTON_RADIUS))
-                            .when(button.decision == PermissionDecision::Allow, |el| {
-                                el.bg(colors::PRIMARY_BG.to_hsla())
-                                    .text_color(colors::PRIMARY_FG.to_hsla())
-                            })
-                            .child(button.label)
-                            .on_click(move |_, _, cx| {
-                                drop(shell.update(cx, |shell, cx| {
-                                    shell.answer_permission(params.clone(), cx);
-                                }));
-                            }),
-                    )
-                }),
-            ));
+            card = card.child(
+                div()
+                    .pt(unit(12.0))
+                    .text_size(unit(12.0))
+                    .text_color(colors::TEXT_3.to_hsla())
+                    .child("Sending decision…"),
+            );
+        }
+        if matches!(row.status, PermissionStatus::Pending) && actions > 0.0 {
+            card = card.child(
+                div()
+                    .debug_selector(move || format!("session-permission-actions-{seq}"))
+                    .h(unit(42.0 * actions))
+                    .overflow_hidden()
+                    .child(div().pt(unit(12.0)).flex().gap(unit(8.0)).children(
+                        PERMISSION_BUTTONS.into_iter().filter_map(|button| {
+                            let params =
+                                permission_params(id, &row.request_id, &row.options, button)?;
+                            let shell = shell.clone();
+                            Some(
+                                div()
+                                    .id((button.action, seq))
+                                    .debug_selector(move || {
+                                        format!("session-{}-{seq}", button.action)
+                                    })
+                                    .keyboard_control()
+                                    .cursor_pointer()
+                                    .h(unit(30.0))
+                                    .px(if button.decision == PermissionDecision::Allow {
+                                        unit(14.0)
+                                    } else {
+                                        unit(12.0)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .rounded(unit(layout::BUTTON_RADIUS))
+                                    .when(button.decision == PermissionDecision::Allow, |el| {
+                                        el.bg(colors::PRIMARY_BG.to_hsla())
+                                            .text_color(colors::PRIMARY_FG.to_hsla())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .hover(|style| {
+                                                style.bg(colors::PRIMARY_HOVER.to_hsla())
+                                            })
+                                    })
+                                    .when(button.decision == PermissionDecision::Deny, |el| {
+                                        el.text_color(colors::TEXT_2.to_hsla())
+                                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                                    })
+                                    .child(button.label)
+                                    .on_click(move |_, _, cx| {
+                                        drop(shell.update(cx, |shell, cx| {
+                                            shell.answer_permission(params.clone(), cx);
+                                        }));
+                                    }),
+                            )
+                        }),
+                    )),
+            );
         }
         card
     }
+}
+
+const SHORT_RESULT_CHARS: usize = 48;
+
+fn permission_border(status: PermissionStatus, has_result: bool) -> ColorToken {
+    match status {
+        PermissionStatus::Pending => colors::PERMISSION_BORDER_PENDING,
+        PermissionStatus::Answered(PermissionDecision::Allow) if has_result => {
+            colors::PERMISSION_BORDER_DONE
+        }
+        PermissionStatus::Answered(_) | PermissionStatus::Expired => colors::TREE_LINE,
+    }
+}
+
+fn answered_permission_title(
+    decision: PermissionDecision,
+    progress: Option<&str>,
+    result: Option<&str>,
+) -> (String, bool) {
+    match decision {
+        PermissionDecision::Deny => ("Denied · skipped".to_owned(), false),
+        PermissionDecision::Allow => {
+            if let Some(result) = result {
+                let title = short_result(result).map_or_else(
+                    || "Allowed".to_owned(),
+                    |short| format!("Allowed · {short}"),
+                );
+                return (title, true);
+            }
+            match progress
+                .map(str::trim)
+                .filter(|progress| !progress.is_empty())
+            {
+                Some(progress) => (progress.to_owned(), false),
+                None => ("Allowed".to_owned(), false),
+            }
+        }
+    }
+}
+
+fn short_result(result: &str) -> Option<String> {
+    let trimmed = result.trim();
+    let line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if line.starts_with('{') || line.starts_with('[') {
+        return None;
+    }
+    let count = line.chars().count();
+    if count <= SHORT_RESULT_CHARS {
+        return Some(line.to_owned());
+    }
+    let mut short: String = line.chars().take(SHORT_RESULT_CHARS - 1).collect();
+    short.push('…');
+    Some(short)
 }
 
 fn marked(label: &'static str, seq: u64) -> gpui::Stateful<Div> {
@@ -885,24 +1250,93 @@ fn marked(label: &'static str, seq: u64) -> gpui::Stateful<Div> {
         .debug_selector(move || format!("session-{label}-{seq}"))
 }
 
-fn step_color(status: StepStatus) -> gpui::Hsla {
+fn step_bar_color(status: StepStatus) -> ColorToken {
     match status {
         StepStatus::Done => colors::SUCCESS,
         StepStatus::Current => colors::ACCENT,
-        StepStatus::Pending => colors::TRACK,
+        StepStatus::Pending => colors::TRACK_TICK,
     }
-    .to_hsla()
+}
+
+fn step_dot_color(status: StepStatus) -> ColorToken {
+    match status {
+        StepStatus::Done => colors::SUCCESS,
+        StepStatus::Current => colors::ACCENT,
+        StepStatus::Pending => colors::PLAN_DOT_PENDING,
+    }
+}
+
+fn step_text_color(status: StepStatus) -> ColorToken {
+    match status {
+        StepStatus::Done => colors::TEXT_MUTED,
+        StepStatus::Current | StepStatus::Pending => colors::TEXT_BODY,
+    }
+}
+
+fn subagent_state(status: &ToolStatus) -> (String, ColorToken) {
+    match status {
+        ToolStatus::InProgress => ("Running".to_owned(), colors::SUCCESS),
+        ToolStatus::Completed => ("Done".to_owned(), colors::ACCENT_TEXT),
+        ToolStatus::Failed => ("Failed".to_owned(), colors::DANGER),
+        ToolStatus::Other(label) if !label.is_empty() => (label.to_string(), colors::TEXT_3),
+        ToolStatus::Pending | ToolStatus::Other(_) => ("Queued".to_owned(), colors::TEXT_3),
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+impl ZainoShell {
+    pub(crate) fn screenshot_expand_tool(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(session_id) {
+            for index in 0..timeline.rows.len() {
+                if let Content::Tool(tool) = &mut timeline.rows[index].content {
+                    tool.expanded = true;
+                    timeline.list.remeasure_items(index..index + 1);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn screenshot_answer_permission(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(session_id) {
+            for index in 0..timeline.rows.len() {
+                if let Content::Permission(permission) = &mut timeline.rows[index].content {
+                    permission.status = PermissionStatus::Answered(PermissionDecision::Allow);
+                    permission.progress = None;
+                    permission.result = Some("1 passed".into());
+                    permission.result_expanded = true;
+                    timeline.list.remeasure_items(index..index + 1);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn screenshot_expand_deck(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if let Some(timeline) = self.workspace_shell.sessions.timelines.get_mut(session_id) {
+            for index in 0..timeline.rows.len() {
+                if let Content::Deck(deck) = &mut timeline.rows[index].content {
+                    deck.expanded = true;
+                    timeline.list.remeasure_items(index..index + 1);
+                }
+            }
+        }
+        cx.notify();
+    }
 }
 
 fn thinking(animate: bool) -> AnyElement {
     let text = div()
         .id("session-thinking")
         .debug_selector(|| "session-thinking".into())
-        .px(px(20.0))
-        .pb(px(8.0))
+        .pb(unit(14.0))
         .flex()
-        .text_size(px(12.0))
-        .text_color(colors::TEXT_MUTED.to_hsla());
+        .text_size(unit(12.0))
+        .text_color(colors::ACCENT_TEXT.to_hsla());
     if !animate {
         return text.child("Thinking…").into_any_element();
     }
@@ -917,4 +1351,63 @@ fn thinking(animate: bool) -> AnyElement {
         )
     }))
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PermissionStatus, answered_permission_title, colors, permission_border, short_result,
+    };
+    use zaino_protocol::PermissionDecision;
+
+    #[test]
+    fn permission_card_uses_its_surface_and_status_border_colours() {
+        assert_eq!(colors::PERMISSION_BG.hex, 0x15_15_19);
+        assert_eq!(
+            permission_border(PermissionStatus::Pending, false),
+            colors::PERMISSION_BORDER_PENDING
+        );
+        assert_eq!(
+            permission_border(PermissionStatus::Answered(PermissionDecision::Allow), false),
+            colors::TREE_LINE
+        );
+        assert_eq!(
+            permission_border(PermissionStatus::Answered(PermissionDecision::Allow), true),
+            colors::PERMISSION_BORDER_DONE
+        );
+        assert_eq!(
+            permission_border(PermissionStatus::Answered(PermissionDecision::Deny), false),
+            colors::TREE_LINE
+        );
+        assert_eq!(
+            permission_border(PermissionStatus::Expired, false),
+            colors::TREE_LINE
+        );
+    }
+
+    #[test]
+    fn permission_titles_stay_short_and_hide_raw_json() {
+        assert_eq!(
+            answered_permission_title(PermissionDecision::Deny, None, None),
+            ("Denied · skipped".to_owned(), false)
+        );
+        assert_eq!(
+            answered_permission_title(PermissionDecision::Allow, Some("Running tests…"), None),
+            ("Running tests…".to_owned(), false)
+        );
+        assert_eq!(
+            answered_permission_title(PermissionDecision::Allow, None, Some("1 passed")),
+            ("Allowed · 1 passed".to_owned(), true)
+        );
+        assert_eq!(
+            answered_permission_title(PermissionDecision::Allow, None, Some("{\"ok\":true}")),
+            ("Allowed".to_owned(), true)
+        );
+        let long = "x".repeat(200);
+        let (title, expandable) =
+            answered_permission_title(PermissionDecision::Allow, None, Some(&long));
+        assert!(expandable);
+        assert!(title.chars().count() <= 64);
+        assert_eq!(short_result("[1,2,3]"), None);
+    }
 }

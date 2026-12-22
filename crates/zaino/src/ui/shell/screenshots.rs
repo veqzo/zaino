@@ -32,7 +32,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     );
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
     let client = Arc::new(MockDaemonClient::new());
-    let session = runtime.block_on(demo::populate(&client))?;
+    let (session, subagents) = runtime.block_on(demo::populate(&client))?;
     let mut init = runtime.block_on(client.initialize())?;
     init.capabilities.usage = true;
     init.capabilities.supported_harnesses = zaino_protocol::HarnessKind::ALL.into();
@@ -180,6 +180,19 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("add-package", &|s, w, cx| {
         s.toggle_palette(w, cx);
         s.packages_open_dialog(w, cx);
+    })?;
+    shot("259-session-tool-open", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
+        s.screenshot_expand_tool(&session, cx);
+    })?;
+    shot("259-permission-done", &|s, _, cx| {
+        s.screenshot_answer_permission(&session, cx);
+    })?;
+    shot("259-subagents-collapsed", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&subagents, false));
+    })?;
+    shot("04-subagents", &|s, _, cx| {
+        s.screenshot_expand_deck(&subagents, cx);
     })?;
     Ok(())
 }

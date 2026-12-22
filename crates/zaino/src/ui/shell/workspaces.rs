@@ -21,7 +21,7 @@ use crate::model::progress::{
 };
 use crate::model::workspaces::{Tab, TabLayout, WorkspaceSnapshot, Workspaces};
 use crate::motion::Tween;
-use crate::theme::{colors, layout};
+use crate::theme::{colors, layout, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::sync_row::sync_tooltip;
 
@@ -854,10 +854,10 @@ impl ZainoShell {
                     div()
                         .debug_selector(|| "session-policy-rules-notice".into())
                         .w_full()
-                        .max_w(px(660.0))
-                        .px(px(20.0))
-                        .py(px(6.0))
-                        .text_size(px(12.0))
+                        .max_w(unit(660.0))
+                        .px(unit(20.0))
+                        .py(unit(6.0))
+                        .text_size(unit(12.0))
                         .text_color(colors::WARNING.to_hsla())
                         .child(
                             "This Harness may skip some policy rules. Use Store hooks for required checks.",
@@ -871,9 +871,9 @@ impl ZainoShell {
                 .children(session.error.as_ref().map(|error| {
                     div()
                         .w_full()
-                        .max_w(px(660.0))
-                        .px(px(20.0))
-                        .pb(px(10.0))
+                        .max_w(unit(660.0))
+                        .px(unit(20.0))
+                        .pb(unit(10.0))
                         .text_color(colors::DANGER.to_hsla())
                         .child(error.clone())
                 }))

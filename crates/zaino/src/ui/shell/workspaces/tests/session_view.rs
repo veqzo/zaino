@@ -2070,3 +2070,83 @@ async fn client_reports_shown_sessions_to_the_daemon(app: &mut TestAppContext) {
             .any(|ids| ids.contains(&fixture.session_id))
     });
 }
+
+#[gpui::test]
+async fn composer_pill_truncates_step_then_spec_then_ticket(app: &mut TestAppContext) {
+    use zaino_protocol::StepStatus;
+
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let spec_title = "Spec title ".repeat(4);
+    let ticket_title = "Ticket title ".repeat(4);
+    let mut ticket = mock_ticket(ticket_title.trim(), TicketState::Open);
+    ticket.spec = Some(ParentSpec {
+        number: 28,
+        title: spec_title.trim().to_owned(),
+        counts: SpecCounts {
+            closed: 3,
+            total: 7,
+        },
+    });
+    let step = progress_step(
+        1,
+        &[("Step", StepStatus::Current), ("Rest", StepStatus::Rest)],
+    );
+    fixture.set_progress(
+        1,
+        ticket_progress(
+            42,
+            Some(ticket),
+            None,
+            false,
+            Some(crate::model::progress::now_epoch_ms()),
+            step.step,
+        ),
+    );
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+
+    let step_bounds = fixture.view.debug_bounds("session-progress-step-Step");
+    let step_width = step_bounds.map_or(px(0.0), |bounds| bounds.size.width);
+    let spec_bounds =
+        fixture.wait(format!("session-progress-ticket-spec-{}", spec_title.trim()).leak());
+    let title_bounds =
+        fixture.wait(format!("session-progress-ticket-title-{}", ticket_title.trim()).leak());
+    assert!(step_width < px(5.0), "Step text must shrink first");
+    assert!(spec_bounds.size.width > px(0.0));
+    assert!(
+        spec_bounds.size.width < title_bounds.size.width,
+        "Spec title must shrink before Ticket title: spec={} title={}",
+        spec_bounds.size.width,
+        title_bounds.size.width
+    );
+}
+
+#[gpui::test]
+async fn ticket_details_hide_open_on_github_for_invalid_repository(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let progress = SessionProgress {
+        binding: Some(TicketBinding {
+            repo: "octo/project?tab=1".to_owned(),
+            number: 42,
+            source: BindingSource::Branch,
+        }),
+        github: TicketSnapshot {
+            ticket: Some(mock_ticket("Add a GPUI test", TicketState::Open)),
+            last_updated_ms: Some(crate::model::progress::now_epoch_ms()),
+            ..TicketSnapshot::default()
+        },
+        ..SessionProgress::default()
+    };
+    fixture.set_progress(1, progress);
+    fixture.open_session();
+    fixture.wait("session-progress-pill");
+    fixture.click("session-progress-pill");
+    fixture.wait("ticket-details");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("ticket-details-open-github")
+            .is_none()
+    );
+    assert_eq!(fixture.view.opened_url(), None);
+}

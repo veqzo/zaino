@@ -422,8 +422,8 @@ pub(crate) struct TicketDetailsView {
     pub(crate) failure_reason: Option<String>,
     /// One recovery step for the failure reason.
     pub(crate) recovery_step: Option<String>,
-    /// GitHub issue URL for **Open on GitHub**.
-    pub(crate) ticket_url: String,
+    /// GitHub issue URL for **Open on GitHub**, absent when the repository is invalid.
+    pub(crate) ticket_url: Option<String>,
 }
 
 impl TicketDetailsView {
@@ -536,12 +536,30 @@ pub(crate) fn now_epoch_ms() -> u64 {
         })
 }
 
-/// Returns the GitHub issue URL for a binding.
-pub(crate) fn ticket_url(binding: &TicketBinding) -> String {
-    format!(
-        "https://github.com/{}/issues/{}",
-        binding.repo, binding.number
-    )
+/// Returns the GitHub issue URL for a binding when its repository slug is valid.
+pub(crate) fn ticket_url(binding: &TicketBinding) -> Option<String> {
+    valid_github_slug(&binding.repo).then(|| {
+        format!(
+            "https://github.com/{}/issues/{}",
+            binding.repo, binding.number
+        )
+    })
+}
+
+fn valid_github_slug(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    [owner, name].into_iter().all(valid_github_segment)
+}
+
+fn valid_github_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 const fn binding_source_label(source: BindingSource) -> &'static str {
@@ -723,6 +741,7 @@ mod tests {
         STALE_DOT_SIZE, STEP_TEXT_FADE, STEP_TEXT_FLEX_SHRINK, SessionProgressView,
         SessionStateView, SidebarProgressLine, SidebarRowMotion, SidebarTicket, SpecDetailsView,
         StepTextFade, TICKET_TITLE_FLEX_SHRINK, TicketDetailsView, TicketPartView, relative_time,
+        ticket_url,
     };
     use crate::theme::colors;
 
@@ -1299,9 +1318,56 @@ mod tests {
         assert_eq!(details.failure_reason, None);
         assert_eq!(details.recovery_step, None);
         assert_eq!(
-            details.ticket_url,
-            "https://github.com/octo/project/issues/42"
+            details.ticket_url.as_deref(),
+            Some("https://github.com/octo/project/issues/42")
         );
+    }
+
+    #[test]
+    fn ticket_url_accepts_valid_and_rejects_invalid_repository_slugs() {
+        for repo in [
+            "octo/project",
+            "Octo-Org/my.repo_name",
+            "a/b",
+            "owner-1/repo.name-2",
+        ] {
+            let binding = TicketBinding {
+                repo: repo.to_owned(),
+                number: 42,
+                source: BindingSource::Branch,
+            };
+            assert_eq!(
+                ticket_url(&binding),
+                Some(format!("https://github.com/{repo}/issues/42")),
+                "expected valid repo {repo}"
+            );
+        }
+
+        for repo in [
+            "",
+            "octo",
+            "octo/",
+            "/project",
+            "octo/project/extra",
+            "octo/.",
+            "octo/..",
+            "./project",
+            "octo/project?tab=1",
+            "octo/project#fragment",
+            "octo/pro ject",
+            "octo/pro\tject",
+            "octo/pro\nject",
+            "octo/pröject",
+            "octo\\project",
+            "octo/project%2f..",
+        ] {
+            let binding = TicketBinding {
+                repo: repo.to_owned(),
+                number: 42,
+                source: BindingSource::Branch,
+            };
+            assert_eq!(ticket_url(&binding), None, "expected invalid repo {repo:?}");
+        }
     }
 
     #[test]

@@ -174,31 +174,26 @@ pub(crate) fn render_ticket_details<V: 'static>(
         );
     }
 
-    let open_url = view.ticket_url.clone();
-    let actions = div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .pt(px(4.0))
-        .child(
-            div()
-                .id("ticket-details-refresh")
-                .debug_selector(|| "ticket-details-refresh".into())
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(layout::BUTTON_RADIUS))
-                .border_1()
-                .border_color(colors::BORDER.to_hsla())
-                .text_size(px(12.0))
-                .text_color(colors::TEXT_2.to_hsla())
-                .cursor_pointer()
-                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_refresh(this, window, cx);
-                }))
-                .child("Refresh"),
-        )
-        .child(
+    let mut actions = div().flex().items_center().gap(px(8.0)).pt(px(4.0)).child(
+        div()
+            .id("ticket-details-refresh")
+            .debug_selector(|| "ticket-details-refresh".into())
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(layout::BUTTON_RADIUS))
+            .border_1()
+            .border_color(colors::BORDER.to_hsla())
+            .text_size(px(12.0))
+            .text_color(colors::TEXT_2.to_hsla())
+            .cursor_pointer()
+            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_refresh(this, window, cx);
+            }))
+            .child("Refresh"),
+    );
+    if let Some(open_url) = view.ticket_url.clone() {
+        actions = actions.child(
             div()
                 .id("ticket-details-open-github")
                 .debug_selector(|| "ticket-details-open-github".into())
@@ -216,6 +211,7 @@ pub(crate) fn render_ticket_details<V: 'static>(
                 }))
                 .child("Open on GitHub"),
         );
+    }
     card.child(actions)
 }
 

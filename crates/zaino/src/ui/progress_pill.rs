@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use gpui::{
-    Div, InteractiveElement as _, ParentElement as _, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, Div, InteractiveElement as _, IntoElement as _, Length, ParentElement as _,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use zaino_protocol::StepStatus;
 
@@ -94,7 +94,7 @@ pub(crate) fn render_progress_pill(
         .border_color(colors::BORDER.to_hsla())
         .text_size(px(12.0))
         .text_color(colors::TEXT_2.to_hsla());
-    pill = pill.child(render_ticket_part(&progress.ticket, fonts));
+    pill = pill.children(render_ticket_part(&progress.ticket, fonts));
     match &progress.step {
         ProgressView::Step(step) => {
             if state.active_at(now) {
@@ -130,50 +130,48 @@ pub(crate) fn render_progress_pill(
     pill
 }
 
-fn render_ticket_part(ticket: &TicketPartView, fonts: &FontFamilies) -> Div {
+fn render_ticket_part(ticket: &TicketPartView, fonts: &FontFamilies) -> Vec<AnyElement> {
     match ticket {
         TicketPartView::SessionTitle(title) => {
             let selector = format!("session-progress-ticket-title-{title}");
-            div()
-                .debug_selector(move || selector.clone())
-                .flex_shrink(TICKET_TITLE_FLEX_SHRINK)
-                .min_w(px(0.0))
-                .truncate()
-                .text_color(colors::TEXT_2.to_hsla())
-                .child(title.clone())
+            vec![
+                div()
+                    .debug_selector(move || selector.clone())
+                    .flex_basis(Length::Auto)
+                    .flex_shrink(TICKET_TITLE_FLEX_SHRINK)
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_color(colors::TEXT_2.to_hsla())
+                    .child(title.clone())
+                    .into_any_element(),
+            ]
         }
         TicketPartView::NumberOnly {
             number,
             stale,
             stale_tooltip,
         } => {
-            let mut part = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
-            part = part.child(ticket_number(*number, fonts));
+            let mut part = vec![ticket_number(*number, fonts).into_any_element()];
             if *stale {
-                part = part.child(stale_dot(stale_tooltip.as_deref()));
+                part.push(stale_dot(stale_tooltip.as_deref()).into_any_element());
             }
             part
         }
-        TicketPartView::Unavailable { number } => div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .flex_shrink_0()
-            .child(ticket_number(*number, fonts))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_color(colors::TEXT_MUTED.to_hsla())
-                    .child("·"),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "session-progress-ticket-unavailable".into())
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_color(colors::DANGER.to_hsla())
-                    .child("Ticket unavailable"),
-            ),
+        TicketPartView::Unavailable { number } => vec![
+            ticket_number(*number, fonts).into_any_element(),
+            div()
+                .flex_shrink_0()
+                .text_color(colors::TEXT_MUTED.to_hsla())
+                .child("·")
+                .into_any_element(),
+            div()
+                .debug_selector(|| "session-progress-ticket-unavailable".into())
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_color(colors::DANGER.to_hsla())
+                .child("Ticket unavailable")
+                .into_any_element(),
+        ],
         TicketPartView::Bound {
             spec_title,
             number,
@@ -183,62 +181,68 @@ fn render_ticket_part(ticket: &TicketPartView, fonts: &FontFamilies) -> Div {
             stale,
             stale_tooltip,
         } => {
-            let mut part = div().flex().items_center().gap(px(4.0)).min_w(px(0.0));
+            let mut part = Vec::new();
             if let Some(spec_title) = spec_title {
                 let selector = format!("session-progress-ticket-spec-{spec_title}");
-                part = part
-                    .child(
-                        div()
-                            .debug_selector(move || selector.clone())
-                            .flex_shrink(SPEC_TITLE_FLEX_SHRINK)
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_color(colors::TEXT_2.to_hsla())
-                            .child(spec_title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(colors::TEXT_MUTED.to_hsla())
-                            .child("›"),
-                    );
+                part.push(
+                    div()
+                        .debug_selector(move || selector.clone())
+                        .flex_basis(Length::Auto)
+                        .flex_shrink(SPEC_TITLE_FLEX_SHRINK)
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_color(colors::TEXT_2.to_hsla())
+                        .child(spec_title.clone())
+                        .into_any_element(),
+                );
+                part.push(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(colors::TEXT_MUTED.to_hsla())
+                        .child("›")
+                        .into_any_element(),
+                );
             }
-            part = part.child(ticket_number(*number, fonts));
+            part.push(ticket_number(*number, fonts).into_any_element());
             if *stale {
-                part = part.child(stale_dot(stale_tooltip.as_deref()));
+                part.push(stale_dot(stale_tooltip.as_deref()).into_any_element());
             }
             let title_selector = format!("session-progress-ticket-title-{title}");
-            part = part.child(
+            part.push(
                 div()
                     .debug_selector(move || title_selector.clone())
+                    .flex_basis(Length::Auto)
                     .flex_shrink(TICKET_TITLE_FLEX_SHRINK)
                     .min_w(px(0.0))
                     .truncate()
                     .text_color(colors::TEXT_2.to_hsla())
-                    .child(title.clone()),
+                    .child(title.clone())
+                    .into_any_element(),
             );
             if let Some(counts) = counts {
                 let selector = format!(
                     "session-progress-ticket-counts-{}-{}",
                     counts.closed, counts.total
                 );
-                part = part.child(
+                part.push(
                     div()
                         .debug_selector(move || selector.clone())
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .child(format!("· {}/{} done", counts.closed, counts.total)),
+                        .child(format!("· {}/{} done", counts.closed, counts.total))
+                        .into_any_element(),
                 );
             }
             if *closed {
-                part = part.child(
+                part.push(
                     div()
                         .debug_selector(|| "session-progress-ticket-closed".into())
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .text_size(px(11.0))
                         .text_color(colors::TEXT_MUTED.to_hsla())
-                        .child("· closed"),
+                        .child("· closed")
+                        .into_any_element(),
                 );
             }
             part
@@ -341,7 +345,8 @@ fn render_step_text(step: &StepView, state: &ProgressPillState, now: Instant) ->
     let selector = format!("session-progress-step-{shown}");
     let mut container = div()
         .relative()
-        .flex_1()
+        .flex_basis(Length::Auto)
+        .flex_grow(1.0)
         .flex_shrink(STEP_TEXT_FLEX_SHRINK)
         .min_w(px(0.0))
         .h(px(16.0))
@@ -378,7 +383,8 @@ fn render_state_label(state: SessionStateView) -> Div {
     let selector = format!("session-progress-state-{}", state.label);
     div()
         .debug_selector(move || selector.clone())
-        .flex_1()
+        .flex_basis(Length::Auto)
+        .flex_grow(1.0)
         .flex_shrink(STEP_TEXT_FLEX_SHRINK)
         .min_w(px(0.0))
         .truncate()

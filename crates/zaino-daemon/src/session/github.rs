@@ -7,7 +7,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 use tokio::{io::AsyncReadExt as _, process::Command};
-use zaino_protocol::{ParentSpec, SpecCounts, TicketData, TicketError as Error, TicketState};
+use zaino_protocol::{SpecCounts, TicketData, TicketError as Error, TicketState};
 
 use tokio_util::sync::CancellationToken;
 
@@ -32,6 +32,25 @@ pub(super) struct Reader {
     config: ReaderConfig,
     client: Client,
     tokens: HashMap<String, HeaderValue>,
+    pub(super) limits: HashMap<String, Limits>,
+}
+
+#[derive(Default)]
+pub(super) struct Limits {
+    pub(super) retry_ms: u64,
+    pub(super) budget_ms: u64,
+}
+
+pub(super) struct Resource {
+    pub(super) data: TicketData,
+    pub(super) parent: Option<Key>,
+    pub(super) etag: Option<HeaderValue>,
+}
+
+#[derive(Default)]
+pub(super) struct Conditional {
+    pub(super) tag: Option<HeaderValue>,
+    pub(super) poll_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -73,10 +92,15 @@ impl Reader {
             config,
             client,
             tokens: HashMap::new(),
+            limits: HashMap::new(),
         })
     }
 
-    pub(super) async fn refresh(&mut self, key: &Key) -> Result<TicketData, Error> {
+    pub(super) async fn refresh(
+        &mut self,
+        key: &Key,
+        conditional: &mut Conditional,
+    ) -> Result<Option<Resource>, Error> {
         if !crate::workspace::is_github_host(&key.host)
             || !key.repo.split_once('/').is_some_and(|(o, r)| {
                 crate::workspace::is_github_component(o) && crate::workspace::is_github_component(r)
@@ -93,8 +117,13 @@ impl Reader {
         let url = Url::parse(&format!("{base}/repos/{}/issues/{}", key.repo, key.number))
             .map_err(|_| Error::Network)?;
         let mut retried = false;
-        let issue = self.issue(&key.host, &url, &mut retried).await?;
-        let spec = if let Some(parent) = issue.parent_issue_url {
+        let Some(issue) = self
+            .issue(&key.host, &url, &mut retried, conditional)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let parent = if let Some(parent) = issue.parent_issue_url {
             // Accept only issue resources on this API base. Never follow a server-supplied
             // redirect or pass an Authorization header to a different authority.
             let path = parent
@@ -111,28 +140,36 @@ impl Reader {
                 return Err(Error::Network);
             }
             let number = n.parse::<u64>().map_err(|_| Error::Network)?;
-            let url = Url::parse(&parent).map_err(|_| Error::Network)?;
-            let data = self.issue(&key.host, &url, &mut retried).await?;
-            Some(ParentSpec {
+            Some(Key {
+                host: key.host.clone(),
+                repo: format!("{owner}/{repo}").to_ascii_lowercase(),
                 number,
-                title: data.title,
-                counts: data.sub_issues_summary.map_or_default(Into::into),
             })
         } else {
             None
         };
-        Ok(TicketData {
-            title: issue.title,
-            state: issue.state,
-            spec,
-            counts: issue
-                .sub_issues_summary
-                .filter(|s| s.total > 0)
-                .map(Into::into),
-        })
+        Ok(Some(Resource {
+            parent,
+            etag: conditional.tag.clone(),
+            data: TicketData {
+                title: issue.title,
+                state: issue.state,
+                spec: None,
+                counts: issue
+                    .sub_issues_summary
+                    .filter(|s| s.total > 0)
+                    .map(Into::into),
+            },
+        }))
     }
 
-    async fn issue(&mut self, host: &str, url: &Url, retried: &mut bool) -> Result<Issue, Error> {
+    async fn issue(
+        &mut self,
+        host: &str,
+        url: &Url,
+        retried: &mut bool,
+        conditional: &mut Conditional,
+    ) -> Result<Option<Issue>, Error> {
         loop {
             if !self.tokens.contains_key(host) {
                 self.tokens.insert(
@@ -140,11 +177,12 @@ impl Reader {
                     self.config.token(host, &self.shutdown).await?,
                 );
             }
-            let header = self.tokens.get(host).ok_or(Error::GhNotSignedIn)?;
+            let header = self.tokens.get(host).ok_or(Error::GhNotSignedIn)?.clone();
+            let stop = self.shutdown.clone();
             let result = tokio::select! {
                 biased;
-                () = self.shutdown.cancelled() => return Err(Error::Network),
-                result = self.request(url, header) => result,
+                () = stop.cancelled() => return Err(Error::Network),
+                result = self.request(host,url, &header, conditional) => result,
             };
             if !matches!(result, Err(Error::CredentialRejected)) {
                 return result;
@@ -153,20 +191,75 @@ impl Reader {
             if *retried {
                 return result;
             }
+            if self
+                .limits
+                .get(host)
+                .is_some_and(|l| l.retry_ms > super::now_epoch_ms())
+            {
+                return Err(Error::RateLimited);
+            }
             *retried = true;
         }
     }
 
-    async fn request(&self, url: &Url, credential: &HeaderValue) -> Result<Issue, Error> {
-        let mut response = self
+    async fn request(
+        &mut self,
+        host: &str,
+        url: &Url,
+        credential: &HeaderValue,
+        conditional: &mut Conditional,
+    ) -> Result<Option<Issue>, Error> {
+        let mut request = self
             .client
             .get(url.clone())
-            .header(AUTHORIZATION, credential.clone())
-            .send()
-            .await
-            .map_err(|_| Error::Network)?;
+            .header(AUTHORIZATION, credential.clone());
+        if let Some(tag) = &conditional.tag {
+            request = request.header(reqwest::header::IF_NONE_MATCH, tag);
+        }
+        let mut response = request.send().await.map_err(|_| Error::Network)?;
+        let seconds = |name| {
+            response
+                .headers()
+                .get(name)?
+                .to_str()
+                .ok()?
+                .parse::<u64>()
+                .ok()
+        };
+        let now = super::now_epoch_ms();
+        let until = |seconds: u64| now.saturating_add(seconds.saturating_mul(1000));
+        let limits = self.limits.entry(host.to_owned()).or_default();
+        if let Some(value) = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+        {
+            let retry_ms = value.parse::<u64>().ok().map(until).or_else(|| {
+                let date = httpdate::parse_http_date(value).ok()?;
+                u64::try_from(date.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()
+            });
+            if let Some(deadline) = retry_ms {
+                limits.retry_ms = limits.retry_ms.max(deadline);
+            }
+        }
+        if let Some(delay) = seconds("x-poll-interval") {
+            conditional.poll_ms = until(delay);
+        }
+        if let Some(remaining) = seconds("x-ratelimit-remaining") {
+            if remaining >= 500 {
+                limits.budget_ms = 0;
+            } else if let Some(reset) = seconds("x-ratelimit-reset") {
+                limits.budget_ms = reset.saturating_mul(1000);
+            }
+        }
         match response.status() {
-            StatusCode::OK => {}
+            StatusCode::OK => {
+                conditional.tag = response.headers().get(reqwest::header::ETAG).cloned();
+                if let Some(tag) = &mut conditional.tag {
+                    tag.set_sensitive(true);
+                }
+            }
+            StatusCode::NOT_MODIFIED if conditional.tag.is_some() => return Ok(None),
             StatusCode::UNAUTHORIZED => return Err(Error::CredentialRejected),
             StatusCode::NOT_FOUND => return Err(Error::NotFound),
             StatusCode::TOO_MANY_REQUESTS => return Err(Error::RateLimited),
@@ -204,7 +297,7 @@ impl Reader {
         {
             return Err(Error::Network);
         }
-        Ok(issue)
+        Ok(Some(issue))
     }
 }
 

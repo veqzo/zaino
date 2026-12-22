@@ -1,22 +1,17 @@
 //! Session context menu (`DESIGN.md` §11, §5.2).
 
-use std::time::{Duration, Instant};
-
 use gpui::{
-    BoxShadow, ClipboardItem, Context, FocusHandle, Hsla, InteractiveElement as _, MouseButton,
-    ParentElement as _, Pixels, Point, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, point, px,
+    ClipboardItem, Context, FocusHandle, InteractiveElement as _, MouseButton, ParentElement as _,
+    Pixels, Point, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
 };
 
 use super::ZainoShell;
-use crate::motion::Tween;
+
 use crate::theme::colors;
 
 const MENU_WIDTH: f32 = 220.0;
 const MENU_HEIGHT_ESTIMATE: f32 = 148.0;
 const ITEM_HEIGHT: f32 = 30.0;
-const OPEN_DURATION: Duration = Duration::from_millis(130);
-const TOP_OFFSET: f32 = 8.0;
 const WINDOW_MARGIN: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +85,6 @@ struct OpenMenu {
     selected: usize,
     focus: FocusHandle,
     return_focus: Option<FocusHandle>,
-    enter: Tween,
 }
 
 #[derive(Default)]
@@ -122,7 +116,6 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let now = Instant::now();
         let return_focus = self
             .workspace_shell
             .session_focus
@@ -130,8 +123,6 @@ impl ZainoShell {
             .cloned()
             .or_else(|| window.focused(cx));
         let focus = cx.focus_handle();
-        let mut enter = Tween::settled(0.0, OPEN_DURATION, self.state.reduce_motion);
-        enter.retarget_at(1.0, now);
         let mut actions = ContextAction::ALL.to_vec();
         if self.show_github_tickets(cx) {
             actions.extend([ContextAction::Bind, ContextAction::NoTicket]);
@@ -153,7 +144,6 @@ impl ZainoShell {
             selected: 0,
             focus: focus.clone(),
             return_focus,
-            enter,
         });
         window.focus(&focus, cx);
         cx.notify();
@@ -245,7 +235,6 @@ impl ZainoShell {
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
-        now: Instant,
     ) -> Option<Stateful<gpui::Div>> {
         let show_tickets = self.show_github_tickets(cx);
         let menu = self.context_menu.open.as_mut()?;
@@ -253,13 +242,6 @@ impl ZainoShell {
             menu.actions.truncate(ContextAction::ALL.len());
             menu.selected = menu.selected.min(menu.actions.len() - 1);
         }
-        menu.enter.set_reduce_motion(self.state.reduce_motion);
-        let progress = menu.enter.value_at(now);
-        if menu.enter.active_at(now) {
-            window.request_animation_frame();
-        }
-        let rise = (1.0 - progress) * TOP_OFFSET;
-
         let viewport = window.viewport_size();
         let raw = menu.position.unwrap_or(point(px(212.0), px(120.0)));
         let max_x = (f32::from(viewport.width) - MENU_WIDTH - WINDOW_MARGIN).max(WINDOW_MARGIN);
@@ -272,7 +254,7 @@ impl ZainoShell {
             - WINDOW_MARGIN)
             .max(WINDOW_MARGIN);
         let x = f32::from(raw.x).clamp(WINDOW_MARGIN, max_x);
-        let y = f32::from(raw.y).clamp(WINDOW_MARGIN, max_y) + rise;
+        let y = f32::from(raw.y).clamp(WINDOW_MARGIN, max_y);
 
         let selected = menu.selected;
         let session_id = menu.session_id.clone();
@@ -286,24 +268,7 @@ impl ZainoShell {
             .left(px(x))
             .top(px(y))
             .w(px(MENU_WIDTH))
-            .p(px(5.0))
-            .opacity(progress)
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(colors::BORDER_POPOVER.to_hsla())
-            .bg(colors::BG_POPOVER.to_hsla())
-            .shadow(vec![BoxShadow {
-                color: Hsla {
-                    h: 0.0,
-                    s: 0.0,
-                    l: 0.0,
-                    a: 0.55,
-                },
-                offset: point(px(0.0), px(18.0)),
-                blur_radius: px(40.0),
-                spread_radius: px(0.0),
-                inset: false,
-            }])
+            .p(crate::theme::unit(5.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -387,7 +352,7 @@ impl ZainoShell {
                         shell.context_menu.close(window, cx);
                     }),
                 )
-                .child(card),
+                .child(crate::ui::components::Popover("context-entry", card)),
         )
     }
 }

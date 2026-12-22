@@ -2012,6 +2012,34 @@ async fn mock_scenarios_cover_ticket_step_spec_no_binding_no_plan_failure_and_40
 }
 
 #[gpui::test]
+async fn ticket_popover_rises_unless_motion_is_reduced(app: &mut TestAppContext) {
+    let clock = app.executor();
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.set_progress(
+        1,
+        ticket_progress(
+            42,
+            Some(mock_ticket("Test", TicketState::Open)),
+            None,
+            false,
+            None,
+            None,
+        ),
+    );
+    fixture.open_session();
+    fixture.click("session-progress-pill");
+    let start = fixture.wait("ticket-details").origin.y;
+    clock.advance_clock(Duration::from_millis(130));
+    fixture.view.update(|w, _| w.refresh());
+    let end = fixture.wait("ticket-details").origin.y;
+    assert_eq!(start - end, px(8.));
+    fixture.view.simulate_keystrokes("escape");
+    fixture.view.update(|_, cx| cx.set_reduce_motion(true));
+    fixture.click("session-progress-pill");
+    assert_eq!(fixture.wait("ticket-details").origin.y, end);
+}
+
+#[gpui::test]
 async fn ticket_details_keyboard_actions(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.set_progress(

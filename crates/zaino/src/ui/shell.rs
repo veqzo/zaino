@@ -819,7 +819,9 @@ impl ZainoShell {
                 }
             }
             "escape" => {
-                if self.sync.is_popover_open() {
+                if self.usage.pins_open {
+                    self.close_pins(window, cx);
+                } else if self.sync.is_popover_open() {
                     self.sync.close_conflict_popover();
                 } else {
                     window.blur(cx);
@@ -935,7 +937,7 @@ impl ZainoShell {
                     .children(island),
             )
     }
-    fn render_conflict_popover(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_conflict_popover(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let files = self.sync.conflict_files().to_vec();
         let mut card = div()
             .id("sync-conflict-popover")
@@ -944,10 +946,6 @@ impl ZainoShell {
             .bottom(px(48.0))
             .w(px(320.0))
             .p(px(12.0))
-            .rounded(px(11.0))
-            .border_1()
-            .border_color(colors::BORDER_POPOVER.to_hsla())
-            .bg(colors::BG_POPOVER.to_hsla())
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -1216,7 +1214,13 @@ impl ZainoShell {
                         cx.notify();
                     }),
                 )
-                .child(div().absolute().left(px(left)).top(px(top)).child(card)),
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .child(crate::ui::components::Popover("ticket-entry", card)),
+                ),
         )
     }
 }
@@ -1303,7 +1307,7 @@ impl Render for ZainoShell {
                         this.sync.close_conflict_popover();
                         cx.notify();
                     }))
-                    .child(card),
+                    .child(crate::ui::components::Popover("sync-entry", card)),
             )
         } else {
             None
@@ -1326,17 +1330,13 @@ impl Render for ZainoShell {
                     .max_w(px(420.0))
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(11.0))
-                    .border_1()
-                    .border_color(colors::BORDER_POPOVER.to_hsla())
-                    .bg(colors::BG_POPOVER.to_hsla())
                     .text_size(px(12.0))
                     .text_color(color.to_hsla())
                     .child(div().min_w(px(0.0)).flex_1().child(toast.text.clone()))
             });
 
         let palette = self.render_palette(window, cx, now);
-        let context_menu = self.render_context_menu(window, cx, now);
+        let context_menu = self.render_context_menu(window, cx);
         let ticket_details =
             self.render_ticket_details_overlay(window, cx, crate::model::progress::now_epoch_ms());
         let toast = toast.map(|toast| self.suggestion_toast(toast, now, window, cx));

@@ -1,9 +1,8 @@
 //! Ticket details popover (`DESIGN.md` §16.4, §11).
 
 use gpui::{
-    BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement as _, MouseButton,
-    ParentElement as _, Pixels, Point, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, point, px,
+    Context, Div, FontWeight, InteractiveElement as _, MouseButton, ParentElement as _, Pixels,
+    Point, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::model::progress::TicketDetailsView;
@@ -103,24 +102,8 @@ pub(crate) fn render_ticket_details<V: 'static>(
     let mut card = div()
         .id("ticket-details")
         .debug_selector(|| "ticket-details".into())
-        .w(px(TICKET_DETAILS_WIDTH))
-        .p(px(12.0))
-        .rounded(px(12.0))
-        .border_1()
-        .border_color(colors::BORDER_POPOVER.to_hsla())
-        .bg(colors::BG_POPOVER.to_hsla())
-        .shadow(vec![BoxShadow {
-            color: Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.55,
-            },
-            offset: point(px(0.0), px(18.0)),
-            blur_radius: px(40.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
+        .w(crate::theme::unit(TICKET_DETAILS_WIDTH))
+        .p(crate::theme::unit(12.))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|_, _, _, cx| cx.stop_propagation()),

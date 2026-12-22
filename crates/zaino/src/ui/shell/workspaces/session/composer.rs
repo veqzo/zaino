@@ -421,7 +421,7 @@ impl ZainoShell {
         session: &SessionDto,
         draft: &Draft,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<Div>> {
+    ) -> Option<crate::ui::components::Popover> {
         if draft.suggestions.is_empty() {
             return None;
         }
@@ -433,9 +433,7 @@ impl ZainoShell {
             .id("path-menu")
             .overflow_y_scroll()
             .max_h(px(180.))
-            .rounded(px(12.))
-            .bg(colors::BG_POPOVER.to_hsla())
-            .p(px(4.));
+            .p(crate::theme::unit(5.));
         if is_path_menu
             && self
                 .workspace_shell
@@ -541,7 +539,7 @@ impl ZainoShell {
                 }
             }
         }
-        Some(menu)
+        Some(crate::ui::components::Popover("completion-entry", menu))
     }
 
     fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {

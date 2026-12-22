@@ -553,10 +553,6 @@ impl EffectiveConfigView {
             .left(px(0.0))
             .w(px(430.0))
             .p(px(5.0))
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(colors::BORDER_POPOVER.to_hsla())
-            .bg(colors::BG_POPOVER.to_hsla())
             .flex()
             .flex_col()
             .gap(px(1.0));
@@ -604,7 +600,7 @@ impl EffectiveConfigView {
                     ),
             );
         }
-        popover.into_any_element()
+        crate::ui::components::Popover("directory-entry", popover).into_any_element()
     }
 
     fn render_harness_control(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
@@ -717,10 +713,6 @@ impl EffectiveConfigView {
                 .right(px(0.0))
                 .w(px(220.0))
                 .p(px(5.0))
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(colors::BORDER_POPOVER.to_hsla())
-                .bg(colors::BG_POPOVER.to_hsla())
                 .flex()
                 .flex_col()
                 .gap(px(1.0));
@@ -747,7 +739,7 @@ impl EffectiveConfigView {
                     }),
                 ));
             }
-            control = control.child(popover);
+            control = control.child(crate::ui::components::Popover("role-entry", popover));
         }
         control.into_any_element()
     }

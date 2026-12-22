@@ -1,12 +1,13 @@
 //! Private Claude Code configuration and ACP launch overrides (ADR 0003).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde_json::json;
 use zaino_config::{ConditionContext, ExpansionMode};
 
 use crate::harness::SessionConfigSlot;
-use crate::plan::CommandFilter;
+use crate::plan::{CommandFilter, CommandKind};
 use crate::{
     GenerationContext, GenerationPlan, Harness, SessionConfigError, SessionConfigFile,
     SessionConfigFiles, SessionConfigLaunch,
@@ -35,13 +36,32 @@ fn plan_session(
         ..*ctx
     };
     let mut plan = GenerationPlan::default();
+    let mut pending = BTreeSet::new();
     super::plan::plan_config(
         &ctx,
         &mut plan,
-        allow,
+        &mut |command| {
+            let entry = match command.kind {
+                CommandKind::GuardedSetting => {
+                    format!("{} (`{}`)", command.store_path, command.name)
+                }
+                CommandKind::McpServer | CommandKind::Hook { .. } => command.store_path.to_owned(),
+            };
+            let approved = allow(command);
+            if !approved {
+                pending.insert(entry);
+            }
+            approved
+        },
         ExpansionMode::Substitute,
         Some("standard-dev"),
     )?;
+    // Generate skips unapproved entries. A Session must not start without a selected Guard.
+    if !pending.is_empty() {
+        return Err(SessionConfigError::Unapproved(
+            pending.into_iter().collect::<Vec<_>>().join(", "),
+        ));
+    }
     if let Some(error) = plan.entry_errors.into_iter().next() {
         return Err(SessionConfigError::Entry(error));
     }

@@ -123,6 +123,84 @@ async fn sessions_render_the_same_store_guards_for_each_harness() -> anyhow::Res
 }
 
 #[tokio::test]
+async fn claude_session_refuses_unapproved_entries_until_approval() -> anyhow::Result<()> {
+    if rerun_without_claude_login(
+        "sessions::guards::claude_session_refuses_unapproved_entries_until_approval",
+    )? {
+        return Ok(());
+    }
+    let program = env!("CARGO_BIN_EXE_fake-acp-agent");
+    let (harness, ws, mut params) = agy_fixture(program).await?;
+    drop(ws);
+    params["harness"] = json!("claude");
+    let home = harness.tmp.path();
+    let store = home.join(".zaino");
+    std::fs::write(
+        home.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n", // secret-scan:allow
+    )?;
+    let settings = home.join("config/daemon.toml");
+    let existing = std::fs::read_to_string(&settings)?;
+    let program = toml::Value::String(program.to_owned());
+    std::fs::write(
+        settings,
+        format!(
+            "{existing}\n[programs.claude-agent-acp]\ncommand = {program}\nargs = ['--record-launch', 'claude-launch.json']\n"
+        ),
+    )?;
+    let hook = "event = 'PreToolUse'\ntool = 'shell'\ncommand = 'echo fixture'\n";
+    std::fs::write(store.join("hooks/check-shell.toml"), hook)?;
+    std::fs::create_dir_all(store.join("mcp"))?;
+    std::fs::write(
+        store.join("mcp/example.toml"),
+        "command = 'fixture-command'\n",
+    )?;
+    std::fs::write(store.join("settings.toml"), "[claude]\nmodel = 'sonnet'\n")?;
+    let harness = harness.restart().await?;
+    let home = harness.tmp.path();
+    let mut ws = harness.connect().await?;
+    super::initialize_v3(&mut ws, 1).await?;
+
+    let refused = send_rpc(&mut ws, 2, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+    let error = refused["error"]["message"]
+        .as_str()
+        .context("unapproved entries must refuse the Session")?;
+    for entry in [
+        "hooks/check-shell.toml",
+        "mcp/example.toml",
+        "settings.toml (`model`)",
+    ] {
+        assert!(error.contains(entry), "{entry}: {error}");
+    }
+    assert!(!home.join("repo/claude-launch.json").exists());
+    assert!(!home.join("data/sessions/sess-1/config").exists());
+    assert_eq!(
+        std::fs::read_to_string(home.join(".zaino/hooks/check-shell.toml"))?,
+        hook
+    );
+
+    for args in [["generate"].as_slice(), &["approve", "--all"]] {
+        let output = daemon_cmd(&harness.tmp).args(args).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let created = send_rpc(&mut ws, 3, METHOD_SESSION_CREATE, Some(params)).await?;
+    assert!(created["error"].is_null(), "{created}");
+    let config = private_dir(home, &created)?;
+    let settings: Value = serde_json::from_slice(&std::fs::read(config.join("settings.json"))?)?;
+    assert_eq!(
+        settings["hooks"]["PreToolUse"][0]["matcher"],
+        "Bash|PowerShell"
+    );
+    assert_eq!(settings["model"], "sonnet");
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn agy_session_uses_the_default_policy_and_mode() -> anyhow::Result<()> {
     let (harness, mut ws, params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
     let home = harness.tmp.path();

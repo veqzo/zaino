@@ -229,22 +229,32 @@ fn lineups(client: &MockDaemonClient) {
         None,
     );
     client.set_usage(UsageGetResult {
-        harnesses: [(
-            HarnessKind::Claude.as_str().into(),
-            UsageSnapshot {
-                status: UsageStatus::Available,
-                windows: [("5h", 86.), ("7d", 41.)]
-                    .map(|(id, used)| UsageWindowDto {
-                        id: id.into(),
-                        label: id.into(),
-                        duration_seconds: None,
-                        used_percent: Some(used),
-                        resets_at_epoch_seconds: None,
-                    })
-                    .into(),
-                ..Default::default()
-            },
-        )]
+        harnesses: [
+            (
+                HarnessKind::Claude.as_str().into(),
+                UsageSnapshot {
+                    status: UsageStatus::Available,
+                    account: Some("personal-pro".into()),
+                    windows: [("5h", 18_000, 86.), ("7d", 604_800, 41.)]
+                        .map(|(id, seconds, used)| UsageWindowDto {
+                            id: id.into(),
+                            label: id.into(),
+                            duration_seconds: Some(seconds),
+                            used_percent: Some(used),
+                            resets_at_epoch_seconds: None,
+                        })
+                        .into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                HarnessKind::Agy.as_str().into(),
+                UsageSnapshot {
+                    account: Some("team-key".into()),
+                    ..Default::default()
+                },
+            ),
+        ]
         .into(),
     });
 }
@@ -274,3 +284,47 @@ Always use S256 for the code challenge.
 
 - Generate a fresh verifier per request
 - Bind callbacks to the loopback interface";
+
+#[gpui::test]
+async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime"),
+    );
+    let client = Arc::new(MockDaemonClient::new());
+    populate(&client).await.expect("demo data");
+    let mut init = client.initialize().await.expect("mock initialize");
+    init.capabilities.usage = true;
+    let (_, view) = app.add_window_view(|_, cx| {
+        let fonts = crate::assets::FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        crate::ui::ZainoShell::new_with_client(runtime.clone(), fonts, client, init, cx)
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        view.run_until_parked();
+        if let Some(row) = view.debug_bounds("usage-sidebar-claude-86%") {
+            view.simulate_click(row.center(), gpui::Modifiers::default());
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing 86% in the sidebar");
+        runtime.block_on(tokio::task::yield_now());
+    }
+    for selector in [
+        "usage-table-claude-account-personal-pro",
+        "usage-table-claude-5h-86%",
+        "usage-table-claude-week-41%",
+        "usage-table-agy-account-team-key",
+        "usage-table-agy-5h-unknown",
+        "usage-table-agy-week-unknown",
+    ] {
+        assert!(view.debug_bounds(selector).is_some(), "{selector}");
+    }
+}

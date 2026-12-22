@@ -7021,6 +7021,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "ttf-parser",
  "unicode-segmentation",
  "win32job",
  "zaino",

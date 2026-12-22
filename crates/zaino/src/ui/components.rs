@@ -45,6 +45,40 @@ impl gpui::RenderOnce for Popover {
             }])
     }
 }
+#[derive(gpui::IntoElement)]
+pub(crate) struct Dialog {
+    pub(crate) id: &'static str,
+    pub(crate) width: f32,
+    pub(crate) body: Div,
+}
+
+impl gpui::RenderOnce for Dialog {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        let progress = entrance(self.id, 200, window, cx);
+        let scrim = entrance("dialog-scrim", 140, window, cx);
+        div()
+            .id(self.id)
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .bg(gpui::black().opacity(0.74 * scrim))
+            .child(
+                self.body
+                    .w(unit(self.width))
+                    .relative()
+                    .top(unit(8. * (1. - progress)))
+                    .rounded(unit(22.))
+                    .p(unit(26.))
+                    .bg(colors::BG_POPOVER.to_hsla())
+                    .border_1()
+                    .border_color(colors::BORDER_POPOVER.to_hsla()),
+            )
+    }
+}
+
 pub(crate) fn section_label(title: &str) -> Div {
     div()
         .text_size(unit(10.5))

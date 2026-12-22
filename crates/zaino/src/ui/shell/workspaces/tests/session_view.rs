@@ -2271,6 +2271,29 @@ async fn ticket_details_hide_open_on_github_for_invalid_repository(app: &mut Tes
 }
 
 #[gpui::test]
+async fn bind_dialog_rises_and_keeps_tab_in_the_field(app: &mut TestAppContext) {
+    let clock = app.executor();
+    let mut f = Fixture::new(app).await.unwrap();
+    f.set_progress(1, ticket_progress(42, None, None, false, None, None));
+    f.open_session();
+    f.click("session-progress-pill");
+    f.click("ticket-details-change");
+    let first = f.wait("ticket-pin-input");
+    clock.advance_clock(Duration::from_millis(200));
+    f.view.update(|w, _| w.refresh());
+    let last = f.wait("ticket-pin-input");
+    assert_eq!(first.origin.y - last.origin.y, px(8.));
+    assert_eq!(last.size.width, px(306.));
+    f.client
+        .unknown_ticket
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    f.view.simulate_keystrokes("tab");
+    f.view.simulate_input("#42");
+    f.view.simulate_keystrokes("enter");
+    f.wait("ticket-pin-unknown");
+}
+
+#[gpui::test]
 async fn ticket_pin_menu_and_input(app: &mut TestAppContext) {
     let mut f = Fixture::new(app).await.unwrap();
     f.open_session();

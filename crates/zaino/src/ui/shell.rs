@@ -900,8 +900,6 @@ impl ZainoShell {
                 NavRoute::SkillPackages => skill_packages::render_skill_packages_page(
                     &self.skill_packages,
                     &self.fonts,
-                    &self.packages_focus,
-                    window,
                     cx,
                 ),
             },
@@ -1352,6 +1350,9 @@ impl Render for ZainoShell {
             .flex()
             .flex_row()
             .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
+                if shell.pin_dialog.is_some() {
+                    return;
+                }
                 if shell.palette.is_open() {
                     window.focus(&shell.palette.focus, cx);
                 } else if shell.packages_focus.footer_last.is_focused(window) {
@@ -1361,6 +1362,9 @@ impl Render for ZainoShell {
                 }
             }))
             .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
+                if shell.pin_dialog.is_some() {
+                    return;
+                }
                 if shell.palette.is_open() {
                     window.focus(&shell.palette.focus, cx);
                 } else if shell.packages_focus.dialog_repo.is_focused(window) {
@@ -1375,6 +1379,16 @@ impl Render for ZainoShell {
             .when_some(popover, gpui::ParentElement::child)
             .when_some(context_menu, gpui::ParentElement::child)
             .when_some(ticket_details, gpui::ParentElement::child)
+            .when_some(
+                skill_packages::render_add_dialog(
+                    &self.skill_packages,
+                    &self.fonts,
+                    &self.packages_focus,
+                    window,
+                    cx,
+                ),
+                gpui::ParentElement::child,
+            )
             .when_some(self.render_pin(window, cx), gpui::ParentElement::child)
             .when_some(palette, gpui::ParentElement::child)
             .when_some(toast, gpui::ParentElement::child)

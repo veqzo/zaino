@@ -38,7 +38,7 @@ impl Tween {
 
     /// Returns `true` while the tween is still animating at `now`.
     pub fn active_at(&self, now: Instant) -> bool {
-        if self.reduce_motion || self.dur.is_zero() {
+        if self.reduce_motion || self.dur.is_zero() || (self.to - self.from).abs() <= f32::EPSILON {
             return false;
         }
         now.saturating_duration_since(self.start) < self.dur

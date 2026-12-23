@@ -1,6 +1,7 @@
 //! Toasts, the usage notice, the offline bar and overlay scrollbars (#252).
 use super::*;
 use crate::daemon_client::DaemonClientError;
+use crate::model::ConnectionState;
 
 /// Settles motion without the Reduce motion setting.
 fn settle(fixture: &mut Fixture<'_>) {
@@ -62,4 +63,59 @@ async fn a_new_sync_toast_replaces_the_current_toast(app: &mut TestAppContext) {
     });
     fixture.view.run_until_parked();
     assert!(fixture.wait("ui-toast").size.width < long.size.width);
+}
+
+#[gpui::test]
+async fn usage_notice_has_a_badge_and_collapses(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    show_usage_notice(&mut fixture);
+    settle(&mut fixture);
+    fixture.wait("usage-badge");
+    assert_eq!(fixture.wait("usage-notice").size.height, px(40.0));
+
+    fixture.click("usage-dismiss");
+    fixture.advance(50);
+    let mid = fixture.wait("usage-notice").size.height;
+    assert!(mid > px(0.0) && mid < px(40.0), "{mid:?}");
+    settle(&mut fixture);
+    assert!(fixture.view.debug_bounds("usage-notice").is_none());
+    assert!(!fixture.requests_frames());
+}
+
+#[gpui::test]
+async fn usage_notice_jumps_shut_under_reduce_motion(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    show_usage_notice(&mut fixture);
+    fixture.freeze_motion();
+    assert_eq!(fixture.wait("usage-notice").size.height, px(40.0));
+    fixture.click("usage-dismiss");
+    fixture.view.run_until_parked();
+    assert!(fixture.view.debug_bounds("usage-notice").is_none());
+}
+
+#[gpui::test]
+async fn offline_bar_stays_inside_the_rounded_panel(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait("main-panel");
+    fixture.root_shell.update(fixture.view, |shell, cx| {
+        let rt = shell.tokio_rt.clone();
+        let fonts = shell.fonts.clone();
+        let peer = cx.new(|cx| {
+            let page = cx.new(|cx| crate::ui::views::SettingsPage::new(rt.clone(), None, cx));
+            ZainoShell::build(rt, fonts, page, cx)
+        });
+        shell.set_remotes(vec![("vps".into(), peer)], cx);
+        shell.connection = ConnectionState::Offline {
+            reason: "gone".into(),
+        };
+        cx.notify();
+    });
+    let main = fixture.wait("main-panel");
+    let first = fixture.wait("daemon-select-0");
+    let reconnect = fixture.wait("daemon-reconnect-0");
+    assert!(first.top() - main.top() >= px(12.0), "{first:?} {main:?}");
+    assert!(
+        main.right() - reconnect.right() >= px(14.0),
+        "{reconnect:?} {main:?}"
+    );
 }

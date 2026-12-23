@@ -840,7 +840,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> gpui::Div {
-        let usage_notice = self.render_usage_notice(cx);
+        let usage_notice = self.render_usage_notice(window, cx);
         let content = match &self.connection {
             ConnectionState::Connecting | ConnectionState::Retrying => div()
                 .size_full()
@@ -933,7 +933,7 @@ impl ZainoShell {
                         panel.child(self.render_tabs(window, cx, now))
                     })
                     .when(!self.connection.is_connected(), |panel| {
-                        panel.children(self.settings_page.read(cx).connections.clone())
+                        panel.children(self.offline_bar(cx))
                     })
                     .children(usage_notice)
                     .child(div().flex_1().min_h(px(0.0)).child(content))

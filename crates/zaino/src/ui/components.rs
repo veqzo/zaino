@@ -42,11 +42,22 @@ pub(crate) fn context_chip(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
 // The window drops this state when the overlay leaves the element tree.
 // Content changes during entry keep the same clock. Closing is instant (§11).
 fn entrance(key: &'static str, millis: u64, window: &mut Window, cx: &mut App) -> f32 {
+    presence(key, true, millis, window, cx)
+}
+
+/// Progress from hidden (0) to shown (1) that continues from its value when `shown` flips.
+pub(crate) fn presence(
+    key: &'static str,
+    shown: bool,
+    millis: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
     let now = cx.background_executor().now();
     let duration = Duration::from_millis(millis);
     let state = window.use_keyed_state(key, cx, |_, _| Tween::settled(0., duration, false));
     state.update(cx, |tween, cx| {
-        let (progress, active) = transition(tween, true, now, cx.reduce_motion(), duration);
+        let (progress, active) = transition(tween, shown, now, cx.reduce_motion(), duration);
         if active {
             window.request_animation_frame();
         }

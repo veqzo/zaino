@@ -94,6 +94,7 @@ pub struct ZainoShell {
     palette: palette::CommandPalette,
     context_menu: context_menu::SessionContextMenu,
     pin_dialog: Option<ticket_pin::Dialog>,
+    hold_delete_dialog: Option<gpui::Entity<crate::ui::hold_delete::HoldDeleteDialog>>,
     ticket_details: crate::ui::views::ticket_details::TicketDetailsState,
     reported_shown: Option<Vec<String>>,
     pixel_wave: gpui::Entity<PixelWave>,
@@ -201,6 +202,7 @@ impl ZainoShell {
             palette: palette::CommandPalette::new(reduce_motion, cx),
             context_menu: context_menu::SessionContextMenu::default(),
             pin_dialog: None,
+            hold_delete_dialog: None,
             ticket_details: crate::ui::views::ticket_details::TicketDetailsState::default(),
             reported_shown: None,
             pixel_wave,
@@ -1361,6 +1363,10 @@ impl Render for ZainoShell {
         let context_menu = self.render_context_menu(window, cx);
         let ticket_details =
             self.render_ticket_details_overlay(window, cx, crate::model::progress::now_epoch_ms());
+        let hold_delete_dialog = self
+            .hold_delete_dialog
+            .clone()
+            .map(IntoElement::into_any_element);
         let content = title_bar.content(main_panel, right_panel, window, cx);
         crate::theme::typography(crate::theme::TextRole::Body)
             .id("zaino-shell-root")
@@ -1415,6 +1421,7 @@ impl Render for ZainoShell {
                 gpui::ParentElement::child,
             )
             .when_some(self.render_pin(window, cx), gpui::ParentElement::child)
+            .when_some(hold_delete_dialog, gpui::ParentElement::child)
             // The palette stays above the deferred popovers of a page.
             .when_some(
                 palette.map(|palette| gpui::deferred(palette).with_priority(1)),

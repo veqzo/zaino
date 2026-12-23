@@ -4,24 +4,27 @@ use crate::{theme::unit, ui::components::card};
 
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = div()
-            .id("settings-scroll")
-            .flex_1()
-            .min_h(unit(0.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(unit(12.0))
-            .child(self.render_daemon_card(window, cx))
-            .child(self.render_machine_card(window, cx))
-            .child(self.render_sync_card(window, cx))
-            .child(self.render_directories_card(window, cx))
-            .child(self.render_editor_card(window, cx))
-            .child(self.render_motion_card(window, cx))
-            .child(self.render_workspaces_card(window, cx))
-            .child(self.render_rtk_card(window, cx))
-            .child(self.render_scripts(window, cx))
-            .child(self.render_session_progress_card(window, cx));
+        let content = crate::ui::scrollbar::scrolled(
+            "settings-scroll",
+            div()
+                .id("settings-scroll")
+                .flex_1()
+                .min_h(unit(0.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(unit(12.0))
+                .child(self.render_daemon_card(window, cx))
+                .child(self.render_machine_card(window, cx))
+                .child(self.render_sync_card(window, cx))
+                .child(self.render_directories_card(window, cx))
+                .child(self.render_editor_card(window, cx))
+                .child(self.render_motion_card(window, cx))
+                .child(self.render_workspaces_card(window, cx))
+                .child(self.render_rtk_card(window, cx))
+                .child(self.render_scripts(window, cx))
+                .child(self.render_session_progress_card(window, cx)),
+        );
 
         let mut page = div()
             .w_full()

@@ -108,52 +108,23 @@ pub(crate) fn render_skill_packages_page(
         );
     }
 
-    let mut page = div().relative().size_full().child(
-        div()
-            .id("packages-page-scroll")
-            .debug_selector(|| "packages-page".into())
-            .size_full()
-            .overflow_y_scroll()
-            .py(unit(20.0))
-            .px(unit(24.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(column),
-    );
-
-    if let Some(toast) = &view_model.toast {
-        let color = if toast.is_error {
-            colors::DANGER
-        } else {
-            colors::SUCCESS
-        };
-        page = page.child(
+    div()
+        .relative()
+        .size_full()
+        .child(crate::ui::scrollbar::scrolled(
+            "packages-page-scroll",
             div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
+                .id("packages-page-scroll")
+                .debug_selector(|| "packages-page".into())
+                .size_full()
+                .overflow_y_scroll()
+                .py(unit(20.0))
+                .px(unit(24.0))
                 .flex()
-                .justify_center()
-                .p(unit(16.0))
-                .child(
-                    div()
-                        .debug_selector(|| "packages-toast".into())
-                        .px(unit(14.0))
-                        .py(unit(8.0))
-                        .rounded(unit(layout::BUTTON_RADIUS))
-                        .border_1()
-                        .border_color(colors::BORDER_POPOVER.to_hsla())
-                        .bg(colors::BG_POPOVER.to_hsla())
-                        .text_size(unit(12.0))
-                        .text_color(color.to_hsla())
-                        .child(toast.text.clone()),
-                ),
-        );
-    }
-
-    page
+                .flex_col()
+                .items_center()
+                .child(column),
+        ))
 }
 
 fn render_empty_state(window: &mut Window, cx: &mut Context<ZainoShell>) -> Div {

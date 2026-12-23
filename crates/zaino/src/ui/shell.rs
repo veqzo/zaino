@@ -9,6 +9,7 @@ mod quit;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod screenshots;
 mod ticket_pin;
+mod toast;
 mod usage;
 mod workspaces;
 
@@ -597,19 +598,10 @@ impl ZainoShell {
     }
 
     fn schedule_toast_clear(&mut self, cx: &mut Context<Self>) {
-        let toast_id = self.sync.toast_id();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2200))
-                .await;
-            drop(this.update(cx, |shell, cx| {
-                if shell.sync.toast_id() == toast_id {
-                    shell.sync.clear_toast();
-                    cx.notify();
-                }
-            }));
-        })
-        .detach();
+        if let Some(toast) = self.sync.toast().cloned() {
+            self.sync.clear_toast();
+            self.show_toast(toast.text, toast.is_error, cx);
+        }
     }
 
     fn retry_daemon(&mut self, cx: &mut Context<Self>) {
@@ -857,7 +849,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> gpui::Div {
-        let usage_notice = self.render_usage_notice(cx);
+        let usage_notice = self.render_usage_notice(window, cx);
         let content = match &self.connection {
             ConnectionState::Connecting | ConnectionState::Retrying => div()
                 .size_full()
@@ -925,6 +917,7 @@ impl ZainoShell {
             },
         };
         let island = self.render_session_island(window, cx, now);
+        let toast = self.render_toast(cx);
 
         div()
             .flex_1()
@@ -949,12 +942,13 @@ impl ZainoShell {
                         panel.child(self.render_tabs(window, cx, now))
                     })
                     .when(!self.connection.is_connected(), |panel| {
-                        panel.children(self.settings_page.read(cx).connections.clone())
+                        panel.children(self.offline_bar(cx))
                     })
                     .children(usage_notice)
                     .child(div().flex_1().min_h(px(0.0)).child(content))
                     .children(island)
-                    .child(self.pixel_wave.clone()),
+                    .child(self.pixel_wave.clone())
+                    .children(toast),
             )
     }
     fn dismiss_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1365,29 +1359,6 @@ impl Render for ZainoShell {
         } else {
             None
         };
-        let toast = self
-            .ui_toast
-            .as_ref()
-            .or_else(|| self.sync.toast())
-            .map(|toast| {
-                let color = if toast.is_error {
-                    colors::DANGER
-                } else {
-                    colors::SUCCESS
-                };
-                div()
-                    .debug_selector(|| "ui-toast".into())
-                    .absolute()
-                    .bottom(px(16.0))
-                    .right(px(16.0))
-                    .max_w(px(420.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .text_size(px(12.0))
-                    .text_color(color.to_hsla())
-                    .child(div().min_w(px(0.0)).flex_1().child(toast.text.clone()))
-            });
-
         let palette = self.render_palette(window, cx, now);
         let context_menu = self.render_context_menu(window, cx);
         let ticket_details =
@@ -1396,7 +1367,6 @@ impl Render for ZainoShell {
             .hold_delete_dialog
             .clone()
             .map(IntoElement::into_any_element);
-        let toast = toast.map(|toast| self.suggestion_toast(toast, now, window, cx));
         let content = title_bar.content(main_panel, right_panel, window, cx);
         crate::theme::typography(crate::theme::TextRole::Body)
             .id("zaino-shell-root")
@@ -1457,7 +1427,6 @@ impl Render for ZainoShell {
                 palette.map(|palette| gpui::deferred(palette).with_priority(1)),
                 gpui::ParentElement::child,
             )
-            .when_some(toast, gpui::ParentElement::child)
             .into_any_element()
     }
 }

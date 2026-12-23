@@ -822,7 +822,7 @@ impl ZainoShell {
                     })),
             );
         }
-        body.child(list)
+        body.child(crate::ui::scrollbar::scrolled("diff-files", list))
     }
 
     fn retry_diff(id: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1441,7 +1441,15 @@ impl ZainoShell {
                     cx.notify();
                 }
             }))
-            .child(list);
+            .child(crate::ui::scrollbar::scrollbars_for(
+                "patch",
+                crate::ui::scrollbar::ScrollSource::Shifted {
+                    list: position.scroll.borrow().clone(),
+                    content_width: width + gutter_width,
+                    x,
+                },
+                list,
+            ));
         if let Some(hunk) = sticky {
             area = area.child(
                 div()

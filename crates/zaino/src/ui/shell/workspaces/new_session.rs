@@ -798,7 +798,8 @@ impl ZainoShell {
                         .child(message.clone()),
                 });
         let column = column.child(self.render_pack(window, cx)).children(outcome);
-        div().size_full().child(
+        div().size_full().child(crate::ui::scrollbar::scrolled(
+            "new-session-scroll",
             div()
                 .id("new-session-scroll")
                 .debug_selector(|| "new-session-scroll".into())
@@ -810,7 +811,7 @@ impl ZainoShell {
                 .px(unit(16.))
                 .py(unit(24.))
                 .child(column),
-        )
+        ))
     }
 }
 

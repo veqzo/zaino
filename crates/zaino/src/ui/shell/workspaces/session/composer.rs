@@ -179,7 +179,7 @@ impl ZainoShell {
         if self.client.is_none() {
             return dock
                 .child(context_row)
-                .children(self.completion_menu(session, draft, cx))
+                .children(self.completion_menu(session, draft, window, cx))
                 .child(composer_surface(window).child(field));
         }
         let cancelling = draft.cancelling;
@@ -241,7 +241,7 @@ impl ZainoShell {
             button
         };
         dock.child(context_row)
-            .children(self.completion_menu(session, draft, cx))
+            .children(self.completion_menu(session, draft, window, cx))
             .child(
                 composer_surface(window).child(field).child(
                     div()
@@ -450,8 +450,9 @@ impl ZainoShell {
         &self,
         session: &SessionDto,
         draft: &Draft,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<crate::ui::components::Popover> {
+    ) -> Option<crate::ui::scrollbar::Scrollbars> {
         if draft.suggestions.is_empty() {
             return None;
         }
@@ -573,7 +574,15 @@ impl ZainoShell {
                 }
             }
         }
-        Some(crate::ui::components::Popover("completion-entry", menu))
+        let scroll = window
+            .use_keyed_state("path-menu-scroll", cx, |_, _| gpui::ScrollHandle::new())
+            .read(cx)
+            .clone();
+        Some(crate::ui::scrollbar::scrollbars_for(
+            "path-menu",
+            crate::ui::scrollbar::ScrollSource::Handle(scroll.clone()),
+            crate::ui::components::Popover("completion-entry", menu.track_scroll(&scroll)),
+        ))
     }
 
     fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {

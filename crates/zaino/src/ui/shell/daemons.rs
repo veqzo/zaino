@@ -2,7 +2,7 @@
 use super::*;
 use crate::model::{settings::RemoteDaemon, workspaces::DaemonId};
 use crate::{
-    theme::unit,
+    theme::{layout, unit},
     ui::components::{Button, button},
 };
 use gpui::{Entity, WeakEntity};
@@ -24,6 +24,19 @@ impl ZainoShell {
             self.start_daemon_connection(cx);
             cx.notify();
         }
+    }
+
+    /// The Daemon list above an offline page, inset so it follows the rounded main panel.
+    pub(super) fn offline_bar(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        let connections = self.settings_page.read(cx).connections.clone()?;
+        Some(
+            div()
+                .flex_none()
+                .p(unit(6.0))
+                .border_b_1()
+                .border_color(colors::BORDER_FAINT.to_hsla())
+                .child(connections),
+        )
     }
 
     pub(super) fn start_remotes(&mut self, entries: &[RemoteDaemon], cx: &mut Context<Self>) {
@@ -150,7 +163,8 @@ impl Render for Connections {
                     .px(unit(8.0))
                     .py(unit(6.0))
                     .when(index == self.selected, |row| {
-                        row.bg(colors::BG_SELECTED.to_hsla())
+                        row.rounded(unit(layout::ROW_RADIUS))
+                            .bg(colors::BG_SELECTED.to_hsla())
                     })
                     .child(div().size(unit(6.0)).rounded_full().bg(color.to_hsla()))
                     .child(

@@ -115,7 +115,10 @@ impl ZainoShell {
                     .child("tokens packed"),
             )
             .child(div().mt(unit(10.0)).mb(unit(14.0)).child(bar))
-            .child(list)
+            .child(crate::ui::scrollbar::scrolled(
+                format!("session-config-{session_id}"),
+                list,
+            ))
     }
 
     fn session_config_row(&self, row: &EffectiveConfigRowDto) -> Div {

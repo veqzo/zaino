@@ -1,15 +1,16 @@
 //! Usage warnings and confirmed Lineup switches.
 
 use super::{
-    HarnessKind, Lineups, UsageStatus, UsageView, WARNING_PERCENT, ZainoShell, button, colors,
+    HarnessKind, Lineups, UsageStatus, UsageView, WARNING_PERCENT, ZainoShell,
+    button as toast_button, colors,
 };
-use crate::motion::Tween;
+use crate::theme::{layout, unit};
+use crate::ui::components::{Button, button, presence};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    Styled as _, Window, div,
 };
-use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct NoticeKey {
@@ -21,7 +22,8 @@ pub(super) struct NoticeKey {
     returning: bool,
 }
 
-struct Notice {
+#[derive(Clone)]
+pub(super) struct Notice {
     key: NoticeKey,
     target: Option<(String, String)>,
 }
@@ -48,7 +50,6 @@ pub(super) struct Suggestion {
     key: NoticeKey,
     target: String,
     sequence: u64,
-    entrance: Tween,
 }
 
 impl UsageView {
@@ -159,46 +160,97 @@ impl UsageView {
 }
 
 impl ZainoShell {
-    pub(in crate::ui::shell) fn render_usage_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let notice = self.usage.notice(&self.lineups)?;
+    /// The usage notice (`DESIGN.md` §4.3). It opens and collapses in 200 ms and keeps
+    /// its last content while it closes.
+    pub(in crate::ui::shell) fn render_usage_notice(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let current = self.usage.notice(&self.lineups);
+        let live = current.is_some();
+        if live {
+            self.usage.shown_notice = current;
+        }
+        let progress = presence("usage-notice-height", live, 200, window, cx);
+        if !live && progress <= 0. {
+            self.usage.shown_notice = None;
+        }
+        let notice = self.usage.shown_notice.clone()?;
         let label = notice.key.label();
         let mut row = div()
-            .debug_selector(|| "usage-notice".into())
-            .min_h(px(40.0))
-            .px(px(12.0))
+            .h(unit(40.))
+            .flex_none()
+            .px(unit(16.))
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(unit(10.))
             .border_b_1()
             .border_color(colors::NOTICE_BORDER.to_hsla())
             .bg(colors::NOTICE_BG.to_hsla())
-            .text_size(px(12.0))
+            .when(!self.connection.is_connected(), |row| {
+                row.rounded_t(unit(layout::PANEL_RADIUS - 1.))
+            })
+            .text_size(unit(12.))
             .child(
                 div()
-                    .text_color(colors::ACCENT_TEXT.to_hsla())
+                    .debug_selector(|| "usage-badge".into())
+                    .flex_none()
+                    .px(unit(8.))
+                    .py(unit(1.))
+                    .rounded(unit(6.))
+                    .bg(colors::BADGE_BG.to_hsla())
+                    .text_color(colors::BADGE_FG.to_hsla())
+                    .text_size(unit(11.))
                     .child("Usage limit"),
             )
-            .child(div().flex_1().child(label));
+            .child(div().flex_1().min_w(unit(0.)).truncate().child(label));
         if let Some((id, target)) = notice.target {
             let key = notice.key.clone();
-            let returning = key.returning;
-            let label = if returning { "Switch back" } else { "Switch" };
+            let text = if key.returning {
+                "Switch back"
+            } else {
+                "Switch"
+            };
             row = row
                 .child(div().text_color(colors::TEXT_2.to_hsla()).child(target))
                 .child(
-                    button("usage-switch", label).when(!self.lineups.busy(), |button| {
-                        button.on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.confirm_suggestion(&key, &id, cx);
-                        }))
-                    }),
+                    button("usage-switch", Button::Bordered, true, window, cx)
+                        .debug_selector(|| "usage-switch".into())
+                        .h(unit(26.))
+                        .px(unit(10.))
+                        .rounded(unit(8.))
+                        .child(text)
+                        .when(live && !self.lineups.busy(), |button| {
+                            button.on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.confirm_suggestion(&key, &id, cx);
+                            }))
+                        }),
                 );
         }
-        Some(row.child(button("usage-dismiss", "×").on_click(cx.listener(
-            move |shell, _, _, cx| {
-                shell.dismiss_suggestion(&notice.key);
-                cx.notify();
-            },
-        ))))
+        let row = row.child(
+            button("usage-dismiss", Button::Quiet, true, window, cx)
+                .debug_selector(|| "usage-dismiss".into())
+                .size(unit(24.))
+                .px(unit(0.))
+                .rounded(unit(6.))
+                .child("×")
+                .when(live, |button| {
+                    button.on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.dismiss_suggestion(&notice.key);
+                        cx.notify();
+                    }))
+                }),
+        );
+        Some(
+            div()
+                .debug_selector(|| "usage-notice".into())
+                .w_full()
+                .flex_none()
+                .h(unit(40. * progress))
+                .overflow_hidden()
+                .child(row),
+        )
     }
 
     fn clear_suggestion(&mut self) {
@@ -260,58 +312,46 @@ impl ZainoShell {
             "Switch"
         };
         self.show_toast(format!("{} {action} to {name}?", key.label()), false, cx);
-        let mut entrance =
-            Tween::settled(0.0, Duration::from_millis(200), self.state.reduce_motion);
-        entrance.retarget(1.0);
         self.usage.suggestion = Some(Suggestion {
             key,
             target,
             sequence: self.ui_toast_seq,
-            entrance,
         });
     }
 
     pub(in crate::ui::shell) fn suggestion_toast(
         &mut self,
         toast: Div,
-        now: Instant,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let Some(current) = self
             .usage
             .suggestion
-            .as_mut()
+            .as_ref()
             .filter(|item| item.sequence == self.ui_toast_seq && self.ui_toast.is_some())
         else {
             return toast;
         };
-        current.entrance.set_reduce_motion(self.state.reduce_motion);
-        if current.entrance.active_at(now) {
-            window.request_animation_frame();
-        }
-        let progress = current.entrance.value_at(now);
         let key = current.key.clone();
         let dismiss = key.clone();
         let target = current.target.clone();
         toast
-            .w(px(420.0))
+            .w(unit(420.0))
             .occlude()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .bottom(px(6.0 + 10.0 * progress))
-            .opacity(progress)
+            .gap(unit(8.0))
             .text_color(colors::TEXT.to_hsla())
-            .child(
-                button("suggestion-switch", "Switch").when(!self.lineups.busy(), |button| {
+            .child(toast_button("suggestion-switch", "Switch").when(
+                !self.lineups.busy(),
+                |button| {
                     button.on_click(cx.listener(move |shell, _, _, cx| {
                         shell.confirm_suggestion(&key, &target, cx);
                     }))
-                }),
-            )
+                },
+            ))
             .child(
-                button("suggestion-dismiss", "Not now").on_click(cx.listener(
+                toast_button("suggestion-dismiss", "Not now").on_click(cx.listener(
                     move |shell, _, _, cx| {
                         shell.dismiss_suggestion(&dismiss);
                         cx.notify();

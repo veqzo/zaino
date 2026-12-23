@@ -4,6 +4,7 @@ pub(crate) mod components;
 pub mod hold_delete;
 pub(crate) mod orb;
 pub(crate) mod progress_pill;
+mod scrollbar;
 pub(crate) mod segmented;
 pub mod shell;
 pub mod sidebar;

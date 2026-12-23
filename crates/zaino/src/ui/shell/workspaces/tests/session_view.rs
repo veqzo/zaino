@@ -36,6 +36,8 @@ async fn new_session_fixture(app: &mut TestAppContext) -> anyhow::Result<Fixture
     Ok(fixture)
 }
 
+mod feedback;
+
 #[gpui::test]
 async fn new_session_resets_model_on_role_and_lineup_changes(app: &mut TestAppContext) {
     let mut fixture = new_session_fixture(app).await.unwrap();
@@ -4759,9 +4761,7 @@ async fn composer_fits_the_supported_window_sizes(app: &mut TestAppContext) {
     }
 }
 
-#[gpui::test]
-async fn island_sits_8px_below_diff_header_with_usage_notice(app: &mut TestAppContext) {
-    let mut fixture = Fixture::new(app).await.unwrap();
+fn show_usage_notice(fixture: &mut Fixture<'_>) {
     fixture.client.set_lineups(
         zaino_protocol::LineupListResult {
             machine: Some("mock-machine".into()),
@@ -4810,6 +4810,12 @@ async fn island_sits_8px_below_diff_header_with_usage_notice(app: &mut TestAppCo
         shell.load_usage(None, cx);
     });
     fixture.wait("usage-notice");
+}
+
+#[gpui::test]
+async fn island_sits_8px_below_diff_header_with_usage_notice(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    show_usage_notice(&mut fixture);
     fixture.client.set_diff(small_diff());
     fixture.open_session();
     fixture.wait("session-composer");

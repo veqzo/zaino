@@ -602,5 +602,25 @@ fn capture_client_views() -> anyhow::Result<()> {
             s.selected_remote = Some(peer);
         }
     })?;
+    shot("252-toast", &|s, _, cx| {
+        s.selected_remote = None;
+        s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
+        s.show_toast("Copied feat/client-design", false, cx);
+    })?;
+    shot("252-settings-scrollbar", &|s, w, cx| {
+        s.ui_toast = None;
+        s.activate_sidebar(SidebarItem::Settings, w, cx);
+    })?;
+    shot("252-composer-scrollbar", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
+        s.edit_prompt(&session, &"A long prompt line.\n".repeat(12), 0, cx);
+    })?;
+    shot("252-offline-notice", &|s, _, cx| {
+        s.edit_prompt(&session, "", 0, cx);
+        s.ui_toast = None;
+        s.connection = crate::model::ConnectionState::Offline {
+            reason: "connection closed".into(),
+        };
+    })?;
     Ok(())
 }

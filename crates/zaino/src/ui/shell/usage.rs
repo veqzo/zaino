@@ -24,7 +24,7 @@ use super::ZainoShell;
 use super::lineups::Lineups;
 
 mod suggestions;
-use suggestions::{LastSwitch, NoticeKey, Suggestion};
+use suggestions::{LastSwitch, Notice, NoticeKey, Suggestion};
 const WARNING_PERCENT: f64 = 80.0;
 const PERIOD_WIDTHS: [f32; 2] = [42.0; 2];
 const USAGE_BAR_DURATION: Duration = Duration::from_millis(320);
@@ -100,6 +100,7 @@ pub(super) struct UsageView {
     pending: bool,
     refresh: RefreshState,
     suggestion: Option<Suggestion>,
+    shown_notice: Option<Notice>,
     dismissed: Vec<NoticeKey>,
     last_switch: Option<LastSwitch>,
     period_highlight: Option<SlidingHighlight>,

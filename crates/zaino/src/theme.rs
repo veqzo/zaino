@@ -170,6 +170,8 @@ pub mod colors {
     pub const DANGER: ColorToken = ColorToken::opaque(0xff_8a_8f);
     /// Danger hold fill (`#d9434b`).
     pub const DANGER_HOLD: ColorToken = ColorToken::opaque(0xd9_43_4b);
+    /// Hold-to-delete pixel bar unlit track (`#34343a`).
+    pub const HOLD_BAR_TRACK: ColorToken = ColorToken::opaque(0x34_34_3a);
     /// Session diff addition background.
     pub const DIFF_ADDED: ColorToken = ColorToken::alpha(0x5f_e0_a8_14);
     /// Session diff removal background.
@@ -368,6 +370,8 @@ mod tests {
         assert_eq!(colors::SUCCESS.hex, 0x5f_e0_a8);
         assert_eq!(colors::WARNING.hex, 0xf5_e5_3b);
         assert_eq!(colors::DANGER.hex, 0xff_8a_8f);
+        assert_eq!(colors::DANGER_HOLD.hex, 0xd9_43_4b);
+        assert_eq!(colors::HOLD_BAR_TRACK.hex, 0x34_34_3a);
         assert_eq!(colors::INFO.hex, 0x6f_b0_ff);
         assert_eq!(colors::PIXEL_BAR_TRACK.hex, 0x2b_27_40);
         assert_eq!(colors::MARKDOWN_TEXT.hex, 0xc9_c9_d0);

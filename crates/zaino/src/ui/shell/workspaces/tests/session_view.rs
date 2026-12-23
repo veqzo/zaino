@@ -332,6 +332,8 @@ async fn new_session_pack_opens_in_220ms_with_readable_kinds_and_honors_reduce_m
     fixture.wait("new-pack-list");
     fixture.wait("new-pack-card");
     fixture.activate();
+    // Let the real-time tab underline settle; the pack uses the executor clock.
+    fixture.wait_real(250);
 
     let full = px(47.0 + 2.0 * 28.0);
     fixture.advance(30);

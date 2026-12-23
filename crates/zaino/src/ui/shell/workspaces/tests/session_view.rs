@@ -351,6 +351,8 @@ async fn new_session_pack_opens_in_220ms_with_readable_kinds_and_honors_reduce_m
     fixture.wait("new-pack-list");
     fixture.advance(320);
     assert_eq!(fixture.wait("new-pack-list").size.height, full);
+    // The tab underline runs on the wall clock. Let it finish as well.
+    fixture.wait_real(300);
     assert!(
         !fixture.requests_frames(),
         "a settled pack requests no frames"

@@ -29,3 +29,21 @@ the table. Record OS, architecture, display Hz, load and commit separately.
 Review values before adding them to scripts/budgets.json. Never raise an
 existing limit. Over-budget values return exit code 1. Missing counters
 and missing budgets cannot pass. Compare only like platforms.
+
+## Unchanged release baseline
+
+Commit ca16163, Linux x86_64, headless, refresh rate not applicable.
+The host exposes 12 cores with a three-core quota and 6 GiB shared memory.
+Load averages were 1.63 / 2.66 / 3.62 at launch. No cargo or rustc
+process appeared during sampling. Client size was 30,914,152 bytes.
+Daemon size was 21,411,728 bytes.
+
+| Daemon | CPU ms | RSS MiB | Voluntary switches | First reply ms |
+|---|---:|---:|---:|---:|
+| Idle | 0 | 12 | 17 | 37 |
+| Open turn | 10 | 14 | 33 | — |
+| 300 archives | 0 | 211 | 0 | 1676 |
+
+CPU resolution was 10 ms. Client runtime, first window, minimized,
+focused composer and Lineups were not measured. Windows and macOS
+were not measured.

@@ -785,7 +785,7 @@ pub struct SyncStatusResult {
     pub ahead: u32,
     /// Commits behind upstream, if known.
     pub behind: u32,
-    /// High-level sync state label (`"idle"`, `"dirty"`, `"ahead"`, `"behind"`, `"diverged"`, `"no_remote"`, `"uninitialized"`).
+    /// High-level sync state label (`"idle"`, `"dirty"`, `"ahead"`, `"behind"`, `"diverged"`, `"unknown"`, `"no_remote"`, `"uninitialized"`).
     pub state: String,
 }
 

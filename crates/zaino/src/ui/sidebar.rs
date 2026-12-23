@@ -335,7 +335,11 @@ fn render_sync_row(
     let (dot_color, text) = match sync {
         SyncBadge::NotSetUp => (colors::IDLE.to_hsla(), "Sync not set up".to_owned()),
         SyncBadge::Clean { label } => (colors::SUCCESS.to_hsla(), label.clone()),
-        SyncBadge::LocalChanges { label } => (colors::ACCENT.to_hsla(), label.clone()),
+        SyncBadge::LocalChanges { label }
+        | SyncBadge::Ahead { label }
+        | SyncBadge::Behind { label }
+        | SyncBadge::Diverged { label } => (colors::ACCENT.to_hsla(), label.clone()),
+        SyncBadge::Unknown { label } => (colors::IDLE.to_hsla(), label.clone()),
         SyncBadge::Syncing => (colors::SUCCESS.to_hsla(), "Syncing…".to_owned()),
         SyncBadge::Conflict { label } => (colors::DANGER.to_hsla(), label.clone()),
         SyncBadge::RemoteUnreachable { .. } => {

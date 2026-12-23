@@ -4,7 +4,10 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zaino_daemon::{ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, RebaseConflictError};
+use zaino_daemon::{
+    DaemonPaths, ENV_CONFIG_DIR, ENV_DATA_DIR, ENV_HOME, PathOverrides, RebaseConflictError,
+    sync_status,
+};
 
 mod claude_settings;
 
@@ -86,6 +89,55 @@ fn stdout_text(output: &Output) -> String {
 
 fn stderr_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn sync_status_reports_unknown_until_a_remote_comparison_exists() -> anyhow::Result<()> {
+    let remote = TempDir::new()?;
+    let bare = remote.path().join("store.git");
+    init_bare_remote(&bare);
+    let bare_str = bare
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("bare remote path is not UTF-8"))?;
+
+    let home = TempDir::new()?;
+    let init = daemon_cmd(&home)
+        .args(["init", "--machine", "alpha", "--remote"])
+        .arg(&bare)
+        .output()?;
+    assert!(init.status.success(), "{}", stderr_text(&init));
+
+    let store = home.path().join(".zaino");
+    write_store_file(&store, "rules/core.md", b"# Core Rule\n");
+    git_cmd(&store, &["init", "-b", "main"]);
+    git_cmd(&store, &["add", "-A"]);
+    git_cmd(&store, &["commit", "-m", "local commit"]);
+    git_cmd(&store, &["remote", "add", "origin", bare_str]);
+
+    let paths = DaemonPaths::resolve(&PathOverrides {
+        home_dir: Some(home.path().to_path_buf()),
+        config_dir: Some(home.path().join("config")),
+        data_dir: Some(home.path().join("data")),
+        ..PathOverrides::default()
+    })?;
+
+    let before = sync_status(&paths)?;
+    assert!(before.initialized, "{before:?}");
+    assert!(before.remote.is_some(), "{before:?}");
+    assert!(!before.dirty, "{before:?}");
+    assert_eq!((before.ahead, before.behind), (0, 0), "{before:?}");
+    assert_eq!(before.state, "unknown", "{before:?}");
+
+    let sync = daemon_cmd(&home).arg("sync").output()?;
+    assert!(sync.status.success(), "{}", stderr_text(&sync));
+
+    let after = sync_status(&paths)?;
+    assert!(after.initialized, "{after:?}");
+    assert!(after.remote.is_some(), "{after:?}");
+    assert!(!after.dirty, "{after:?}");
+    assert_eq!((after.ahead, after.behind), (0, 0), "{after:?}");
+    assert_eq!(after.state, "idle", "{after:?}");
+    Ok(())
 }
 
 #[test]

@@ -1,12 +1,14 @@
 use super::*;
 use crate::assets::FontFamilies;
 use crate::daemon_client::{DaemonNotification, MockDaemonClient};
+use crate::model::SyncBadge;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use zaino_protocol::{
     HarnessKind, SessionCreateParams, SessionEventEnvelope, SessionEventKind, SessionStateKind,
-    UsageGetResult, UsageSnapshot, UsageStatus, UsageWindowDto, WorkspaceAddParams,
+    SyncStatusChangedNotification, SyncStatusResult, UsageGetResult, UsageSnapshot, UsageStatus,
+    UsageWindowDto, WorkspaceAddParams,
 };
 
 struct Fixture<'a> {
@@ -111,6 +113,19 @@ impl<'a> Fixture<'a> {
             .simulate_click(bounds.center(), Modifiers::default());
     }
 
+    fn wait_until(&mut self, label: &str, mut condition: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.view.run_until_parked();
+            if condition(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Timed out waiting for {label}");
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    }
+
     fn drain_frame(&mut self) -> usize {
         let count = self.view.update(gpui::Window::simulate_next_frame);
         self.view.run_until_parked();
@@ -129,6 +144,85 @@ impl<'a> Fixture<'a> {
         });
         self.view.run_until_parked();
     }
+}
+
+#[gpui::test]
+async fn sync_row_uses_reported_relation_without_another_request(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait_until("initial sync status", |f| f.client.sync_status_count() > 0);
+    let calls = fixture.client.sync_status_count();
+
+    fixture
+        .client
+        .emit_notification(DaemonNotification::SyncStatusChanged(
+            SyncStatusChangedNotification {
+                status: SyncStatusResult {
+                    initialized: true,
+                    remote: Some("origin".into()),
+                    branch: Some("main".into()),
+                    dirty: false,
+                    ahead: 1,
+                    behind: 1,
+                    state: "diverged".into(),
+                },
+            },
+        ));
+    fixture.wait_until("diverged sync badge", |f| {
+        f.shell.read_with(&*f.view, |shell, _| {
+            matches!(shell.state.sync, SyncBadge::Diverged { .. })
+        })
+    });
+    assert_eq!(fixture.client.sync_status_count(), calls);
+
+    fixture
+        .client
+        .emit_notification(DaemonNotification::SyncStatusChanged(
+            SyncStatusChangedNotification {
+                status: SyncStatusResult {
+                    initialized: true,
+                    remote: Some("origin".into()),
+                    branch: Some("main".into()),
+                    dirty: false,
+                    ahead: 0,
+                    behind: 0,
+                    state: "unknown".into(),
+                },
+            },
+        ));
+    fixture.wait_until("uncompared sync badge", |f| {
+        f.shell.read_with(&*f.view, |shell, _| {
+            matches!(
+                &shell.state.sync,
+                SyncBadge::Unknown { label } if label == "Not compared yet"
+            )
+        })
+    });
+    assert_eq!(fixture.client.sync_status_count(), calls);
+
+    fixture
+        .client
+        .emit_notification(DaemonNotification::SyncStatusChanged(
+            SyncStatusChangedNotification {
+                status: SyncStatusResult {
+                    initialized: true,
+                    remote: Some("origin".into()),
+                    branch: Some("main".into()),
+                    dirty: false,
+                    ahead: 0,
+                    behind: 0,
+                    state: "idle".into(),
+                },
+            },
+        ));
+    fixture.wait_until("clean sync badge", |f| {
+        f.shell.read_with(&*f.view, |shell, _| {
+            matches!(
+                &shell.state.sync,
+                SyncBadge::Clean { label } if label == "Synced"
+            )
+        })
+    });
+    assert_eq!(fixture.client.sync_status_count(), calls);
 }
 
 #[gpui::test]

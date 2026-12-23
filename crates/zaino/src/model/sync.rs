@@ -112,13 +112,26 @@ impl SyncViewModel {
         match &self.status {
             Some(status) if status.initialized && status.remote.is_some() => {
                 if status.dirty {
-                    SyncBadge::LocalChanges {
+                    return SyncBadge::LocalChanges {
                         label: "Changes to sync".to_owned(),
-                    }
-                } else {
-                    SyncBadge::Clean {
+                    };
+                }
+                match remote_relation(status) {
+                    RemoteRelation::Equal => SyncBadge::Clean {
                         label: clean_label(self.last_synced, now),
-                    }
+                    },
+                    RemoteRelation::Ahead(count) => SyncBadge::Ahead {
+                        label: ahead_label(count),
+                    },
+                    RemoteRelation::Behind(count) => SyncBadge::Behind {
+                        label: behind_label(count),
+                    },
+                    RemoteRelation::Diverged => SyncBadge::Diverged {
+                        label: "Diverged from remote".to_owned(),
+                    },
+                    RemoteRelation::Unknown => SyncBadge::Unknown {
+                        label: "Not compared yet".to_owned(),
+                    },
                 }
             }
             _ => SyncBadge::NotSetUp,
@@ -133,6 +146,10 @@ impl SyncViewModel {
             SyncBadge::NotSetUp => SyncAction::OpenSettings,
             SyncBadge::Clean { .. }
             | SyncBadge::LocalChanges { .. }
+            | SyncBadge::Ahead { .. }
+            | SyncBadge::Behind { .. }
+            | SyncBadge::Diverged { .. }
+            | SyncBadge::Unknown { .. }
             | SyncBadge::RemoteUnreachable { .. }
             | SyncBadge::Error { .. } => SyncAction::RunSync,
         }
@@ -224,6 +241,54 @@ impl SyncViewModel {
 
     fn push_toast(&mut self, toast: SyncToast) {
         self.toast = Some(toast);
+    }
+}
+
+/// How the Store relates to the remote state known to the Daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteRelation {
+    /// Local and known remote state have no commits on either side.
+    Equal,
+    /// Local branch has this many commits the remote state lacks.
+    Ahead(u32),
+    /// Local branch lacks this many commits from the remote state.
+    Behind(u32),
+    /// Local and remote state each have commits the other lacks.
+    Diverged,
+    /// The status does not report a recognized comparison.
+    Unknown,
+}
+
+fn remote_relation(status: &SyncStatusResult) -> RemoteRelation {
+    let (ahead, behind) = (status.ahead, status.behind);
+    if ahead > 0 && behind > 0 {
+        return RemoteRelation::Diverged;
+    }
+    if ahead > 0 {
+        return RemoteRelation::Ahead(ahead);
+    }
+    if behind > 0 {
+        return RemoteRelation::Behind(behind);
+    }
+    match status.state.as_str() {
+        "idle" => RemoteRelation::Equal,
+        _ => RemoteRelation::Unknown,
+    }
+}
+
+fn ahead_label(count: u32) -> String {
+    commit_count_label("Ahead by", count)
+}
+
+fn behind_label(count: u32) -> String {
+    commit_count_label("Behind by", count)
+}
+
+fn commit_count_label(prefix: &str, count: u32) -> String {
+    if count == 1 {
+        format!("{prefix} 1 commit")
+    } else {
+        format!("{prefix} {count} commits")
     }
 }
 
@@ -354,6 +419,15 @@ mod tests {
         }
     }
 
+    fn remote_status(ahead: u32, behind: u32, state: &str) -> SyncStatusResult {
+        SyncStatusResult {
+            ahead,
+            behind,
+            state: state.to_owned(),
+            ..status(true, Some("remote"), false)
+        }
+    }
+
     fn run_result() -> SyncRunResult {
         SyncRunResult {
             committed: false,
@@ -474,6 +548,73 @@ mod tests {
 
         model.last_synced = None;
         assert!(matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced"));
+    }
+
+    #[test]
+    fn badge_uses_remote_relation_for_equal_ahead_behind_diverged_and_unknown() {
+        let now = Instant::now();
+        let mut model = SyncViewModel::new();
+        model.apply_status(remote_status(0, 0, "idle"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Clean {
+                label: "Synced".to_owned()
+            }
+        );
+        assert_eq!(model.action(), SyncAction::RunSync);
+
+        model.apply_status(remote_status(0, 0, "unknown"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Unknown {
+                label: "Not compared yet".to_owned()
+            }
+        );
+        assert_eq!(model.action(), SyncAction::RunSync);
+
+        model.apply_status(remote_status(1, 0, "ahead"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Ahead {
+                label: "Ahead by 1 commit".to_owned()
+            }
+        );
+        assert_eq!(model.action(), SyncAction::RunSync);
+
+        model.apply_status(remote_status(0, 3, "behind"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Behind {
+                label: "Behind by 3 commits".to_owned()
+            }
+        );
+        assert_eq!(model.action(), SyncAction::RunSync);
+
+        model.apply_status(remote_status(2, 1, "diverged"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Diverged {
+                label: "Diverged from remote".to_owned()
+            }
+        );
+        assert_eq!(model.action(), SyncAction::RunSync);
+
+        model.apply_status(remote_status(0, 0, "mystery"));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::Unknown {
+                label: "Not compared yet".to_owned()
+            }
+        );
+        assert_eq!(model.action(), SyncAction::RunSync);
+
+        model.apply_status(status(true, Some("remote"), true));
+        assert_eq!(
+            model.badge_at(now),
+            SyncBadge::LocalChanges {
+                label: "Changes to sync".to_owned()
+            }
+        );
     }
 
     #[test]

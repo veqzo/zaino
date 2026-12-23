@@ -97,7 +97,7 @@ pub enum SyncBadge {
     /// Store sync remote is not configured yet.
     #[default]
     NotSetUp,
-    /// Store working tree is clean and in sync.
+    /// Store working tree is clean and matches a known remote state.
     Clean {
         /// Human-readable label (e.g. `"Synced"` or `"Synced 4 min ago"`).
         label: String,
@@ -105,6 +105,26 @@ pub enum SyncBadge {
     /// Store has uncommitted local changes waiting to sync.
     LocalChanges {
         /// Number of changed entries or `"changes to sync"` label.
+        label: String,
+    },
+    /// Local branch has commits that the known remote state lacks.
+    Ahead {
+        /// Human-readable ahead label.
+        label: String,
+    },
+    /// Local branch lacks commits from the known remote state.
+    Behind {
+        /// Human-readable behind label.
+        label: String,
+    },
+    /// Local and known remote state each have commits the other lacks.
+    Diverged {
+        /// Human-readable diverged label.
+        label: String,
+    },
+    /// Remote relation is not compared or not recognized.
+    Unknown {
+        /// Human-readable unknown label.
         label: String,
     },
     /// Sync is actively running.

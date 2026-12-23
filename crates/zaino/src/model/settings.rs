@@ -72,6 +72,30 @@ pub(crate) struct RemoteDaemon {
     pub(crate) label: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum UiScale {
+    #[default]
+    #[serde(rename = "100")]
+    Normal = 100,
+    #[serde(rename = "110")]
+    Medium = 110,
+    #[serde(rename = "125")]
+    Large = 125,
+    #[serde(rename = "150")]
+    Largest = 150,
+}
+
+impl UiScale {
+    pub(crate) const fn step(self, increase: bool) -> Self {
+        match (self, increase) {
+            (Self::Normal, true) | (Self::Large, false) => Self::Medium,
+            (Self::Medium, true) | (Self::Largest, false) => Self::Large,
+            (_, true) => Self::Largest,
+            (_, false) => Self::Normal,
+        }
+    }
+}
+
 /// Per-device Client settings that never sync to `~/.zaino`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -85,6 +109,7 @@ pub(crate) struct ClientSettings {
     pub custom_remote_template: String,
     /// Reduce motion preference (`DESIGN.md` §5.1).
     pub reduce_motion: bool,
+    pub(crate) ui_scale: UiScale,
     /// Show the Session Progress line on sidebar Session rows (`DESIGN.md` §16.2, §16.5).
     pub show_session_progress_in_sidebar: bool,
 }
@@ -97,6 +122,7 @@ impl Default for ClientSettings {
             custom_local_template: "code --goto {path}:{line}".to_owned(),
             custom_remote_template: String::new(),
             reduce_motion: false,
+            ui_scale: UiScale::Normal,
             show_session_progress_in_sidebar: true,
         }
     }
@@ -1262,6 +1288,17 @@ mod tests {
         assert_eq!(
             ClientSettings::load_from_path(&path).expect("load settings"),
             settings
+        );
+    }
+}
+
+#[test]
+fn device_scale_round_trip() {
+    for (json, expected) in [(r#"{}"#, "100"), (r#"{"ui_scale":"125"}"#, "125")] {
+        let settings: ClientSettings = serde_json::from_str(json).expect("settings");
+        assert_eq!(
+            serde_json::to_value(settings).expect("serialize")["ui_scale"],
+            expected
         );
     }
 }

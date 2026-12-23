@@ -85,6 +85,7 @@ pub struct ZainoShell {
     mode_highlight: SlidingHighlight,
     sync: SyncViewModel,
     sync_pulse: gpui::Entity<PulseRing>,
+    applied_scale: crate::model::settings::UiScale,
     settings_page: gpui::Entity<SettingsPage>,
     settings_subscription: Option<gpui::Subscription>,
     effective_subscription: Option<gpui::Subscription>,
@@ -193,6 +194,7 @@ impl ZainoShell {
             mode_highlight: SlidingHighlight::new(&MODE_SWITCH_WIDTHS, 0, reduce_motion),
             sync: SyncViewModel::new(),
             sync_pulse,
+            applied_scale: Default::default(),
             settings_page,
             settings_subscription: None,
             effective_subscription: None,
@@ -1275,6 +1277,12 @@ impl Render for ZainoShell {
             });
         }
 
+        let scale = self.settings_page.read(cx).ui_scale();
+        if self.applied_scale != scale {
+            window.set_rem_size(px(crate::theme::BASE_REM * f32::from(scale as u8) / 100.));
+            self.applied_scale = scale;
+            window.refresh();
+        }
         let reduce_motion = self.settings_page.read(cx).reduce_motion();
         if self.state.reduce_motion != reduce_motion {
             self.state.reduce_motion = reduce_motion;
@@ -1402,6 +1410,25 @@ impl Render for ZainoShell {
                 } else {
                     window.focus_prev(cx);
                 }
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                let modifiers = key.modifiers;
+                if !(modifiers.control || modifiers.platform) || modifiers.alt || modifiers.function
+                {
+                    return;
+                }
+                let current = this.settings_page.read(cx).ui_scale();
+                let scale = match key.key_char.as_deref().unwrap_or(&key.key) {
+                    "+" | "=" => current.step(true),
+                    "-" => current.step(false),
+                    "0" => Default::default(),
+                    _ => return,
+                };
+                window.prevent_default();
+                cx.stop_propagation();
+                this.settings_page
+                    .update(cx, |page, cx| page.set_ui_scale(scale, cx));
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(sidebar)

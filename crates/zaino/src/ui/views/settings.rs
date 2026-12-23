@@ -13,6 +13,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 use crate::daemon_client::{DaemonClient, DaemonClientError, RtkAction};
+use crate::model::settings::UiScale;
 use crate::model::workspaces::DaemonId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,11 +475,12 @@ impl SettingsPage {
             return false;
         };
         let before = local.read(cx).model.show_session_progress_in_sidebar();
+        let scale = local.read(cx).ui_scale();
         local.update(cx, |page, cx| {
             page.model
                 .set_client_settings(self.model.client_settings().clone());
             save(page, cx);
-            if page.model.show_session_progress_in_sidebar() != before {
+            if page.ui_scale() != scale || page.model.show_session_progress_in_sidebar() != before {
                 cx.emit(SettingsEvent::ClientSettingsChanged);
             }
             cx.notify();
@@ -576,6 +578,22 @@ impl SettingsPage {
         if preset == EditorPreset::Custom {
             window.focus(self.focus.handle(SettingsField::CustomTemplate), cx);
         }
+        cx.notify();
+    }
+
+    pub(crate) const fn ui_scale(&self) -> UiScale {
+        self.model.client_settings().ui_scale
+    }
+
+    pub(crate) fn set_ui_scale(&mut self, scale: UiScale, cx: &mut Context<Self>) {
+        if self.ui_scale() == scale {
+            return;
+        }
+        let mut settings = self.model.client_settings().clone();
+        settings.ui_scale = scale;
+        self.model.set_client_settings(settings);
+        self.persist_client_settings(cx);
+        cx.emit(SettingsEvent::ClientSettingsChanged);
         cx.notify();
     }
 

@@ -19,6 +19,7 @@ impl Render for SettingsPage {
                 .child(self.render_sync_card(window, cx))
                 .child(self.render_directories_card(window, cx))
                 .child(self.render_editor_card(window, cx))
+                .child(self.render_appearance_card(window, cx))
                 .child(self.render_motion_card(window, cx))
                 .child(self.render_workspaces_card(window, cx))
                 .child(self.render_rtk_card(window, cx))
@@ -497,6 +498,43 @@ impl SettingsPage {
                 ));
         }
         card
+    }
+
+    fn render_appearance_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        card("Appearance").child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(unit(8.))
+                .child(
+                    div()
+                        .text_size(unit(13.))
+                        .text_color(colors::TEXT_2.to_hsla())
+                        .child("UI scale"),
+                )
+                .children(
+                    [
+                        UiScale::Normal,
+                        UiScale::Medium,
+                        UiScale::Large,
+                        UiScale::Largest,
+                    ]
+                    .into_iter()
+                    .map(|scale| {
+                        let percent = scale as u8;
+                        chip(
+                            gpui::ElementId::named_usize("ui-scale", usize::from(percent)),
+                            self.ui_scale() == scale,
+                            window,
+                            cx,
+                        )
+                        .debug_selector(move || format!("ui-scale-{percent}"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_ui_scale(scale, cx)))
+                        .child(format!("{percent}%"))
+                    }),
+                ),
+        )
     }
 
     fn render_motion_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {

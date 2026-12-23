@@ -1290,6 +1290,284 @@ async fn right_panel_fits_window_sizes_and_scales_with_rem(app: &mut TestAppCont
     }
 }
 
+fn enable_reduce_motion(fixture: &mut Fixture<'_>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.view.run_until_parked();
+        if fixture.root_shell.read_with(fixture.view, |shell, cx| {
+            shell.settings_page.read(cx).client_settings_loaded()
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Client settings did not load");
+        fixture.runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        });
+    }
+    fixture.root_shell.update(fixture.view, |shell, cx| {
+        shell.settings_page.update(cx, |page, cx| {
+            page.set_reduce_motion_for_test(true, cx);
+        });
+    });
+    fixture.view.run_until_parked();
+}
+
+fn seed_agent_config(client: &MockDaemonClient) {
+    use zaino_protocol::{
+        ConfigCategoryKind, ConfigListResult, ConfigRegenerateResult, StoreEntrySummary,
+    };
+    let path = "skills/pkce/SKILL.md";
+    let native = "/work/project/.config-agent/skills/pkce/SKILL.md";
+    client.set_config_entries(ConfigListResult {
+        entries: vec![StoreEntrySummary {
+            path: path.into(),
+            category: ConfigCategoryKind::Skills,
+            name: "pkce".into(),
+            approx_tokens: Some(340),
+            drifted: true,
+            native_path: Some(native.into()),
+            one_to_one: true,
+            adopt_into_source: false,
+        }],
+    });
+    client.set_file_content(
+        path,
+        "---\nname: pkce\ndescription: OAuth flow\n---\n# OAuth\n\n- One\n- Two\n",
+    );
+    client.set_regenerate_result(ConfigRegenerateResult {
+        machine: "mock-machine".into(),
+        written_files: vec![native.into()],
+        removed_files: Vec::new(),
+        skipped_drifted: Vec::new(),
+        warnings: Vec::new(),
+        entry_errors: Vec::new(),
+        pending_approvals: Vec::new(),
+    });
+}
+
+fn seed_effective(client: &MockDaemonClient) {
+    use zaino_protocol::{
+        ConfigCategoryKind, EffectiveComputeResult, EffectiveConfigRowDto, HarnessKind,
+        ItemSourceDto, LoadTimingKind, TokenEstimateDto,
+    };
+    client.set_effective_result(EffectiveComputeResult {
+        dir: "/work/project".into(),
+        harness: HarnessKind::DEFAULT,
+        machine: "test".into(),
+        role_id: None,
+        role_name: None,
+        harness_installed: true,
+        directory_issue: None,
+        total_at_start_tokens: 200,
+        warnings: Vec::new(),
+        rows: vec![
+            EffectiveConfigRowDto {
+                name: "style".into(),
+                path: "rules/style.md".into(),
+                category: ConfigCategoryKind::Rules,
+                timing: LoadTimingKind::AtStart,
+                source: ItemSourceDto::Zaino {
+                    store_path: "rules/style.md".into(),
+                    drifted: false,
+                    overridden_by_project: true,
+                },
+                tokens: TokenEstimateDto::Exact { tokens: 120 },
+            },
+            EffectiveConfigRowDto {
+                name: "project-skill".into(),
+                path: "/work/project/.config-agent/skills/project/SKILL.md".into(),
+                category: ConfigCategoryKind::Skills,
+                timing: LoadTimingKind::AtStart,
+                source: ItemSourceDto::Project,
+                tokens: TokenEstimateDto::Exact { tokens: 80 },
+            },
+            EffectiveConfigRowDto {
+                name: "home-root".into(),
+                path: "/home/user/.config-agent/AGENTS.md".into(),
+                category: ConfigCategoryKind::Rules,
+                timing: LoadTimingKind::AtStart,
+                source: ItemSourceDto::Leak {
+                    reason: "~/.config-agent is a parent directory.".into(),
+                    hint: "Move the file into the project.".into(),
+                },
+                tokens: TokenEstimateDto::Exact { tokens: 0 },
+            },
+        ],
+    });
+}
+
+#[gpui::test]
+async fn agent_config_files_match_design_measurements_and_drift_bar(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    seed_agent_config(&f.client);
+    f.click("nav-agent-config");
+    let row = f.wait("file-row-skills/pkce/SKILL.md");
+    assert_eq!(row.size.height, px(34.0));
+    let name = f.wait("file-row-name-skills/pkce/SKILL.md");
+    let dot = f.wait("file-drift-dot-skills/pkce/SKILL.md");
+    let token = f.wait("file-row-token-skills/pkce/SKILL.md");
+    assert!(
+        dot.left() >= name.right(),
+        "drift dot sits after the file name"
+    );
+    assert!(
+        dot.right() <= token.left(),
+        "drift dot sits before the token count"
+    );
+
+    let heading = f.wait("md-block-skills/pkce/SKILL.md-0");
+    let first = f.wait("md-block-skills/pkce/SKILL.md-1");
+    let second = f.wait("md-block-skills/pkce/SKILL.md-2");
+    assert_eq!(
+        first.top() - heading.bottom(),
+        px(8.0),
+        "first Markdown list item has 8px above it"
+    );
+    assert_eq!(
+        second.top() - first.bottom(),
+        px(3.0),
+        "later Markdown list items have 3px above them"
+    );
+
+    f.wait("drift-card");
+    let bar = f.wait("regenerate-bar");
+    assert_eq!(bar.size.width, px(400.0), "80 cells on a 5px grid");
+    assert_eq!(bar.size.height, px(20.0));
+    f.click("drift-regenerate");
+    f.wait("regenerate-bar-running");
+    f.wait_until("regenerate call", |f| {
+        !f.client.regenerate_calls().is_empty()
+    });
+    assert!(
+        f.requests_frames(),
+        "a running Regenerate bar requests frames"
+    );
+    f.advance(600);
+    f.wait("regenerate-bar-running");
+    f.advance(700);
+    f.wait("regenerate-bar-done");
+    assert!(
+        !f.requests_frames(),
+        "a settled Regenerate bar requests no frames"
+    );
+}
+
+#[gpui::test]
+async fn agent_config_regenerate_bar_honors_reduce_motion(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    seed_agent_config(&f.client);
+    enable_reduce_motion(&mut f);
+    f.click("nav-agent-config");
+    f.wait("drift-card");
+    let bar = f.wait("regenerate-bar");
+    assert_eq!(bar.size.height, px(20.0));
+    f.click("drift-regenerate");
+    f.wait("regenerate-bar-done");
+    f.wait_until("regenerate call", |f| {
+        !f.client.regenerate_calls().is_empty()
+    });
+    assert!(
+        !f.requests_frames(),
+        "Reduce motion jumps the Regenerate bar to its end without frames"
+    );
+}
+
+#[gpui::test]
+async fn effective_config_matches_design_layout_and_reduce_motion(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    seed_effective(&f.client);
+    enable_reduce_motion(&mut f);
+    f.click("nav-agent-config");
+    f.click("agent-config-effective");
+    f.click("effective-directory");
+    f.view.simulate_input("/work/project");
+    f.view.simulate_keystrokes("enter");
+    f.wait_until("effective compute", |f| {
+        !f.client.effective_calls().is_empty()
+    });
+    let total = f.wait("effective-total");
+    let label = f.wait("effective-total-label");
+    assert!(
+        label.top() >= total.bottom(),
+        "the tokens label sits under the big number"
+    );
+    let summary = f.wait("effective-summary");
+    assert_eq!(summary.size.width, px(760.0));
+    f.wait("source-pill-Zaino · overridden");
+    f.click("effective-role");
+    let option = f.wait("effective-role-option-Default");
+    assert_eq!(option.size.height, px(30.0));
+    let row = f.wait("effective-row-AT START-0");
+    assert_eq!(row.size.height, px(40.0));
+    assert!(
+        !f.requests_frames(),
+        "Reduce motion settles the Effective view without idle frames"
+    );
+}
+
+#[gpui::test]
+async fn agent_config_and_effective_fit_window_sizes_and_scale(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    seed_agent_config(&f.client);
+    seed_effective(&f.client);
+    enable_reduce_motion(&mut f);
+    f.click("nav-agent-config");
+    f.wait("drift-card");
+    f.click("agent-config-effective");
+    f.click("effective-directory");
+    f.view.simulate_input("/work/project");
+    f.view.simulate_keystrokes("enter");
+    f.wait_until("effective compute", |f| {
+        !f.client.effective_calls().is_empty()
+    });
+    f.wait("effective-summary");
+    for (width, height) in [(1280.0, 800.0), (1024.0, 700.0), (1920.0, 1080.0)] {
+        f.view.simulate_resize(gpui::size(px(width), px(height)));
+        f.view.run_until_parked();
+        let main = f.wait("main-panel");
+        let summary = f.wait("effective-summary");
+        assert!(summary.left() >= main.left() && summary.right() <= main.right());
+        assert!(summary.size.width <= px(760.0));
+        let controls = f.wait("effective-controls");
+        assert!(controls.left() >= main.left() && controls.right() <= main.right());
+    }
+    f.click("agent-config-files");
+    f.wait("drift-card");
+    for (width, height) in [(1280.0, 800.0), (1024.0, 700.0)] {
+        f.view.simulate_resize(gpui::size(px(width), px(height)));
+        f.view.run_until_parked();
+        let main = f.wait("main-panel");
+        let card = f.wait("drift-card");
+        let row = f.wait("file-row-skills/pkce/SKILL.md");
+        assert!(card.left() >= main.left() && card.right() <= main.right());
+        assert!(row.left() >= main.left() && row.right() <= main.right());
+    }
+
+    f.view.simulate_resize(gpui::size(px(1920.0), px(1080.0)));
+    f.view.update(|window, _| {
+        window.set_rem_size(px(24.0));
+        window.refresh();
+    });
+    f.view.run_until_parked();
+    let bar = f.wait("regenerate-bar");
+    assert_eq!(bar.size.width, px(600.0));
+    assert_eq!(bar.size.height, px(30.0));
+    let row = f.wait("file-row-skills/pkce/SKILL.md");
+    assert_eq!(row.size.height, px(51.0));
+    let mode = f.wait("agent-config-files");
+    assert_eq!(mode.size.height, px(42.0));
+
+    f.click("agent-config-effective");
+    f.wait("effective-summary");
+    let directory = f.wait("effective-directory");
+    assert_eq!(directory.size.height, px(48.0));
+    f.click("effective-role");
+    let option = f.wait("effective-role-option-Default");
+    assert_eq!(option.size.height, px(45.0));
+    let row = f.wait("effective-row-AT START-0");
+    assert_eq!(row.size.height, px(60.0));
+}
+
 struct Fixture<'a> {
     runtime: Arc<tokio::runtime::Runtime>,
     client: Arc<MockDaemonClient>,

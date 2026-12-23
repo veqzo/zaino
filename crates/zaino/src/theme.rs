@@ -317,22 +317,22 @@ pub(crate) enum TextRole {
 }
 
 pub(crate) fn typography(role: TextRole) -> gpui::Div {
-    use gpui::{Styled as _, px};
+    use gpui::Styled as _;
     let element = gpui::div();
     match role {
         TextRole::Body => element
-            .text_size(px(13.))
+            .text_size(unit(13.))
             .line_height(gpui::relative(1.5))
             .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
                 "tnum".into(),
                 1,
             )]))),
-        TextRole::Section => element.text_size(px(10.5)),
+        TextRole::Section => element.text_size(unit(10.5)),
         TextRole::NewSession => element
             .text_size(unit(26.))
             .font_weight(gpui::FontWeight::MEDIUM),
         TextRole::BigNumber => element
-            .text_size(px(34.))
+            .text_size(unit(34.))
             .font_weight(gpui::FontWeight::MEDIUM),
     }
 }
@@ -345,13 +345,13 @@ mod tests {
         TextRole::{BigNumber, Body, NewSession, Section},
         typography,
     };
-    use gpui::{FontWeight, Styled as _, px, relative};
+    use gpui::{FontWeight, Styled as _, relative};
 
     #[test]
     fn client_typography_body() {
         let mut root = typography(Body);
         let style = root.text_style();
-        assert_eq!(style.font_size, Some(px(13.).into()));
+        assert_eq!(style.font_size, Some(unit(13.).into()));
         assert_eq!(style.line_height, Some(relative(1.5)));
     }
     #[test]
@@ -371,7 +371,7 @@ mod tests {
     fn client_typography_section() {
         let mut element = typography(Section);
         let text = element.text_style();
-        assert_eq!(text.font_size, Some(px(10.5).into()));
+        assert_eq!(text.font_size, Some(unit(10.5).into()));
     }
 
     #[test]
@@ -385,7 +385,7 @@ mod tests {
     fn client_typography_big_number() {
         let mut element = typography(BigNumber);
         let text = element.text_style();
-        assert_eq!(text.font_size, Some(px(34.0).into()));
+        assert_eq!(text.font_size, Some(unit(34.0).into()));
         assert_eq!(text.font_weight, Some(FontWeight::MEDIUM));
     }
 

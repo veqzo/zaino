@@ -214,6 +214,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> gpui::Div {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Lineups);
         let lineups = &mut self.lineups;
         let mut definitions: Vec<&LineupDto> = Vec::new();
         for status in lineups

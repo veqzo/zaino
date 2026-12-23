@@ -124,6 +124,7 @@ impl Orb {
 
 impl Render for Orb {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Orb);
         self.ensure_observers(window, cx);
         if self.roles.is_empty() {
             return div().w(unit(BOX_WIDTH)).h(unit(BOX_HEIGHT));

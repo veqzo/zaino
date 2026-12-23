@@ -1296,6 +1296,7 @@ impl Drop for ZainoShell {
 
 impl Render for ZainoShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Shell);
         if let Some(remote) = &self.selected_remote {
             return div().size_full().child(remote.clone()).into_any_element();
         }

@@ -100,6 +100,7 @@ pub(crate) fn render_sidebar<V: 'static>(
     cx: &mut Context<V>,
     on_activate: impl Fn(&mut V, SidebarItem, &mut Window, &mut Context<V>) + Copy + 'static,
 ) -> Div {
+    crate::ui::count_render!(crate::ui::redraw_budget::View::Sidebar);
     let SidebarSlots {
         workspace_rows,
         usage,

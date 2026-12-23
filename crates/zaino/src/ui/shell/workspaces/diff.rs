@@ -619,6 +619,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Div {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::RightPanel);
         let reduce_motion = cx.reduce_motion();
         let (width, width_active) = self
             .workspace_shell

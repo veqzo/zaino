@@ -555,6 +555,7 @@ impl ZainoShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Session);
         let mut column = div()
             .debug_selector(|| "session-column".into())
             .flex()
@@ -1362,6 +1363,7 @@ fn thinking(window: &mut Window, cx: &mut gpui::App) -> AnyElement {
 }
 impl gpui::Render for Thinking {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Thinking);
         let animate = motion_enabled(window, cx);
         let text = div()
             .id("session-thinking")

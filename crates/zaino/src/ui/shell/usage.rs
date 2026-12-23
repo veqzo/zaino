@@ -297,6 +297,7 @@ impl ZainoShell {
         if !self.usage.supported {
             return None;
         }
+        crate::ui::count_render!(crate::ui::redraw_budget::View::UsageSidebar);
         let now = cx.background_executor().now();
         let reduce_motion = cx.reduce_motion();
         let state = &mut self.usage;
@@ -488,6 +489,7 @@ impl ZainoShell {
         if !self.usage.supported {
             return None;
         }
+        crate::ui::count_render!(crate::ui::redraw_budget::View::UsageTable);
         let reduce_motion = cx.reduce_motion();
         #[cfg(test)]
         let frozen_fill = self.usage.frozen_fill;

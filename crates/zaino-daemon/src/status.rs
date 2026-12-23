@@ -156,6 +156,8 @@ pub struct EffectiveConfigReport {
     pub role_id: Option<String>,
     /// Previewed Role display name, if any.
     pub role_name: Option<String>,
+    /// Resolved policy identifier the Session will use.
+    pub policy_id: String,
     /// Whether the Harness executable is installed on `PATH`.
     pub harness_installed: bool,
     /// Notice shown when the Harness is not installed on this Machine.
@@ -518,28 +520,34 @@ fn evaluate_snapshot(
         });
     }
 
+    // Resolve the Session policy for every Harness, so callers can show the policy
+    // that a Session would use even when this Harness has no policy row.
+    let resolved_settings = store
+        .structured
+        .settings
+        .as_ref()
+        .map_or_default(|s| s.resolve_for_machine(machine));
+    let policy_id = role_entry
+        .and_then(|r| r.policy.as_deref())
+        .or(resolved_settings.default_policy.as_deref())
+        .unwrap_or("standard-dev");
+    let policy =
+        store
+            .structured
+            .resolve_policy(policy_id)
+            .ok_or_else(|| StatusError::UnknownPolicy {
+                policy: policy_id.to_owned(),
+            })?;
+
     // 4. Active policy and hooks
     if native.settings.1 == NativeTargetKind::SettingsWithGuards {
-        let resolved_settings = store
-            .structured
-            .settings
-            .as_ref()
-            .map_or_default(|s| s.resolve_for_machine(machine));
-        let policy_id = role_entry
-            .and_then(|r| r.policy.as_deref())
-            .or(resolved_settings.default_policy.as_deref())
-            .unwrap_or("standard-dev");
-        let policy = store.structured.resolve_policy(policy_id).ok_or_else(|| {
-            StatusError::UnknownPolicy {
-                policy: policy_id.to_owned(),
-            }
-        })?;
         let summary = format!(
             "mode={:?} allow={:?} ask={:?} deny={:?}",
             policy.mode, policy.allow, policy.ask, policy.deny
         );
         let store_path = policy
             .store_path
+            .clone()
             .unwrap_or_else(|| format!("builtin:{policy_id}"));
         rows.push(EffectiveConfigRow {
             name: format!("policy:{}", policy.id),
@@ -741,6 +749,7 @@ fn evaluate_snapshot(
         machine: machine.clone(),
         role_id: role_entry.map(|r| r.id.clone()),
         role_name: role_entry.map(|r| r.name.clone()),
+        policy_id: policy.id,
         harness_installed,
         harness_notice,
         role_notice,

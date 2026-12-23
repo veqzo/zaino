@@ -116,6 +116,7 @@ async fn new_session_previews_workspace_pack(app: &mut TestAppContext) {
         machine: "test".into(),
         role_id: Some("reviewer".into()),
         role_name: None,
+        policy_id: None,
         harness_installed: true,
         directory_issue: None,
         total_at_start_tokens: 78,
@@ -163,6 +164,7 @@ async fn new_session_geometry_matches_the_design_and_scales_with_rem(app: &mut T
         machine: "test".into(),
         role_id: Some("reviewer".into()),
         role_name: None,
+        policy_id: None,
         harness_installed: true,
         directory_issue: None,
         total_at_start_tokens: 78,
@@ -303,6 +305,7 @@ async fn new_session_pack_opens_in_220ms_with_readable_kinds_and_honors_reduce_m
         machine: "test".into(),
         role_id: Some("reviewer".into()),
         role_name: None,
+        policy_id: None,
         harness_installed: true,
         directory_issue: None,
         total_at_start_tokens: 78,
@@ -448,6 +451,163 @@ async fn new_session_shows_lineup_refusal_and_keeps_selection(app: &mut TestAppC
     fixture.wait(model_selector(PRIMARY, "large"));
 }
 
+fn policy_effective_result(
+    harness: HarnessKind,
+    role: Option<&str>,
+    policy_id: &str,
+) -> zaino_protocol::EffectiveComputeResult {
+    zaino_protocol::EffectiveComputeResult {
+        dir: "/work/project".into(),
+        harness,
+        machine: "test".into(),
+        role_id: role.map(str::to_owned),
+        role_name: None,
+        policy_id: Some(policy_id.to_owned()),
+        harness_installed: true,
+        directory_issue: None,
+        rows: Vec::new(),
+        total_at_start_tokens: 0,
+        warnings: Vec::new(),
+    }
+}
+
+async fn start_session_and_compare_policy(
+    fixture: &mut Fixture<'_>,
+    policy_id: &str,
+) -> anyhow::Result<()> {
+    let policy_selector: &'static str = format!("new-policy-{policy_id}").leak();
+    fixture.wait(policy_selector);
+    fixture.click("new-prompt");
+    fixture.view.simulate_input("policy check");
+    fixture.click("start-session");
+    fixture.wait("session-started");
+    let sessions = fixture
+        .client
+        .session_list(zaino_protocol::SessionListParams {
+            workspace_id: None,
+            include_archived: false,
+        })
+        .await?
+        .sessions;
+    let session_id = sessions
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("missing started Session"))?
+        .id
+        .clone();
+    let row_selector: &'static str = format!("session-{session_id}").leak();
+    fixture.advance(3000);
+    fixture.wait(row_selector);
+    fixture.click(row_selector);
+    fixture.wait("session-composer");
+    let policy_file = format!("{policy_id}.toml");
+    fixture.permission_with_policies_for(&session_id, 1, None, vec![policy_file.clone()]);
+    let card_selector: &'static str = format!("session-permission-policy-1-{policy_file}").leak();
+    fixture.wait(card_selector);
+    fixture.click("new-session-tab");
+    fixture.wait("new-session-column");
+    fixture.wait_until("Lineup refresh", |fixture| {
+        fixture
+            .root_shell
+            .read_with(fixture.view, |shell, _| !shell.lineups.busy())
+    });
+    Ok(())
+}
+
+#[gpui::test]
+async fn new_session_policy_matches_started_session_for_each_harness_and_role(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_lineups(
+        serde_json::from_value(serde_json::json!({
+            "active_id":"first-lineup", "lineups":[
+                {"id":"first-lineup","name":"First","description":"","roles":{
+                    "asker":{"harness":PRIMARY.as_str(),"model":"large"},
+                    "Default":{"harness":PRIMARY.as_str(),"model":"large"}
+                }},
+                {"id":"second-lineup","name":"Second","description":"","roles":{
+                    "asker":{"harness":ALTERNATE.as_str(),"model":"fast"},
+                    "Default":{"harness":ALTERNATE.as_str(),"model":"fast"}
+                }}
+            ]
+        }))
+        .unwrap(),
+        None,
+    );
+    fixture.client.set_effective_result(policy_effective_result(
+        PRIMARY,
+        Some("asker"),
+        "ask-role-first",
+    ));
+    fixture.wait("session-sess-1");
+    fixture.click("new-session-tab");
+    fixture.wait(model_selector(PRIMARY, "large"));
+    fixture.wait_until("Lineup refresh", |fixture| {
+        fixture
+            .root_shell
+            .read_with(fixture.view, |shell, _| !shell.lineups.busy())
+    });
+
+    fixture.click("role-asker");
+    start_session_and_compare_policy(&mut fixture, "ask-role-first")
+        .await
+        .unwrap();
+
+    fixture.client.set_effective_result(policy_effective_result(
+        PRIMARY,
+        Some("Default"),
+        "ask-default-first",
+    ));
+    fixture.click("role-Default");
+    start_session_and_compare_policy(&mut fixture, "ask-default-first")
+        .await
+        .unwrap();
+
+    fixture.client.set_effective_result(policy_effective_result(
+        ALTERNATE,
+        Some("Default"),
+        "ask-default-second",
+    ));
+    fixture.click("new-lineup");
+    fixture.click("activate-second-lineup");
+    fixture.wait(model_selector(ALTERNATE, "fast"));
+    start_session_and_compare_policy(&mut fixture, "ask-default-second")
+        .await
+        .unwrap();
+
+    fixture.client.set_effective_result(policy_effective_result(
+        ALTERNATE,
+        Some("asker"),
+        "ask-role-second",
+    ));
+    fixture.click("role-asker");
+    start_session_and_compare_policy(&mut fixture, "ask-role-second")
+        .await
+        .unwrap();
+}
+
+#[gpui::test]
+async fn new_session_uses_role_fallback_when_daemon_omits_policy(app: &mut TestAppContext) {
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    fixture
+        .client
+        .set_effective_result(zaino_protocol::EffectiveComputeResult {
+            dir: "/work/project".into(),
+            harness: ALTERNATE,
+            machine: "test".into(),
+            role_id: Some("reviewer".into()),
+            role_name: None,
+            policy_id: None,
+            harness_installed: true,
+            directory_issue: None,
+            rows: Vec::new(),
+            total_at_start_tokens: 0,
+            warnings: Vec::new(),
+        });
+    fixture.click("role-reviewer");
+    fixture.wait("new-policy-readonly-audit");
+}
+
 #[gpui::test]
 async fn sync_conflict_returns_focus_to_the_row(app: &mut TestAppContext) {
     let mut f = Fixture::new(app).await.unwrap();
@@ -538,6 +698,7 @@ async fn effective_role_list_covers_the_rows_below_it(app: &mut TestAppContext) 
         machine: "test".into(),
         role_id: None,
         role_name: None,
+        policy_id: None,
         harness_installed: true,
         directory_issue: None,
         total_at_start_tokens: 10,
@@ -1643,6 +1804,7 @@ fn seed_effective(client: &MockDaemonClient) {
         machine: "test".into(),
         role_id: None,
         role_name: None,
+        policy_id: None,
         harness_installed: true,
         directory_issue: None,
         total_at_start_tokens: 200,
@@ -2087,7 +2249,18 @@ impl<'a> Fixture<'a> {
         tool_call_id: Option<&str>,
         policy_files: Vec<String>,
     ) {
-        self.emit(
+        self.permission_with_policies_for(&self.session_id, seq, tool_call_id, policy_files);
+    }
+
+    fn permission_with_policies_for(
+        &self,
+        session_id: &str,
+        seq: u64,
+        tool_call_id: Option<&str>,
+        policy_files: Vec<String>,
+    ) {
+        self.emit_for(
+            session_id,
             seq,
             SessionEventKind::PermissionRequested {
                 request_id: format!("request-{seq}"),

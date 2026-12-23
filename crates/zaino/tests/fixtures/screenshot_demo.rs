@@ -312,6 +312,7 @@ fn config(client: &MockDaemonClient, session: &str) {
         machine: "local".into(),
         role_id: None,
         role_name: None,
+        policy_id: Some("standard-dev".into()),
         harness_installed: true,
         directory_issue: None,
         rows,

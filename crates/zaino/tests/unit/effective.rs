@@ -90,6 +90,7 @@ fn result(dir: &str, rows: Vec<EffectiveConfigRowDto>) -> EffectiveComputeResult
         machine: "laptop".to_owned(),
         role_id: None,
         role_name: None,
+        policy_id: None,
         harness_installed: true,
         directory_issue: None,
         total_at_start_tokens: 0,

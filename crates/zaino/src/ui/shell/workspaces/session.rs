@@ -1082,6 +1082,7 @@ impl ZainoShell {
                 .map(AsRef::as_ref)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let policy_selector = format!("session-permission-policy-{seq}-{policy_label}");
             title_row = title_row.child(
                 div()
                     .debug_selector(move || format!("session-permission-policy-{seq}"))
@@ -1089,7 +1090,11 @@ impl ZainoShell {
                     .text_size(unit(11.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .font_family(self.fonts.mono.clone())
-                    .child(policy_label),
+                    .child(
+                        div()
+                            .debug_selector(move || policy_selector.clone())
+                            .child(policy_label),
+                    ),
             );
         }
         card = card.child(title_row).child(

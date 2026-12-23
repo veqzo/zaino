@@ -260,7 +260,6 @@ impl TitleBar {
         action: fn(&mut Window),
     ) -> Stateful<Div> {
         let close = area == WindowControlArea::Close;
-        let native_mouse = self.os == TitleBarOs::Windows;
         div()
             .id(id)
             .debug_selector(move || id.into())
@@ -283,12 +282,13 @@ impl TitleBar {
             })
             .keyboard_control()
             .on_click(move |event, window, cx| {
-                cx.stop_propagation();
-                // Windows acts on the mouse itself. A second action here would undo it.
-                if native_mouse && !matches!(event, ClickEvent::Keyboard(_)) {
-                    return;
+                let click = button_click(self.os, matches!(event, ClickEvent::Keyboard(_)));
+                if click.stop_propagation {
+                    cx.stop_propagation();
                 }
-                action(window);
+                if click.action {
+                    action(window);
+                }
             })
             .child(
                 svg()
@@ -303,6 +303,32 @@ impl TitleBar {
                         })
                     }),
             )
+    }
+}
+
+/// What the Client does with a title bar button click.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ButtonClick {
+    /// Stop the click before deeper handlers see it.
+    stop_propagation: bool,
+    /// Run the button action in the Client.
+    action: bool,
+}
+
+/// Decides whether the Client handles a title bar button click, or leaves a
+/// native mouse click on Windows to the platform. Windows can only act on the
+/// click when the event still propagates.
+fn button_click(os: TitleBarOs, keyboard: bool) -> ButtonClick {
+    if os == TitleBarOs::Windows && !keyboard {
+        ButtonClick {
+            stop_propagation: false,
+            action: false,
+        }
+    } else {
+        ButtonClick {
+            stop_propagation: true,
+            action: true,
+        }
     }
 }
 

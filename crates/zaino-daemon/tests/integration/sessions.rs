@@ -1093,6 +1093,82 @@ async fn permission_after_prompt_response_survives_turn_completion() -> anyhow::
 }
 
 #[tokio::test]
+async fn session_starts_program_shim_from_path_with_exact_arguments() -> anyhow::Result<()> {
+    let harness = SessionTestHarness::start().await?;
+    let shim_dir = harness.tmp.path().join("npm bin with spaces");
+    std::fs::create_dir_all(&shim_dir)?;
+    let shim = shim_dir.join("claude-agent-acp.cmd");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake-acp-agent"), &shim)?;
+    #[cfg(windows)]
+    std::fs::write(
+        &shim,
+        format!(
+            "@echo off\r\n\"{}\" %*\r\n",
+            env!("CARGO_BIN_EXE_fake-acp-agent")
+        ),
+    )?;
+
+    let record_path = harness.tmp.path().join("shim-launch.json");
+    let special_args = [
+        "argument with spaces",
+        "amp&pipe|angle<><>caret^^bang!!quote'semi;",
+    ]
+    .map(str::to_owned);
+    let mut path_entries = vec![shim_dir.clone()];
+    if let Some(path) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&path));
+    }
+    let path = std::env::join_paths(path_entries)?;
+    let mut env = BTreeMap::new();
+    env.insert("PATH".to_owned(), path.to_string_lossy().into_owned());
+    env.insert("PATHEXT".to_owned(), ".exe;.cmd".to_owned());
+    env.insert("ZAINO_FAKE_ACP_SCENARIO".to_owned(), "echo".to_owned());
+    env.insert(
+        "ZAINO_FAKE_ACP_RECORD_PATH".to_owned(),
+        record_path.display().to_string(),
+    );
+    let adapter = FakeHarnessAdapter::new("claude-agent-acp")
+        .with_args(special_args.to_vec())
+        .with_env(env);
+    harness.handle.register_test_harness(Arc::new(adapter));
+
+    let repo_dir = harness.tmp.path().join("repo");
+    init_git_repo(&repo_dir)?;
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let added = send_rpc(
+        &mut ws,
+        2,
+        METHOD_WORKSPACE_ADD,
+        Some(json!({"path": repo_dir})),
+    )
+    .await?;
+    let created = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_CREATE,
+        Some(json!({
+            "workspace_id": added["result"]["workspace"]["id"],
+            "harness": "fake",
+        })),
+    )
+    .await?;
+    assert!(created["error"].is_null(), "create failed: {created}");
+
+    let recorded: Value = serde_json::from_slice(&std::fs::read(&record_path)?)?;
+    let argv = recorded["argv"].as_array().context("argv")?;
+    for expected in &special_args {
+        assert!(
+            argv.iter().any(|argument| argument == expected),
+            "missing {expected:?} in {argv:?}"
+        );
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn session_cancel_expires_only_its_own_permission() -> anyhow::Result<()> {
     let (harness, mut ws, first) = start_switch_session("permission_allow_deny").await?;
     let created = send_rpc(

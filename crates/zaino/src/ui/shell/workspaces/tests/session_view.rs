@@ -1855,6 +1855,38 @@ async fn agent_config_and_effective_fit_window_sizes_and_scale(app: &mut TestApp
     assert_eq!(row.size.height, px(60.0));
 }
 
+#[gpui::test]
+async fn hold_delete_keeps_focus_in_both_tab_directions(app: &mut TestAppContext) {
+    use crate::ui::hold_delete::{HoldDeleteDialog, HoldDeleteProps};
+
+    let mut f = Fixture::new(app).await.unwrap();
+    f.activate();
+    f.freeze_motion();
+    f.root_shell.update(f.view, |shell, cx| {
+        shell.hold_delete_dialog = Some(cx.new(|cx| {
+            HoldDeleteDialog::new(
+                HoldDeleteProps {
+                    title: "Delete worktree".into(),
+                    explanation: "This removes the worktree.".into(),
+                    item_name: "login".into(),
+                    branch: "feat/login".into(),
+                },
+                shell.fonts.clone(),
+                |_, _| {},
+                cx,
+            )
+        }));
+        cx.notify();
+    });
+    f.wait("hold-delete-button");
+    let focus = f.view.update(|window, cx| window.focused(cx).unwrap());
+    for key in ["tab", "shift-tab"] {
+        f.view.simulate_keystrokes(key);
+        f.view
+            .update(|window, _| assert!(focus.is_focused(window), "{key} moved focus"));
+    }
+}
+
 struct Fixture<'a> {
     runtime: Arc<tokio::runtime::Runtime>,
     client: Arc<MockDaemonClient>,

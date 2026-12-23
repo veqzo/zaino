@@ -1252,7 +1252,7 @@ fn workspace_color(id: &str) -> gpui::Hsla {
     palette[hash % palette.len()].to_hsla()
 }
 
-fn session_title(session: &zaino_protocol::SessionDto) -> String {
+pub(super) fn session_title(session: &zaino_protocol::SessionDto) -> String {
     session.title.clone().unwrap_or_else(|| session.id.clone())
 }
 

@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use super::ZainoShell;
+use super::workspaces::session_title;
 use crate::model::{AgentConfigMode, SidebarItem};
 use crate::motion::Tween;
 use crate::theme::colors;
@@ -224,14 +225,8 @@ impl ZainoShell {
 
         for workspace in self.workspace_shell.model.workspaces() {
             for session in self.workspace_shell.model.sessions_in(&workspace.id) {
-                let title = session
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
-                    .map_or_else(|| "New session".to_owned(), str::to_owned);
                 all.push(PaletteEntry {
-                    title,
+                    title: session_title(session),
                     category: workspace.name.clone(),
                     action: PaletteAction::OpenSession(session.id.clone()),
                 });
@@ -247,6 +242,10 @@ impl ZainoShell {
             .filter(|entry| {
                 entry.title.to_lowercase().contains(&needle)
                     || entry.category.to_lowercase().contains(&needle)
+                    || match &entry.action {
+                        PaletteAction::OpenSession(id) => id.to_lowercase().contains(&needle),
+                        _ => false,
+                    }
             })
             .take(MAX_RESULTS)
             .collect()

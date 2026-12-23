@@ -11,6 +11,11 @@ use zaino_protocol::{
 };
 
 pub(super) const FILE: &str = "crates/zaino-ui/src/tab_bar.rs";
+pub(super) const LONG_FILE: &str = "crates/zaino-ui/src/workspace.rs";
+pub(super) const LONG_LINES_FILE: &str = "assets/keymaps/default.json";
+pub(super) const NEW_FILE: &str = "crates/zaino-ui/src/tab_bar_test.rs";
+pub(super) const DELETED_FILE: &str = "crates/zaino-ui/src/legacy_focus.rs";
+pub(super) const BINARY_FILE: &str = "assets/icons/tab_close.png";
 pub(super) const FIRST_LINEUP: &str = "claude";
 
 pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(String, String)> {
@@ -195,19 +200,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
         timestamp_ms: 0,
         event: model_mode_event(),
     });
-    client.set_diff(FileDiff {
-        file: DiffFile {
-            path: FILE.into(),
-            old_path: None,
-            status: DiffStatus::Modified,
-            added: Some(4),
-            removed: Some(1),
-            revision: None,
-            unavailable: None,
-        },
-        patch: PATCH.into(),
-        sizes: None,
-    });
+    client.set_diffs(demo_diffs());
     let mut settings = client
         .settings()
         .ok_or_else(|| anyhow::anyhow!("missing mock settings"))?;
@@ -495,16 +488,284 @@ const PROMPT: &str =
 
 const REPLY: &str = "Found it. close_tab changes active_ix without moving focus. I patched it and added a regression test.";
 
-const PATCH: &str = "@@ -138,4 +138,7 @@ impl TabBar
-     pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-+        let was_active = ix == self.active_ix;
-         self.tabs.remove(ix);
--        self.active_ix = ix.saturating_sub(1);
-+        if was_active {
-+            self.focus_tab(ix.saturating_sub(1), window, cx);
-+        }
-     }
-";
+fn file_diff(
+    path: &str,
+    status: DiffStatus,
+    added: Option<u64>,
+    removed: Option<u64>,
+    text: String,
+    sizes: Option<[u64; 2]>,
+) -> FileDiff {
+    FileDiff {
+        file: DiffFile {
+            path: path.into(),
+            old_path: None,
+            status,
+            added,
+            removed,
+            revision: None,
+            unavailable: None,
+        },
+        patch: text,
+        sizes,
+    }
+}
+
+fn hunk_patch(hunks: &[String]) -> String {
+    let mut patch = String::new();
+    for hunk in hunks {
+        patch.push_str(hunk);
+        if !hunk.ends_with('\n') {
+            patch.push('\n');
+        }
+    }
+    patch
+}
+
+fn unified_hunk(old_start: u32, new_start: u32, symbol: &str, lines: &[String]) -> String {
+    let old_count = lines.iter().filter(|line| !line.starts_with('+')).count();
+    let new_count = lines.iter().filter(|line| !line.starts_with('-')).count();
+    let mut out = format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@");
+    if !symbol.is_empty() {
+        out.push(' ');
+        out.push_str(symbol);
+    }
+    out.push('\n');
+    for line in lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn long_workspace_patch() -> String {
+    const FUNCTIONS: [&str; 9] = [
+        "open_workspace",
+        "activate_tab",
+        "close_tab",
+        "restore_tabs",
+        "split_pane",
+        "focus_pane",
+        "move_item",
+        "serialize",
+        "on_daemon_event",
+    ];
+    let hunks: Vec<String> = FUNCTIONS
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let mut lines = vec![
+                format!("     pub fn {name}(&mut self, cx: &mut Context<Self>) {{"),
+                "         let Some(set) = self.tab_sets.get_mut(&self.active) else {".into(),
+                "             return;".into(),
+            ];
+            for k in 0..(9 + index % 3) {
+                lines.push(format!(
+                    "-        let tab_{k} = self.tabs.get({k}).cloned();"
+                ));
+            }
+            for k in 0..(20 + (index % 4) * 2) {
+                lines.push(format!(
+                    "+        let entry_{k} = set.entry({k}).or_default();"
+                ));
+            }
+            lines.push("         cx.notify();".into());
+            lines.push("     }".into());
+            let old_start = 40 + u32::try_from(index).unwrap_or_default() * 130;
+            let new_start = 40 + u32::try_from(index).unwrap_or_default() * 143;
+            unified_hunk(old_start, new_start, "impl Workspace", &lines)
+        })
+        .collect();
+    hunk_patch(&hunks)
+}
+
+fn demo_diffs() -> Vec<FileDiff> {
+    let modified_patch = hunk_patch(&[
+        unified_hunk(
+            138,
+            138,
+            "impl TabBar",
+            &[
+                "     /// Closes the tab at `ix`.".into(),
+                "     pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {".into(),
+                "         if ix >= self.tabs.len() {".into(),
+                "             return;".into(),
+                "         }".into(),
+                "-        self.tabs.remove(ix);".into(),
+                "-        self.active_ix = ix.saturating_sub(1);".into(),
+                "+        let was_active = self.active_ix == ix;".into(),
+                "+        self.tabs.remove(ix);".into(),
+                "+".into(),
+                "+        if self.tabs.is_empty() {".into(),
+                "+            self.active_ix = 0;".into(),
+                "+            window.focus(&self.focus_handle);".into(),
+                "+            cx.notify();".into(),
+                "+            return;".into(),
+                "+        }".into(),
+                "         cx.notify();".into(),
+                "     }".into(),
+            ],
+        ),
+        unified_hunk(
+            181,
+            189,
+            "fn focus_tab",
+            &[
+                "     fn focus_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {".into(),
+                "-        self.active_ix = ix;".into(),
+                "-        cx.notify();".into(),
+                "-        // focus is handled by the root view".into(),
+                "+        self.active_ix = ix.min(self.tabs.len().saturating_sub(1));".into(),
+                "+        if let Some(tab) = self.tabs.get(self.active_ix) {".into(),
+                "+            window.focus(&tab.focus_handle(cx));".into(),
+                "+        }".into(),
+                "+        cx.notify();".into(),
+                "     }".into(),
+            ],
+        ),
+    ]);
+
+    let new_lines: Vec<String> = [
+        "+use super::*;",
+        "+use gpui::TestAppContext;",
+        "+",
+        "+#[gpui::test]",
+        "+fn closing_active_tab_moves_focus(cx: &mut TestAppContext) {",
+        "+    let (tab_bar, cx) = cx.add_window_view(|window, cx| {",
+        "+        let mut bar = TabBar::new(window, cx);",
+        "+        bar.push(Tab::session(\"one\"), cx);",
+        "+        bar.push(Tab::session(\"two\"), cx);",
+        "+        bar",
+        "+    });",
+        "+",
+        "+    tab_bar.update_in(cx, |bar, window, cx| {",
+        "+        bar.focus_tab(1, window, cx);",
+        "+        bar.close_tab(1, window, cx);",
+        "+    });",
+        "+",
+        "+    tab_bar.update_in(cx, |bar, window, cx| {",
+        "+        assert_eq!(bar.active_ix, 0);",
+        "+        assert!(bar.tabs[0].focus_handle(cx).is_focused(window));",
+        "+    });",
+        "+}",
+        "+",
+        "+fn _assert_send<T: Send>() {}",
+        "+",
+        "+// regression: Ctrl+W left focus on the window root",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let new_patch = unified_hunk(0, 1, "", &new_lines);
+
+    let long_line = |sign: char, text: &str| format!("{sign}{text}");
+    let long_lines_patch = unified_hunk(
+        12,
+        12,
+        "",
+        &[
+            "   {".into(),
+            "     \"context\": \"TabBar\",".into(),
+            long_line(
+                '-',
+                "    \"bindings\": { \"cmd-w\": \"tab_bar::CloseActiveTab\", \"cmd-shift-w\": \"tab_bar::CloseAllTabs\", \"cmd-}\": \"tab_bar::ActivateNextTab\", \"cmd-t\": \"workspace::NewSession\" }",
+            ),
+            long_line(
+                '+',
+                "    \"bindings\": { \"cmd-w\": \"tab_bar::CloseActiveTab\", \"cmd-shift-w\": \"tab_bar::CloseAllTabs\", \"cmd-}\": \"tab_bar::ActivateNextTab\", \"cmd-t\": \"workspace::NewSession\", \"shift-f10\": \"sidebar::OpenContextMenu\" }",
+            ),
+            "   },".into(),
+            "   {".into(),
+            long_line(
+                '-',
+                "    \"context\": \"Workspace\", \"bindings\": { \"cmd-k\": \"command_palette::Toggle\", \"cmd-b\": \"workspace::ToggleRightPanel\" }",
+            ),
+            long_line(
+                '+',
+                "    \"context\": \"Workspace\", \"bindings\": { \"cmd-k\": \"command_palette::Toggle\", \"cmd-b\": \"workspace::ToggleRightPanel\", \"cmd-enter\": \"sidebar::OpenInNewTab\" }",
+            ),
+            "    \"use_key_equivalents\": false".into(),
+            "   }".into(),
+            " }".into(),
+        ],
+    );
+
+    let deleted_lines: Vec<String> = [
+        "-//! Focus bookkeeping from the first prototype.",
+        "-use gpui::{FocusHandle, Window};",
+        "-",
+        "-pub struct LegacyFocus {",
+        "-    stack: Vec<FocusHandle>,",
+        "-}",
+        "-",
+        "-impl LegacyFocus {",
+        "-    pub fn push(&mut self, handle: FocusHandle) {",
+        "-        self.stack.push(handle);",
+        "-    }",
+        "-",
+        "-    pub fn restore(&mut self, window: &mut Window) {",
+        "-        if let Some(handle) = self.stack.pop() {",
+        "-            window.focus(&handle);",
+        "-        }",
+        "-    }",
+        "-}",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let deleted_patch = unified_hunk(1, 0, "", &deleted_lines);
+
+    vec![
+        file_diff(
+            FILE,
+            DiffStatus::Modified,
+            Some(14),
+            Some(5),
+            modified_patch,
+            None,
+        ),
+        file_diff(
+            NEW_FILE,
+            DiffStatus::Added,
+            Some(26),
+            Some(0),
+            new_patch,
+            None,
+        ),
+        file_diff(
+            LONG_FILE,
+            DiffStatus::Modified,
+            Some(204),
+            Some(90),
+            long_workspace_patch(),
+            None,
+        ),
+        file_diff(
+            LONG_LINES_FILE,
+            DiffStatus::Modified,
+            Some(3),
+            Some(3),
+            long_lines_patch,
+            None,
+        ),
+        file_diff(
+            DELETED_FILE,
+            DiffStatus::Deleted,
+            Some(0),
+            Some(18),
+            deleted_patch,
+            None,
+        ),
+        file_diff(
+            BINARY_FILE,
+            DiffStatus::Modified,
+            None,
+            None,
+            String::new(),
+            Some([2150, 3480]),
+        ),
+    ]
+}
 
 const SKILL: &str = "---
 name: auth-oauth-pkce

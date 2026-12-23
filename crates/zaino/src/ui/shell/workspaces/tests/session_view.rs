@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{Bounds, Pixels, VisualTestContext};
+use std::fmt::Write as _;
 use zaino_protocol::{
     BindingSource, HarnessKind, ParentSpec, PermissionOptionDto, SessionEventEnvelope,
     SessionEventKind, SessionGetParams, SessionProgress, SessionStep, SpecCounts, TicketBinding,
@@ -331,6 +332,8 @@ async fn new_session_pack_opens_in_220ms_with_readable_kinds_and_honors_reduce_m
     fixture.wait("new-pack-list");
     fixture.wait("new-pack-card");
     fixture.activate();
+    // Let the real-time tab underline settle; the pack uses the executor clock.
+    fixture.wait_real(250);
 
     let full = px(47.0 + 2.0 * 28.0);
     fixture.advance(30);
@@ -666,6 +669,14 @@ async fn diff_drawer_opens_one_virtualized_tab_and_returns_to_session(app: &mut 
     assert!(name.right() <= fixture.wait("diff-editor").left());
     assert!(fixture.view.debug_bounds("diff-line-9999").is_none());
     assert!(fixture.view.debug_bounds("session-send").is_none());
+    let row = fixture.wait("diff-line-5");
+    fixture.view.simulate_event(gpui::ScrollEvent {
+        position: row.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-300.0))),
+        ..Default::default()
+    });
+    fixture.wait("diff-line-50");
+    assert!(fixture.view.debug_bounds("diff-line-0").is_none());
     fixture.click("diff-file-0");
     assert!(fixture.view.debug_bounds("tab-label-2").is_none());
     fixture.click("panel-toggle");
@@ -878,6 +889,334 @@ async fn open_diff_refreshes_equal_counts_in_place_and_clears_stale_selection(
     executor.advance_clock(Duration::from_secs(3));
     fixture.wait("diff-unchanged");
     assert!(fixture.view.debug_bounds("diff-line-35").is_none());
+}
+
+#[gpui::test]
+async fn diff_header_matches_design_measurements(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let mut diff = small_diff();
+    diff.file.added = Some(4);
+    diff.file.removed = Some(2);
+    diff.patch =
+        "@@ -1,2 +1,3 @@ impl A\n ctx\n-old\n+new\n+more\n@@ -20,2 +21,2 @@ fn b\n x\n-y\n+z\n"
+            .into();
+    fixture.client.set_diff(diff);
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    let header = fixture.wait("diff-header");
+    assert_eq!(header.size.height, px(44.0));
+    let badge = fixture.wait("diff-badge");
+    assert_eq!(badge.left() - header.left(), px(16.0));
+    let directory = fixture.wait("diff-directory");
+    assert_eq!(directory.left() - badge.right(), px(12.0));
+    let editor = fixture.wait("diff-editor");
+    assert_eq!(editor.size.height, px(28.0));
+    assert_eq!(header.right() - editor.right(), px(12.0));
+    let hunk = fixture.wait("diff-hunk-count");
+    assert_eq!(editor.left() - hunk.right(), px(12.0));
+}
+
+#[gpui::test]
+async fn diff_hunk_separators_have_height_structure_and_stick(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let mut first = String::new();
+    let mut second = String::new();
+    for i in 0..120 {
+        writeln!(first, " context {i}").expect("write to string");
+        writeln!(second, " more {i}").expect("write to string");
+    }
+    fixture.client.set_diff(zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: "src/lib.rs".into(),
+            old_path: None,
+            revision: None,
+            unavailable: None,
+            status: zaino_protocol::DiffStatus::Modified,
+            added: Some(2),
+            removed: Some(2),
+        },
+        patch: format!(
+            "@@ -138,41 +138,41 @@ impl TabBar\n-old\n+new\n{first}@@ -300,41 +300,41 @@ fn focus_tab\n-a\n+b\n{second}"
+        ),
+        sizes: None,
+    });
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+
+    let sep = fixture.wait("diff-separator-0");
+    assert_eq!(sep.size.height, px(28.0));
+    let range = fixture.wait("diff-separator-0-range");
+    let symbol = fixture.wait("diff-separator-0-symbol");
+    let skipped = fixture.wait("diff-separator-0-skipped");
+    assert_eq!(range.left() - sep.left(), px(14.0));
+    assert_eq!(symbol.left() - range.right(), px(14.0));
+    assert_eq!(skipped.left() - symbol.right(), px(14.0));
+    let header = fixture.wait("diff-header");
+    let sticky = fixture.wait("diff-sticky-separator-0");
+    assert_eq!(sticky.size.height, px(28.0));
+    assert_eq!(sticky.top(), header.bottom());
+    assert_eq!(sticky.left(), header.left());
+
+    let row = fixture.wait("diff-line-5");
+    fixture.view.simulate_event(gpui::ScrollEvent {
+        position: row.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-2600.0))),
+        ..Default::default()
+    });
+    fixture.wait("diff-sticky-separator-1");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("diff-sticky-separator-0")
+            .is_none()
+    );
+    let before = fixture.wait("diff-line-130").origin;
+    fixture.click("tab-label-0");
+    fixture.wait("session-composer");
+    fixture.click("tab-label-1");
+    fixture.wait("diff-line-130");
+    assert_eq!(fixture.wait("diff-line-130").origin, before);
+}
+
+#[gpui::test]
+async fn diff_binary_shows_icon_tile_and_centered_text(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: "assets/icons/tab_close.png".into(),
+            old_path: None,
+            revision: None,
+            unavailable: None,
+            status: zaino_protocol::DiffStatus::Modified,
+            added: None,
+            removed: None,
+        },
+        patch: String::new(),
+        sizes: Some([2150, 3480]),
+    });
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-binary");
+    let icon = fixture.wait("diff-binary-icon");
+    assert_eq!(icon.size.width, px(44.0));
+    assert_eq!(icon.size.height, px(44.0));
+    let title = fixture.wait("diff-binary-title");
+    let subtitle = fixture.wait("diff-binary-subtitle");
+    let size = fixture.wait("diff-binary-size");
+    assert_eq!(title.top() - icon.bottom(), px(10.0));
+    assert_eq!(subtitle.top() - title.bottom(), px(10.0));
+    assert_eq!(size.top() - subtitle.bottom(), px(10.0));
+}
+
+#[gpui::test]
+async fn diff_failure_shows_reason_and_retry_reloads(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(small_diff());
+    fixture
+        .client
+        .set_diff_failure(Some("daemon offline".into()));
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-failed");
+    fixture.wait("diff-failed-reason");
+    fixture.wait("diff-failed-icon");
+    fixture.wait("diff-retry");
+    fixture.client.set_diff_failure(None);
+    fixture.click("diff-retry");
+    fixture.wait("diff-line-0");
+    assert_eq!(
+        fixture
+            .client
+            .patch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+}
+
+#[gpui::test]
+async fn diff_long_lines_scroll_horizontally_with_static_gutter_and_separator(
+    app: &mut TestAppContext,
+) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let long = "x".repeat(400);
+    fixture.client.set_diff(zaino_protocol::FileDiff {
+        file: zaino_protocol::DiffFile {
+            path: "assets/keymaps/default.json".into(),
+            old_path: None,
+            revision: None,
+            unavailable: None,
+            status: zaino_protocol::DiffStatus::Modified,
+            added: Some(1),
+            removed: Some(1),
+        },
+        patch: format!("@@ -12,2 +12,2 @@\n-old\n+{long}\n kept\n"),
+        sizes: None,
+    });
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-code-1");
+    let gutter = fixture.wait("diff-gutter-1");
+    let separator = fixture.wait("diff-separator-0");
+    let code = fixture.wait("diff-code-1").left();
+    let row = fixture.wait("diff-line-1");
+    fixture.view.simulate_event(gpui::ScrollEvent {
+        position: row.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(-200.0), px(0.0))),
+        ..Default::default()
+    });
+    fixture.view.run_until_parked();
+    let moved = fixture.view.debug_bounds("diff-code-1").unwrap().left();
+    assert_eq!(code - moved, px(200.0));
+    assert_eq!(fixture.wait("diff-gutter-1"), gutter);
+    assert_eq!(fixture.wait("diff-separator-0"), separator);
+}
+
+#[gpui::test]
+async fn diff_measurements_scale_with_rem(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.client.set_diff(small_diff());
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1920.0), px(1080.0)));
+    fixture.view.update(|window, _| {
+        window.set_rem_size(px(24.0));
+        window.refresh();
+    });
+    fixture.view.run_until_parked();
+    assert_eq!(fixture.wait("diff-header").size.height, px(66.0));
+    assert_eq!(fixture.wait("diff-separator-0").size.height, px(42.0));
+    assert_eq!(fixture.wait("diff-line-0").size.height, px(30.0));
+    assert_eq!(fixture.wait("diff-editor").size.height, px(42.0));
+    let header = fixture.wait("diff-header");
+    let badge = fixture.wait("diff-badge");
+    assert_eq!(badge.left() - header.left(), px(24.0));
+}
+
+#[gpui::test]
+async fn diff_view_fits_supported_window_sizes(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let mut diff = small_diff();
+    diff.file.path = format!("{}lib.rs", "directory/".repeat(80));
+    fixture.client.set_diff(diff);
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.click("diff-pill");
+    fixture.click("diff-file-0");
+    fixture.wait("diff-line-0");
+    for (width, height) in [(1280.0, 800.0), (1024.0, 700.0), (1920.0, 1080.0)] {
+        fixture
+            .view
+            .simulate_resize(gpui::size(px(width), px(height)));
+        fixture.view.run_until_parked();
+        let main = fixture.wait("main-panel");
+        let header = fixture.wait("diff-header");
+        let editor = fixture.wait("diff-editor");
+        let basename = fixture.wait("diff-basename");
+        let line = fixture.wait("diff-line-0");
+        assert!(header.left() >= main.left());
+        assert!(header.right() <= main.right());
+        assert!(editor.right() <= main.right());
+        assert!(basename.right() <= editor.left());
+        assert!(line.right() <= main.right());
+    }
+}
+
+#[gpui::test]
+async fn context_menu_has_two_dividers_and_refresh_needs_binding(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+
+    open_session_context_menu(&mut fixture);
+    fixture.wait("session-context-menu");
+    fixture.wait("context-menu-divider-1");
+    fixture.wait("context-menu-divider-2");
+    fixture.wait("context-menu-bind");
+    fixture.wait("context-menu-no-ticket");
+    assert!(fixture.view.debug_bounds("context-menu-refresh").is_none());
+    assert!(fixture.view.debug_bounds("context-menu-unpin").is_none());
+    fixture.view.simulate_keystrokes("escape");
+    fixture.view.run_until_parked();
+
+    fixture.set_progress(1, ticket_progress(42, None, None, false, None, None));
+    open_session_context_menu(&mut fixture);
+    fixture.wait("session-context-menu");
+    fixture.wait("context-menu-divider-1");
+    fixture.wait("context-menu-divider-2");
+    fixture.wait("context-menu-refresh");
+    fixture.click("context-menu-refresh");
+    fixture.wait_until("session.progress.refresh", |fixture| {
+        !fixture.client.progress_refresh_calls().is_empty()
+    });
+}
+
+#[gpui::test]
+async fn context_menu_honors_reduce_motion_and_requests_no_frames(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture.wait_real(300);
+    open_session_context_menu(&mut fixture);
+    let menu = fixture.wait("session-context-menu");
+    assert!(menu.size.width > px(0.0));
+    assert!(!fixture.requests_frames());
+}
+
+#[gpui::test]
+async fn context_menu_measurements_scale_with_rem(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.freeze_motion();
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1920.0), px(1080.0)));
+    fixture.view.update(|window, _| {
+        window.set_rem_size(px(24.0));
+        window.refresh();
+    });
+    fixture.view.run_until_parked();
+    open_session_context_menu(&mut fixture);
+    let menu = fixture.wait("session-context-menu");
+    assert_eq!(menu.size.width, px(330.0));
+    assert_eq!(fixture.wait("context-menu-open").size.height, px(45.0));
+    assert_eq!(fixture.wait("context-menu-divider-1").size.height, px(1.0));
+}
+
+fn open_session_context_menu(fixture: &mut Fixture<'_>) {
+    let row: &'static str = format!("session-{}", fixture.session_id).leak();
+    let point = fixture.wait(row).center();
+    fixture
+        .view
+        .simulate_mouse_down(point, gpui::MouseButton::Right, gpui::Modifiers::default());
+    fixture
+        .view
+        .simulate_mouse_up(point, gpui::MouseButton::Right, gpui::Modifiers::default());
 }
 
 async fn seeded_session() -> anyhow::Result<(Arc<MockDaemonClient>, String)> {
@@ -3896,6 +4235,8 @@ async fn ticket_pin_menu_and_input(app: &mut TestAppContext) {
     for item in items {
         assert!(f.view.debug_bounds(item).is_none());
     }
+    assert!(f.view.debug_bounds("context-menu-divider-2").is_none());
+    assert!(f.view.debug_bounds("context-menu-divider-1").is_some());
 }
 
 #[gpui::test]

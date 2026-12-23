@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyElement, AppContext as _, Context, Div, FocusHandle, InteractiveElement as _,
     IntoElement as _, KeyDownEvent, MouseButton, ParentElement as _, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, svg,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use zaino_protocol::{
     SessionSelection, SessionSetModeParams, SessionSetModelParams, SessionStateKind,
@@ -23,7 +23,7 @@ use crate::model::workspaces::{Tab, TabLayout, WorkspaceSnapshot, Workspaces};
 use crate::motion::Tween;
 use crate::theme::{colors, layout, unit};
 use crate::ui::KeyboardControl as _;
-use crate::ui::components::{Button, button as shared_button};
+use crate::ui::components::{Button, button as shared_button, icon};
 use crate::ui::sync_row::sync_tooltip;
 use crate::ui::title_bar::TitleBar;
 
@@ -363,10 +363,8 @@ impl ZainoShell {
                         .flex_none()
                         .items_center()
                         .child(
-                            svg()
-                                .path(IconName::Chevron.asset_path())
+                            icon(IconName::Chevron, colors::TEXT_MUTED)
                                 .size(unit(12.0))
-                                .text_color(colors::TEXT_MUTED.to_hsla())
                                 .with_transformation(gpui::Transformation::rotate(gpui::radians(
                                     rotation,
                                 ))),
@@ -704,19 +702,16 @@ impl ZainoShell {
                         .items_center()
                         .gap(unit(7.0))
                         .children(matches!(tab, Tab::Diff { .. }).then(|| {
-                            svg()
-                                .path("icons/file-diff.svg")
-                                .size(unit(12.0))
-                                .flex_shrink_0()
-                                // GPUI paints an SVG only with its own colour.
-                                .text_color(
-                                    if is_active {
-                                        colors::TEXT
-                                    } else {
-                                        colors::TEXT_2
-                                    }
-                                    .to_hsla(),
-                                )
+                            icon(
+                                IconName::FileDiff,
+                                if is_active {
+                                    colors::TEXT
+                                } else {
+                                    colors::TEXT_2
+                                },
+                            )
+                            .size(unit(12.0))
+                            .flex_shrink_0()
                         }))
                         .child(div().min_w(px(0.0)).truncate().child(title)),
                 )

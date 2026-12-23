@@ -8,12 +8,13 @@ use gpui::{
     App, ClickEvent, CursorStyle, Decorations, Deferred, Div, InteractiveElement as _, MouseButton,
     ParentElement as _, ResizeEdge, Stateful, StatefulInteractiveElement as _, Styled as _,
     TitlebarOptions, Window, WindowControlArea, WindowDecorations, WindowOptions, deferred, div,
-    point, px, svg,
+    point, px,
 };
 
 use crate::assets::IconName;
 use crate::theme::{colors, layout, unit};
 use crate::ui::KeyboardControl as _;
+use crate::ui::components::icon;
 
 #[cfg(all(test, debug_assertions))]
 mod tests;
@@ -255,7 +256,7 @@ impl TitleBar {
     fn button(
         self,
         id: &'static str,
-        icon: IconName,
+        name: IconName,
         area: WindowControlArea,
         action: fn(&mut Window),
     ) -> Stateful<Div> {
@@ -291,10 +292,8 @@ impl TitleBar {
                 }
             })
             .child(
-                svg()
-                    .path(icon.asset_path())
+                icon(name, colors::TEXT_2)
                     .size(unit(16.0))
-                    .text_color(colors::TEXT_2.to_hsla())
                     .group_hover(id, move |style| {
                         style.text_color(if close {
                             colors::WINDOW_CLOSE_ICON.to_hsla()

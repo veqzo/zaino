@@ -7,7 +7,7 @@ use std::time::Instant;
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, relative, svg,
+    StatefulInteractiveElement as _, Styled as _, Window, div, relative,
 };
 use tokio::runtime::Runtime;
 use zaino_protocol::{
@@ -15,7 +15,7 @@ use zaino_protocol::{
     HarnessKind, ImportFileErrorData,
 };
 
-use crate::assets::FontFamilies;
+use crate::assets::{FontFamilies, IconName};
 use crate::daemon_client::{DaemonClient, DaemonClientError, DaemonNotification};
 use crate::editor;
 use crate::model::RoleChoice;
@@ -26,7 +26,7 @@ use crate::model::effective::{
     source_pill, suggestion_origin_label, token_hint, token_label,
 };
 use crate::theme::{ColorToken, colors, unit};
-use crate::ui::components::{Popover, section_label, surface};
+use crate::ui::components::{Popover, icon, section_label, surface};
 use crate::ui::segmented::{
     SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, StackedBar, highlight_overlay,
     segment_fractions,
@@ -721,36 +721,39 @@ impl EffectiveConfigView {
         let mut cells = Vec::with_capacity(HARNESS_WIDTHS.len());
         for (harness, width) in HarnessKind::ALL.into_iter().zip(HARNESS_WIDTHS) {
             let active = selected == harness;
-            let mut cell =
-                div()
-                    .id(SharedString::from(format!(
-                        "effective-harness-{}",
-                        harness.as_str()
-                    )))
-                    .w(unit(width))
-                    .h(unit(SEGMENT_HEIGHT))
-                    .flex_shrink_0()
-                    .rounded(unit(SEGMENT_RADIUS))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(unit(6.0))
-                    .whitespace_nowrap()
-                    .text_size(unit(11.0))
-                    .text_color(if active {
-                        colors::TEXT.to_hsla()
-                    } else {
-                        colors::TEXT_3.to_hsla()
-                    })
-                    .cursor_pointer()
-                    .keyboard_control()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.select_harness(harness, cx);
-                    }))
-                    .child(svg().path(harness.icon_path()).size(unit(14.0)).text_color(
-                        crate::theme::ColorToken::opaque(harness.identity_rgb()).to_hsla(),
-                    ))
-                    .child(harness.display_name());
+            let mut cell = div()
+                .id(SharedString::from(format!(
+                    "effective-harness-{}",
+                    harness.as_str()
+                )))
+                .w(unit(width))
+                .h(unit(SEGMENT_HEIGHT))
+                .flex_shrink_0()
+                .rounded(unit(SEGMENT_RADIUS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(unit(6.0))
+                .whitespace_nowrap()
+                .text_size(unit(11.0))
+                .text_color(if active {
+                    colors::TEXT.to_hsla()
+                } else {
+                    colors::TEXT_3.to_hsla()
+                })
+                .cursor_pointer()
+                .keyboard_control()
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.select_harness(harness, cx);
+                }))
+                .child(
+                    icon(
+                        IconName::Harness(harness),
+                        ColorToken::opaque(harness.identity_rgb()),
+                    )
+                    .size(unit(14.0)),
+                )
+                .child(harness.display_name());
             if !active {
                 cell = cell.hover(|style| style.bg(colors::BG_HOVER.to_hsla()));
             }

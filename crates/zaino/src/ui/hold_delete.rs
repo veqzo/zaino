@@ -6,7 +6,7 @@ use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, KeyUpEvent, MouseButton, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, fill, point,
-    px, relative, size, svg,
+    px, relative, size,
 };
 
 use crate::assets::{FontFamilies, IconName};
@@ -15,7 +15,7 @@ use crate::motion::hold_delete::{
 };
 use crate::theme::{colors, unit};
 use crate::ui::KeyboardControl as _;
-use crate::ui::components::Dialog;
+use crate::ui::components::{Dialog, icon};
 
 const DIALOG_WIDTH: f32 = 460.0;
 const HEADER_GAP: f32 = 16.0;
@@ -400,12 +400,7 @@ impl Render for HoldDeleteDialog {
                     .bg(colors::DANGER_BG.to_hsla())
                     .border_1()
                     .border_color(colors::DANGER_BORDER.to_hsla())
-                    .child(
-                        svg()
-                            .path(IconName::Trash.asset_path())
-                            .size(unit(ICON_SIZE))
-                            .text_color(colors::DANGER.to_hsla()),
-                    ),
+                    .child(icon(IconName::Trash, colors::DANGER).size(unit(ICON_SIZE))),
             )
             .child(
                 div()

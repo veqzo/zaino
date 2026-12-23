@@ -11,19 +11,19 @@ use futures_util::future::join_all;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, rgb, svg,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use zaino_protocol::{
     HarnessKind, LineupActivateParams, LineupAssignmentDto, LineupDto, LineupListResult,
 };
 
-use crate::assets::FontFamilies;
+use crate::assets::{FontFamilies, IconName};
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 use crate::motion::Tween;
 use crate::motion::orb::BOX_WIDTH;
-use crate::theme::{colors, unit};
+use crate::theme::{ColorToken, colors, unit};
 use crate::ui::KeyboardControl as _;
-use crate::ui::components::surface;
+use crate::ui::components::{icon, surface};
 use crate::ui::orb::{Orb, OrbRole};
 
 use super::ZainoShell;
@@ -514,7 +514,7 @@ impl ZainoShell {
         let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
         for &(role, assignment) in &roles {
             *counts.entry(assignment.harness.as_str()).or_insert(0_u32) += 1;
-            let (name, color, icon) = harness_details(&assignment.harness);
+            let (name, color, icon_name) = harness_details(&assignment.harness);
             let selected = selected_role == Some(role);
             let label = role_label(role);
             let model = assignment
@@ -537,8 +537,8 @@ impl ZainoShell {
                 .flex()
                 .items_center()
                 .justify_center();
-            let tile = if let Some(path) = icon {
-                tile.child(svg().path(path).size(unit(15.0)).text_color(color))
+            let tile = if let Some(name) = icon_name {
+                tile.child(icon(name, color).size(unit(15.0)))
             } else {
                 tile
             };
@@ -620,7 +620,7 @@ impl ZainoShell {
                     .flex_none()
                     .items_center()
                     .gap(unit(6.0))
-                    .child(div().size(unit(6.0)).rounded_full().bg(color))
+                    .child(div().size(unit(6.0)).rounded_full().bg(color.to_hsla()))
                     .child(format!("{name} {pct}%"))
             }));
         let orb_column = div()
@@ -686,23 +686,23 @@ fn orb_roles(lineup: &LineupDto) -> Vec<OrbRole> {
             let (_, color, _) = harness_details(&assignment.harness);
             OrbRole {
                 id: role.to_owned(),
-                color,
+                color: color.to_hsla(),
             }
         })
         .collect()
 }
 
-fn harness_details(id: &str) -> (String, gpui::Hsla, Option<&'static str>) {
+fn harness_details(id: &str) -> (String, ColorToken, Option<IconName>) {
     HarnessKind::ALL
         .into_iter()
         .find(|harness| harness.as_str() == id)
         .map_or_else(
-            || (id.to_owned(), colors::IDLE.to_hsla(), None),
+            || (id.to_owned(), colors::IDLE, None),
             |harness| {
                 (
                     harness.display_name().to_owned(),
-                    rgb(harness.identity_rgb()).into(),
-                    Some(harness.icon_path()),
+                    ColorToken::opaque(harness.identity_rgb()),
+                    Some(IconName::Harness(harness)),
                 )
             },
         )

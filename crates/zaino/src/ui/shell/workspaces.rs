@@ -1052,8 +1052,7 @@ impl ZainoShell {
                 }))
                 .child(self.render_session_timeline(
                     &session,
-                    cx,
-                    session::motion_enabled(window, cx),
+                    window, cx,
                 ))
                 .children(session.error.as_ref().map(|error| {
                     div()

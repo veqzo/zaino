@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, BoxShadow, Context, Div, Hsla,
+    Animation, AnimationExt as _, AnyElement, AppContext as _, BoxShadow, Context, Div, Hsla,
     InteractiveElement as _, IntoElement as _, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, WeakEntity, Window, div, list, px,
 };
@@ -552,8 +552,8 @@ impl ZainoShell {
     pub(super) fn render_session_timeline(
         &self,
         session: &SessionDto,
-        cx: &Context<Self>,
-        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Div {
         let mut column = div()
             .debug_selector(|| "session-column".into())
@@ -603,7 +603,7 @@ impl ZainoShell {
                     )),
             );
             if timeline.thinking {
-                column = column.child(thinking(animate));
+                column = column.child(thinking(window, cx));
             }
         }
         column
@@ -1342,28 +1342,78 @@ impl ZainoShell {
     }
 }
 
-fn thinking(animate: bool) -> AnyElement {
-    let text = div()
-        .id("session-thinking")
-        .debug_selector(|| "session-thinking".into())
-        .pb(unit(14.0))
-        .flex()
-        .text_size(unit(12.0))
-        .text_color(colors::ACCENT_TEXT.to_hsla());
-    if !animate {
-        return text.child("Thinking…").into_any_element();
+struct Thinking {
+    _visibility: gpui::Subscription,
+    _activation: gpui::Subscription,
+}
+fn thinking(window: &mut Window, cx: &mut gpui::App) -> AnyElement {
+    // use_state observes its entity from the parent, forwarding every frame.
+    window.with_global_id("thinking-wave".into(), |id, window| {
+        window.with_element_state(id, |state: Option<gpui::Entity<Thinking>>, window| {
+            let wave = state.unwrap_or_else(|| {
+                cx.new(|cx| Thinking {
+                    _visibility: cx.observe_window_visibility(window, |_, _, _, cx| cx.notify()),
+                    _activation: cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+                })
+            });
+            (wave.clone().into_any_element(), wave)
+        })
+    })
+}
+impl gpui::Render for Thinking {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let animate = motion_enabled(window, cx);
+        let text = div()
+            .id("session-thinking")
+            .debug_selector(|| "session-thinking".into())
+            .pb(unit(14.0))
+            .flex()
+            .text_size(unit(12.0))
+            .text_color(colors::ACCENT_TEXT.to_hsla());
+        if !animate {
+            return text.child("Thinking…").into_any_element();
+        }
+        text.children((0_u16..).zip("Thinking…".chars()).map(|(index, letter)| {
+            div().child(letter.to_string()).with_animation(
+                ("thinking-letter", u64::from(index)),
+                Animation::new(Duration::from_millis(1200)).repeat(),
+                move |el, phase| {
+                    let phase = (phase + 1.0 - f32::from(index) * 0.07 / 1.2).fract();
+                    el.opacity(0.3 + 0.7 * (1.0 - (phase * 2.0 - 1.0).abs()))
+                },
+            )
+        }))
+        .into_any_element()
     }
-    text.children((0_u16..).zip("Thinking…".chars()).map(|(index, letter)| {
-        div().child(letter.to_string()).with_animation(
-            ("thinking-letter", u64::from(index)),
-            Animation::new(Duration::from_millis(1200)).repeat(),
-            move |el, phase| {
-                let phase = (phase + 1.0 - f32::from(index) * 0.07 / 1.2).fract();
-                el.opacity(0.3 + 0.7 * (1.0 - (phase * 2.0 - 1.0).abs()))
-            },
-        )
-    }))
-    .into_any_element()
+}
+#[gpui::test]
+fn thinking_frames_leave_parent_idle(app: &mut gpui::TestAppContext) {
+    struct Host;
+    impl gpui::Render for Host {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> impl gpui::IntoElement {
+            div().child(thinking(window, cx))
+        }
+    }
+    let (parent, view) = app.add_window_view(|_, _| Host);
+    view.update(|window, _| window.activate_window());
+    view.run_until_parked();
+    let notified = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = notified.clone();
+    let _observer = view.update(|_, cx| cx.observe(&parent, move |_, _| flag.set(true)));
+    assert!(view.update(Window::simulate_next_frame) > 0);
+    assert!(!notified.get(), "thinking frames notified the parent");
+    view.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        window.refresh();
+    });
+    view.run_until_parked();
+    view.update(Window::simulate_next_frame);
+    view.run_until_parked();
+    assert_eq!(view.update(Window::simulate_next_frame), 0);
 }
 
 #[cfg(test)]

@@ -123,6 +123,7 @@ pub struct MockDaemonClient {
     diffs: Mutex<Vec<zaino_protocol::FileDiff>>,
     fail_file_diff: Mutex<Option<String>>,
     pub(crate) install_calls: AtomicUsize,
+    pub(crate) diff_calls: AtomicUsize,
     pub(crate) patch_calls: AtomicUsize,
     sessions: Mutex<Vec<SessionDto>>,
     session_configs: Mutex<HashMap<String, zaino_protocol::SessionEffectiveConfig>>,
@@ -272,6 +273,7 @@ impl MockDaemonClient {
             diffs: Mutex::new(Vec::new()),
             fail_file_diff: Mutex::new(None),
             install_calls: AtomicUsize::new(0),
+            diff_calls: AtomicUsize::new(0),
             patch_calls: AtomicUsize::new(0),
             sessions: Mutex::new(Vec::new()),
             session_configs: Mutex::default(),
@@ -1438,6 +1440,7 @@ impl DaemonClient for MockDaemonClient {
         &self,
         _params: zaino_protocol::WorkspaceDiffParams,
     ) -> ClientFuture<'_, Vec<zaino_protocol::DiffFile>> {
+        self.diff_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             Ok(self
                 .diffs

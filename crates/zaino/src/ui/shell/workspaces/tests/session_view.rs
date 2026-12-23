@@ -4829,3 +4829,29 @@ async fn island_sits_8px_below_diff_header_with_usage_notice(app: &mut TestAppCo
     let island = fixture.wait("session-island");
     assert_eq!(island.top() - header.bottom(), px(8.0));
 }
+
+#[gpui::test]
+async fn leaving_workspace_stops_diff_requests(app: &mut TestAppContext) {
+    let mut f = Fixture::new(app).await.unwrap();
+    f.open_session();
+    f.wait("session-composer");
+    f.wait_real(20); // Complete the initial preview job on the single-thread runtime.
+    f.freeze_motion();
+    f.wait_real(20);
+    let before = f
+        .client
+        .diff_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    f.root_shell.update(f.view, |shell, cx| {
+        shell.watch_diff(cx);
+        shell.state.navigate(NavRoute::Settings);
+    });
+    f.wait_real(20);
+    f.wait_real(20);
+    assert_eq!(
+        f.client
+            .diff_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        before + 1
+    );
+}

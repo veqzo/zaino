@@ -5,7 +5,7 @@ Per `docs/design/DESIGN.md` (§2 Type), the Zaino Client uses:
 - **Figtree** (OFL-1.1) for UI text (weights 400, 500, 600)
 - **Geist Mono** (OFL-1.1) for code, paths, branches, and token counts (weights 400, 500)
 
-Drop the following `.ttf` files into this directory (`crates/zaino/assets/fonts/`):
+The build requires these static files:
 
 - `Figtree-Regular.ttf`
 - `Figtree-Medium.ttf`
@@ -13,4 +13,9 @@ Drop the following `.ttf` files into this directory (`crates/zaino/assets/fonts/
 - `GeistMono-Regular.ttf`
 - `GeistMono-Medium.ttf`
 
-`crates/zaino/build.rs` checks which files exist at build time and embeds them with `include_bytes!`. Files that are absent are skipped, so builds without the binaries still work. At runtime, missing Figtree falls back to `.SystemUIFont` and missing Geist Mono falls back to GPUI's system monospace alias without panicking. There is no runtime path lookup and nothing is downloaded.
+A missing face stops the build. Use static TTFs because GPUI renders variable fonts at the default weight. The Client registers all five faces at startup and exits if registration fails.
+
+Sources and licenses
+
+- [Figtree](https://github.com/erikdkennedy/figtree/tree/032dfa7fe219ef3a02890d6d3add84eacc9aebfe/fonts/ttf) — Figtree-OFL.txt
+- [Geist Mono](https://github.com/vercel/geist-font/tree/d07fbc10040381664adb11ca590ba9402ee1914c/fonts/GeistMono/ttf) — GeistMono-OFL.txt

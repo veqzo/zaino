@@ -2,6 +2,17 @@
 //!
 //! All colour literals and layout measurements live here so views never embed raw hex values.
 
+pub(crate) const BASE_REM: f32 = 16.;
+
+/// Convert design pixels to rem at the default 16px base.
+pub(crate) fn unit(pixels: f32) -> gpui::Rems {
+    gpui::rems(pixels / BASE_REM)
+}
+
+#[test]
+fn design_pixels_scale_from_sixteen() {
+    assert_eq!(unit(600.), gpui::rems(37.5));
+}
 use gpui::{Hsla, Rgba, rgb, rgba};
 
 /// Pure RGB colour token (24-bit `0xRRGGBB` or 32-bit `0xRRGGBBAA`).
@@ -84,6 +95,22 @@ pub mod colors {
     pub const WORKSPACE_CURRENT: ColorToken = ColorToken::opaque(0x17_17_1a);
     /// Hover and active nav background (`#1d1d20`).
     pub const BG_HOVER: ColorToken = ColorToken::opaque(0x1d_1d_20);
+    /// Right-aligned user message bubble (`#1b1b1e`).
+    pub const USER_MESSAGE: ColorToken = ColorToken::opaque(0x1b_1b_1e);
+    /// Permission card surface (`#151519`).
+    pub const PERMISSION_BG: ColorToken = ColorToken::opaque(0x15_15_19);
+    /// Pending permission card border (`#4b4480`).
+    pub const PERMISSION_BORDER_PENDING: ColorToken = ColorToken::opaque(0x4b_44_80);
+    /// Finished permission card border (`#235c43`).
+    pub const PERMISSION_BORDER_DONE: ColorToken = ColorToken::opaque(0x23_5c_43);
+    /// Pending plan step dot (`#3a3a40`).
+    pub const PLAN_DOT_PENDING: ColorToken = ColorToken::opaque(0x3a_3a_40);
+    /// Stacked Sub-agent card surfaces, top card first.
+    pub const SUBAGENT_BG: [ColorToken; 3] = [
+        ColorToken::opaque(0x1f_1f_23),
+        ColorToken::opaque(0x1a_1a_1e),
+        ColorToken::opaque(0x16_16_19),
+    ];
     /// Selected session row background (`#222226`).
     pub const BG_SELECTED: ColorToken = ColorToken::opaque(0x22_22_26);
     /// Sliding segment highlight (`#2a2a2f`).
@@ -118,6 +145,8 @@ pub mod colors {
     pub const TEXT_3: ColorToken = ColorToken::opaque(0x98_98_9f);
     /// Muted labels and hints (`#8b8b92`).
     pub const TEXT_MUTED: ColorToken = ColorToken::opaque(0x8b_8b_92);
+    /// Unselected Session title in the sidebar (`#a9a9b0`).
+    pub const SIDEBAR_SESSION_TEXT: ColorToken = ColorToken::opaque(0xa9_a9_b0);
 
     /// Primary button background (`#ececee`).
     pub const PRIMARY_BG: ColorToken = ColorToken::opaque(0xec_ec_ee);
@@ -141,12 +170,36 @@ pub mod colors {
     pub const WARNING: ColorToken = ColorToken::opaque(0xf5_e5_3b);
     /// Danger / errors / removals (`#ff8a8f`).
     pub const DANGER: ColorToken = ColorToken::opaque(0xff_8a_8f);
+    /// Hover fill of the window close button (the Windows caption color).
+    pub const WINDOW_CLOSE_HOVER: ColorToken = ColorToken::opaque(0xe8_11_23);
+    /// Icon on the hovered window close button.
+    pub const WINDOW_CLOSE_ICON: ColorToken = ColorToken::opaque(0xff_ff_ff);
     /// Danger hold fill (`#d9434b`).
     pub const DANGER_HOLD: ColorToken = ColorToken::opaque(0xd9_43_4b);
+    /// Hold-to-delete pixel bar unlit track (`#34343a`).
+    pub const HOLD_BAR_TRACK: ColorToken = ColorToken::opaque(0x34_34_3a);
     /// Session diff addition background.
     pub const DIFF_ADDED: ColorToken = ColorToken::alpha(0x5f_e0_a8_14);
     /// Session diff removal background.
     pub const DIFF_REMOVED: ColorToken = ColorToken::alpha(0xff_8a_8f_14);
+    /// Unified diff context code text (`#c9c9d0`).
+    pub const DIFF_CONTEXT_TEXT: ColorToken = ColorToken::opaque(0xc9_c9_d0);
+    /// Unified diff added row background (`#16211d`).
+    pub const DIFF_ADDED_ROW: ColorToken = ColorToken::opaque(0x16_21_1d);
+    /// Unified diff added code text (`#d3f5e5`).
+    pub const DIFF_ADDED_TEXT: ColorToken = ColorToken::opaque(0xd3_f5_e5);
+    /// Unified diff removed row background (`#23191a`).
+    pub const DIFF_REMOVED_ROW: ColorToken = ColorToken::opaque(0x23_19_1a);
+    /// Unified diff removed code text (`#ffd5d7`).
+    pub const DIFF_REMOVED_TEXT: ColorToken = ColorToken::opaque(0xff_d5_d7);
+    /// Modified diff badge background (`#201d33`).
+    pub const DIFF_BADGE_MODIFIED_BG: ColorToken = ColorToken::opaque(0x20_1d_33);
+    /// New file diff badge background (`#12261d`).
+    pub const DIFF_BADGE_ADDED_BG: ColorToken = ColorToken::opaque(0x12_26_1d);
+    /// Deleted file diff badge background (`#2a1719`).
+    pub const DIFF_BADGE_DELETED_BG: ColorToken = ColorToken::opaque(0x2a_17_19);
+    /// Binary file diff badge background (`#1d1d20`).
+    pub const DIFF_BADGE_BINARY_BG: ColorToken = ColorToken::opaque(0x1d_1d_20);
     /// Info / waiting for reply (`#6fb0ff`).
     pub const INFO: ColorToken = ColorToken::opaque(0x6f_b0_ff);
     /// Idle status dot (`#6d6d74`).
@@ -161,6 +214,14 @@ pub mod colors {
     pub const NOTICE_BG: ColorToken = ColorToken::opaque(0x17_15_1f);
     /// Notice border (`#2d2845`).
     pub const NOTICE_BORDER: ColorToken = ColorToken::opaque(0x2d_28_45);
+    /// Toast border (§4.14).
+    pub const TOAST_BORDER: ColorToken = ColorToken::opaque(0x33_33_39);
+    /// Accent badge surface (§4.3).
+    pub const BADGE_BG: ColorToken = ColorToken::opaque(0x2a_24_47);
+    /// Accent badge text (§4.3).
+    pub const BADGE_FG: ColorToken = ColorToken::opaque(0xc3_ba_ff);
+    /// Overlay scrollbar thumb (§3).
+    pub const SCROLL_THUMB: ColorToken = ColorToken::opaque(0x2c_2c_31);
 
     /// Project pill background (`#14202e`).
     pub const PILL_PROJECT_BG: ColorToken = ColorToken::opaque(0x14_20_2e);
@@ -168,11 +229,21 @@ pub mod colors {
     pub const PILL_UNMANAGED_BG: ColorToken = ColorToken::opaque(0x26_24_0f);
     /// Leak pill background (`#2a1719`).
     pub const PILL_LEAK_BG: ColorToken = ColorToken::opaque(0x2a_17_19);
+    /// Regenerate pixel-bar unlit track (`#2b2740`).
+    pub const PIXEL_BAR_TRACK: ColorToken = ColorToken::opaque(0x2b_27_40);
+    /// Markdown preview body text (`#c9c9d0`).
+    pub const MARKDOWN_TEXT: ColorToken = ColorToken::opaque(0xc9_c9_d0);
+    /// Inline Markdown code background (`#242428`).
+    pub const INLINE_CODE_BG: ColorToken = ColorToken::opaque(0x24_24_28);
+    /// Drift card border (`#3a3558`).
+    pub const DRIFT_BORDER: ColorToken = ColorToken::opaque(0x3a_35_58);
 
     /// Codex identity colour (`#5fe0a8`).
     pub const HARNESS_CODEX: ColorToken = ColorToken::opaque(0x5f_e0_a8);
     /// Gemini CLI identity colour (`#6fb0ff`).
     pub const HARNESS_GEMINI: ColorToken = ColorToken::opaque(0x6f_b0_ff);
+    /// Lighter identity bar colour in the usage table (`#b69cff`).
+    pub const USAGE_BAR_LIGHT: ColorToken = ColorToken::opaque(0xb6_9c_ff);
     /// Context category: skill (`#8b7cff`).
     pub const CATEGORY_SKILL: ColorToken = ColorToken::opaque(0x8b_7c_ff);
     /// Context category: MCP (`#5fe0a8`).
@@ -203,6 +274,10 @@ pub mod layout {
     pub const MAIN_PANEL_MARGIN: f32 = 8.0;
     /// Main panel corner radius (`DESIGN.md` §2).
     pub const PANEL_RADIUS: f32 = 16.0;
+    /// Right panel slot width including its outer margin (`DESIGN.md` §4.10, §9.4).
+    pub const RIGHT_PANEL_WIDTH: f32 = 272.0;
+    /// Visible right panel width inside the fixed 272px slot (`DESIGN.md` §3).
+    pub const RIGHT_PANEL_INNER_WIDTH: f32 = 264.0;
     /// Card corner radius (`DESIGN.md` §2).
     pub const CARD_RADIUS: f32 = 16.0;
     /// Sidebar nav row height (`DESIGN.md` §4.1).
@@ -216,15 +291,103 @@ pub mod layout {
     /// Keyboard focus ring width (`DESIGN.md` §6.5).
     pub const FOCUS_RING_WIDTH: f32 = 2.0;
 
+    /// Height of the strip that holds the window buttons (`DESIGN.md` §3).
+    pub const TITLE_BAR_HEIGHT: f32 = 32.0;
+    /// Width of one window button.
+    pub const WINDOW_BUTTON_WIDTH: f32 = 46.0;
+    /// Height above the sidebar content that the macOS traffic lights need.
+    pub const TRAFFIC_LIGHT_INSET: f32 = 28.0;
+    /// Thickness of a Linux resize edge.
+    pub const RESIZE_EDGE: f32 = 4.0;
+    /// Side of a Linux resize corner.
+    pub const RESIZE_CORNER: f32 = 10.0;
+
     /// Primary UI font family name (`DESIGN.md` §2).
     pub const FONT_UI: &str = "Figtree";
     /// Monospace font family name (`DESIGN.md` §2).
     pub const FONT_MONO: &str = "Geist Mono";
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TextRole {
+    Body,
+    Section,
+    NewSession,
+    BigNumber,
+}
+
+pub(crate) fn typography(role: TextRole) -> gpui::Div {
+    use gpui::Styled as _;
+    let element = gpui::div();
+    match role {
+        TextRole::Body => element
+            .text_size(unit(13.))
+            .line_height(gpui::relative(1.5))
+            .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
+                "tnum".into(),
+                1,
+            )]))),
+        TextRole::Section => element.text_size(unit(10.5)),
+        TextRole::NewSession => element
+            .text_size(unit(26.))
+            .font_weight(gpui::FontWeight::MEDIUM),
+        TextRole::BigNumber => element
+            .text_size(unit(34.))
+            .font_weight(gpui::FontWeight::MEDIUM),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ColorToken, colors, layout};
+    use super::{ColorToken, colors, layout, unit};
+
+    use super::{
+        TextRole::{BigNumber, Body, NewSession, Section},
+        typography,
+    };
+    use gpui::{FontWeight, Styled as _, relative};
+
+    #[test]
+    fn client_typography_body() {
+        let mut root = typography(Body);
+        let style = root.text_style();
+        assert_eq!(style.font_size, Some(unit(13.).into()));
+        assert_eq!(style.line_height, Some(relative(1.5)));
+    }
+    #[test]
+    fn client_typography_digits() {
+        let mut root = typography(Body);
+        let style = root.text_style();
+        assert_eq!(
+            style
+                .font_features
+                .as_ref()
+                .expect("digit features")
+                .tag_value_list(),
+            &[("tnum".to_owned(), 1)]
+        );
+    }
+    #[test]
+    fn client_typography_section() {
+        let mut element = typography(Section);
+        let text = element.text_style();
+        assert_eq!(text.font_size, Some(unit(10.5).into()));
+    }
+
+    #[test]
+    fn client_typography_new_session() {
+        let mut element = typography(NewSession);
+        let text = element.text_style();
+        assert_eq!(text.font_size, Some(unit(26.).into()));
+        assert_eq!(text.font_weight, Some(FontWeight::MEDIUM));
+    }
+    #[test]
+    fn client_typography_big_number() {
+        let mut element = typography(BigNumber);
+        let text = element.text_style();
+        assert_eq!(text.font_size, Some(unit(34.0).into()));
+        assert_eq!(text.font_weight, Some(FontWeight::MEDIUM));
+    }
 
     #[test]
     fn theme_tokens_match_design_spec_hex_values() {
@@ -232,16 +395,40 @@ mod tests {
         assert_eq!(colors::BG_SURFACE.hex, 0x10_10_11);
         assert_eq!(colors::BG_CARD.hex, 0x14_14_16_u32);
         assert_eq!(colors::BG_HOVER.hex, 0x1d_1d_20);
+        assert_eq!(colors::USER_MESSAGE.hex, 0x1b_1b_1e);
+        assert_eq!(colors::PERMISSION_BG.hex, 0x15_15_19);
+        assert_eq!(colors::PERMISSION_BORDER_PENDING.hex, 0x4b_44_80);
+        assert_eq!(colors::PERMISSION_BORDER_DONE.hex, 0x23_5c_43);
+        assert_eq!(colors::PLAN_DOT_PENDING.hex, 0x3a_3a_40);
+        assert_eq!(colors::SUBAGENT_BG[0].hex, 0x1f_1f_23);
+        assert_eq!(colors::SUBAGENT_BG[1].hex, 0x1a_1a_1e);
+        assert_eq!(colors::SUBAGENT_BG[2].hex, 0x16_16_19);
         assert_eq!(colors::BORDER_FAINT.hex, 0x22_22_24);
         assert_eq!(colors::TEXT.hex, 0xf3_f3_f4);
         assert_eq!(colors::TEXT_MUTED.hex, 0x8b_8b_92);
+        assert_eq!(colors::SIDEBAR_SESSION_TEXT.hex, 0xa9_a9_b0);
         assert_eq!(colors::PRIMARY_BG.hex, 0xec_ec_ee);
         assert_eq!(colors::PRIMARY_FG.hex, 0x10_10_11);
         assert_eq!(colors::ACCENT.hex, 0x8b_7c_ff);
         assert_eq!(colors::SUCCESS.hex, 0x5f_e0_a8);
         assert_eq!(colors::WARNING.hex, 0xf5_e5_3b);
         assert_eq!(colors::DANGER.hex, 0xff_8a_8f);
+        assert_eq!(colors::DANGER_HOLD.hex, 0xd9_43_4b);
+        assert_eq!(colors::HOLD_BAR_TRACK.hex, 0x34_34_3a);
         assert_eq!(colors::INFO.hex, 0x6f_b0_ff);
+        assert_eq!(colors::DIFF_CONTEXT_TEXT.hex, 0xc9_c9_d0);
+        assert_eq!(colors::DIFF_ADDED_ROW.hex, 0x16_21_1d);
+        assert_eq!(colors::DIFF_ADDED_TEXT.hex, 0xd3_f5_e5);
+        assert_eq!(colors::DIFF_REMOVED_ROW.hex, 0x23_19_1a);
+        assert_eq!(colors::DIFF_REMOVED_TEXT.hex, 0xff_d5_d7);
+        assert_eq!(colors::DIFF_BADGE_MODIFIED_BG.hex, 0x20_1d_33);
+        assert_eq!(colors::DIFF_BADGE_ADDED_BG.hex, 0x12_26_1d);
+        assert_eq!(colors::DIFF_BADGE_DELETED_BG.hex, 0x2a_17_19);
+        assert_eq!(colors::DIFF_BADGE_BINARY_BG.hex, 0x1d_1d_20);
+        assert_eq!(colors::PIXEL_BAR_TRACK.hex, 0x2b_27_40);
+        assert_eq!(colors::MARKDOWN_TEXT.hex, 0xc9_c9_d0);
+        assert_eq!(colors::INLINE_CODE_BG.hex, 0x24_24_28);
+        assert_eq!(colors::DRIFT_BORDER.hex, 0x3a_35_58);
     }
 
     #[test]
@@ -255,3 +442,7 @@ mod tests {
         assert!(!ColorToken::opaque(0x12_34_56).has_alpha);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/ui_scale.rs"]
+mod ui_scale;

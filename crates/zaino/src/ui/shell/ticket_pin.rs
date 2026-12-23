@@ -3,7 +3,7 @@ use super::{
     Context, DaemonClientError, FocusHandle, SessionGetParams, Window, ZainoShell, colors,
 };
 use gpui::prelude::FluentBuilder as _;
-use gpui::{InteractiveElement as _, ParentElement as _, Styled as _, div, px};
+use gpui::{InteractiveElement as _, ParentElement as _, Styled as _, div};
 
 pub(super) struct Dialog {
     id: String,
@@ -122,7 +122,7 @@ impl ZainoShell {
         &self,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
+    ) -> Option<crate::ui::components::Dialog> {
         let d = self.pin_dialog.as_ref()?;
         let field = crate::ui::text_input::text_field(
             div()
@@ -130,11 +130,11 @@ impl ZainoShell {
                 .debug_selector(|| "ticket-pin-input".into())
                 .track_focus(&d.focus)
                 .w_full()
-                .h(px(32.0))
-                .px(px(8.0))
+                .h(crate::theme::unit(32.0))
+                .px(crate::theme::unit(8.0))
                 .flex()
                 .items_center()
-                .rounded(px(6.0))
+                .rounded(crate::theme::unit(6.0))
                 .border_1()
                 .border_color(colors::BORDER.to_hsla()),
             &d.input,
@@ -150,45 +150,31 @@ impl ZainoShell {
                 }
             }),
         );
-        Some(
-            div()
-                .id("ticket-pin")
-                .absolute()
-                .inset_0()
+        Some(crate::ui::components::Dialog {
+            id: "ticket-pin",
+            width: 360.,
+            body: div()
                 .flex()
-                .items_center()
-                .justify_center()
-                .occlude()
-                .child(
-                    div()
-                        .w(px(360.0))
-                        .flex()
-                        .flex_col()
-                        .p(px(16.0))
-                        .gap(px(8.0))
-                        .rounded(px(12.0))
-                        .bg(colors::BG_POPOVER.to_hsla())
-                        .border_1()
-                        .border_color(colors::BORDER.to_hsla())
-                        .text_size(px(13.0))
-                        .text_color(colors::TEXT.to_hsla())
-                        .child("Bind to Ticket…")
-                        .child(field)
-                        .when_some(d.error, |card, error| {
-                            card.child(
-                                div()
-                                    .debug_selector(move || {
-                                        if error == "Unknown Ticket" {
-                                            "ticket-pin-unknown".into()
-                                        } else {
-                                            "ticket-pin-error".into()
-                                        }
-                                    })
-                                    .text_color(colors::DANGER.to_hsla())
-                                    .child(error),
-                            )
-                        }),
-                ),
-        )
+                .flex_col()
+                .gap(crate::theme::unit(8.))
+                .text_size(crate::theme::unit(13.))
+                .text_color(colors::TEXT.to_hsla())
+                .child("Bind to Ticket…")
+                .child(field)
+                .when_some(d.error, |card, error| {
+                    card.child(
+                        div()
+                            .debug_selector(move || {
+                                if error == "Unknown Ticket" {
+                                    "ticket-pin-unknown".into()
+                                } else {
+                                    "ticket-pin-error".into()
+                                }
+                            })
+                            .text_color(colors::DANGER.to_hsla())
+                            .child(error),
+                    )
+                }),
+        })
     }
 }

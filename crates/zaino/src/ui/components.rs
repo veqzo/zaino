@@ -1,0 +1,358 @@
+//! Shared Client controls. Measurements use the window's rem size.
+use crate::theme::{colors, unit};
+use crate::{motion::Tween, ui::KeyboardControl as _};
+use gpui::{App, BoxShadow, Pixels, Stateful, StatefulInteractiveElement as _, Window};
+use gpui::{Div, InteractiveElement as _, ParentElement as _, Styled as _, div};
+use std::time::Duration;
+
+/// Shared shadow of the floating surfaces: composer, island, and popovers (`DESIGN.md` §2).
+pub(crate) fn floating_shadow(
+    offset_y: f32,
+    blur_radius: f32,
+    alpha: f32,
+    window: &Window,
+) -> Vec<BoxShadow> {
+    let pixels = |value: f32| unit(value).to_pixels(window.rem_size());
+    vec![BoxShadow {
+        color: gpui::black().opacity(alpha),
+        offset: gpui::point(Pixels::ZERO, pixels(offset_y)),
+        blur_radius: pixels(blur_radius),
+        spread_radius: Pixels::ZERO,
+        inset: false,
+    }]
+}
+
+/// Shared 30px composer context chip (`DESIGN.md` §4.5, §16.3).
+pub(crate) fn context_chip(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(unit(30.0))
+        .px(unit(8.0))
+        .flex()
+        .items_center()
+        .gap(unit(6.0))
+        .rounded(unit(crate::theme::layout::ROW_RADIUS))
+        .bg(colors::BG_INPUT.to_hsla())
+        .border_1()
+        .border_color(colors::BORDER.to_hsla())
+        .text_size(unit(12.0))
+        .text_color(colors::TEXT_2.to_hsla())
+}
+
+// The window drops this state when the overlay leaves the element tree.
+// Content changes during entry keep the same clock. Closing is instant (§11).
+fn entrance(key: &'static str, millis: u64, window: &mut Window, cx: &mut App) -> f32 {
+    presence(key, true, millis, window, cx)
+}
+
+/// Progress from hidden (0) to shown (1) that continues from its value when `shown` flips.
+pub(crate) fn presence(
+    key: &'static str,
+    shown: bool,
+    millis: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    let now = cx.background_executor().now();
+    let duration = Duration::from_millis(millis);
+    let state = window.use_keyed_state(key, cx, |_, _| Tween::settled(0., duration, false));
+    state.update(cx, |tween, cx| {
+        let (progress, active) = transition(tween, shown, now, cx.reduce_motion(), duration);
+        if active {
+            window.request_animation_frame();
+        }
+        progress
+    })
+}
+
+#[derive(gpui::IntoElement)]
+pub(crate) struct Popover(pub(crate) &'static str, pub(crate) Stateful<Div>);
+
+impl gpui::RenderOnce for Popover {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        let progress = entrance(self.0, 130, window, cx);
+        let rise = unit(8. * (1. - progress));
+        self.1
+            .occlude()
+            .opacity(progress)
+            .mt(rise)
+            .mb(unit(-8. * (1. - progress)))
+            .rounded(unit(12.))
+            .border_1()
+            .border_color(colors::BORDER_POPOVER.to_hsla())
+            .bg(colors::BG_POPOVER.to_hsla())
+            .shadow(floating_shadow(18., 40., 0.55, window))
+    }
+}
+#[derive(gpui::IntoElement)]
+pub(crate) struct Dialog {
+    pub(crate) id: &'static str,
+    pub(crate) width: f32,
+    pub(crate) body: Div,
+}
+
+impl gpui::RenderOnce for Dialog {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        let progress = entrance(self.id, 200, window, cx);
+        let scrim = entrance("dialog-scrim", 140, window, cx);
+        div()
+            .id(self.id)
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .bg(gpui::black().opacity(0.74 * scrim))
+            .child(
+                self.body
+                    .w(unit(self.width))
+                    .relative()
+                    .top(unit(8. * (1. - progress)))
+                    .rounded(unit(22.))
+                    .p(unit(26.))
+                    .bg(colors::BG_POPOVER.to_hsla())
+                    .border_1()
+                    .border_color(colors::BORDER_POPOVER.to_hsla()),
+            )
+    }
+}
+
+/// Shared toast surface (`DESIGN.md` §4.14): 16px inset from the bottom right of its
+/// parent, rising from 6px in 200 ms. A replacing toast keeps the clock.
+#[derive(gpui::IntoElement)]
+pub(crate) struct Toast(pub(crate) Div);
+
+impl gpui::RenderOnce for Toast {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        let progress = entrance("toast", 200, window, cx);
+        self.0
+            .debug_selector(|| "ui-toast".into())
+            .absolute()
+            .right(unit(16.))
+            .bottom(unit(6. + 10. * progress))
+            .opacity(progress)
+            .max_w(unit(420.))
+            .px(unit(14.))
+            .py(unit(9.))
+            .rounded(unit(11.))
+            .border_1()
+            .border_color(colors::TOAST_BORDER.to_hsla())
+            .bg(colors::BG_HOVER.to_hsla())
+            .shadow(floating_shadow(14., 34., 0.5, window))
+            .text_size(unit(12.))
+    }
+}
+
+pub(crate) fn section_label(title: &str) -> Div {
+    div()
+        .text_size(unit(10.5))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(colors::TEXT_MUTED.to_hsla())
+        .child(title.to_uppercase())
+}
+
+/// Shared card surface without padding or content.
+pub(crate) fn surface() -> Div {
+    div()
+        .w_full()
+        .flex_none()
+        .rounded(unit(16.))
+        .border_1()
+        .border_color(colors::BORDER_CARD.to_hsla())
+        .bg(colors::BG_CARD.to_hsla())
+}
+
+pub(crate) fn card(title: &'static str) -> Div {
+    surface()
+        .debug_selector(move || title.into())
+        .px(unit(16.))
+        .py(unit(14.))
+        .flex()
+        .flex_col()
+        .gap(unit(8.))
+        .child(section_label(title))
+}
+
+pub(crate) fn switch(id: String, on: bool, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    let target = f32::from(on);
+    let duration = Duration::from_millis(140);
+    let key = gpui::SharedString::from(id.clone());
+    let slide = window.use_keyed_state(key.clone(), cx, |_, _| {
+        Tween::settled(target, duration, false)
+    });
+    let now = cx.background_executor().now();
+    let progress = slide.update(cx, |slide, cx| {
+        let (value, active) = transition(slide, on, now, cx.reduce_motion(), duration);
+        if active {
+            window.request_animation_frame();
+        }
+        value
+    });
+    let track = colors::BG_SEGMENT
+        .to_rgba()
+        .blend(colors::ACCENT.to_rgba().alpha(progress));
+    let knob = format!("{id}-knob");
+    div()
+        .id(key)
+        .debug_selector(move || id)
+        .w(unit(28.))
+        .h(unit(16.))
+        .rounded_full()
+        .bg(track)
+        .cursor_pointer()
+        .keyboard_control()
+        .hover(|style| style.opacity(0.85))
+        .child(
+            div()
+                .debug_selector(move || knob)
+                .size(unit(12.))
+                .rounded_full()
+                .bg(colors::TEXT.to_hsla())
+                .mt(unit(2.))
+                .ml(unit(2. + 12. * progress)),
+        )
+}
+
+fn transition(
+    tween: &mut Tween,
+    on: bool,
+    now: std::time::Instant,
+    reduce: bool,
+    duration: Duration,
+) -> (f32, bool) {
+    let target = f32::from(on);
+    if reduce {
+        *tween = Tween::settled(target, duration, false);
+    }
+    tween.retarget_at(target, now);
+    // A freshly settled tween can be newer than the window clock.
+    let value = tween.value_at(now);
+    (
+        value,
+        tween.active_at(now) && (value - target).abs() > f32::EPSILON,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Button {
+    Primary,
+    Bordered,
+    Quiet,
+}
+
+pub(crate) fn button(
+    id: impl Into<gpui::ElementId>,
+    kind: Button,
+    enabled: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let id = id.into();
+    let mut button = div()
+        .id(id.clone())
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(unit(crate::theme::layout::BUTTON_RADIUS))
+        .px(unit(12.))
+        .h(unit(30.))
+        .text_size(unit(12.))
+        .text_color(colors::TEXT_2.to_hsla());
+    button = match kind {
+        Button::Primary => button
+            .bg(colors::PRIMARY_BG.to_hsla())
+            .text_color(colors::PRIMARY_FG.to_hsla())
+            .font_weight(gpui::FontWeight::MEDIUM),
+        Button::Bordered => button.border_1().border_color(colors::BORDER.to_hsla()),
+        Button::Quiet => button,
+    };
+    if !enabled {
+        return button.opacity(0.5);
+    }
+    let duration = Duration::from_millis(100);
+    let hover = window.use_keyed_state(id, cx, |_, _| (false, Tween::settled(0., duration, false)));
+    let (progress, active) = hover.update(cx, |(on, tween), cx| {
+        transition(
+            tween,
+            *on,
+            cx.background_executor().now(),
+            cx.reduce_motion(),
+            duration,
+        )
+    });
+    if active {
+        window.request_animation_frame();
+    }
+    let bg = match kind {
+        Button::Primary => colors::PRIMARY_BG
+            .to_rgba()
+            .blend(colors::PRIMARY_HOVER.to_rgba().alpha(progress)),
+        _ => colors::BG_HOVER.to_rgba().alpha(progress),
+    };
+    button
+        .bg(bg)
+        .cursor_pointer()
+        .keyboard_control()
+        .on_hover(move |on, _, cx| {
+            hover.update(cx, |(inside, _), cx| {
+                *inside = *on;
+                cx.notify();
+            });
+        })
+}
+
+pub(crate) fn chip(
+    id: impl Into<gpui::ElementId>,
+    active: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let chip = button(id, Button::Bordered, true, window, cx)
+        .px(unit(10.))
+        .text_size(unit(11.));
+    if active {
+        chip.border_color(colors::ACCENT_BORDER.to_hsla())
+            .bg(colors::ACCENT_PILL_BG.to_hsla())
+            .text_color(colors::TEXT.to_hsla())
+    } else {
+        chip
+    }
+}
+
+#[test]
+fn hover_reversal_and_reduced_motion_settle_without_a_restart() {
+    let now = std::time::Instant::now();
+    let mut hover = Tween::settled(0., Duration::from_millis(100), false);
+    let sample = |hover: &mut Tween, target, ms, reduce| {
+        transition(
+            hover,
+            target,
+            now + Duration::from_millis(ms),
+            reduce,
+            Duration::from_millis(100),
+        )
+    };
+    assert_eq!(sample(&mut hover, true, 0, false), (0., true));
+    let middle = sample(&mut hover, true, 20, false);
+    assert!(middle.0 > 0. && middle.0 < 1.);
+    assert_eq!(sample(&mut hover, false, 20, false), middle);
+    assert_eq!(sample(&mut hover, false, 21, true), (0., false));
+    assert_eq!(sample(&mut hover, false, 22, false), (0., false));
+}
+
+#[test]
+fn settled_controls_never_request_frames_on_the_window_clock() {
+    let now = std::time::Instant::now();
+    let duration = Duration::from_millis(140);
+    let mut slide = Tween::settled(1., duration, false);
+    assert_eq!(
+        transition(&mut slide, true, now, false, duration),
+        (1., false)
+    );
+    assert_eq!(
+        transition(&mut slide, false, now, true, duration),
+        (0., false)
+    );
+}

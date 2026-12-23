@@ -57,7 +57,6 @@ pub(crate) struct SyncViewModel {
     failure: Option<SyncFailure>,
     last_synced: Option<Instant>,
     toast: Option<SyncToast>,
-    toast_seq: u64,
     popover_open: bool,
 }
 
@@ -218,18 +217,12 @@ impl SyncViewModel {
         self.toast.as_ref()
     }
 
-    /// Returns a sequence number that changes each time a toast is produced.
-    pub const fn toast_id(&self) -> u64 {
-        self.toast_seq
-    }
-
     /// Clears the current toast after the auto-hide timer.
     pub fn clear_toast(&mut self) {
         self.toast = None;
     }
 
     fn push_toast(&mut self, toast: SyncToast) {
-        self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toast = Some(toast);
     }
 }

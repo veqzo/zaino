@@ -681,6 +681,48 @@ impl EffectiveModel {
     }
 }
 
+/// Visual pill for a row's provenance (`DESIGN.md` §14.2).
+/// Visual pill for a row's provenance (`DESIGN.md` §14.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcePill {
+    /// Pill text.
+    pub label: &'static str,
+    /// Pill text colour.
+    pub foreground: ColorToken,
+    /// Pill background colour.
+    pub background: ColorToken,
+}
+
+/// Returns the source pill shown on a row.
+#[must_use]
+pub fn source_pill(source: &SourceKind) -> SourcePill {
+    let (label, foreground, background) = match source {
+        SourceKind::Zaino {
+            overridden: true, ..
+        } => ("Zaino · overridden", colors::TEXT_2, colors::BG_HOVER),
+        SourceKind::Zaino {
+            overridden: false, ..
+        } => ("Zaino", colors::TEXT_2, colors::BG_HOVER),
+        SourceKind::Project => ("Project", colors::INFO, colors::PILL_PROJECT_BG),
+        SourceKind::Unmanaged => ("Unmanaged", colors::WARNING, colors::PILL_UNMANAGED_BG),
+        SourceKind::Leak { .. } => ("Leak", colors::DANGER, colors::PILL_LEAK_BG),
+    };
+    SourcePill {
+        label,
+        foreground,
+        background,
+    }
+}
+
+/// Colour of the explanation line shown under a leak row.
+#[must_use]
+pub const fn source_note_color(source: &SourceKind) -> Option<ColorToken> {
+    match source {
+        SourceKind::Leak { .. } => Some(colors::TEXT_MUTED),
+        SourceKind::Zaino { .. } | SourceKind::Project | SourceKind::Unmanaged => None,
+    }
+}
+
 /// Returns the identity colour for a stacked-bar category.
 #[must_use]
 pub const fn category_color(category: BarCategory) -> ColorToken {

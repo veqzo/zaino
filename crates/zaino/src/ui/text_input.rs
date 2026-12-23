@@ -377,7 +377,37 @@ pub(crate) fn text_field(
     )
 }
 
-pub(crate) fn composer_field(
+pub(crate) const SESSION_COMPOSER_PLACEHOLDER: &str = "Ask the agent or reference @files…";
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the composer helper passes the field, focus, placeholder and callbacks together"
+)]
+pub(crate) fn composer_field_with_placeholder(
+    element: Stateful<Div>,
+    value: &str,
+    placeholder: &str,
+    focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+    change: impl Fn(&str, usize, &mut Window, &mut App) + 'static,
+    submit: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    render_field(
+        element,
+        value,
+        placeholder,
+        focus,
+        window,
+        cx,
+        FieldBehavior {
+            change: Rc::new(change),
+            submit: Some(Rc::new(submit)),
+        },
+    )
+}
+
+pub(crate) fn session_composer_field(
     element: Stateful<Div>,
     value: &str,
     focus: &FocusHandle,
@@ -389,7 +419,7 @@ pub(crate) fn composer_field(
     render_field(
         element,
         value,
-        "Ask the agent…",
+        SESSION_COMPOSER_PLACEHOLDER,
         focus,
         window,
         cx,
@@ -523,7 +553,7 @@ fn render_field(
                 .h(if multiline {
                     multiline::height(value)
                 } else {
-                    px(16.0)
+                    crate::theme::unit(16.)
                 })
                 .overflow_hidden()
                 .child(text)
@@ -739,7 +769,7 @@ impl SingleLine {
             let mut caret = self.range_bounds(selection.range());
             caret.origin.y += px(1.0);
             caret.size.width = px(1.0);
-            caret.size.height -= px(2.0);
+            caret.size.height -= px(1.0) * 2.;
             window.paint_quad(fill(caret, colors::TEXT.to_hsla()));
         }
     }
@@ -788,6 +818,14 @@ mod tests {
             key: key.to_owned(),
             key_char: key_char.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn session_composer_placeholder_matches_design() {
+        assert_eq!(
+            super::SESSION_COMPOSER_PLACEHOLDER,
+            "Ask the agent or reference @files…"
+        );
     }
 
     #[test]

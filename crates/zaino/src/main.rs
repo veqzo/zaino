@@ -30,7 +30,11 @@ fn main() -> anyhow::Result<()> {
     gpui_platform::application()
         .with_assets(ZainoAssets)
         .run(move |cx: &mut App| {
-            let fonts = register_bundled_fonts(cx.text_system(), bundled_fonts);
+            let Ok(fonts) = register_bundled_fonts(cx.text_system(), bundled_fonts) else {
+                tracing::error!("failed to register bundled fonts");
+                cx.quit();
+                return;
+            };
             let rt = Arc::clone(&tokio_rt);
             let bounds = Bounds::centered(
                 None,
@@ -46,7 +50,7 @@ fn main() -> anyhow::Result<()> {
                     px(layout::WINDOW_MIN_WIDTH),
                     px(layout::WINDOW_MIN_HEIGHT),
                 )),
-                ..WindowOptions::default()
+                ..zaino::ui::title_bar::window_options()
             };
 
             cx.spawn(async move |cx| {

@@ -7,12 +7,13 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 use crate::daemon_client::{DaemonClient, DaemonClientError, RtkAction};
+use crate::model::settings::UiScale;
 use crate::model::workspaces::DaemonId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +233,12 @@ impl SettingsPage {
         page
     }
 
+    /// Mock shells use defaults and never load or save the developer's preferences.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn in_memory(rt: Arc<Runtime>, cx: &mut Context<Self>) -> Self {
+        Self::build(rt, None, cx)
+    }
+
     fn build(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         Self {
             local: None,
@@ -259,6 +266,26 @@ impl SettingsPage {
     /// Returns the Reduce motion preference loaded from local Client settings.
     pub const fn reduce_motion(&self) -> bool {
         self.model.reduce_motion()
+    }
+
+    /// Whether the initial local Client settings load has completed.
+    #[cfg(test)]
+    pub(crate) fn client_settings_loaded(&self) -> bool {
+        self.settings_path.is_none()
+            || self.client_settings_writable
+            || self.model.error().is_some()
+    }
+
+    /// Sets Reduce motion without writing the per-device settings file during tests.
+    #[cfg(test)]
+    pub(crate) fn set_reduce_motion_for_test(
+        &mut self,
+        reduce_motion: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_reduce_motion(reduce_motion);
+        cx.set_reduce_motion(reduce_motion);
+        cx.notify();
     }
 
     /// Returns whether sidebar Session rows show the Session Progress line.
@@ -424,7 +451,9 @@ impl SettingsPage {
                 match result {
                     Ok(settings) => {
                         page.client_settings_writable = true;
-                        cx.set_reduce_motion(settings.reduce_motion);
+                        if settings.reduce_motion {
+                            cx.set_reduce_motion(true);
+                        }
                         if page.connections.is_some() && !settings.daemons.is_empty() {
                             cx.emit(SettingsEvent::Destinations(settings.daemons.clone()));
                         }
@@ -454,11 +483,12 @@ impl SettingsPage {
             return false;
         };
         let before = local.read(cx).model.show_session_progress_in_sidebar();
+        let scale = local.read(cx).ui_scale();
         local.update(cx, |page, cx| {
             page.model
                 .set_client_settings(self.model.client_settings().clone());
             save(page, cx);
-            if page.model.show_session_progress_in_sidebar() != before {
+            if page.ui_scale() != scale || page.model.show_session_progress_in_sidebar() != before {
                 cx.emit(SettingsEvent::ClientSettingsChanged);
             }
             cx.notify();
@@ -556,6 +586,22 @@ impl SettingsPage {
         if preset == EditorPreset::Custom {
             window.focus(self.focus.handle(SettingsField::CustomTemplate), cx);
         }
+        cx.notify();
+    }
+
+    pub(crate) const fn ui_scale(&self) -> UiScale {
+        self.model.client_settings().ui_scale
+    }
+
+    pub(crate) fn set_ui_scale(&mut self, scale: UiScale, cx: &mut Context<Self>) {
+        if self.ui_scale() == scale {
+            return;
+        }
+        let mut settings = self.model.client_settings().clone();
+        settings.ui_scale = scale;
+        self.model.set_client_settings(settings);
+        self.persist_client_settings(cx);
+        cx.emit(SettingsEvent::ClientSettingsChanged);
         cx.notify();
     }
 
@@ -1365,7 +1411,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[gpui::test]
     fn dragging_past_the_field_edge_keeps_the_selection(cx: &mut TestAppContext) {
-        use gpui::{Modifiers, MouseButton, point};
+        use gpui::{Modifiers, MouseButton, point, px};
 
         let (page, cx) = focused_machine_field(cx, "abcd");
         let bounds = cx

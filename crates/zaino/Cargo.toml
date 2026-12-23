@@ -38,12 +38,19 @@ gpui_platform = { workspace = true, features = ["font-kit"] }
 # Kill-on-close Job Object so an auto-started Daemon dies with a crashed Client.
 process-wrap = { version = "11.1", default-features = false, features = ["std", "creation-flags"] }
 win32job = "2.1"
+raw-window-handle = "0.6"
+winsafe = { version = "0.0.29", features = ["user"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Process liveness check for the parent-death integration test.
 nix = { version = "0.32", default-features = false, features = ["signal"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+gpui_platform = { workspace = true, features = ["test-support"] }
+gpui_renderer_wgpu = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
 [dev-dependencies]
+ttf-parser = "0.25.1"
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 zaino = { path = ".", features = ["test-support"] }

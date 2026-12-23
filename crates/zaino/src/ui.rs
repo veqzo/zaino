@@ -1,15 +1,21 @@
 //! GPUI desktop UI for the Phase 1 Zaino Client (`DESIGN.md` §1–§8, §15.1).
 
+pub(crate) mod components;
+pub mod hold_delete;
+pub(crate) mod orb;
 pub(crate) mod progress_pill;
+mod scrollbar;
 pub(crate) mod segmented;
 pub mod shell;
 pub mod sidebar;
 pub(crate) mod sync_row;
 pub(crate) mod text_input;
+pub mod title_bar;
 pub(crate) mod views;
 
 pub mod agent_config;
 pub mod pixel_bar;
+pub(crate) mod pixel_wave;
 
 pub use shell::ZainoShell;
 

@@ -689,13 +689,14 @@ pub(crate) struct SidebarRowMotion {
 }
 
 impl SidebarRowMotion {
-    /// Creates a settled row at the given progress-line setting.
-    pub(crate) fn new(show_progress: bool, reduce_motion: bool) -> Self {
+    /// Creates a settled row on the supplied animation clock.
+    pub(crate) fn new_at(show_progress: bool, reduce_motion: bool, now: Instant) -> Self {
         Self {
-            height: Tween::settled(
+            height: Tween::settled_at(
                 sidebar_row_height(show_progress),
                 SIDEBAR_ROW_HEIGHT_DURATION,
                 reduce_motion,
+                now,
             ),
             fade: StepTextFade::new(reduce_motion),
         }
@@ -972,7 +973,7 @@ mod tests {
             position: Some("2/2".to_owned()),
             text: "Second step".to_owned(),
         };
-        let mut row = SidebarRowMotion::new(false, false);
+        let mut row = SidebarRowMotion::new_at(false, false, t0);
         assert!((row.height_at(t0) - SIDEBAR_ROW_HEIGHT_SINGLE).abs() < 1e-4);
 
         row.prepare(true, Some(&first), true, t0);
@@ -1005,7 +1006,7 @@ mod tests {
                 < 1e-4
         );
 
-        let mut reduced = SidebarRowMotion::new(true, true);
+        let mut reduced = SidebarRowMotion::new_at(true, true, t0);
         assert!((reduced.height_at(t0) - SIDEBAR_ROW_HEIGHT_PROGRESS).abs() < 1e-4);
         reduced.prepare(true, Some(&first), false, t0);
         reduced.prepare(true, Some(&second), false, t0);

@@ -14,7 +14,7 @@ use crate::model::progress::{
     SessionProgressView, SessionStateView, StepTextFade, StepView, TICKET_TITLE_FLEX_SHRINK,
     TicketPartView,
 };
-use crate::theme::{ColorToken, colors, layout};
+use crate::theme::{ColorToken, colors, unit};
 use crate::ui::sync_row::sync_tooltip;
 
 /// Segment width in the pill (`DESIGN.md` §16.3).
@@ -78,22 +78,10 @@ pub(crate) fn render_progress_pill(
     now: Instant,
     window: &Window,
 ) -> Stateful<Div> {
-    let mut pill = div()
-        .id("session-progress-pill")
+    let mut pill = crate::ui::components::context_chip("session-progress-pill")
         .debug_selector(|| "session-progress-pill".into())
         .flex_1()
-        .min_w(px(0.0))
-        .h(px(30.0))
-        .px(px(8.0))
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .rounded(px(layout::ROW_RADIUS))
-        .bg(colors::BG_INPUT.to_hsla())
-        .border_1()
-        .border_color(colors::BORDER.to_hsla())
-        .text_size(px(12.0))
-        .text_color(colors::TEXT_2.to_hsla());
+        .min_w(unit(0.0));
     pill = pill.children(render_ticket_part(&progress.ticket, fonts));
     match &progress.step {
         ProgressView::Step(step) => {
@@ -109,7 +97,7 @@ pub(crate) fn render_progress_pill(
                         .debug_selector(move || position_selector.clone())
                         .flex_shrink_0()
                         .font_family(fonts.mono.clone())
-                        .text_size(px(11.0))
+                        .text_size(unit(11.0))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child(format!("{}/{}", step.position, step.count)),
                 )
@@ -119,7 +107,7 @@ pub(crate) fn render_progress_pill(
             pill = pill
                 .child(
                     div()
-                        .size(px(6.0))
+                        .size(unit(6.0))
                         .flex_shrink_0()
                         .rounded_full()
                         .bg(session_state.color.to_hsla()),
@@ -239,7 +227,7 @@ fn render_ticket_part(ticket: &TicketPartView, fonts: &FontFamilies) -> Vec<AnyE
                         .debug_selector(|| "session-progress-ticket-closed".into())
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .text_size(px(11.0))
+                        .text_size(unit(11.0))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child("· closed")
                         .into_any_element(),
@@ -256,7 +244,7 @@ fn ticket_number(number: u64, fonts: &FontFamilies) -> Div {
         .debug_selector(move || selector.clone())
         .flex_shrink_0()
         .font_family(fonts.mono.clone())
-        .text_size(px(11.0))
+        .text_size(unit(11.0))
         .text_color(colors::TEXT_MUTED.to_hsla())
         .child(format!("#{number}"))
 }
@@ -265,7 +253,7 @@ fn stale_dot(tooltip: Option<&str>) -> gpui::Stateful<Div> {
     let mut dot = div()
         .id("session-progress-ticket-stale")
         .debug_selector(|| "session-progress-ticket-stale".into())
-        .size(px(STALE_DOT_SIZE))
+        .size(unit(STALE_DOT_SIZE))
         .flex_shrink_0()
         .rounded_full()
         .bg(colors::WARNING.to_hsla());
@@ -280,15 +268,15 @@ fn render_segments(step: &StepView) -> Div {
         PlanSegments::Segmented(statuses) => div()
             .flex()
             .items_center()
-            .gap(px(SEGMENT_GAP))
+            .gap(unit(SEGMENT_GAP))
             .flex_shrink_0()
             .children(statuses.iter().enumerate().map(|(index, status)| {
                 let selector = format!("session-progress-segment-{index}-{}", status_name(*status));
                 div()
                     .debug_selector(move || selector.clone())
-                    .w(px(SEGMENT_WIDTH))
-                    .h(px(SEGMENT_HEIGHT))
-                    .rounded(px(2.0))
+                    .w(unit(SEGMENT_WIDTH))
+                    .h(unit(SEGMENT_HEIGHT))
+                    .rounded(unit(2.0))
                     .bg(step_status_color(*status).to_hsla())
             })),
         PlanSegments::Bar { done, total } => {
@@ -296,9 +284,9 @@ fn render_segments(step: &StepView) -> Div {
                 .debug_selector(|| "session-progress-bar".into())
                 .flex()
                 .flex_shrink_0()
-                .w(px(BAR_WIDTH))
-                .h(px(SEGMENT_HEIGHT))
-                .rounded(px(2.0))
+                .w(unit(BAR_WIDTH))
+                .h(unit(SEGMENT_HEIGHT))
+                .rounded(unit(2.0))
                 .overflow_hidden()
                 .bg(colors::TRACK.to_hsla());
             if *total > 0 {
@@ -349,9 +337,9 @@ fn render_step_text(step: &StepView, state: &ProgressPillState, now: Instant) ->
         .flex_grow(1.0)
         .flex_shrink(STEP_TEXT_FLEX_SHRINK)
         .min_w(px(0.0))
-        .h(px(16.0))
+        .h(unit(16.0))
         .overflow_hidden()
-        .text_size(px(12.0))
+        .text_size(unit(12.0))
         .text_color(colors::TEXT_2.to_hsla())
         .child(
             div()

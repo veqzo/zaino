@@ -3,10 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{Div, Styled as _, div, px};
+use gpui::{Div, Styled as _, div};
 
 use crate::motion::Tween;
-use crate::theme::colors;
+use crate::theme::{colors, unit};
 
 /// Height of one segmented cell and its highlight.
 pub(crate) const SEGMENT_HEIGHT: f32 = 28.0;
@@ -57,11 +57,11 @@ pub(crate) fn segment_fractions<const N: usize>(tokens: [usize; N]) -> [f32; N] 
 pub(crate) fn highlight_overlay(span: SegmentSpan) -> Div {
     div()
         .absolute()
-        .left(px(span.left))
-        .top(px(0.0))
-        .w(px(span.width))
-        .h(px(SEGMENT_HEIGHT))
-        .rounded(px(SEGMENT_RADIUS))
+        .left(unit(span.left))
+        .top(unit(0.0))
+        .w(unit(span.width))
+        .h(unit(SEGMENT_HEIGHT))
+        .rounded(unit(SEGMENT_RADIUS))
         .bg(colors::BG_SEGMENT.to_hsla())
 }
 
@@ -80,10 +80,21 @@ impl SlidingHighlight {
         index: usize,
         reduce_motion: bool,
     ) -> Self {
+        Self::new_at(widths, index, reduce_motion, Instant::now())
+    }
+
+    /// Creates a settled highlight on `index` on the supplied animation clock.
+    #[must_use]
+    pub(crate) fn new_at<const N: usize>(
+        widths: &[f32; N],
+        index: usize,
+        reduce_motion: bool,
+        now: Instant,
+    ) -> Self {
         let span = segment_span(widths, index);
         Self {
-            left: Tween::settled(span.left, HIGHLIGHT_DURATION, reduce_motion),
-            width: Tween::settled(span.width, HIGHLIGHT_DURATION, reduce_motion),
+            left: Tween::settled_at(span.left, HIGHLIGHT_DURATION, reduce_motion, now),
+            width: Tween::settled_at(span.width, HIGHLIGHT_DURATION, reduce_motion, now),
         }
     }
 

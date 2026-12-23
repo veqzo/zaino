@@ -2,70 +2,86 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyView, AppContext as _, Context, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window, div, px,
+    Animation, AnimationExt as _, AnyView, AppContext as _, Context, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
 };
 
 use crate::motion::pulse::{DOT_DIAMETER, PULSE_PERIOD, pulse_frame};
-use crate::theme::colors;
+use crate::theme::{ColorToken, colors, unit};
 
-/// Isolated pulse-ring entity rendered behind the Sync row status dot.
-pub(crate) struct SyncPulseRing {
-    syncing: bool,
+/// Isolated pulse-ring entity rendered behind a status dot (`DESIGN.md` §5.3).
+pub(crate) struct PulseRing {
+    debug_id: SharedString,
+    active: bool,
+    color: Hsla,
+    observers: Option<Vec<Subscription>>,
 }
 
-impl SyncPulseRing {
-    /// Creates an idle pulse entity.
-    pub fn new() -> Self {
-        Self { syncing: false }
+impl PulseRing {
+    /// Creates an idle pulse entity with a stable debug selector for its ring.
+    pub fn new(debug_id: impl Into<SharedString>, color: ColorToken) -> Self {
+        Self {
+            debug_id: debug_id.into(),
+            active: false,
+            color: color.to_hsla(),
+            observers: None,
+        }
     }
 
-    /// Shows or hides the pulse ring.
-    pub fn configure(&mut self, syncing: bool, cx: &mut Context<Self>) {
-        if self.syncing != syncing {
-            self.syncing = syncing;
+    /// Shows or hides the pulse ring and updates the dot colour.
+    pub fn configure(&mut self, active: bool, color: ColorToken, cx: &mut Context<Self>) {
+        let color = color.to_hsla();
+        if self.active != active || self.color != color {
+            self.active = active;
+            self.color = color;
             cx.notify();
         }
     }
-}
 
-impl Default for SyncPulseRing {
-    fn default() -> Self {
-        Self::new()
+    fn ensure_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.observers.is_some() {
+            return;
+        }
+        let visibility = cx.observe_window_visibility(window, |_, _, _, cx| cx.notify());
+        self.observers = Some(vec![visibility]);
     }
 }
 
-impl Render for SyncPulseRing {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dot = div()
-            .size(px(DOT_DIAMETER))
-            .rounded_full()
-            .bg(colors::SUCCESS.to_hsla());
+impl Render for PulseRing {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_observers(window, cx);
+        let dot = div().size(unit(DOT_DIAMETER)).rounded_full().bg(self.color);
 
-        if !self.syncing || cx.reduce_motion() {
+        if !self.active || cx.reduce_motion() || !window.is_visible() {
             return dot.into_any_element();
         }
 
+        let selector = self.debug_id.to_string();
+        let animation_id = SharedString::from(format!("{}-ring", self.debug_id));
+        let color = self.color;
         div()
             .relative()
-            .size(px(DOT_DIAMETER))
+            .size(unit(DOT_DIAMETER))
             .child(dot)
             .child(
                 div()
+                    .debug_selector(move || selector.clone())
                     .absolute()
-                    .size(px(DOT_DIAMETER))
+                    .top(unit(0.0))
+                    .left(unit(0.0))
+                    .size(unit(DOT_DIAMETER))
                     .rounded_full()
-                    .border(px(1.0))
-                    .border_color(colors::SUCCESS.to_hsla())
+                    .border_1()
+                    .border_color(color)
                     .with_animation(
-                        "sync-pulse-ring",
+                        animation_id,
                         Animation::new(PULSE_PERIOD).repeat(),
-                        |el, phase| {
+                        move |el, phase| {
                             el.when_some(pulse_frame(phase), |el, frame| {
-                                el.top(px((DOT_DIAMETER - frame.diameter) / 2.0))
-                                    .left(px((DOT_DIAMETER - frame.diameter) / 2.0))
-                                    .size(px(frame.diameter))
-                                    .border_color(colors::SUCCESS.to_hsla().opacity(frame.opacity))
+                                el.top(unit((DOT_DIAMETER - frame.diameter) / 2.0))
+                                    .left(unit((DOT_DIAMETER - frame.diameter) / 2.0))
+                                    .size(unit(frame.diameter))
+                                    .border_color(color.opacity(frame.opacity))
                             })
                         },
                     ),
@@ -89,14 +105,14 @@ impl SyncTooltip {
 impl Render for SyncTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .max_w(px(320.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
+            .max_w(unit(320.0))
+            .px(unit(10.0))
+            .py(unit(6.0))
+            .rounded(unit(7.0))
             .border_1()
             .border_color(colors::BORDER_POPOVER.to_hsla())
             .bg(colors::BG_POPOVER.to_hsla())
-            .text_size(px(11.0))
+            .text_size(unit(11.0))
             .text_color(colors::TEXT_2.to_hsla())
             .child(self.text.clone())
     }

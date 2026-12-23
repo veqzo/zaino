@@ -6,13 +6,20 @@ use std::ops::Range;
 
 use super::{Editor, Selection, colors};
 
-const LINE_HEIGHT: Pixels = px(20.0);
+use crate::theme::unit;
 
-pub(super) fn height(text: &str) -> Pixels {
-    LINE_HEIGHT * text.split('\n').take(5).count().max(2)
+pub(super) fn height(text: &str) -> gpui::Rems {
+    unit(
+        20. * text
+            .split('\n')
+            .take(5)
+            .fold(0.0_f32, |n, _| n + 1.)
+            .max(2.),
+    )
 }
 
 pub(super) struct Multiline {
+    line_height: Pixels,
     lines: Vec<Line>,
     pub(super) bounds: Bounds<Pixels>,
     text: SharedString,
@@ -33,6 +40,7 @@ impl Multiline {
         bounds: Bounds<Pixels>,
         window: &mut Window,
     ) -> Option<Self> {
+        let line_height = unit(20.).to_pixels(window.rem_size());
         let empty = editor.text.is_empty();
         let text: SharedString = if empty {
             placeholder.into()
@@ -68,7 +76,7 @@ impl Multiline {
         let mut lines = Vec::with_capacity(shaped.len());
         for shape in shaped {
             let origin = point(bounds.left(), y);
-            y += LINE_HEIGHT * (shape.wrap_boundaries().len() + 1);
+            y += line_height * (shape.wrap_boundaries().len() + 1);
             let next = start + shape.len() + 1;
             lines.push(Line {
                 shape,
@@ -79,6 +87,7 @@ impl Multiline {
             start = next;
         }
         let mut layout = Self {
+            line_height,
             lines,
             bounds,
             text,
@@ -87,7 +96,7 @@ impl Multiline {
         let caret_y = layout.position(editor.selection.head).y - bounds.top();
         editor.scroll_y = editor
             .scroll_y
-            .clamp(caret_y + LINE_HEIGHT - bounds.size.height, caret_y)
+            .clamp(caret_y + line_height - bounds.size.height, caret_y)
             .clamp(px(0.0), (y - bounds.bottom()).max(px(0.0)));
         for line in &mut layout.lines {
             line.origin.y -= editor.scroll_y;
@@ -102,7 +111,7 @@ impl Multiline {
             .find(|line| index <= line.start + line.shape.len())
             .and_then(|line| {
                 line.shape
-                    .position_for_index(index.saturating_sub(line.start), LINE_HEIGHT)
+                    .position_for_index(index.saturating_sub(line.start), self.line_height)
                     .map(|offset| line.origin + offset)
             })
             .unwrap_or(self.bounds.origin)
@@ -120,7 +129,7 @@ impl Multiline {
                 relative.y = relative.y.max(px(0.0));
                 let index = line
                     .shape
-                    .closest_index_for_position(relative, LINE_HEIGHT)
+                    .closest_index_for_position(relative, self.line_height)
                     .unwrap_or_else(|edge| edge);
                 line.start + index
             })
@@ -144,7 +153,7 @@ impl Multiline {
         };
         Bounds::from_corners(
             point(start.x.min(right), start.y),
-            point(start.x.max(right), start.y + LINE_HEIGHT),
+            point(start.x.max(right), start.y + self.line_height),
         )
     }
 
@@ -156,12 +165,30 @@ impl Multiline {
         for line in &self.lines {
             if line.end_y > self.bounds.top()
                 && line.origin.y < self.bounds.bottom()
-                && let Err(error) =
-                    line.shape
-                        .paint(line.origin, LINE_HEIGHT, TextAlign::Left, None, window, cx)
+                && let Err(error) = line.shape.paint(
+                    line.origin,
+                    self.line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
             {
                 tracing::debug!(%error, "failed to paint composer text");
             }
+        }
+        if let Some(last) = self.lines.last()
+            && let Some(thumb) = crate::ui::scrollbar::thumb_bounds(
+                self.bounds,
+                last.end_y + editor.scroll_y - self.bounds.top(),
+                editor.scroll_y,
+                window.rem_size(),
+            )
+        {
+            window.paint_quad(
+                fill(thumb, colors::SCROLL_THUMB.to_hsla())
+                    .corner_radii(unit(2.).to_pixels(window.rem_size())),
+            );
         }
         if let Some(composition) = &editor.composition {
             self.paint_range(composition.range.clone(), true, window);
@@ -184,7 +211,7 @@ impl Multiline {
                 self.bounds.right()
             };
             let top = if underline {
-                y + LINE_HEIGHT - px(1.0)
+                y + self.line_height - px(1.0)
             } else {
                 y
             };
@@ -196,11 +223,11 @@ impl Multiline {
             window.paint_quad(fill(
                 Bounds::from_corners(
                     point(left.min(right), top),
-                    point(left.max(right), y + LINE_HEIGHT),
+                    point(left.max(right), y + self.line_height),
                 ),
                 color.to_hsla(),
             ));
-            y += LINE_HEIGHT;
+            y += self.line_height;
         }
     }
 
@@ -209,8 +236,12 @@ impl Multiline {
             let caret = self.position(selection.head);
             window.paint_quad(fill(
                 Bounds::from_corners(
-                    caret + point(px(0.0), px(2.0)),
-                    caret + point(px(1.0), LINE_HEIGHT - px(2.0)),
+                    caret + point(px(0.0), unit(2.).to_pixels(window.rem_size())),
+                    caret
+                        + point(
+                            px(1.0),
+                            self.line_height - unit(2.).to_pixels(window.rem_size()),
+                        ),
                 ),
                 colors::TEXT.to_hsla(),
             ));

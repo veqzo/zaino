@@ -120,8 +120,10 @@ pub struct MockDaemonClient {
     workspace_add_calls: Mutex<Vec<WorkspaceAddParams>>,
     workspace_confirmations: Mutex<HashMap<String, MockWorkspaceConfirmation>>,
     workspace_add_responses: ControlledResponses<WorkspaceAddResult>,
-    diff: Mutex<Option<zaino_protocol::FileDiff>>,
+    diffs: Mutex<Vec<zaino_protocol::FileDiff>>,
+    fail_file_diff: Mutex<Option<String>>,
     pub(crate) install_calls: AtomicUsize,
+    pub(crate) diff_calls: AtomicUsize,
     pub(crate) patch_calls: AtomicUsize,
     sessions: Mutex<Vec<SessionDto>>,
     session_configs: Mutex<HashMap<String, zaino_protocol::SessionEffectiveConfig>>,
@@ -268,8 +270,10 @@ impl MockDaemonClient {
             workspace_add_calls: Mutex::new(Vec::new()),
             workspace_confirmations: Mutex::new(HashMap::new()),
             workspace_add_responses: ControlledResponses::new(),
-            diff: Mutex::new(None),
+            diffs: Mutex::new(Vec::new()),
+            fail_file_diff: Mutex::new(None),
             install_calls: AtomicUsize::new(0),
+            diff_calls: AtomicUsize::new(0),
             patch_calls: AtomicUsize::new(0),
             sessions: Mutex::new(Vec::new()),
             session_configs: Mutex::default(),
@@ -303,10 +307,22 @@ impl MockDaemonClient {
         *self.workspace_paths.lock().expect("mock lock") = paths;
     }
 
-    /// Supplies a single changed file and its patch.
+    /// Supplies one changed file and its patch, replacing any others.
     #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
     pub fn set_diff(&self, diff: zaino_protocol::FileDiff) {
-        *self.diff.lock().expect("mock lock") = Some(diff);
+        *self.diffs.lock().expect("mock lock") = vec![diff];
+    }
+
+    /// Supplies the changed files and their patches, replacing any others.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_diffs(&self, diffs: Vec<zaino_protocol::FileDiff>) {
+        *self.diffs.lock().expect("mock lock") = diffs;
+    }
+
+    /// Makes `file.diff` calls fail with `reason`.
+    #[expect(clippy::expect_used, reason = "a poisoned mock lock is a test bug")]
+    pub fn set_diff_failure(&self, reason: Option<String>) {
+        *self.fail_file_diff.lock().expect("mock lock") = reason;
     }
 
     /// Replaces the entries returned by `config.list`.
@@ -1424,9 +1440,10 @@ impl DaemonClient for MockDaemonClient {
         &self,
         _params: zaino_protocol::WorkspaceDiffParams,
     ) -> ClientFuture<'_, Vec<zaino_protocol::DiffFile>> {
+        self.diff_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             Ok(self
-                .diff
+                .diffs
                 .lock()
                 .map_err(|_| DaemonClientError::Transport {
                     detail: "mock lock poisoned".into(),
@@ -1442,13 +1459,23 @@ impl DaemonClient for MockDaemonClient {
     ) -> ClientFuture<'_, zaino_protocol::FileDiff> {
         self.patch_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            self.diff
+            if let Some(reason) = self
+                .fail_file_diff
                 .lock()
                 .map_err(|_| DaemonClientError::Transport {
                     detail: "mock lock poisoned".into(),
                 })?
-                .as_ref()
-                .filter(|d| d.file.path == params.path)
+                .clone()
+            {
+                return Err(DaemonClientError::Transport { detail: reason });
+            }
+            self.diffs
+                .lock()
+                .map_err(|_| DaemonClientError::Transport {
+                    detail: "mock lock poisoned".into(),
+                })?
+                .iter()
+                .find(|d| d.file.path == params.path)
                 .map(|d| zaino_protocol::FileDiff {
                     file: d.file.clone(),
                     patch: d.patch.clone(),

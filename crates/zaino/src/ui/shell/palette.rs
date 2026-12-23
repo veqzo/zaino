@@ -314,11 +314,11 @@ impl ZainoShell {
                 .debug_selector(|| "palette-input".into())
                 .track_focus(&self.palette.focus)
                 .w_full()
-                .h(px(44.0))
-                .px(px(16.0))
+                .h(crate::theme::unit(44.0))
+                .px(crate::theme::unit(16.0))
                 .flex()
                 .items_center()
-                .text_size(px(14.0))
+                .text_size(crate::theme::unit(14.0))
                 .text_color(colors::TEXT.to_hsla())
                 .border_b_1()
                 .border_color(colors::BORDER_FAINT.to_hsla()),
@@ -334,15 +334,19 @@ impl ZainoShell {
             }),
         );
 
-        let mut list = div().py(px(6.0)).px(px(6.0)).flex().flex_col();
+        let mut list = div()
+            .py(crate::theme::unit(6.0))
+            .px(crate::theme::unit(6.0))
+            .flex()
+            .flex_col();
         if entries.is_empty() {
             list = list.child(
                 div()
-                    .h(px(ROW_HEIGHT))
-                    .px(px(10.0))
+                    .h(crate::theme::unit(ROW_HEIGHT))
+                    .px(crate::theme::unit(10.0))
                     .flex()
                     .items_center()
-                    .text_size(px(12.5))
+                    .text_size(crate::theme::unit(12.5))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child("No matching commands or sessions"),
             );
@@ -354,13 +358,13 @@ impl ZainoShell {
                     div()
                         .id(("palette-item", idx))
                         .debug_selector(move || format!("palette-item-{idx}"))
-                        .h(px(ROW_HEIGHT))
-                        .px(px(10.0))
-                        .rounded(px(8.0))
+                        .h(crate::theme::unit(ROW_HEIGHT))
+                        .px(crate::theme::unit(10.0))
+                        .rounded(crate::theme::unit(8.0))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(12.0))
+                        .gap(crate::theme::unit(12.0))
                         .cursor_pointer()
                         .bg(if is_selected {
                             colors::BG_SELECTED
@@ -379,7 +383,7 @@ impl ZainoShell {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
-                                .text_size(px(13.0))
+                                .text_size(crate::theme::unit(13.0))
                                 .text_color(
                                     if is_selected {
                                         colors::TEXT
@@ -392,7 +396,7 @@ impl ZainoShell {
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(crate::theme::unit(11.0))
                                 .text_color(colors::TEXT_MUTED.to_hsla())
                                 .child(entry.category),
                         ),
@@ -402,10 +406,10 @@ impl ZainoShell {
 
         let card = div()
             .id("palette-card")
-            .w(px(PALETTE_WIDTH))
-            .mt(px(top_offset))
+            .w(crate::theme::unit(PALETTE_WIDTH))
+            .mt(crate::theme::unit(top_offset))
             .opacity(rise_progress)
-            .rounded(px(14.0))
+            .rounded(crate::theme::unit(14.0))
             .border_1()
             .border_color(colors::BORDER_POPOVER.to_hsla())
             .bg(colors::BG_RAISED.to_hsla())
@@ -416,8 +420,11 @@ impl ZainoShell {
                     l: 0.0,
                     a: 0.65,
                 },
-                offset: point(px(0.0), px(30.0)),
-                blur_radius: px(70.0),
+                offset: point(
+                    px(0.0),
+                    crate::theme::unit(30.).to_pixels(window.rem_size()),
+                ),
+                blur_radius: crate::theme::unit(70.).to_pixels(window.rem_size()),
                 spread_radius: px(0.0),
                 inset: false,
             }])

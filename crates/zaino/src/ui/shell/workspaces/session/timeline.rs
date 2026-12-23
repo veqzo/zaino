@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -8,11 +9,23 @@ use zaino_protocol::{
     SessionStateKind,
 };
 
+use super::motion::{CollapseState, ColorTransition, RiseState};
+
 pub(in crate::ui::shell) struct PreparedEvent {
     pub(super) session_id: String,
     pub(super) seq: u64,
     timestamp_ms: u64,
+    live: bool,
     kind: PreparedKind,
+}
+
+/// Visible moment that starts the one-shot Pixel Wave (`DESIGN.md` §5.4 A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WaveMoment {
+    /// The visible Session started its first turn.
+    SessionStarted,
+    /// A test command in the visible Session completed successfully.
+    TestPassed,
 }
 
 enum PreparedKind {
@@ -23,6 +36,15 @@ enum PreparedKind {
 impl PreparedEvent {
     // Normalize ACP's open-ended update payload before it reaches GPUI.
     pub(super) fn from_wire(envelope: SessionEventEnvelope) -> Self {
+        Self::prepare(envelope, true)
+    }
+
+    // Replayed history must not retrigger one-shot overlays.
+    pub(super) fn replayed(envelope: SessionEventEnvelope) -> Self {
+        Self::prepare(envelope, false)
+    }
+
+    fn prepare(envelope: SessionEventEnvelope, live: bool) -> Self {
         let kind = match envelope.event {
             SessionEventKind::AgentUpdate { update } => {
                 PreparedKind::Update(Update::parse(&update))
@@ -33,6 +55,7 @@ impl PreparedEvent {
             session_id: envelope.session_id,
             seq: envelope.seq,
             timestamp_ms: envelope.timestamp_ms,
+            live,
             kind,
         }
     }
@@ -71,6 +94,7 @@ struct ToolUpdate {
     title: Option<SharedString>,
     status: Option<ToolStatus>,
     sub_agent: bool,
+    command: Option<String>,
     output: Option<Vec<SharedString>>,
     diffs: Option<Vec<Diff>>,
 }
@@ -91,11 +115,18 @@ pub(super) struct Timeline {
     plan: Option<usize>,
     deck: Option<usize>,
     pub(super) thinking: bool,
+    session_start: SessionStart,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionStart {
+    Pending,
+    Started,
 }
 
 impl Default for Timeline {
     fn default() -> Self {
-        let list = ListState::new(0, ListAlignment::Bottom, px(180.0));
+        let list = ListState::new(0, ListAlignment::Top, px(180.0)); // fixed-px: virtual list prefetch distance
         list.set_follow_mode(FollowMode::Tail);
         Self {
             seq: 0,
@@ -113,6 +144,7 @@ impl Default for Timeline {
             plan: None,
             deck: None,
             thinking: false,
+            session_start: SessionStart::Pending,
         }
     }
 }
@@ -120,6 +152,8 @@ impl Default for Timeline {
 pub(super) struct Row {
     pub(super) seq: u64,
     pub(super) content: Content,
+    pub(super) fresh: Cell<bool>,
+    pub(super) rise: RefCell<RiseState>,
 }
 
 pub(super) enum Content {
@@ -127,9 +161,9 @@ pub(super) enum Content {
     ChildResult(SharedString),
     Agent(String),
     Permission(Permission),
-    Plan(Vec<Step>),
+    Plan(Plan),
     Tool(Tool),
-    Deck(Vec<Tool>, bool),
+    Deck(Deck),
 }
 
 pub(super) struct Permission {
@@ -140,6 +174,20 @@ pub(super) struct Permission {
     pub(super) status: PermissionStatus,
     pub(super) progress: Option<SharedString>,
     pub(super) result: Option<SharedString>,
+    pub(super) result_expanded: bool,
+    pub(super) buttons_anim: RefCell<CollapseState>,
+    pub(super) border_anim: RefCell<Option<ColorTransition>>,
+}
+
+pub(super) struct Plan {
+    pub(super) steps: Vec<Step>,
+    pub(super) bar: RefCell<Vec<ColorTransition>>,
+}
+
+pub(super) struct Deck {
+    pub(super) tools: Vec<Tool>,
+    pub(super) expanded: bool,
+    pub(super) fan: RefCell<CollapseState>,
 }
 
 #[derive(Clone, Copy)]
@@ -213,11 +261,13 @@ pub(super) struct Tool {
     pub(super) id: String,
     pub(super) title: SharedString,
     pub(super) status: ToolStatus,
+    command: Option<String>,
     pub(super) output: Vec<SharedString>,
     pub(super) diffs: Vec<Diff>,
     pub(super) expanded: bool,
     pub(super) started: u64,
     pub(super) duration: Option<u64>,
+    pub(super) output_anim: RefCell<CollapseState>,
 }
 
 pub(super) struct Diff {
@@ -233,27 +283,40 @@ impl Timeline {
         self.permissions.values().map(|&index| &self.rows[index])
     }
 
-    pub(super) fn ingest(&mut self, envelope: PreparedEvent) {
+    pub(super) fn ingest(&mut self, envelope: PreparedEvent) -> Option<WaveMoment> {
         if envelope.seq <= self.seq {
-            return;
+            return None;
         }
         self.waiting.entry(envelope.seq).or_insert(envelope);
+        let mut moment = None;
         while let Some(envelope) = self.waiting.remove(&(self.seq + 1)) {
             self.seq += 1;
-            self.apply(envelope);
+            if let Some(next) = self.apply(envelope) {
+                moment = Some(next);
+            }
         }
+        moment
     }
 
-    fn apply(&mut self, envelope: PreparedEvent) {
+    fn note_start(&mut self, live: bool) -> Option<WaveMoment> {
+        if self.session_start == SessionStart::Started {
+            return None;
+        }
+        self.session_start = SessionStart::Started;
+        live.then_some(WaveMoment::SessionStarted)
+    }
+
+    fn apply(&mut self, envelope: PreparedEvent) -> Option<WaveMoment> {
+        let live = envelope.live;
         let event = match envelope.kind {
             PreparedKind::Wire(event) => event,
             PreparedKind::Update(update) => {
-                self.apply_update(update, envelope.timestamp_ms);
-                return;
+                return self.apply_update(update, envelope.timestamp_ms, live);
             }
         };
         match event {
             SessionEventKind::StateChanged { state, .. } => {
+                let starts = matches!(state, SessionStateKind::Running);
                 self.thinking = matches!(
                     state,
                     SessionStateKind::Running | SessionStateKind::WaitingForReply
@@ -261,16 +324,20 @@ impl Timeline {
                 if matches!(state, SessionStateKind::Error | SessionStateKind::Idle) {
                     self.expire_permissions();
                 }
+                if starts {
+                    return self.note_start(live);
+                }
             }
             SessionEventKind::PromptSubmitted { text } => {
                 self.plan = None;
                 self.deck = None;
-                self.push(Content::User(text.into()));
+                self.push(Content::User(text.into()), live);
+                return self.note_start(live);
             }
             SessionEventKind::ChildResultSubmitted { text, .. } => {
                 self.plan = None;
                 self.deck = None;
-                self.push(Content::ChildResult(text.into()));
+                self.push(Content::ChildResult(text.into()), live);
             }
             SessionEventKind::AgentMessageChunk { text } => {
                 self.thinking = false;
@@ -283,7 +350,7 @@ impl Timeline {
                     existing.push_str(&text);
                     self.list.remeasure_items(index..index + 1);
                 } else {
-                    self.push(Content::Agent(text));
+                    self.push(Content::Agent(text), live);
                 }
             }
             SessionEventKind::PermissionRequested {
@@ -302,15 +369,21 @@ impl Timeline {
                         .or_default()
                         .push(index);
                 }
-                self.push(Content::Permission(Permission {
-                    request_id,
-                    title: title.into(),
-                    policy_files: policy_files.into_iter().map(Into::into).collect(),
-                    options,
-                    status: PermissionStatus::Pending,
-                    progress: None,
-                    result: None,
-                }));
+                self.push(
+                    Content::Permission(Permission {
+                        request_id,
+                        title: title.into(),
+                        policy_files: policy_files.into_iter().map(Into::into).collect(),
+                        options,
+                        status: PermissionStatus::Pending,
+                        progress: None,
+                        result: None,
+                        result_expanded: false,
+                        buttons_anim: RefCell::new(CollapseState::default()),
+                        border_anim: RefCell::new(None),
+                    }),
+                    false,
+                );
                 if let Some(tool_call_id) = &tool_call_id {
                     self.sync_permission_from_tool(tool_call_id);
                 }
@@ -327,13 +400,16 @@ impl Timeline {
             | SessionEventKind::AgentUpdate { .. }
             | SessionEventKind::ModelModeChanged { .. } => {}
         }
+        None
     }
 
-    fn push(&mut self, content: Content) -> usize {
+    fn push(&mut self, content: Content, fresh: bool) -> usize {
         let index = self.rows.len();
         self.rows.push(Row {
             seq: self.seq,
             content,
+            fresh: Cell::new(fresh),
+            rise: RefCell::new(RiseState::default()),
         });
         self.list.splice(index..index, 1);
         index
@@ -363,44 +439,76 @@ impl Timeline {
         };
         match &mut row.content {
             Content::Tool(tool) => tool.expanded = !tool.expanded,
-            Content::Deck(_, expanded) => *expanded = !*expanded,
+            Content::Deck(deck) => deck.expanded = !deck.expanded,
+            Content::Permission(permission) => {
+                if permission.result.is_some() {
+                    permission.result_expanded = !permission.result_expanded;
+                }
+            }
             _ => return,
         }
         self.list.remeasure_items(index..index + 1);
     }
 
-    fn apply_update(&mut self, update: Update, timestamp: u64) {
+    fn apply_update(&mut self, update: Update, timestamp: u64, live: bool) -> Option<WaveMoment> {
         match update {
             Update::Usage(usage) => self.usage = Some(usage),
             Update::Thought => self.thinking = true,
             Update::Commands(commands) => self.commands = commands,
             Update::Plan(steps) => {
                 if let Some(index) = self.plan {
-                    self.rows[index].content = Content::Plan(steps);
+                    if let Content::Plan(plan) = &mut self.rows[index].content {
+                        plan.steps = steps;
+                    }
                     self.list.remeasure_items(index..index + 1);
                 } else {
-                    self.plan = Some(self.push(Content::Plan(steps)));
+                    self.plan = Some(self.push(
+                        Content::Plan(Plan {
+                            steps,
+                            bar: RefCell::new(Vec::new()),
+                        }),
+                        false,
+                    ));
                 }
             }
             Update::Tool(update) => {
                 self.thinking = false;
-                self.apply_tool(update, timestamp);
+                return self.apply_tool(update, timestamp, live);
             }
             Update::Ignored => {}
         }
+        None
     }
 
-    fn apply_tool(&mut self, update: ToolUpdate, timestamp: u64) {
+    fn apply_tool(&mut self, update: ToolUpdate, timestamp: u64, live: bool) -> Option<WaveMoment> {
         let id = update.id.clone();
         if let Some(&index) = self.tools.get(&id) {
+            let was_completed = match &self.rows[index].content {
+                Content::Tool(tool) => tool.status == ToolStatus::Completed,
+                Content::Deck(deck) => deck
+                    .tools
+                    .iter()
+                    .find(|tool| tool.id == id)
+                    .is_some_and(|tool| tool.status == ToolStatus::Completed),
+                _ => false,
+            };
             let tool = match &mut self.rows[index].content {
                 Content::Tool(tool) => Some(tool),
-                Content::Deck(tools, _) => tools.iter_mut().find(|tool| tool.id == update.id),
+                Content::Deck(deck) => deck.tools.iter_mut().find(|tool| tool.id == update.id),
                 _ => None,
             };
             if let Some(tool) = tool {
                 tool.apply(update, timestamp);
+                let passed = live
+                    && !was_completed
+                    && tool.status == ToolStatus::Completed
+                    && tool.is_test_command();
                 self.list.remeasure_items(index..index + 1);
+                self.sync_permission_from_tool(&id);
+                if passed {
+                    return Some(WaveMoment::TestPassed);
+                }
+                return None;
             }
         } else {
             let sub_agent = update.sub_agent;
@@ -411,14 +519,21 @@ impl Timeline {
                 ..Tool::default()
             };
             tool.apply(update, timestamp);
+            let passed = live && tool.status == ToolStatus::Completed && tool.is_test_command();
             let index = if sub_agent {
                 self.add_sub_agent(tool)
             } else {
-                self.push(Content::Tool(tool))
+                self.push(Content::Tool(tool), false)
             };
             self.tools.insert(id.clone(), index);
+            self.sync_permission_from_tool(&id);
+            if passed {
+                return Some(WaveMoment::TestPassed);
+            }
+            return None;
         }
         self.sync_permission_from_tool(&id);
+        None
     }
 
     fn sync_permission_from_tool(&mut self, tool_id: &str) {
@@ -430,7 +545,8 @@ impl Timeline {
         };
         let (progress, result) = match &self.rows[tool_index].content {
             Content::Tool(tool) => (tool.progress(), tool.result()),
-            Content::Deck(tools, _) => tools
+            Content::Deck(deck) => deck
+                .tools
                 .iter()
                 .find(|tool| tool.id == tool_id)
                 .map_or((None, None), |tool| (tool.progress(), tool.result())),
@@ -469,19 +585,42 @@ impl Timeline {
 
     fn add_sub_agent(&mut self, tool: Tool) -> usize {
         if let Some(index) = self.deck
-            && let Content::Deck(tools, _) = &mut self.rows[index].content
+            && let Content::Deck(deck) = &mut self.rows[index].content
         {
-            tools.push(tool);
+            deck.tools.push(tool);
             self.list.remeasure_items(index..index + 1);
             return index;
         }
-        let index = self.push(Content::Deck(vec![tool], false));
+        let index = self.push(
+            Content::Deck(Deck {
+                tools: vec![tool],
+                expanded: false,
+                fan: RefCell::new(CollapseState::default()),
+            }),
+            false,
+        );
         self.deck = Some(index);
         index
     }
 }
 
 impl Tool {
+    /// Secondary line shown on a Sub-agent card.
+    pub(super) fn subtitle(&self) -> Option<SharedString> {
+        if let Some(command) = self
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+        {
+            return Some(command.lines().next().unwrap_or(command).to_owned().into());
+        }
+        if let Some(path) = self.diffs.first() {
+            return Some(path.path.clone());
+        }
+        None
+    }
+
     fn progress(&self) -> Option<SharedString> {
         (self.status == ToolStatus::InProgress && self.title != "Tool call")
             .then(|| self.title.clone())
@@ -510,6 +649,9 @@ impl Tool {
         if let Some(title) = update.title {
             self.title = title;
         }
+        if let Some(command) = update.command {
+            self.command = Some(command);
+        }
         if let Some(status) = update.status {
             if status.is_terminal() {
                 self.duration
@@ -523,6 +665,15 @@ impl Tool {
         if let Some(diffs) = update.diffs {
             self.diffs = diffs;
         }
+    }
+
+    fn is_test_command(&self) -> bool {
+        let text = self
+            .command
+            .as_deref()
+            .filter(|command| !command.trim().is_empty())
+            .unwrap_or(&self.title);
+        is_test_command(text)
     }
 }
 
@@ -605,6 +756,14 @@ impl ToolUpdate {
             status: field(update, "status").map(ToolStatus::parse),
             sub_agent: field(update, "kind") == Some("subagent")
                 || update["_meta"]["subagent"] == true,
+            command: update
+                .get("rawInput")
+                .and_then(|raw| {
+                    raw.get("command")
+                        .and_then(Value::as_str)
+                        .or_else(|| raw.as_str())
+                })
+                .map(str::to_owned),
             output,
             diffs,
         })
@@ -625,6 +784,150 @@ impl Diff {
     }
 }
 
+/// Returns whether `text` runs a test command in any shell segment.
+///
+/// The caller provides the shell command from `rawInput.command`, or the tool title.
+/// Program and subcommand tokens must match exactly, so `cargo test -p app` matches
+/// while `cargo test-assets` and `echo cargo test` do not.
+fn is_test_command(text: &str) -> bool {
+    shell_segments(text)
+        .iter()
+        .any(|segment| segment_is_test_command(segment))
+}
+
+fn shell_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut has_token = false;
+    let mut quote = None;
+    let mut chars = command.chars().peekable();
+
+    let flush_token = |tokens: &mut Vec<String>, token: &mut String, has_token: &mut bool| {
+        if *has_token {
+            tokens.push(std::mem::take(token));
+            *has_token = false;
+        }
+    };
+    let flush_segment = |segments: &mut Vec<Vec<String>>, tokens: &mut Vec<String>| {
+        if !tokens.is_empty() {
+            segments.push(std::mem::take(tokens));
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            } else {
+                token.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                has_token = true;
+            }
+            ' ' | '\t' | '\r' => flush_token(&mut tokens, &mut token, &mut has_token),
+            ';' | '\n' => {
+                flush_token(&mut tokens, &mut token, &mut has_token);
+                flush_segment(&mut segments, &mut tokens);
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    let _second = chars.next();
+                }
+                flush_token(&mut tokens, &mut token, &mut has_token);
+                flush_segment(&mut segments, &mut tokens);
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                let _second = chars.next();
+                flush_token(&mut tokens, &mut token, &mut has_token);
+                flush_segment(&mut segments, &mut tokens);
+            }
+            _ => {
+                token.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    flush_token(&mut tokens, &mut token, &mut has_token);
+    flush_segment(&mut segments, &mut tokens);
+    segments
+}
+
+fn segment_is_test_command(tokens: &[String]) -> bool {
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token.eq_ignore_ascii_case("env") || is_env_assignment(token) {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    let tokens = &tokens[index..];
+    let tokens = if tokens
+        .first()
+        .is_some_and(|token| token.eq_ignore_ascii_case("run"))
+        && tokens.len() > 1
+    {
+        &tokens[1..]
+    } else {
+        tokens
+    };
+    let Some(program) = tokens.first() else {
+        return false;
+    };
+    let mut program = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    if let Some(stripped) = program.strip_suffix(".exe") {
+        program = stripped.to_owned();
+    }
+    let rest = &tokens[1..];
+
+    match program.as_str() {
+        "cargo" => subcommand(rest).is_some_and(|(name, trailing)| match name {
+            "test" => true,
+            "nextest" => subcommand(trailing).is_some_and(|(next, _)| next == "run"),
+            _ => false,
+        }),
+        "npm" | "pnpm" | "yarn" | "bun" => subcommand(rest).is_some_and(|(name, trailing)| {
+            name == "test"
+                || (name == "run" && subcommand(trailing).is_some_and(|(next, _)| next == "test"))
+        }),
+        "go" | "dotnet" | "deno" | "mix" | "mvn" | "mvnw" | "gradle" | "gradlew" => {
+            subcommand(rest).is_some_and(|(name, _)| name == "test")
+        }
+        "python" | "python3" | "py" => rest
+            .windows(2)
+            .any(|pair| pair[0] == "-m" && pair[1].eq_ignore_ascii_case("pytest")),
+        "pytest" | "vitest" | "jest" | "rspec" | "phpunit" | "ctest" => true,
+        _ => false,
+    }
+}
+
+fn subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
+    let index = tokens
+        .iter()
+        .position(|token| !token.starts_with('-') && !token.starts_with('+'))?;
+    Some((&tokens[index], &tokens[index + 1..]))
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.chars().enumerate().all(|(index, ch)| {
+            (ch == '_' || ch.is_ascii_alphanumeric()) && !(index == 0 && ch.is_ascii_digit())
+        })
+}
+
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
@@ -635,4 +938,25 @@ fn items<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_test_command;
+
+    #[test]
+    fn test_command_rule_catches_runners_and_ignores_prefix_collisions() {
+        assert!(is_test_command("cargo test -p zaino-ui tab_bar_test"));
+        assert!(is_test_command(
+            "cd crates/zaino && cargo nextest run --workspace"
+        ));
+        assert!(is_test_command("npm test"));
+        assert!(is_test_command("python3 -m pytest tests/unit"));
+        assert!(is_test_command("Run cargo test -p zaino"));
+        assert!(!is_test_command("cargo test-assets"));
+        assert!(!is_test_command("echo cargo test"));
+        assert!(!is_test_command("cargo build"));
+        assert!(!is_test_command("git log --grep test"));
+        assert!(!is_test_command(""));
+    }
 }

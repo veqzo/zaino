@@ -1,4 +1,4 @@
-//! Embedded SVG icons and optional bundled font loading for the Zaino Client.
+//! Embedded SVG icons and bundled font loading for the Zaino Client.
 
 use std::borrow::Cow;
 
@@ -28,8 +28,26 @@ pub enum IconName {
     Reviewer,
     /// Git branch icon (`icons/branch.svg`).
     Branch,
+    /// Send arrow icon (`icons/send.svg`).
+    Send,
     /// Trash / delete icon (`icons/trash.svg`).
     Trash,
+    /// New session navigation icon (`icons/new-session.svg`).
+    NewSession,
+    /// Search navigation icon (`icons/search.svg`).
+    Search,
+    /// Workspace group chevron (`icons/chevron.svg`).
+    Chevron,
+    /// Plain file icon for binary diff previews (`icons/file.svg`).
+    File,
+    /// Diff tab icon (`DESIGN.md` §9.2).
+    FileDiff,
+    /// Minimize window button (`icons/window-minimize.svg`).
+    WindowMinimize,
+    /// Maximize window button (`icons/window-maximize.svg`).
+    WindowMaximize,
+    /// Close window button (`icons/window-close.svg`).
+    WindowClose,
 }
 
 impl IconName {
@@ -44,12 +62,21 @@ impl IconName {
             Self::Explorer => "icons/explorer.svg",
             Self::Reviewer => "icons/reviewer.svg",
             Self::Branch => "icons/branch.svg",
+            Self::Send => "icons/send.svg",
             Self::Trash => "icons/trash.svg",
+            Self::NewSession => "icons/new-session.svg",
+            Self::Search => "icons/search.svg",
+            Self::Chevron => "icons/chevron.svg",
+            Self::File => "icons/file.svg",
+            Self::FileDiff => "icons/file-diff.svg",
+            Self::WindowMinimize => "icons/window-minimize.svg",
+            Self::WindowMaximize => "icons/window-maximize.svg",
+            Self::WindowClose => "icons/window-close.svg",
         }
     }
 
-    /// All 10 icons defined in `DESIGN.md` §4.
-    pub const ALL: [Self; 10] = [
+    /// All icons defined in `DESIGN.md` §4, the sidebar additions, Send and the window buttons.
+    pub const ALL: [Self; 19] = [
         Self::Harness(HarnessKind::DEFAULT),
         Self::Codex,
         Self::Gemini,
@@ -59,7 +86,16 @@ impl IconName {
         Self::Explorer,
         Self::Reviewer,
         Self::Branch,
+        Self::Send,
         Self::Trash,
+        Self::NewSession,
+        Self::Search,
+        Self::Chevron,
+        Self::File,
+        Self::FileDiff,
+        Self::WindowMinimize,
+        Self::WindowMaximize,
+        Self::WindowClose,
     ];
 }
 
@@ -92,101 +128,56 @@ impl AssetSource for ZainoAssets {
     }
 }
 
-/// GPUI's system monospace family alias used when Geist Mono is not bundled.
-pub const SYSTEM_MONO_FONT: &str = ".ZedMono";
-
-/// Compile-time embedded OFL font payloads.
-#[derive(Debug, Default)]
+/// Static font faces embedded in the Client.
+#[derive(Debug)]
 pub struct BundledFonts {
     payloads: Vec<Cow<'static, [u8]>>,
-    figtree_loaded: bool,
-    geist_mono_loaded: bool,
 }
 
 impl BundledFonts {
-    /// Collects the font payloads embedded by `build.rs`, skipping files absent at build time.
+    /// Collect all required faces without reading files at startup.
     pub fn embedded() -> Self {
-        let mut fonts = Self::default();
-
-        for (filename, payload) in BUNDLED_FONT_FILES {
-            let Some(bytes) = payload else {
-                tracing::debug!(
-                    font = filename,
-                    "bundled OFL font not present at build time; using fallback"
-                );
-                continue;
-            };
-            if filename.starts_with("Figtree") {
-                fonts.figtree_loaded = true;
-            } else if filename.starts_with("GeistMono") {
-                fonts.geist_mono_loaded = true;
-            }
-            fonts.payloads.push(Cow::Borrowed(bytes));
+        Self {
+            payloads: BUNDLED_FONT_FILES.into_iter().map(Cow::Borrowed).collect(),
         }
-
-        fonts
     }
 }
 
-/// Resolved UI and monospace font family names with safe fallbacks.
+/// Font families used by the Client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontFamilies {
-    /// UI font family (`Figtree` when bundled, otherwise `.SystemUIFont`).
+    /// UI font family.
     pub ui: SharedString,
-    /// Monospace font family (`Geist Mono` when bundled, otherwise `.SystemUIFont`).
+    /// Monospace font family.
     pub mono: SharedString,
 }
 
-impl FontFamilies {
-    fn fallback() -> Self {
-        Self {
-            ui: SharedString::from(".SystemUIFont"),
-            mono: SharedString::from(SYSTEM_MONO_FONT),
-        }
-    }
-}
-
-fn resolve_font_families(figtree_loaded: bool, geist_mono_loaded: bool) -> FontFamilies {
-    let fallback = FontFamilies::fallback();
-    FontFamilies {
-        ui: if figtree_loaded {
-            SharedString::from(crate::theme::layout::FONT_UI)
-        } else {
-            fallback.ui
-        },
-        mono: if geist_mono_loaded {
-            SharedString::from(crate::theme::layout::FONT_MONO)
-        } else {
-            fallback.mono
-        },
-    }
-}
-
-/// Registers already-loaded bundled font payloads with the GPUI text system.
-///
-/// Returns the resolved family names. Missing or invalid payloads fall back cleanly to
-/// `.SystemUIFont` instead of panicking.
-pub fn register_bundled_fonts(text_system: &TextSystem, fonts: BundledFonts) -> FontFamilies {
-    let families = resolve_font_families(fonts.figtree_loaded, fonts.geist_mono_loaded);
-
-    if !fonts.payloads.is_empty()
-        && let Err(err) = text_system.add_fonts(fonts.payloads)
-    {
-        tracing::warn!(error = %err, "failed to register bundled fonts with GPUI text system");
-        return FontFamilies::fallback();
-    }
-
-    families
+/// Register the embedded faces before opening the Client window.
+pub fn register_bundled_fonts(
+    text_system: &TextSystem,
+    fonts: BundledFonts,
+) -> GpuiResult<FontFamilies> {
+    text_system.add_fonts(fonts.payloads)?;
+    Ok(FontFamilies {
+        ui: crate::theme::layout::FONT_UI.into(),
+        mono: crate::theme::layout::FONT_MONO.into(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{BundledFonts, IconName, ZainoAssets};
     use gpui::AssetSource;
 
-    use super::{
-        BUNDLED_FONT_FILES, BundledFonts, EXPECTED_FONT_FILES, FontFamilies, IconName,
-        SYSTEM_MONO_FONT, ZainoAssets, resolve_font_families,
-    };
+    #[test]
+    fn every_bundled_icon_is_loadable_by_path() {
+        for (path, _) in super::BUNDLED_ICONS {
+            assert!(
+                ZainoAssets.load(path).expect("asset load").is_some(),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn all_design_spec_svg_icons_are_embedded_and_valid() {
@@ -198,40 +189,36 @@ mod tests {
                 .expect("icon bytes present");
             let svg = std::str::from_utf8(&loaded).expect("utf8 svg");
             assert!(svg.contains("viewBox=\"0 0 16 16\""));
-            assert!(svg.contains("stroke-width=\"1.5\""));
+            let stroke = if icon == IconName::FileDiff {
+                "1.4"
+            } else {
+                "1.5"
+            };
+            assert!(svg.contains(&format!("stroke-width=\"{stroke}\"")));
         }
-        assert_eq!(assets.list("icons").expect("list").len(), 10);
-        assert_eq!(EXPECTED_FONT_FILES.len(), 5);
+        assert_eq!(assets.list("icons").expect("list").len(), 19);
     }
 
     #[test]
-    fn generated_font_table_matches_the_expected_file_list() {
-        assert_eq!(BUNDLED_FONT_FILES.len(), EXPECTED_FONT_FILES.len());
-        for (filename, _) in BUNDLED_FONT_FILES {
-            assert!(EXPECTED_FONT_FILES.contains(&filename));
-        }
-    }
-
-    #[test]
-    fn missing_fonts_fall_back_to_system_ui_and_mono_families() {
-        let families = resolve_font_families(false, false);
-        assert_eq!(families, FontFamilies::fallback());
-        assert_eq!(families.ui.as_ref(), ".SystemUIFont");
-        assert_eq!(families.mono.as_ref(), SYSTEM_MONO_FONT);
-
-        // The repository does not ship OFL binaries yet; embedding must still be safe.
+    fn static_faces_load_at_design_weights() {
         let fonts = BundledFonts::embedded();
-        let embedded = BUNDLED_FONT_FILES
-            .iter()
-            .filter(|(_, payload)| payload.is_some())
-            .count();
-        assert_eq!(fonts.payloads.len(), embedded);
-    }
-
-    #[test]
-    fn present_fonts_resolve_the_bundled_family_names() {
-        let families = resolve_font_families(true, true);
-        assert_eq!(families.ui.as_ref(), crate::theme::layout::FONT_UI);
-        assert_eq!(families.mono.as_ref(), crate::theme::layout::FONT_MONO);
+        assert_eq!(fonts.payloads.len(), 5);
+        for (bytes, (family, weight)) in fonts.payloads.iter().zip([
+            ("Figtree", 400),
+            ("Figtree", 500),
+            ("Figtree", 600),
+            ("Geist Mono", 400),
+            ("Geist Mono", 500),
+        ]) {
+            let face = ttf_parser::Face::parse(bytes, 0).expect("valid static font");
+            assert!(!face.is_variable());
+            assert_eq!(face.weight().to_number(), weight);
+            assert!(
+                face.names()
+                    .into_iter()
+                    .any(|name| matches!(name.name_id, 1 | 16)
+                        && name.to_string().as_deref() == Some(family))
+            );
+        }
     }
 }

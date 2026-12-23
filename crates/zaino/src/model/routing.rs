@@ -34,6 +34,10 @@ impl Default for NavRoute {
 /// Ordered page and footer items in the sidebar (`DESIGN.md` §15.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarItem {
+    /// New session navigation row.
+    NewSession,
+    /// Search navigation row that opens the command palette.
+    Search,
     /// Lineups navigation row.
     Lineups,
     /// Primary Agent config navigation row.
@@ -48,7 +52,9 @@ pub enum SidebarItem {
 
 impl SidebarItem {
     /// Fixed keyboard navigation order from top to bottom.
-    pub const ORDER: [Self; 5] = [
+    pub const ORDER: [Self; 7] = [
+        Self::NewSession,
+        Self::Search,
         Self::AgentConfig,
         Self::SkillPackages,
         Self::Lineups,
@@ -60,11 +66,13 @@ impl SidebarItem {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
+            Self::NewSession => Self::Search,
+            Self::Search => Self::AgentConfig,
             Self::AgentConfig => Self::SkillPackages,
             Self::SkillPackages => Self::Lineups,
             Self::Lineups => Self::SyncRow,
             Self::SyncRow => Self::Settings,
-            Self::Settings => Self::AgentConfig,
+            Self::Settings => Self::NewSession,
         }
     }
 
@@ -72,7 +80,9 @@ impl SidebarItem {
     #[must_use]
     pub const fn prev(self) -> Self {
         match self {
-            Self::AgentConfig => Self::Settings,
+            Self::NewSession => Self::Settings,
+            Self::Search => Self::NewSession,
+            Self::AgentConfig => Self::Search,
             Self::SkillPackages => Self::AgentConfig,
             Self::SyncRow => Self::Lineups,
             Self::Lineups => Self::SkillPackages,
@@ -164,7 +174,7 @@ impl ShellState {
             SidebarItem::Settings => {
                 self.route = NavRoute::Settings;
             }
-            SidebarItem::SyncRow => {}
+            SidebarItem::NewSession | SidebarItem::Search | SidebarItem::SyncRow => {}
         }
     }
 
@@ -205,13 +215,16 @@ mod tests {
 
     #[test]
     fn sidebar_keyboard_order_wraps_cleanly_in_both_directions() {
+        assert_eq!(SidebarItem::NewSession.next(), SidebarItem::Search);
+        assert_eq!(SidebarItem::Search.next(), SidebarItem::AgentConfig);
         assert_eq!(SidebarItem::AgentConfig.next(), SidebarItem::SkillPackages);
         assert_eq!(SidebarItem::SkillPackages.next(), SidebarItem::Lineups);
         assert_eq!(SidebarItem::Lineups.next(), SidebarItem::SyncRow);
         assert_eq!(SidebarItem::SyncRow.next(), SidebarItem::Settings);
-        assert_eq!(SidebarItem::Settings.next(), SidebarItem::AgentConfig);
+        assert_eq!(SidebarItem::Settings.next(), SidebarItem::NewSession);
 
-        assert_eq!(SidebarItem::AgentConfig.prev(), SidebarItem::Settings);
+        assert_eq!(SidebarItem::NewSession.prev(), SidebarItem::Settings);
+        assert_eq!(SidebarItem::AgentConfig.prev(), SidebarItem::Search);
         assert_eq!(SidebarItem::Settings.prev(), SidebarItem::SyncRow);
     }
 
@@ -228,6 +241,11 @@ mod tests {
         assert_eq!(state.route, NavRoute::AgentConfig(AgentConfigMode::Files));
 
         state.activate_sidebar_item(SidebarItem::SyncRow);
+        assert_eq!(state.route, NavRoute::AgentConfig(AgentConfigMode::Files));
+
+        state.activate_sidebar_item(SidebarItem::NewSession);
+        assert_eq!(state.route, NavRoute::AgentConfig(AgentConfigMode::Files));
+        state.activate_sidebar_item(SidebarItem::Search);
         assert_eq!(state.route, NavRoute::AgentConfig(AgentConfigMode::Files));
     }
 

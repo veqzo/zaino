@@ -168,6 +168,10 @@ pub mod colors {
     pub const WARNING: ColorToken = ColorToken::opaque(0xf5_e5_3b);
     /// Danger / errors / removals (`#ff8a8f`).
     pub const DANGER: ColorToken = ColorToken::opaque(0xff_8a_8f);
+    /// Hover fill of the window close button (the Windows caption color).
+    pub const WINDOW_CLOSE_HOVER: ColorToken = ColorToken::opaque(0xe8_11_23);
+    /// Icon on the hovered window close button.
+    pub const WINDOW_CLOSE_ICON: ColorToken = ColorToken::opaque(0xff_ff_ff);
     /// Danger hold fill (`#d9434b`).
     pub const DANGER_HOLD: ColorToken = ColorToken::opaque(0xd9_43_4b);
     /// Session diff addition background.
@@ -274,6 +278,17 @@ pub mod layout {
     pub const BUTTON_RADIUS: f32 = 9.0;
     /// Keyboard focus ring width (`DESIGN.md` §6.5).
     pub const FOCUS_RING_WIDTH: f32 = 2.0;
+
+    /// Height of the strip that holds the window buttons (`DESIGN.md` §3).
+    pub const TITLE_BAR_HEIGHT: f32 = 32.0;
+    /// Width of one window button.
+    pub const WINDOW_BUTTON_WIDTH: f32 = 46.0;
+    /// Height above the sidebar content that the macOS traffic lights need.
+    pub const TRAFFIC_LIGHT_INSET: f32 = 28.0;
+    /// Thickness of a Linux resize edge.
+    pub const RESIZE_EDGE: f32 = 4.0;
+    /// Side of a Linux resize corner.
+    pub const RESIZE_CORNER: f32 = 10.0;
 
     /// Primary UI font family name (`DESIGN.md` §2).
     pub const FONT_UI: &str = "Figtree";

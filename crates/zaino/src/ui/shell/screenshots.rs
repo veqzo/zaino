@@ -1,6 +1,7 @@
 #[path = "../../../tests/fixtures/screenshot_demo.rs"]
 mod demo;
 use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell};
+use crate::ui::title_bar::TitleBarOs;
 use crate::{
     assets::{BundledFonts, ZainoAssets, register_bundled_fonts},
     daemon_client::{DaemonClient, MockDaemonClient},
@@ -63,6 +64,8 @@ fn capture_client_views() -> anyhow::Result<()> {
         },
     );
     app.allow_parking();
+    // The headless window has system decorations. Draw the buttons as on Windows.
+    app.update(|cx| cx.set_global(TitleBarOs::Windows));
     let fonts = register_bundled_fonts(app.text_system(), BundledFonts::embedded())?;
     let remote_client = Arc::new(MockDaemonClient::new());
     let remote_workspace = runtime.block_on(remote_client.workspace_add(
@@ -513,6 +516,21 @@ fn capture_client_views() -> anyhow::Result<()> {
                 path: demo::FILE.into(),
             })
         });
+    })?;
+    shot("257-title-bar-close-hover", &|_, w, cx| {
+        w.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: gpui::point(px(1257.), px(16.)),
+                ..Default::default()
+            }),
+            cx,
+        );
+    })?;
+    shot("257-title-bar-macos", &|_, _, cx| {
+        cx.set_global(TitleBarOs::Macos);
+    })?;
+    shot("257-title-bar-windows", &|_, _, cx| {
+        cx.set_global(TitleBarOs::Windows);
     })?;
     shot("sidebar-remote", &|s, _, cx| {
         if let Some(peer) = s.remotes.first().cloned() {

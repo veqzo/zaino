@@ -50,7 +50,7 @@ fn main() -> anyhow::Result<()> {
                     px(layout::WINDOW_MIN_WIDTH),
                     px(layout::WINDOW_MIN_HEIGHT),
                 )),
-                ..WindowOptions::default()
+                ..zaino::ui::title_bar::window_options()
             };
 
             cx.spawn(async move |cx| {

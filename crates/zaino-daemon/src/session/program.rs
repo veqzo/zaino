@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 /// Resolves `program` against the effective `PATH` and `PATHEXT` values.
 ///
 /// A value in `env` overrides the process environment. On Windows a missing
-/// `PATHEXT` falls back to the standard command-script extensions.
+/// `PATHEXT` falls back to the standard command-script extensions. On Unix the
+/// exact name is tried before any `PATHEXT` entries.
 pub(crate) fn resolve_program_in_env(
     program: &Path,
     env: &BTreeMap<String, String>,
@@ -18,12 +19,10 @@ pub(crate) fn resolve_program_in_env(
         .into_iter()
         .flatten()
         .collect();
-    resolve_program(
-        program,
-        &path_entries,
-        &path_extensions(env),
-        is_executable_file,
-    )
+    let mut pathext = path_extensions(env);
+    #[cfg(not(windows))]
+    pathext.insert(0, OsString::new());
+    resolve_program(program, &path_entries, &pathext, is_executable_file)
 }
 
 fn env_value(env: &BTreeMap<String, String>, key: &str) -> Option<OsString> {
@@ -66,7 +65,8 @@ fn is_executable_file(path: &Path) -> bool {
 ///
 /// A program that contains a path component is not searched on `PATH`. A name
 /// without an extension tries each `pathext` entry in order, like Windows
-/// command lookup. On Unix `pathext` is empty, so only the exact name is tried.
+/// command lookup. An empty `pathext` entry tries the exact name, so callers
+/// can put the exact name first.
 pub(crate) fn resolve_program(
     program: &Path,
     path_entries: &[PathBuf],
@@ -79,6 +79,7 @@ pub(crate) fn resolve_program(
         let mut names = Vec::new();
         for extension in pathext {
             if extension.is_empty() {
+                names.push(program.to_path_buf());
                 continue;
             }
             let mut name = program.as_os_str().to_os_string();
@@ -198,5 +199,24 @@ mod tests {
     fn empty_pathext_searches_the_exact_name() {
         let found = resolve_with("tool", &["/usr/bin"], "", &["/usr/bin/tool"]);
         assert_eq!(found, Some(PathBuf::from("/usr/bin/tool")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_exact_program_is_found_before_pathext() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let tool = dir.path().join("tool");
+        std::fs::write(&tool, b"")?;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))?;
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("PATH".to_owned(), dir.path().display().to_string());
+        env.insert("PATHEXT".to_owned(), ".exe;.cmd".to_owned());
+
+        let resolved = resolve_program_in_env(Path::new("tool"), &env);
+
+        assert_eq!(resolved, Some(tool));
+        Ok(())
     }
 }

@@ -4885,3 +4885,99 @@ async fn leaving_workspace_stops_diff_requests(app: &mut TestAppContext) {
         before + 1
     );
 }
+
+#[gpui::test]
+async fn text_fields_copy_cut_and_ignore_empty_selection(app: &mut TestAppContext) {
+    let mut fixture = new_session_fixture(app).await.unwrap();
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let cut = if cfg!(target_os = "macos") {
+        "cmd-x"
+    } else {
+        "ctrl-x"
+    };
+    let clipboard =
+        |view: &VisualTestContext| view.read_from_clipboard().and_then(|item| item.text());
+    let set_clipboard = |view: &VisualTestContext, text: &str| {
+        view.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+    };
+
+    fixture.click(model_selector(PRIMARY, "large"));
+    fixture.click("model-override");
+    fixture.view.simulate_input("oldmodel");
+    fixture.wait(model_selector(PRIMARY, "oldmodel"));
+    fixture.view.simulate_keystrokes(select_all);
+    fixture.view.simulate_keystrokes(copy);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("oldmodel"));
+    fixture.view.simulate_keystrokes("right");
+    set_clipboard(fixture.view, "keep");
+    fixture.view.simulate_keystrokes(copy);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("keep"));
+    fixture.view.simulate_keystrokes(select_all);
+    fixture.view.simulate_keystrokes(cut);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("oldmodel"));
+    fixture.view.simulate_input("x");
+    fixture.wait(model_selector(PRIMARY, "x"));
+
+    fixture.click("new-prompt");
+    fixture.view.simulate_input("draft");
+    fixture.view.simulate_keystrokes(select_all);
+    fixture.view.simulate_keystrokes(copy);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("draft"));
+    fixture.view.simulate_keystrokes("right");
+    set_clipboard(fixture.view, "keep");
+    fixture.view.simulate_keystrokes(copy);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("keep"));
+    fixture.view.simulate_keystrokes(select_all);
+    fixture.view.simulate_keystrokes(cut);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("draft"));
+    fixture.view.simulate_input("next");
+    fixture.view.simulate_keystrokes(select_all);
+    fixture.view.simulate_keystrokes(copy);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("next"));
+}
+
+#[gpui::test]
+async fn session_composer_copies_and_cuts_selected_message_text(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let cut = if cfg!(target_os = "macos") {
+        "cmd-x"
+    } else {
+        "ctrl-x"
+    };
+    let clipboard =
+        |view: &VisualTestContext| view.read_from_clipboard().and_then(|item| item.text());
+
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.click("session-composer");
+    fixture.view.simulate_input("message");
+    fixture.view.simulate_keystrokes(select_all);
+    fixture.view.simulate_keystrokes(copy);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("message"));
+    fixture.view.simulate_keystrokes(select_all);
+    fixture.view.simulate_keystrokes(cut);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("message"));
+    fixture.view.simulate_input("after");
+    fixture.view.simulate_keystrokes(select_all);
+    fixture.view.simulate_keystrokes(copy);
+    assert_eq!(clipboard(fixture.view).as_deref(), Some("after"));
+}

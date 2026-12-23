@@ -880,6 +880,8 @@ mod tests {
 
     fn entry(id: &str) -> PendingApproval {
         PendingApproval {
+            kind: zaino_protocol::ApprovalKind::Hook,
+            redacted: Some(false),
             id: id.to_owned(),
             harness: "fixture".to_owned(),
             store_path: format!("hooks/{id}.toml"),

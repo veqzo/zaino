@@ -630,3 +630,23 @@ pub(crate) fn json_entries(
         .flatten()
         .map(|(key, value)| (key.as_str(), value))
 }
+
+/// Make repeated spaces visible in single-line approval displays.
+pub fn visible_approval_spaces(escaped: &str) -> String {
+    let mut out = String::new();
+    let mut chars = escaped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == ' ' && chars.peek() == Some(&' ') {
+            let mut count = 1;
+            while chars.next_if_eq(&' ').is_some() {
+                count += 1;
+            }
+            out.push_str(r"\x20{");
+            out.push_str(&count.to_string());
+            out.push('}');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}

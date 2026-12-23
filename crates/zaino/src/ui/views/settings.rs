@@ -1723,6 +1723,8 @@ mod tests {
         page.update(view, |page, cx| {
             page.scripts = Some(vec![
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-ascii".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: ascii_path.to_owned(),
@@ -1731,6 +1733,8 @@ mod tests {
                     new: "cargo test".to_owned(),
                 },
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-cyrillic-user".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: cyrillic_user_path.to_owned(),
@@ -1739,6 +1743,8 @@ mod tests {
                     new: "cargo test".to_owned(),
                 },
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-cyrillic".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: cyrillic_path.to_owned(),
@@ -1782,6 +1788,8 @@ mod tests {
             page.scripts = Some(vec![
                 // Must trigger: names a relative path inside the checkout.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-path".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1791,6 +1799,8 @@ mod tests {
                 },
                 // Nearest command that must not trigger: bare tool + subcommand with no path separator.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-bare".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1829,6 +1839,8 @@ mod tests {
             page.scripts = Some(vec![
                 // Must trigger: an interpreter runs a checkout-relative script without a separator.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-bash".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1837,6 +1849,8 @@ mod tests {
                     new: "bash check.sh".to_owned(),
                 },
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-python".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1846,6 +1860,8 @@ mod tests {
                 },
                 // Nearest non-script subcommand: must not trigger.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-cargo".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1889,6 +1905,8 @@ mod tests {
             page.scripts = Some(vec![
                 // Must not trigger: Windows absolute path outside the checkout.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-drive".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1898,6 +1916,8 @@ mod tests {
                 },
                 // Must not trigger: home-relative path outside the checkout.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-home".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1907,6 +1927,8 @@ mod tests {
                 },
                 // Must not trigger: interpreter runs an absolute script outside the checkout.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-interpreter-outside".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1950,6 +1972,8 @@ mod tests {
             page.scripts = Some(vec![
                 // Must not trigger: inline code body is not a script path.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-bash-inline".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1959,6 +1983,8 @@ mod tests {
                 },
                 // Must not trigger: node eval body is not a script path.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-node-inline".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1968,6 +1994,8 @@ mod tests {
                 },
                 // Must not trigger: `-m` selects a module, and its trailing argument is not a script.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-python-module".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -1977,6 +2005,8 @@ mod tests {
                 },
                 // Must still trigger: an interpreter runs a checkout-relative script.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-bash-file".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -2014,6 +2044,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn incomplete_script_has_warning_and_no_approval(app: &mut TestAppContext) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let (page, view) = app.add_window_view(|_, cx| SettingsPage::new(rt.clone(), None, cx));
+        page.update(view, |page, cx| {
+            let legacy = serde_json::json!({
+                "id":"old", "harness":"workspace", "store_path":"zaino.toml",
+                "old":null, "new":"echo old"
+            });
+            let mut hidden = legacy.clone();
+            hidden["kind"] = serde_json::json!("workspace_script");
+            hidden["redacted"] = serde_json::json!(true);
+            hidden["new"] = serde_json::json!("echo [redacted]");
+            let mut visible = hidden.clone();
+            visible["redacted"] = serde_json::json!(false);
+            visible["new"] = serde_json::json!("echo ok");
+            page.scripts = Some(
+                serde_json::from_value(serde_json::json!([legacy, hidden, visible]))
+                    .expect("scripts"),
+            );
+            cx.notify();
+        });
+        view.run_until_parked();
+        assert!(view.debug_bounds("settings-script-incomplete-0").is_some());
+        assert!(view.debug_bounds("settings-script-incomplete-1").is_some());
+        assert!(view.debug_bounds("settings-script-approve-0").is_none());
+        assert!(view.debug_bounds("settings-script-approve-1").is_none());
+        assert!(view.debug_bounds("settings-script-approve-2").is_some());
+    }
+
+    #[gpui::test]
     fn render_scripts_escapes_pending_command_bidi_and_keeps_ascii(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
@@ -2027,6 +2092,8 @@ mod tests {
             page.scripts = Some(vec![
                 // Must catch: synthetic bidi-override (U+202E) in pending command.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-bidi".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),
@@ -2036,6 +2103,8 @@ mod tests {
                 },
                 // Nearest safe value: plain ASCII command must stay unchanged.
                 zaino_protocol::PendingApproval {
+                    kind: zaino_protocol::ApprovalKind::WorkspaceScript,
+                    redacted: Some(false),
                     id: "script-ascii".to_owned(),
                     harness: "workspace".to_owned(),
                     store_path: "/tmp/repo".to_owned(),

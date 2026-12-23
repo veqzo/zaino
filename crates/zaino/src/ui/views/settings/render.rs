@@ -275,7 +275,23 @@ impl SettingsPage {
                             .child(warning),
                     );
                 }
-                view = view.child(button("Approve script", index, vec![script.id.clone()]));
+                if !script.has_complete_preview()
+                    || script.kind != zaino_protocol::ApprovalKind::WorkspaceScript
+                {
+                    view = view.child(
+                        div()
+                            .debug_selector(move || format!("settings-script-incomplete-{index}"))
+                            .text_color(colors::WARNING.to_hsla())
+                            .child(
+                                "The command is redacted or incomplete. Approval is unavailable.",
+                            ),
+                    );
+                } else {
+                    view = view.child(
+                        button("Approve script", index, vec![script.id.clone()])
+                            .debug_selector(move || format!("settings-script-approve-{index}")),
+                    );
+                }
             }
         }
         view

@@ -725,15 +725,17 @@ impl NormalizedEntry<'_> {
                 let visible = Value::Object(
                     object(env)
                         .map(|(key, value)| {
-                            let shown = value.as_str().map_or_else(
-                                || json!("[redacted]"),
-                                |text| preview_value(key, text, secrets),
-                            );
+                            let shown =
+                                if value.as_str().is_some_and(zaino_config::is_only_var_refs) {
+                                    value.clone()
+                                } else {
+                                    hidden = true;
+                                    json!("[redacted]")
+                                };
                             (key.to_owned(), shown)
                         })
                         .collect(),
                 );
-                hidden |= &visible != env;
                 fields.insert("env", visible);
             }
         }

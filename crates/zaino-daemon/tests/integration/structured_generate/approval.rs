@@ -9,13 +9,20 @@ use zaino_daemon::ENV_MACHINE;
 use super::{daemon_cmd, stderr_text, write_file};
 
 #[test]
-fn mcp_environment_preview_shows_templates_and_marks_only_hidden_values() -> anyhow::Result<()> {
+fn mcp_environment_preview_allows_only_references() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
-    for (token, hidden) in [("${FIXTURE_TOKEN}", false), ("synthetic-literal-123", true)] {
+    for (value, hidden) in [
+        ("${FIXTURE_TOKEN}", false),
+        ("${FIXTURE_TOKEN}${FIXTURE_TOKEN}", false),
+        ("production", true),
+        ("prefix${FIXTURE_TOKEN}", true),
+        ("[redacted]", true),
+    ] {
         write_file(
             &tmp.path().join(".zaino"),
             "mcp/fixture.toml",
-            format!("harnesses = ['claude']\ncommand = 'fixture'\n[env]\nNODE_ENV = 'production'\nAPI_TOKEN = '{token}'\n").as_bytes(),
+            format!("harnesses = ['claude']\ncommand = 'fixture'\n[env]\nNODE_ENV = '{value}'\n")
+                .as_bytes(),
         )?;
         let output = daemon_cmd(&tmp)
             .env(ENV_MACHINE, "office")
@@ -26,18 +33,20 @@ fn mcp_environment_preview_shows_templates_and_marks_only_hidden_values() -> any
         assert!(output.status.success(), "{preview}");
         let record = fs::read_to_string(tmp.path().join("data/command-approvals.json"))?;
         for text in [&record, &preview] {
-            assert!(!text.contains("synthetic-literal-123"));
+            assert!(!text.contains("production"));
             assert!(!text.contains("synthetic-resolved-456"));
-            assert!(text.contains("production"));
+            assert!(!text.contains("prefix"));
         }
-        let entry = &serde_json::from_str::<Value>(&record)?["pending"][0];
-        let shown: Value = serde_json::from_str(entry["new"].as_str().unwrap_or_default())?;
-        assert_eq!(shown["env"]["NODE_ENV"], "production");
+        let mut record: Value = serde_json::from_str(&record)?;
+        let entry: zaino_protocol::PendingApproval =
+            serde_json::from_value(record["pending"][0].take())?;
+        let shown: Value = serde_json::from_str(&entry.new)?;
         assert_eq!(
-            shown["env"]["API_TOKEN"],
-            if hidden { "[redacted]" } else { token }
+            shown["env"]["NODE_ENV"],
+            if hidden { "[redacted]" } else { value }
         );
-        assert_eq!(entry["redacted"], hidden);
+        assert_eq!(entry.redacted, Some(hidden));
+        assert_eq!(entry.has_complete_preview(), !hidden);
     }
     Ok(())
 }

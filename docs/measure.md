@@ -47,3 +47,18 @@ Daemon size was 21,411,728 bytes.
 CPU resolution was 10 ms. Client runtime, first window, minimized,
 focused composer and Lineups were not measured. Windows and macOS
 were not measured.
+
+## Small release profile
+
+Same headless host, no concurrent cargo or rustc during sampling.
+Load averages were 2.80 / 2.99 / 3.38. The Client measured 13,430,360
+bytes and the Daemon measured 9,016,952 bytes. Only size limits changed.
+
+| Daemon | CPU ms | RSS MiB | Voluntary switches | First reply ms |
+|---|---:|---:|---:|---:|
+| Idle | 0 | 9 | 0 | 16 |
+| Open turn | 0 | 10 | 38 | — |
+| 300 archives | 0 | 208 | 0 | 507 |
+
+The open turn exceeded the baseline of 33 switches. The command exited
+with status 1. One sample does not establish a cause.

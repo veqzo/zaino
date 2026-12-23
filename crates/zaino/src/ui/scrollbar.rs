@@ -16,9 +16,9 @@ const MIN_LENGTH: f32 = 24.;
 pub(crate) enum ScrollSource {
     Handle(ScrollHandle),
     List(ListState),
-    /// Vertical position in `handle`; the view shifts its lines sideways by `x` itself.
+    /// Vertical position in `list`; the view shifts its lines sideways by `x` itself.
     Shifted {
-        handle: ScrollHandle,
+        list: ListState,
         content_width: Pixels,
         x: Pixels,
     },
@@ -35,18 +35,18 @@ impl ScrollSource {
                 list.scroll_px_offset_for_scrollbar(),
             ),
             Self::Shifted {
-                handle,
+                list,
                 content_width,
                 x,
             } => {
-                let view = handle.bounds();
+                let view = list.viewport_bounds();
                 (
                     view,
                     point(
                         (*content_width - view.size.width).max(Pixels::ZERO),
-                        handle.max_offset().y,
+                        list.max_offset_for_scrollbar().y,
                     ),
-                    point(-*x, handle.offset().y),
+                    point(-*x, list.scroll_px_offset_for_scrollbar().y),
                 )
             }
         }

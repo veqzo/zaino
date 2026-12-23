@@ -178,6 +178,24 @@ pub mod colors {
     pub const DIFF_ADDED: ColorToken = ColorToken::alpha(0x5f_e0_a8_14);
     /// Session diff removal background.
     pub const DIFF_REMOVED: ColorToken = ColorToken::alpha(0xff_8a_8f_14);
+    /// Unified diff context code text (`#c9c9d0`).
+    pub const DIFF_CONTEXT_TEXT: ColorToken = ColorToken::opaque(0xc9_c9_d0);
+    /// Unified diff added row background (`#16211d`).
+    pub const DIFF_ADDED_ROW: ColorToken = ColorToken::opaque(0x16_21_1d);
+    /// Unified diff added code text (`#d3f5e5`).
+    pub const DIFF_ADDED_TEXT: ColorToken = ColorToken::opaque(0xd3_f5_e5);
+    /// Unified diff removed row background (`#23191a`).
+    pub const DIFF_REMOVED_ROW: ColorToken = ColorToken::opaque(0x23_19_1a);
+    /// Unified diff removed code text (`#ffd5d7`).
+    pub const DIFF_REMOVED_TEXT: ColorToken = ColorToken::opaque(0xff_d5_d7);
+    /// Modified diff badge background (`#201d33`).
+    pub const DIFF_BADGE_MODIFIED_BG: ColorToken = ColorToken::opaque(0x20_1d_33);
+    /// New file diff badge background (`#12261d`).
+    pub const DIFF_BADGE_ADDED_BG: ColorToken = ColorToken::opaque(0x12_26_1d);
+    /// Deleted file diff badge background (`#2a1719`).
+    pub const DIFF_BADGE_DELETED_BG: ColorToken = ColorToken::opaque(0x2a_17_19);
+    /// Binary file diff badge background (`#1d1d20`).
+    pub const DIFF_BADGE_BINARY_BG: ColorToken = ColorToken::opaque(0x1d_1d_20);
     /// Info / waiting for reply (`#6fb0ff`).
     pub const INFO: ColorToken = ColorToken::opaque(0x6f_b0_ff);
     /// Idle status dot (`#6d6d74`).
@@ -392,6 +410,15 @@ mod tests {
         assert_eq!(colors::WARNING.hex, 0xf5_e5_3b);
         assert_eq!(colors::DANGER.hex, 0xff_8a_8f);
         assert_eq!(colors::INFO.hex, 0x6f_b0_ff);
+        assert_eq!(colors::DIFF_CONTEXT_TEXT.hex, 0xc9_c9_d0);
+        assert_eq!(colors::DIFF_ADDED_ROW.hex, 0x16_21_1d);
+        assert_eq!(colors::DIFF_ADDED_TEXT.hex, 0xd3_f5_e5);
+        assert_eq!(colors::DIFF_REMOVED_ROW.hex, 0x23_19_1a);
+        assert_eq!(colors::DIFF_REMOVED_TEXT.hex, 0xff_d5_d7);
+        assert_eq!(colors::DIFF_BADGE_MODIFIED_BG.hex, 0x20_1d_33);
+        assert_eq!(colors::DIFF_BADGE_ADDED_BG.hex, 0x12_26_1d);
+        assert_eq!(colors::DIFF_BADGE_DELETED_BG.hex, 0x2a_17_19);
+        assert_eq!(colors::DIFF_BADGE_BINARY_BG.hex, 0x1d_1d_20);
         assert_eq!(colors::PIXEL_BAR_TRACK.hex, 0x2b_27_40);
         assert_eq!(colors::MARKDOWN_TEXT.hex, 0xc9_c9_d0);
         assert_eq!(colors::INLINE_CODE_BG.hex, 0x24_24_28);

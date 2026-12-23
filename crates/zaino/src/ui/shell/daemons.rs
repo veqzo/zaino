@@ -322,6 +322,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn remote_switch_reverses_during_slide(app: &mut TestAppContext) {
         let (rt, root, view) = settings_window(app).await;
         view.simulate_resize(gpui::size(px(1200.), px(3000.)));
@@ -371,6 +372,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn github_switch_tracks_remote_settings_and_connection(app: &mut TestAppContext) {
         let (rt, root, view) = settings_window(app).await;
         assert!(view.debug_bounds("settings-github-tickets-0").is_some());
@@ -417,6 +419,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn daemon_scope_settings_selects_remote_store(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()

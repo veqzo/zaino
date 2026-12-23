@@ -604,6 +604,7 @@ mod tests {
         });
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn open_skill_packages(
         app: &mut TestAppContext,
     ) -> (
@@ -693,6 +694,7 @@ mod tests {
         (runtime, client, shell, view)
     }
 
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn wait_for_bounds(
         runtime: &Arc<tokio::runtime::Runtime>,
         view: &mut gpui::VisualTestContext,
@@ -769,6 +771,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn package_card_conflict_actions_and_empty_state(app: &mut TestAppContext) {
         let (runtime, _client, shell, view) = open_skill_packages(app).await;
         shell.update(view, |shell, cx| {
@@ -807,6 +810,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn add_package_dialog_honors_reduce_motion_and_keyboard(app: &mut TestAppContext) {
         let (runtime, client, shell, view) = open_skill_packages(app).await;
         view.run_until_parked();

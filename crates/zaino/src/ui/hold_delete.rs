@@ -585,6 +585,7 @@ mod tests {
                 .read_with(self.view, |dialog, _| dialog.state.progress())
         }
 
+        #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
         fn wait(&mut self, selector: &'static str) -> Bounds<Pixels> {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -623,6 +624,7 @@ mod tests {
             count
         }
 
+        #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
         fn settle_frames(&mut self) {
             let deadline = Instant::now() + Duration::from_secs(1);
             loop {

@@ -154,7 +154,12 @@ impl EffectiveConfigView {
             role_open: false,
             editor: editor::Editor::default(),
             count_up: TokenCountUp::new(reduce_motion),
-            harness_highlight: SlidingHighlight::new(&HARNESS_WIDTHS, 0, reduce_motion),
+            harness_highlight: SlidingHighlight::new_at(
+                &HARNESS_WIDTHS,
+                0,
+                reduce_motion,
+                cx.background_executor().now(),
+            ),
             category_bar: StackedBar::new(reduce_motion),
         }
     }

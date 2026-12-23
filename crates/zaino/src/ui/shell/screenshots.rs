@@ -24,6 +24,7 @@ type Setup<'a> = dyn Fn(&mut ZainoShell, &mut gpui::Window, &mut gpui::Context<Z
 
 #[test]
 #[ignore = "#249 requires a headless renderer, run scripts/screenshots.sh"]
+#[expect(clippy::disallowed_methods, reason = "Live screenshot capture timeout")]
 fn capture_client_views() -> anyhow::Result<()> {
     // A direct --ignored run must never load or save the developer's tab layout.
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");
@@ -255,7 +256,10 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     shot("sync-conflict", &|s, _, cx| {
         s.ticket_details.close();
-        s.sync.finish_sync(runtime.block_on(sync_client.sync_run()));
+        s.sync.finish_sync(
+            cx.background_executor().now(),
+            runtime.block_on(sync_client.sync_run()),
+        );
         s.sync.clear_toast();
         s.refresh_sync_state(cx);
     })?;

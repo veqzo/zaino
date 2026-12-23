@@ -604,6 +604,7 @@ impl Index {
         Ok(())
     }
 
+    #[expect(clippy::disallowed_methods, reason = "File index timing")]
     fn rebuild(
         &mut self,
         programs: &ProgramTable,
@@ -1000,6 +1001,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "File index timing")]
     fn nested_tracked_target_dir_is_watched_while_root_target_is_skipped() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dunce::canonicalize(dir.path())?;
@@ -1153,6 +1155,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "File index timing")]
     fn index_degraded_rebuilds_only_after_ttl() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dunce::canonicalize(dir.path())?;

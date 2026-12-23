@@ -47,6 +47,7 @@ async fn start<'a>(
     .1
 }
 
+#[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
 fn wait_for(
     view: &mut VisualTestContext,
     rt: &Runtime,

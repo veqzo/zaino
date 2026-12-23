@@ -37,6 +37,7 @@ fn record_path(paths: &DaemonPaths) -> std::path::PathBuf {
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
+#[expect(clippy::disallowed_methods, reason = "File lock timeout")]
 fn lock_record(paths: &DaemonPaths) -> Result<File, GenerateError> {
     let path = paths.data_dir().join("command-approvals.lock");
     let file = open_lock_file(&path).map_err(|source| GenerateError::ApprovalIo {

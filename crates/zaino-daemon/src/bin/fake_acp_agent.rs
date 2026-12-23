@@ -115,6 +115,7 @@ fn config_options(current: &str) -> Value {
     }])
 }
 
+#[expect(clippy::disallowed_methods, reason = "Fake agent process timing")]
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     record_launch()?;
     if std::env::args_os()
@@ -596,6 +597,7 @@ fn fake_account_command(
     Ok(ExitCode::SUCCESS)
 }
 
+#[expect(clippy::disallowed_methods, reason = "Fake agent process timing")]
 fn wait_or_cancel(rx: &mpsc::Receiver<Option<Value>>, duration: Duration) -> bool {
     let deadline = Instant::now() + duration;
     loop {

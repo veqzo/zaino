@@ -377,6 +377,8 @@ pub(crate) fn text_field(
     )
 }
 
+pub(crate) const SESSION_COMPOSER_PLACEHOLDER: &str = "Ask the agent or reference @files…";
+
 pub(crate) fn composer_field(
     element: Stateful<Div>,
     value: &str,
@@ -416,6 +418,29 @@ pub(crate) fn composer_field_with_placeholder(
         element,
         value,
         placeholder,
+        focus,
+        window,
+        cx,
+        FieldBehavior {
+            change: Rc::new(change),
+            submit: Some(Rc::new(submit)),
+        },
+    )
+}
+
+pub(crate) fn session_composer_field(
+    element: Stateful<Div>,
+    value: &str,
+    focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+    change: impl Fn(&str, usize, &mut Window, &mut App) + 'static,
+    submit: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    render_field(
+        element,
+        value,
+        SESSION_COMPOSER_PLACEHOLDER,
         focus,
         window,
         cx,
@@ -814,6 +839,14 @@ mod tests {
             key: key.to_owned(),
             key_char: key_char.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn session_composer_placeholder_matches_design() {
+        assert_eq!(
+            super::SESSION_COMPOSER_PLACEHOLDER,
+            "Ask the agent or reference @files…"
+        );
     }
 
     #[test]

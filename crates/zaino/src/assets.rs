@@ -28,6 +28,8 @@ pub enum IconName {
     Reviewer,
     /// Git branch icon (`icons/branch.svg`).
     Branch,
+    /// Send arrow icon (`icons/send.svg`).
+    Send,
     /// Trash / delete icon (`icons/trash.svg`).
     Trash,
     /// New session navigation icon (`icons/new-session.svg`).
@@ -50,6 +52,7 @@ impl IconName {
             Self::Explorer => "icons/explorer.svg",
             Self::Reviewer => "icons/reviewer.svg",
             Self::Branch => "icons/branch.svg",
+            Self::Send => "icons/send.svg",
             Self::Trash => "icons/trash.svg",
             Self::NewSession => "icons/new-session.svg",
             Self::Search => "icons/search.svg",
@@ -57,8 +60,8 @@ impl IconName {
         }
     }
 
-    /// All icons defined in `DESIGN.md` §4 and the sidebar additions.
-    pub const ALL: [Self; 13] = [
+    /// All icons defined in `DESIGN.md` §4, the sidebar additions and Send.
+    pub const ALL: [Self; 14] = [
         Self::Harness(HarnessKind::DEFAULT),
         Self::Codex,
         Self::Gemini,
@@ -68,6 +71,7 @@ impl IconName {
         Self::Explorer,
         Self::Reviewer,
         Self::Branch,
+        Self::Send,
         Self::Trash,
         Self::NewSession,
         Self::Search,
@@ -157,7 +161,7 @@ mod tests {
             assert!(svg.contains("viewBox=\"0 0 16 16\""));
             assert!(svg.contains("stroke-width=\"1.5\""));
         }
-        assert_eq!(assets.list("icons").expect("list").len(), 13);
+        assert_eq!(assets.list("icons").expect("list").len(), 14);
     }
 
     #[test]

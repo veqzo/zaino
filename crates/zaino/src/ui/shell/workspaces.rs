@@ -23,6 +23,7 @@ use crate::model::workspaces::{Tab, TabLayout, WorkspaceSnapshot, Workspaces};
 use crate::motion::Tween;
 use crate::theme::{colors, layout, unit};
 use crate::ui::KeyboardControl as _;
+use crate::ui::components::{Button, button as shared_button};
 use crate::ui::sync_row::sync_tooltip;
 
 mod diff;
@@ -49,6 +50,7 @@ pub(super) struct WorkspaceShell {
     pub(super) watch: Option<gpui::Task<()>>,
     pub(super) save: Option<tokio::task::JoinHandle<()>>,
     selection_menu: Option<(String, SelectionControl)>,
+    selection_index: usize,
     pub(super) session_focus: BTreeMap<String, FocusHandle>,
     pub(super) sessions: session::Sessions,
 }
@@ -792,6 +794,7 @@ impl ZainoShell {
             return;
         };
         self.workspace_shell.selection_menu = None;
+        self.workspace_shell.selection_index = 0;
         cx.notify();
         let request = self.tokio_rt.spawn(async move {
             match control {
@@ -830,6 +833,7 @@ impl ZainoShell {
         session_id: &str,
         control: SelectionControl,
         selection: &SessionSelection,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let menu = (session_id.to_owned(), control);
@@ -841,64 +845,165 @@ impl ZainoShell {
             .find(|option| option.id == selection.current_id)
             .map_or(selection.current_id.as_str(), |option| option.name.as_str());
         let current_selector = format!("session-current-{label}-{}", selection.current_id);
-        div()
+        let trigger = shared_button(label, Button::Quiet, true, window, cx)
+            .debug_selector(move || format!("session-select-{label}"))
+            .h(unit(28.0))
+            .px(unit(11.0))
+            .rounded_full()
+            .gap(unit(4.0))
             .child(
                 div()
-                    .id(label)
-                    .debug_selector(move || format!("session-select-{label}"))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(layout::ROW_RADIUS))
-                    .bg(colors::BG_HOVER.to_hsla())
-                    .cursor_pointer()
-                    .keyboard_control()
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.workspace_shell.selection_menu = (!open).then(|| menu.clone());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .id("current-choice")
-                            .debug_selector(move || current_selector)
-                            .child(format!("{label} · {current}")),
-                    ),
+                    .id("current-choice")
+                    .debug_selector(move || current_selector)
+                    .child(format!("{current} ▾")),
             )
-            .children(open.then(|| {
-                div()
-                    .id(gpui::SharedString::from(format!(
-                        "session-selection-{label}"
-                    )))
-                    .max_h(px(180.0))
-                    .overflow_y_scroll()
-                    .children(selection.available.iter().map(|option| {
-                        let session_id = session_id.to_owned();
-                        let id = option.id.clone();
-                        let current = option.id == selection.current_id;
-                        let selector = format!("session-option-{label}-{id}");
-                        div()
-                            .id(gpui::SharedString::from(id.clone()))
-                            .debug_selector(move || selector)
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded(px(layout::ROW_RADIUS))
-                            .cursor_pointer()
-                            .keyboard_control()
-                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.switch_selection(session_id.clone(), control, id.clone(), cx);
-                            }))
-                            .child(if current {
-                                format!("✓ {}", option.name)
-                            } else {
-                                option.name.clone()
-                            })
-                    }))
-            }))
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                shell.workspace_shell.selection_menu = (!open).then(|| menu.clone());
+                shell.workspace_shell.selection_index = 0;
+                cx.notify();
+            }));
+        let option_ids: Vec<String> = selection
+            .available
+            .iter()
+            .map(|option| option.id.clone())
+            .collect();
+        let option_count = option_ids.len();
+        let highlighted = self
+            .workspace_shell
+            .selection_index
+            .min(option_count.saturating_sub(1));
+        let key_session_id = session_id.to_owned();
+        let mut anchor = div().relative().child(trigger).on_key_down(cx.listener(
+            move |shell, event: &KeyDownEvent, window, cx| {
+                if !open {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        shell.workspace_shell.selection_menu = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
+                    "down" if option_count > 0 => {
+                        shell.workspace_shell.selection_index = (highlighted + 1) % option_count;
+                        cx.notify();
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
+                    "up" if option_count > 0 => {
+                        shell.workspace_shell.selection_index =
+                            (highlighted + option_count - 1) % option_count;
+                        cx.notify();
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
+                    "enter" | "space" => {
+                        if let Some(id) = option_ids.get(highlighted).cloned() {
+                            shell.workspace_shell.selection_menu = None;
+                            shell.workspace_shell.selection_index = 0;
+                            shell.switch_selection(key_session_id.clone(), control, id, cx);
+                            if let Some(focus) =
+                                shell.workspace_shell.sessions.draft_focus(&key_session_id)
+                            {
+                                window.focus(&focus, cx);
+                            }
+                            cx.stop_propagation();
+                            window.prevent_default();
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        ));
+        if open {
+            let mut popover = div()
+                .id(gpui::SharedString::from(format!(
+                    "session-selection-{label}"
+                )))
+                .debug_selector(move || format!("session-selection-{label}"))
+                .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                    if shell.workspace_shell.selection_menu.take().is_some() {
+                        cx.notify();
+                    }
+                }))
+                .absolute()
+                .left(unit(0.0))
+                .bottom(unit(34.0))
+                .w(unit(220.0))
+                .p(unit(5.0))
+                .flex()
+                .flex_col()
+                .gap(unit(1.0));
+            for (index, option) in selection.available.iter().enumerate() {
+                let id = option.id.clone();
+                let name = option.name.clone();
+                let current = option.id == selection.current_id;
+                let selector = format!("session-option-{label}-{id}");
+                let session_id = session_id.to_owned();
+                popover = popover.child(
+                    div()
+                        .id(gpui::ElementId::named_usize(
+                            match control {
+                                SelectionControl::Model => "session-model-option",
+                                SelectionControl::Mode => "session-mode-option",
+                            },
+                            index,
+                        ))
+                        .debug_selector(move || selector)
+                        .keyboard_control()
+                        .cursor_pointer()
+                        .h(unit(30.0))
+                        .px(unit(10.0))
+                        .rounded(unit(8.0))
+                        .flex()
+                        .items_center()
+                        .bg(if index == highlighted {
+                            colors::BG_HOVER.to_hsla()
+                        } else {
+                            colors::TRANSPARENT.to_hsla()
+                        })
+                        .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                        .child(if current { format!("✓ {name}") } else { name })
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.switch_selection(session_id.clone(), control, id.clone(), cx);
+                        })),
+                );
+            }
+            anchor = anchor.child(gpui::deferred(crate::ui::components::Popover(
+                match control {
+                    SelectionControl::Model => "model-entry",
+                    SelectionControl::Mode => "mode-entry",
+                },
+                popover,
+            )));
+        }
+        anchor
+    }
+
+    fn render_role_button(
+        session: &zaino_protocol::SessionDto,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let label = session.role.as_deref().unwrap_or("Default").to_owned();
+        div().child(
+            shared_button("session-role", Button::Quiet, true, window, cx)
+                .debug_selector(|| "session-role".into())
+                .h(unit(28.0))
+                .px(unit(11.0))
+                .rounded_full()
+                .child(label)
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.workspace_shell.selection_menu = None;
+                    shell.open_effective_panel(cx);
+                })),
+        )
     }
 
     pub(super) fn render_workspace_content(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Div {
@@ -911,7 +1016,7 @@ impl ZainoShell {
         )
     }
 
-    fn workspace_body(&mut self, window: &Window, cx: &mut Context<Self>, now: Instant) -> Div {
+    fn workspace_body(&mut self, window: &mut Window, cx: &mut Context<Self>, now: Instant) -> Div {
         let active = self.workspace_shell.model.active().cloned();
         if matches!(active, Some(Tab::Diff { .. })) {
             return self.render_diff(cx);
@@ -983,19 +1088,53 @@ impl ZainoShell {
     fn render_session_selections(
         &self,
         session: &zaino_protocol::SessionDto,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        div().flex().gap(px(8.0)).children(
-            [
-                (SelectionControl::Model, &session.model),
-                (SelectionControl::Mode, &session.mode),
-            ]
-            .into_iter()
-            .filter_map(|(control, selection)| {
-                let selection = selection.as_ref().filter(|s| !s.available.is_empty())?;
-                Some(self.render_selection_control(&session.id, control, selection, cx))
-            }),
-        )
+        let mut controls = div().flex().items_center().gap(unit(6.0));
+        for (control, selection) in [
+            (SelectionControl::Model, &session.model),
+            (SelectionControl::Mode, &session.mode),
+        ] {
+            if let Some(selection) = selection.as_ref().filter(|s| !s.available.is_empty()) {
+                controls = controls.child(self.render_selection_control(
+                    &session.id,
+                    control,
+                    selection,
+                    window,
+                    cx,
+                ));
+            }
+        }
+        controls.child(Self::render_role_button(session, window, cx))
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+impl ZainoShell {
+    pub(in crate::ui::shell) fn screenshot_open_selection_menu(
+        &mut self,
+        model: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Tab::Session(id)) = self.workspace_shell.model.active().cloned() else {
+            return;
+        };
+        self.workspace_shell.selection_menu = Some((
+            id,
+            if model {
+                SelectionControl::Model
+            } else {
+                SelectionControl::Mode
+            },
+        ));
+        self.workspace_shell.selection_index = 0;
+        cx.notify();
+    }
+
+    pub(in crate::ui::shell) fn screenshot_close_selection_menu(&mut self, cx: &mut Context<Self>) {
+        self.workspace_shell.selection_menu = None;
+        cx.notify();
     }
 }
 

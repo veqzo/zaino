@@ -4,9 +4,10 @@ use zaino_protocol::{
     EffectiveComputeResult, EffectiveConfigRowDto, FileDiff, HarnessKind, ItemSourceDto,
     LineupAssignmentDto, LineupDto, LineupListResult, LoadTimingKind, PackageListItemDto,
     PackageSkillPatchDto, PackagesDiscoverResult, PackagesListResult, PermissionOptionDto,
-    SessionCreateParams, SessionEventEnvelope, SessionEventKind, SessionStateKind,
-    StoreEntrySummary, TokenEstimateDto, UpstreamStatusDto, UsageGetResult, UsageSnapshot,
-    UsageStatus, UsageWindowDto, WorkspaceAddParams,
+    SessionCreateParams, SessionEventEnvelope, SessionEventKind, SessionSelection,
+    SessionSelectionOption, SessionStateKind, StoreEntrySummary, TokenEstimateDto,
+    UpstreamStatusDto, UsageGetResult, UsageSnapshot, UsageStatus, UsageWindowDto,
+    WorkspaceAddParams,
 };
 
 pub(super) const FILE: &str = "crates/zaino-ui/src/tab_bar.rs";
@@ -47,7 +48,7 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
                     workspace_id: workspace.id.clone(),
                     title: Some(title.into()),
                     harness: harness.as_str().into(),
-                    role: None,
+                    role: Some("implementer".into()),
                     model: None,
                 })
                 .await?
@@ -142,6 +143,12 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
             event,
         });
     }
+    client.record_session_event(SessionEventEnvelope {
+        session_id: id.clone(),
+        seq: 7,
+        timestamp_ms: 0,
+        event: model_mode_event(),
+    });
     for (seq, event) in (1..).zip([
         SessionEventKind::PromptSubmitted {
             text: "Prevent duplicate OAuth refreshes when the token expires.".into(),
@@ -182,6 +189,12 @@ pub(super) async fn populate(client: &MockDaemonClient) -> anyhow::Result<(Strin
             event,
         });
     }
+    client.record_session_event(SessionEventEnvelope {
+        session_id: subagents.clone(),
+        seq: 5,
+        timestamp_ms: 0,
+        event: model_mode_event(),
+    });
     client.set_diff(FileDiff {
         file: DiffFile {
             path: FILE.into(),
@@ -254,6 +267,23 @@ fn config(client: &MockDaemonClient, session: &str) {
             tokens: TokenEstimateDto::Exact { tokens },
         });
     }
+    for (name, content, tokens) in [
+        ("rust-gpui-views", RUST_GPUI_VIEWS_SKILL, 740),
+        ("cargo-nextest", CARGO_NEXTEST_SKILL, 410),
+    ] {
+        let path = format!("skills/{name}/SKILL.md");
+        client.set_file_content(&path, content);
+        entries.push(StoreEntrySummary {
+            path,
+            category: ConfigCategoryKind::Skills,
+            name: name.into(),
+            approx_tokens: Some(tokens),
+            drifted: false,
+            native_path: None,
+            one_to_one: true,
+            adopt_into_source: false,
+        });
+    }
     client.set_config_entries(ConfigListResult { entries });
     client.record_session_config(
         session.into(),
@@ -262,6 +292,27 @@ fn config(client: &MockDaemonClient, session: &str) {
             total_at_start_tokens: 1200,
         },
     );
+    if let Some(row) = rows
+        .iter_mut()
+        .find(|row| row.path == "rules/rust-gpui-notes.md")
+        && let ItemSourceDto::Zaino {
+            overridden_by_project,
+            ..
+        } = &mut row.source
+    {
+        *overridden_by_project = true;
+    }
+    rows.push(EffectiveConfigRowDto {
+        name: "claude-root".into(),
+        path: "/home/user/.claude/CLAUDE.md".into(),
+        category: ConfigCategoryKind::Rules,
+        timing: LoadTimingKind::AtStart,
+        source: ItemSourceDto::Leak {
+            reason: "~/.claude is a parent directory.".into(),
+            hint: "Move the file into the project.".into(),
+        },
+        tokens: TokenEstimateDto::Exact { tokens: 0 },
+    });
     client.set_effective_result(EffectiveComputeResult {
         dir: "/demo/zaino".into(),
         harness: HarnessKind::Claude,
@@ -418,6 +469,27 @@ fn lineups(client: &MockDaemonClient) {
     });
 }
 
+fn model_mode_event() -> SessionEventKind {
+    let selection = |current: &str, options: &[&str]| SessionSelection {
+        current_id: current.into(),
+        available: options
+            .iter()
+            .map(|name| SessionSelectionOption {
+                id: (*name).into(),
+                name: (*name).into(),
+                description: None,
+            })
+            .collect(),
+    };
+    SessionEventKind::ModelModeChanged {
+        model: Some(selection(
+            "Sonnet 4.5",
+            &["Opus 4.1", "Sonnet 4.5", "Codex 5.2", "agy-pro-2"],
+        )),
+        mode: Some(selection("Default", &["Default", "Plan", "Accept edits"])),
+    }
+}
+
 const PROMPT: &str =
     "Closing the active tab with Ctrl+W drops focus to the root window. Fix it and add a test.";
 
@@ -436,13 +508,74 @@ const PATCH: &str = "@@ -138,4 +138,7 @@ impl TabBar
 
 const SKILL: &str = "---
 name: auth-oauth-pkce
-description: Use when changing OAuth or callback servers
+description: Use when changing OAuth, token refresh or the local callback server.
+allowed-tools: Read, Grep, Edit
+globs: crates/zaino-auth/**
+version: 3
 ---
 # OAuth with PKCE
-Always use S256 for the code challenge.
 
-- Generate a fresh verifier per request
-- Bind callbacks to the loopback interface";
+Rules for every change to the sign-in flow. Background: [RFC 7636](https://www.rfc-editor.org/rfc/rfc7636).
+
+## Always
+
+- Generate a 64-byte `code_verifier` with the `S256` method
+- Store refresh tokens in the OS keychain only
+- Guard refresh with a single-flight lock
+
+## Never
+
+- Log authorization codes or tokens
+
+```rust
+let verifier = PkceVerifier::random(64);
+let challenge = verifier.s256_challenge();
+```";
+
+const RUST_GPUI_VIEWS_SKILL: &str = "---
+name: rust-gpui-views
+description: Use when writing or reviewing GPUI views.
+allowed-tools: Read, Edit
+model: sonnet
+---
+# GPUI views
+
+How views are written in this repo. See the [GPUI examples](https://github.com/zed-industries/zed/tree/main/crates/gpui/examples).
+
+## Layout
+
+1. Prefer flat surfaces with `1px` borders
+2. Keep transitions short
+
+## State
+
+Never call `cx.new()` inside `render()`.
+
+```rust
+if self.drawer.active() {
+    window.request_animation_frame();
+}
+```
+
+### Checks
+
+- `cargo clippy -- -D warnings`";
+
+const CARGO_NEXTEST_SKILL: &str = "# Running tests
+
+Use `cargo nextest` instead of `cargo test`. Docs: [nexte.st](https://nexte.st).
+
+## Commands
+
+```sh
+cargo nextest run -p zaino-ui
+cargo nextest run --no-capture tab_bar
+```
+
+## Notes
+
+- Doc tests still need `cargo test --doc`
+- Flaky tests go into the `ci` profile with retries";
 
 #[gpui::test]
 async fn demo_usage_in_sidebar_and_lineups(app: &mut gpui::TestAppContext) {

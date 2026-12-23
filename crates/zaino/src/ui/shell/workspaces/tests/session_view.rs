@@ -4726,7 +4726,7 @@ async fn island_sits_8px_below_diff_header_on_diff_tab(app: &mut TestAppContext)
     fixture.click("diff-file-0");
     fixture.wait("diff-line-0");
     let header = fixture.wait("diff-header");
-    let island = fixture.wait("session-island");
+    let island = fixture.wait("session-island-pill");
     assert_eq!(island.top() - header.bottom(), px(8.0));
 }
 
@@ -4824,7 +4824,7 @@ async fn island_sits_8px_below_diff_header_with_usage_notice(app: &mut TestAppCo
     fixture.click("diff-file-0");
     fixture.wait("diff-line-0");
     let header = fixture.wait("diff-header");
-    let island = fixture.wait("session-island");
+    let island = fixture.wait("session-island-pill");
     assert_eq!(island.top() - header.bottom(), px(8.0));
 }
 

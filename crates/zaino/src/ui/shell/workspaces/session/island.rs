@@ -58,7 +58,7 @@ impl ZainoShell {
         let diff_tab = matches!(self.workspace_shell.model.active(), Some(Tab::Diff { .. }));
         let top = if diff_tab {
             let notice = self.usage.has_notice(&self.lineups);
-            unit(97.0 + if notice { 40.0 } else { 0.0 })
+            unit(98.0 + if notice { 40.0 } else { 0.0 })
         } else {
             unit(56.0)
         };
@@ -235,6 +235,7 @@ impl ZainoShell {
                 .justify_center()
                 .child(
                     div()
+                        .debug_selector(|| "session-island-pill".into())
                         .w(unit(264.0 + phase * 130.0))
                         .max_w_full()
                         .h(unit(40.0 + phase * 96.0))

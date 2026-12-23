@@ -2062,6 +2062,230 @@ async fn session_switches_advertised_model_and_mode() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn resumed_session_reapplies_stored_model_and_mode() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("model_mode").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        model["result"]["session"]["model"]["current_id"], "deep",
+        "{model}"
+    );
+    let mode = send_rpc(
+        &mut ws,
+        5,
+        METHOD_SESSION_SET_MODE,
+        Some(json!({"session_id": id, "mode_id": "plan"})),
+    )
+    .await?;
+    assert_eq!(
+        mode["result"]["session"]["mode"]["current_id"], "plan",
+        "{mode}"
+    );
+    drop(ws);
+
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "model_mode", None, Vec::new());
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "resumed"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    assert_eq!(
+        prompt["result"]["session"]["model"]["current_id"], "deep",
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt["result"]["session"]["mode"]["current_id"], "plan",
+        "{prompt}"
+    );
+    wait_for_event(&mut ws, |event| {
+        event["session_id"] == id.as_str()
+            && event["event"]["kind"] == "agent_message_chunk"
+            && event["event"]["text"] == "echo:resumed model=deep mode=plan"
+    })
+    .await?;
+    let replay = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": 0})),
+    )
+    .await?;
+    let events = replay["result"]["events"].as_array().context("events")?;
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["kind"] == "model_mode_changed"
+                && event["event"]["model"]["current_id"] == "deep"
+                && event["event"]["mode"]["current_id"] == "plan"
+                && event["event"]["model"]["available"]
+                    .as_array()
+                    .is_some_and(|available| !available.is_empty())
+        }),
+        "missing restored model and mode advertisement: {replay}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_session_reapplies_model_advertised_as_config_option() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("config_options").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        model["result"]["session"]["model"]["current_id"], "deep",
+        "{model}"
+    );
+    drop(ws);
+
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "config_options", None, Vec::new());
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "resumed"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    assert_eq!(
+        prompt["result"]["session"]["model"]["current_id"], "deep",
+        "{prompt}"
+    );
+    wait_for_event(&mut ws, |event| {
+        event["session_id"] == id.as_str()
+            && event["event"]["kind"] == "agent_message_chunk"
+            && event["event"]["text"] == "echo:resumed model=deep"
+    })
+    .await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_session_falls_back_when_stored_model_is_unavailable() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("model_mode").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        model["result"]["session"]["model"]["current_id"], "deep",
+        "{model}"
+    );
+    drop(ws);
+
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "fast_only_resume", None, Vec::new());
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "resumed"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    assert_eq!(
+        prompt["result"]["session"]["model"]["current_id"], "fast",
+        "{prompt}"
+    );
+    wait_for_event(&mut ws, |event| {
+        event["session_id"] == id.as_str()
+            && event["event"]["kind"] == "agent_message_chunk"
+            && event["event"]["text"] == "echo:resumed model=fast"
+    })
+    .await?;
+    let replay = send_rpc(
+        &mut ws,
+        3,
+        METHOD_SESSION_SUBSCRIBE,
+        Some(json!({"session_id": id, "after_seq": 0})),
+    )
+    .await?;
+    let events = replay["result"]["events"].as_array().context("events")?;
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["kind"] == "agent_update"
+                && event["event"]["update"]["sessionUpdate"] == "warning"
+                && event["event"]["update"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("deep") && message.contains("fast"))
+        }),
+        "missing unavailable-model warning: {replay}"
+    );
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_session_without_advertised_selections_works_as_before() -> anyhow::Result<()> {
+    let (harness, mut ws, session) = start_switch_session("model_mode").await?;
+    let id = session["id"].as_str().context("session id")?.to_owned();
+    let model = send_rpc(
+        &mut ws,
+        4,
+        METHOD_SESSION_SET_MODEL,
+        Some(json!({"session_id": id, "model_id": "deep"})),
+    )
+    .await?;
+    assert_eq!(
+        model["result"]["session"]["model"]["current_id"], "deep",
+        "{model}"
+    );
+    drop(ws);
+
+    let harness = harness.restart().await?;
+    register_fake_harness(&harness.handle, "echo", None, Vec::new());
+    let mut ws = harness.connect().await?;
+    initialize_v3(&mut ws, 1).await?;
+    let prompt = send_rpc(
+        &mut ws,
+        2,
+        METHOD_SESSION_PROMPT,
+        Some(json!({"session_id": id, "text": "resumed"})),
+    )
+    .await?;
+    assert!(prompt["error"].is_null(), "{prompt}");
+    assert_eq!(
+        prompt["result"]["session"]["model"]["current_id"], "deep",
+        "{prompt}"
+    );
+    wait_for_event(&mut ws, |event| {
+        event["session_id"] == id.as_str()
+            && event["event"]["kind"] == "agent_message_chunk"
+            && event["event"]["text"] == "echo:resumed"
+    })
+    .await?;
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn session_switches_only_when_harness_advertises_choices() -> anyhow::Result<()> {
     let (harness, mut ws, session) = start_switch_session("basic").await?;
     assert!(session["model"].is_null());

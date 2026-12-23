@@ -115,6 +115,24 @@ fn config_options(current: &str) -> Value {
     }])
 }
 
+fn model_selection(current: &str, available: &[(&str, &str)]) -> Value {
+    let available: Vec<Value> = available
+        .iter()
+        .map(|(id, name)| json!({"modelId": id, "name": name}))
+        .collect();
+    json!({"currentModelId": current, "availableModels": available})
+}
+
+fn mode_selection(current: &str) -> Value {
+    json!({
+        "currentModeId": current,
+        "availableModes": [
+            {"id": "default", "name": "Default"},
+            {"id": "plan", "name": "Plan"}
+        ]
+    })
+}
+
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     record_launch()?;
     if std::env::args_os()
@@ -220,6 +238,8 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let stdout_handle = std::io::stdout();
     let mut stdout = stdout_handle.lock();
     let session_id = "fake-session-1".to_owned();
+    let mut current_model = "fast".to_owned();
+    let mut current_mode = "default".to_owned();
 
     while let Ok(Some(msg)) = rx.recv() {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -269,21 +289,15 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         result["configOptions"] = config_options("fast");
                     }
                     if scenario == "model_mode" {
-                        result["models"] = json!({
-                            "currentModelId": "fast",
-                            "availableModels": [
-                                {"modelId": "fast", "name": "Fast"},
-                                {"modelId": "deep", "name": "Deep"},
-                                {"modelId": "unavailable", "name": "Unavailable"}
-                            ]
-                        });
-                        result["modes"] = json!({
-                            "currentModeId": "default",
-                            "availableModes": [
-                                {"id": "default", "name": "Default"},
-                                {"id": "plan", "name": "Plan"}
-                            ]
-                        });
+                        result["models"] = model_selection(
+                            &current_model,
+                            &[
+                                ("fast", "Fast"),
+                                ("deep", "Deep"),
+                                ("unavailable", "Unavailable"),
+                            ],
+                        );
+                        result["modes"] = mode_selection(&current_mode);
                     }
                     send_json(
                         &mut stdout,
@@ -306,6 +320,17 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     });
                     let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
                     if accepted {
+                        if method == "session/set_model" {
+                            if let Some(selected) =
+                                params.and_then(|params| params["modelId"].as_str())
+                            {
+                                selected.clone_into(&mut current_model);
+                            }
+                        } else if let Some(selected) =
+                            params.and_then(|params| params["modeId"].as_str())
+                        {
+                            selected.clone_into(&mut current_mode);
+                        }
                         reply["result"] = json!({});
                     } else {
                         reply["error"] =
@@ -316,13 +341,16 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             "session/set_config_option" if scenario == "config_options" => {
                 if let Some(req_id) = id {
+                    let selected = params.and_then(|params| {
+                        (params["sessionId"] == session_id && params["configId"] == "agent-model")
+                            .then(|| params["value"].as_str())
+                            .flatten()
+                            .filter(|value| matches!(*value, "fast" | "deep"))
+                    });
                     let mut reply = json!({"jsonrpc": "2.0", "id": req_id});
-                    if params.is_some_and(|p| {
-                        p["sessionId"] == session_id
-                            && p["configId"] == "agent-model"
-                            && p["value"] == "deep"
-                    }) {
-                        reply["result"] = json!({"configOptions": config_options("deep")});
+                    if let Some(selected) = selected {
+                        selected.clone_into(&mut current_model);
+                        reply["result"] = json!({"configOptions": config_options(selected)});
                     } else {
                         reply["error"] =
                             json!({"code": -32602, "message": "invalid config option"});
@@ -348,12 +376,33 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         if scenario == "replay_on_load" {
                             send_update(&mut stdout, &session_id, "echo:original")?;
                         }
+                        let mut result = json!({});
+                        match scenario.as_str() {
+                            "config_options" => {
+                                result["configOptions"] = config_options(&current_model);
+                            }
+                            "model_mode" => {
+                                result["models"] = model_selection(
+                                    &current_model,
+                                    &[
+                                        ("fast", "Fast"),
+                                        ("deep", "Deep"),
+                                        ("unavailable", "Unavailable"),
+                                    ],
+                                );
+                                result["modes"] = mode_selection(&current_mode);
+                            }
+                            "fast_only_resume" => {
+                                result["models"] = model_selection("fast", &[("fast", "Fast")]);
+                            }
+                            _ => {}
+                        }
                         send_json(
                             &mut stdout,
                             &json!({
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "result": {}
+                                "result": result
                             }),
                         )?;
                     }
@@ -510,7 +559,16 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         "end_turn"
                     }
                     _ => {
-                        send_update(&mut stdout, &session_id, &format!("echo:{prompt_text}"))?;
+                        let reply = match scenario.as_str() {
+                            "model_mode" => format!(
+                                "echo:{prompt_text} model={current_model} mode={current_mode}"
+                            ),
+                            "config_options" | "fast_only_resume" => {
+                                format!("echo:{prompt_text} model={current_model}")
+                            }
+                            _ => format!("echo:{prompt_text}"),
+                        };
+                        send_update(&mut stdout, &session_id, &reply)?;
                         "end_turn"
                     }
                 };

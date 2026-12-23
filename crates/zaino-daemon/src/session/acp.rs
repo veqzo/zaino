@@ -52,10 +52,19 @@ pub(crate) enum SelectionKind {
 }
 
 impl SelectionKind {
+    pub(crate) const ALL: [Self; 2] = [Self::Model, Self::Mode];
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Model => "model",
             Self::Mode => "mode",
+        }
+    }
+
+    fn advertised_keys(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Self::Model => ("models", "currentModelId", "availableModels", "modelId"),
+            Self::Mode => ("modes", "currentModeId", "availableModes", "id"),
         }
     }
 
@@ -70,10 +79,7 @@ impl SelectionKind {
     }
 
     pub(crate) fn advertised(self, result: &Value) -> Option<SessionSelection> {
-        let (section, current_key, available_key, id_key) = match self {
-            Self::Model => ("models", "currentModelId", "availableModels", "modelId"),
-            Self::Mode => ("modes", "currentModeId", "availableModes", "id"),
-        };
+        let (section, current_key, available_key, id_key) = self.advertised_keys();
         Self::parse_selection(result.get(section)?, current_key, available_key, id_key)
     }
 
@@ -146,6 +152,14 @@ impl SelectionKind {
             _ => None,
         }
     }
+}
+
+fn unavailable_warning(kind: SelectionKind, stored: &str, current: &str) -> String {
+    let label = match kind {
+        SelectionKind::Model => "Model",
+        SelectionKind::Mode => "Mode",
+    };
+    format!("{label} `{stored}` is not available from the Harness; using `{current}`.")
 }
 
 /// Incoming asynchronous messages from an ACP subprocess.
@@ -574,6 +588,103 @@ impl AcpClient {
             self.select_initial_model(&id, &mut result, model).await?;
         }
         Ok((id, result))
+    }
+
+    /// Reapplies selections stored on a resumed Session after `session/load` advertised defaults.
+    /// Returns warnings for selections the Harness no longer offers; those keep the advertised default.
+    pub(crate) async fn restore_selections(
+        &self,
+        agent_session_id: &str,
+        stored: &[(SelectionKind, String)],
+        advertised: &mut Value,
+    ) -> Result<Vec<String>, AcpError> {
+        let mut warnings = Vec::new();
+        for (kind, stored) in stored {
+            if let Some(warning) = self
+                .restore_selection(agent_session_id, *kind, stored, advertised)
+                .await?
+            {
+                warnings.push(warning);
+            }
+        }
+        Ok(warnings)
+    }
+
+    async fn restore_selection(
+        &self,
+        agent_session_id: &str,
+        kind: SelectionKind,
+        stored: &str,
+        advertised: &mut Value,
+    ) -> Result<Option<String>, AcpError> {
+        let parsed = if advertised["configOptions"].is_array() {
+            kind.config_option(&advertised["configOptions"])
+                .map(|(id, selection)| (Some(id), selection))
+        } else {
+            kind.advertised(advertised)
+                .map(|selection| (None, selection))
+        };
+        let Some((config_id, selection)) = parsed else {
+            return Ok(None);
+        };
+        if selection.current_id == stored || selection.available.is_empty() {
+            return Ok(None);
+        }
+        if !selection.available.iter().any(|option| option.id == stored) {
+            return Ok(Some(unavailable_warning(
+                kind,
+                stored,
+                &selection.current_id,
+            )));
+        }
+        let (method, params, update) =
+            kind.request(agent_session_id, stored.to_owned(), config_id.as_deref());
+        let (applied, _) = oneshot::channel();
+        let reply = match self
+            .request_with_selection(
+                method,
+                params,
+                Some(ACP_HANDSHAKE_TIMEOUT),
+                Some(SelectionChange { update, applied }),
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(AcpError::Rpc { .. }) => {
+                return Ok(Some(unavailable_warning(
+                    kind,
+                    stored,
+                    &selection.current_id,
+                )));
+            }
+            Err(err) => return Err(err),
+        };
+        if config_id.is_some() {
+            let options = reply["configOptions"].clone();
+            if kind
+                .config_option(&options)
+                .is_none_or(|(_, selected)| selected.current_id != stored)
+            {
+                return Ok(Some(unavailable_warning(
+                    kind,
+                    stored,
+                    &selection.current_id,
+                )));
+            }
+            advertised["configOptions"] = options;
+        } else {
+            let (section, current_key, _, _) = kind.advertised_keys();
+            let Some(advertised_section) =
+                advertised.get_mut(section).and_then(Value::as_object_mut)
+            else {
+                return Err(AcpError::InvalidResponse {
+                    method: "session/load",
+                    detail: format!("missing advertised {} section", kind.name()),
+                });
+            };
+            advertised_section.insert(current_key.to_owned(), json!(stored));
+        }
+        Ok(None)
     }
 
     async fn select_initial_model(

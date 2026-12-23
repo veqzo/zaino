@@ -980,11 +980,32 @@ impl SessionManager {
             });
         }
 
-        let advertised = match acp
+        let mut advertised = match acp
             .load_session(&agent_session_id, &cwd, &launch.metadata)
             .await
         {
             Ok(advertised) => advertised,
+            Err(err) => {
+                acp.kill_and_reap().await;
+                return Err(err.into());
+            }
+        };
+        let stored_selections = {
+            let guard = entry.record.lock().await;
+            let mut stored = Vec::new();
+            if let Some(selection) = &guard.dto.model {
+                stored.push((SelectionKind::Model, selection.current_id.clone()));
+            }
+            if let Some(selection) = &guard.dto.mode {
+                stored.push((SelectionKind::Mode, selection.current_id.clone()));
+            }
+            stored
+        };
+        let restore_warnings = match acp
+            .restore_selections(&agent_session_id, &stored_selections, &mut advertised)
+            .await
+        {
+            Ok(warnings) => warnings,
             Err(err) => {
                 acp.kill_and_reap().await;
                 return Err(err.into());
@@ -1013,6 +1034,9 @@ impl SessionManager {
             }
             if apply_advertisement(&mut guard, &advertised) {
                 emit_selections(&mut guard, &self.notifications);
+            }
+            for warning in &restore_warnings {
+                warn_session(&mut guard, &self.notifications, warning);
             }
             let meta = guard.metadata();
             if let Err(err) = guard.store.save_meta(&meta) {
@@ -1610,7 +1634,7 @@ impl SessionManager {
 fn apply_advertisement(record: &mut SessionRecord, result: &Value) -> bool {
     let mut changed = false;
     record.config_options.clear();
-    for kind in [SelectionKind::Model, SelectionKind::Mode] {
+    for kind in SelectionKind::ALL {
         let advertised = if result["configOptions"].is_array() {
             kind.config_option(&result["configOptions"])
                 .map(|(id, selection)| {
@@ -1968,7 +1992,18 @@ fn warn_missing_tools(
     record: &mut SessionRecord,
     notifications: &broadcast::Sender<JsonRpcNotification>,
 ) {
-    let message = "Harness did not request the orchestration MCP tool list during startup. Orchestration tools may be unavailable.";
+    warn_session(
+        record,
+        notifications,
+        "Harness did not request the orchestration MCP tool list during startup. Orchestration tools may be unavailable.",
+    );
+}
+
+fn warn_session(
+    record: &mut SessionRecord,
+    notifications: &broadcast::Sender<JsonRpcNotification>,
+    message: &str,
+) {
     tracing::warn!(session_id = %record.dto.id, "{message}");
     record_and_emit(
         record,

@@ -1,7 +1,6 @@
 //! Agent config Files mode split view (`DESIGN.md` §4.8, §12, §15.1).
 
 use crate::ui::KeyboardControl as _;
-use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,7 +8,7 @@ use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontStyle, FontWeight, HighlightStyle,
     InteractiveElement as _, InteractiveText, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, UnderlineStyle, Window,
-    div, px,
+    div, relative,
 };
 use tokio::runtime::Runtime;
 use zaino_protocol::{ConfigCategoryKind, ConfigListParams, ConfigReadParams};
@@ -21,8 +20,13 @@ use crate::model::agent_config::cache::{content_hash, parse_file};
 use crate::model::agent_config::frontmatter::FrontmatterView;
 use crate::model::agent_config::markdown::{InlineSpan, ListMarker, MarkdownBlock, MarkdownDoc};
 use crate::model::agent_config::{FileRow, FilesAction, FilesModel, LoadStatus};
-use crate::theme::{colors, layout};
+use crate::theme::{colors, unit};
+use crate::ui::components::{Button, button as shared_button, section_label, surface};
 use crate::ui::pixel_bar::PixelBar;
+
+const INLINE_CODE_SCALE: f32 = 0.92;
+const MARKDOWN_LINE_HEIGHT: f32 = 1.65;
+const CODE_LINE_HEIGHT: f32 = 1.7;
 
 /// GPUI view owning the Files mode file list, detail pane, and drift actions.
 pub struct AgentConfigFiles {
@@ -79,6 +83,17 @@ impl AgentConfigFiles {
         }
         self.load_store_root(cx);
         self.refresh_list(cx);
+    }
+
+    /// Freezes the Regenerate bar at `progress` for deterministic headless screenshots.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn freeze_regenerate_bar_for_screenshot(
+        &mut self,
+        progress: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.pixel_bar
+            .update(cx, |bar, cx| bar.show_progress_for_screenshot(progress, cx));
     }
 
     /// Updates the Reduce motion preference for the Regenerate pixel bar.
@@ -268,9 +283,9 @@ impl AgentConfigFiles {
     }
 
     fn parse_offthread(&self, content: String, hash: String, seq: u64, cx: &mut Context<Self>) {
-        let task = self
-            .runtime
-            .spawn_blocking(move || (hash, Arc::new(parse_file(&content))));
+        let task = self.runtime.spawn(async move {
+            tokio::task::spawn_blocking(move || (hash, Arc::new(parse_file(&content)))).await
+        });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             drop(this.update(cx, |view, cx| {
@@ -278,12 +293,12 @@ impl AgentConfigFiles {
                     return;
                 }
                 match outcome {
-                    Ok((hash, parsed)) => {
+                    Ok(Ok((hash, parsed))) => {
                         drop(view.model.apply_parsed(hash, parsed));
                     }
-                    Err(err) => view.model.set_detail_status(LoadStatus::Error(format!(
-                        "Failed to parse Store file: {err}"
-                    ))),
+                    Ok(Err(err)) | Err(err) => view.model.set_detail_status(LoadStatus::Error(
+                        format!("Failed to parse Store file: {err}"),
+                    )),
                 }
                 cx.notify();
             }));
@@ -443,7 +458,7 @@ impl AgentConfigFiles {
         }
 
         let mut list = div()
-            .w(px(250.0))
+            .w(unit(250.0))
             .h_full()
             .flex_shrink_0()
             .border_r_1()
@@ -453,18 +468,17 @@ impl AgentConfigFiles {
                     .id("files-list-scroll")
                     .size_full()
                     .overflow_y_scroll()
-                    .p(px(8.0))
+                    .p(unit(10.0))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
                     .children(rows),
             );
         if let Some(error) = self.model.list_status_error() {
             list = list.child(
                 div()
-                    .px(px(10.0))
-                    .pb(px(10.0))
-                    .text_size(px(12.0))
+                    .px(unit(10.0))
+                    .pb(unit(10.0))
+                    .text_size(unit(12.0))
                     .text_color(colors::DANGER.to_hsla())
                     .child(error.to_owned()),
             );
@@ -472,7 +486,7 @@ impl AgentConfigFiles {
         list
     }
 
-    fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_detail(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(error) = self.model.detail_status_error() {
             return centered_message("Could not read file", error, colors::DANGER.to_hsla());
         }
@@ -497,67 +511,60 @@ impl AgentConfigFiles {
         let row = &detail.row;
         let tokens = row.token_label().unwrap_or_else(|| "≈?".to_owned());
         let subtitle = format!("{} · {tokens}", category_label(row.category));
+        let editor_check = self
+            .store_root
+            .as_ref()
+            .ok_or("Store path unavailable")
+            .and_then(|root| self.editor.file(&root.to_string_lossy(), &row.path));
 
         let open_button = (row.category != ConfigCategoryKind::Mcp).then(|| {
-            let button = div()
-                .id("open-in-editor")
-                .h(px(28.0))
-                .px(px(12.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(colors::BORDER.to_hsla())
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .text_size(px(12.0))
-                .text_color(if self.editor_busy {
-                    colors::TEXT_MUTED.to_hsla()
-                } else {
-                    colors::TEXT_2.to_hsla()
-                })
-                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-                .keyboard_control()
+            let enabled = editor_check.is_ok() && !self.editor_busy;
+            let mut button = shared_button("open-in-editor", Button::Bordered, enabled, window, cx)
+                .debug_selector(|| "open-in-editor".into())
+                .h(unit(28.0))
+                .px(unit(11.0))
+                .text_color(colors::TEXT_BODY.to_hsla())
                 .child(if self.editor_busy {
                     "Opening…"
                 } else {
-                    "Open in editor"
+                    "Open in editor ↗"
                 });
-            match self
-                .store_root
-                .as_ref()
-                .ok_or("Store path unavailable")
-                .and_then(|root| self.editor.file(&root.to_string_lossy(), &row.path))
-            {
-                Err(reason) => button
-                    .opacity(0.45)
-                    .tooltip(crate::ui::sync_row::sync_tooltip(reason.into())),
-                Ok(_) => {
-                    button.on_click(cx.listener(|view, _, _, cx| view.open_selected_in_editor(cx)))
+            match editor_check {
+                Err(reason) => {
+                    button = button
+                        .opacity(0.45)
+                        .tooltip(crate::ui::sync_row::sync_tooltip(reason.into()));
                 }
+                Ok(_) if !self.editor_busy => {
+                    button = button
+                        .on_click(cx.listener(|view, _, _, cx| view.open_selected_in_editor(cx)));
+                }
+                Ok(_) => {}
             }
+            button
         });
 
         let mut header = div()
             .flex()
             .items_start()
             .justify_between()
-            .gap(px(16.0))
+            .gap(unit(12.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(unit(4.0))
                     .child(
                         div()
-                            .text_size(px(22.0))
+                            .text_size(unit(22.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::TEXT.to_hsla())
                             .child(row.name.clone()),
                     )
                     .child(
                         div()
-                            .font_family(self.fonts.mono.clone())
-                            .text_size(px(12.0))
+                            .font_family(self.fonts.ui.clone())
+                            .text_size(unit(13.0))
                             .text_color(colors::TEXT_3.to_hsla())
                             .child(subtitle),
                     ),
@@ -567,31 +574,33 @@ impl AgentConfigFiles {
         }
 
         let mut column = div()
-            .max_w(px(720.0))
-            .p(px(24.0))
+            .debug_selector(|| "agent-config-detail".into())
+            .max_w(unit(720.0))
+            .px(unit(24.0))
+            .py(unit(20.0))
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(unit(14.0))
             .child(header);
 
         if let Some(error) = self.model.action().error.as_deref() {
             column = column.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(unit(12.0))
                     .text_color(colors::DANGER.to_hsla())
                     .child(error.to_owned()),
             );
         } else if let Some(message) = self.model.action().message.as_deref() {
             column = column.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(unit(12.0))
                     .text_color(colors::SUCCESS.to_hsla())
                     .child(message.to_owned()),
             );
         }
 
         if row.drifted {
-            column = column.child(self.render_drift_card(row, cx));
+            column = column.child(self.render_drift_card(row, window, cx));
         }
         column = column.child(render_frontmatter_card(
             &detail.parsed.frontmatter,
@@ -611,77 +620,91 @@ impl AgentConfigFiles {
             .into_any_element()
     }
 
-    fn render_drift_card(&self, row: &FileRow, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_drift_card(
+        &self,
+        row: &FileRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let running = self.model.action().running.is_some();
+        let mut regenerate =
+            shared_button("drift-regenerate", Button::Primary, !running, window, cx)
+                .debug_selector(|| "drift-regenerate".into())
+                .child("Regenerate");
+        if !running {
+            regenerate = regenerate.on_click(cx.listener(|view, _, _, cx| view.regenerate(cx)));
+        }
+        let adopt_enabled = !running && row.one_to_one;
+        let mut adopt = shared_button("drift-adopt", Button::Bordered, adopt_enabled, window, cx)
+            .debug_selector(|| "drift-adopt".into())
+            .child("Adopt");
+        if adopt_enabled {
+            adopt = adopt.on_click(cx.listener(|view, _, _, cx| view.adopt(false, cx)));
+        }
+        let adopt_into_enabled = !running && row.adopt_into_source;
+        let mut adopt_into_source = shared_button(
+            "drift-adopt-into-source",
+            Button::Bordered,
+            adopt_into_enabled,
+            window,
+            cx,
+        )
+        .debug_selector(|| "drift-adopt-into-source".into())
+        .child("Adopt into existing source");
+        if adopt_into_enabled {
+            adopt_into_source =
+                adopt_into_source.on_click(cx.listener(|view, _, _, cx| view.adopt(true, cx)));
+        }
+
         let mut card = div()
-            .rounded(px(layout::CARD_RADIUS))
+            .debug_selector(|| "drift-card".into())
+            .rounded(unit(14.0))
             .border_1()
-            .border_color(colors::WARNING.to_hsla())
-            .bg(colors::BG_CARD.to_hsla())
-            .p(px(14.0))
+            .border_color(colors::DRIFT_BORDER.to_hsla())
+            .bg(colors::NOTICE_BG.to_hsla())
+            .p(unit(14.0))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(unit(8.0))
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors::WARNING.to_hsla())
-                    .child("DRIFT"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(unit(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(unit(0.0))
+                            .text_size(unit(13.0))
+                            .text_color(colors::TEXT_BODY.to_hsla())
+                            .child("Drift: the file on disk differs from what Zaino generated."),
+                    )
+                    .child(regenerate),
             )
             .child(
                 div()
-                    .text_size(px(13.0))
-                    .text_color(colors::TEXT_2.to_hsla())
-                    .child(format!(
-                        "The native file `{}` differs from the Store version.",
-                        row.native_path.as_deref().unwrap_or("(unknown target)")
-                    )),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(unit(8.0))
+                    .child(adopt)
+                    .child(adopt_into_source),
             );
-
-        let regenerate = action_button(
-            "drift-regenerate",
-            "Regenerate",
-            !running,
-            cx.listener(|view, _, _, cx| view.regenerate(cx)),
-        );
-        let adopt = action_button(
-            "drift-adopt",
-            "Adopt",
-            !running && row.one_to_one,
-            cx.listener(|view, _, _, cx| view.adopt(false, cx)),
-        );
-        let adopt_into_source = action_button(
-            "drift-adopt-into-source",
-            "Adopt into existing source",
-            !running && row.adopt_into_source,
-            cx.listener(|view, _, _, cx| view.adopt(true, cx)),
-        );
-
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(regenerate)
-                .child(adopt)
-                .child(adopt_into_source)
-                .child(self.pixel_bar.clone()),
-        );
         if let Some(reason) = self.model.adopt_blocked_reason() {
             card = card.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(unit(12.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child(reason),
             );
         }
-        card
+        card.child(div().mt(unit(2.0)).child(self.pixel_bar.clone()))
     }
 }
 
 impl Render for AgentConfigFiles {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
@@ -691,8 +714,8 @@ impl Render for AgentConfigFiles {
                 div()
                     .flex_1()
                     .h_full()
-                    .min_w(px(0.0))
-                    .child(self.render_detail(cx)),
+                    .min_w(unit(0.0))
+                    .child(self.render_detail(window, cx)),
             )
     }
 }
@@ -705,48 +728,66 @@ fn render_file_row(
 ) -> gpui::Stateful<gpui::Div> {
     let path = row.path.clone();
     let token_label = row.token_label().unwrap_or_default();
+    let row_id = format!("file-row-{}", row.path);
+    let row_selector = row_id.clone();
+    let name_selector = format!("file-row-name-{}", row.path);
+    let dot_selector = format!("file-drift-dot-{}", row.path);
+    let token_selector = format!("file-row-token-{}", row.path);
     div()
-        .id(SharedString::from(format!("file-row-{}", row.path)))
-        .h(px(34.0))
-        .px(px(10.0))
-        .rounded(px(7.0))
+        .id(SharedString::from(row_id))
+        .debug_selector(move || row_selector)
+        .h(unit(34.0))
+        .px(unit(10.0))
+        .rounded(unit(9.0))
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .justify_between()
+        .gap(unit(8.0))
         .cursor_pointer()
         .bg(if selected {
-            colors::BG_SELECTED.to_hsla()
+            colors::BG_HOVER.to_hsla()
         } else {
             colors::TRANSPARENT.to_hsla()
         })
         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
         .keyboard_control()
         .on_click(cx.listener(move |view, _, _, cx| view.load_file(&path, cx)))
-        .child(div().size(px(6.0)).rounded_full().bg(if row.drifted {
-            colors::WARNING.to_hsla()
-        } else {
-            colors::TRANSPARENT.to_hsla()
-        }))
         .child(
             div()
+                .debug_selector(move || name_selector)
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(unit(0.0))
                 .overflow_hidden()
                 .font_family(fonts.mono.clone())
-                .text_size(px(12.0))
-                .text_color(if selected {
-                    colors::TEXT.to_hsla()
-                } else {
-                    colors::TEXT_2.to_hsla()
-                })
+                .text_size(unit(12.0))
+                .text_color(colors::TEXT.to_hsla())
                 .child(row.name.clone()),
         )
         .child(
             div()
-                .font_family(fonts.mono.clone())
-                .text_size(px(10.5))
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child(token_label),
+                .flex()
+                .items_center()
+                .gap(unit(7.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .debug_selector(move || dot_selector)
+                        .size(unit(6.0))
+                        .rounded_full()
+                        .bg(if row.drifted {
+                            colors::ACCENT.to_hsla()
+                        } else {
+                            colors::TRANSPARENT.to_hsla()
+                        }),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || token_selector)
+                        .font_family(fonts.mono.clone())
+                        .text_size(unit(12.0))
+                        .text_color(colors::TEXT_MUTED.to_hsla())
+                        .child(token_label),
+                ),
         )
 }
 
@@ -757,18 +798,18 @@ fn centered_message(title: &str, body: &str, error_color: gpui::Hsla) -> AnyElem
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(8.0))
+        .gap(unit(8.0))
         .child(
             div()
-                .text_size(px(16.0))
+                .text_size(unit(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors::TEXT.to_hsla())
                 .child(title.to_owned()),
         )
         .child(
             div()
-                .max_w(px(420.0))
-                .text_size(px(12.0))
+                .max_w(unit(420.0))
+                .text_size(unit(12.0))
                 .text_color(error_color)
                 .child(body.to_owned()),
         )
@@ -789,71 +830,38 @@ const fn category_label(category: ConfigCategoryKind) -> &'static str {
     }
 }
 
-fn action_button(
-    id: &'static str,
-    label: &'static str,
-    enabled: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    let button = div()
-        .id(id)
-        .h(px(28.0))
-        .px(px(12.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(colors::BORDER.to_hsla())
-        .flex()
-        .items_center()
-        .text_size(px(12.0))
-        .text_color(if enabled {
-            colors::TEXT.to_hsla()
-        } else {
-            colors::TEXT_MUTED.to_hsla()
-        })
-        .child(label);
-    if enabled {
-        button
-            .cursor_pointer()
-            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-            .keyboard_control()
-            .on_click(on_click)
-    } else {
-        button
-    }
-}
-
 fn render_frontmatter_card(frontmatter: &FrontmatterView, fonts: &FontFamilies) -> gpui::Div {
     if let Some(error) = &frontmatter.error {
-        return div()
-            .rounded(px(layout::CARD_RADIUS))
-            .border_1()
+        return surface()
+            .debug_selector(|| "frontmatter-card".into())
             .border_color(colors::DANGER_BORDER.to_hsla())
             .bg(colors::DANGER_BG.to_hsla())
-            .p(px(14.0))
+            .p(unit(14.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(unit(8.0))
             .child(section_label("FRONTMATTER"))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(unit(12.0))
                     .text_color(colors::DANGER.to_hsla())
                     .child(error.message.clone()),
             )
             .child(
                 div()
-                    .rounded(px(8.0))
+                    .rounded(unit(8.0))
                     .bg(colors::BG_WINDOW.to_hsla())
-                    .p(px(10.0))
+                    .p(unit(10.0))
                     .font_family(fonts.mono.clone())
-                    .text_size(px(12.0))
+                    .text_size(unit(12.0))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(error.raw.clone()),
             );
     }
     if !frontmatter.present {
         return div()
-            .text_size(px(12.0))
+            .debug_selector(|| "no-frontmatter".into())
+            .text_size(unit(12.0))
             .text_color(colors::TEXT_MUTED.to_hsla())
             .child("No frontmatter in this file.");
     }
@@ -861,46 +869,115 @@ fn render_frontmatter_card(frontmatter: &FrontmatterView, fonts: &FontFamilies) 
         return div();
     }
 
-    div()
-        .rounded(px(layout::CARD_RADIUS))
-        .border_1()
-        .border_color(colors::BORDER_CARD.to_hsla())
-        .bg(colors::BG_CARD.to_hsla())
-        .px(px(18.0))
-        .pt(px(12.0))
-        .pb(px(6.0))
+    surface()
+        .debug_selector(|| "frontmatter-card".into())
+        .px(unit(18.0))
+        .pt(unit(12.0))
+        .pb(unit(6.0))
         .flex()
         .flex_col()
-        .child(section_label("FRONTMATTER"))
+        .child(section_label("FRONTMATTER").pb(unit(6.0)))
         .children(frontmatter.rows.iter().map(|row| {
             div()
-                .py(px(6.0))
+                .py(unit(6.0))
                 .border_t_1()
                 .border_color(colors::BORDER_FAINT.to_hsla())
                 .flex()
-                .gap(px(14.0))
+                .gap(unit(14.0))
                 .child(
                     div()
-                        .w(px(130.0))
+                        .w(unit(130.0))
                         .flex_shrink_0()
                         .font_family(fonts.mono.clone())
-                        .text_size(px(11.5))
+                        .text_size(unit(11.5))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child(row.key.clone()),
                 )
                 .child(
                     div()
                         .flex_1()
+                        .min_w(unit(0.0))
                         .font_family(if row.is_description {
                             fonts.ui.clone()
                         } else {
                             fonts.mono.clone()
                         })
-                        .text_size(px(if row.is_description { 13.0 } else { 12.0 }))
-                        .text_color(colors::TEXT_2.to_hsla())
+                        .text_size(unit(if row.is_description { 13.0 } else { 12.0 }))
+                        .text_color(colors::TEXT_BODY.to_hsla())
                         .child(row.value.clone()),
                 )
         }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InlinePiece {
+    text: String,
+    bold: bool,
+    italic: bool,
+    code: bool,
+    link: Option<String>,
+}
+
+fn inline_pieces(spans: &[InlineSpan]) -> Vec<InlinePiece> {
+    let mut pieces = Vec::new();
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        if span.code {
+            pieces.push(InlinePiece {
+                text: span.text.clone(),
+                bold: span.bold,
+                italic: span.italic,
+                code: true,
+                link: span.link.clone(),
+            });
+            continue;
+        }
+        let mut start = 0;
+        for (index, ch) in span.text.char_indices() {
+            if ch.is_whitespace() {
+                let end = index + ch.len_utf8();
+                push_inline_piece(&mut pieces, &span.text[start..end], span);
+                start = end;
+            }
+        }
+        if start < span.text.len() {
+            push_inline_piece(&mut pieces, &span.text[start..], span);
+        }
+    }
+    pieces
+}
+
+fn push_inline_piece(pieces: &mut Vec<InlinePiece>, text: &str, span: &InlineSpan) {
+    if text.is_empty() {
+        return;
+    }
+    pieces.push(InlinePiece {
+        text: text.to_owned(),
+        bold: span.bold,
+        italic: span.italic,
+        code: false,
+        link: span.link.clone(),
+    });
+}
+
+fn inline_piece_size(base_size: f32, code: bool) -> f32 {
+    if code {
+        base_size * INLINE_CODE_SCALE
+    } else {
+        base_size
+    }
+}
+
+fn markdown_block_top(block: &MarkdownBlock, previous_is_list: bool) -> f32 {
+    match block {
+        MarkdownBlock::Heading { level: 2, .. } => 16.0,
+        MarkdownBlock::Heading { .. } => 12.0,
+        MarkdownBlock::ListItem { .. } if previous_is_list => 3.0,
+        MarkdownBlock::Paragraph(_) | MarkdownBlock::ListItem { .. } => 8.0,
+        MarkdownBlock::CodeBlock { .. } | MarkdownBlock::Rule => 10.0,
+    }
 }
 
 fn render_markdown_card(
@@ -908,38 +985,48 @@ fn render_markdown_card(
     file_path: &str,
     fonts: &FontFamilies,
 ) -> gpui::Div {
-    div()
-        .rounded(px(layout::CARD_RADIUS))
-        .bg(colors::BG_CARD.to_hsla())
-        .px(px(22.0))
-        .pt(px(6.0))
-        .pb(px(18.0))
+    let mut card = surface()
+        .debug_selector(|| "markdown-card".into())
+        .px(unit(22.0))
+        .pt(unit(6.0))
+        .pb(unit(18.0))
         .flex()
         .flex_col()
-        .children(
-            markdown
-                .blocks
-                .iter()
-                .enumerate()
-                .map(|(index, block)| render_block(block, file_path, index, fonts)),
-        )
+        .line_height(relative(MARKDOWN_LINE_HEIGHT))
+        .text_color(colors::MARKDOWN_TEXT.to_hsla());
+    let mut previous_is_list = false;
+    for (index, block) in markdown.blocks.iter().enumerate() {
+        card = card.child(render_block(
+            block,
+            file_path,
+            index,
+            previous_is_list,
+            fonts,
+        ));
+        previous_is_list = matches!(block, MarkdownBlock::ListItem { .. });
+    }
+    card
 }
 
 fn render_block(
     block: &MarkdownBlock,
     file_path: &str,
     index: usize,
+    previous_is_list: bool,
     fonts: &FontFamilies,
 ) -> AnyElement {
+    let selector = format!("md-block-{file_path}-{index}");
+    let top = markdown_block_top(block, previous_is_list);
     match block {
         MarkdownBlock::Heading { level, spans } => {
-            let (size, above) = match level {
-                1 => (18.0, 12.0),
-                2 => (15.0, 16.0),
-                _ => (13.0, 12.0),
+            let size = match level {
+                1 => 18.0,
+                2 => 15.0,
+                _ => 13.0,
             };
             div()
-                .mt(px(above))
+                .debug_selector(move || selector)
+                .mt(unit(top))
                 .child(render_inline(
                     &format!("md-{file_path}-h{index}"),
                     spans,
@@ -952,14 +1039,15 @@ fn render_block(
                 .into_any_element()
         }
         MarkdownBlock::Paragraph(spans) => div()
-            .mt(px(8.0))
+            .debug_selector(move || selector)
+            .mt(unit(top))
             .child(render_inline(
                 &format!("md-{file_path}-p{index}"),
                 spans,
                 fonts,
                 13.0,
                 FontWeight::NORMAL,
-                colors::TEXT_BODY.to_hsla(),
+                colors::MARKDOWN_TEXT.to_hsla(),
                 colors::ACCENT_TEXT.to_hsla(),
             ))
             .into_any_element(),
@@ -969,13 +1057,17 @@ fn render_block(
                 ListMarker::Ordered(number) => format!("{number}."),
             };
             div()
-                .mt(px(3.0))
-                .pl(px(20.0))
-                .flex()
-                .gap(px(6.0))
+                .debug_selector(move || selector)
+                .relative()
+                .mt(unit(top))
+                .pl(unit(20.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .absolute()
+                        .left(unit(3.0))
+                        .top(unit(0.0))
+                        .text_size(unit(13.0))
+                        .line_height(relative(MARKDOWN_LINE_HEIGHT))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child(marker),
                 )
@@ -985,27 +1077,28 @@ fn render_block(
                     fonts,
                     13.0,
                     FontWeight::NORMAL,
-                    colors::TEXT_BODY.to_hsla(),
+                    colors::MARKDOWN_TEXT.to_hsla(),
                     colors::ACCENT_TEXT.to_hsla(),
                 ))
                 .into_any_element()
         }
         MarkdownBlock::CodeBlock { language, code } => {
             let mut card = div()
-                .mt(px(10.0))
-                .rounded(px(10.0))
+                .debug_selector(move || selector)
+                .mt(unit(top))
+                .rounded(unit(10.0))
                 .bg(colors::BG_WINDOW.to_hsla())
-                .px(px(14.0))
-                .pt(px(8.0))
-                .pb(px(10.0))
+                .px(unit(14.0))
+                .pt(unit(8.0))
+                .pb(unit(10.0))
                 .flex()
                 .flex_col()
-                .gap(px(4.0));
+                .gap(unit(4.0));
             if let Some(language) = language {
                 card = card.child(
                     div()
                         .font_family(fonts.mono.clone())
-                        .text_size(px(10.5))
+                        .text_size(unit(10.5))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child(language.clone()),
                 );
@@ -1017,7 +1110,8 @@ fn render_block(
                     .child(
                         div()
                             .font_family(fonts.mono.clone())
-                            .text_size(px(12.0))
+                            .text_size(unit(12.0))
+                            .line_height(relative(CODE_LINE_HEIGHT))
                             .whitespace_nowrap()
                             .text_color(colors::TEXT_BODY.to_hsla())
                             .child(code.clone()),
@@ -1026,8 +1120,9 @@ fn render_block(
             .into_any_element()
         }
         MarkdownBlock::Rule => div()
-            .mt(px(10.0))
-            .h(px(1.0))
+            .debug_selector(move || selector)
+            .mt(unit(top))
+            .h(gpui::px(1.0))
             .bg(colors::BORDER_FAINT.to_hsla())
             .into_any_element(),
     }
@@ -1037,75 +1132,74 @@ fn render_inline(
     id: &str,
     spans: &[InlineSpan],
     fonts: &FontFamilies,
-    text_size: f32,
+    base_size: f32,
     weight: FontWeight,
     color: gpui::Hsla,
     link_color: gpui::Hsla,
 ) -> AnyElement {
-    let mut text = String::new();
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut code_ranges: Vec<(Range<usize>, SharedString)> = Vec::new();
-    let mut links: Vec<(Range<usize>, String)> = Vec::new();
-
-    for span in spans {
-        let start = text.len();
-        text.push_str(&span.text);
-        let end = text.len();
-        if start == end {
-            continue;
+    let mut container = div().flex().flex_wrap().items_baseline();
+    for (index, piece) in inline_pieces(spans).into_iter().enumerate() {
+        let size = inline_piece_size(base_size, piece.code);
+        let family = if piece.code {
+            fonts.mono.clone()
+        } else {
+            fonts.ui.clone()
+        };
+        let link_url = piece.link.filter(|url| is_allowed_url(url));
+        let piece_color = if piece.code {
+            colors::TEXT.to_hsla()
+        } else if link_url.is_some() {
+            link_color
+        } else {
+            color
+        };
+        let mut highlights = Vec::new();
+        let mut text_style = HighlightStyle::default();
+        if piece.italic {
+            text_style.font_style = Some(FontStyle::Italic);
         }
-        let mut style = HighlightStyle::default();
-        if span.bold {
-            style.font_weight = Some(FontWeight::SEMIBOLD);
+        if piece.code {
+            text_style.background_color = Some(colors::INLINE_CODE_BG.to_hsla());
+            text_style.color = Some(colors::TEXT.to_hsla());
         }
-        if span.italic {
-            style.font_style = Some(FontStyle::Italic);
-        }
-        if span.code {
-            style.background_color = Some(colors::BG_HOVER.to_hsla());
-            code_ranges.push((start..end, fonts.mono.clone()));
-        }
-        if let Some(link) = &span.link
-            && is_allowed_url(link)
-        {
-            style.color = Some(link_color);
-            style.underline = Some(UnderlineStyle {
-                thickness: px(1.0),
+        if link_url.is_some() {
+            text_style.color = Some(link_color);
+            text_style.underline = Some(UnderlineStyle {
+                thickness: gpui::px(1.0),
                 color: Some(link_color),
                 wavy: false,
             });
-            links.push((start..end, link.clone()));
         }
-        if style != HighlightStyle::default() {
-            highlights.push((start..end, style));
+        if text_style != HighlightStyle::default() {
+            highlights.push((0..piece.text.len(), text_style));
         }
+        let len = piece.text.len();
+        let styled = StyledText::new(SharedString::from(piece.text)).with_highlights(highlights);
+        let mut token = div()
+            .flex_none()
+            .whitespace_nowrap()
+            .font_family(family)
+            .text_size(unit(size))
+            .font_weight(if piece.bold {
+                FontWeight::SEMIBOLD
+            } else {
+                weight
+            })
+            .line_height(relative(MARKDOWN_LINE_HEIGHT))
+            .text_color(piece_color);
+        if let Some(url) = link_url {
+            token = token.child(
+                InteractiveText::new(SharedString::from(format!("{id}-t{index}")), styled)
+                    .on_click(std::iter::once(0..len).collect(), move |_, _, app| {
+                        app.open_url(&url);
+                    }),
+            );
+        } else {
+            token = token.child(styled);
+        }
+        container = container.child(token);
     }
-
-    let styled = StyledText::new(text)
-        .with_highlights(highlights)
-        .with_font_family_overrides(code_ranges);
-    let container = div()
-        .text_size(px(text_size))
-        .font_weight(weight)
-        .text_color(color);
-    if links.is_empty() {
-        return container.child(styled).into_any_element();
-    }
-
-    let ranges: Vec<Range<usize>> = links.iter().map(|(range, _)| range.clone()).collect();
-    let urls: Vec<String> = links.into_iter().map(|(_, url)| url).collect();
-    container
-        .child(
-            InteractiveText::new(SharedString::from(id.to_owned()), styled).on_click(
-                ranges,
-                move |index, _, app| {
-                    if let Some(url) = urls.get(index) {
-                        app.open_url(url);
-                    }
-                },
-            ),
-        )
-        .into_any_element()
+    container.into_any_element()
 }
 
 fn is_allowed_url(url: &str) -> bool {
@@ -1113,10 +1207,82 @@ fn is_allowed_url(url: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
 }
 
-fn section_label(label: &'static str) -> gpui::Div {
-    crate::theme::typography(crate::theme::TextRole::Section)
-        .pb(px(6.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors::TEXT_MUTED.to_hsla())
-        .child(label)
+#[cfg(test)]
+mod tests {
+    use super::{
+        InlineSpan, ListMarker, MarkdownBlock, inline_piece_size, inline_pieces, markdown_block_top,
+    };
+
+    fn span(text: &str, code: bool) -> InlineSpan {
+        InlineSpan {
+            text: text.to_owned(),
+            bold: false,
+            italic: false,
+            code,
+            link: None,
+        }
+    }
+
+    #[test]
+    fn inline_code_uses_ninety_two_percent_size() {
+        assert!((inline_piece_size(13.0, true) - 11.96).abs() < 1e-4);
+        assert!((inline_piece_size(13.0, false) - 13.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn inline_pieces_split_plain_words_and_keep_code_spans_whole() {
+        let pieces = inline_pieces(&[
+            span("Use ", false),
+            span("cargo test", true),
+            span(" now", false),
+        ]);
+        let texts: Vec<_> = pieces.iter().map(|piece| piece.text.as_str()).collect();
+        assert_eq!(texts, ["Use ", "cargo test", " ", "now"]);
+        assert!(pieces[1].code);
+        assert!(!pieces[0].code);
+    }
+
+    #[test]
+    fn markdown_list_spacing_is_eight_first_then_three() {
+        let item = MarkdownBlock::ListItem {
+            marker: ListMarker::Bullet,
+            spans: Vec::new(),
+        };
+        assert_eq!(markdown_block_top(&item, false), 8.0);
+        assert_eq!(markdown_block_top(&item, true), 3.0);
+        assert_eq!(
+            markdown_block_top(
+                &MarkdownBlock::Heading {
+                    level: 2,
+                    spans: Vec::new(),
+                },
+                false,
+            ),
+            16.0
+        );
+        assert_eq!(
+            markdown_block_top(
+                &MarkdownBlock::Heading {
+                    level: 1,
+                    spans: Vec::new(),
+                },
+                false,
+            ),
+            12.0
+        );
+        assert_eq!(
+            markdown_block_top(&MarkdownBlock::Paragraph(Vec::new()), false),
+            8.0
+        );
+        assert_eq!(
+            markdown_block_top(
+                &MarkdownBlock::CodeBlock {
+                    language: None,
+                    code: String::new(),
+                },
+                false,
+            ),
+            10.0
+        );
+    }
 }

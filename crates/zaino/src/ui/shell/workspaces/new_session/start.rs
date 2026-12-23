@@ -1,11 +1,11 @@
 use super::*;
-use crate::ui::text_input::composer_field;
+use crate::ui::text_input::composer_field_with_placeholder;
 use zaino_protocol::{SessionCreateParams, SessionPromptParams};
 
 impl ZainoShell {
     pub(super) fn new_composer(
         &self,
-        control: gpui::Stateful<Div>,
+        control: gpui::Div,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -15,14 +15,16 @@ impl ZainoShell {
         };
         let change = cx.weak_entity();
         let submit = cx.weak_entity();
-        let field = composer_field(
+        let field = composer_field_with_placeholder(
             div()
                 .id("new-prompt")
                 .debug_selector(|| "new-prompt".into())
                 .track_focus(focus)
                 .w_full()
-                .min_h(px(48.)),
+                .min_h(unit(46.))
+                .text_size(unit(14.)),
             &draft.prompt,
+            "Describe the job for this session, or reference @files…",
             focus,
             window,
             cx,
@@ -43,66 +45,104 @@ impl ZainoShell {
             _ => "standard-dev",
         };
         let enabled = !draft.prompt.trim().is_empty() && !draft.starting && !self.lineups.busy();
+        let pixels = |n: f32| unit(n).to_pixels(window.rem_size());
+        let shadow = vec![gpui::BoxShadow {
+            color: gpui::black().opacity(0.4),
+            offset: gpui::point(gpui::Pixels::ZERO, pixels(14.)),
+            blur_radius: pixels(34.),
+            spread_radius: gpui::Pixels::ZERO,
+            inset: false,
+        }];
+        let attach = div()
+            .id("reference-file")
+            .debug_selector(|| "reference-file".into())
+            .keyboard_control()
+            .cursor_pointer()
+            .flex_none()
+            .size(unit(28.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(unit(16.))
+            .text_color(colors::TEXT_2.to_hsla())
+            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+            .on_click(cx.listener(|shell, _, window, cx| {
+                let draft = &mut shell.workspace_shell.new_session;
+                if !draft.prompt.is_empty() {
+                    draft.prompt.push(' ');
+                }
+                draft.prompt.push('@');
+                if let Some(focus) = &draft.prompt_focus {
+                    focus.focus(window, cx);
+                }
+                cx.notify();
+            }))
+            .child("+");
+        let mut start = div()
+            .id("start-session")
+            .debug_selector(|| "start-session".into())
+            .keyboard_control()
+            .cursor_pointer()
+            .flex_none()
+            .size(unit(32.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(unit(14.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .bg(if enabled {
+                colors::PRIMARY_BG
+            } else {
+                colors::BG_HOVER
+            }
+            .to_hsla())
+            .text_color(
+                if enabled {
+                    colors::PRIMARY_FG
+                } else {
+                    colors::TEXT_MUTED
+                }
+                .to_hsla(),
+            )
+            .on_click(cx.listener(|shell, _, _, cx| shell.start_session(cx)))
+            .child(if draft.starting { "…" } else { "↑" });
+        if enabled {
+            start = start.hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()));
+        }
         div()
+            .debug_selector(|| "new-composer".into())
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .p(px(12.))
-            .rounded(px(16.))
+            .gap(unit(6.))
+            .pt(unit(14.))
+            .pr(unit(12.))
+            .pb(unit(10.))
+            .pl(unit(16.))
+            .rounded(unit(18.))
             .border_1()
             .border_color(colors::BORDER_STRONG.to_hsla())
             .bg(colors::BG_INPUT.to_hsla())
+            .shadow(shadow)
             .child(field)
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
-                    .child(
-                        button("reference-file".into())
-                            .child("+")
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                let draft = &mut shell.workspace_shell.new_session;
-                                if !draft.prompt.is_empty() {
-                                    draft.prompt.push(' ');
-                                }
-                                draft.prompt.push('@');
-                                if let Some(focus) = &draft.prompt_focus {
-                                    focus.focus(window, cx);
-                                }
-                                cx.notify();
-                            })),
-                    )
+                    .gap(unit(6.))
+                    .child(attach)
                     .child(control)
                     .child(
                         div()
-                            .flex_1()
-                            .text_size(px(11.))
+                            .debug_selector(|| "new-policy".into())
+                            .px(unit(6.))
+                            .text_size(unit(12.))
                             .text_color(colors::TEXT_MUTED.to_hsla())
                             .child(policy),
                     )
-                    .child(
-                        button("start-session".into())
-                            .w(px(32.))
-                            .justify_center()
-                            .bg(if enabled {
-                                colors::PRIMARY_BG
-                            } else {
-                                colors::BG_HOVER
-                            }
-                            .to_hsla())
-                            .text_color(
-                                if enabled {
-                                    colors::PRIMARY_FG
-                                } else {
-                                    colors::TEXT_MUTED
-                                }
-                                .to_hsla(),
-                            )
-                            .child(if draft.starting { "…" } else { "↑" })
-                            .on_click(cx.listener(|shell, _, _, cx| shell.start_session(cx))),
-                    ),
+                    .child(div().flex_1())
+                    .child(start),
             )
     }
 

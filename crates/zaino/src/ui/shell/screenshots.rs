@@ -137,6 +137,12 @@ fn capture_client_views() -> anyhow::Result<()> {
                 shell.usage.clear_suggestion_for_screenshot();
                 shell.lineups.settle_highlight_for_screenshot();
             }
+            if shell.state.route == NavRoute::AgentConfig(AgentConfigMode::Effective) {
+                shell.effective_view.update(
+                    cx,
+                    crate::ui::views::EffectiveConfigView::settle_for_screenshot,
+                );
+            }
             window.refresh();
             cx.notify();
         })?;
@@ -257,6 +263,19 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.toggle_panel(cx);
         s.open_new_session_tab(cx);
     })?;
+    shot("06-new-session-workspace-menu", &|s, _, _| {
+        s.screenshot_new_session_menu("workspace");
+    })?;
+    shot("06-new-session-lineup-menu", &|s, _, _| {
+        s.screenshot_new_session_menu("lineup");
+    })?;
+    shot("06-new-session-model-menu", &|s, _, _| {
+        s.screenshot_new_session_menu("model");
+    })?;
+    shot("06-new-session-pack", &|s, _, _| {
+        s.screenshot_new_session_menu("none");
+        s.screenshot_expand_new_session_pack();
+    })?;
     shot("07-lineups", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Lineups, w, cx);
         s.lineups.freeze_orb(0.6, None, cx);
@@ -303,6 +322,17 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     shot("08-agent-config", &|s, _, cx| {
         s.open_store_file("skills/auth-oauth-pkce/SKILL.md", cx);
+    })?;
+    shot("08-agent-config-regenerate", &|s, _, cx| {
+        s.files_view.update(cx, |view, cx| {
+            view.freeze_regenerate_bar_for_screenshot(0.5, cx);
+        });
+    })?;
+    shot("24-skill-in-sync", &|s, _, cx| {
+        s.open_store_file("skills/rust-gpui-views/SKILL.md", cx);
+    })?;
+    shot("25-skill-no-frontmatter", &|s, _, cx| {
+        s.open_store_file("skills/cargo-nextest/SKILL.md", cx);
     })?;
     shot("effective", &|s, _, cx| {
         s.set_agent_config_mode(AgentConfigMode::Effective, cx);

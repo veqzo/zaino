@@ -424,7 +424,66 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("10-settings", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Settings, w, cx);
     })?;
-    shot("10-settings-lower", &|_, w, cx| {
+    shot("11-hold-to-delete", &|s, w, cx| {
+        let fonts = s.fonts.clone();
+        let dialog =
+            cx.new(|cx| {
+                crate::ui::hold_delete::HoldDeleteDialog::new(
+                    crate::ui::hold_delete::HoldDeleteProps {
+                        title: "Delete worktree".into(),
+                        explanation:
+                            "This removes zaino-wt-login and its 2 sessions. It can’t be undone."
+                                .into(),
+                        item_name: "zaino-wt-login".into(),
+                        branch: "feat/pkce-login".into(),
+                    },
+                    fonts,
+                    |_, _| {},
+                    cx,
+                )
+            });
+        dialog.update(cx, |dialog, cx| {
+            dialog.show_state_for_screenshot(0.625, false, cx);
+        });
+        s.hold_delete_dialog = Some(dialog);
+        w.defer(cx, |window, cx| {
+            if let Ok(keystroke) = gpui::Keystroke::parse("f24") {
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            }
+        });
+    })?;
+    shot("253-hold-delete-idle", &|s, _, cx| {
+        if let Some(dialog) = s.hold_delete_dialog.clone() {
+            dialog.update(cx, |dialog, cx| {
+                dialog.show_state_for_screenshot(0.0, false, cx);
+            });
+        }
+    })?;
+    shot("253-hold-delete-done", &|s, _, cx| {
+        if let Some(dialog) = s.hold_delete_dialog.clone() {
+            dialog.update(cx, |dialog, cx| {
+                dialog.show_state_for_screenshot(1.0, true, cx);
+            });
+        }
+    })?;
+    shot("253-hold-delete-reduced", &|s, _, cx| {
+        cx.set_reduce_motion(true);
+        if let Some(dialog) = s.hold_delete_dialog.clone() {
+            dialog.update(cx, |dialog, cx| {
+                dialog.show_state_for_screenshot(0.625, false, cx);
+            });
+        }
+    })?;
+    shot("10-settings-lower", &|s, w, cx| {
+        s.hold_delete_dialog = None;
+        cx.set_reduce_motion(false);
         w.dispatch_event(
             gpui::PlatformInput::Scroll(gpui::ScrollEvent {
                 position: gpui::point(px(760.), px(500.)),

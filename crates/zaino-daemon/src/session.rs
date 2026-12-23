@@ -7,6 +7,7 @@ mod credential_relay;
 mod discovery;
 pub(crate) mod gh_write;
 pub(crate) mod github;
+mod program;
 mod progress;
 pub(crate) mod store;
 pub(crate) mod ticket_cache;

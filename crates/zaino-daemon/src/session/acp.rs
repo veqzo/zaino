@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use zaino_harness::{AcpLaunchSpec, Harness, LimitSignal};
 use zaino_protocol::{SessionDto, SessionSelection, SessionSelectionOption};
 
+use super::program::resolve_program_in_env;
+
 const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type PendingResponses = Arc<StdMutex<HashMap<i64, PendingResponse>>>;
@@ -246,7 +248,11 @@ impl AcpClient {
         secrets: Option<zaino_config::SecretMap>,
         harness: Option<Harness>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpIncoming>), AcpError> {
-        let mut cmd = Command::new(&spec.program);
+        // Resolve command scripts ourselves: Windows lookup uses PATHEXT, and `Command`
+        // runs a resolved `.cmd`/`.bat` through `cmd.exe` with its batch-safe quoting.
+        // Arguments stay in `Command::args`; never assemble a shell command line here.
+        let program = resolve_program_in_env(&spec.program, &spec.env);
+        let mut cmd = Command::new(program.as_deref().unwrap_or(spec.program.as_path()));
         cmd.args(&spec.args)
             .current_dir(cwd)
             .envs(&spec.env)

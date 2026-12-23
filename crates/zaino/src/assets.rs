@@ -38,6 +38,8 @@ pub enum IconName {
     Search,
     /// Workspace group chevron (`icons/chevron.svg`).
     Chevron,
+    /// Plain file icon for binary diff previews (`icons/file.svg`).
+    File,
 }
 
 impl IconName {
@@ -57,11 +59,12 @@ impl IconName {
             Self::NewSession => "icons/new-session.svg",
             Self::Search => "icons/search.svg",
             Self::Chevron => "icons/chevron.svg",
+            Self::File => "icons/file.svg",
         }
     }
 
     /// All icons defined in `DESIGN.md` §4, the sidebar additions and Send.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Harness(HarnessKind::DEFAULT),
         Self::Codex,
         Self::Gemini,
@@ -76,6 +79,7 @@ impl IconName {
         Self::NewSession,
         Self::Search,
         Self::Chevron,
+        Self::File,
     ];
 }
 
@@ -161,7 +165,7 @@ mod tests {
             assert!(svg.contains("viewBox=\"0 0 16 16\""));
             assert!(svg.contains("stroke-width=\"1.5\""));
         }
-        assert_eq!(assets.list("icons").expect("list").len(), 14);
+        assert_eq!(assets.list("icons").expect("list").len(), 15);
     }
 
     #[test]

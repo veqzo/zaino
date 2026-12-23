@@ -7,12 +7,28 @@ use gpui::{
 
 use super::ZainoShell;
 
-use crate::theme::colors;
+use crate::theme::{colors, unit};
 
 const MENU_WIDTH: f32 = 220.0;
-const MENU_HEIGHT_ESTIMATE: f32 = 148.0;
 const ITEM_HEIGHT: f32 = 30.0;
+const MENU_PADDING: f32 = 5.0;
+const DIVIDER_HEIGHT: f32 = 1.0;
+const DIVIDER_GAP: f32 = 4.0;
 const WINDOW_MARGIN: f32 = 8.0;
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "context menu actions fit in f32 pixels"
+)]
+fn menu_height(actions: usize, dividers: usize) -> f32 {
+    MENU_PADDING * 2.0
+        + actions as f32 * ITEM_HEIGHT
+        + dividers as f32 * (DIVIDER_HEIGHT + DIVIDER_GAP * 2.0)
+}
+
+fn is_divider(action: ContextAction) -> bool {
+    matches!(action, ContextAction::CopyBranch | ContextAction::Bind)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ContextAction {
@@ -42,7 +58,7 @@ impl ContextAction {
             Self::Bind => "Bind to Ticket…",
             Self::NoTicket => "No Ticket",
             Self::Unpin => "Remove pin",
-            Self::Refresh => "Refresh",
+            Self::Refresh => "Refresh Ticket",
             Self::Archive => "Archive session",
         }
     }
@@ -126,16 +142,17 @@ impl ZainoShell {
         let mut actions = ContextAction::ALL.to_vec();
         if self.show_github_tickets(cx) {
             actions.extend([ContextAction::Bind, ContextAction::NoTicket]);
-            if self
+            let progress = self
                 .workspace_shell
                 .model
                 .session(session_id)
-                .and_then(|s| s.progress.as_ref())
-                .is_some_and(|p| p.pinned)
-            {
+                .and_then(|s| s.progress.as_ref());
+            if progress.is_some_and(|p| p.pinned) {
                 actions.push(ContextAction::Unpin);
             }
-            actions.push(ContextAction::Refresh);
+            if progress.and_then(|p| p.binding.as_ref()).is_some() {
+                actions.push(ContextAction::Refresh);
+            }
         }
         self.context_menu.open = Some(OpenMenu {
             actions,
@@ -242,19 +259,25 @@ impl ZainoShell {
             menu.actions.truncate(ContextAction::ALL.len());
             menu.selected = menu.selected.min(menu.actions.len() - 1);
         }
+        let rem = window.rem_size();
+        let menu_width = f32::from(unit(MENU_WIDTH).to_pixels(rem));
+        let margin = f32::from(unit(WINDOW_MARGIN).to_pixels(rem));
+        let dividers = menu
+            .actions
+            .iter()
+            .copied()
+            .filter(|action| is_divider(*action))
+            .count();
+        let height = f32::from(unit(menu_height(menu.actions.len(), dividers)).to_pixels(rem));
         let viewport = window.viewport_size();
-        let raw = menu.position.unwrap_or(point(px(212.0), px(120.0)));
-        let max_x = (f32::from(viewport.width) - MENU_WIDTH - WINDOW_MARGIN).max(WINDOW_MARGIN);
-        let max_y = (f32::from(viewport.height)
-            - MENU_HEIGHT_ESTIMATE
-            - ITEM_HEIGHT
-                * f32::from(
-                    u8::try_from(menu.actions.len() - ContextAction::ALL.len()).unwrap_or_default(),
-                )
-            - WINDOW_MARGIN)
-            .max(WINDOW_MARGIN);
-        let x = f32::from(raw.x).clamp(WINDOW_MARGIN, max_x);
-        let y = f32::from(raw.y).clamp(WINDOW_MARGIN, max_y);
+        let raw = menu.position.unwrap_or(point(
+            unit(212.0).to_pixels(rem),
+            unit(120.0).to_pixels(rem),
+        ));
+        let max_x = (f32::from(viewport.width) - menu_width - margin).max(margin);
+        let max_y = (f32::from(viewport.height) - height - margin).max(margin);
+        let x = f32::from(raw.x).clamp(margin, max_x);
+        let y = f32::from(raw.y).clamp(margin, max_y);
 
         let selected = menu.selected;
         let session_id = menu.session_id.clone();
@@ -267,8 +290,8 @@ impl ZainoShell {
             .absolute()
             .left(px(x))
             .top(px(y))
-            .w(px(MENU_WIDTH))
-            .p(crate::theme::unit(5.))
+            .w(unit(MENU_WIDTH))
+            .p(unit(MENU_PADDING))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -277,13 +300,17 @@ impl ZainoShell {
             .flex()
             .flex_col();
 
+        let mut divider_index = 0usize;
         for (idx, action) in menu.actions.iter().copied().enumerate() {
-            if idx == 2 {
+            if is_divider(action) {
+                divider_index += 1;
+                let selector = format!("context-menu-divider-{divider_index}");
                 card = card.child(
                     div()
-                        .h(px(1.0))
-                        .my(px(4.0))
-                        .mx(px(4.0))
+                        .debug_selector(move || selector.clone())
+                        .h(px(DIVIDER_HEIGHT))
+                        .my(unit(DIVIDER_GAP))
+                        .mx(unit(DIVIDER_GAP))
                         .bg(colors::BG_SEGMENT.to_hsla()),
                 );
             }
@@ -293,9 +320,9 @@ impl ZainoShell {
             let mut row = div()
                 .id(selector)
                 .debug_selector(move || selector.into())
-                .h(px(ITEM_HEIGHT))
-                .px(px(8.0))
-                .rounded(px(8.0))
+                .h(unit(ITEM_HEIGHT))
+                .px(unit(10.0))
+                .rounded(unit(8.0))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -313,7 +340,7 @@ impl ZainoShell {
                 }))
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(unit(12.5))
                         .text_color(
                             if action == ContextAction::Archive {
                                 colors::DANGER
@@ -327,7 +354,7 @@ impl ZainoShell {
             if let Some(hint) = action.hint() {
                 row = row.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(unit(11.0))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child(hint),
                 );

@@ -36,6 +36,7 @@ fn capture_client_views() -> anyhow::Result<()> {
     );
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
     let client = Arc::new(MockDaemonClient::new());
+    let diff_client = client.clone();
     let (session, subagents) = runtime.block_on(demo::populate(&client))?;
     client.set_suggestions(zaino_protocol::DirectoriesSuggestResult {
         directories: vec![zaino_protocol::SuggestedDirectory {
@@ -174,8 +175,29 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.usage.pins_open = false;
         s.open_context_menu(&session, Some(gpui::point(px(160.), px(190.))), w, cx);
     })?;
+    shot("20b-session-context-menu-ticket", &|s, w, cx| {
+        if let Some(current) = s.workspace_shell.model.session(&session) {
+            let mut dto = (**current).clone();
+            dto.progress = Some(zaino_protocol::SessionProgress {
+                binding: Some(zaino_protocol::TicketBinding {
+                    repo: "octo/zaino".into(),
+                    number: 42,
+                    source: zaino_protocol::BindingSource::Branch,
+                }),
+                pinned: true,
+                ..Default::default()
+            });
+            s.workspace_shell.model.refresh_session(dto);
+        }
+        s.open_context_menu(&session, Some(gpui::point(px(160.), px(190.))), w, cx);
+    })?;
     shot("bind-ticket", &|s, w, cx| {
         s.context_menu.close(w, cx);
+        if let Some(current) = s.workspace_shell.model.session(&session) {
+            let mut dto = (**current).clone();
+            dto.progress = None;
+            s.workspace_shell.model.refresh_session(dto);
+        }
         s.open_pin(&session, w, cx);
     })?;
     shot("completion", &|s, _, cx| {
@@ -250,7 +272,63 @@ fn capture_client_views() -> anyhow::Result<()> {
             })
         });
     })?;
+    shot("15-diff-long-file", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| {
+            m.open(Tab::Diff {
+                session: session.clone(),
+                path: demo::LONG_FILE.into(),
+            })
+        });
+    })?;
+    shot("15-diff-long-file", &|s, _, cx| {
+        s.screenshot_scroll_diff(0.0, 750.0, cx);
+    })?;
+    shot("16-diff-long-lines", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| {
+            m.open(Tab::Diff {
+                session: session.clone(),
+                path: demo::LONG_LINES_FILE.into(),
+            })
+        });
+    })?;
+    shot("16b-diff-long-lines-scrolled", &|s, _, cx| {
+        s.screenshot_scroll_diff(300.0, 0.0, cx);
+    })?;
+    shot("17-diff-new-file", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| {
+            m.open(Tab::Diff {
+                session: session.clone(),
+                path: demo::NEW_FILE.into(),
+            })
+        });
+    })?;
+    shot("18-diff-deleted-file", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| {
+            m.open(Tab::Diff {
+                session: session.clone(),
+                path: demo::DELETED_FILE.into(),
+            })
+        });
+    })?;
+    shot("19-diff-binary", &|s, _, cx| {
+        s.change_workspace_tabs(cx, |m| {
+            m.open(Tab::Diff {
+                session: session.clone(),
+                path: demo::BINARY_FILE.into(),
+            })
+        });
+    })?;
+    shot("diff-failed-retry", &|s, _, cx| {
+        diff_client.set_diff_failure(Some("The Daemon is offline.".into()));
+        s.change_workspace_tabs(cx, |m| {
+            m.open(Tab::Diff {
+                session: session.clone(),
+                path: demo::NEW_FILE.into(),
+            })
+        });
+    })?;
     shot("06-new-session", &|s, _, cx| {
+        diff_client.set_diff_failure(None);
         s.toggle_panel(cx);
         s.open_new_session_tab(cx);
     })?;

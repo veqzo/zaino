@@ -1019,7 +1019,7 @@ impl ZainoShell {
     fn workspace_body(&mut self, window: &mut Window, cx: &mut Context<Self>, now: Instant) -> Div {
         let active = self.workspace_shell.model.active().cloned();
         if matches!(active, Some(Tab::Diff { .. })) {
-            return self.render_diff(cx);
+            return self.render_diff(window, cx);
         }
         if let Some(Tab::Session(id)) = active.as_ref()
             && let Some(session) = self.workspace_shell.model.session(id).cloned()

@@ -405,6 +405,24 @@ async fn limit_toast_offers_return_only_after_reset(app: &mut TestAppContext) {
     );
 }
 
+/// The notice opens and collapses on GPUI's clock, so a wait has to advance it.
+fn settle_notice(view: &mut VisualTestContext) {
+    view.background_executor
+        .advance_clock(Duration::from_millis(250));
+    view.update(|window, _| window.refresh());
+    view.run_until_parked();
+}
+
+fn notice_open(view: &mut VisualTestContext) -> bool {
+    settle_notice(view);
+    view.debug_bounds("usage-switch").is_some()
+}
+
+fn notice_closed(view: &mut VisualTestContext) -> bool {
+    settle_notice(view);
+    view.debug_bounds("usage-notice").is_none()
+}
+
 #[gpui::test]
 async fn usage_notice_switches_only_on_confirmation_and_offers_switch_back(
     app: &mut TestAppContext,
@@ -413,9 +431,7 @@ async fn usage_notice_switches_only_on_confirmation_and_offers_switch_back(
     let client = switching_client();
     client.set_usage(fixture(HarnessKind::Claude, 75.0, 1.0, RESET - 100));
     let view = start(app, &rt, &client).await;
-    wait_for(view, &rt, "threshold notice did not appear", |view| {
-        view.debug_bounds("usage-switch").is_some()
-    });
+    wait_for(view, &rt, "threshold notice did not appear", notice_open);
     assert_eq!(
         client
             .lineup_list()
@@ -426,9 +442,12 @@ async fn usage_notice_switches_only_on_confirmation_and_offers_switch_back(
         Some("day")
     );
     click(view, "usage-switch");
-    wait_for(view, &rt, "notice did not close after switch", |view| {
-        view.debug_bounds("usage-notice").is_none()
-    });
+    wait_for(
+        view,
+        &rt,
+        "notice did not close after switch",
+        notice_closed,
+    );
     assert_eq!(
         client
             .lineup_list()
@@ -439,13 +458,9 @@ async fn usage_notice_switches_only_on_confirmation_and_offers_switch_back(
         Some("alternate")
     );
     client.set_usage(fixture(HarnessKind::Claude, 0.0, 1.0, RESET + 100));
-    wait_for(view, &rt, "switch-back offer did not appear", |view| {
-        view.debug_bounds("usage-switch").is_some()
-    });
+    wait_for(view, &rt, "switch-back offer did not appear", notice_open);
     click(view, "usage-switch");
-    wait_for(view, &rt, "switch-back offer did not close", |view| {
-        view.debug_bounds("usage-notice").is_none()
-    });
+    wait_for(view, &rt, "switch-back offer did not close", notice_closed);
     assert_eq!(
         client
             .lineup_list()

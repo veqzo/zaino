@@ -3,16 +3,17 @@ use std::time::Instant;
 
 use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, svg,
+    Styled as _, Window, div,
 };
 use zaino_protocol::{SessionCancelParams, SessionDto, SessionPromptParams, SessionStateKind};
 
 use super::motion_enabled;
 use super::timeline::HarnessCommand;
 use super::{ZainoShell, harness_display_name};
+use crate::assets::IconName;
 use crate::model::progress::SessionProgressView;
 use crate::theme::{colors, unit};
-use crate::ui::components::{Button, button as shared_button, context_chip, floating_shadow};
+use crate::ui::components::{Button, button as shared_button, context_chip, floating_shadow, icon};
 use crate::ui::{KeyboardControl as _, progress_pill, text_input::session_composer_field};
 
 const ZAINO_COMMANDS: &[(&str, &str)] = &[
@@ -223,14 +224,15 @@ impl ZainoShell {
             .p(unit(0.0))
             .child(
                 div().debug_selector(|| "session-send-icon".into()).child(
-                    svg().path("icons/send.svg").size(unit(16.0)).text_color(
+                    icon(
+                        IconName::Send,
                         if enabled {
                             colors::PRIMARY_FG
                         } else {
                             colors::TEXT_MUTED
-                        }
-                        .to_hsla(),
-                    ),
+                        },
+                    )
+                    .size(unit(16.0)),
                 ),
             )
             .on_click(cx.listener(move |shell, _, _, cx| {
@@ -338,12 +340,7 @@ impl ZainoShell {
                         .text_color(color)
                         .child(initial),
                 )
-                .child(
-                    svg()
-                        .path("icons/branch.svg")
-                        .size(unit(12.0))
-                        .text_color(colors::TEXT_MUTED.to_hsla()),
-                )
+                .child(icon(IconName::Branch, colors::TEXT_MUTED).size(unit(12.0)))
                 .child(
                     div()
                         .font_family(self.fonts.mono.clone())

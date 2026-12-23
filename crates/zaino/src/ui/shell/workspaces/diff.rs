@@ -154,12 +154,12 @@ use crate::model::effective::BAR_SEGMENTS;
 use crate::motion::Tween;
 use crate::theme::{ColorToken, colors, layout, unit};
 use crate::ui::KeyboardControl as _;
-use crate::ui::components::{Button, button as shared_button};
+use crate::ui::components::{Button, button as shared_button, icon};
 use crate::ui::segmented::StackedBar;
 use gpui::{
     Context, Div, InteractiveElement as _, IntoElement as _, ListAlignment, ListState,
     ParentElement as _, Pixels, Stateful, StatefulInteractiveElement as _, Styled as _, Window,
-    div, list, px, svg,
+    div, list, px,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -996,12 +996,7 @@ fn icon_tile(selector: &'static str) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            svg()
-                .path(IconName::File.asset_path())
-                .size(unit(20.0))
-                .text_color(colors::TEXT_2.to_hsla()),
-        )
+        .child(icon(IconName::File, colors::TEXT_2).size(unit(20.0)))
 }
 
 fn separator_view(hunk: &Hunk, sticky: bool) -> Div {

@@ -15,15 +15,13 @@ use crate::theme::{colors, layout};
 
 /// Pixel Wave duration (`DESIGN.md` §5.4 A).
 pub(crate) const DURATION: Duration = Duration::from_millis(1100);
-/// GPUI's default rem size at 100 % UI scale.
-pub(crate) const BASE_REM: f32 = 16.0;
 /// Wave cell alpha (`DESIGN.md` §5.4 A).
 const CELL_ALPHA: f32 = 0.55;
 
 /// Converts the window rem size into the wave scale factor.
 pub(crate) fn rem_scale(rem: f32) -> f32 {
     if rem.is_finite() && rem > 0.0 {
-        rem / BASE_REM
+        f32::from(crate::theme::unit(1.).to_pixels(px(rem)))
     } else {
         1.0
     }

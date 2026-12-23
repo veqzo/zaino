@@ -126,7 +126,7 @@ enum SessionStart {
 
 impl Default for Timeline {
     fn default() -> Self {
-        let list = ListState::new(0, ListAlignment::Top, px(180.0));
+        let list = ListState::new(0, ListAlignment::Top, px(180.0)); // fixed-px: virtual list prefetch distance
         list.set_follow_mode(FollowMode::Tail);
         Self {
             seq: 0,

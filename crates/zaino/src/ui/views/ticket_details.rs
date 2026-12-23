@@ -111,13 +111,13 @@ pub(crate) fn render_ticket_details<V: 'static>(
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .flex()
         .flex_col()
-        .gap(px(8.0));
+        .gap(crate::theme::unit(8.0));
 
     let header_selector = format!("ticket-details-header-{}", view.header);
     card = card.child(
         div()
             .debug_selector(move || header_selector.clone())
-            .text_size(px(13.0))
+            .text_size(crate::theme::unit(13.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(
                 if view.unavailable {
@@ -166,7 +166,7 @@ pub(crate) fn render_ticket_details<V: 'static>(
         card = card.child(
             div()
                 .debug_selector(move || selector.clone())
-                .text_size(px(11.5))
+                .text_size(crate::theme::unit(11.5))
                 .text_color(colors::WARNING.to_hsla())
                 .child(reason.clone()),
         );
@@ -176,43 +176,48 @@ pub(crate) fn render_ticket_details<V: 'static>(
         card = card.child(
             div()
                 .debug_selector(move || selector.clone())
-                .text_size(px(11.5))
+                .text_size(crate::theme::unit(11.5))
                 .text_color(colors::TEXT_2.to_hsla())
                 .child(recovery.clone()),
         );
     }
 
-    let mut actions = div().flex().items_center().gap(px(8.0)).pt(px(4.0)).child(
-        div()
-            .id("ticket-details-refresh")
-            .track_focus(first)
-            .debug_selector(|| "ticket-details-refresh".into())
-            .h(px(28.0))
-            .px(px(10.0))
-            .rounded(px(layout::BUTTON_RADIUS))
-            .border_1()
-            .border_color(colors::BORDER.to_hsla())
-            .text_size(px(12.0))
-            .text_color(colors::TEXT_2.to_hsla())
-            .cursor_pointer()
-            .keyboard_control()
-            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                on_refresh(this, window, cx);
-            }))
-            .child("Refresh"),
-    );
+    let mut actions = div()
+        .flex()
+        .items_center()
+        .gap(crate::theme::unit(8.0))
+        .pt(crate::theme::unit(4.0))
+        .child(
+            div()
+                .id("ticket-details-refresh")
+                .track_focus(first)
+                .debug_selector(|| "ticket-details-refresh".into())
+                .h(crate::theme::unit(28.0))
+                .px(crate::theme::unit(10.0))
+                .rounded(crate::theme::unit(layout::BUTTON_RADIUS))
+                .border_1()
+                .border_color(colors::BORDER.to_hsla())
+                .text_size(crate::theme::unit(12.0))
+                .text_color(colors::TEXT_2.to_hsla())
+                .cursor_pointer()
+                .keyboard_control()
+                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_refresh(this, window, cx);
+                }))
+                .child("Refresh"),
+        );
     if let Some(open_url) = view.ticket_url.clone() {
         actions = actions.child(
             div()
                 .id("ticket-details-open-github")
                 .debug_selector(|| "ticket-details-open-github".into())
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(layout::BUTTON_RADIUS))
+                .h(crate::theme::unit(28.0))
+                .px(crate::theme::unit(10.0))
+                .rounded(crate::theme::unit(layout::BUTTON_RADIUS))
                 .border_1()
                 .border_color(colors::BORDER.to_hsla())
-                .text_size(px(12.0))
+                .text_size(crate::theme::unit(12.0))
                 .text_color(colors::TEXT_2.to_hsla())
                 .cursor_pointer()
                 .keyboard_control()
@@ -223,7 +228,7 @@ pub(crate) fn render_ticket_details<V: 'static>(
                 .child("Open on GitHub"),
         );
     }
-    let mut pins = div().flex().gap(px(8.0));
+    let mut pins = div().flex().gap(crate::theme::unit(8.0));
     let on_pin = std::rc::Rc::new(on_pin);
     for (remove, id, label) in [
         (false, "ticket-details-change", "Change Ticket…"),
@@ -237,12 +242,12 @@ pub(crate) fn render_ticket_details<V: 'static>(
             div()
                 .id(id)
                 .debug_selector(move || id.into())
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(layout::BUTTON_RADIUS))
+                .h(crate::theme::unit(28.0))
+                .px(crate::theme::unit(10.0))
+                .rounded(crate::theme::unit(layout::BUTTON_RADIUS))
                 .border_1()
                 .border_color(colors::BORDER.to_hsla())
-                .text_size(px(12.0))
+                .text_size(crate::theme::unit(12.0))
                 .text_color(colors::TEXT_2.to_hsla())
                 .cursor_pointer()
                 .keyboard_control()
@@ -262,8 +267,8 @@ fn details_row(label: &'static str, value: String, selector: &'static str) -> Di
         .flex()
         .items_start()
         .justify_between()
-        .gap(px(12.0))
-        .text_size(px(12.0))
+        .gap(crate::theme::unit(12.0))
+        .text_size(crate::theme::unit(12.0))
         .child(
             div()
                 .flex_shrink_0()

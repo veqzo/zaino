@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px, svg,
+    Styled as _, Window, div, svg,
 };
 use zaino_protocol::{SessionCancelParams, SessionDto, SessionPromptParams, SessionStateKind};
 
@@ -467,7 +467,7 @@ impl ZainoShell {
                 shell.dismiss_completion(&dismiss_id, window, cx);
             }))
             .overflow_y_scroll()
-            .max_h(px(180.))
+            .max_h(unit(180.))
             .p(crate::theme::unit(5.));
         if is_path_menu
             && self
@@ -478,9 +478,9 @@ impl ZainoShell {
             menu = menu.child(
                 div()
                     .debug_selector(|| "completion-degraded-notice".into())
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_size(px(11.))
+                    .px(unit(8.))
+                    .py(unit(4.))
+                    .text_size(unit(11.))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child("File watch degraded; results refresh every 2 s."),
             );
@@ -500,10 +500,10 @@ impl ZainoShell {
                             .debug_selector(|| format!("completion-{path}"))
                             .keyboard_control()
                             .cursor_pointer()
-                            .rounded(px(8.))
-                            .px(px(8.))
-                            .py(px(5.))
-                            .text_size(px(12.))
+                            .rounded(unit(8.))
+                            .px(unit(8.))
+                            .py(unit(5.))
+                            .text_size(unit(12.))
                             .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
                             .child(label)
                             .on_click(cx.listener(move |shell, _, window, cx| {
@@ -539,20 +539,20 @@ impl ZainoShell {
                             .debug_selector(move || format!("completion-{selector_name}"))
                             .keyboard_control()
                             .cursor_pointer()
-                            .rounded(px(8.))
-                            .px(px(8.))
-                            .py(px(5.))
-                            .text_size(px(12.))
+                            .rounded(unit(8.))
+                            .px(unit(8.))
+                            .py(unit(5.))
+                            .text_size(unit(12.))
                             .flex()
                             .justify_between()
                             .items_center()
-                            .gap(px(12.))
+                            .gap(unit(12.))
                             .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
                             .child(insert.clone())
                             .child(
                                 div()
                                     .debug_selector(move || selector_source.clone())
-                                    .text_size(px(11.))
+                                    .text_size(unit(11.))
                                     .text_color(colors::TEXT_MUTED.to_hsla())
                                     .child(source),
                             )

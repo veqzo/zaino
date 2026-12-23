@@ -442,3 +442,7 @@ mod tests {
         assert!(!ColorToken::opaque(0x12_34_56).has_alpha);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/ui_scale.rs"]
+mod ui_scale;

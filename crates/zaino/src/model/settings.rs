@@ -86,6 +86,9 @@ pub(crate) enum UiScale {
 }
 
 impl UiScale {
+    pub(crate) fn rem_size(self) -> gpui::Pixels {
+        gpui::px(crate::theme::BASE_REM * f32::from(self as u8) / 100.)
+    }
     pub(crate) const fn step(self, increase: bool) -> Self {
         match (self, increase) {
             (Self::Normal, true) | (Self::Large, false) => Self::Medium,
@@ -1294,7 +1297,7 @@ mod tests {
 
 #[test]
 fn device_scale_round_trip() {
-    for (json, expected) in [(r#"{}"#, "100"), (r#"{"ui_scale":"125"}"#, "125")] {
+    for (json, expected) in [("{}", "100"), (r#"{"ui_scale":"125"}"#, "125")] {
         let settings: ClientSettings = serde_json::from_str(json).expect("settings");
         assert_eq!(
             serde_json::to_value(settings).expect("serialize")["ui_scale"],

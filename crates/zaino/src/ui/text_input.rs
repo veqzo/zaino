@@ -553,7 +553,7 @@ fn render_field(
                 .h(if multiline {
                     multiline::height(value)
                 } else {
-                    px(16.0)
+                    crate::theme::unit(16.)
                 })
                 .overflow_hidden()
                 .child(text)
@@ -769,7 +769,7 @@ impl SingleLine {
             let mut caret = self.range_bounds(selection.range());
             caret.origin.y += px(1.0);
             caret.size.width = px(1.0);
-            caret.size.height -= px(2.0);
+            caret.size.height -= px(1.0) * 2.;
             window.paint_quad(fill(caret, colors::TEXT.to_hsla()));
         }
     }

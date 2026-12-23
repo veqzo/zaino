@@ -312,7 +312,7 @@ pub fn window_options() -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("Zaino".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(12.0), px(12.0))),
+            traffic_light_position: Some(point(px(12.0), px(12.0))), // fixed-px: macOS native traffic light inset
         }),
         app_owns_titlebar_drag: true,
         window_decorations: Some(WindowDecorations::Client),

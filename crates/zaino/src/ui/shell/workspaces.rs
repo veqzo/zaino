@@ -600,12 +600,8 @@ impl ZainoShell {
             .child(crate::ui::scrollbar::scrolled("workspace-tree", tree))
     }
 
-    pub(super) fn render_tabs(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        now: Instant,
-    ) -> Div {
+    pub(super) fn render_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let now = cx.background_executor().now();
         let workspace = &mut self.workspace_shell;
         let model = &workspace.model;
         let remembered = model.active();

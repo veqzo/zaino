@@ -26,6 +26,8 @@ use super::lineups::Lineups;
 mod suggestions;
 use suggestions::{LastSwitch, Notice, NoticeKey, Suggestion};
 const WARNING_PERCENT: f64 = 80.0;
+/// Fits `100%` in Figtree with tabular figures at every supported UI scale.
+const PERCENT_COLUMN_WIDTH: f32 = 36.0;
 const PERIOD_WIDTHS: [f32; 2] = [42.0; 2];
 const USAGE_BAR_DURATION: Duration = Duration::from_millis(320);
 const FILL_DURATION: Duration = Duration::from_millis(600);
@@ -670,7 +672,8 @@ impl ZainoShell {
                         .child(
                             div()
                                 .flex_none()
-                                .w(unit(34.0))
+                                .w(unit(PERCENT_COLUMN_WIDTH))
+                                .whitespace_nowrap()
                                 .text_right()
                                 .text_color(colors::TEXT.to_hsla())
                                 .font_features(tabular_figures())
@@ -882,7 +885,8 @@ fn tick_bar(
                     div()
                         .debug_selector(move || fill_selector.clone())
                         .flex_none()
-                        .w(unit(34.0))
+                        .w(unit(PERCENT_COLUMN_WIDTH))
+                        .whitespace_nowrap()
                         .text_right()
                         .text_color(value_color)
                         .font_features(tabular_figures())

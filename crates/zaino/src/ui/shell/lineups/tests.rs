@@ -118,13 +118,26 @@ fn wait_for(
     }
 }
 
+async fn open_lineups(
+    app: &mut TestAppContext,
+    fixture: LineupListResult,
+) -> (
+    Arc<tokio::runtime::Runtime>,
+    Arc<MockDaemonClient>,
+    Entity<ZainoShell>,
+    &mut VisualTestContext,
+) {
+    open_lineups_with_usage(app, fixture, usage_fixture()).await
+}
+
 #[expect(
     clippy::expect_used,
     reason = "a missing runtime, mock response or UI element fails the test"
 )]
-async fn open_lineups(
+async fn open_lineups_with_usage(
     app: &mut TestAppContext,
     fixture: LineupListResult,
+    usage: UsageGetResult,
 ) -> (
     Arc<tokio::runtime::Runtime>,
     Arc<MockDaemonClient>,
@@ -139,7 +152,7 @@ async fn open_lineups(
     );
     let client = Arc::new(MockDaemonClient::new());
     client.set_lineups(fixture, None);
-    client.set_usage(usage_fixture());
+    client.set_usage(usage);
     let mut init = client.initialize().await.expect("mock initialize");
     init.capabilities.usage = true;
     let (shell, view) = app.add_window_view(|_, cx| {
@@ -707,6 +720,127 @@ async fn lineups_page_fits_small_and_wide_windows(app: &mut TestAppContext) {
         assert!(card.size.width >= px(700.0));
         if width > 1280.0 {
             assert_eq!(card.size.width, px(900.0));
+        }
+    }
+}
+
+fn tabular_glyph(face: &ttf_parser::Face<'_>, glyph: ttf_parser::GlyphId) -> ttf_parser::GlyphId {
+    let Some(gsub) = face.tables().gsub else {
+        return glyph;
+    };
+    for feature_index in 0..gsub.features.len() {
+        let Some(feature) = gsub.features.get(feature_index) else {
+            continue;
+        };
+        if feature.tag != ttf_parser::Tag::from_bytes(b"tnum") {
+            continue;
+        }
+        for lookup_index in 0..feature.lookup_indices.len() {
+            let Some(lookup_index) = feature.lookup_indices.get(lookup_index) else {
+                continue;
+            };
+            let Some(lookup) = gsub.lookups.get(lookup_index) else {
+                continue;
+            };
+            for subtable_index in 0..lookup.subtables.len() {
+                let Some(subtable) = lookup
+                    .subtables
+                    .get::<ttf_parser::gsub::SubstitutionSubtable>(subtable_index)
+                else {
+                    continue;
+                };
+                let ttf_parser::gsub::SubstitutionSubtable::Single(single) = subtable else {
+                    continue;
+                };
+                match single {
+                    ttf_parser::gsub::SingleSubstitution::Format1 { coverage, delta }
+                        if coverage.contains(glyph) =>
+                    {
+                        let mapped = i32::from(glyph.0) + i32::from(delta);
+                        if let Ok(mapped) = u16::try_from(mapped) {
+                            return ttf_parser::GlyphId(mapped);
+                        }
+                    }
+                    ttf_parser::gsub::SingleSubstitution::Format2 {
+                        coverage,
+                        substitutes,
+                    } => {
+                        if let Some(position) = coverage.get(glyph)
+                            && let Some(mapped) = substitutes.get(position)
+                        {
+                            return mapped;
+                        }
+                    }
+                    ttf_parser::gsub::SingleSubstitution::Format1 { .. } => {}
+                }
+            }
+        }
+    }
+    glyph
+}
+
+#[expect(
+    clippy::expect_used,
+    clippy::cast_precision_loss,
+    reason = "the bundled Figtree face and its Latin glyphs are part of the Client build"
+)]
+fn percent_advance(font_size: f32, text: &str) -> f32 {
+    let face = ttf_parser::Face::parse(
+        include_bytes!("../../../../assets/fonts/Figtree-Regular.ttf"),
+        0,
+    )
+    .expect("bundled Figtree face");
+    let units_per_em = f32::from(face.units_per_em());
+    let units: u32 = text
+        .chars()
+        .map(|character| {
+            let glyph = face.glyph_index(character).expect("Figtree glyph");
+            let glyph = tabular_glyph(&face, glyph);
+            u32::from(face.glyph_hor_advance(glyph).expect("Figtree advance"))
+        })
+        .sum();
+    units as f32 * font_size / units_per_em
+}
+
+#[gpui::test]
+async fn usage_table_keeps_100_percent_on_one_line(app: &mut TestAppContext) {
+    let mut usage = usage_fixture();
+    if let Some(snapshot) = usage.harnesses.get_mut(PRIMARY.as_str()) {
+        for window in &mut snapshot.windows {
+            if window.id == "5h" {
+                window.used_percent = Some(100.0);
+            }
+        }
+    }
+    let (runtime, _client, shell, view) = open_lineups_with_usage(app, orb_fixture(), usage).await;
+    let fill100 = usage_selector("fill", "5h", "100%");
+    let fill41 = usage_selector("fill", "week", "41%");
+    view.background_executor
+        .advance_clock(Duration::from_millis(700));
+    view.update(|window, _| window.refresh());
+    view.run_until_parked();
+
+    for rem in [16.0, 24.0] {
+        view.update(|window, _| window.set_rem_size(px(rem)));
+        shell.update(view, |_, cx| cx.notify());
+        view.run_until_parked();
+        let scale = rem / 16.0;
+        let required = percent_advance(13.0 * scale, "100%");
+        for width in [1024.0, 1280.0, 1920.0] {
+            view.simulate_resize(gpui::size(px(width), px(800.0)));
+            view.update(|window, _| window.refresh());
+            view.run_until_parked();
+            let value = wait_for(&runtime, view, fill100);
+            let single_line = wait_for(&runtime, view, fill41);
+            assert!(
+                f32::from(value.size.width) >= required,
+                "value column is {:?}, needs {required}px for 100% at {width}px and {rem}px rem",
+                value.size.width
+            );
+            assert!(
+                (value.size.height - single_line.size.height).abs() < px(0.5),
+                "100% wrapped at {width}px and {rem}px rem: {value:?} vs {single_line:?}"
+            );
         }
     }
 }

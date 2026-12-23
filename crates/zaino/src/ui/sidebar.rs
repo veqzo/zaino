@@ -3,7 +3,7 @@
 use crate::ui::KeyboardControl as _;
 use gpui::{
     Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, svg,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, svg,
 };
 
 use crate::assets::IconName;
@@ -81,17 +81,33 @@ impl SidebarFocus {
     }
 }
 
+/// The parts of the sidebar that the shell builds.
+pub(crate) struct SidebarSlots {
+    pub(crate) workspace_rows: Div,
+    pub(crate) usage: Option<Div>,
+    /// Height above the content that the traffic lights need.
+    pub(crate) top_inset: f32,
+    pub(crate) drag_area: Option<Stateful<Div>>,
+}
+
 /// Renders the fixed 244px sidebar (`DESIGN.md` §4.1 and §15.1).
 pub(crate) fn render_sidebar<V: 'static>(
     state: &ShellState,
     focus: &SidebarFocus,
     daemon_connected: bool,
     pulse: &Entity<PulseRing>,
-    (workspace_rows, usage): (Div, Option<Div>),
+    slots: SidebarSlots,
     cx: &mut Context<V>,
     on_activate: impl Fn(&mut V, SidebarItem, &mut Window, &mut Context<V>) + Copy + 'static,
 ) -> Div {
+    let SidebarSlots {
+        workspace_rows,
+        usage,
+        top_inset,
+        drag_area,
+    } = slots;
     let brand = div()
+        .debug_selector(|| "sidebar-brand".into())
         .px(unit(8.0))
         .pb(unit(12.0))
         .text_size(unit(18.0))
@@ -210,15 +226,24 @@ pub(crate) fn render_sidebar<V: 'static>(
         .child(div().size(unit(6.0)).rounded_full().bg(daemon_dot_color));
 
     div()
+        .relative()
         .w(unit(layout::SIDEBAR_WIDTH))
         .h_full()
         .flex_shrink_0()
-        .pt(unit(12.0))
+        .pt(unit(12.0 + top_inset))
         .px(unit(10.0))
         .pb(unit(10.0))
         .flex()
         .flex_col()
         .gap(unit(2.0))
+        .children(drag_area.map(|area| {
+            // Covers the padding and the brand line, and ends above the first row.
+            area.absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(unit(38.0 + top_inset))
+        }))
         .child(brand)
         .child(new_session_row)
         .child(search_row)

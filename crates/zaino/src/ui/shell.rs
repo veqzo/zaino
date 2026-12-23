@@ -37,8 +37,9 @@ use crate::theme::{colors, layout, unit};
 use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::pixel_wave::PixelWave;
 use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
-use crate::ui::sidebar::{SidebarFocus, render_sidebar};
+use crate::ui::sidebar::{SidebarFocus, SidebarSlots, render_sidebar};
 use crate::ui::sync_row::PulseRing;
+use crate::ui::title_bar::TitleBar;
 use crate::ui::views::EffectiveConfigView;
 use crate::ui::views::SettingsPage;
 use crate::ui::views::effective_config::EffectiveEvent;
@@ -70,7 +71,7 @@ pub struct ZainoShell {
     managed_daemon: Option<ManagedDaemonProcess>,
     ssh: Option<crate::daemon_client::ws::SshProcess>,
     connecting: Option<gpui::Task<()>>,
-    quitting: bool,
+    pub(crate) quitting: bool,
     files_view: gpui::Entity<AgentConfigFiles>,
     effective_view: gpui::Entity<EffectiveConfigView>,
     root_focus: FocusHandle,
@@ -1312,6 +1313,8 @@ impl Render for ZainoShell {
             cx.background_executor().now(),
             cx.reduce_motion(),
         );
+        let title_bar = TitleBar::new(window, cx);
+        let sidebar_drag = title_bar.drag_area("title-drag-sidebar", window, cx);
         let workspace_rows = self.render_workspace_rows(window, cx, now);
         let usage_sidebar = self.render_usage_sidebar(window, cx, now);
         let sidebar = render_sidebar(
@@ -1319,7 +1322,12 @@ impl Render for ZainoShell {
             &self.sidebar_focus,
             self.connection.is_connected(),
             &self.sync_pulse,
-            (workspace_rows, usage_sidebar),
+            SidebarSlots {
+                workspace_rows,
+                usage: usage_sidebar,
+                top_inset: title_bar.sidebar_inset,
+                drag_area: sidebar_drag,
+            },
             cx,
             Self::activate_sidebar,
         );
@@ -1377,6 +1385,7 @@ impl Render for ZainoShell {
         let ticket_details =
             self.render_ticket_details_overlay(window, cx, crate::model::progress::now_epoch_ms());
         let toast = toast.map(|toast| self.suggestion_toast(toast, now, window, cx));
+        let content = title_bar.content(main_panel, right_panel, window, cx);
         crate::theme::typography(crate::theme::TextRole::Body)
             .id("zaino-shell-root")
             .track_focus(&self.root_focus)
@@ -1414,8 +1423,8 @@ impl Render for ZainoShell {
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(sidebar)
-            .child(main_panel)
-            .child(right_panel)
+            .child(content)
+            .children(title_bar.resize_handles(window))
             .when_some(popover, gpui::ParentElement::child)
             .when_some(context_menu, gpui::ParentElement::child)
             .when_some(ticket_details, gpui::ParentElement::child)

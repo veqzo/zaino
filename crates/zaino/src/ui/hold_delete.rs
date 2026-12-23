@@ -123,7 +123,10 @@ impl HoldDeleteDialog {
                 dialog.release_hold(window, cx);
             }
         });
-        self.observers = Some(vec![activation]);
+        let blur = cx.on_blur(&self.focus, window, |dialog, window, cx| {
+            dialog.release_hold(window, cx);
+        });
+        self.observers = Some(vec![activation, blur]);
     }
 
     fn advance_to(&mut self, now: Instant, window: &mut Window, cx: &mut Context<Self>) {
@@ -698,6 +701,26 @@ mod tests {
         assert_eq!(f.closed.get(), 1);
         f.settle_frames();
         assert_eq!(f.drain_frame(), 0, "a closed dialog requests no frames");
+    }
+
+    #[gpui::test]
+    fn hold_delete_cancels_when_button_loses_focus(app: &mut TestAppContext) {
+        let mut f = Fx::open(app, false);
+        f.activate();
+        f.wait("hold-delete-dialog");
+        f.press_key("space");
+        f.advance(800);
+        assert!(f.progress() > 0.0);
+        let other = f.view.update(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            focus
+        });
+        f.advance(1000);
+        f.view.update(|window, _| assert!(other.is_focused(window)));
+        f.drain_frame();
+        assert_eq!(f.completed.get(), 0);
+        assert!(f.progress().abs() <= f32::EPSILON);
     }
 
     #[gpui::test]

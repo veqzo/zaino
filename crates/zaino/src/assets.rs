@@ -40,6 +40,8 @@ pub enum IconName {
     Chevron,
     /// Plain file icon for binary diff previews (`icons/file.svg`).
     File,
+    /// Diff tab icon (`DESIGN.md` §9.2).
+    FileDiff,
     /// Minimize window button (`icons/window-minimize.svg`).
     WindowMinimize,
     /// Maximize window button (`icons/window-maximize.svg`).
@@ -66,6 +68,7 @@ impl IconName {
             Self::Search => "icons/search.svg",
             Self::Chevron => "icons/chevron.svg",
             Self::File => "icons/file.svg",
+            Self::FileDiff => "icons/file-diff.svg",
             Self::WindowMinimize => "icons/window-minimize.svg",
             Self::WindowMaximize => "icons/window-maximize.svg",
             Self::WindowClose => "icons/window-close.svg",
@@ -73,7 +76,7 @@ impl IconName {
     }
 
     /// All icons defined in `DESIGN.md` §4, the sidebar additions, Send and the window buttons.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Harness(HarnessKind::DEFAULT),
         Self::Codex,
         Self::Gemini,
@@ -89,6 +92,7 @@ impl IconName {
         Self::Search,
         Self::Chevron,
         Self::File,
+        Self::FileDiff,
         Self::WindowMinimize,
         Self::WindowMaximize,
         Self::WindowClose,
@@ -166,6 +170,16 @@ mod tests {
     use gpui::AssetSource;
 
     #[test]
+    fn every_bundled_icon_is_loadable_by_path() {
+        for (path, _) in super::BUNDLED_ICONS {
+            assert!(
+                ZainoAssets.load(path).expect("asset load").is_some(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn all_design_spec_svg_icons_are_embedded_and_valid() {
         let assets = ZainoAssets;
         for icon in IconName::ALL {
@@ -175,9 +189,14 @@ mod tests {
                 .expect("icon bytes present");
             let svg = std::str::from_utf8(&loaded).expect("utf8 svg");
             assert!(svg.contains("viewBox=\"0 0 16 16\""));
-            assert!(svg.contains("stroke-width=\"1.5\""));
+            let stroke = if icon == IconName::FileDiff {
+                "1.4"
+            } else {
+                "1.5"
+            };
+            assert!(svg.contains(&format!("stroke-width=\"{stroke}\"")));
         }
-        assert_eq!(assets.list("icons").expect("list").len(), 18);
+        assert_eq!(assets.list("icons").expect("list").len(), 19);
     }
 
     #[test]

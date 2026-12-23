@@ -374,7 +374,7 @@ impl ZainoShell {
             return;
         };
         // One refresh owns both calls. Keep the current preview visible while it runs.
-        if drawer.refresh_task.is_some() {
+        if self.state.route != NavRoute::Workspace || drawer.refresh_task.is_some() {
             return;
         }
         let previous = match &drawer.patch {

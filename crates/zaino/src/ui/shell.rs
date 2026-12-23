@@ -1420,7 +1420,7 @@ impl Render for ZainoShell {
             .flex()
             .flex_row()
             .on_action(cx.listener(|shell, _: &FocusNext, window, cx| {
-                if shell.pin_dialog.is_some() {
+                if shell.pin_dialog.is_some() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
                 if shell.palette.is_open() {
@@ -1432,7 +1432,7 @@ impl Render for ZainoShell {
                 }
             }))
             .on_action(cx.listener(|shell, _: &FocusPrev, window, cx| {
-                if shell.pin_dialog.is_some() {
+                if shell.pin_dialog.is_some() || shell.hold_delete_dialog.is_some() {
                     return;
                 }
                 if shell.palette.is_open() {

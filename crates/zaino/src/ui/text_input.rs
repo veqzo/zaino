@@ -386,10 +386,36 @@ pub(crate) fn composer_field(
     change: impl Fn(&str, usize, &mut Window, &mut App) + 'static,
     submit: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    render_field(
+    composer_field_with_placeholder(
         element,
         value,
         "Ask the agent…",
+        focus,
+        window,
+        cx,
+        change,
+        submit,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the composer helper mirrors composer_field and adds its visible placeholder"
+)]
+pub(crate) fn composer_field_with_placeholder(
+    element: Stateful<Div>,
+    value: &str,
+    placeholder: &str,
+    focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+    change: impl Fn(&str, usize, &mut Window, &mut App) + 'static,
+    submit: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    render_field(
+        element,
+        value,
+        placeholder,
         focus,
         window,
         cx,

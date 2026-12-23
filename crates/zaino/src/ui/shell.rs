@@ -783,6 +783,10 @@ impl ZainoShell {
             cx.stop_propagation();
             return;
         }
+        if self.new_session_menu_key(&event.keystroke.key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.ticket_details.is_open() && event.keystroke.key == "escape" {
             self.ticket_details.dismiss(window, cx);
             cx.notify();
@@ -829,7 +833,9 @@ impl ZainoShell {
                 }
             }
             "escape" => {
-                if self.usage.pins_open {
+                if self.dismiss_new_session_menu(window, cx) {
+                    cx.notify();
+                } else if self.usage.pins_open {
                     self.close_pins(window, cx);
                 } else if self.sync.is_popover_open() {
                     self.dismiss_conflict(window, cx);

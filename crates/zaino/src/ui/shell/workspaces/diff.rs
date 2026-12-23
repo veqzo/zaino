@@ -1546,7 +1546,7 @@ mod tests {
         );
         assert_eq!(patch.first_change, 6);
         assert_eq!(patch.hunk_count, 2);
-        assert_eq!(patch.copy(0, 7), "ctx\nold\nnew\nx\ny");
+        assert_eq!(patch.copy(0, 6), "ctx\nold\nnew\nx\ny");
         let lines: Vec<&Line> = patch
             .rows
             .iter()

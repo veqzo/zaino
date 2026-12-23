@@ -1,0 +1,64 @@
+# Release measurements
+
+Run `node scripts/measure.mjs` at the workspace root with Node 22+, Git and the Rust toolchain.
+Build time is separate. On a desktop, follow the prompts in a terminal.
+After Enter, switch back to the requested window within two seconds.
+Leave the window alone for each seven-second sample. Keep the same display
+refresh rate, scaling and power mode. Close other builds first.
+
+The command creates two temporary homes. It initializes a Store and Git
+Workspace, launches the release Daemon on loopback and connects the Client
+on a desktop. The agy program override points to fake-acp-agent with a
+synthetic login. The turn stays open after one message. The second home
+contains 300 archived Sessions with 2,000 short events each. The command
+checks the count by RPC. On headless Linux it skips window-dependent
+scenarios. Linux window detection needs xdotool and X11. macOS window
+inspection needs System Events permission.
+
+CPU is cumulative process time in milliseconds during the sample.
+RSS is the final resident size rounded up to MiB. Wakeups use a proxy.
+Linux counts voluntary context switches of surviving threads in procfs.
+Windows uses raw CIM thread context switches. macOS uses process context
+switches from top. Short-lived threads can be missed. Sampling includes
+counter query overhead. Startup times include polling and probe overhead.
+First reply ends at authenticated initialize. First window ends at native
+window detection. Sizes are bytes on disk.
+
+Use `node scripts/measure.mjs --json` to print candidate measurements after
+the table. Record OS, architecture, display Hz, load and commit separately.
+Review values before adding them to scripts/budgets.json. Never raise an
+existing limit. Over-budget values return exit code 1. Missing counters
+and missing budgets cannot pass. Compare only like platforms.
+
+## Unchanged release baseline
+
+Commit ca16163, Linux x86_64, headless, refresh rate not applicable.
+The host exposes 12 cores with a three-core quota and 6 GiB shared memory.
+Load averages were 1.63 / 2.66 / 3.62 at launch. No cargo or rustc
+process appeared during sampling. Client size was 30,914,152 bytes.
+Daemon size was 21,411,728 bytes.
+
+| Daemon | CPU ms | RSS MiB | Voluntary switches | First reply ms |
+|---|---:|---:|---:|---:|
+| Idle | 0 | 12 | 17 | 37 |
+| Open turn | 10 | 14 | 33 | — |
+| 300 archives | 0 | 211 | 0 | 1676 |
+
+CPU resolution was 10 ms. Client runtime, first window, minimized,
+focused composer and Lineups were not measured. Windows and macOS
+were not measured.
+
+## Small release profile
+
+Same headless host, no concurrent cargo or rustc during sampling.
+Load averages were 2.80 / 2.99 / 3.38. The Client measured 13,430,360
+bytes and the Daemon measured 9,016,952 bytes. Only size limits changed.
+
+| Daemon | CPU ms | RSS MiB | Voluntary switches | First reply ms |
+|---|---:|---:|---:|---:|
+| Idle | 0 | 9 | 0 | 16 |
+| Open turn | 0 | 10 | 38 | — |
+| 300 archives | 0 | 208 | 0 | 507 |
+
+The open turn exceeded the baseline of 33 switches. The command exited
+with status 1. One sample does not establish a cause.

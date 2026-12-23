@@ -9,7 +9,7 @@ use crate::ui::components::{Button, button, presence};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    Styled as _, Window, div,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -336,11 +336,11 @@ impl ZainoShell {
         let dismiss = key.clone();
         let target = current.target.clone();
         toast
-            .w(px(420.0))
+            .w(unit(420.0))
             .occlude()
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(unit(8.0))
             .text_color(colors::TEXT.to_hsla())
             .child(toast_button("suggestion-switch", "Switch").when(
                 !self.lineups.busy(),

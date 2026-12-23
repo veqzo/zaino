@@ -711,6 +711,15 @@ impl ZainoShell {
                                 .path("icons/file-diff.svg")
                                 .size(unit(12.0))
                                 .flex_shrink_0()
+                                // GPUI paints an SVG only with its own colour.
+                                .text_color(
+                                    if is_active {
+                                        colors::TEXT
+                                    } else {
+                                        colors::TEXT_2
+                                    }
+                                    .to_hsla(),
+                                )
                         }))
                         .child(div().min_w(px(0.0)).truncate().child(title)),
                 )

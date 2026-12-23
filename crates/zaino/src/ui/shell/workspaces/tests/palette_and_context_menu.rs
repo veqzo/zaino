@@ -147,6 +147,69 @@ async fn palette_opens_filters_navigates_and_runs_or_closes(app: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn palette_names_untitled_session_like_sidebar_and_finds_it_by_id(app: &mut TestAppContext) {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let client = Arc::new(MockDaemonClient::new());
+    let workspace = client
+        .workspace_add(WorkspaceAddParams {
+            path: "/work/untitled".into(),
+            confirmed_common_dir: None,
+        })
+        .await
+        .unwrap()
+        .workspace;
+    let session = client
+        .session_create(SessionCreateParams {
+            workspace_id: workspace.id.clone(),
+            title: None,
+            harness: HarnessKind::DEFAULT.as_str().to_owned(),
+            role: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .session;
+    let session_id = session.id.clone();
+    let init = client.initialize().await.unwrap();
+    let (shell, view) = app.add_window_view(|_, cx| {
+        let fonts = FontFamilies {
+            ui: ".SystemUIFont".into(),
+            mono: ".SystemUIFont".into(),
+        };
+        ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+    });
+    wait_for(&runtime, view, format!("session-{session_id}").leak());
+
+    // The sidebar shows the Session ID as the name of an untitled Session.
+    // The palette must show and find that same name.
+    view.simulate_keystrokes(palette_shortcut());
+    wait_for(&runtime, view, "palette-input");
+    view.simulate_input(&session_id);
+    view.run_until_parked();
+    wait_for(&runtime, view, "palette-item-0");
+    assert!(view.debug_bounds("palette-item-1").is_none());
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+
+    assert!(view.debug_bounds("palette-overlay").is_none());
+    shell.read_with(view, |shell, _| {
+        assert_eq!(
+            shell
+                .workspace_shell
+                .model
+                .active()
+                .and_then(Tab::session_id),
+            Some(session_id.as_str())
+        );
+    });
+}
+
+#[gpui::test]
 async fn context_menu_opens_by_right_click_shift_f10_and_menu_key(app: &mut TestAppContext) {
     let (runtime, _client, _shell, view, s1, _s2) = two_workspace_fixture(app).await.unwrap();
     let row_sel: &'static str = format!("session-{s1}").leak();

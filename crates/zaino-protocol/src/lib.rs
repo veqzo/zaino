@@ -42,7 +42,7 @@ pub use lineup::{
     METHOD_LINEUP_LIST, NOTIFY_LINEUP_CHANGED,
 };
 pub use methods::{
-    ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams,
+    ApprovalKind, ClientCapabilities, ConfigAdoptParams, ConfigAdoptResult, ConfigApproveParams,
     ConfigApproveResult, ConfigCategoryKind, ConfigChangedNotification, ConfigImportFileParams,
     ConfigImportFileResult, ConfigListParams, ConfigListResult, ConfigReadParams, ConfigReadResult,
     ConfigRegenerateParams, ConfigRegenerateResult, DaemonCapabilities, DaemonRestartResult,

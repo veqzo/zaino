@@ -144,6 +144,36 @@ impl SecretMap {
             .any(|value| !value.is_empty() && text.contains(value))
     }
 
+    /// Hide credentials in approval templates without masking ordinary process
+    /// settings such as `SystemDrive`. Treat all local dotenv values as private.
+    pub fn redact_approval(&self, text: &str) -> String {
+        let mut spans = secret_pattern_spans(text, true);
+        let values = self
+            .env_vars
+            .iter()
+            .filter(|(key, value)| is_secret_key_name(key) || is_secret_value_pattern(value))
+            .map(|(_, value)| value)
+            .chain(self.dotenv_vars.values());
+        for value in values.filter(|value| !value.is_empty()) {
+            spans.extend(
+                text.match_indices(value)
+                    .map(|(start, _)| start..start + value.len()),
+            );
+        }
+        spans.sort_unstable_by_key(|span| span.start);
+        let mut result = String::new();
+        let mut cursor = 0;
+        for span in spans {
+            if span.start >= cursor {
+                result.push_str(&text[cursor..span.start]);
+                result.push_str("[redacted]");
+            }
+            cursor = cursor.max(span.end);
+        }
+        result.push_str(&text[cursor..]);
+        result
+    }
+
     /// Returns the number of distinct addressable variables across process env and `.env`.
     pub fn len(&self) -> usize {
         let dotenv_only = self

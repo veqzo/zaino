@@ -9,6 +9,136 @@ use zaino_daemon::ENV_MACHINE;
 use super::{daemon_cmd, stderr_text, write_file};
 
 #[test]
+fn mcp_environment_preview_allows_only_references() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    for (value, hidden) in [
+        ("${FIXTURE_TOKEN}", false),
+        ("${FIXTURE_TOKEN}${FIXTURE_TOKEN}", false),
+        ("production", true),
+        ("prefix${FIXTURE_TOKEN}", true),
+        ("[redacted]", true),
+    ] {
+        write_file(
+            &tmp.path().join(".zaino"),
+            "mcp/fixture.toml",
+            format!("harnesses = ['claude']\ncommand = 'fixture'\n[env]\nNODE_ENV = '{value}'\n")
+                .as_bytes(),
+        )?;
+        let output = daemon_cmd(&tmp)
+            .env(ENV_MACHINE, "office")
+            .env("FIXTURE_TOKEN", "synthetic-resolved-456")
+            .arg("generate")
+            .output()?;
+        let preview = stderr_text(&output);
+        assert!(output.status.success(), "{preview}");
+        let record = fs::read_to_string(tmp.path().join("data/command-approvals.json"))?;
+        for text in [&record, &preview] {
+            assert!(!text.contains("production"));
+            assert!(!text.contains("synthetic-resolved-456"));
+            assert!(!text.contains("prefix"));
+        }
+        let mut record: Value = serde_json::from_str(&record)?;
+        let entry: zaino_protocol::PendingApproval =
+            serde_json::from_value(record["pending"][0].take())?;
+        let shown: Value = serde_json::from_str(&entry.new)?;
+        assert_eq!(
+            shown["env"]["NODE_ENV"],
+            if hidden { "[redacted]" } else { value }
+        );
+        assert_eq!(entry.redacted, Some(hidden));
+        assert_eq!(entry.has_complete_preview(), !hidden);
+    }
+    Ok(())
+}
+
+#[test]
+fn omitted_mcp_headers_make_the_preview_incomplete() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    write_file(
+        &tmp.path().join(".zaino"),
+        "mcp/fixture.toml",
+        b"harnesses = ['agy']\ntransport = 'http'\nurl = 'https://example.invalid/path'\n[headers]\nAuthorization = 'synthetic-header'\n",
+    )?;
+    let output = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    let record = fs::read_to_string(tmp.path().join("data/command-approvals.json"))?;
+    assert!(!record.contains("synthetic-header"));
+    let entry = &serde_json::from_str::<Value>(&record)?["pending"][0];
+    assert_eq!(entry["kind"], "mcp_server");
+    assert_eq!(entry["redacted"], true);
+    Ok(())
+}
+
+#[test]
+fn approval_distinguishes_literal_markers_from_hidden_setting_values() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    write_file(
+        &tmp.path().join(".zaino"),
+        "settings.toml",
+        br"
+[claude]
+statusLine = { type = 'command', command = 'echo [redacted]' }
+apiToken = 'synthetic-fixture'
+",
+    )?;
+    let output = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .arg("generate")
+        .output()?;
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    let record: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("data/command-approvals.json"))?)?;
+    let entries = record["pending"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("no entries"))?;
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert_eq!(entry["kind"], "guarded_setting");
+        let text = entry["new"].as_str().unwrap_or_default();
+        assert_eq!(entry["redacted"], text.contains("apiToken"));
+        assert!(text.contains("[redacted]"));
+        assert!(!text.contains("synthetic-fixture"));
+    }
+    Ok(())
+}
+
+#[test]
+fn approval_shows_safe_command_parts_and_marks_hidden_values() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    write_file(
+        &tmp.path().join(".zaino"),
+        "hooks/check.toml",
+        br#"
+harnesses = ["claude"]
+event = "SessionStart"
+command = "echo C: synthetic-value        end\u202e\n\u001b"
+"#,
+    )?;
+    let output = daemon_cmd(&tmp)
+        .env(ENV_MACHINE, "office")
+        .env("SystemDrive", "C:")
+        .env("TEST_TOKEN", "synthetic-value")
+        .arg("generate")
+        .output()?;
+    let preview = stderr_text(&output);
+    assert!(output.status.success(), "{preview}");
+    assert!(preview.contains("echo C: [redacted]"), "{preview}");
+    assert!(preview.contains("end") && !preview.contains("        "));
+    let record = fs::read_to_string(tmp.path().join("data/command-approvals.json"))?;
+    assert!(!record.contains("synthetic-value"));
+    let pending = &serde_json::from_str::<Value>(&record)?["pending"][0];
+    assert_eq!(pending["kind"], "hook");
+    assert_eq!(pending["redacted"], true);
+    let command = pending["new"].as_str().unwrap_or_default();
+    assert!(!command.contains(['\n', '\u{202e}', '\x1b']));
+    assert!(command.contains(r"\u{202e}") && command.contains(r"\x20"));
+    Ok(())
+}
+
+#[test]
 fn approval_uses_command_templates_across_local_secret_changes() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let store = tmp.path().join(".zaino");
@@ -69,6 +199,24 @@ command = "echo hook-action # ${ZAINO_APPROVAL_FIXTURE}"
     assert!(native_mcp.contains("final-fixture-value"));
     assert!(native_dir.join("hooks.json").is_file());
     assert!(!fs::read_to_string(record_path)?.contains("final-fixture-value"));
+    write_file(
+        &store,
+        "mcp/fixture.toml",
+        b"harnesses = ['agy']\ncommand = 'replacement'\n",
+    )?;
+    write_file(
+        &store,
+        "hooks/fixture.toml",
+        b"harnesses = ['agy']\nevent = 'SessionStart'\ncommand = 'echo changed'\n",
+    )?;
+    let rotated = generate("rotated-fixture-value")?;
+    assert!(rotated.status.success(), "{}", stderr_text(&rotated));
+    assert!(stderr_text(&rotated).contains("replacement"));
+    assert!(!stderr_text(&rotated).contains("final-fixture-value"));
+    assert!(
+        !fs::read_to_string(tmp.path().join("data/command-approvals.json"))?
+            .contains("final-fixture-value")
+    );
     Ok(())
 }
 
@@ -288,6 +436,27 @@ fn generate_bootstraps_native_mcp_and_withholds_changes_on_piped_stdin() -> anyh
     let retained: Value = serde_json::from_slice(&fs::read(home.join(".claude/settings.json"))?)?;
     assert_eq!(retained["hooks"], drifted["hooks"]);
     assert_eq!(retained["spinnerTipsEnabled"], false);
+    Ok(())
+}
+
+#[test]
+fn legacy_previews_hide_unverified_old_values_and_escape_names() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let record = json!({"approved": [], "pending": [{
+        "id":"legacy", "harness":"claude", "store_path":"hooks/a\n\u{202e}        b.toml",
+        "old":"echo rotated-fixture", "new":"echo        end"
+    }]});
+    write_file(
+        tmp.path(),
+        "data/command-approvals.json",
+        &serde_json::to_vec(&record)?,
+    )?;
+    let list = daemon_cmd(&tmp).arg("approve").output()?;
+    assert!(list.status.success(), "{}", stderr_text(&list));
+    let preview = String::from_utf8(list.stdout)?;
+    assert!(!preview.contains("rotated-fixture"));
+    assert!(!preview.contains("        ") && !preview.contains('\u{202e}'));
+    assert!(preview.contains("end"));
     Ok(())
 }
 

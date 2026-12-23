@@ -309,6 +309,56 @@ async fn approval_limits_other_role() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn refusal_escapes_hook_and_server_paths() -> anyhow::Result<()> {
+    if rerun_without_claude_login("sessions::guards::refusal_escapes_hook_and_server_paths")? {
+        return Ok(());
+    }
+    let (harness, mut ws, mut params) = agy_fixture(env!("CARGO_BIN_EXE_fake-acp-agent")).await?;
+    let home = harness.tmp.path();
+    agy_test_login(home)?;
+    std::fs::write(
+        home.join("config/.env"),
+        "CLAUDE_CODE_OAUTH_TOKEN=synthetic-fixture\n",
+    )?; // secret-scan:allow
+    let store = home.join(".zaino");
+    let name = if cfg!(windows) {
+        "fake\u{202e}        end"
+    } else {
+        "fake\n\x1b\u{202e}        end"
+    };
+    std::fs::create_dir_all(store.join("mcp"))?;
+    std::fs::write(
+        store.join(format!("hooks/{name}.toml")),
+        "event = 'SessionStart'\ncommand = 'echo check'\n",
+    )?;
+    std::fs::write(
+        store.join(format!("mcp/{name}.toml")),
+        "command = 'fixture-command'\n",
+    )?;
+    for (id, kind) in [(2, "claude"), (3, "agy")] {
+        params["harness"] = json!(kind);
+        let refused = send_rpc(&mut ws, id, METHOD_SESSION_CREATE, Some(params.clone())).await?;
+        let error = refused["error"]["message"]
+            .as_str()
+            .context("expected refusal")?;
+        assert!(
+            error.contains("hooks/fake") && error.contains("mcp/fake"),
+            "{error}"
+        );
+        assert!(
+            !error.contains(char::is_control) && !error.contains('\u{202e}'),
+            "{error}"
+        );
+        assert!(
+            !error.contains("        ") && error.contains(r"\u{202e}"),
+            "{error}"
+        );
+    }
+    harness.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn refusal_escapes_setting_names() -> anyhow::Result<()> {
     if rerun_without_claude_login("sessions::guards::refusal_escapes_setting_names")? {
         return Ok(());

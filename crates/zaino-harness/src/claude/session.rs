@@ -45,10 +45,13 @@ fn plan_session(
                 CommandKind::GuardedSetting => {
                     // A quoted TOML key can hold line breaks and backticks. Keep it on one
                     // line inside its own backticks.
-                    let name = command.name.escape_debug().to_string();
+                    let name =
+                        crate::visible_approval_spaces(&command.name.escape_debug().to_string());
                     format!("{} (`{}`)", command.store_path, name.replace('`', "\\`"))
                 }
-                CommandKind::McpServer | CommandKind::Hook { .. } => command.store_path.to_owned(),
+                CommandKind::McpServer | CommandKind::Hook { .. } => {
+                    crate::visible_approval_spaces(&command.store_path.escape_debug().to_string())
+                }
             };
             let approved = allow(command);
             if !approved {

@@ -131,9 +131,7 @@ impl ZainoShell {
         init: InitializeResult,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings_path = crate::model::client_settings_path().ok();
-        let settings_page =
-            cx.new(|cx| SettingsPage::new(Arc::clone(&tokio_rt), settings_path, cx));
+        let settings_page = cx.new(|cx| SettingsPage::in_memory(Arc::clone(&tokio_rt), cx));
         let mut shell = Self::build(tokio_rt, fonts, settings_page, cx);
         shell.attach_daemon(client, init, None, cx);
         shell

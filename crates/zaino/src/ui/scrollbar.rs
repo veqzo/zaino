@@ -240,7 +240,10 @@ pub(crate) fn thumb_bounds(
         scaled(MIN_LENGTH),
     )?;
     Some(Bounds::new(
-        point(view.right() - px(width), view.top() + px(inset + start)),
+        point(
+            view.right() - px(width + inset),
+            view.top() + px(inset + start),
+        ),
         size(px(width), px(long)),
     ))
 }
@@ -268,7 +271,15 @@ pub(crate) fn thumb(
 
 #[cfg(test)]
 mod tests {
-    use super::thumb;
+    use super::{thumb, thumb_bounds};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn vertical_thumb_leaves_two_pixels_at_the_right_edge() {
+        let view = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let bounds = thumb_bounds(view, px(200.), px(0.), px(16.)).unwrap();
+        assert_eq!(view.right() - bounds.right(), px(2.));
+    }
 
     #[test]
     fn thumb_shows_only_for_overflow_and_follows_the_offset() {

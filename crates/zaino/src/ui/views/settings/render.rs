@@ -276,7 +276,11 @@ impl SettingsPage {
                     );
                 }
                 if !script.has_complete_preview()
-                    || script.kind != zaino_protocol::ApprovalKind::WorkspaceScript
+                    || !matches!(
+                        script.kind,
+                        zaino_protocol::ApprovalKind::WorkspaceScript
+                            | zaino_protocol::ApprovalKind::Unknown
+                    )
                 {
                     view = view.child(
                         div()

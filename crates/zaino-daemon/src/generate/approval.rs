@@ -672,8 +672,7 @@ impl NormalizedEntry<'_> {
                 &visible != setting,
             );
         }
-        let mut hidden = !self.env_keys.is_empty()
-            || self.args.iter().any(|arg| !arg.is_string())
+        let mut hidden = self.args.iter().any(|arg| !arg.is_string())
             || self.url.is_some_and(|url| url_preview(url) != url);
         let mut redact = |text: &str| {
             let contains_native_secret = native.is_some_and(|native| {
@@ -717,8 +716,26 @@ impl NormalizedEntry<'_> {
             fields.insert("url", json!(redact(&url_preview(url))));
             fields.insert("transport", json!(self.transport));
         }
-        if !self.env_keys.is_empty() {
-            fields.insert("env_keys", json!(self.env_keys));
+        if let Some(env) = self.env.filter(|_| !self.env_keys.is_empty()) {
+            if native.is_some() {
+                // Installed values may contain substitutions from before rotation.
+                fields.insert("env_keys", json!(self.env_keys));
+                hidden = true;
+            } else {
+                let visible = Value::Object(
+                    object(env)
+                        .map(|(key, value)| {
+                            let shown = value.as_str().map_or_else(
+                                || json!("[redacted]"),
+                                |text| preview_value(key, text, secrets),
+                            );
+                            (key.to_owned(), shown)
+                        })
+                        .collect(),
+                );
+                hidden |= &visible != env;
+                fields.insert("env", visible);
+            }
         }
         (json!(fields).to_string(), hidden)
     }
@@ -742,11 +759,16 @@ fn preview_setting(key: &str, value: &Value, secrets: &SecretMap) -> Value {
                 .map(|value| preview_setting(key, value, secrets))
                 .collect(),
         ),
-        Value::String(text) if zaino_config::secret_key_value(key, text, false, false) => {
-            json!("[redacted]")
-        }
-        Value::String(text) => json!(secrets.redact_approval(text)),
+        Value::String(text) => preview_value(key, text, secrets),
         _ => value.clone(),
+    }
+}
+
+fn preview_value(key: &str, text: &str, secrets: &SecretMap) -> Value {
+    if zaino_config::secret_key_value(key, text, false, false) {
+        json!("[redacted]")
+    } else {
+        json!(secrets.redact_approval(text))
     }
 }
 

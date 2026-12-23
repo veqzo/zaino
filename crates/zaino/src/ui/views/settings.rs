@@ -2064,18 +2064,26 @@ mod tests {
             let mut visible = hidden.clone();
             visible["redacted"] = serde_json::json!(false);
             visible["new"] = serde_json::json!("echo ok");
+            let mut native = legacy.clone();
+            native["harness"] = serde_json::json!("fixture");
+            let mut empty = legacy.clone();
+            empty["new"] = serde_json::json!("  ");
             page.scripts = Some(
-                serde_json::from_value(serde_json::json!([legacy, hidden, visible]))
+                serde_json::from_value(serde_json::json!([legacy, hidden, visible, native, empty]))
                     .expect("scripts"),
             );
             cx.notify();
         });
         view.run_until_parked();
-        assert!(view.debug_bounds("settings-script-incomplete-0").is_some());
+        assert!(view.debug_bounds("settings-script-incomplete-0").is_none());
         assert!(view.debug_bounds("settings-script-incomplete-1").is_some());
-        assert!(view.debug_bounds("settings-script-approve-0").is_none());
+        assert!(view.debug_bounds("settings-script-approve-0").is_some());
         assert!(view.debug_bounds("settings-script-approve-1").is_none());
         assert!(view.debug_bounds("settings-script-approve-2").is_some());
+        assert!(view.debug_bounds("settings-script-approve-3").is_none());
+        assert!(view.debug_bounds("settings-script-approve-4").is_none());
+        assert!(view.debug_bounds("settings-script-incomplete-3").is_some());
+        assert!(view.debug_bounds("settings-script-incomplete-4").is_some());
     }
 
     #[gpui::test]

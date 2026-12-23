@@ -9,6 +9,40 @@ use zaino_daemon::ENV_MACHINE;
 use super::{daemon_cmd, stderr_text, write_file};
 
 #[test]
+fn mcp_environment_preview_shows_templates_and_marks_only_hidden_values() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    for (token, hidden) in [("${FIXTURE_TOKEN}", false), ("synthetic-literal-123", true)] {
+        write_file(
+            &tmp.path().join(".zaino"),
+            "mcp/fixture.toml",
+            format!("harnesses = ['claude']\ncommand = 'fixture'\n[env]\nNODE_ENV = 'production'\nAPI_TOKEN = '{token}'\n").as_bytes(),
+        )?;
+        let output = daemon_cmd(&tmp)
+            .env(ENV_MACHINE, "office")
+            .env("FIXTURE_TOKEN", "synthetic-resolved-456")
+            .arg("generate")
+            .output()?;
+        let preview = stderr_text(&output);
+        assert!(output.status.success(), "{preview}");
+        let record = fs::read_to_string(tmp.path().join("data/command-approvals.json"))?;
+        for text in [&record, &preview] {
+            assert!(!text.contains("synthetic-literal-123"));
+            assert!(!text.contains("synthetic-resolved-456"));
+            assert!(text.contains("production"));
+        }
+        let entry = &serde_json::from_str::<Value>(&record)?["pending"][0];
+        let shown: Value = serde_json::from_str(entry["new"].as_str().unwrap_or_default())?;
+        assert_eq!(shown["env"]["NODE_ENV"], "production");
+        assert_eq!(
+            shown["env"]["API_TOKEN"],
+            if hidden { "[redacted]" } else { token }
+        );
+        assert_eq!(entry["redacted"], hidden);
+    }
+    Ok(())
+}
+
+#[test]
 fn omitted_mcp_headers_make_the_preview_incomplete() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     write_file(

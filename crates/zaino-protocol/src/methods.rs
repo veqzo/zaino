@@ -410,9 +410,15 @@ pub struct PendingApproval {
 impl PendingApproval {
     /// Clients must withhold approval unless the Daemon supplied a complete preview.
     pub fn has_complete_preview(&self) -> bool {
-        self.kind != ApprovalKind::Unknown
-            && self.redacted == Some(false)
-            && !self.new.trim().is_empty()
+        if self.new.trim().is_empty() {
+            return false;
+        }
+        match self.kind {
+            // Older Daemons always sent the whole Workspace script, but could
+            // omit parts of native previews without marking them.
+            ApprovalKind::Unknown => self.harness == "workspace" && self.redacted.is_none(),
+            _ => self.redacted == Some(false),
+        }
     }
 }
 

@@ -941,7 +941,7 @@ impl ZainoShell {
                     .flex()
                     .flex_col()
                     .when(self.connection.is_connected(), |panel| {
-                        panel.child(self.render_tabs(window, cx, now))
+                        panel.child(self.render_tabs(window, cx))
                     })
                     .when(!self.connection.is_connected(), |panel| {
                         panel.children(self.offline_bar(cx))

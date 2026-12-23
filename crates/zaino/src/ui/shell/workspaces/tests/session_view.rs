@@ -334,8 +334,6 @@ async fn new_session_pack_opens_in_220ms_with_readable_kinds_and_honors_reduce_m
     fixture.wait("new-pack-list");
     fixture.wait("new-pack-card");
     fixture.activate();
-    // Let the real-time tab underline settle; the pack uses the executor clock.
-    fixture.wait_real(250);
 
     let full = px(47.0 + 2.0 * 28.0);
     fixture.advance(30);
@@ -356,8 +354,6 @@ async fn new_session_pack_opens_in_220ms_with_readable_kinds_and_honors_reduce_m
     fixture.wait("new-pack-list");
     fixture.advance(320);
     assert_eq!(fixture.wait("new-pack-list").size.height, full);
-    // The tab underline runs on the wall clock. Let it finish as well.
-    fixture.wait_real(300);
     assert!(
         !fixture.requests_frames(),
         "a settled pack requests no frames"
@@ -1182,7 +1178,7 @@ async fn context_menu_honors_reduce_motion_and_requests_no_frames(app: &mut Test
     fixture.open_session();
     fixture.wait("session-composer");
     fixture.freeze_motion();
-    fixture.wait_real(300);
+    fixture.advance(300);
     open_session_context_menu(&mut fixture);
     let menu = fixture.wait("session-context-menu");
     assert!(menu.size.width > px(0.0));
@@ -1348,6 +1344,7 @@ async fn right_panel_is_a_separate_panel_and_honors_reduce_motion(app: &mut Test
     fixture.view.run_until_parked();
     fixture.open_session();
     fixture.wait("session-composer");
+    fixture.advance(300);
     fixture.view.update(|_, cx| cx.set_reduce_motion(true));
     fixture.view.run_until_parked();
 
@@ -1856,6 +1853,38 @@ async fn agent_config_and_effective_fit_window_sizes_and_scale(app: &mut TestApp
     assert_eq!(option.size.height, px(45.0));
     let row = f.wait("effective-row-AT START-0");
     assert_eq!(row.size.height, px(60.0));
+}
+
+#[gpui::test]
+async fn hold_delete_keeps_focus_in_both_tab_directions(app: &mut TestAppContext) {
+    use crate::ui::hold_delete::{HoldDeleteDialog, HoldDeleteProps};
+
+    let mut f = Fixture::new(app).await.unwrap();
+    f.activate();
+    f.freeze_motion();
+    f.root_shell.update(f.view, |shell, cx| {
+        shell.hold_delete_dialog = Some(cx.new(|cx| {
+            HoldDeleteDialog::new(
+                HoldDeleteProps {
+                    title: "Delete worktree".into(),
+                    explanation: "This removes the worktree.".into(),
+                    item_name: "login".into(),
+                    branch: "feat/login".into(),
+                },
+                shell.fonts.clone(),
+                |_, _| {},
+                cx,
+            )
+        }));
+        cx.notify();
+    });
+    f.wait("hold-delete-button");
+    let focus = f.view.update(|window, cx| window.focused(cx).unwrap());
+    for key in ["tab", "shift-tab"] {
+        f.view.simulate_keystrokes(key);
+        f.view
+            .update(|window, _| assert!(focus.is_focused(window), "{key} moved focus"));
+    }
 }
 
 struct Fixture<'a> {
@@ -2810,7 +2839,7 @@ async fn timeline_motion_rises_live_messages_and_honors_reduce_motion(app: &mut 
         replayed.origin,
         "first load and replay do not animate"
     );
-    fixture.wait_real(300);
+    fixture.advance(300);
     assert!(
         !fixture.requests_frames(),
         "the settled view requests no frames"
@@ -2935,7 +2964,7 @@ async fn scrolling_a_long_session_does_not_animate_messages(app: &mut TestAppCon
     }
     fixture.open_session();
     fixture.wait("session-user-60");
-    fixture.wait_real(300);
+    fixture.advance(300);
     let viewport = fixture.wait("session-timeline");
     fixture.view.simulate_event(gpui::ScrollEvent {
         position: viewport.center(),
@@ -2955,7 +2984,7 @@ async fn tool_output_and_permission_buttons_animate_height(app: &mut TestAppCont
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.activate();
     fixture.open_session();
-    fixture.wait_real(300);
+    fixture.advance(300);
     fixture.emit(
         1,
         SessionEventKind::AgentUpdate {
@@ -3016,7 +3045,7 @@ async fn plan_segments_and_subagent_deck_animate(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.activate();
     fixture.open_session();
-    fixture.wait_real(300);
+    fixture.advance(300);
     fixture.emit(
         1,
         SessionEventKind::AgentUpdate {
@@ -4496,6 +4525,7 @@ async fn pixel_wave_runs_one_pass_for_1_1_seconds(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
     fixture.open_session();
     fixture.wait("session-timeline");
+    fixture.advance(300);
     fixture.tool_started(1, "test-1", "cargo test -p zaino-ui");
     fixture.tool_finished(2, "test-1", "completed");
     fixture.wait("pixel-wave");
@@ -4728,7 +4758,7 @@ async fn island_sits_8px_below_diff_header_on_diff_tab(app: &mut TestAppContext)
     fixture.click("diff-file-0");
     fixture.wait("diff-line-0");
     let header = fixture.wait("diff-header");
-    let island = fixture.wait("session-island");
+    let island = fixture.wait("session-island-pill");
     assert_eq!(island.top() - header.bottom(), px(8.0));
 }
 
@@ -4826,7 +4856,7 @@ async fn island_sits_8px_below_diff_header_with_usage_notice(app: &mut TestAppCo
     fixture.click("diff-file-0");
     fixture.wait("diff-line-0");
     let header = fixture.wait("diff-header");
-    let island = fixture.wait("session-island");
+    let island = fixture.wait("session-island-pill");
     assert_eq!(island.top() - header.bottom(), px(8.0));
 }
 

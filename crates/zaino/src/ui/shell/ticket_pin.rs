@@ -3,7 +3,7 @@ use super::{
     Context, DaemonClientError, FocusHandle, SessionGetParams, Window, ZainoShell, colors,
 };
 use gpui::prelude::FluentBuilder as _;
-use gpui::{InteractiveElement as _, ParentElement as _, Styled as _, div, px};
+use gpui::{InteractiveElement as _, ParentElement as _, Styled as _, div};
 
 pub(super) struct Dialog {
     id: String,
@@ -130,11 +130,11 @@ impl ZainoShell {
                 .debug_selector(|| "ticket-pin-input".into())
                 .track_focus(&d.focus)
                 .w_full()
-                .h(px(32.0))
-                .px(px(8.0))
+                .h(crate::theme::unit(32.0))
+                .px(crate::theme::unit(8.0))
                 .flex()
                 .items_center()
-                .rounded(px(6.0))
+                .rounded(crate::theme::unit(6.0))
                 .border_1()
                 .border_color(colors::BORDER.to_hsla()),
             &d.input,

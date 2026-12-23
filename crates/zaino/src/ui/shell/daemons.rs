@@ -298,6 +298,7 @@ mod tests {
             (1024., 700., 16., 600.),
             (1280., 800., 16., 600.),
             (1920., 1080., 20., 750.),
+            (1024., 700., 24., 900.),
         ] {
             view.simulate_resize(gpui::size(px(width), px(height)));
             view.update(|window, _| {

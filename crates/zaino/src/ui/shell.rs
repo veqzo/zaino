@@ -85,6 +85,7 @@ pub struct ZainoShell {
     mode_highlight: SlidingHighlight,
     sync: SyncViewModel,
     sync_pulse: gpui::Entity<PulseRing>,
+    applied_scale: crate::model::settings::UiScale,
     settings_page: gpui::Entity<SettingsPage>,
     settings_subscription: Option<gpui::Subscription>,
     effective_subscription: Option<gpui::Subscription>,
@@ -193,6 +194,7 @@ impl ZainoShell {
             mode_highlight: SlidingHighlight::new(&MODE_SWITCH_WIDTHS, 0, reduce_motion),
             sync: SyncViewModel::new(),
             sync_pulse,
+            applied_scale: crate::model::settings::UiScale::default(),
             settings_page,
             settings_subscription: None,
             effective_subscription: None,
@@ -858,7 +860,7 @@ impl ZainoShell {
                 .justify_center()
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(unit(13.0))
                         .text_color(colors::TEXT_3.to_hsla())
                         .child("Connecting to zaino-daemon…"),
                 ),
@@ -868,18 +870,18 @@ impl ZainoShell {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(12.0))
+                .gap(unit(12.0))
                 .child(
                     div()
-                        .text_size(px(18.0))
+                        .text_size(unit(18.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(colors::TEXT.to_hsla())
                         .child("Daemon offline"),
                 )
                 .child(
                     div()
-                        .max_w(px(440.0))
-                        .text_size(px(13.0))
+                        .max_w(unit(440.0))
+                        .text_size(unit(13.0))
                         .text_color(colors::TEXT_3.to_hsla())
                         .child(reason.clone()),
                 )
@@ -887,14 +889,14 @@ impl ZainoShell {
                     div()
                         .id("offline-retry-btn")
                         .track_focus(&self.retry_focus)
-                        .px(px(16.0))
-                        .py(px(8.0))
-                        .rounded(px(layout::BUTTON_RADIUS))
+                        .px(unit(16.0))
+                        .py(unit(8.0))
+                        .rounded(unit(layout::BUTTON_RADIUS))
                         .bg(colors::PRIMARY_BG.to_hsla())
                         .text_color(colors::PRIMARY_FG.to_hsla())
-                        .text_size(px(13.0))
+                        .text_size(unit(13.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .border(px(layout::FOCUS_RING_WIDTH))
+                        .border(unit(layout::FOCUS_RING_WIDTH))
                         .border_color(colors::TRANSPARENT.to_hsla())
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
@@ -945,7 +947,31 @@ impl ZainoShell {
                         panel.children(self.offline_bar(cx))
                     })
                     .children(usage_notice)
-                    .child(div().flex_1().min_h(px(0.0)).child(content))
+                    // Scroll scaled pages independently of the drawer and tabs.
+                    .child(if window.rem_size() > px(crate::theme::BASE_REM) {
+                        crate::ui::scrollbar::scrolled(
+                            "scaled-page",
+                            div()
+                                .id("scaled-page")
+                                .flex_1()
+                                .min_h(unit(0.))
+                                .overflow_scroll()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .min_w(unit(650.))
+                                        .min_h(unit(540.))
+                                        .child(content),
+                                ),
+                        )
+                        .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_h(unit(0.))
+                            .child(content)
+                            .into_any_element()
+                    })
                     .children(island)
                     .child(self.pixel_wave.clone())
                     .children(toast),
@@ -962,10 +988,10 @@ impl ZainoShell {
             .id("sync-conflict-popover")
             .debug_selector(|| "sync-conflict-popover".into())
             .absolute()
-            .left(px(12.0))
-            .bottom(px(48.0))
-            .w(px(320.0))
-            .p(px(12.0))
+            .left(unit(12.0))
+            .bottom(unit(48.0))
+            .w(unit(320.0))
+            .p(unit(12.0))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -973,10 +999,10 @@ impl ZainoShell {
             .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(unit(6.0))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(unit(12.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(colors::TEXT.to_hsla())
                     .child("Sync stopped"),
@@ -985,7 +1011,7 @@ impl ZainoShell {
             card = card.child(
                 div()
                     .font_family(self.fonts.mono.clone())
-                    .text_size(px(11.0))
+                    .text_size(unit(11.0))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(file),
             );
@@ -995,16 +1021,16 @@ impl ZainoShell {
                 .flex()
                 .items_center()
                 .justify_between()
-                .pt(px(4.0))
+                .pt(unit(4.0))
                 .child(
                     div()
                         .id("sync-open-store")
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(7.0))
+                        .px(unit(10.0))
+                        .py(unit(4.0))
+                        .rounded(unit(7.0))
                         .border_1()
                         .border_color(colors::BORDER.to_hsla())
-                        .text_size(px(11.0))
+                        .text_size(unit(11.0))
                         .text_color(colors::TEXT_2.to_hsla())
                         .map(
                             |button| match self.settings_page.read(cx).store_editor_disabled() {
@@ -1028,10 +1054,10 @@ impl ZainoShell {
                 .child(
                     div()
                         .id("sync-retry")
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(7.0))
-                        .text_size(px(11.0))
+                        .px(unit(8.0))
+                        .py(unit(4.0))
+                        .rounded(unit(7.0))
+                        .text_size(unit(11.0))
                         .text_color(colors::TEXT_2.to_hsla())
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
@@ -1045,10 +1071,10 @@ impl ZainoShell {
                 .child(
                     div()
                         .id("sync-close-popover")
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(7.0))
-                        .text_size(px(11.0))
+                        .px(unit(8.0))
+                        .py(unit(4.0))
+                        .rounded(unit(7.0))
+                        .text_size(unit(11.0))
                         .text_color(colors::TEXT_3.to_hsla())
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
@@ -1204,20 +1230,27 @@ impl ZainoShell {
             },
         );
         let viewport = window.viewport_size();
-        let width = crate::ui::views::ticket_details::TICKET_DETAILS_WIDTH;
-        let height = crate::ui::views::ticket_details::TICKET_DETAILS_HEIGHT_ESTIMATE;
-        let max_left = (f32::from(viewport.width) - width - 8.0).max(8.0);
-        let max_top = (f32::from(viewport.height) - height - 8.0).max(8.0);
+        let scaled = |v| f32::from(crate::theme::unit(v).to_pixels(window.rem_size()));
+        let width = scaled(crate::ui::views::ticket_details::TICKET_DETAILS_WIDTH);
+        let height = scaled(crate::ui::views::ticket_details::TICKET_DETAILS_HEIGHT_ESTIMATE);
+        let max_left = (f32::from(viewport.width) - width - scaled(8.0)).max(scaled(8.0));
+        let max_top = (f32::from(viewport.height) - height - scaled(8.0)).max(scaled(8.0));
         let (left, top) = match anchor {
             crate::ui::views::ticket_details::TicketDetailsAnchor::Pill => {
                 let left = f32::from(raw.x) - width / 2.0;
-                let top = f32::from(raw.y) - height - 8.0;
-                (left.clamp(8.0, max_left), top.clamp(8.0, max_top))
+                let top = f32::from(raw.y) - height - scaled(8.0);
+                (
+                    left.clamp(scaled(8.0), max_left),
+                    top.clamp(scaled(8.0), max_top),
+                )
             }
             crate::ui::views::ticket_details::TicketDetailsAnchor::Sidebar => {
-                let left = f32::from(raw.x).max(layout::SIDEBAR_WIDTH + 8.0);
-                let top = f32::from(raw.y) - 16.0;
-                (left.clamp(8.0, max_left), top.clamp(8.0, max_top))
+                let left = f32::from(raw.x).max(scaled(layout::SIDEBAR_WIDTH) + scaled(8.0));
+                let top = f32::from(raw.y) - scaled(16.0);
+                (
+                    left.clamp(scaled(8.0), max_left),
+                    top.clamp(scaled(8.0), max_top),
+                )
             }
         };
         Some(
@@ -1275,6 +1308,13 @@ impl Render for ZainoShell {
             });
         }
 
+        let scale = self.settings_page.read(cx).ui_scale();
+        if self.applied_scale != scale {
+            window.set_rem_size(scale.rem_size());
+            self.remeasure_timelines();
+            self.applied_scale = scale;
+            window.refresh();
+        }
         let reduce_motion = self.settings_page.read(cx).reduce_motion();
         if self.state.reduce_motion != reduce_motion {
             self.state.reduce_motion = reduce_motion;
@@ -1402,6 +1442,25 @@ impl Render for ZainoShell {
                 } else {
                     window.focus_prev(cx);
                 }
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                let modifiers = key.modifiers;
+                if !(modifiers.control || modifiers.platform) || modifiers.alt || modifiers.function
+                {
+                    return;
+                }
+                let current = this.settings_page.read(cx).ui_scale();
+                let scale = match key.key_char.as_deref().unwrap_or(&key.key) {
+                    "+" | "=" => current.step(true),
+                    "-" => current.step(false),
+                    "0" => crate::model::settings::UiScale::default(),
+                    _ => return,
+                };
+                window.prevent_default();
+                cx.stop_propagation();
+                this.settings_page
+                    .update(cx, |page, cx| page.set_ui_scale(scale, cx));
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(sidebar)

@@ -1,6 +1,7 @@
 #[path = "../../../tests/fixtures/screenshot_demo.rs"]
 mod demo;
 use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell};
+use crate::model::settings::UiScale;
 use crate::ui::title_bar::TitleBarOs;
 use crate::{
     assets::{BundledFonts, ZainoAssets, register_bundled_fonts},
@@ -160,6 +161,12 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.usage.clear_suggestion_for_screenshot();
         s.change_workspace_tabs(cx, |m| m.open_session(&session, false));
     })?;
+    for scale in [UiScale::Large, UiScale::Largest, UiScale::Normal] {
+        shot(&format!("01-session-{}pct", scale as u8), &|s, _, cx| {
+            s.settings_page
+                .update(cx, |page, cx| page.set_ui_scale(scale, cx));
+        })?;
+    }
     shot("02-model-menu", &|s, _, cx| {
         s.screenshot_open_selection_menu(true, cx);
     })?;
@@ -359,6 +366,12 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.lineups.freeze_orb(0.6, None, cx);
         s.usage.freeze_fill_for_screenshot(Some(1.0));
     })?;
+    for scale in [UiScale::Large, UiScale::Largest, UiScale::Normal] {
+        shot(&format!("07-lineups-{}pct", scale as u8), &|s, _, cx| {
+            s.settings_page
+                .update(cx, |page, cx| page.set_ui_scale(scale, cx));
+        })?;
+    }
     shot("07-lineups-fill", &|s, _, cx| {
         s.usage.freeze_fill_for_screenshot(Some(0.5));
         s.lineups.freeze_orb(0.6, None, cx);
@@ -424,6 +437,12 @@ fn capture_client_views() -> anyhow::Result<()> {
     shot("10-settings", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Settings, w, cx);
     })?;
+    for scale in [UiScale::Large, UiScale::Largest, UiScale::Normal] {
+        shot(&format!("10-settings-{}pct", scale as u8), &|s, _, cx| {
+            s.settings_page
+                .update(cx, |page, cx| page.set_ui_scale(scale, cx));
+        })?;
+    }
     shot("11-hold-to-delete", &|s, w, cx| {
         let fonts = s.fonts.clone();
         let dialog =

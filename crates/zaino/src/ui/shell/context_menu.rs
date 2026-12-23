@@ -308,7 +308,7 @@ impl ZainoShell {
                 card = card.child(
                     div()
                         .debug_selector(move || selector.clone())
-                        .h(px(DIVIDER_HEIGHT))
+                        .h(px(DIVIDER_HEIGHT)) // fixed-px: one-pixel separator
                         .my(unit(DIVIDER_GAP))
                         .mx(unit(DIVIDER_GAP))
                         .bg(colors::BG_SEGMENT.to_hsla()),

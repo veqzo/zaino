@@ -661,7 +661,7 @@ impl ZainoShell {
 
         let mut strip = div()
             .id("workspace-tabs")
-            .h(px(46.0))
+            .h(unit(46.0))
             .flex_shrink_0()
             .flex()
             .overflow_x_scroll()
@@ -705,11 +705,11 @@ impl ZainoShell {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(unit(7.0))
                         .children(matches!(tab, Tab::Diff { .. }).then(|| {
                             svg()
                                 .path("icons/file-diff.svg")
-                                .size(px(12.0))
+                                .size(unit(12.0))
                                 .flex_shrink_0()
                         }))
                         .child(div().min_w(px(0.0)).truncate().child(title)),
@@ -717,8 +717,8 @@ impl ZainoShell {
                 .children(foreign.map(|ws| {
                     div()
                         .truncate()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(unit(10.0))
+                        .line_height(unit(13.0))
                         .font_family(self.fonts.mono.clone())
                         .text_color(workspace_color(&ws.id))
                         .child(ws.name.clone())
@@ -726,7 +726,7 @@ impl ZainoShell {
             if let Tab::Diff { path, .. } = tab {
                 label = label
                     .font_family(self.fonts.mono.clone())
-                    .text_size(px(12.0))
+                    .text_size(unit(12.0))
                     .tooltip(sync_tooltip(path.clone().into()));
             }
             strip = strip.child(
@@ -734,11 +734,11 @@ impl ZainoShell {
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .w(px(TAB_WIDTH))
+                    .gap(unit(4.0))
+                    .w(unit(TAB_WIDTH))
                     .flex_shrink_0()
-                    .px(px(TAB_INSET))
-                    .text_size(px(13.0))
+                    .px(unit(TAB_INSET))
+                    .text_size(unit(13.0))
                     .text_color(
                         if is_active {
                             colors::TEXT
@@ -754,7 +754,7 @@ impl ZainoShell {
                             .debug_selector(|| format!("close-tab-{index}"))
                             .keyboard_control()
                             .cursor_pointer()
-                            .px(px(2.0))
+                            .px(unit(2.0))
                             .hover(|style| style.text_color(colors::TEXT.to_hsla()))
                             .on_click(cx.listener(move |shell, _, _, cx| {
                                 if shell.workspace_shell.model.close(&close_tab) {
@@ -769,10 +769,10 @@ impl ZainoShell {
                         div()
                             .absolute()
                             .bottom(px(0.0))
-                            .left(px(underline_left))
-                            .w(px(128.0))
+                            .left(unit(underline_left))
+                            .w(unit(128.0))
                             .opacity(opacity)
-                            .h(px(2.0))
+                            .h(unit(2.0))
                             .bg(colors::TEXT.to_hsla())
                     })),
             );
@@ -1082,7 +1082,7 @@ impl ZainoShell {
             .items_center()
             .justify_center()
             .flex_col()
-            .gap(px(12.0))
+            .gap(unit(12.0))
             .text_color(colors::TEXT_2.to_hsla())
             .child(
                 div()

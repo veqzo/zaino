@@ -2,9 +2,11 @@
 //!
 //! All colour literals and layout measurements live here so views never embed raw hex values.
 
+pub(crate) const BASE_REM: f32 = 16.;
+
 /// Convert design pixels to rem at the default 16px base.
 pub(crate) fn unit(pixels: f32) -> gpui::Rems {
-    gpui::rems(pixels / 16.)
+    gpui::rems(pixels / BASE_REM)
 }
 
 #[test]
@@ -440,3 +442,7 @@ mod tests {
         assert!(!ColorToken::opaque(0x12_34_56).has_alpha);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/ui_scale.rs"]
+mod ui_scale;

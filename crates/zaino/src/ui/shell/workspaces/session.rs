@@ -488,9 +488,10 @@ impl ZainoShell {
                         timeline.config = config;
                         if initial {
                             // Give offscreen rows an estimate until the virtual list measures them.
-                            timeline
-                                .list
-                                .reset_with_uniform_height(timeline.rows.len(), px(50.0));
+                            timeline.list.reset_with_uniform_height(
+                                timeline.rows.len(),
+                                unit(50.).to_pixels(shell.applied_scale.rem_size()),
+                            );
                         }
                         newly_subscribed = !timeline.subscribed;
                         timeline.subscribed = true;
@@ -540,6 +541,12 @@ impl ZainoShell {
             }));
         })
         .detach();
+    }
+
+    pub(in crate::ui::shell) fn remeasure_timelines(&self) {
+        for timeline in self.workspace_shell.sessions.timelines.values() {
+            timeline.list.remeasure_items(0..timeline.rows.len());
+        }
     }
 
     pub(super) fn render_session_timeline(

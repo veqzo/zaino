@@ -4,7 +4,6 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyView, AppContext as _, Context, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
-    px,
 };
 
 use crate::motion::pulse::{DOT_DIAMETER, PULSE_PERIOD, pulse_frame};
@@ -106,14 +105,14 @@ impl SyncTooltip {
 impl Render for SyncTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .max_w(px(320.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
+            .max_w(unit(320.0))
+            .px(unit(10.0))
+            .py(unit(6.0))
+            .rounded(unit(7.0))
             .border_1()
             .border_color(colors::BORDER_POPOVER.to_hsla())
             .bg(colors::BG_POPOVER.to_hsla())
-            .text_size(px(11.0))
+            .text_size(unit(11.0))
             .text_color(colors::TEXT_2.to_hsla())
             .child(self.text.clone())
     }

@@ -131,6 +131,41 @@ impl<'a> Fixture<'a> {
     }
 }
 
+#[gpui::test]
+async fn scale_shortcuts_with_focused_search(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.click("nav-search");
+    for (key, width) in [
+        ("ctrl-+", 17.6),
+        ("ctrl-shift-=", 20.),
+        ("cmd-+", 24.),
+        ("ctrl--", 20.),
+        ("ctrl-0", 16.),
+    ] {
+        fixture.view.simulate_keystrokes(key);
+        fixture.view.run_until_parked();
+        fixture.wait("palette-overlay");
+        assert!(
+            (f32::from(fixture.wait("nav-icon-nav-search").size.width) - width).abs() < 0.6,
+            "{key}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn scale_choice_in_settings(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture
+        .view
+        .simulate_resize(gpui::size(gpui::px(1280.), gpui::px(1800.)));
+    fixture.click("nav-settings");
+    fixture.click("ui-scale-125");
+    assert_eq!(
+        fixture.wait("nav-icon-nav-search").size.width,
+        gpui::px(20.)
+    );
+}
+
 fn platform_shortcut(key: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("⌘{key}")

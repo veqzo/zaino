@@ -186,7 +186,7 @@ struct Position {
 impl Default for Position {
     fn default() -> Self {
         Self {
-            scroll: RefCell::new(ListState::new(0, ListAlignment::Top, px(180.0))),
+            scroll: RefCell::new(ListState::new(0, ListAlignment::Top, px(180.0))), // fixed-px: virtual list prefetch distance
             x: px(0.0),
             patch: RefCell::new(None),
             rem: Cell::new(16.0),
@@ -210,7 +210,7 @@ impl Position {
         if old == 0 && new > 0 {
             // Small diffs can measure every row once so scrolling and sticky lookup are exact.
             // Large diffs keep lazy measurement and a wider overdraw to stay virtualised.
-            let list = ListState::new(new, ListAlignment::Top, px(600.0));
+            let list = ListState::new(new, ListAlignment::Top, px(600.0)); // fixed-px: virtual list prefetch distance
             *self.scroll.borrow_mut() = if new <= 400 { list.measure_all() } else { list };
         } else {
             let scroll = self.scroll.borrow();

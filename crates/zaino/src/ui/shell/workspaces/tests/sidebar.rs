@@ -185,7 +185,7 @@ async fn sync_row_uses_reported_relation_without_another_request(app: &mut TestA
                     dirty: false,
                     ahead: 0,
                     behind: 0,
-                    state: "idle".into(),
+                    state: "unknown".into(),
                 },
             },
         ));
@@ -194,6 +194,31 @@ async fn sync_row_uses_reported_relation_without_another_request(app: &mut TestA
             matches!(
                 &shell.state.sync,
                 SyncBadge::Unknown { label } if label == "Not compared yet"
+            )
+        })
+    });
+    assert_eq!(fixture.client.sync_status_count(), calls);
+
+    fixture
+        .client
+        .emit_notification(DaemonNotification::SyncStatusChanged(
+            SyncStatusChangedNotification {
+                status: SyncStatusResult {
+                    initialized: true,
+                    remote: Some("origin".into()),
+                    branch: Some("main".into()),
+                    dirty: false,
+                    ahead: 0,
+                    behind: 0,
+                    state: "idle".into(),
+                },
+            },
+        ));
+    fixture.wait_until("clean sync badge", |f| {
+        f.shell.read_with(&*f.view, |shell, _| {
+            matches!(
+                &shell.state.sync,
+                SyncBadge::Clean { label } if label == "Synced"
             )
         })
     });

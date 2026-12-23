@@ -117,13 +117,8 @@ impl SyncViewModel {
                     };
                 }
                 match remote_relation(status) {
-                    RemoteRelation::Equal => match self.last_synced {
-                        Some(last) => SyncBadge::Clean {
-                            label: clean_label(last, now),
-                        },
-                        None => SyncBadge::Unknown {
-                            label: "Not compared yet".to_owned(),
-                        },
+                    RemoteRelation::Equal => SyncBadge::Clean {
+                        label: clean_label(self.last_synced, now),
                     },
                     RemoteRelation::Ahead(count) => SyncBadge::Ahead {
                         label: ahead_label(count),
@@ -135,7 +130,7 @@ impl SyncViewModel {
                         label: "Diverged from remote".to_owned(),
                     },
                     RemoteRelation::Unknown => SyncBadge::Unknown {
-                        label: "Remote state unknown".to_owned(),
+                        label: "Not compared yet".to_owned(),
                     },
                 }
             }
@@ -297,7 +292,10 @@ fn commit_count_label(prefix: &str, count: u32) -> String {
     }
 }
 
-fn clean_label(last: Instant, now: Instant) -> String {
+fn clean_label(last: Option<Instant>, now: Instant) -> String {
+    let Some(last) = last else {
+        return "Synced".to_owned();
+    };
     let elapsed = now.saturating_duration_since(last);
     if elapsed >= CLEAN_LABEL_MAX_AGE {
         return "Synced".to_owned();
@@ -451,15 +449,8 @@ mod tests {
         assert_eq!(model.badge(), SyncBadge::NotSetUp);
 
         model.apply_status(status(true, Some("git@example.com:zaino.git"), false));
-        assert_eq!(
-            model.badge(),
-            SyncBadge::Unknown {
-                label: "Not compared yet".to_owned()
-            }
-        );
-        assert_eq!(model.action(), SyncAction::RunSync);
-        model.last_synced = Some(Instant::now());
         assert!(matches!(model.badge(), SyncBadge::Clean { .. }));
+        assert_eq!(model.action(), SyncAction::RunSync);
 
         model.apply_status(status(true, Some("git@example.com:zaino.git"), true));
         assert!(matches!(model.badge(), SyncBadge::LocalChanges { .. }));
@@ -532,7 +523,6 @@ mod tests {
         assert!(matches!(model.badge(), SyncBadge::RemoteUnreachable { .. }));
 
         model.resolve_failure();
-        model.last_synced = Some(Instant::now());
         assert!(matches!(model.badge(), SyncBadge::Clean { .. }));
     }
 
@@ -556,16 +546,8 @@ mod tests {
             matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced 3 h ago")
         );
 
-        model.last_synced = Some(now.checked_sub(Duration::from_hours(25)).expect("sub"));
-        assert!(matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced"));
-
         model.last_synced = None;
-        assert_eq!(
-            model.badge_at(now),
-            SyncBadge::Unknown {
-                label: "Not compared yet".to_owned()
-            }
-        );
+        assert!(matches!(model.badge_at(now), SyncBadge::Clean { label } if label == "Synced"));
     }
 
     #[test]
@@ -575,19 +557,20 @@ mod tests {
         model.apply_status(remote_status(0, 0, "idle"));
         assert_eq!(
             model.badge_at(now),
+            SyncBadge::Clean {
+                label: "Synced".to_owned()
+            }
+        );
+        assert_eq!(model.action(), SyncAction::RunSync);
+
+        model.apply_status(remote_status(0, 0, "unknown"));
+        assert_eq!(
+            model.badge_at(now),
             SyncBadge::Unknown {
                 label: "Not compared yet".to_owned()
             }
         );
         assert_eq!(model.action(), SyncAction::RunSync);
-
-        model.last_synced = Some(now);
-        assert_eq!(
-            model.badge_at(now),
-            SyncBadge::Clean {
-                label: "Synced just now".to_owned()
-            }
-        );
 
         model.apply_status(remote_status(1, 0, "ahead"));
         assert_eq!(
@@ -620,7 +603,7 @@ mod tests {
         assert_eq!(
             model.badge_at(now),
             SyncBadge::Unknown {
-                label: "Remote state unknown".to_owned()
+                label: "Not compared yet".to_owned()
             }
         );
         assert_eq!(model.action(), SyncAction::RunSync);
@@ -699,13 +682,6 @@ mod tests {
         let status = mock.sync_status().await.expect("sync status");
         model.apply_status(status);
         assert_eq!(mock.sync_status_count(), 1);
-        assert_eq!(
-            model.badge(),
-            SyncBadge::Unknown {
-                label: "Not compared yet".to_owned()
-            }
-        );
-        model.last_synced = Some(Instant::now());
         assert!(matches!(model.badge(), SyncBadge::Clean { .. }));
     }
 

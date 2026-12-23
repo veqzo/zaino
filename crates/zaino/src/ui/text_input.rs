@@ -242,6 +242,25 @@ impl Field {
                 anchor: 0,
                 head: editor.text.len(),
             };
+        } else if is_primary_shortcut(key, "c") {
+            let selected = &editor.text[range.clone()];
+            if !selected.is_empty() {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected.to_owned()));
+            }
+            cx.stop_propagation();
+            return;
+        } else if is_primary_shortcut(key, "x") {
+            let selected = &editor.text[range.clone()];
+            if selected.is_empty() {
+                cx.stop_propagation();
+                return;
+            }
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected.to_owned()));
+            editor.replace(range, "");
+            drop(editor);
+            self.commit(window, cx);
+            cx.stop_propagation();
+            return;
         } else if key.key == "v" && (modifiers.control || modifiers.platform) && !modifiers.alt {
             drop(editor);
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -327,13 +346,17 @@ fn single_line(text: &str) -> String {
 }
 
 fn is_select_all(keystroke: &Keystroke) -> bool {
+    is_primary_shortcut(keystroke, "a")
+}
+
+fn is_primary_shortcut(keystroke: &Keystroke, key: &str) -> bool {
     let modifiers = keystroke.modifiers;
     let primary = if cfg!(target_os = "macos") {
         modifiers.platform && !modifiers.control
     } else {
         modifiers.control && !modifiers.platform
     };
-    keystroke.key == "a" && primary && !modifiers.alt && !modifiers.shift
+    keystroke.key == key && primary && !modifiers.alt && !modifiers.shift
 }
 
 fn text_from_key_down(keystroke: &Keystroke) -> Option<&str> {

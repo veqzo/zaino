@@ -12,11 +12,11 @@ struct Line {
     new: Option<u32>,
     kind: LineKind,
     code: String,
-    line_no: usize,
+    number: usize,
 }
 
 struct Hunk {
-    hunk_no: usize,
+    number: usize,
     range: String,
     symbol: String,
     skipped: Option<String>,
@@ -71,7 +71,7 @@ impl Patch {
                     let symbol = row[end..].trim().to_owned();
                     let skipped = (skipped > 0).then(|| format!("{skipped} unchanged lines above"));
                     patch.rows.push(Row::Separator(Hunk {
-                        hunk_no,
+                        number: hunk_no,
                         range,
                         symbol,
                         skipped,
@@ -102,7 +102,7 @@ impl Patch {
                 new: (sign != b'-').then_some(new),
                 kind,
                 code,
-                line_no,
+                number: line_no,
             }));
             old = old.saturating_add(u32::from(sign != b'+'));
             new = new.saturating_add(u32::from(sign != b'-'));
@@ -1005,9 +1005,9 @@ fn icon_tile(selector: &'static str) -> Div {
 
 fn separator_view(hunk: &Hunk, sticky: bool) -> Div {
     let base = if sticky {
-        format!("diff-sticky-separator-{}", hunk.hunk_no)
+        format!("diff-sticky-separator-{}", hunk.number)
     } else {
-        format!("diff-separator-{}", hunk.hunk_no)
+        format!("diff-separator-{}", hunk.number)
     };
     let range_selector = format!("{base}-range");
     let symbol_selector = format!("{base}-symbol");
@@ -1357,7 +1357,7 @@ impl ZainoShell {
                     };
                     let select = weak.clone();
                     let drag = weak.clone();
-                    let line_no = line.line_no;
+                    let line_no = line.number;
                     div()
                         .id(("diff-line", line_no))
                         .debug_selector(move || format!("diff-line-{line_no}"))

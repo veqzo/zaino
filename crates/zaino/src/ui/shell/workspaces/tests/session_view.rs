@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{Bounds, Pixels, VisualTestContext};
+use std::fmt::Write as _;
 use zaino_protocol::{
     BindingSource, HarnessKind, ParentSpec, PermissionOptionDto, SessionEventEnvelope,
     SessionEventKind, SessionGetParams, SessionProgress, SessionStep, SpecCounts, TicketBinding,
@@ -639,8 +640,12 @@ async fn diff_header_matches_design_measurements(app: &mut TestAppContext) {
 #[gpui::test]
 async fn diff_hunk_separators_have_height_structure_and_stick(app: &mut TestAppContext) {
     let mut fixture = Fixture::new(app).await.unwrap();
-    let first: String = (0..120).map(|i| format!(" context {i}\n")).collect();
-    let second: String = (0..120).map(|i| format!(" more {i}\n")).collect();
+    let mut first = String::new();
+    let mut second = String::new();
+    for i in 0..120 {
+        writeln!(first, " context {i}").expect("write to string");
+        writeln!(second, " more {i}").expect("write to string");
+    }
     fixture.client.set_diff(zaino_protocol::FileDiff {
         file: zaino_protocol::DiffFile {
             path: "src/lib.rs".into(),

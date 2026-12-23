@@ -493,7 +493,7 @@ fn file_diff(
     status: DiffStatus,
     added: Option<u64>,
     removed: Option<u64>,
-    patch: String,
+    text: String,
     sizes: Option<[u64; 2]>,
 ) -> FileDiff {
     FileDiff {
@@ -506,7 +506,7 @@ fn file_diff(
             revision: None,
             unavailable: None,
         },
-        patch,
+        patch: text,
         sizes,
     }
 }

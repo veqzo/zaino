@@ -302,7 +302,7 @@ pub(crate) fn typography(role: TextRole) -> gpui::Div {
             )]))),
         TextRole::Section => element.text_size(px(10.5)),
         TextRole::NewSession => element
-            .text_size(px(26.))
+            .text_size(unit(26.))
             .font_weight(gpui::FontWeight::MEDIUM),
         TextRole::BigNumber => element
             .text_size(px(34.))
@@ -312,7 +312,7 @@ pub(crate) fn typography(role: TextRole) -> gpui::Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{ColorToken, colors, layout};
+    use super::{ColorToken, colors, layout, unit};
 
     use super::{
         TextRole::{BigNumber, Body, NewSession, Section},
@@ -351,7 +351,7 @@ mod tests {
     fn client_typography_new_session() {
         let mut element = typography(NewSession);
         let text = element.text_style();
-        assert_eq!(text.font_size, Some(px(26.0).into()));
+        assert_eq!(text.font_size, Some(unit(26.).into()));
         assert_eq!(text.font_weight, Some(FontWeight::MEDIUM));
     }
     #[test]

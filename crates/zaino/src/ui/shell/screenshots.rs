@@ -338,6 +338,19 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.toggle_panel(cx);
         s.open_new_session_tab(cx);
     })?;
+    shot("06-new-session-workspace-menu", &|s, _, _| {
+        s.screenshot_new_session_menu("workspace");
+    })?;
+    shot("06-new-session-lineup-menu", &|s, _, _| {
+        s.screenshot_new_session_menu("lineup");
+    })?;
+    shot("06-new-session-model-menu", &|s, _, _| {
+        s.screenshot_new_session_menu("model");
+    })?;
+    shot("06-new-session-pack", &|s, _, _| {
+        s.screenshot_new_session_menu("none");
+        s.screenshot_expand_new_session_pack();
+    })?;
     shot("07-lineups", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Lineups, w, cx);
         s.lineups.freeze_orb(0.6, None, cx);

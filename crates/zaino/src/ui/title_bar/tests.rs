@@ -280,6 +280,25 @@ async fn native_borders_get_no_client_resize_edges(app: &mut TestAppContext) {
 }
 
 #[test]
+fn a_windows_mouse_click_reaches_the_platform_and_the_keyboard_stays_in_the_client() {
+    let windows_mouse = super::button_click(TitleBarOs::Windows, false);
+    assert!(!windows_mouse.stop_propagation);
+    assert!(!windows_mouse.action);
+
+    for os in [TitleBarOs::Windows, TitleBarOs::Linux, TitleBarOs::Macos] {
+        let keyboard = super::button_click(os, true);
+        assert!(keyboard.stop_propagation, "{os:?} keyboard");
+        assert!(keyboard.action, "{os:?} keyboard");
+    }
+
+    for os in [TitleBarOs::Linux, TitleBarOs::Macos] {
+        let mouse = super::button_click(os, false);
+        assert!(mouse.stop_propagation, "{os:?} mouse");
+        assert!(mouse.action, "{os:?} mouse");
+    }
+}
+
+#[test]
 fn the_native_window_hands_its_title_bar_to_the_client() {
     let options = super::window_options();
     let titlebar = options.titlebar.unwrap();

@@ -2,12 +2,12 @@
 
 use crate::ui::KeyboardControl as _;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, relative, svg,
+    StatefulInteractiveElement as _, Styled as _, Window, div, relative, svg,
 };
 use tokio::runtime::Runtime;
 use zaino_protocol::{
@@ -22,11 +22,11 @@ use crate::model::RoleChoice;
 use crate::model::agent_config::LoadStatus;
 use crate::model::effective::{
     BAR_SEGMENTS, BarCategory, EffectiveModel, EffectiveState, ImportConfirmationKind, RowAction,
-    SourceKind, bar_category, category_color, row_action, source_kind, suggestion_origin_label,
-    token_hint, token_label,
+    SourceKind, bar_category, category_color, row_action, source_kind, source_note_color,
+    source_pill, suggestion_origin_label, token_hint, token_label,
 };
-use crate::motion::Tween;
-use crate::theme::{ColorToken, colors, layout, unit};
+use crate::theme::{ColorToken, colors, unit};
+use crate::ui::components::{Popover, section_label, surface};
 use crate::ui::segmented::{
     SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, StackedBar, highlight_overlay,
     segment_fractions,
@@ -35,6 +35,74 @@ use crate::ui::text_input::text_field;
 
 // Keep one width per HarnessKind::ALL entry, in the same display order.
 const HARNESS_WIDTHS: [f32; HarnessKind::ALL.len()] = [104.0, 68.0];
+const COUNT_EASE: f32 = 0.2;
+const COUNT_SNAP: f32 = 6.0;
+
+/// Frame-based token count-up (`DESIGN.md` §5.4 E).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TokenCountUp {
+    current: f32,
+    target: f32,
+    reduce_motion: bool,
+}
+
+impl TokenCountUp {
+    fn new(reduce_motion: bool) -> Self {
+        Self {
+            current: 0.0,
+            target: 0.0,
+            reduce_motion,
+        }
+    }
+
+    fn retarget(&mut self, target: usize, reduce_motion: bool) {
+        self.target = tokens_as_f32(target);
+        self.reduce_motion = reduce_motion;
+        if reduce_motion {
+            self.current = self.target;
+        }
+    }
+
+    fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        self.reduce_motion = reduce_motion;
+        if reduce_motion {
+            self.current = self.target;
+        }
+    }
+
+    fn step(&mut self) -> bool {
+        if self.reduce_motion || (self.target - self.current).abs() == 0.0 {
+            self.current = self.target;
+            return false;
+        }
+        let difference = self.target - self.current;
+        if difference.abs() <= COUNT_SNAP {
+            self.current = self.target;
+            return false;
+        }
+        self.current += difference * COUNT_EASE;
+        if (self.target - self.current).abs() <= COUNT_SNAP {
+            self.current = self.target;
+        }
+        self.active()
+    }
+
+    fn active(&self) -> bool {
+        !self.reduce_motion && (self.target - self.current).abs() > 0.0
+    }
+
+    fn displayed(&self) -> usize {
+        tokens_from_f32(self.current)
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "token counts are small enough for the count-up animation"
+)]
+fn tokens_as_f32(tokens: usize) -> f32 {
+    tokens as f32
+}
 
 /// Events sent from the Effective mode view to the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +127,7 @@ pub(crate) struct EffectiveConfigView {
     role_focus: FocusHandle,
     role_open: bool,
     editor: editor::Editor,
-    count_tween: Tween,
+    count_up: TokenCountUp,
     harness_highlight: SlidingHighlight,
     category_bar: StackedBar<BAR_SEGMENTS>,
 }
@@ -85,7 +153,7 @@ impl EffectiveConfigView {
             role_focus: cx.focus_handle().tab_stop(true),
             role_open: false,
             editor: editor::Editor::default(),
-            count_tween: Tween::settled(0.0, Duration::from_millis(260), reduce_motion),
+            count_up: TokenCountUp::new(reduce_motion),
             harness_highlight: SlidingHighlight::new(&HARNESS_WIDTHS, 0, reduce_motion),
             category_bar: StackedBar::new(reduce_motion),
         }
@@ -110,9 +178,16 @@ impl EffectiveConfigView {
     /// Updates the Reduce motion preference for the summary count-up.
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         self.reduce_motion = reduce_motion;
-        self.count_tween.set_reduce_motion(reduce_motion);
+        self.count_up.set_reduce_motion(reduce_motion);
         self.harness_highlight.set_reduce_motion(reduce_motion);
         self.category_bar.set_reduce_motion(reduce_motion);
+    }
+
+    /// Settles the count-up for deterministic headless screenshots.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn settle_for_screenshot(&mut self, cx: &mut Context<Self>) {
+        self.count_up.current = self.count_up.target;
+        cx.notify();
     }
 
     pub(crate) fn set_editor(&mut self, editor: editor::Editor) {
@@ -257,9 +332,9 @@ impl EffectiveConfigView {
             drop(this.update(cx, |view, cx| {
                 match outcome {
                     Ok(Ok(result)) => {
-                        let target = tokens_to_f32(result.total_at_start_tokens);
+                        let target = result.total_at_start_tokens;
                         if view.model.apply_compute(generation, result) {
-                            view.count_tween.retarget(target);
+                            view.count_up.retarget(target, view.reduce_motion);
                         }
                     }
                     Ok(Err(err)) => {
@@ -513,7 +588,7 @@ impl EffectiveConfigView {
             .relative()
             .flex()
             .items_start()
-            .gap(px(8.0))
+            .gap(unit(8.0))
             .child(self.render_directory_field(window, cx))
             .child(self.render_harness_control(cx, now))
             .child(self.render_role_control(cx));
@@ -529,17 +604,17 @@ impl EffectiveConfigView {
             .debug_selector(|| "effective-directory".into())
             .track_focus(&self.dir_focus)
             .flex_1()
-            .min_w(px(0.0))
-            .h(px(32.0))
-            .px(px(10.0))
+            .min_w(unit(0.0))
+            .h(unit(32.0))
+            .px(unit(10.0))
             .flex()
             .items_center()
-            .rounded(px(9.0))
+            .rounded(unit(9.0))
             .border_1()
             .border_color(colors::BORDER.to_hsla())
             .bg(colors::BG_INPUT.to_hsla())
             .font_family(self.fonts.mono.clone())
-            .text_size(px(12.0))
+            .text_size(unit(12.0))
             .cursor_text()
             .on_click(cx.listener(|view, _, _, cx| {
                 view.model.open_suggestions();
@@ -574,25 +649,25 @@ impl EffectiveConfigView {
             .on_mouse_down_out(cx.listener(|view, _, window, cx| view.dismiss_popover(window, cx)))
             .debug_selector(|| "effective-suggestions".into())
             .absolute()
-            .top(px(36.0))
-            .left(px(0.0))
-            .w(px(430.0))
-            .p(px(5.0))
+            .top(unit(36.0))
+            .left(unit(0.0))
+            .w(unit(430.0))
+            .p(unit(5.0))
             .flex()
             .flex_col()
-            .gap(px(1.0));
+            .gap(unit(1.0));
         for (index, entry) in visible.into_iter().enumerate() {
             let path = entry.path.clone();
             let active = selected == Some(index);
             popover = popover.child(
                 div()
                     .id(gpui::ElementId::named_usize("effective-suggestion", index))
-                    .h(px(30.0))
-                    .px(px(8.0))
-                    .rounded(px(8.0))
+                    .h(unit(30.0))
+                    .px(unit(8.0))
+                    .rounded(unit(8.0))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(unit(8.0))
                     .bg(if active {
                         colors::BG_HOVER.to_hsla()
                     } else {
@@ -608,25 +683,24 @@ impl EffectiveConfigView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w(unit(0.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis_start()
                             .font_family(self.fonts.mono.clone())
-                            .text_size(px(11.0))
+                            .text_size(unit(11.0))
                             .text_color(colors::TEXT_2.to_hsla())
                             .child(entry.path),
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(unit(10.0))
                             .text_color(colors::TEXT_MUTED.to_hsla())
                             .child(suggestion_origin_label(entry.origin)),
                     ),
             );
         }
-        gpui::deferred(crate::ui::components::Popover("directory-entry", popover))
-            .into_any_element()
+        gpui::deferred(Popover("directory-entry", popover)).into_any_element()
     }
 
     fn render_harness_control(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
@@ -648,16 +722,16 @@ impl EffectiveConfigView {
                         "effective-harness-{}",
                         harness.as_str()
                     )))
-                    .w(px(width))
-                    .h(px(SEGMENT_HEIGHT))
+                    .w(unit(width))
+                    .h(unit(SEGMENT_HEIGHT))
                     .flex_shrink_0()
-                    .rounded(px(SEGMENT_RADIUS))
+                    .rounded(unit(SEGMENT_RADIUS))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.0))
+                    .gap(unit(6.0))
                     .whitespace_nowrap()
-                    .text_size(px(11.0))
+                    .text_size(unit(11.0))
                     .text_color(if active {
                         colors::TEXT.to_hsla()
                     } else {
@@ -668,7 +742,7 @@ impl EffectiveConfigView {
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.select_harness(harness, cx);
                     }))
-                    .child(svg().path(harness.icon_path()).size(px(14.0)).text_color(
+                    .child(svg().path(harness.icon_path()).size(unit(14.0)).text_color(
                         crate::theme::ColorToken::opaque(harness.identity_rgb()).to_hsla(),
                     ))
                     .child(harness.display_name());
@@ -679,15 +753,15 @@ impl EffectiveConfigView {
         }
 
         div()
-            .h(px(32.0))
+            .h(unit(32.0))
             .flex_shrink_0()
-            .p(px(2.0))
-            .rounded(px(9.0))
+            .p(unit(2.0))
+            .rounded(unit(9.0))
             .bg(colors::BG_RAISED.to_hsla())
             .child(
                 div()
                     .relative()
-                    .h(px(SEGMENT_HEIGHT))
+                    .h(unit(SEGMENT_HEIGHT))
                     .flex()
                     .items_center()
                     .child(highlight_overlay(highlight))
@@ -703,9 +777,9 @@ impl EffectiveConfigView {
                 .id("effective-role")
                 .track_focus(&self.role_focus)
                 .debug_selector(|| "effective-role".into())
-                .h(px(32.0))
-                .px(px(10.0))
-                .rounded(px(9.0))
+                .h(unit(32.0))
+                .px(unit(10.0))
+                .rounded(unit(9.0))
                 .border_1()
                 .border_color(if self.role_open {
                     colors::ACCENT.to_hsla()
@@ -715,8 +789,8 @@ impl EffectiveConfigView {
                 .bg(colors::BG_INPUT.to_hsla())
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .text_size(px(11.0))
+                .gap(unit(6.0))
+                .text_size(unit(11.0))
                 .text_color(colors::TEXT_2.to_hsla())
                 .cursor_pointer()
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
@@ -729,7 +803,7 @@ impl EffectiveConfigView {
                 .child(label)
                 .child(
                     div()
-                        .text_size(px(9.0))
+                        .text_size(unit(9.0))
                         .text_color(colors::TEXT_MUTED.to_hsla())
                         .child("▾"),
                 ),
@@ -742,13 +816,13 @@ impl EffectiveConfigView {
                 )
                 .debug_selector(|| "effective-role-popover".into())
                 .absolute()
-                .top(px(36.0))
-                .right(px(0.0))
-                .w(px(220.0))
-                .p(px(5.0))
+                .top(unit(36.0))
+                .right(unit(0.0))
+                .w(unit(220.0))
+                .p(unit(5.0))
                 .flex()
                 .flex_col()
-                .gap(px(1.0));
+                .gap(unit(1.0));
             let default_active = self.model.is_default_active();
             popover = popover.child(role_item(
                 "effective-role-default",
@@ -772,10 +846,7 @@ impl EffectiveConfigView {
                     }),
                 ));
             }
-            control = control.child(gpui::deferred(crate::ui::components::Popover(
-                "role-entry",
-                popover,
-            )));
+            control = control.child(gpui::deferred(Popover("role-entry", popover)));
         }
         control.into_any_element()
     }
@@ -808,7 +879,7 @@ impl EffectiveConfigView {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.0));
+                    .gap(unit(8.0));
                 for notice in self.model.notices() {
                     column = column.child(notice_card(notice.to_owned()));
                 }
@@ -838,18 +909,18 @@ impl EffectiveConfigView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(8.0))
+            .gap(unit(8.0))
             .child(
                 div()
-                    .text_size(px(16.0))
+                    .text_size(unit(16.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors::TEXT.to_hsla())
                     .child("Pick a directory to see what loads there."),
             )
             .child(
                 div()
-                    .max_w(px(420.0))
-                    .text_size(px(12.0))
+                    .max_w(unit(420.0))
+                    .text_size(unit(12.0))
                     .text_color(colors::TEXT_3.to_hsla())
                     .child("Recent directories and git repositories under your configured roots appear here."),
             );
@@ -859,18 +930,18 @@ impl EffectiveConfigView {
         if !suggestions.is_empty() {
             let mut list = div()
                 .id("effective-empty-suggestions")
-                .mt(px(8.0))
-                .w(px(430.0))
-                .max_h(px(240.0))
+                .mt(unit(8.0))
+                .w(unit(430.0))
+                .max_h(unit(240.0))
                 .overflow_y_scroll()
-                .p(px(5.0))
-                .rounded(px(12.0))
+                .p(unit(5.0))
+                .rounded(unit(12.0))
                 .border_1()
                 .border_color(colors::BORDER_CARD.to_hsla())
                 .bg(colors::BG_CARD.to_hsla())
                 .flex()
                 .flex_col()
-                .gap(px(1.0));
+                .gap(unit(1.0));
             for (index, entry) in suggestions.into_iter().enumerate() {
                 let path = entry.path.clone();
                 list = list.child(
@@ -879,12 +950,12 @@ impl EffectiveConfigView {
                             "effective-empty-suggestion",
                             index,
                         ))
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(8.0))
+                        .h(unit(30.0))
+                        .px(unit(8.0))
+                        .rounded(unit(8.0))
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(unit(8.0))
                         .cursor_pointer()
                         .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                         .keyboard_control()
@@ -895,18 +966,18 @@ impl EffectiveConfigView {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(0.0))
+                                .min_w(unit(0.0))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis_start()
                                 .font_family(self.fonts.mono.clone())
-                                .text_size(px(11.0))
+                                .text_size(unit(11.0))
                                 .text_color(colors::TEXT_2.to_hsla())
                                 .child(entry.path),
                         )
                         .child(
                             div()
-                                .text_size(px(10.0))
+                                .text_size(unit(10.0))
                                 .text_color(colors::TEXT_MUTED.to_hsla())
                                 .child(suggestion_origin_label(entry.origin)),
                         ),
@@ -922,11 +993,12 @@ impl EffectiveConfigView {
 
     fn render_ready(&mut self, cx: &mut Context<Self>, now: Instant) -> AnyElement {
         let mut column = div()
+            .debug_selector(|| "effective-content".into())
             .w_full()
-            .max_w(px(760.0))
+            .max_w(unit(760.0))
             .flex()
             .flex_col()
-            .gap(px(14.0));
+            .gap(unit(14.0));
         for notice in self.model.notices() {
             column = column.child(notice_card(notice.to_owned()));
         }
@@ -943,7 +1015,7 @@ impl EffectiveConfigView {
         if at_start.is_empty() {
             column = column.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(unit(12.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child("Nothing loads at start for this directory."),
             );
@@ -960,9 +1032,8 @@ impl EffectiveConfigView {
             div()
                 .id("effective-scroll")
                 .flex_1()
-                .min_h(px(0.0))
+                .min_h(unit(0.0))
                 .overflow_y_scroll()
-                .p(px(24.0))
                 .flex()
                 .justify_center()
                 .child(column),
@@ -981,30 +1052,30 @@ impl EffectiveConfigView {
         };
         div()
             .w_full()
-            .p(px(12.0))
-            .rounded(px(11.0))
+            .p(unit(12.0))
+            .rounded(unit(11.0))
             .border_1()
             .border_color(colors::NOTICE_BORDER.to_hsla())
             .bg(colors::NOTICE_BG.to_hsla())
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(unit(10.0))
             .child(
                 div()
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(unit(2.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(unit(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::TEXT.to_hsla())
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(unit(11.0))
                             .text_color(colors::TEXT_3.to_hsla())
                             .child(format!("{paths} would change. Overwrite?")),
                     ),
@@ -1012,11 +1083,11 @@ impl EffectiveConfigView {
             .child(
                 div()
                     .id("effective-import-overwrite")
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
+                    .px(unit(10.0))
+                    .py(unit(5.0))
+                    .rounded(unit(7.0))
                     .bg(colors::PRIMARY_BG.to_hsla())
-                    .text_size(px(11.0))
+                    .text_size(unit(11.0))
                     .text_color(colors::PRIMARY_FG.to_hsla())
                     .cursor_pointer()
                     .hover(|style| style.bg(colors::PRIMARY_HOVER.to_hsla()))
@@ -1027,10 +1098,10 @@ impl EffectiveConfigView {
             .child(
                 div()
                     .id("effective-import-cancel")
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
-                    .text_size(px(11.0))
+                    .px(unit(8.0))
+                    .py(unit(5.0))
+                    .rounded(unit(7.0))
+                    .text_size(unit(11.0))
                     .text_color(colors::TEXT_3.to_hsla())
                     .cursor_pointer()
                     .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
@@ -1048,7 +1119,7 @@ impl EffectiveConfigView {
         let count = if self.reduce_motion {
             self.model.at_start_tokens()
         } else {
-            tokens_from_f32(self.count_tween.value_at(now))
+            self.count_up.displayed()
         };
         let totals = self.model.category_totals();
         let targets = segment_fractions(totals.map(|total| total.tokens));
@@ -1061,31 +1132,32 @@ impl EffectiveConfigView {
             .collect::<Vec<_>>()
             .join(" · ");
 
-        div()
-            .rounded(px(layout::CARD_RADIUS))
-            .border_1()
-            .border_color(colors::BORDER_CARD.to_hsla())
-            .bg(colors::BG_CARD.to_hsla())
-            .p(px(16.0))
+        surface()
+            .debug_selector(|| "effective-summary".into())
+            .px(unit(16.0))
+            .py(unit(14.0))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(unit(10.0))
             .child(
                 div()
                     .flex()
-                    .items_end()
-                    .gap(px(10.0))
+                    .flex_col()
+                    .items_start()
+                    .gap(unit(2.0))
                     .child(
                         div()
-                            .text_size(px(34.0))
+                            .debug_selector(|| "effective-total".into())
+                            .font_features(gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+                            .text_size(unit(34.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors::TEXT.to_hsla())
                             .child(format!("≈{count}")),
                     )
                     .child(
                         div()
-                            .pb(px(6.0))
-                            .text_size(px(11.0))
+                            .debug_selector(|| "effective-total-label".into())
+                            .text_size(unit(11.0))
                             .text_color(colors::TEXT_3.to_hsla())
                             .child("≈ tokens at start"),
                     ),
@@ -1093,7 +1165,7 @@ impl EffectiveConfigView {
             .child(bar)
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(unit(11.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child(legend),
             )
@@ -1130,13 +1202,11 @@ impl EffectiveConfigView {
         rows: &[EffectiveConfigRowDto],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut group = div().flex().flex_col().gap(px(2.0)).child(
+        let mut group = div().flex().flex_col().gap(unit(2.0)).child(
             div()
-                .pb(px(4.0))
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors::TEXT_MUTED.to_hsla())
-                .child(label),
+                .debug_selector(move || format!("effective-group-{label}"))
+                .pb(unit(4.0))
+                .child(section_label(label)),
         );
         for (index, row) in rows.iter().enumerate() {
             group = group.child(self.render_row(row, label, index, cx));
@@ -1153,26 +1223,22 @@ impl EffectiveConfigView {
     ) -> AnyElement {
         let source = source_kind(row);
         let action = row_action(row);
-        let group_name = SharedString::from(format!("effective-row-{group}-{index}"));
-        let overridden = matches!(
-            &source,
-            SourceKind::Zaino {
-                overridden: true,
-                ..
-            }
-        );
+        let row_key = format!("effective-row-{group}-{index}");
+        let row_selector = row_key.clone();
+        let group_name = SharedString::from(row_key.clone());
         let drifted = matches!(&source, SourceKind::Zaino { drifted: true, .. });
         let hint = token_hint(row).map(str::to_owned);
 
         let mut row_element = div()
-            .id(SharedString::from(format!("effective-row-{group}-{index}")))
+            .id(SharedString::from(row_key))
+            .debug_selector(move || row_selector)
             .group(group_name.clone())
-            .h(px(40.0))
-            .px(px(8.0))
-            .rounded(px(9.0))
+            .h(unit(40.0))
+            .px(unit(8.0))
+            .rounded(unit(9.0))
             .flex()
             .items_center()
-            .gap(px(9.0))
+            .gap(unit(9.0))
             .hover(|style| style.bg(colors::BG_HOVER.to_hsla()));
         if let Some(action) = action.clone()
             && matches!(&action, RowAction::OpenInFiles { .. })
@@ -1184,17 +1250,17 @@ impl EffectiveConfigView {
 
         let name_and_path = div()
             .flex_1()
-            .min_w(px(0.0))
+            .min_w(unit(0.0))
             .flex()
             .flex_col()
-            .gap(px(1.0))
+            .gap(unit(1.0))
             .child(
                 div()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .font_family(self.fonts.mono.clone())
-                    .text_size(px(11.5))
+                    .text_size(unit(11.5))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(row.name.clone()),
             )
@@ -1204,7 +1270,7 @@ impl EffectiveConfigView {
                     .whitespace_nowrap()
                     .text_ellipsis_start()
                     .font_family(self.fonts.mono.clone())
-                    .text_size(px(10.0))
+                    .text_size(unit(10.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child(row.path.clone()),
             );
@@ -1212,20 +1278,12 @@ impl EffectiveConfigView {
         row_element = row_element
             .child(
                 div()
-                    .size(px(7.0))
+                    .size(unit(7.0))
                     .rounded_full()
                     .bg(category_color(bar_category(row.category)).to_hsla()),
             )
             .child(name_and_path);
 
-        if overridden {
-            row_element = row_element.child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(colors::TEXT_MUTED.to_hsla())
-                    .child("Project override"),
-            );
-        }
         row_element = row_element.child(render_source_pill(&source));
         if let Some(action) = action {
             let button = match &action {
@@ -1240,10 +1298,10 @@ impl EffectiveConfigView {
                 let mut action_button = div()
                     .id(SharedString::from(format!("{id}-{group}-{index}")))
                     .opacity(if busy { 0.45 } else { 0.0 })
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
-                    .text_size(px(10.5))
+                    .px(unit(6.0))
+                    .py(unit(2.0))
+                    .rounded(unit(6.0))
+                    .text_size(unit(10.5))
                     .text_color(color.to_hsla())
                     .child(label);
                 if let RowAction::OpenInEditor { path } = &action
@@ -1268,18 +1326,19 @@ impl EffectiveConfigView {
         let token_label_text = token_label(row);
         let token = div()
             .font_family(self.fonts.mono.clone())
-            .text_size(px(11.0))
+            .font_features(gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+            .text_size(unit(11.0))
             .text_color(colors::TEXT_3.to_hsla())
             .child(token_label_text);
         row_element = row_element.child(token);
         if let Some(hint) = hint {
             row_element = row_element.child(
                 div()
-                    .max_w(px(200.0))
+                    .max_w(unit(200.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(10.0))
+                    .text_size(unit(10.0))
                     .text_color(colors::TEXT_MUTED.to_hsla())
                     .child(hint),
             );
@@ -1287,23 +1346,24 @@ impl EffectiveConfigView {
         if drifted {
             row_element = row_element.child(
                 div()
-                    .size(px(6.0))
+                    .size(unit(6.0))
                     .rounded_full()
                     .bg(colors::WARNING.to_hsla()),
             );
         }
 
-        if let SourceKind::Leak { reason, hint } = source {
+        if let SourceKind::Leak { reason, hint } = &source {
+            let color = source_note_color(&source).unwrap_or(colors::TEXT_MUTED);
             div()
                 .flex()
                 .flex_col()
                 .child(row_element)
                 .child(
                     div()
-                        .px(px(24.0))
-                        .pb(px(6.0))
-                        .text_size(px(10.5))
-                        .text_color(colors::DANGER.to_hsla())
+                        .px(unit(24.0))
+                        .pb(unit(6.0))
+                        .text_size(unit(10.5))
+                        .text_color(color.to_hsla())
                         .child(format!("{reason} {hint}")),
                 )
                 .into_any_element()
@@ -1315,13 +1375,17 @@ impl EffectiveConfigView {
 
 impl Render for EffectiveConfigView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = Instant::now();
+        let now = cx.background_executor().now();
+        let ready = matches!(self.model.state(), EffectiveState::Ready);
+        if ready {
+            self.count_up.step();
+        }
         let control_row = self.render_control_row(window, cx, now);
         let body = self.render_body(cx, now);
-        let ready = matches!(self.model.state(), EffectiveState::Ready);
         if !self.reduce_motion
+            && window.is_visible()
             && (self.harness_highlight.active_at(now)
-                || (ready && (self.count_tween.active_at(now) || self.category_bar.active_at(now))))
+                || (ready && (self.count_up.active() || self.category_bar.active_at(now))))
         {
             window.request_animation_frame();
         }
@@ -1335,11 +1399,29 @@ impl Render for EffectiveConfigView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .p(px(20.0))
-                    .pb(px(0.0))
-                    .child(control_row),
+                    .w_full()
+                    .px(unit(24.0))
+                    .pt(unit(20.0))
+                    .child(
+                        div()
+                            .debug_selector(|| "effective-controls".into())
+                            .w_full()
+                            .max_w(unit(760.0))
+                            .mx_auto()
+                            .child(control_row),
+                    ),
             )
-            .child(body)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(unit(0.0))
+                    .flex()
+                    .flex_col()
+                    .px(unit(24.0))
+                    .pt(unit(14.0))
+                    .pb(unit(20.0))
+                    .child(body),
+            )
     }
 }
 
@@ -1383,21 +1465,23 @@ fn role_item(
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let option_selector = format!("effective-role-option-{label}");
     let mut item = div()
         .id(id)
-        .h(px(28.0))
-        .px(px(8.0))
-        .rounded(px(8.0))
+        .debug_selector(move || option_selector)
+        .h(unit(30.0))
+        .px(unit(10.0))
+        .rounded(unit(8.0))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(unit(8.0))
         .bg(if active {
             colors::BG_HOVER.to_hsla()
         } else {
             colors::TRANSPARENT.to_hsla()
         })
-        .text_size(px(11.0))
+        .text_size(unit(11.0))
         .text_color(if active {
             colors::TEXT.to_hsla()
         } else {
@@ -1410,7 +1494,7 @@ fn role_item(
     if let Some(suffix) = suffix {
         item = item.child(
             div()
-                .text_size(px(10.0))
+                .text_size(unit(10.0))
                 .text_color(colors::TEXT_MUTED.to_hsla())
                 .child(suffix),
         );
@@ -1419,36 +1503,32 @@ fn role_item(
 }
 
 pub(crate) fn render_source_pill(source: &SourceKind) -> AnyElement {
-    let (label, text, background) = match source {
-        SourceKind::Zaino { .. } => ("Zaino", colors::TEXT_2, colors::BG_HOVER),
-        SourceKind::Project => ("Project", colors::INFO, colors::PILL_PROJECT_BG),
-        SourceKind::Unmanaged => ("Unmanaged", colors::WARNING, colors::PILL_UNMANAGED_BG),
-        SourceKind::Leak { .. } => ("Leak", colors::DANGER, colors::PILL_LEAK_BG),
-    };
+    let pill = source_pill(source);
     div()
+        .debug_selector(move || format!("source-pill-{}", pill.label))
         .h(unit(18.0))
         .px(unit(8.0))
         .rounded(unit(6.0))
-        .bg(background.to_hsla())
+        .bg(pill.background.to_hsla())
         .flex()
         .items_center()
         .flex_shrink_0()
         .text_size(unit(11.0))
-        .text_color(text.to_hsla())
-        .child(label)
+        .text_color(pill.foreground.to_hsla())
+        .child(pill.label)
         .into_any_element()
 }
 
 fn notice_card(text: String) -> AnyElement {
     div()
         .w_full()
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(px(11.0))
+        .px(unit(14.0))
+        .py(unit(10.0))
+        .rounded(unit(11.0))
         .border_1()
         .border_color(colors::NOTICE_BORDER.to_hsla())
         .bg(colors::NOTICE_BG.to_hsla())
-        .text_size(px(12.0))
+        .text_size(unit(12.0))
         .text_color(colors::TEXT_2.to_hsla())
         .child(text)
         .into_any_element()
@@ -1456,7 +1536,7 @@ fn notice_card(text: String) -> AnyElement {
 
 fn feedback_line(text: &str, color: ColorToken) -> AnyElement {
     div()
-        .text_size(px(12.0))
+        .text_size(unit(12.0))
         .text_color(color.to_hsla())
         .child(text.to_owned())
         .into_any_element()
@@ -1474,18 +1554,18 @@ fn centered_message(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(8.0))
+        .gap(unit(8.0))
         .child(
             div()
-                .text_size(px(16.0))
+                .text_size(unit(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors::TEXT.to_hsla())
                 .child(title.to_owned()),
         )
         .child(
             div()
-                .max_w(px(440.0))
-                .text_size(px(12.0))
+                .max_w(unit(440.0))
+                .text_size(unit(12.0))
                 .text_color(color)
                 .child(body.to_owned()),
         );
@@ -1493,13 +1573,13 @@ fn centered_message(
         column = column.child(
             div()
                 .id("effective-retry")
-                .mt(px(4.0))
-                .px(px(14.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
+                .mt(unit(4.0))
+                .px(unit(14.0))
+                .py(unit(6.0))
+                .rounded(unit(8.0))
                 .border_1()
                 .border_color(colors::BORDER.to_hsla())
-                .text_size(px(12.0))
+                .text_size(unit(12.0))
                 .text_color(colors::TEXT_2.to_hsla())
                 .cursor_pointer()
                 .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
@@ -1521,14 +1601,6 @@ const fn category_legend(category: BarCategory) -> &'static str {
 }
 
 #[expect(
-    clippy::cast_precision_loss,
-    reason = "token counts are small enough for the f32 count-up animation"
-)]
-fn tokens_to_f32(tokens: usize) -> f32 {
-    tokens as f32
-}
-
-#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "the count-up value is clamped to a non-negative token count"
@@ -1539,10 +1611,68 @@ fn tokens_from_f32(value: f32) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::import_confirmation;
+    use super::{TokenCountUp, import_confirmation};
     use crate::daemon_client::DaemonClientError;
     use crate::model::effective::ImportConfirmationKind;
     use zaino_protocol::{INVALID_PARAMS, ImportFileErrorData};
+
+    #[test]
+    fn count_up_eases_twenty_percent_per_frame_and_snaps_within_six() {
+        let mut count = TokenCountUp::new(false);
+        count.retarget(1200, false);
+        assert_eq!(count.displayed(), 0);
+        assert!(count.active());
+        count.step();
+        assert!((count.current - 240.0).abs() < 1e-3);
+        count.step();
+        assert!((count.current - 432.0).abs() < 1e-3);
+        let mut steps = 2;
+        while count.active() && steps < 100 {
+            count.step();
+            steps += 1;
+        }
+        assert_eq!(count.displayed(), 1200);
+        assert_eq!(count.current, 1200.0);
+        assert!(!count.active());
+
+        let mut near = TokenCountUp::new(false);
+        near.retarget(5, false);
+        near.step();
+        assert_eq!(near.displayed(), 5);
+        assert_eq!(near.current, 5.0);
+        assert!(!near.active());
+    }
+
+    #[test]
+    fn count_up_retargets_from_the_current_value() {
+        let mut count = TokenCountUp::new(false);
+        count.retarget(1200, false);
+        count.step();
+        count.step();
+        let current = count.current;
+        count.retarget(600, false);
+        assert_eq!(count.current, current);
+        assert!(count.active());
+        count.step();
+        assert!((count.current - (current + (600.0 - current) * 0.2)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn count_up_jumps_to_the_target_under_reduce_motion() {
+        let mut count = TokenCountUp::new(false);
+        count.retarget(1200, false);
+        count.step();
+        assert!(count.active());
+        count.set_reduce_motion(true);
+        assert_eq!(count.displayed(), 1200);
+        assert!(!count.active());
+
+        let mut reduced = TokenCountUp::new(true);
+        reduced.retarget(900, true);
+        assert_eq!(reduced.displayed(), 900);
+        assert!(!reduced.active());
+        assert!(!reduced.step());
+    }
 
     #[test]
     fn unconfirmed_changes_reopens_the_inline_confirmation() {

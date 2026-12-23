@@ -1,6 +1,7 @@
 #[path = "../../../tests/fixtures/screenshot_demo.rs"]
 mod demo;
 use super::{AgentConfigMode, NavRoute, SidebarItem, ZainoShell};
+use crate::ui::title_bar::TitleBarOs;
 use crate::{
     assets::{BundledFonts, ZainoAssets, register_bundled_fonts},
     daemon_client::{DaemonClient, MockDaemonClient},
@@ -62,6 +63,8 @@ fn capture_client_views() -> anyhow::Result<()> {
         },
     );
     app.allow_parking();
+    // The headless window has system decorations. Draw the buttons as on Windows.
+    app.update(|cx| cx.set_global(TitleBarOs::Windows));
     let fonts = register_bundled_fonts(app.text_system(), BundledFonts::embedded())?;
     let remote_client = Arc::new(MockDaemonClient::new());
     let remote_workspace = runtime.block_on(remote_client.workspace_add(
@@ -133,6 +136,12 @@ fn capture_client_views() -> anyhow::Result<()> {
                 shell.ui_toast = None;
                 shell.usage.clear_suggestion_for_screenshot();
                 shell.lineups.settle_highlight_for_screenshot();
+            }
+            if shell.state.route == NavRoute::AgentConfig(AgentConfigMode::Effective) {
+                shell.effective_view.update(
+                    cx,
+                    crate::ui::views::EffectiveConfigView::settle_for_screenshot,
+                );
             }
             window.refresh();
             cx.notify();
@@ -254,6 +263,19 @@ fn capture_client_views() -> anyhow::Result<()> {
         s.toggle_panel(cx);
         s.open_new_session_tab(cx);
     })?;
+    shot("06-new-session-workspace-menu", &|s, _, _| {
+        s.screenshot_new_session_menu("workspace");
+    })?;
+    shot("06-new-session-lineup-menu", &|s, _, _| {
+        s.screenshot_new_session_menu("lineup");
+    })?;
+    shot("06-new-session-model-menu", &|s, _, _| {
+        s.screenshot_new_session_menu("model");
+    })?;
+    shot("06-new-session-pack", &|s, _, _| {
+        s.screenshot_new_session_menu("none");
+        s.screenshot_expand_new_session_pack();
+    })?;
     shot("07-lineups", &|s, w, cx| {
         s.activate_sidebar(SidebarItem::Lineups, w, cx);
         s.lineups.freeze_orb(0.6, None, cx);
@@ -300,6 +322,17 @@ fn capture_client_views() -> anyhow::Result<()> {
     })?;
     shot("08-agent-config", &|s, _, cx| {
         s.open_store_file("skills/auth-oauth-pkce/SKILL.md", cx);
+    })?;
+    shot("08-agent-config-regenerate", &|s, _, cx| {
+        s.files_view.update(cx, |view, cx| {
+            view.freeze_regenerate_bar_for_screenshot(0.5, cx);
+        });
+    })?;
+    shot("24-skill-in-sync", &|s, _, cx| {
+        s.open_store_file("skills/rust-gpui-views/SKILL.md", cx);
+    })?;
+    shot("25-skill-no-frontmatter", &|s, _, cx| {
+        s.open_store_file("skills/cargo-nextest/SKILL.md", cx);
     })?;
     shot("effective", &|s, _, cx| {
         s.set_agent_config_mode(AgentConfigMode::Effective, cx);
@@ -405,6 +438,21 @@ fn capture_client_views() -> anyhow::Result<()> {
                 path: demo::FILE.into(),
             })
         });
+    })?;
+    shot("257-title-bar-close-hover", &|_, w, cx| {
+        w.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: gpui::point(px(1257.), px(16.)),
+                ..Default::default()
+            }),
+            cx,
+        );
+    })?;
+    shot("257-title-bar-macos", &|_, _, cx| {
+        cx.set_global(TitleBarOs::Macos);
+    })?;
+    shot("257-title-bar-windows", &|_, _, cx| {
+        cx.set_global(TitleBarOs::Windows);
     })?;
     shot("sidebar-remote", &|s, _, cx| {
         if let Some(peer) = s.remotes.first().cloned() {

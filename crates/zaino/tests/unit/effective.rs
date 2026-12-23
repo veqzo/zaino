@@ -6,9 +6,11 @@ use zaino_protocol::{
 
 use super::{
     BarCategory, EffectiveModel, EffectiveState, ImportConfirmationKind, RoleChoice, RowAction,
-    SourceKind, import_params, row_action, source_kind, token_hint, token_label,
+    SourceKind, import_params, row_action, source_kind, source_note_color, source_pill, token_hint,
+    token_label,
 };
 use crate::daemon_client::{DaemonClient, MockDaemonClient};
+use crate::theme::colors;
 
 fn zaino_row(
     name: &str,
@@ -361,6 +363,32 @@ fn project_rows_open_in_editor_and_unmanaged_rows_let_the_daemon_pick_import_pat
     );
     assert!(import_params(&random).is_none());
     assert!(row_action(&random).is_none());
+}
+
+#[test]
+fn overridden_zaino_pill_is_marked_and_leak_note_is_muted() {
+    let row = zaino_row(
+        "style",
+        "rules/style.md",
+        ConfigCategoryKind::Rules,
+        LoadTimingKind::AtStart,
+        20,
+        true,
+        false,
+    );
+    let pill = source_pill(&source_kind(&row));
+    assert!(
+        pill.label.contains("overridden"),
+        "overridden Zaino pill must be marked, got {:?}",
+        pill.label
+    );
+    assert_eq!(pill.foreground, colors::TEXT_2);
+    assert_eq!(pill.background, colors::BG_HOVER);
+
+    let leak = leak_row("claude-root", "Move the file into the project.");
+    let kind = source_kind(&leak);
+    assert_eq!(source_note_color(&kind), Some(colors::TEXT_MUTED));
+    assert_eq!(source_pill(&kind).label, "Leak");
 }
 
 #[test]

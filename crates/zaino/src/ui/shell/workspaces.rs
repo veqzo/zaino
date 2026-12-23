@@ -25,6 +25,7 @@ use crate::theme::{colors, layout, unit};
 use crate::ui::KeyboardControl as _;
 use crate::ui::components::{Button, button as shared_button};
 use crate::ui::sync_row::sync_tooltip;
+use crate::ui::title_bar::TitleBar;
 
 mod diff;
 mod new_session;
@@ -776,6 +777,8 @@ impl ZainoShell {
                     })),
             );
         }
+        let free_area = TitleBar::new(window, cx).drag_area("title-drag-tabs", window, cx);
+        strip = strip.children(free_area.map(|area| area.flex_1().h_full()));
         div()
             .flex()
             .items_center()

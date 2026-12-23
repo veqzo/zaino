@@ -168,6 +168,10 @@ pub mod colors {
     pub const WARNING: ColorToken = ColorToken::opaque(0xf5_e5_3b);
     /// Danger / errors / removals (`#ff8a8f`).
     pub const DANGER: ColorToken = ColorToken::opaque(0xff_8a_8f);
+    /// Hover fill of the window close button (the Windows caption color).
+    pub const WINDOW_CLOSE_HOVER: ColorToken = ColorToken::opaque(0xe8_11_23);
+    /// Icon on the hovered window close button.
+    pub const WINDOW_CLOSE_ICON: ColorToken = ColorToken::opaque(0xff_ff_ff);
     /// Danger hold fill (`#d9434b`).
     pub const DANGER_HOLD: ColorToken = ColorToken::opaque(0xd9_43_4b);
     /// Session diff addition background.
@@ -203,6 +207,14 @@ pub mod colors {
     pub const PILL_UNMANAGED_BG: ColorToken = ColorToken::opaque(0x26_24_0f);
     /// Leak pill background (`#2a1719`).
     pub const PILL_LEAK_BG: ColorToken = ColorToken::opaque(0x2a_17_19);
+    /// Regenerate pixel-bar unlit track (`#2b2740`).
+    pub const PIXEL_BAR_TRACK: ColorToken = ColorToken::opaque(0x2b_27_40);
+    /// Markdown preview body text (`#c9c9d0`).
+    pub const MARKDOWN_TEXT: ColorToken = ColorToken::opaque(0xc9_c9_d0);
+    /// Inline Markdown code background (`#242428`).
+    pub const INLINE_CODE_BG: ColorToken = ColorToken::opaque(0x24_24_28);
+    /// Drift card border (`#3a3558`).
+    pub const DRIFT_BORDER: ColorToken = ColorToken::opaque(0x3a_35_58);
 
     /// Codex identity colour (`#5fe0a8`).
     pub const HARNESS_CODEX: ColorToken = ColorToken::opaque(0x5f_e0_a8);
@@ -257,6 +269,17 @@ pub mod layout {
     /// Keyboard focus ring width (`DESIGN.md` §6.5).
     pub const FOCUS_RING_WIDTH: f32 = 2.0;
 
+    /// Height of the strip that holds the window buttons (`DESIGN.md` §3).
+    pub const TITLE_BAR_HEIGHT: f32 = 32.0;
+    /// Width of one window button.
+    pub const WINDOW_BUTTON_WIDTH: f32 = 46.0;
+    /// Height above the sidebar content that the macOS traffic lights need.
+    pub const TRAFFIC_LIGHT_INSET: f32 = 28.0;
+    /// Thickness of a Linux resize edge.
+    pub const RESIZE_EDGE: f32 = 4.0;
+    /// Side of a Linux resize corner.
+    pub const RESIZE_CORNER: f32 = 10.0;
+
     /// Primary UI font family name (`DESIGN.md` §2).
     pub const FONT_UI: &str = "Figtree";
     /// Monospace font family name (`DESIGN.md` §2).
@@ -284,7 +307,7 @@ pub(crate) fn typography(role: TextRole) -> gpui::Div {
             )]))),
         TextRole::Section => element.text_size(px(10.5)),
         TextRole::NewSession => element
-            .text_size(px(26.))
+            .text_size(unit(26.))
             .font_weight(gpui::FontWeight::MEDIUM),
         TextRole::BigNumber => element
             .text_size(px(34.))
@@ -294,7 +317,7 @@ pub(crate) fn typography(role: TextRole) -> gpui::Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{ColorToken, colors, layout};
+    use super::{ColorToken, colors, layout, unit};
 
     use super::{
         TextRole::{BigNumber, Body, NewSession, Section},
@@ -333,7 +356,7 @@ mod tests {
     fn client_typography_new_session() {
         let mut element = typography(NewSession);
         let text = element.text_style();
-        assert_eq!(text.font_size, Some(px(26.0).into()));
+        assert_eq!(text.font_size, Some(unit(26.).into()));
         assert_eq!(text.font_weight, Some(FontWeight::MEDIUM));
     }
     #[test]
@@ -369,6 +392,10 @@ mod tests {
         assert_eq!(colors::WARNING.hex, 0xf5_e5_3b);
         assert_eq!(colors::DANGER.hex, 0xff_8a_8f);
         assert_eq!(colors::INFO.hex, 0x6f_b0_ff);
+        assert_eq!(colors::PIXEL_BAR_TRACK.hex, 0x2b_27_40);
+        assert_eq!(colors::MARKDOWN_TEXT.hex, 0xc9_c9_d0);
+        assert_eq!(colors::INLINE_CODE_BG.hex, 0x24_24_28);
+        assert_eq!(colors::DRIFT_BORDER.hex, 0x3a_35_58);
     }
 
     #[test]

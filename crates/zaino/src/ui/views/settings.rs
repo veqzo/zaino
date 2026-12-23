@@ -261,6 +261,24 @@ impl SettingsPage {
         self.model.reduce_motion()
     }
 
+    /// Whether the initial local Client settings load has completed.
+    #[cfg(test)]
+    pub(crate) fn client_settings_loaded(&self) -> bool {
+        self.client_settings_writable || self.model.error().is_some()
+    }
+
+    /// Sets Reduce motion without writing the per-device settings file during tests.
+    #[cfg(test)]
+    pub(crate) fn set_reduce_motion_for_test(
+        &mut self,
+        reduce_motion: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_reduce_motion(reduce_motion);
+        cx.set_reduce_motion(reduce_motion);
+        cx.notify();
+    }
+
     /// Returns whether sidebar Session rows show the Session Progress line.
     pub const fn show_session_progress_in_sidebar(&self) -> bool {
         self.model.show_session_progress_in_sidebar()
@@ -424,7 +442,9 @@ impl SettingsPage {
                 match result {
                     Ok(settings) => {
                         page.client_settings_writable = true;
-                        cx.set_reduce_motion(settings.reduce_motion);
+                        if settings.reduce_motion {
+                            cx.set_reduce_motion(true);
+                        }
                         if page.connections.is_some() && !settings.daemons.is_empty() {
                             cx.emit(SettingsEvent::Destinations(settings.daemons.clone()));
                         }

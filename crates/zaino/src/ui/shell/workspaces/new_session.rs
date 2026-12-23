@@ -1,6 +1,8 @@
 use super::*;
 mod pack;
 mod start;
+use crate::model::ConnectionState;
+use crate::theme::ColorToken;
 use crate::ui::text_input::text_field;
 use gpui::prelude::FluentBuilder as _;
 use zaino_protocol::{HarnessKind, LineupDto};
@@ -16,6 +18,11 @@ pub(super) struct Draft {
     lineup: String,
     model: String,
     model_focus: Option<gpui::FocusHandle>,
+    model_trigger_focus: Option<gpui::FocusHandle>,
+    workspace_focus: Option<gpui::FocusHandle>,
+    lineup_focus: Option<gpui::FocusHandle>,
+    workspace_option_focus: std::collections::BTreeMap<String, gpui::FocusHandle>,
+    lineup_option_focus: std::collections::BTreeMap<String, gpui::FocusHandle>,
     menu: Option<Menu>,
 }
 
@@ -26,19 +33,38 @@ enum Menu {
     Model,
 }
 
-fn button(id: String) -> gpui::Stateful<Div> {
-    div()
-        .id(id.clone())
-        .debug_selector(move || id)
-        .keyboard_control()
-        .cursor_pointer()
-        .flex()
-        .gap(px(6.))
-        .items_center()
-        .h(px(32.))
-        .px(px(10.))
-        .rounded_full()
-        .hover(|s| s.bg(colors::BG_HOVER.to_hsla()))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RolePillStyle {
+    bg: ColorToken,
+    border: ColorToken,
+    text: ColorToken,
+    icon: ColorToken,
+}
+
+fn role_pill_style(selected: bool) -> RolePillStyle {
+    if selected {
+        RolePillStyle {
+            bg: colors::ACCENT_PILL_BG,
+            border: colors::ACCENT_BORDER,
+            text: colors::TEXT,
+            icon: colors::ACCENT_TEXT,
+        }
+    } else {
+        RolePillStyle {
+            bg: colors::BG_RAISED,
+            border: colors::BORDER,
+            text: colors::TEXT_2,
+            icon: colors::TEXT_MUTED,
+        }
+    }
+}
+
+fn daemon_status_color(state: &ConnectionState) -> ColorToken {
+    if state.is_connected() {
+        colors::SUCCESS
+    } else {
+        colors::IDLE
+    }
 }
 
 fn roles(lineup: &LineupDto) -> Vec<&str> {
@@ -51,6 +77,25 @@ fn roles(lineup: &LineupDto) -> Vec<&str> {
         _ => 4,
     });
     roles
+}
+
+fn lineup_subtitle(lineup: &LineupDto, role: &str) -> String {
+    let assignment = lineup
+        .roles
+        .get(role)
+        .or_else(|| lineup.roles.values().next());
+    let Some(assignment) = assignment else {
+        return lineup.description.clone();
+    };
+    let harness = HarnessKind::ALL
+        .into_iter()
+        .find(|harness| harness.as_str() == assignment.harness)
+        .map_or_else(
+            || assignment.harness.clone(),
+            |harness| harness.display_name().to_owned(),
+        );
+    let model = assignment.model.as_deref().unwrap_or("Default");
+    format!("{harness} · {model}")
 }
 
 impl ZainoShell {
@@ -101,66 +146,479 @@ impl ZainoShell {
             .get_or_insert_with(|| cx.focus_handle().tab_stop(true));
     }
 
-    fn menu_button(&self, id: String, menu: Menu, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        button(id)
-            .when(self.workspace_shell.new_session.menu == Some(menu), |b| {
-                b.bg(colors::BG_HOVER.to_hsla())
-            })
-            .on_click(cx.listener(move |shell, _, _, cx| {
-                let draft = &mut shell.workspace_shell.new_session;
-                draft.menu = (draft.menu != Some(menu)).then_some(menu);
-                cx.notify();
-            }))
+    fn option_focus(&mut self, menu: Menu, id: &str, cx: &mut Context<Self>) -> gpui::FocusHandle {
+        let draft = &mut self.workspace_shell.new_session;
+        let map = match menu {
+            Menu::Workspace => &mut draft.workspace_option_focus,
+            Menu::Lineup => &mut draft.lineup_option_focus,
+            Menu::Model => return cx.focus_handle().tab_stop(true),
+        };
+        map.entry(id.to_owned())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
     }
 
-    pub(super) fn render_new_session(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let draft = &self.workspace_shell.new_session;
+    fn menu_option_ids(&self, menu: Menu) -> Vec<String> {
+        match menu {
+            Menu::Workspace => self
+                .workspace_shell
+                .model
+                .workspaces()
+                .iter()
+                .map(|workspace| workspace.id.clone())
+                .collect(),
+            Menu::Lineup => self.lineups.first_status().map_or_default(|status| {
+                status
+                    .lineups
+                    .iter()
+                    .map(|lineup| lineup.id.clone())
+                    .collect()
+            }),
+            Menu::Model => Vec::new(),
+        }
+    }
+
+    fn focus_menu_option(
+        &mut self,
+        menu: Menu,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = self.option_focus(menu, id, cx);
+        window.focus(&focus, cx);
+    }
+
+    fn open_new_session_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        let opening = self.workspace_shell.new_session.menu != Some(menu);
+        self.workspace_shell.new_session.menu = opening.then_some(menu);
+        if opening {
+            if menu == Menu::Model {
+                if let Some(focus) = self.workspace_shell.new_session.model_focus.clone() {
+                    window.focus(&focus, cx);
+                }
+            } else if let Some(first) = self.menu_option_ids(menu).first().cloned() {
+                self.focus_menu_option(menu, &first, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui::shell) fn new_session_menu_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.creating_session() {
+            return false;
+        }
+        let Some(menu) = self.workspace_shell.new_session.menu else {
+            return false;
+        };
+        if menu == Menu::Model || !matches!(key, "down" | "up") {
+            return false;
+        }
+        let ids = self.menu_option_ids(menu);
+        if ids.is_empty() {
+            return false;
+        }
+        let focus =
+            |shell: &mut Self, id: &str, cx: &mut Context<Self>| shell.option_focus(menu, id, cx);
+        let current = ids
+            .iter()
+            .position(|id| focus(self, id, cx).is_focused(window))
+            .unwrap_or(0);
+        let next = if key == "down" {
+            (current + 1) % ids.len()
+        } else {
+            (current + ids.len() - 1) % ids.len()
+        };
+        self.focus_menu_option(menu, &ids[next], window, cx);
+        cx.notify();
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn screenshot_new_session_menu(&mut self, menu: &str) {
+        let draft = &mut self.workspace_shell.new_session;
+        draft.menu = match menu {
+            "workspace" => Some(Menu::Workspace),
+            "lineup" => Some(Menu::Lineup),
+            "model" => Some(Menu::Model),
+            _ => None,
+        };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn screenshot_expand_new_session_pack(&mut self) {
+        self.workspace_shell.new_session.pack.set_expanded(true);
+    }
+
+    pub(in crate::ui::shell) fn dismiss_new_session_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.creating_session() {
+            return false;
+        }
+        let draft = &mut self.workspace_shell.new_session;
+        let Some(menu) = draft.menu.take() else {
+            return false;
+        };
+        let focus = match menu {
+            Menu::Workspace => draft.workspace_focus.clone(),
+            Menu::Lineup => draft.lineup_focus.clone(),
+            Menu::Model => draft.model_trigger_focus.clone(),
+        };
+        if let Some(focus) = focus {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn render_new_session(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let workspace_focus = self
+            .workspace_shell
+            .new_session
+            .workspace_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let lineup_focus = self
+            .workspace_shell
+            .new_session
+            .lineup_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let model_trigger_focus = self
+            .workspace_shell
+            .new_session
+            .model_trigger_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+
         let mut column = div()
+            .debug_selector(|| "new-session-column".into())
             .w_full()
-            .max_w(px(680.))
+            .max_w(unit(680.))
+            .my_auto()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .text_size(px(13.))
+            .gap(unit(14.))
+            .text_size(unit(13.))
             .child(
-                crate::theme::typography(crate::theme::TextRole::NewSession).child("New session"),
+                crate::theme::typography(crate::theme::TextRole::NewSession)
+                    .debug_selector(|| "new-session-title".into())
+                    .child("New session"),
             );
-        let lineup = self.active_lineup();
-        let label = lineup.map_or("Select Lineup", |l| l.name.as_str());
+        let lineup_label = self
+            .active_lineup()
+            .map_or("Select Lineup", |l| l.name.as_str())
+            .to_owned();
+        let active_role = self.workspace_shell.new_session.role.clone();
+        let role_names: Vec<String> = self
+            .active_lineup()
+            .map_or_default(|lineup| roles(lineup).into_iter().map(str::to_owned).collect());
+        let assignment = self
+            .active_lineup()
+            .and_then(|lineup| lineup.roles.get(&active_role))
+            .map(|assignment| (assignment.harness.clone(), assignment.model.clone()));
+        let label = lineup_label.clone();
+        let active_menu = self.workspace_shell.new_session.menu;
         let model = &self.workspace_shell.model;
         if let Some(workspace) = model.current().and_then(|id| model.workspace(id)) {
+            let workspace_id = workspace.id.clone();
+            let workspace_color = super::workspace_color(&workspace_id);
             let daemon = self
                 .lineups
                 .first_status()
                 .and_then(|s| s.machine.as_deref())
                 .or(self.daemon.0.as_deref())
-                .unwrap_or("Local");
-            column = column.child(
-                div()
+                .unwrap_or("Local")
+                .to_owned();
+            let workspace_name = workspace.name.clone();
+            let workspace_initial = workspace_name
+                .chars()
+                .next()
+                .map_or_else(String::new, |ch| ch.to_uppercase().collect());
+            let branch = workspace.branch.as_deref().unwrap_or("Detached").to_owned();
+            let daemon_dot = daemon_status_color(&self.connection).to_hsla();
+            let workspace_trigger = div()
+                .id("new-workspace")
+                .debug_selector(|| "new-workspace".into())
+                .track_focus(&workspace_focus)
+                .keyboard_control()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(unit(8.))
+                .h(unit(30.))
+                .px(unit(8.))
+                .rounded(unit(8.))
+                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .text_size(unit(13.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(colors::TEXT.to_hsla())
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    shell.open_new_session_menu(Menu::Workspace, window, cx);
+                }))
+                .child(
+                    div()
+                        .debug_selector(|| "new-workspace-tile".into())
+                        .flex_none()
+                        .size(unit(18.))
+                        .rounded(unit(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::Hsla {
+                            a: 0.15,
+                            ..workspace_color
+                        })
+                        .text_size(unit(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(workspace_color)
+                        .child(workspace_initial),
+                )
+                .child(format!("{workspace_name} ▾"));
+            let workspace_popover = (active_menu == Some(Menu::Workspace)).then(|| {
+                let workspaces: Vec<(String, String, String)> = self
+                    .workspace_shell
+                    .model
+                    .workspaces()
+                    .iter()
+                    .map(|workspace| {
+                        let daemon = workspace
+                            .daemon
+                            .0
+                            .clone()
+                            .or_else(|| self.daemon_label.clone())
+                            .unwrap_or_else(|| "local".into());
+                        (workspace.id.clone(), workspace.name.clone(), daemon)
+                    })
+                    .collect();
+                let mut popover = div()
+                    .id("new-workspace-popover")
+                    .debug_selector(|| "new-workspace-popover".into())
+                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                        if shell.workspace_shell.new_session.menu == Some(Menu::Workspace) {
+                            shell.workspace_shell.new_session.menu = None;
+                            cx.notify();
+                        }
+                    }))
+                    .absolute()
+                    .left(unit(0.))
+                    .top(unit(34.))
+                    .w(unit(240.))
+                    .p(unit(5.))
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        self.menu_button("new-workspace".into(), Menu::Workspace, cx)
-                            .child(format!("{} ▾", workspace.name)),
-                    )
-                    .child(
+                    .flex_col()
+                    .gap(unit(1.));
+                for (id, name, daemon) in workspaces {
+                    let option_selector = format!("choose-{id}");
+                    let option_focus = self.option_focus(Menu::Workspace, &id, cx);
+                    popover = popover.child(
                         div()
-                            .text_color(colors::ACCENT_TEXT.to_hsla())
-                            .child(format!("● {daemon}")),
-                    )
-                    .child(
+                            .id(option_selector.clone())
+                            .debug_selector(move || option_selector.clone())
+                            .track_focus(&option_focus)
+                            .keyboard_control()
+                            .cursor_pointer()
+                            .h(unit(32.))
+                            .px(unit(10.))
+                            .rounded(unit(8.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(unit(8.))
+                            .text_size(unit(13.))
+                            .text_color(colors::TEXT.to_hsla())
+                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                shell.workspace_shell.new_session.menu = None;
+                                let id = id.clone();
+                                let focus =
+                                    shell.workspace_shell.new_session.workspace_focus.clone();
+                                shell.change_workspace_tabs(cx, |model| {
+                                    model.select_workspace(&id) && model.open(Tab::NewSession)
+                                });
+                                if let Some(focus) = focus {
+                                    window.focus(&focus, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(name)
+                            .child(
+                                div()
+                                    .text_size(unit(11.))
+                                    .text_color(colors::TEXT_MUTED.to_hsla())
+                                    .child(daemon),
+                            ),
+                    );
+                }
+                gpui::deferred(crate::ui::components::Popover(
+                    "new-workspace-entry",
+                    popover,
+                ))
+            });
+            let lineup_trigger = div()
+                .id("new-lineup")
+                .debug_selector(|| "new-lineup".into())
+                .track_focus(&lineup_focus)
+                .keyboard_control()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(unit(4.))
+                .h(unit(30.))
+                .px(unit(8.))
+                .rounded(unit(8.))
+                .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                .text_size(unit(13.))
+                .text_color(colors::TEXT_2.to_hsla())
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    shell.open_new_session_menu(Menu::Lineup, window, cx);
+                }))
+                .child(format!("{label} ▾"));
+            let lineup_options: Vec<(String, String, String)> = if active_menu == Some(Menu::Lineup)
+            {
+                self.lineups.first_status().map_or_default(|status| {
+                    status
+                        .lineups
+                        .iter()
+                        .map(|lineup| {
+                            (
+                                lineup.id.clone(),
+                                lineup.name.clone(),
+                                lineup_subtitle(lineup, &active_role),
+                            )
+                        })
+                        .collect()
+                })
+            } else {
+                Vec::new()
+            };
+            let lineup_popover = (active_menu == Some(Menu::Lineup)).then(|| {
+                let options = lineup_options;
+                let mut popover = div()
+                    .id("new-lineup-popover")
+                    .debug_selector(|| "new-lineup-popover".into())
+                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                        if shell.workspace_shell.new_session.menu == Some(Menu::Lineup) {
+                            shell.workspace_shell.new_session.menu = None;
+                            cx.notify();
+                        }
+                    }))
+                    .absolute()
+                    .right(unit(0.))
+                    .top(unit(34.))
+                    .w(unit(260.))
+                    .p(unit(5.))
+                    .flex()
+                    .flex_col()
+                    .gap(unit(1.));
+                for (id, name, subtitle) in options {
+                    let option_selector = format!("activate-{id}");
+                    let option_focus = self.option_focus(Menu::Lineup, &id, cx);
+                    popover = popover.child(
                         div()
-                            .flex_1()
-                            .truncate()
-                            .child(workspace.branch.as_deref().unwrap_or("Detached").to_owned()),
-                    )
-                    .child(
-                        self.menu_button("new-lineup".into(), Menu::Lineup, cx)
-                            .child(format!("{label} ▾")),
-                    ),
-            );
+                            .id(option_selector.clone())
+                            .debug_selector(move || option_selector.clone())
+                            .track_focus(&option_focus)
+                            .keyboard_control()
+                            .cursor_pointer()
+                            .px(unit(10.))
+                            .py(unit(6.))
+                            .rounded(unit(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(unit(1.))
+                            .hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                shell.workspace_shell.new_session.menu = None;
+                                let id = id.clone();
+                                let focus = shell.workspace_shell.new_session.lineup_focus.clone();
+                                shell.update_lineups(Some(id), cx);
+                                if let Some(focus) = focus {
+                                    window.focus(&focus, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(unit(13.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(colors::TEXT.to_hsla())
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(unit(11.5))
+                                    .text_color(colors::TEXT_3.to_hsla())
+                                    .child(subtitle),
+                            ),
+                    );
+                }
+                gpui::deferred(crate::ui::components::Popover("new-lineup-entry", popover))
+            });
+            let context = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(unit(14.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(unit(14.))
+                        .min_w(unit(0.))
+                        .flex_1()
+                        .child(
+                            div()
+                                .relative()
+                                .flex_none()
+                                .child(workspace_trigger)
+                                .children(workspace_popover),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(unit(6.))
+                                .text_color(colors::TEXT_3.to_hsla())
+                                .child(
+                                    div()
+                                        .debug_selector(|| "new-daemon-dot".into())
+                                        .size(unit(6.))
+                                        .rounded_full()
+                                        .bg(daemon_dot),
+                                )
+                                .child(daemon),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "new-branch".into())
+                                .flex_1()
+                                .min_w(unit(0.))
+                                .truncate()
+                                .font_family(self.fonts.mono.clone())
+                                .text_size(unit(12.))
+                                .text_color(colors::TEXT_3.to_hsla())
+                                .child(branch),
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(lineup_trigger)
+                        .children(lineup_popover),
+                );
+            column = column.child(context);
         }
         if let Some(error) = self.lineups.first_error() {
             column = column.child(
@@ -170,60 +628,54 @@ impl ZainoShell {
                     .child(error.to_owned()),
             );
         }
-        if draft.menu == Some(Menu::Workspace) {
-            for workspace in model.workspaces() {
-                let id = workspace.id.clone();
-                column = column.child(
-                    button(format!("choose-{id}"))
-                        .child(workspace.name.clone())
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.workspace_shell.new_session.menu = None;
-                            shell.change_workspace_tabs(cx, |model| {
-                                model.select_workspace(&id) && model.open(Tab::NewSession)
-                            });
-                        })),
-                );
-            }
-        }
-        if draft.menu == Some(Menu::Lineup)
-            && let Some(status) = self.lineups.first_status()
-        {
-            for option in &status.lineups {
-                let id = option.id.clone();
-                column = column.child(
-                    button(format!("activate-{id}"))
-                        .child(option.name.clone())
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.workspace_shell.new_session.menu = None;
-                            shell.update_lineups(Some(id.clone()), cx);
-                            cx.notify();
-                        })),
-                );
-            }
-        }
-        if let Some(lineup) = lineup {
-            let mut pills = div().flex().flex_wrap().gap(px(6.));
-            for role in roles(lineup) {
-                let selected = draft.role == role;
+        if !role_names.is_empty() {
+            let mut pills = div().flex().flex_wrap().gap(unit(6.));
+            for role in &role_names {
+                let role = role.as_str();
+                let selected = active_role == role;
                 let icon = role.to_ascii_lowercase();
                 let mut label = role.to_owned();
                 if let Some(first) = label.get_mut(..1) {
                     first.make_ascii_uppercase();
                 }
                 let role = role.to_owned();
+                let style = role_pill_style(selected);
                 pills = pills.child(
-                    button(format!("role-{role}"))
-                        .when(selected, |b| {
-                            b.border_1()
-                                .border_color(colors::ACCENT_BORDER.to_hsla())
-                                .bg(colors::ACCENT_PILL_BG.to_hsla())
+                    div()
+                        .id(format!("role-{role}"))
+                        .debug_selector({
+                            let selector = format!("role-{role}");
+                            move || selector.clone()
+                        })
+                        .keyboard_control()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(unit(7.))
+                        .h(unit(32.))
+                        .px(unit(12.))
+                        .rounded(unit(10.))
+                        .border_1()
+                        .border_color(style.border.to_hsla())
+                        .bg(style.bg.to_hsla())
+                        .text_size(unit(13.))
+                        .text_color(style.text.to_hsla())
+                        .when(!selected, |pill| {
+                            pill.hover(|style| style.bg(colors::BG_HOVER.to_hsla()))
                         })
                         .when(
                             matches!(
                                 icon.as_str(),
                                 "planner" | "implementer" | "explorer" | "reviewer"
                             ),
-                            |b| b.child(svg().path(format!("icons/{icon}.svg")).size(px(16.))),
+                            |pill| {
+                                pill.child(
+                                    svg()
+                                        .path(format!("icons/{icon}.svg"))
+                                        .size(unit(14.))
+                                        .text_color(style.icon.to_hsla()),
+                                )
+                            },
                         )
                         .child(label)
                         .on_click(cx.listener(move |shell, _, _, cx| {
@@ -240,44 +692,65 @@ impl ZainoShell {
             }
             column = column.child(pills);
         }
-        if let Some(assignment) = lineup.and_then(|l| l.roles.get(&draft.role))
+        if let Some((assignment_harness, assignment_model)) = assignment
             && let Some(harness) = HarnessKind::ALL
                 .into_iter()
-                .find(|h| h.as_str() == assignment.harness)
-            && let Some(focus) = &draft.model_focus
+                .find(|h| h.as_str() == assignment_harness)
+            && let Some(focus) = self.workspace_shell.new_session.model_focus.clone()
         {
+            let draft = &self.workspace_shell.new_session;
             let model = if draft.model.trim().is_empty() {
-                assignment.model.as_deref().unwrap_or("Default")
+                assignment_model.as_deref().unwrap_or("Default")
             } else {
                 draft.model.trim()
             };
-            let control = self
-                .menu_button(
-                    format!("new-model-{}-{model}", harness.as_str()),
-                    Menu::Model,
-                    cx,
-                )
+            let control = div()
+                .id(format!("new-model-{}-{model}", harness.as_str()))
+                .debug_selector({
+                    let selector = format!("new-model-{}-{model}", harness.as_str());
+                    move || selector.clone()
+                })
+                .track_focus(&model_trigger_focus)
+                .keyboard_control()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(unit(7.))
+                .h(unit(28.))
+                .px(unit(11.))
+                .rounded_full()
+                .bg(colors::BG_HOVER.to_hsla())
+                .hover(|style| style.opacity(0.85))
+                .text_size(unit(12.))
+                .text_color(colors::TEXT_2.to_hsla())
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    shell.open_new_session_menu(Menu::Model, window, cx);
+                }))
                 .child(
                     svg()
                         .path(harness.icon_path())
-                        .size(px(16.))
+                        .size(unit(12.))
                         .text_color(gpui::rgb(harness.identity_rgb())),
                 )
                 .child(format!("{} · {model} ▾", harness.display_name()));
-            column = column.child(self.new_composer(control, window, cx));
-            if draft.menu == Some(Menu::Model) {
+            let model_popover = (active_menu == Some(Menu::Model)).then(|| {
                 let shell = cx.weak_entity();
-                column = column.child(text_field(
+                let field = text_field(
                     div()
                         .id("model-override")
                         .debug_selector(|| "model-override".into())
-                        .track_focus(focus)
+                        .track_focus(&focus)
                         .w_full()
-                        .h(px(32.))
-                        .bg(colors::BG_INPUT.to_hsla()),
+                        .h(unit(30.))
+                        .px(unit(8.))
+                        .rounded(unit(7.))
+                        .border_1()
+                        .border_color(colors::BORDER.to_hsla())
+                        .bg(colors::BG_INPUT.to_hsla())
+                        .text_size(unit(12.)),
                     &draft.model,
                     "Model ID (empty for Lineup default)",
-                    focus,
+                    &focus,
                     window,
                     cx,
                     move |text, _, cx| {
@@ -286,29 +759,114 @@ impl ZainoShell {
                             cx.notify();
                         }));
                     },
-                ));
-            }
-        }
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .px(px(16.))
-            .child(
-                column
-                    .child(self.render_pack(cx))
-                    .children(draft.outcome.as_ref().map(|result| {
-                        match result {
-                            Ok(()) => div()
-                                .debug_selector(|| "session-started".into())
-                                .child("Session started"),
-                            Err(message) => div()
-                                .text_color(colors::DANGER.to_hsla())
-                                .child(message.clone()),
+                );
+                let popover = div()
+                    .id("new-model-popover")
+                    .debug_selector(|| "new-model-popover".into())
+                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                        if shell.workspace_shell.new_session.menu == Some(Menu::Model) {
+                            shell.workspace_shell.new_session.menu = None;
+                            cx.notify();
                         }
-                    })),
-            )
+                    }))
+                    .absolute()
+                    .left(unit(0.))
+                    .top(unit(34.))
+                    .w(unit(240.))
+                    .p(unit(5.))
+                    .child(field);
+                gpui::deferred(crate::ui::components::Popover("new-model-entry", popover))
+            });
+            let model_control = div()
+                .relative()
+                .flex_none()
+                .child(control)
+                .children(model_popover);
+            column = column.child(self.new_composer(model_control, window, cx));
+        }
+        let outcome =
+            self.workspace_shell
+                .new_session
+                .outcome
+                .as_ref()
+                .map(|result| match result {
+                    Ok(()) => div()
+                        .debug_selector(|| "session-started".into())
+                        .child("Session started"),
+                    Err(message) => div()
+                        .text_color(colors::DANGER.to_hsla())
+                        .child(message.clone()),
+                });
+        let column = column.child(self.render_pack(window, cx)).children(outcome);
+        div().size_full().child(crate::ui::scrollbar::scrolled(
+            "new-session-scroll",
+            div()
+                .id("new-session-scroll")
+                .debug_selector(|| "new-session-scroll".into())
+                .size_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .items_center()
+                .px(unit(16.))
+                .py(unit(24.))
+                .child(column),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RolePillStyle, daemon_status_color, role_pill_style};
+    use crate::model::ConnectionState;
+    use crate::theme::colors;
+    use zaino_protocol::{DaemonCapabilities, InitializeResult, ProtocolVersion};
+
+    fn connected() -> ConnectionState {
+        let mut state = ConnectionState::default();
+        state.mark_connected(InitializeResult {
+            container: false,
+            host_paths: std::collections::BTreeMap::new(),
+            daemon_proof: None,
+            protocol_version: ProtocolVersion::CURRENT,
+            daemon_version: "0.1.0".into(),
+            machine: Some("local".into()),
+            capabilities: DaemonCapabilities::default(),
+        });
+        state
+    }
+
+    #[test]
+    fn role_pill_colors_match_the_design() {
+        assert_eq!(
+            role_pill_style(true),
+            RolePillStyle {
+                bg: colors::ACCENT_PILL_BG,
+                border: colors::ACCENT_BORDER,
+                text: colors::TEXT,
+                icon: colors::ACCENT_TEXT,
+            }
+        );
+        assert_eq!(
+            role_pill_style(false),
+            RolePillStyle {
+                bg: colors::BG_RAISED,
+                border: colors::BORDER,
+                text: colors::TEXT_2,
+                icon: colors::TEXT_MUTED,
+            }
+        );
+    }
+
+    #[test]
+    fn daemon_status_dot_follows_connection_state() {
+        assert_eq!(daemon_status_color(&connected()), colors::SUCCESS);
+        assert_eq!(
+            daemon_status_color(&ConnectionState::Retrying),
+            colors::IDLE
+        );
+        let mut offline = ConnectionState::default();
+        offline.mark_offline("connection refused");
+        assert_eq!(daemon_status_color(&offline), colors::IDLE);
     }
 }

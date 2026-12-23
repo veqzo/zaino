@@ -38,8 +38,9 @@ use crate::theme::{colors, layout, unit};
 use crate::ui::agent_config::AgentConfigFiles;
 use crate::ui::pixel_wave::PixelWave;
 use crate::ui::segmented::{SEGMENT_HEIGHT, SEGMENT_RADIUS, SlidingHighlight, highlight_overlay};
-use crate::ui::sidebar::{SidebarFocus, render_sidebar};
+use crate::ui::sidebar::{SidebarFocus, SidebarSlots, render_sidebar};
 use crate::ui::sync_row::PulseRing;
+use crate::ui::title_bar::TitleBar;
 use crate::ui::views::EffectiveConfigView;
 use crate::ui::views::SettingsPage;
 use crate::ui::views::effective_config::EffectiveEvent;
@@ -71,7 +72,7 @@ pub struct ZainoShell {
     managed_daemon: Option<ManagedDaemonProcess>,
     ssh: Option<crate::daemon_client::ws::SshProcess>,
     connecting: Option<gpui::Task<()>>,
-    quitting: bool,
+    pub(crate) quitting: bool,
     files_view: gpui::Entity<AgentConfigFiles>,
     effective_view: gpui::Entity<EffectiveConfigView>,
     root_focus: FocusHandle,
@@ -682,29 +683,29 @@ impl ZainoShell {
             .retarget_at(&MODE_SWITCH_WIDTHS, selected, now);
         let highlight = self.mode_highlight.span_at(now);
         div()
-            .h(px(46.0))
+            .h(unit(46.0))
             .flex_shrink_0()
-            .px(px(16.0))
+            .px(unit(16.0))
             .flex()
             .items_center()
             .border_b_1()
             .border_color(colors::BORDER_FAINT.to_hsla())
             .children(self.daemon.0.as_ref().map(|destination| {
                 div()
-                    .mr(px(12.0))
-                    .text_size(px(12.0))
+                    .mr(unit(12.0))
+                    .text_size(unit(12.0))
                     .text_color(colors::TEXT_2.to_hsla())
                     .child(destination.clone())
             }))
             .child(
                 div()
-                    .p(px(2.0))
-                    .rounded(px(9.0))
+                    .p(unit(2.0))
+                    .rounded(unit(9.0))
                     .bg(colors::BG_RAISED.to_hsla())
                     .child(
                         div()
                             .relative()
-                            .h(px(SEGMENT_HEIGHT))
+                            .h(unit(SEGMENT_HEIGHT))
                             .flex()
                             .items_center()
                             .child(highlight_overlay(highlight))
@@ -775,6 +776,10 @@ impl ZainoShell {
             cx.stop_propagation();
             return;
         }
+        if self.new_session_menu_key(&event.keystroke.key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.ticket_details.is_open() && event.keystroke.key == "escape" {
             self.ticket_details.dismiss(window, cx);
             cx.notify();
@@ -821,7 +826,9 @@ impl ZainoShell {
                 }
             }
             "escape" => {
-                if self.usage.pins_open {
+                if self.dismiss_new_session_menu(window, cx) {
+                    cx.notify();
+                } else if self.usage.pins_open {
                     self.close_pins(window, cx);
                 } else if self.sync.is_popover_open() {
                     self.dismiss_conflict(window, cx);
@@ -1306,6 +1313,8 @@ impl Render for ZainoShell {
             cx.background_executor().now(),
             cx.reduce_motion(),
         );
+        let title_bar = TitleBar::new(window, cx);
+        let sidebar_drag = title_bar.drag_area("title-drag-sidebar", window, cx);
         let workspace_rows = self.render_workspace_rows(window, cx, now);
         let usage_sidebar = self.render_usage_sidebar(window, cx, now);
         let sidebar = render_sidebar(
@@ -1313,7 +1322,12 @@ impl Render for ZainoShell {
             &self.sidebar_focus,
             self.connection.is_connected(),
             &self.sync_pulse,
-            (workspace_rows, usage_sidebar),
+            SidebarSlots {
+                workspace_rows,
+                usage: usage_sidebar,
+                top_inset: title_bar.sidebar_inset,
+                drag_area: sidebar_drag,
+            },
             cx,
             Self::activate_sidebar,
         );
@@ -1347,6 +1361,7 @@ impl Render for ZainoShell {
         let context_menu = self.render_context_menu(window, cx);
         let ticket_details =
             self.render_ticket_details_overlay(window, cx, crate::model::progress::now_epoch_ms());
+        let content = title_bar.content(main_panel, right_panel, window, cx);
         crate::theme::typography(crate::theme::TextRole::Body)
             .id("zaino-shell-root")
             .track_focus(&self.root_focus)
@@ -1384,8 +1399,8 @@ impl Render for ZainoShell {
             }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(sidebar)
-            .child(main_panel)
-            .child(right_panel)
+            .child(content)
+            .children(title_bar.resize_handles(window))
             .when_some(popover, gpui::ParentElement::child)
             .when_some(context_menu, gpui::ParentElement::child)
             .when_some(ticket_details, gpui::ParentElement::child)
@@ -1419,15 +1434,15 @@ fn mode_switch_cell(
     let mut cell = div()
         .id(id)
         .debug_selector(|| id.into())
-        .w(px(width))
-        .h(px(SEGMENT_HEIGHT))
+        .w(unit(width))
+        .h(unit(SEGMENT_HEIGHT))
         .flex_shrink_0()
-        .rounded(px(SEGMENT_RADIUS))
+        .rounded(unit(SEGMENT_RADIUS))
         .flex()
         .items_center()
         .justify_center()
         .whitespace_nowrap()
-        .text_size(px(11.5))
+        .text_size(unit(11.5))
         .text_color(if active {
             colors::TEXT.to_hsla()
         } else {

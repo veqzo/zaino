@@ -315,7 +315,7 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use gpui::{AppContext, TestAppContext, px};
+    use gpui::{AppContext, FocusHandle, Modifiers, TestAppContext, VisualTestContext, px};
     use zaino_protocol::{DiscoveredSkillDto, PackagesChangedNotification, PackagesDiscoverResult};
 
     use crate::assets::FontFamilies;
@@ -386,7 +386,49 @@ mod tests {
         })
         .expect("switch to offline screen");
         app.run_until_parked();
+        // The title bar draws these buttons only where the platform needs them.
+        // Read them from the rendered title bar so the test and the title bar
+        // cannot disagree about whether they are tab stops.
+        let window_buttons: Vec<(&'static str, FocusHandle)> = {
+            let mut view = VisualTestContext::from_window(window.into(), app);
+            let mut buttons = Vec::new();
+            for id in ["window-minimize", "window-maximize", "window-close"] {
+                let Some(bounds) = view.debug_bounds(id) else {
+                    continue;
+                };
+                view.simulate_click(bounds.center(), Modifiers::default());
+                let handle = view
+                    .update(|window, cx| window.focused(cx))
+                    .expect("window button gets focus on click");
+                buttons.push((id, handle));
+            }
+            buttons
+        };
+        if !window_buttons.is_empty() {
+            app.update(|cx| {
+                window.update(cx, |shell, window, cx| {
+                    window.focus(&shell.root_focus, cx);
+                })
+            })
+            .expect("restore root focus");
+        }
+        let assert_focused = |app: &mut TestAppContext, label: &str, expected: &FocusHandle| {
+            app.update(|cx| {
+                window.update(cx, |_, window, cx| {
+                    assert_eq!(
+                        window.focused(cx).as_ref(),
+                        Some(expected),
+                        "{label} must have focus"
+                    );
+                })
+            })
+            .expect("inspect focus");
+        };
         press(app, "tab", Some(SidebarItem::NewSession));
+        for (id, handle) in window_buttons.iter().rev() {
+            app.simulate_keystrokes(window.into(), "shift-tab");
+            assert_focused(app, id, handle);
+        }
         press(app, "shift-tab", None);
         app.update(|cx| {
             window.update(cx, |shell, window, _| {
@@ -394,6 +436,10 @@ mod tests {
             })
         })
         .expect("inspect Retry focus");
+        for (id, handle) in &window_buttons {
+            app.simulate_keystrokes(window.into(), "tab");
+            assert_focused(app, id, handle);
+        }
         press(app, "tab", Some(SidebarItem::NewSession));
     }
 

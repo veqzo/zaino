@@ -22,7 +22,7 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn set_expanded(&mut self, expanded: bool) {
         self.expanded = expanded;
     }

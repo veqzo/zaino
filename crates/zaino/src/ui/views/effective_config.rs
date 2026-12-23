@@ -567,7 +567,7 @@ impl EffectiveConfigView {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn preview_popover(&mut self, role: bool, cx: &mut Context<Self>) {
         self.role_open = role;
         if role {

@@ -168,12 +168,12 @@ fn mix_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
 }
 
 impl UsageView {
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn freeze_fill_for_screenshot(&mut self, progress: Option<f32>) {
         self.frozen_fill = progress;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn clear_suggestion_for_screenshot(&mut self) {
         self.suggestion = None;
     }

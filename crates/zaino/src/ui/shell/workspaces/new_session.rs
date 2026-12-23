@@ -239,7 +239,7 @@ impl ZainoShell {
         true
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn screenshot_new_session_menu(&mut self, menu: &str) {
         let draft = &mut self.workspace_shell.new_session;
         draft.menu = match menu {
@@ -250,7 +250,7 @@ impl ZainoShell {
         };
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn screenshot_expand_new_session_pack(&mut self) {
         self.workspace_shell.new_session.pack.set_expanded(true);
     }

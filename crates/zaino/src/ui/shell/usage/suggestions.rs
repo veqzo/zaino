@@ -3,13 +3,11 @@
 use super::{
     HarnessKind, Lineups, UsageStatus, UsageView, WARNING_PERCENT, ZainoShell, button, colors,
 };
-use crate::motion::Tween;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    Styled as _, div, px,
 };
-use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct NoticeKey {
@@ -48,7 +46,6 @@ pub(super) struct Suggestion {
     key: NoticeKey,
     target: String,
     sequence: u64,
-    entrance: Tween,
 }
 
 impl UsageView {
@@ -260,37 +257,26 @@ impl ZainoShell {
             "Switch"
         };
         self.show_toast(format!("{} {action} to {name}?", key.label()), false, cx);
-        let mut entrance =
-            Tween::settled(0.0, Duration::from_millis(200), self.state.reduce_motion);
-        entrance.retarget(1.0);
         self.usage.suggestion = Some(Suggestion {
             key,
             target,
             sequence: self.ui_toast_seq,
-            entrance,
         });
     }
 
     pub(in crate::ui::shell) fn suggestion_toast(
         &mut self,
         toast: Div,
-        now: Instant,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let Some(current) = self
             .usage
             .suggestion
-            .as_mut()
+            .as_ref()
             .filter(|item| item.sequence == self.ui_toast_seq && self.ui_toast.is_some())
         else {
             return toast;
         };
-        current.entrance.set_reduce_motion(self.state.reduce_motion);
-        if current.entrance.active_at(now) {
-            window.request_animation_frame();
-        }
-        let progress = current.entrance.value_at(now);
         let key = current.key.clone();
         let dismiss = key.clone();
         let target = current.target.clone();
@@ -300,8 +286,6 @@ impl ZainoShell {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .bottom(px(6.0 + 10.0 * progress))
-            .opacity(progress)
             .text_color(colors::TEXT.to_hsla())
             .child(
                 button("suggestion-switch", "Switch").when(!self.lineups.busy(), |button| {

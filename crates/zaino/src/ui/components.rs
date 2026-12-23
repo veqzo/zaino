@@ -107,6 +107,32 @@ impl gpui::RenderOnce for Dialog {
     }
 }
 
+/// Shared toast surface (`DESIGN.md` §4.14): 16px inset from the bottom right of its
+/// parent, rising from 6px in 200 ms. A replacing toast keeps the clock.
+#[derive(gpui::IntoElement)]
+pub(crate) struct Toast(pub(crate) Div);
+
+impl gpui::RenderOnce for Toast {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+        let progress = entrance("toast", 200, window, cx);
+        self.0
+            .debug_selector(|| "ui-toast".into())
+            .absolute()
+            .right(unit(16.))
+            .bottom(unit(6. + 10. * progress))
+            .opacity(progress)
+            .max_w(unit(420.))
+            .px(unit(14.))
+            .py(unit(9.))
+            .rounded(unit(11.))
+            .border_1()
+            .border_color(colors::TOAST_BORDER.to_hsla())
+            .bg(colors::BG_HOVER.to_hsla())
+            .shadow(floating_shadow(14., 34., 0.5, window))
+            .text_size(unit(12.))
+    }
+}
+
 pub(crate) fn section_label(title: &str) -> Div {
     div()
         .text_size(unit(10.5))

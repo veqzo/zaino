@@ -35,6 +35,8 @@ async fn new_session_fixture(app: &mut TestAppContext) -> anyhow::Result<Fixture
     Ok(fixture)
 }
 
+mod feedback;
+
 #[gpui::test]
 async fn new_session_resets_model_on_role_and_lineup_changes(app: &mut TestAppContext) {
     let mut fixture = new_session_fixture(app).await.unwrap();

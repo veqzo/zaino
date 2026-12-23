@@ -2,7 +2,6 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::{Context, KeyDownEvent, Window};
 use tokio::sync::oneshot;
@@ -58,26 +57,12 @@ impl ZainoShell {
                 }
                 shell.sync_update_hint();
                 if shell.skill_packages.toast_id() != toast_id
-                    && shell.skill_packages.toast().is_some()
+                    && let Some(toast) = shell.skill_packages.toast().cloned()
                 {
-                    Self::schedule_packages_toast_clear(shell.skill_packages.toast_id(), cx);
+                    shell.skill_packages.clear_toast();
+                    shell.show_toast(toast.text, toast.is_error, cx);
                 }
                 cx.notify();
-            }));
-        })
-        .detach();
-    }
-
-    fn schedule_packages_toast_clear(toast_id: u64, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2200))
-                .await;
-            drop(this.update(cx, |shell, cx| {
-                if shell.skill_packages.toast_id() == toast_id {
-                    shell.skill_packages.clear_toast();
-                    cx.notify();
-                }
             }));
         })
         .detach();
@@ -327,6 +312,7 @@ impl ZainoShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use std::time::Instant;
 
     use gpui::{AppContext, TestAppContext, px};

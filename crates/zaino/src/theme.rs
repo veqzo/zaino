@@ -188,6 +188,14 @@ pub mod colors {
     pub const NOTICE_BG: ColorToken = ColorToken::opaque(0x17_15_1f);
     /// Notice border (`#2d2845`).
     pub const NOTICE_BORDER: ColorToken = ColorToken::opaque(0x2d_28_45);
+    /// Toast border (§4.14).
+    pub const TOAST_BORDER: ColorToken = ColorToken::opaque(0x33_33_39);
+    /// Accent badge surface (§4.3).
+    pub const BADGE_BG: ColorToken = ColorToken::opaque(0x2a_24_47);
+    /// Accent badge text (§4.3).
+    pub const BADGE_FG: ColorToken = ColorToken::opaque(0xc3_ba_ff);
+    /// Overlay scrollbar thumb (§3).
+    pub const SCROLL_THUMB: ColorToken = ColorToken::opaque(0x2c_2c_31);
 
     /// Project pill background (`#14202e`).
     pub const PILL_PROJECT_BG: ColorToken = ColorToken::opaque(0x14_20_2e);

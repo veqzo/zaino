@@ -236,7 +236,7 @@ impl TitleBar {
                                     "window-maximize",
                                     IconName::WindowMaximize,
                                     WindowControlArea::Max,
-                                    |window| window.zoom_window(),
+                                    toggle_maximize,
                                 ))
                                 .child(self.button(
                                     "window-close",
@@ -313,6 +313,42 @@ struct ButtonClick {
     stop_propagation: bool,
     /// Run the button action in the Client.
     action: bool,
+}
+
+#[cfg(not(windows))]
+fn toggle_maximize(window: &mut Window) {
+    window.zoom_window();
+}
+
+#[cfg(windows)]
+fn toggle_maximize(window: &mut Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return;
+    };
+    // Only the active window on this UI thread can receive the keyboard click.
+    let Some(hwnd) =
+        winsafe::HWND::GetActiveWindow().filter(|h| h.ptr() as isize == raw.hwnd.get())
+    else {
+        return;
+    };
+    if let Err(error) = hwnd.ShowWindowAsync(windows_zoom_command(window.is_maximized())) {
+        tracing::warn!(%error, "could not toggle the Client window");
+    }
+}
+
+#[cfg(windows)]
+fn windows_zoom_command(maximized: bool) -> winsafe::co::SW {
+    // GPUI 0.3 zoom always maximizes on Windows. Match its native mouse handler.
+    if maximized {
+        winsafe::co::SW::SHOWNORMAL
+    } else {
+        winsafe::co::SW::SHOWMAXIMIZED
+    }
 }
 
 /// Decides whether the Client handles a title bar button click, or leaves a

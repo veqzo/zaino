@@ -38,6 +38,8 @@ gpui_platform = { workspace = true, features = ["font-kit"] }
 # Kill-on-close Job Object so an auto-started Daemon dies with a crashed Client.
 process-wrap = { version = "11.1", default-features = false, features = ["std", "creation-flags"] }
 win32job = "2.1"
+raw-window-handle = "0.6"
+winsafe = { version = "0.0.29", features = ["user"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Process liveness check for the parent-death integration test.

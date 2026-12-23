@@ -279,6 +279,15 @@ async fn native_borders_get_no_client_resize_edges(app: &mut TestAppContext) {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn keyboard_maximize_restores_a_maximized_window() {
+    use winsafe::co::SW;
+
+    assert_eq!(super::windows_zoom_command(false), SW::SHOWMAXIMIZED);
+    assert_eq!(super::windows_zoom_command(true), SW::SHOWNORMAL);
+}
+
 #[test]
 fn a_windows_mouse_click_reaches_the_platform_and_the_keyboard_stays_in_the_client() {
     let windows_mouse = super::button_click(TitleBarOs::Windows, false);

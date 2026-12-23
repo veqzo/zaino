@@ -1,0 +1,31 @@
+# Release measurements
+
+Run `node scripts/measure.mjs` at the workspace root with Node 22+, Git and the Rust toolchain.
+Build time is separate. On a desktop, follow the prompts in a terminal.
+After Enter, switch back to the requested window within two seconds.
+Leave the window alone for each seven-second sample. Keep the same display
+refresh rate, scaling and power mode. Close other builds first.
+
+The command creates two temporary homes. It initializes a Store and Git
+Workspace, launches the release Daemon on loopback and connects the Client
+on a desktop. The agy program override points to fake-acp-agent with a
+synthetic login. The turn stays open after one message. The second home
+contains 300 archived Sessions with 2,000 short events each. The command
+checks the count by RPC. On headless Linux it skips window-dependent
+scenarios. Linux window detection needs xdotool and X11. macOS window
+inspection needs System Events permission.
+
+CPU is cumulative process time in milliseconds during the sample.
+RSS is the final resident size rounded up to MiB. Wakeups use a proxy.
+Linux counts voluntary context switches of surviving threads in procfs.
+Windows uses raw CIM thread context switches. macOS uses process context
+switches from top. Short-lived threads can be missed. Sampling includes
+counter query overhead. Startup times include polling and probe overhead.
+First reply ends at authenticated initialize. First window ends at native
+window detection. Sizes are bytes on disk.
+
+Use `node scripts/measure.mjs --json` to print candidate measurements after
+the table. Record OS, architecture, display Hz, load and commit separately.
+Review values before adding them to scripts/budgets.json. Never raise an
+existing limit. Over-budget values return exit code 1. Missing counters
+and missing budgets cannot pass. Compare only like platforms.

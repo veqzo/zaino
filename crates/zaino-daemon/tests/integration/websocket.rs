@@ -1057,6 +1057,7 @@ async fn phase1_rpc_parity_and_live_notifications() {
     .await
     .expect("rpc");
     assert_eq!(eff["result"]["machine"], "ws-test");
+    assert_eq!(eff["result"]["policy_id"], "standard-dev");
     assert!(eff["result"]["total_at_start_tokens"].as_u64().is_some());
 
     // Live file-watcher notification when Store file changes on disk
@@ -2799,6 +2800,7 @@ async fn effective_compute_matches_cli_status_for_role_and_unprobed_project_mcp(
     .await?;
     assert!(computed.get("error").is_none(), "{computed}");
     assert_eq!(computed["result"]["role_id"], "planner");
+    assert_eq!(computed["result"]["policy_id"], "standard-dev");
     let rows = computed["result"]["rows"].as_array().expect("rows");
     let mcp_row = rows
         .iter()

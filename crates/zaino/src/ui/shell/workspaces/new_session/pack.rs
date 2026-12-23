@@ -22,6 +22,19 @@ pub(super) struct Preview {
 }
 
 impl Preview {
+    /// Policy identifier reported by the Daemon for the current preview.
+    pub(super) fn policy_id(&self) -> Option<&str> {
+        self.result
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|result| result.policy_id.as_deref())
+    }
+
+    /// True while the Daemon has not answered the current preview request.
+    pub(super) fn is_loading(&self) -> bool {
+        self.params.is_some() && self.result.is_none()
+    }
+
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn set_expanded(&mut self, expanded: bool) {
         self.expanded = expanded;

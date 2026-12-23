@@ -193,6 +193,7 @@ impl MockDaemonClient {
                 machine: "mock-machine".to_owned(),
                 role_id: None,
                 role_name: None,
+                policy_id: None,
                 harness_installed: true,
                 directory_issue: None,
                 rows: Vec::new(),

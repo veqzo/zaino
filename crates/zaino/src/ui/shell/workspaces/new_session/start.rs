@@ -2,6 +2,14 @@ use super::*;
 use crate::ui::text_input::composer_field_with_placeholder;
 use zaino_protocol::{SessionCreateParams, SessionPromptParams};
 
+/// Label used when an older Daemon does not report the resolved policy.
+fn fallback_policy_id(role: &str) -> &'static str {
+    match role.to_ascii_lowercase().as_str() {
+        "reviewer" | "explorer" => "readonly-audit",
+        _ => "standard-dev",
+    }
+}
+
 impl ZainoShell {
     pub(super) fn new_composer(
         &self,
@@ -40,9 +48,10 @@ impl ZainoShell {
                 drop(submit.update(cx, Self::start_session));
             },
         );
-        let policy = match draft.role.to_ascii_lowercase().as_str() {
-            "reviewer" | "explorer" => "readonly-audit",
-            _ => "standard-dev",
+        let policy = match draft.pack.policy_id() {
+            Some(policy) => policy.to_owned(),
+            None if draft.pack.is_loading() => "…".to_owned(),
+            None => fallback_policy_id(&draft.role).to_owned(),
         };
         let enabled = !draft.prompt.trim().is_empty() && !draft.starting && !self.lineups.busy();
         let pixels = |n: f32| unit(n).to_pixels(window.rem_size());
@@ -139,7 +148,14 @@ impl ZainoShell {
                             .px(unit(6.))
                             .text_size(unit(12.))
                             .text_color(colors::TEXT_MUTED.to_hsla())
-                            .child(policy),
+                            .child(
+                                div()
+                                    .debug_selector({
+                                        let selector = format!("new-policy-{policy}");
+                                        move || selector.clone()
+                                    })
+                                    .child(policy),
+                            ),
                     )
                     .child(div().flex_1())
                     .child(start),

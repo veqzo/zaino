@@ -233,6 +233,12 @@ impl SettingsPage {
         page
     }
 
+    /// Mock shells use defaults and never load or save the developer's preferences.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn in_memory(rt: Arc<Runtime>, cx: &mut Context<Self>) -> Self {
+        Self::build(rt, None, cx)
+    }
+
     fn build(rt: Arc<Runtime>, settings_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         Self {
             local: None,
@@ -265,7 +271,9 @@ impl SettingsPage {
     /// Whether the initial local Client settings load has completed.
     #[cfg(test)]
     pub(crate) fn client_settings_loaded(&self) -> bool {
-        self.client_settings_writable || self.model.error().is_some()
+        self.settings_path.is_none()
+            || self.client_settings_writable
+            || self.model.error().is_some()
     }
 
     /// Sets Reduce motion without writing the per-device settings file during tests.

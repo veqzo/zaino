@@ -163,6 +163,16 @@ impl Multiline {
                 tracing::debug!(%error, "failed to paint composer text");
             }
         }
+        if let Some(last) = self.lines.last()
+            && let Some(thumb) = crate::ui::scrollbar::thumb_bounds(
+                self.bounds,
+                last.end_y + editor.scroll_y - self.bounds.top(),
+                editor.scroll_y,
+                window.rem_size(),
+            )
+        {
+            window.paint_quad(fill(thumb, colors::SCROLL_THUMB.to_hsla()).corner_radii(px(2.0)));
+        }
         if let Some(composition) = &editor.composition {
             self.paint_range(composition.range.clone(), true, window);
         }

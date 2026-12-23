@@ -108,19 +108,23 @@ pub(crate) fn render_skill_packages_page(
         );
     }
 
-    div().relative().size_full().child(
-        div()
-            .id("packages-page-scroll")
-            .debug_selector(|| "packages-page".into())
-            .size_full()
-            .overflow_y_scroll()
-            .py(unit(20.0))
-            .px(unit(24.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(column),
-    )
+    div()
+        .relative()
+        .size_full()
+        .child(crate::ui::scrollbar::scrolled(
+            "packages-page-scroll",
+            div()
+                .id("packages-page-scroll")
+                .debug_selector(|| "packages-page".into())
+                .size_full()
+                .overflow_y_scroll()
+                .py(unit(20.0))
+                .px(unit(24.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(column),
+        ))
 }
 
 fn render_empty_state(window: &mut Window, cx: &mut Context<ZainoShell>) -> Div {

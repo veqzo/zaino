@@ -133,7 +133,7 @@ impl ZainoShell {
                 .rounded(px(12.))
                 .bg(colors::BG_CARD.to_hsla())
                 .child(EffectiveConfigView::render_category_bar(&totals, &values))
-                .child(rows),
+                .child(crate::ui::scrollbar::scrolled("new-pack", rows)),
         )
     }
 }

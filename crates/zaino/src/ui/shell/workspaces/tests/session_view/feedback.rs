@@ -119,3 +119,59 @@ async fn offline_bar_stays_inside_the_rounded_panel(app: &mut TestAppContext) {
         "{reconnect:?} {main:?}"
     );
 }
+
+#[gpui::test]
+async fn scrollbar_appears_only_for_long_content_and_follows_the_wheel(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    fixture.wait("main-panel");
+    fixture.freeze_motion();
+    fixture.click("nav-settings");
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1280.0), px(3000.0)));
+    fixture.view.run_until_parked();
+    fixture.wait("settings-panel");
+    assert!(
+        fixture
+            .view
+            .debug_bounds("scrollbar-settings-scroll")
+            .is_none()
+    );
+
+    fixture
+        .view
+        .simulate_resize(gpui::size(px(1024.0), px(300.0)));
+    let top = fixture.wait("scrollbar-settings-scroll");
+    let main = fixture.wait("main-panel");
+    assert!(top.size.width <= px(4.0), "{top:?}");
+    assert!(top.right() < main.right(), "{top:?} {main:?}");
+
+    fixture.view.simulate_event(gpui::ScrollEvent {
+        position: top.origin + gpui::point(px(-20.0), px(5.0)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-100.0))),
+        ..Default::default()
+    });
+    fixture.view.run_until_parked();
+    assert!(fixture.wait("scrollbar-settings-scroll").top() > top.top());
+    assert!(!fixture.requests_frames());
+}
+
+#[gpui::test]
+async fn scrollbar_covers_the_virtualized_timeline(app: &mut TestAppContext) {
+    let mut fixture = Fixture::new(app).await.unwrap();
+    for seq in 1..=200 {
+        fixture.client.record_session_event(SessionEventEnvelope {
+            session_id: fixture.session_id.clone(),
+            seq,
+            timestamp_ms: 0,
+            event: SessionEventKind::PromptSubmitted {
+                text: format!("Message {seq}"),
+            },
+        });
+    }
+    fixture.open_session();
+    fixture.freeze_motion();
+    let thumb = fixture.wait("scrollbar-session-timeline");
+    let timeline = fixture.wait("session-timeline");
+    assert!(thumb.bottom() <= timeline.bottom() && thumb.right() == timeline.right() - px(2.0));
+}

@@ -683,7 +683,7 @@ impl ZainoShell {
                     })),
             );
         }
-        body.child(list)
+        body.child(crate::ui::scrollbar::scrolled("diff-files", list))
     }
 
     fn retry_diff(cx: &Context<Self>) -> gpui::Stateful<Div> {
@@ -1050,7 +1050,15 @@ impl ZainoShell {
                         cx.notify();
                     }
                 }))
-                .child(list),
+                .child(crate::ui::scrollbar::scrollbars_for(
+                    "patch",
+                    crate::ui::scrollbar::ScrollSource::Shifted {
+                        handle: position.scroll.0.borrow().base_handle.clone(),
+                        content_width: width + px(112.),
+                        x,
+                    },
+                    list,
+                )),
         )
     }
 

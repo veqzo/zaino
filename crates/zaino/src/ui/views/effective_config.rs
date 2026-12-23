@@ -912,7 +912,10 @@ impl EffectiveConfigView {
                         ),
                 );
             }
-            column = column.child(list);
+            column = column.child(crate::ui::scrollbar::scrolled(
+                "effective-empty-suggestions",
+                list,
+            ));
         }
         column.into_any_element()
     }
@@ -952,16 +955,19 @@ impl EffectiveConfigView {
             column = column.child(self.render_group("ON DEMAND", &on_demand, cx));
         }
 
-        div()
-            .id("effective-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .p(px(24.0))
-            .flex()
-            .justify_center()
-            .child(column)
-            .into_any_element()
+        crate::ui::scrollbar::scrolled(
+            "effective-scroll",
+            div()
+                .id("effective-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .p(px(24.0))
+                .flex()
+                .justify_center()
+                .child(column),
+        )
+        .into_any_element()
     }
 
     fn render_import_confirm(&mut self, cx: &mut Context<Self>) -> AnyElement {

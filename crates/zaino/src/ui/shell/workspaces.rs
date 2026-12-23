@@ -596,7 +596,7 @@ impl ZainoShell {
                             .child(daemon_label),
                     ),
             )
-            .child(tree)
+            .child(crate::ui::scrollbar::scrolled("workspace-tree", tree))
     }
 
     pub(super) fn render_tabs(
@@ -779,7 +779,11 @@ impl ZainoShell {
         div()
             .flex()
             .items_center()
-            .child(strip.flex_1().min_w_0())
+            .child(crate::ui::scrollbar::scrollbars_for(
+                "workspace-tabs",
+                crate::ui::scrollbar::ScrollSource::Handle(workspace.tab_scroll.clone()),
+                strip.flex_1().min_w_0(),
+            ))
             .child(self.panel_button(window, cx))
     }
 

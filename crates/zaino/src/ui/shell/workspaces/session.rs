@@ -569,7 +569,9 @@ impl ZainoShell {
                     .flex_1()
                     .min_h(unit(0.0))
                     .w_full()
-                    .child(
+                    .child(crate::ui::scrollbar::scrollbars_for(
+                        "session-timeline",
+                        crate::ui::scrollbar::ScrollSource::List(timeline.list.clone()),
                         list(timeline.list.clone(), move |index, window, cx| {
                             let now = cx.background_executor().now();
                             let reduce = !motion_enabled(window, cx);
@@ -591,7 +593,7 @@ impl ZainoShell {
                             )
                         })
                         .size_full(),
-                    ),
+                    )),
             );
             if timeline.thinking {
                 column = column.child(thinking(animate));

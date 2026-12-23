@@ -448,7 +448,8 @@ impl AgentConfigFiles {
             .flex_shrink_0()
             .border_r_1()
             .border_color(colors::BORDER_FAINT.to_hsla())
-            .child(
+            .child(crate::ui::scrollbar::scrolled(
+                "files-list-scroll",
                 div()
                     .id("files-list-scroll")
                     .size_full()
@@ -458,7 +459,7 @@ impl AgentConfigFiles {
                     .flex_col()
                     .gap(px(2.0))
                     .children(rows),
-            );
+            ));
         if let Some(error) = self.model.list_status_error() {
             list = list.child(
                 div()
@@ -603,12 +604,15 @@ impl AgentConfigFiles {
             &self.fonts,
         ));
 
-        div()
-            .id(SharedString::from(format!("detail-scroll-{}", row.path)))
-            .size_full()
-            .overflow_y_scroll()
-            .child(column)
-            .into_any_element()
+        crate::ui::scrollbar::scrolled(
+            format!("detail-scroll-{}", row.path),
+            div()
+                .id(SharedString::from(format!("detail-scroll-{}", row.path)))
+                .size_full()
+                .overflow_y_scroll()
+                .child(column),
+        )
+        .into_any_element()
     }
 
     fn render_drift_card(&self, row: &FileRow, cx: &mut Context<Self>) -> gpui::Div {
@@ -1010,7 +1014,8 @@ fn render_block(
                         .child(language.clone()),
                 );
             }
-            card.child(
+            card.child(crate::ui::scrollbar::scrolled(
+                format!("md-code-{file_path}-{index}"),
                 div()
                     .id(SharedString::from(format!("md-code-{file_path}-{index}")))
                     .overflow_x_scroll()
@@ -1022,7 +1027,7 @@ fn render_block(
                             .text_color(colors::TEXT_BODY.to_hsla())
                             .child(code.clone()),
                     ),
-            )
+            ))
             .into_any_element()
         }
         MarkdownBlock::Rule => div()

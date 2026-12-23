@@ -1,0 +1,281 @@
+//! Thin overlay scrollbars without a track (`DESIGN.md` §3).
+
+use crate::theme::{colors, unit};
+use gpui::{
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, ListState, Pixels, RenderOnce, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
+    size,
+};
+
+const WIDTH: f32 = 4.;
+const INSET: f32 = 2.;
+const MIN_LENGTH: f32 = 24.;
+
+/// Where the scroll position of an area lives.
+pub(crate) enum ScrollSource {
+    Handle(ScrollHandle),
+    List(ListState),
+    /// Vertical position in `handle`; the view shifts its lines sideways by `x` itself.
+    Shifted {
+        handle: ScrollHandle,
+        content_width: Pixels,
+        x: Pixels,
+    },
+}
+
+impl ScrollSource {
+    /// Viewport, hidden content length and offset.
+    fn state(&self) -> (Bounds<Pixels>, gpui::Point<Pixels>, gpui::Point<Pixels>) {
+        match self {
+            Self::Handle(handle) => (handle.bounds(), handle.max_offset(), handle.offset()),
+            Self::List(list) => (
+                list.viewport_bounds(),
+                list.max_offset_for_scrollbar(),
+                list.scroll_px_offset_for_scrollbar(),
+            ),
+            Self::Shifted {
+                handle,
+                content_width,
+                x,
+            } => {
+                let view = handle.bounds();
+                (
+                    view,
+                    point(
+                        (*content_width - view.size.width).max(Pixels::ZERO),
+                        handle.max_offset().y,
+                    ),
+                    point(-*x, handle.offset().y),
+                )
+            }
+        }
+    }
+}
+
+/// An element with overlay thumbs. It takes the place of its child in the layout.
+#[derive(IntoElement)]
+pub(crate) struct Scrollbars {
+    name: SharedString,
+    content: Content,
+}
+
+enum Content {
+    Own(Stateful<gpui::Div>),
+    Tracked(ScrollSource, AnyElement),
+}
+
+/// Adds scrollbars to a scrolling `div`. `name` keeps its position and marks its thumbs.
+pub(crate) fn scrolled(name: impl Into<SharedString>, area: Stateful<gpui::Div>) -> Scrollbars {
+    Scrollbars {
+        name: name.into(),
+        content: Content::Own(area),
+    }
+}
+
+/// Adds scrollbars to an element that already tracks `source`.
+pub(crate) fn scrollbars_for(
+    name: impl Into<SharedString>,
+    source: ScrollSource,
+    area: impl IntoElement,
+) -> Scrollbars {
+    Scrollbars {
+        name: name.into(),
+        content: Content::Tracked(source, area.into_any_element()),
+    }
+}
+
+impl RenderOnce for Scrollbars {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (source, child) = match self.content {
+            Content::Own(area) => {
+                let key = ElementId::Name(format!("scrollbar-{}", self.name).into());
+                let handle = window
+                    .use_keyed_state(key, cx, |_, _| ScrollHandle::new())
+                    .read(cx)
+                    .clone();
+                let child = area.track_scroll(&handle).into_any_element();
+                (ScrollSource::Handle(handle), child)
+            }
+            Content::Tracked(source, child) => (source, child),
+        };
+        Overlay {
+            name: self.name,
+            source,
+            child,
+        }
+    }
+}
+
+struct Overlay {
+    name: SharedString,
+    source: ScrollSource,
+    child: AnyElement,
+}
+
+impl Overlay {
+    fn thumbs(&self, window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
+        let (view, max, offset) = self.source.state();
+        let rem = window.rem_size();
+        let scaled = |value: f32| f32::from(unit(value).to_pixels(rem));
+        let (width, inset, min) = (scaled(WIDTH), scaled(INSET), scaled(MIN_LENGTH));
+        let mut thumbs = Vec::new();
+        for horizontal in [false, true] {
+            let (length, hidden, at) = if horizontal {
+                (view.size.width, max.x, offset.x)
+            } else {
+                (view.size.height, max.y, offset.y)
+            };
+            let length = f32::from(length);
+            let Some((start, long)) = thumb(
+                length,
+                f32::from(hidden),
+                f32::from(at),
+                length - 2. * inset,
+                min,
+            ) else {
+                continue;
+            };
+            let along = px(inset + start);
+            let across = px(width + inset);
+            let (origin, extent) = if horizontal {
+                (
+                    point(view.left() + along, view.bottom() - across),
+                    size(px(long), px(width)),
+                )
+            } else {
+                (
+                    point(view.right() - across, view.top() + along),
+                    size(px(width), px(long)),
+                )
+            };
+            let selector = if horizontal {
+                format!("scrollbar-x-{}", self.name)
+            } else {
+                format!("scrollbar-{}", self.name)
+            };
+            let mut element = div()
+                .debug_selector(move || selector)
+                .w(extent.width)
+                .h(extent.height)
+                .rounded_full()
+                .bg(colors::SCROLL_THUMB.to_hsla())
+                .into_any_element();
+            element.layout_as_root(extent.map(gpui::AvailableSpace::Definite), window, cx);
+            element.prepaint_at(origin, window, cx);
+            thumbs.push(element);
+        }
+        thumbs
+    }
+}
+
+impl Element for Overlay {
+    type RequestLayoutState = ();
+    type PrepaintState = Vec<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        // The child measures its content first, so the thumbs match this frame.
+        self.child.prepaint(window, cx);
+        self.thumbs(window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        thumbs: &mut Vec<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        for thumb in thumbs {
+            thumb.paint(window, cx);
+        }
+    }
+}
+
+/// The vertical thumb of a view that scrolls itself and paints it by hand.
+pub(crate) fn thumb_bounds(
+    view: Bounds<Pixels>,
+    content_height: Pixels,
+    scrolled: Pixels,
+    rem: Pixels,
+) -> Option<Bounds<Pixels>> {
+    let scaled = |value: f32| f32::from(unit(value).to_pixels(rem));
+    let (width, inset) = (scaled(WIDTH), scaled(INSET));
+    let height = f32::from(view.size.height);
+    let (start, long) = thumb(
+        height,
+        f32::from(content_height) - height,
+        -f32::from(scrolled),
+        height - 2. * inset,
+        scaled(MIN_LENGTH),
+    )?;
+    Some(Bounds::new(
+        point(view.right() - px(width), view.top() + px(inset + start)),
+        size(px(width), px(long)),
+    ))
+}
+
+/// Start and length of the thumb on a track, or `None` when the content fits.
+///
+/// `max_offset` is the hidden content length; `offset` is GPUI's scroll offset, which is
+/// zero at the start and negative when scrolled.
+pub(crate) fn thumb(
+    viewport: f32,
+    max_offset: f32,
+    offset: f32,
+    track: f32,
+    min: f32,
+) -> Option<(f32, f32)> {
+    if max_offset < 0.5 || track <= 0. {
+        return None;
+    }
+    let length = (track * viewport / (viewport + max_offset))
+        .max(min)
+        .min(track);
+    let progress = (-offset / max_offset).clamp(0., 1.);
+    Some(((track - length) * progress, length))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thumb;
+
+    #[test]
+    fn thumb_shows_only_for_overflow_and_follows_the_offset() {
+        assert_eq!(thumb(100., 0., 0., 100., 24.), None);
+        assert_eq!(thumb(100., 100., 0., 100., 24.), Some((0., 50.)));
+        assert_eq!(thumb(100., 100., -100., 100., 24.), Some((50., 50.)));
+        // A very long list keeps a thumb that can be seen; overscroll stays on the track.
+        assert_eq!(thumb(100., 9900., -20000., 100., 24.), Some((76., 24.)));
+    }
+}

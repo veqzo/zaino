@@ -359,7 +359,7 @@ impl ZainoShell {
                             .min_w(unit(0.0))
                             .flex()
                             .justify_end()
-                            .child(switch),
+                            .child(crate::ui::scrollbar::scrolled("lineup-switch", switch)),
                     ),
             );
         if let Some(lineup) = preview {
@@ -469,7 +469,8 @@ impl ZainoShell {
         }
         body = body.children(daemon_rows);
 
-        div().size_full().child(
+        div().size_full().child(crate::ui::scrollbar::scrolled(
+            "lineup-page",
             div()
                 .id("lineup-page")
                 .debug_selector(|| "lineup-page".into())
@@ -481,7 +482,7 @@ impl ZainoShell {
                 .line_height(gpui::relative(1.5))
                 .text_color(colors::TEXT.to_hsla())
                 .child(body),
-        )
+        ))
     }
 
     fn render_lineup_card(

@@ -322,6 +322,7 @@ pub(crate) fn chip(
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
 fn hover_reversal_and_reduced_motion_settle_without_a_restart() {
     let now = std::time::Instant::now();
     let mut hover = Tween::settled(0., Duration::from_millis(100), false);
@@ -343,6 +344,7 @@ fn hover_reversal_and_reduced_motion_settle_without_a_restart() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
 fn settled_controls_never_request_frames_on_the_window_clock() {
     let now = std::time::Instant::now();
     let duration = Duration::from_millis(140);

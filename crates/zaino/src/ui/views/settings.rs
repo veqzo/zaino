@@ -1059,6 +1059,7 @@ mod tests {
     use crate::model::settings::CLIENT_SETTINGS_FILE;
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn local_motion_change_preserves_remote_editor(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
@@ -1109,6 +1110,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn sidebar_progress_switch_persists_with_other_client_settings(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
@@ -1253,6 +1255,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn settings_save_completion_starts_the_queued_write(app: &mut TestAppContext) {
         tokio::task::yield_now().await;
         let rt = Arc::new(
@@ -1428,6 +1431,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn workspace_add_confirmation_card_cancel_and_confirm_send_exact_common_dir(
         app: &mut TestAppContext,
     ) {
@@ -1536,6 +1540,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn workspace_add_shows_changed_pin_error_without_confirmation(app: &mut TestAppContext) {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
@@ -1646,6 +1651,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     fn workspace_add_confirmation_card_shows_matching_workspace_and_escapes_controls(
         app: &mut TestAppContext,
     ) {

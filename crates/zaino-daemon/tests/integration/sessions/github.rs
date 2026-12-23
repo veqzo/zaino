@@ -15,6 +15,7 @@ struct Fixture {
 }
 
 impl Fixture {
+    #[expect(clippy::disallowed_methods, reason = "Integration test timing")]
     async fn new(script: Option<&str>, replies: Vec<(u16, Value)>) -> anyhow::Result<Self> {
         let tmp = TempDir::new()?;
         let bin = tmp.path().join("bin");

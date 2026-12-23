@@ -1487,6 +1487,7 @@ impl ZainoShell {
 mod tests {
     use super::*;
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "Test timestamp origin")]
     fn drawer_width_tweens_220ms_interrupts_and_reduce_motion_jumps() {
         let t0 = Instant::now();
         let mut drawer = Drawer {

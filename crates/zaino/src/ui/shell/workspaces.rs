@@ -1286,6 +1286,7 @@ mod tests {
     use crate::daemon_client::MockDaemonClient;
 
     #[gpui::test]
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
     async fn session_tabs_stay_visible_on_pages_and_return_to_workspace(app: &mut TestAppContext) {
         let runtime = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
         let client = Arc::new(MockDaemonClient::new());

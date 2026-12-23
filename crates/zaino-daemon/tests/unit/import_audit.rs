@@ -627,6 +627,7 @@ fn audit_pem_ranges() -> Result<(), ImportError> {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "Integration test timing")]
 fn audit_repeated_jwt_prefixes() -> Result<(), ImportError> {
     let source = "eyJ..".repeat(200_000);
     let mut report = ImportReport::default();

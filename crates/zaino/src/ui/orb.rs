@@ -43,6 +43,7 @@ impl Orb {
         self.sweep_start.is_some()
     }
 
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn freeze_for_screenshot(&mut self, angle: f32, sweep: Option<f32>) {
         self.frozen_angle = Some(angle);
         self.frozen_sweep = sweep;

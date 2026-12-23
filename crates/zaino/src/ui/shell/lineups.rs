@@ -76,7 +76,7 @@ impl Lineups {
         };
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn freeze_orb(
         &mut self,
         angle: f32,
@@ -87,7 +87,7 @@ impl Lineups {
             .update(cx, |orb, _| orb.freeze_for_screenshot(angle, sweep));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn settle_highlight_for_screenshot(&mut self) {
         self.highlight = None;
     }

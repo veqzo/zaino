@@ -439,6 +439,7 @@ fn render_field(
     cx: &App,
     behavior: FieldBehavior,
 ) -> Stateful<Div> {
+    crate::ui::count_render!(crate::ui::redraw_budget::View::Field);
     let focused = focus.is_focused(window);
     let editor = cx
         .try_global::<FocusedField>()

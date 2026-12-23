@@ -1380,6 +1380,7 @@ impl EffectiveConfigView {
 
 impl Render for EffectiveConfigView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::EffectiveConfig);
         let now = cx.background_executor().now();
         let ready = matches!(self.model.state(), EffectiveState::Ready);
         if ready {

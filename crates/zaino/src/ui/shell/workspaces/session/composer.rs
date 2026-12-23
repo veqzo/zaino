@@ -119,6 +119,7 @@ impl ZainoShell {
         cx: &mut Context<Self>,
         now: Instant,
     ) -> Div {
+        crate::ui::count_render!(crate::ui::redraw_budget::View::Composer);
         let dock = div()
             .w_full()
             .max_w(unit(620.0))

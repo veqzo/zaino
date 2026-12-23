@@ -1,0 +1,453 @@
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, Window};
+use tokio::runtime::Builder;
+use zaino_protocol::{
+    HarnessKind, LineupAssignmentDto, LineupDto, LineupListResult, SessionCreateParams,
+    SessionEventEnvelope, SessionEventKind, UsageGetResult, UsageSnapshot, UsageStatus,
+    UsageWindowDto, WorkspaceAddParams,
+};
+
+use super::*;
+use crate::assets::FontFamilies;
+use crate::daemon_client::{DaemonNotification, MockDaemonClient};
+use crate::ui::redraw_budget::{self, Measurement, View};
+
+struct Fixture<'a> {
+    runtime: Arc<tokio::runtime::Runtime>,
+    client: Arc<MockDaemonClient>,
+    shell: Entity<ZainoShell>,
+    view: &'a mut VisualTestContext,
+    workspace_id: String,
+    session_id: String,
+}
+
+impl<'a> Fixture<'a> {
+    async fn base(app: &'a mut TestAppContext) -> anyhow::Result<Self> {
+        Self::build(app, false).await
+    }
+
+    async fn with_lineups(app: &'a mut TestAppContext) -> anyhow::Result<Self> {
+        Self::build(app, true).await
+    }
+
+    async fn build(app: &'a mut TestAppContext, lineups: bool) -> anyhow::Result<Self> {
+        let runtime = Arc::new(Builder::new_current_thread().enable_all().build()?);
+        let client = Arc::new(MockDaemonClient::new());
+        if lineups {
+            client.set_lineups(lineup_fixture(), None);
+            client.set_usage(usage_fixture());
+        }
+        let workspace = client
+            .workspace_add(WorkspaceAddParams {
+                path: "/work/project".into(),
+                confirmed_common_dir: None,
+            })
+            .await?
+            .workspace;
+        let session = client
+            .session_create(SessionCreateParams {
+                workspace_id: workspace.id.clone(),
+                title: Some("Review changes".into()),
+                harness: HarnessKind::DEFAULT.as_str().to_owned(),
+                role: None,
+                model: None,
+            })
+            .await?
+            .session;
+        let mut init = client.initialize().await?;
+        if lineups {
+            init.capabilities.usage = true;
+        }
+        let (shell, view) = app.add_window_view(|_, cx| {
+            let fonts = FontFamilies {
+                ui: ".SystemUIFont".into(),
+                mono: ".SystemUIFont".into(),
+            };
+            ZainoShell::new_with_client(runtime.clone(), fonts, client.clone(), init, cx)
+        });
+        Ok(Self {
+            runtime,
+            client,
+            shell,
+            view,
+            workspace_id: workspace.id,
+            session_id: session.id,
+        })
+    }
+
+    fn activate(&mut self) {
+        self.view.update(|window, _| window.activate_window());
+        self.view.run_until_parked();
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    fn wait(&mut self, selector: &'static str) -> Bounds<Pixels> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.view.run_until_parked();
+            if let Some(bounds) = self.view.debug_bounds(selector) {
+                return bounds;
+            }
+            assert!(Instant::now() < deadline, "Missing {selector}");
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "Real-time test watchdog")]
+    fn wait_lineups_loaded(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.view.run_until_parked();
+            if self.shell.read_with(self.view, |shell, _| {
+                !shell.lineups.busy() && shell.lineups.first_status().is_some()
+            }) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Lineups did not finish loading");
+            self.runtime
+                .block_on(async { tokio::task::yield_now().await });
+        }
+    }
+
+    fn open_session(&mut self) {
+        let row: &'static str = format!("session-{}", self.session_id).leak();
+        let bounds = self.wait(row);
+        self.view
+            .simulate_click(bounds.center(), Modifiers::default());
+        self.view.run_until_parked();
+    }
+
+    fn record(&self, seq: u64, event: SessionEventKind) {
+        self.client.record_session_event(SessionEventEnvelope {
+            session_id: self.session_id.clone(),
+            seq,
+            timestamp_ms: 0,
+            event,
+        });
+    }
+
+    fn emit(&self, seq: u64, event: SessionEventKind) {
+        self.client
+            .emit_notification(DaemonNotification::SessionEvent(SessionEventEnvelope {
+                session_id: self.session_id.clone(),
+                seq,
+                timestamp_ms: 0,
+                event,
+            }));
+    }
+
+    fn settle(&mut self, duration: Duration) {
+        let _ = self.measure(duration);
+    }
+
+    fn measure(&mut self, duration: Duration) -> Measurement {
+        let runtime = Arc::clone(&self.runtime);
+        redraw_budget::measure(self.view, Some(runtime.as_ref()), duration)
+    }
+}
+
+fn lineup_fixture() -> LineupListResult {
+    let primary = HarnessKind::ALL[0].as_str();
+    let alternate = HarnessKind::ALL[1].as_str();
+    let roles = ["planner", "implementer", "explorer", "reviewer"]
+        .into_iter()
+        .zip([primary, primary, alternate, alternate])
+        .map(|(role, harness)| {
+            (
+                role.into(),
+                LineupAssignmentDto {
+                    harness: harness.into(),
+                    model: Some(format!("{harness}-{role}")),
+                },
+            )
+        })
+        .collect();
+    LineupListResult {
+        machine: Some("example".into()),
+        active_id: Some("one".into()),
+        lineups: vec![LineupDto {
+            id: "one".into(),
+            name: "One".into(),
+            description: "One description".into(),
+            fallback: None,
+            thresholds: BTreeMap::new(),
+            roles,
+        }],
+    }
+}
+
+fn usage_fixture() -> UsageGetResult {
+    let windows = [("five_hour", 18_000, 40.0), ("seven_day", 604_800, 41.0)]
+        .into_iter()
+        .map(|(id, seconds, value)| UsageWindowDto {
+            id: id.into(),
+            label: id.into(),
+            duration_seconds: Some(seconds),
+            used_percent: Some(value),
+            resets_at_epoch_seconds: None,
+        })
+        .collect();
+    UsageGetResult {
+        harnesses: BTreeMap::from([(
+            HarnessKind::ALL[0].as_str().into(),
+            UsageSnapshot {
+                status: UsageStatus::Available,
+                account: Some("personal-pro".into()),
+                windows,
+                ..UsageSnapshot::default()
+            },
+        )]),
+    }
+}
+
+fn assert_render_budgets(measured: &Measurement, budgets: &[(View, usize, &str)]) {
+    for view in View::ALL {
+        let (budget, lower_in) = budgets
+            .iter()
+            .find(|(budget_view, _, _)| *budget_view == view)
+            .map_or((0, ""), |(_, budget, lower_in)| (*budget, *lower_in));
+        measured.assert_render_budget(view, budget, lower_in);
+    }
+}
+
+#[gpui::test]
+async fn nothing_changes_for_ten_seconds(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.activate();
+    fixture.settle(Duration::from_secs(1));
+    // Today the two-second list request refreshes the diff list and notifies
+    // the shell even when nothing changed: five renders in ten seconds.
+    // #300 removes the list request; #309 keeps every page at zero.
+    let measured = fixture.measure(Duration::from_secs(10));
+    assert_render_budgets(
+        &measured,
+        &[
+            (View::Shell, 5, "#300"),
+            (View::Sidebar, 5, "#300"),
+            (View::TabBar, 5, "#300"),
+            (View::Session, 5, "#300"),
+            (View::Composer, 5, "#300"),
+            (View::Field, 5, "#300"),
+            (View::RightPanel, 5, "#300"),
+        ],
+    );
+    measured.assert_frame_budget(0, "");
+}
+
+#[gpui::test]
+async fn focused_text_field(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    fixture.settle(Duration::from_secs(1));
+    fixture.activate();
+    let composer = fixture.wait("session-composer");
+    fixture
+        .view
+        .simulate_click(composer.center(), Modifiers::default());
+    fixture.view.run_until_parked();
+    assert!(
+        fixture
+            .view
+            .update(|window, cx| window.focused(cx).is_some()),
+        "the composer field has focus"
+    );
+    // Today the repeating caret animation rebuilds the shell every frame.
+    // #279 makes the field its own view: two caret redraws per second, no
+    // other view renders and no frame request between caret changes.
+    let measured = fixture.measure(Duration::from_secs(1));
+    assert_render_budgets(
+        &measured,
+        &[
+            (View::Shell, 63, "#279"),
+            (View::Sidebar, 63, "#279"),
+            (View::TabBar, 63, "#279"),
+            (View::Session, 63, "#279"),
+            (View::Composer, 63, "#279"),
+            (View::Field, 63, "#279"),
+            (View::RightPanel, 63, "#279"),
+        ],
+    );
+    measured.assert_frame_budget(64, "#279");
+}
+
+#[gpui::test]
+async fn lineups_page_open(app: &mut TestAppContext) {
+    let mut fixture = Fixture::with_lineups(app).await.unwrap();
+    fixture.activate();
+    let nav = fixture.wait("nav-lineups");
+    fixture
+        .view
+        .simulate_click(nav.center(), Modifiers::default());
+    fixture.wait("lineup-page");
+    fixture.wait_lineups_loaded();
+    fixture.wait("lineup-choice-one");
+    fixture.wait("lineup-orb");
+    fixture.settle(Duration::from_secs(1));
+    // The visible orb asks for a frame every step and rebuilds the shell and
+    // every page around it. #303 lowers animation frames to the orb itself;
+    // #307 makes Lineups, usage and the right panel their own views.
+    let measured = fixture.measure(Duration::from_secs(1));
+    assert_render_budgets(
+        &measured,
+        &[
+            (View::Shell, 63, "#303"),
+            (View::Sidebar, 63, "#303"),
+            (View::TabBar, 63, "#303"),
+            (View::Lineups, 63, "#303 and #307"),
+            (View::UsageSidebar, 63, "#303 and #307"),
+            (View::UsageTable, 63, "#303 and #307"),
+            (View::RightPanel, 63, "#303 and #307"),
+            (View::Orb, 63, ""),
+        ],
+    );
+    measured.assert_frame_budget(63, "");
+}
+
+#[gpui::test]
+async fn session_thinking(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.record(
+        1,
+        SessionEventKind::AgentUpdate {
+            update: serde_json::json!({"sessionUpdate": "agent_thought_chunk"}),
+        },
+    );
+    fixture.open_session();
+    fixture.wait("session-thinking");
+    fixture.activate();
+    fixture.settle(Duration::from_secs(1));
+    // Each of the nine animated letters requests a frame every step and
+    // rebuilds the shell. #303 lowers the renders to the thinking view and
+    // the frame requests to that one view.
+    let measured = fixture.measure(Duration::from_secs(1));
+    assert_render_budgets(
+        &measured,
+        &[
+            (View::Shell, 63, "#303"),
+            (View::Sidebar, 63, "#303"),
+            (View::TabBar, 63, "#303"),
+            (View::Session, 63, "#303"),
+            (View::Composer, 63, "#303"),
+            (View::Field, 63, "#303"),
+            (View::RightPanel, 63, "#303"),
+            (View::Thinking, 63, ""),
+        ],
+    );
+    measured.assert_frame_budget(567, "#303");
+}
+
+#[gpui::test]
+async fn one_streamed_chunk(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.record(
+        1,
+        SessionEventKind::PromptSubmitted {
+            text: "Hello".into(),
+        },
+    );
+    fixture.record(
+        2,
+        SessionEventKind::AgentMessageChunk {
+            text: "First ".into(),
+        },
+    );
+    fixture.open_session();
+    fixture.wait("session-agent-2");
+    fixture.settle(Duration::from_secs(1));
+
+    redraw_budget::reset();
+    fixture.emit(
+        3,
+        SessionEventKind::AgentMessageChunk {
+            text: "chunk".into(),
+        },
+    );
+    for _ in 0..8 {
+        fixture.view.run_until_parked();
+        fixture
+            .runtime
+            .block_on(async { tokio::task::yield_now().await });
+        fixture.view.run_until_parked();
+        if redraw_budget::measurement(0).total_renders() > 0 {
+            break;
+        }
+    }
+    assert!(
+        redraw_budget::measurement(0).total_renders() > 0,
+        "the streamed chunk did not render"
+    );
+    let frames = fixture.view.update(Window::simulate_next_frame);
+    fixture.view.run_until_parked();
+    let measured = redraw_budget::measurement(frames);
+    // One chunk renders once today, but it rebuilds every area of the shell.
+    // #306 keeps the Session view and leaves the composer, Sidebar and tab bar
+    // untouched; #307 makes the closed right panel its own view.
+    assert_render_budgets(
+        &measured,
+        &[
+            (View::Shell, 1, "#306"),
+            (View::Sidebar, 1, "#306"),
+            (View::TabBar, 1, "#306"),
+            (View::Session, 1, ""),
+            (View::Composer, 1, "#306"),
+            (View::Field, 1, "#306"),
+            (View::RightPanel, 1, "#307"),
+        ],
+    );
+    measured.assert_frame_budget(0, "");
+}
+
+#[gpui::test]
+async fn pointer_moves_over_sidebar(app: &mut TestAppContext) {
+    let mut fixture = Fixture::base(app).await.unwrap();
+    fixture.open_session();
+    fixture.wait("session-composer");
+    let workspace: &'static str = format!("workspace-{}", fixture.workspace_id).leak();
+    let session: &'static str = format!("session-{}", fixture.session_id).leak();
+    let targets = [
+        fixture.wait(workspace),
+        fixture.wait(session),
+        fixture.wait("nav-agent-config"),
+        fixture.wait("nav-settings"),
+    ];
+    fixture.activate();
+    fixture.settle(Duration::from_secs(1));
+    let runtime = Arc::clone(&fixture.runtime);
+    let mut index = 0_usize;
+    let measured = redraw_budget::measure_with(
+        fixture.view,
+        Some(runtime.as_ref()),
+        Duration::from_millis(16 * 24),
+        |view| {
+            let target = targets[index % targets.len()].center();
+            let offset = if index.is_multiple_of(2) { 0.0 } else { 4.0 };
+            view.simulate_mouse_move(
+                gpui::point(target.x - gpui::px(20.0), target.y + gpui::px(offset)),
+                None,
+                Modifiers::default(),
+            );
+            index += 1;
+        },
+    );
+    // Moving over Sidebar rows rebuilds the whole shell today.
+    // #305 makes the Sidebar its own cached view and lowers these budgets.
+    assert_render_budgets(
+        &measured,
+        &[
+            (View::Shell, 24, "#305"),
+            (View::Sidebar, 24, "#305"),
+            (View::TabBar, 24, "#305"),
+            (View::Session, 24, "#305"),
+            (View::Composer, 24, "#305"),
+            (View::Field, 24, "#305"),
+            (View::RightPanel, 24, "#305"),
+        ],
+    );
+    measured.assert_frame_budget(0, "");
+}

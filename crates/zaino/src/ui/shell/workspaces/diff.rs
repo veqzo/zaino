@@ -1547,19 +1547,28 @@ mod tests {
         assert_eq!(patch.first_change, 6);
         assert_eq!(patch.hunk_count, 2);
         assert_eq!(patch.copy(0, 7), "ctx\nold\nnew\nx\ny");
-        let line = |index: usize| match &patch.rows[index] {
-            Row::Line(line) => line,
-            Row::Separator(_) => panic!("expected a code line"),
-        };
-        assert_eq!(line(1).old, Some(5));
-        assert_eq!(line(2).old, Some(6));
-        assert_eq!(line(2).new, None);
-        assert_eq!(line(3).old, None);
-        assert_eq!(line(3).new, Some(6));
-        assert_eq!(line(7).new, Some(30));
-        let Row::Separator(first) = &patch.rows[0] else {
-            panic!("expected the first hunk separator");
-        };
+        let lines: Vec<&Line> = patch
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Line(line) => Some(line),
+                Row::Separator(_) => None,
+            })
+            .collect();
+        assert_eq!(lines[0].old, Some(5));
+        assert_eq!(lines[1].old, Some(6));
+        assert_eq!(lines[1].new, None);
+        assert_eq!(lines[2].old, None);
+        assert_eq!(lines[2].new, Some(6));
+        assert_eq!(lines[4].new, Some(30));
+        let first = patch
+            .rows
+            .first()
+            .and_then(|row| match row {
+                Row::Separator(hunk) => Some(hunk),
+                Row::Line(_) => None,
+            })
+            .expect("first hunk separator");
         assert_eq!(first.range, "@@ -5,2 +5,2 @@");
         assert_eq!(first.symbol, "fn a");
         assert_eq!(first.skipped.as_deref(), Some("4 unchanged lines above"));

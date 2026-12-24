@@ -960,6 +960,9 @@ pub struct WorkspaceDto {
     pub branch: Option<String>,
     /// Unix epoch milliseconds when the Workspace was added.
     pub created_at_ms: u64,
+    /// Whether this Workspace is a worktree managed by the Daemon under its Workspace root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_worktree: bool,
 }
 
 /// Parameters for `workspace.add`.

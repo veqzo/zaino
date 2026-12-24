@@ -1090,6 +1090,63 @@ async fn archiving_session_stops_running_script() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn running_mcp_script_can_be_cancelled_by_operation_id() -> anyhow::Result<()> {
+    let (daemon, mut ws, _parent, server) = lead().await?;
+    let repo = daemon.tmp.path().join("repo");
+    std::fs::write(
+        repo.join("zaino.toml"),
+        "[scripts]\ncheck = 'echo started && sleep 30'\n",
+    )?;
+    refused(&server, "run_check", json!({})).await?;
+    approve(&mut ws, "check").await?;
+
+    let server_clone = server.clone();
+    let check_task = tokio::spawn(async move {
+        post(
+            &server_clone,
+            "tools/call",
+            json!({"name": "run_check", "arguments": {}}),
+        )
+        .await
+    });
+
+    let operation_id = loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await?
+            .context("ws closed before script.output")??;
+        let Message::Text(text) = frame else {
+            continue;
+        };
+        let msg: Value = serde_json::from_str(&text)?;
+        if msg["method"] == "script.output"
+            && msg["params"]["kind"] == "stdout"
+            && msg["params"]["text"] == "started\n"
+        {
+            break msg["params"]["operation_id"]
+                .as_str()
+                .context("script operation id")?
+                .to_owned();
+        }
+    };
+
+    let cancelled = send_rpc(
+        &mut ws,
+        30,
+        "workspace.cancel_operation",
+        Some(json!({"operation_id": operation_id})),
+    )
+    .await?;
+    assert!(cancelled["error"].is_null(), "{cancelled}");
+    let reply = tokio::time::timeout(Duration::from_secs(5), check_task)
+        .await
+        .context("running script was not cancelled by operation id")???;
+    let body: Value = serde_json::from_slice(&reply.bytes().await?)?;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn create_workspace_enforces_managed_limit() -> anyhow::Result<()> {
     let (daemon, mut ws, _, server) = lead().await?;

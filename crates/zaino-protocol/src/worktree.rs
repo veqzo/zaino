@@ -52,7 +52,7 @@ pub struct WorkspaceOperation {
 }
 
 /// Lifecycle notification for a Workspace.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceChangedNotification {
     /// Creation operation, when applicable.
     pub operation_id: Option<String>,
@@ -67,7 +67,7 @@ pub struct WorkspaceChangedNotification {
 }
 
 /// Repository script selected by the Daemon.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceScript {
     /// Automatically run after creation.
@@ -77,7 +77,7 @@ pub enum WorkspaceScript {
 }
 
 /// Stream or outcome of a Workspace script.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScriptOutputEvent {
     /// Standard output chunk.
@@ -100,7 +100,7 @@ pub enum ScriptOutputEvent {
 }
 
 /// Notification carrying a Workspace script event.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptOutputNotification {
     /// Background operation that owns this script.
     pub operation_id: String,

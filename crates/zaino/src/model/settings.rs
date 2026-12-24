@@ -10,7 +10,7 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zaino_protocol::{
-    DaemonStatusResult, SettingsGetResult, SettingsUpdateParams, SyncStatusResult,
+    DaemonStatusResult, SettingsGetResult, SettingsUpdateParams, SyncStatusResult, WorkspaceDto,
 };
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
@@ -436,6 +436,7 @@ pub(crate) struct SettingsSnapshot {
     daemon: DaemonStatusResult,
     settings: SettingsGetResult,
     sync: SyncStatusResult,
+    workspaces: Vec<WorkspaceDto>,
 }
 
 /// Pure view model for the Settings page.
@@ -450,6 +451,7 @@ pub(crate) struct SettingsViewModel {
     search_roots: Vec<String>,
     new_root: String,
     workspace_path: String,
+    workspaces: Vec<WorkspaceDto>,
     saved: DaemonDraft,
     error: Option<String>,
     notice: Option<String>,
@@ -513,12 +515,19 @@ impl SettingsViewModel {
         self.sync = Some(status);
     }
 
-    /// Fetches Daemon status, local settings, and sync branch without mutating the model.
+    /// Fetches Daemon status, local settings, sync branch and Workspaces without mutating the model.
     pub async fn fetch(client: &dyn DaemonClient) -> Result<SettingsSnapshot, DaemonClientError> {
+        let (daemon, settings, sync, workspaces) = tokio::try_join!(
+            client.daemon_status(),
+            client.settings_get(),
+            client.sync_status(),
+            client.workspace_list(),
+        )?;
         Ok(SettingsSnapshot {
-            daemon: client.daemon_status().await?,
-            settings: client.settings_get().await?,
-            sync: client.sync_status().await?,
+            daemon,
+            settings,
+            sync,
+            workspaces: workspaces.workspaces,
         })
     }
 
@@ -527,7 +536,38 @@ impl SettingsViewModel {
         self.apply_daemon_status(snapshot.daemon);
         self.apply_server_settings(&snapshot.settings, true);
         self.apply_sync_status(snapshot.sync);
+        self.workspaces = snapshot.workspaces;
         self.error = None;
+    }
+
+    /// Returns the Workspaces known to the Settings page.
+    pub fn workspaces(&self) -> &[WorkspaceDto] {
+        &self.workspaces
+    }
+
+    /// Replaces the Workspace list from a fresh `workspace.list` response.
+    pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceDto>) {
+        self.workspaces = workspaces;
+    }
+
+    /// Adds or updates one Workspace after a successful mutation.
+    pub fn upsert_workspace(&mut self, workspace: WorkspaceDto) {
+        if let Some(existing) = self
+            .workspaces
+            .iter_mut()
+            .find(|entry| entry.id == workspace.id)
+        {
+            *existing = workspace;
+        } else {
+            self.workspaces.push(workspace);
+        }
+    }
+
+    /// Removes one Workspace after the Daemon archived it.
+    pub fn remove_workspace(&mut self, id: &str) -> bool {
+        let before = self.workspaces.len();
+        self.workspaces.retain(|workspace| workspace.id != id);
+        self.workspaces.len() != before
     }
 
     /// Loads Daemon status, local settings, and sync branch from the Daemon.
@@ -1142,6 +1182,7 @@ mod tests {
                 behind: 0,
                 state: "idle".to_owned(),
             },
+            workspaces: Vec::new(),
         });
 
         assert!(model.reduce_motion());
@@ -1167,6 +1208,7 @@ mod tests {
                 behind: 0,
                 state: "idle".to_owned(),
             },
+            workspaces: Vec::new(),
         });
 
         assert_eq!(model.machine(), "desktop");

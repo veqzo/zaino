@@ -126,6 +126,14 @@ impl WorkspaceJobs {
         self.tracker.wait().await;
     }
 
+    pub(crate) async fn register_token(&self, id: String, token: CancellationToken) {
+        self.tokens.lock().await.insert(id, token);
+    }
+
+    pub(crate) async fn unregister_token(&self, id: &str) {
+        self.tokens.lock().await.remove(id);
+    }
+
     async fn start<F: Future<Output = ()> + Send + 'static>(
         state: &ServerState,
         run: impl FnOnce(String, CancellationToken) -> F,

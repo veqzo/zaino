@@ -177,7 +177,14 @@ pub(crate) struct WorkspaceManager {
     pub(crate) diff_cache: diff::Cache,
 }
 
-const WORKSPACE_DTO_KEYS: &[&str] = &["id", "path", "name", "branch", "created_at_ms"];
+const WORKSPACE_DTO_KEYS: &[&str] = &[
+    "id",
+    "path",
+    "name",
+    "branch",
+    "created_at_ms",
+    "managed_worktree",
+];
 const REGISTRY_KEYS: &[&str] = &[
     "by_id",
     "by_path",
@@ -296,6 +303,11 @@ impl WorkspaceRegistry {
         self.common_dirs
             .get(id)
             .or_else(|| self.managed_worktrees.get(id))
+    }
+
+    fn with_managed_flag(&self, mut dto: WorkspaceDto) -> WorkspaceDto {
+        dto.managed_worktree = self.managed_worktrees.contains_key(&dto.id);
+        dto
     }
 }
 
@@ -430,7 +442,7 @@ impl WorkspaceManager {
                 self.persist(&updated)?;
                 *guard = updated;
             }
-            return Ok(existing);
+            return Ok(guard.with_managed_flag(existing));
         }
 
         ensure_linked_worktree_confirmed(&guard, &verified, &canonical_str, confirmed_common_dir)?;
@@ -444,6 +456,7 @@ impl WorkspaceManager {
             name,
             branch,
             created_at_ms: now_epoch_ms(),
+            managed_worktree: false,
         };
         updated.by_path.insert(canonical, id.clone());
         updated.common_dirs.insert(id.clone(), verified.common_dir);
@@ -475,7 +488,12 @@ impl WorkspaceManager {
             .inner
             .lock()
             .map_err(|_| WorkspaceError::LockPoisoned)?;
-        Ok(guard.by_id.values().cloned().collect())
+        Ok(guard
+            .by_id
+            .values()
+            .cloned()
+            .map(|dto| guard.with_managed_flag(dto))
+            .collect())
     }
 
     /// Looks up a registered Workspace by ID.
@@ -488,6 +506,7 @@ impl WorkspaceManager {
             .by_id
             .get(id)
             .cloned()
+            .map(|dto| guard.with_managed_flag(dto))
             .ok_or_else(|| WorkspaceError::NotFound { id: id.to_owned() })
     }
 

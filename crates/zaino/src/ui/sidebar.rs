@@ -2,7 +2,7 @@
 
 use crate::ui::KeyboardControl as _;
 use gpui::{
-    Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+    Context, Div, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
@@ -10,7 +10,7 @@ use crate::assets::IconName;
 use crate::model::{NavRoute, ShellState, SidebarItem, SyncBadge};
 use crate::theme::{colors, layout, unit};
 use crate::ui::components::icon;
-use crate::ui::sync_row::{PulseRing, sync_tooltip};
+use crate::ui::sync_row::sync_tooltip;
 
 /// Formats a primary-modifier shortcut hint (`⌘` on macOS, `Ctrl+` elsewhere).
 pub(crate) fn shortcut_label(key: &str, macos: bool) -> String {
@@ -91,6 +91,7 @@ pub(crate) struct SidebarSlots {
     /// Height above the content that the traffic lights need.
     pub(crate) top_inset: f32,
     pub(crate) drag_area: Option<Stateful<Div>>,
+    pub(crate) sync_pulse_bounds: crate::ui::animation_slot::AnimationSlot,
 }
 
 /// Renders the fixed 244px sidebar (`DESIGN.md` §4.1 and §15.1).
@@ -98,7 +99,6 @@ pub(crate) fn render_sidebar<V: 'static>(
     state: &ShellState,
     focus: &SidebarFocus,
     daemon_connected: bool,
-    pulse: &Entity<PulseRing>,
     slots: SidebarSlots,
     cx: &mut Context<V>,
     on_activate: impl Fn(&mut V, SidebarItem, &mut Window, &mut Context<V>) + Copy + 'static,
@@ -110,6 +110,7 @@ pub(crate) fn render_sidebar<V: 'static>(
         new_session_active,
         top_inset,
         drag_area,
+        sync_pulse_bounds,
     } = slots;
     let brand = div()
         .debug_selector(|| "sidebar-brand".into())
@@ -184,7 +185,7 @@ pub(crate) fn render_sidebar<V: 'static>(
 
     let sync_row = render_sync_row(
         &state.sync,
-        pulse,
+        &sync_pulse_bounds,
         focus.handle(SidebarItem::SyncRow),
         cx.listener(move |this, _, window, cx| {
             on_activate(this, SidebarItem::SyncRow, window, cx);
@@ -331,7 +332,7 @@ fn render_nav_row(
 
 fn render_sync_row(
     sync: &SyncBadge,
-    pulse: &Entity<PulseRing>,
+    pulse_bounds: &crate::ui::animation_slot::AnimationSlot,
     focus_handle: &FocusHandle,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
@@ -351,15 +352,12 @@ fn render_sync_row(
         SyncBadge::Error { .. } => (colors::DANGER.to_hsla(), "Sync failed".to_owned()),
     };
 
-    let dot: gpui::AnyElement = if matches!(sync, SyncBadge::Syncing) {
-        pulse.clone().into_any_element()
-    } else {
-        div()
-            .size(unit(6.0))
-            .rounded_full()
-            .bg(dot_color)
-            .into_any_element()
-    };
+    let dot = div()
+        .relative()
+        .size(unit(6.0))
+        .rounded_full()
+        .bg(dot_color)
+        .child(pulse_bounds.measure().absolute().inset_0().size_full());
 
     let mut row = div()
         .id("nav-sync-row")

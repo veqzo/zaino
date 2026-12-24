@@ -59,26 +59,36 @@ impl Region {
 impl Render for Region {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.owner
-            .update(cx, |shell, cx| match self.area {
-                Area::Tabs => shell.render_tabs(window, cx).size_full(),
-                Area::Sidebar => shell.sidebar_contents(window, cx),
-                Area::Messages | Area::Composer => {
-                    let Some(session) = shell
-                        .visible_session_id()
-                        .and_then(|id| shell.workspace_shell.model.session(id))
-                        .cloned()
-                    else {
-                        return div();
-                    };
-                    if matches!(self.area, Area::Messages) {
-                        div()
-                            .size_full()
-                            .flex()
-                            .flex_col()
-                            .child(shell.render_session_timeline(&session, window, cx))
-                    } else {
-                        let now = cx.background_executor().now();
-                        shell.render_composer(&session, window, cx, now)
+            .update(cx, |shell, cx| {
+                let generation = match self.area {
+                    Area::Sidebar => Some(&shell.sidebar_generation),
+                    Area::Messages => Some(&shell.messages_generation),
+                    Area::Tabs | Area::Composer => None,
+                };
+                if let Some(generation) = generation {
+                    generation.set(generation.get() + 1);
+                }
+                match self.area {
+                    Area::Tabs => shell.render_tabs(window, cx).size_full(),
+                    Area::Sidebar => shell.sidebar_contents(window, cx),
+                    Area::Messages | Area::Composer => {
+                        let Some(session) = shell
+                            .visible_session_id()
+                            .and_then(|id| shell.workspace_shell.model.session(id))
+                            .cloned()
+                        else {
+                            return div();
+                        };
+                        if matches!(self.area, Area::Messages) {
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .child(shell.render_session_timeline(&session, window, cx))
+                        } else {
+                            let now = cx.background_executor().now();
+                            shell.render_composer(&session, window, cx, now)
+                        }
                     }
                 }
             })

@@ -4,6 +4,23 @@ use crate::{theme::unit, ui::components::card};
 
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cards = div()
+            .debug_selector(|| "settings-content".into())
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(unit(12.0))
+            .child(self.render_daemon_card(window, cx))
+            .child(self.render_machine_card(window, cx))
+            .child(self.render_sync_card(window, cx))
+            .child(self.render_directories_card(window, cx))
+            .child(self.render_editor_card(window, cx))
+            .child(self.render_appearance_card(window, cx))
+            .child(self.render_motion_card(window, cx))
+            .child(self.render_workspaces_card(window, cx))
+            .child(self.render_rtk_card(window, cx))
+            .child(self.render_scripts(window, cx))
+            .child(self.render_session_progress_card(window, cx));
         let content = crate::ui::scrollbar::scrolled(
             "settings-scroll",
             div()
@@ -13,18 +30,7 @@ impl Render for SettingsPage {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(unit(12.0))
-                .child(self.render_daemon_card(window, cx))
-                .child(self.render_machine_card(window, cx))
-                .child(self.render_sync_card(window, cx))
-                .child(self.render_directories_card(window, cx))
-                .child(self.render_editor_card(window, cx))
-                .child(self.render_appearance_card(window, cx))
-                .child(self.render_motion_card(window, cx))
-                .child(self.render_workspaces_card(window, cx))
-                .child(self.render_rtk_card(window, cx))
-                .child(self.render_scripts(window, cx))
-                .child(self.render_session_progress_card(window, cx)),
+                .child(cards),
         )
         .in_right_gutter();
 

@@ -439,27 +439,15 @@ impl ZainoShell {
                         (workspace.id.clone(), workspace.name.clone(), daemon)
                     })
                     .collect();
-                let mut popover = div()
-                    .id("new-workspace-popover")
-                    .debug_selector(|| "new-workspace-popover".into())
-                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
-                        if shell.workspace_shell.new_session.menu == Some(Menu::Workspace) {
-                            shell.workspace_shell.new_session.menu = None;
-                            cx.notify();
-                        }
-                    }))
-                    .absolute()
-                    .left(unit(0.))
-                    .top(unit(34.))
-                    .w(unit(240.))
-                    .p(unit(5.))
+                let mut options = div()
+                    .id("new-workspace-options")
                     .flex()
                     .flex_col()
                     .gap(unit(1.));
                 for (id, name, daemon) in workspaces {
                     let option_selector = format!("choose-{id}");
                     let option_focus = self.option_focus(Menu::Workspace, &id, cx);
-                    popover = popover.child(
+                    options = options.child(
                         div()
                             .id(option_selector.clone())
                             .debug_selector(move || option_selector.clone())
@@ -499,6 +487,26 @@ impl ZainoShell {
                             ),
                     );
                 }
+                let popover = div()
+                    .id("new-workspace-popover")
+                    .debug_selector(|| "new-workspace-popover".into())
+                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                        if shell.workspace_shell.new_session.menu == Some(Menu::Workspace) {
+                            shell.workspace_shell.new_session.menu = None;
+                            cx.notify();
+                        }
+                    }))
+                    .absolute()
+                    .left(unit(0.))
+                    .top(unit(34.))
+                    .w(unit(240.))
+                    .p(unit(5.))
+                    .flex()
+                    .flex_col()
+                    .child(crate::ui::scrollbar::scrolled(
+                        "new-workspace-options",
+                        options.max_h(unit(220.)).overflow_y_scroll(),
+                    ));
                 gpui::deferred(crate::ui::components::Popover(
                     "new-workspace-entry",
                     popover,
@@ -543,27 +551,15 @@ impl ZainoShell {
             };
             let lineup_popover = (active_menu == Some(Menu::Lineup)).then(|| {
                 let options = lineup_options;
-                let mut popover = div()
-                    .id("new-lineup-popover")
-                    .debug_selector(|| "new-lineup-popover".into())
-                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
-                        if shell.workspace_shell.new_session.menu == Some(Menu::Lineup) {
-                            shell.workspace_shell.new_session.menu = None;
-                            cx.notify();
-                        }
-                    }))
-                    .absolute()
-                    .right(unit(0.))
-                    .top(unit(34.))
-                    .w(unit(260.))
-                    .p(unit(5.))
+                let mut list = div()
+                    .id("new-lineup-options")
                     .flex()
                     .flex_col()
                     .gap(unit(1.));
                 for (id, name, subtitle) in options {
                     let option_selector = format!("activate-{id}");
                     let option_focus = self.option_focus(Menu::Lineup, &id, cx);
-                    popover = popover.child(
+                    list = list.child(
                         div()
                             .id(option_selector.clone())
                             .debug_selector(move || option_selector.clone())
@@ -603,6 +599,26 @@ impl ZainoShell {
                             ),
                     );
                 }
+                let popover = div()
+                    .id("new-lineup-popover")
+                    .debug_selector(|| "new-lineup-popover".into())
+                    .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
+                        if shell.workspace_shell.new_session.menu == Some(Menu::Lineup) {
+                            shell.workspace_shell.new_session.menu = None;
+                            cx.notify();
+                        }
+                    }))
+                    .absolute()
+                    .right(unit(0.))
+                    .top(unit(34.))
+                    .w(unit(260.))
+                    .p(unit(5.))
+                    .flex()
+                    .flex_col()
+                    .child(crate::ui::scrollbar::scrolled(
+                        "new-lineup-options",
+                        list.max_h(unit(220.)).overflow_y_scroll(),
+                    ));
                 gpui::deferred(crate::ui::components::Popover("new-lineup-entry", popover))
             });
             let context = div()

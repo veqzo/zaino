@@ -189,6 +189,18 @@ impl Overlay {
     }
 }
 
+impl Overlay {
+    fn scroll_to_focused(&self, window: &Window) -> bool {
+        let ScrollSource::Handle(handle) = &self.source else {
+            return false;
+        };
+        let Some(bounds) = super::focus_scroll::focused_bounds(&self.name) else {
+            return false;
+        };
+        scroll_into_view(handle, bounds, window.rem_size())
+    }
+}
+
 impl Element for Overlay {
     type RequestLayoutState = ();
     type PrepaintState = Vec<AnyElement>;
@@ -220,8 +232,16 @@ impl Element for Overlay {
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<AnyElement> {
+        super::focus_scroll::push_scroll(self.name.clone());
         // The child measures its content first, so the thumbs match this frame.
         self.child.prepaint(window, cx);
+        super::focus_scroll::pop_scroll();
+        // A focused keyboard control moves the scroll offset for the next frame so its
+        // hitboxes and painted bounds keep using the same offset.
+        if self.scroll_to_focused(window) {
+            super::focus_scroll::request_retry();
+            window.defer(cx, |window, _| window.refresh());
+        }
         self.thumbs(window, cx)
     }
 
@@ -240,6 +260,33 @@ impl Element for Overlay {
             thumb.paint(window, cx);
         }
     }
+}
+
+fn scroll_into_view(handle: &ScrollHandle, requested: Bounds<Pixels>, rem: Pixels) -> bool {
+    let view = handle.bounds();
+    let offset = handle.offset();
+    let max = handle.max_offset();
+    let margin = unit(8.0).to_pixels(rem);
+    let mut target = offset;
+    let fits_height = requested.size.height <= view.size.height - margin * 2.0;
+    if requested.top() < view.top() + margin {
+        target.y += view.top() + margin - requested.top();
+    } else if fits_height && requested.bottom() > view.bottom() - margin {
+        target.y -= requested.bottom() - (view.bottom() - margin);
+    }
+    let fits_width = requested.size.width <= view.size.width - margin * 2.0;
+    if requested.left() < view.left() + margin {
+        target.x += view.left() + margin - requested.left();
+    } else if fits_width && requested.right() > view.right() - margin {
+        target.x -= requested.right() - (view.right() - margin);
+    }
+    target.x = target.x.clamp(-max.x, px(0.0));
+    target.y = target.y.clamp(-max.y, px(0.0));
+    if target == offset {
+        return false;
+    }
+    handle.set_offset(target);
+    true
 }
 
 /// The vertical thumb of a view that scrolls itself and paints it by hand.

@@ -29,16 +29,126 @@ pub(crate) fn with_omitted_secrets(message: String, count: usize) -> String {
     format!("{message} ({count} {label} omitted)")
 }
 
-/// Use render order for traversal and the Client accent for keyboard focus.
-pub(crate) trait KeyboardControl: gpui::InteractiveElement {
-    fn keyboard_control(self) -> Self {
-        use gpui::Styled as _;
-        self.tab_index(0).focus_visible(|style| {
-            style
-                .opacity(1.0)
-                .border(gpui::px(crate::theme::layout::FOCUS_RING_WIDTH))
-                .border_color(crate::theme::colors::ACCENT.to_hsla())
-        })
+/// Carries the focused keyboard control's bounds from prepaint to scroll areas.
+///
+/// GPUI reports focus changes after a frame is laid out. On the next keyboard frame the
+/// focused control's focus-visible style tags its inherited text background, and its
+/// hidden canvas reports the painted bounds. Each enclosing scroll area reads the bounds
+/// and moves the scroll offset for the next frame until the control is in view.
+mod focus_scroll {
+    use std::cell::{Cell, RefCell};
+
+    use gpui::{Bounds, Hsla, Pixels, SharedString};
+
+    const SENTINEL_HUE: f32 = 0.123_456;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static BOUNDS: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+        static RETRY: Cell<bool> = const { Cell::new(false) };
+        static STACK: RefCell<Vec<SharedString>> = const { RefCell::new(Vec::new()) };
+        static OWNERS: RefCell<Vec<SharedString>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn begin_frame(active: bool) {
+        ACTIVE.with(|value| value.set(active));
+        BOUNDS.with(|bounds| bounds.set(None));
+        STACK.with(|stack| stack.borrow_mut().clear());
+        OWNERS.with(|owners| owners.borrow_mut().clear());
+    }
+
+    pub(super) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    pub(super) fn push_scroll(name: SharedString) {
+        STACK.with(|stack| stack.borrow_mut().push(name));
+    }
+
+    pub(super) fn pop_scroll() {
+        STACK.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+
+    pub(super) fn set_bounds(bounds: Bounds<Pixels>) {
+        BOUNDS.with(|value| value.set(Some(bounds)));
+        OWNERS.with(|owners| {
+            *owners.borrow_mut() = STACK.with(|stack| stack.borrow().clone());
+        });
+    }
+
+    pub(super) fn focused_bounds(name: &SharedString) -> Option<Bounds<Pixels>> {
+        let owns = OWNERS.with(|owners| {
+            owners
+                .borrow()
+                .iter()
+                .any(|owner| owner.as_ref() == name.as_ref())
+        });
+        owns.then(|| BOUNDS.with(Cell::get)).flatten()
+    }
+
+    #[cfg(test)]
+    pub(super) fn any_bounds() -> Option<Bounds<Pixels>> {
+        BOUNDS.with(Cell::get)
+    }
+
+    pub(super) fn request_retry() {
+        RETRY.with(|value| value.set(true));
+    }
+
+    pub(super) fn take_retry() -> bool {
+        RETRY.with(|value| value.replace(false))
+    }
+
+    pub(super) fn marker() -> Hsla {
+        Hsla {
+            h: SENTINEL_HUE,
+            s: 0.0,
+            l: 0.0,
+            a: 0.0,
+        }
+    }
+
+    pub(super) fn is_marker(style: &gpui::TextStyle) -> bool {
+        style
+            .background_color
+            .is_some_and(|color| color.a == 0.0 && (color.h - SENTINEL_HUE).abs() < f32::EPSILON)
     }
 }
-impl KeyboardControl for gpui::Stateful<gpui::Div> {}
+
+/// Use render order for traversal and the Client accent for keyboard focus.
+pub(crate) trait KeyboardControl {
+    fn keyboard_control(self) -> Self;
+}
+
+impl KeyboardControl for gpui::Stateful<gpui::Div> {
+    fn keyboard_control(self) -> Self {
+        use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
+        let marker = focus_scroll::marker();
+        self.tab_index(0)
+            .focus_visible(move |style| {
+                style
+                    .opacity(1.0)
+                    .border(gpui::px(crate::theme::layout::FOCUS_RING_WIDTH))
+                    .border_color(crate::theme::colors::ACCENT.to_hsla())
+                    .text_bg(marker)
+            })
+            .child(
+                gpui::div().absolute().inset_0().child(
+                    gpui::canvas(
+                        move |bounds, window, _| {
+                            if focus_scroll::active()
+                                && focus_scroll::is_marker(&window.text_style())
+                            {
+                                focus_scroll::set_bounds(bounds);
+                                window.request_autoscroll(bounds);
+                            }
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .size_full(),
+                ),
+            )
+    }
+}
